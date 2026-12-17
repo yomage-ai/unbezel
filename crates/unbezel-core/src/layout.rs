@@ -1,0 +1,354 @@
+use std::collections::BTreeMap;
+
+use unbezel_proto::{DeviceId, DeviceInfo, Edge};
+
+use crate::error::CoreError;
+
+/// Maximum millimeter gap tolerated between two adjacent screen seams.
+pub const SEAM_EPSILON_MM: f32 = 2.0;
+
+/// Entry inset in pixels so crossing into a neighbor does not immediately bounce back.
+pub const ENTRY_INSET_PX: f32 = 2.0;
+
+/// Alignment along the shared edge when placing one device relative to another.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Alignment {
+    /// Align top edges (for Left/Right placement) or left edges (for Top/Bottom placement).
+    Start,
+    /// Center along the shared edge.
+    Center,
+    /// Align bottom edges (e.g. sitting on the same desk) or right edges.
+    End,
+    /// Explicit offset in millimeters from the anchor's top/left origin.
+    OffsetMm(f32),
+}
+
+/// Device positioned in the unified 2D millimeter Desk Space coordinate system.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedDevice {
+    pub info: DeviceInfo,
+    pub origin_x_mm: f32,
+    pub origin_y_mm: f32,
+}
+
+impl PlacedDevice {
+    pub fn new(info: DeviceInfo, origin_x_mm: f32, origin_y_mm: f32) -> Self {
+        Self {
+            info,
+            origin_x_mm,
+            origin_y_mm,
+        }
+    }
+
+    pub fn left_mm(&self) -> f32 {
+        self.origin_x_mm
+    }
+
+    pub fn right_mm(&self) -> f32 {
+        self.origin_x_mm + self.info.display.physical_width_mm
+    }
+
+    pub fn top_mm(&self) -> f32 {
+        self.origin_y_mm
+    }
+
+    pub fn bottom_mm(&self) -> f32 {
+        self.origin_y_mm + self.info.display.physical_height_mm
+    }
+
+    /// Converts local pixel coordinates on this display into global Desk Space millimeters.
+    pub fn pixel_to_global_mm(&self, x_px: f32, y_px: f32) -> (f32, f32) {
+        let max_x = (self.info.display.pixel_width.saturating_sub(1)) as f32;
+        let max_y = (self.info.display.pixel_height.saturating_sub(1)) as f32;
+        let clamped_x = x_px.clamp(0.0, max_x);
+        let clamped_y = y_px.clamp(0.0, max_y);
+        let local_x_mm = clamped_x / self.info.display.px_per_mm_x();
+        let local_y_mm = clamped_y / self.info.display.px_per_mm_y();
+        (self.origin_x_mm + local_x_mm, self.origin_y_mm + local_y_mm)
+    }
+
+    /// Converts global Desk Space millimeters into clamped local pixel coordinates.
+    pub fn global_mm_to_pixel(&self, gx_mm: f32, gy_mm: f32) -> (f32, f32) {
+        let local_x_mm = (gx_mm - self.origin_x_mm).clamp(0.0, self.info.display.physical_width_mm);
+        let local_y_mm =
+            (gy_mm - self.origin_y_mm).clamp(0.0, self.info.display.physical_height_mm);
+        let max_x = (self.info.display.pixel_width.saturating_sub(1)) as f32;
+        let max_y = (self.info.display.pixel_height.saturating_sub(1)) as f32;
+        let x_px = (local_x_mm * self.info.display.px_per_mm_x()).clamp(0.0, max_x);
+        let y_px = (local_y_mm * self.info.display.px_per_mm_y()).clamp(0.0, max_y);
+        (x_px, y_px)
+    }
+}
+
+/// Result of resolving a physical screen-edge crossing between two `Control` devices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrossingMatch {
+    pub target_device: DeviceId,
+    pub entry_edge: Edge,
+    pub entry_x_mm: f32,
+    pub entry_y_mm: f32,
+    pub entry_x_px: f32,
+    pub entry_y_px: f32,
+}
+
+/// Physical millimeter topology of all devices on the desk.
+#[derive(Debug, Clone, Default)]
+pub struct SpaceLayout {
+    devices: BTreeMap<DeviceId, PlacedDevice>,
+}
+
+impl SpaceLayout {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_device(&mut self, placed: PlacedDevice) -> Result<(), CoreError> {
+        let id = placed.info.id.clone();
+        if !placed.info.display.is_valid() {
+            return Err(CoreError::InvalidDisplay(id));
+        }
+        if self.devices.contains_key(&id) {
+            return Err(CoreError::DuplicateDevice(id));
+        }
+        self.devices.insert(id, placed);
+        Ok(())
+    }
+
+    /// Places `device` flush against `anchor_id`'s `edge` using physical millimeters.
+    pub fn place_relative(
+        &mut self,
+        device: DeviceInfo,
+        anchor_id: &DeviceId,
+        edge: Edge,
+        alignment: Alignment,
+    ) -> Result<(), CoreError> {
+        if !device.display.is_valid() {
+            return Err(CoreError::InvalidDisplay(device.id));
+        }
+        if self.devices.contains_key(&device.id) {
+            return Err(CoreError::DuplicateDevice(device.id));
+        }
+        let anchor = self
+            .devices
+            .get(anchor_id)
+            .ok_or_else(|| CoreError::DeviceNotFound(anchor_id.clone()))?;
+
+        let anchor_w = anchor.info.display.physical_width_mm;
+        let anchor_h = anchor.info.display.physical_height_mm;
+        let dev_w = device.display.physical_width_mm;
+        let dev_h = device.display.physical_height_mm;
+
+        let (origin_x_mm, origin_y_mm) = match edge {
+            Edge::Right => {
+                let y = align_axis(anchor.top_mm(), anchor_h, dev_h, alignment);
+                (anchor.right_mm(), y)
+            }
+            Edge::Left => {
+                let y = align_axis(anchor.top_mm(), anchor_h, dev_h, alignment);
+                (anchor.left_mm() - dev_w, y)
+            }
+            Edge::Bottom => {
+                let x = align_axis(anchor.left_mm(), anchor_w, dev_w, alignment);
+                (x, anchor.bottom_mm())
+            }
+            Edge::Top => {
+                let x = align_axis(anchor.left_mm(), anchor_w, dev_w, alignment);
+                (x, anchor.top_mm() - dev_h)
+            }
+        };
+
+        self.devices.insert(
+            device.id.clone(),
+            PlacedDevice::new(device, origin_x_mm, origin_y_mm),
+        );
+        Ok(())
+    }
+
+    pub fn get(&self, id: &DeviceId) -> Option<&PlacedDevice> {
+        self.devices.get(id)
+    }
+
+    pub fn devices(&self) -> impl Iterator<Item = &PlacedDevice> {
+        self.devices.values()
+    }
+
+    /// Resolves whether crossing `exit_edge` of `from_id` at `(cursor_x_px, cursor_y_px)`
+    /// physically hits an adjacent `Control` device.
+    pub fn find_crossing(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+    ) -> Option<CrossingMatch> {
+        let from = self.devices.get(from_id)?;
+        let (gx_mm, gy_mm) = from.pixel_to_global_mm(cursor_x_px, cursor_y_px);
+
+        let mut best: Option<(f32, CrossingMatch)> = None;
+
+        for candidate in self.devices.values() {
+            if candidate.info.id == *from_id || !candidate.info.role.accepts_edge_crossing() {
+                continue;
+            }
+
+            let seam_gap = match exit_edge {
+                Edge::Right => (candidate.left_mm() - from.right_mm()).abs(),
+                Edge::Left => (from.left_mm() - candidate.right_mm()).abs(),
+                Edge::Bottom => (candidate.top_mm() - from.bottom_mm()).abs(),
+                Edge::Top => (from.top_mm() - candidate.bottom_mm()).abs(),
+            };
+
+            if seam_gap > SEAM_EPSILON_MM {
+                continue;
+            }
+
+            let overlaps_span = if exit_edge.is_horizontal_crossing() {
+                gy_mm >= candidate.top_mm() - SEAM_EPSILON_MM
+                    && gy_mm <= candidate.bottom_mm() + SEAM_EPSILON_MM
+            } else {
+                gx_mm >= candidate.left_mm() - SEAM_EPSILON_MM
+                    && gx_mm <= candidate.right_mm() + SEAM_EPSILON_MM
+            };
+
+            if !overlaps_span {
+                continue;
+            }
+
+            let entry_edge = exit_edge.opposite();
+            let (entry_x_mm, entry_y_mm) = match exit_edge {
+                Edge::Right => (
+                    candidate.left_mm(),
+                    gy_mm.clamp(candidate.top_mm(), candidate.bottom_mm()),
+                ),
+                Edge::Left => (
+                    candidate.right_mm(),
+                    gy_mm.clamp(candidate.top_mm(), candidate.bottom_mm()),
+                ),
+                Edge::Bottom => (
+                    gx_mm.clamp(candidate.left_mm(), candidate.right_mm()),
+                    candidate.top_mm(),
+                ),
+                Edge::Top => (
+                    gx_mm.clamp(candidate.left_mm(), candidate.right_mm()),
+                    candidate.bottom_mm(),
+                ),
+            };
+
+            let (mut entry_x_px, mut entry_y_px) =
+                candidate.global_mm_to_pixel(entry_x_mm, entry_y_mm);
+
+            let max_x = (candidate.info.display.pixel_width.saturating_sub(1)) as f32;
+            let max_y = (candidate.info.display.pixel_height.saturating_sub(1)) as f32;
+            match entry_edge {
+                Edge::Left => entry_x_px = ENTRY_INSET_PX.min(max_x),
+                Edge::Right => entry_x_px = (max_x - ENTRY_INSET_PX).max(0.0),
+                Edge::Top => entry_y_px = ENTRY_INSET_PX.min(max_y),
+                Edge::Bottom => entry_y_px = (max_y - ENTRY_INSET_PX).max(0.0),
+            }
+
+            let matched = CrossingMatch {
+                target_device: candidate.info.id.clone(),
+                entry_edge,
+                entry_x_mm,
+                entry_y_mm,
+                entry_x_px,
+                entry_y_px,
+            };
+
+            if best.as_ref().is_none_or(|(gap, _)| seam_gap < *gap) {
+                best = Some((seam_gap, matched));
+            }
+        }
+
+        best.map(|(_, m)| m)
+    }
+}
+
+fn align_axis(anchor_start: f32, anchor_len: f32, dev_len: f32, alignment: Alignment) -> f32 {
+    match alignment {
+        Alignment::Start => anchor_start,
+        Alignment::Center => anchor_start + (anchor_len - dev_len) * 0.5,
+        Alignment::End => anchor_start + anchor_len - dev_len,
+        Alignment::OffsetMm(offset) => anchor_start + offset,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use unbezel_proto::{DeviceCapabilities, DeviceRole, DisplaySpec, Platform};
+
+    use super::*;
+
+    fn win_27_4k() -> DeviceInfo {
+        DeviceInfo::new(
+            DeviceId::new("win"),
+            "Win 27 4K",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(3840, 2160, 27.0, 1.5),
+            DeviceCapabilities::desktop_full(),
+        )
+    }
+
+    fn mac_14_retina() -> DeviceInfo {
+        DeviceInfo::new(
+            DeviceId::new("mac"),
+            "MacBook Pro 14",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(3024, 1964, 14.2, 2.0),
+            DeviceCapabilities::desktop_full(),
+        )
+    }
+
+    fn android_pocket() -> DeviceInfo {
+        DeviceInfo::new(
+            DeviceId::new("phone"),
+            "Android Pocket",
+            Platform::Android,
+            DeviceRole::Pocket,
+            DisplaySpec::from_diagonal_inches(1080, 2400, 6.4, 3.0),
+            DeviceCapabilities::mobile_pocket(),
+        )
+    }
+
+    #[test]
+    fn physical_mm_alignment_prevents_vertical_jump_and_respects_overhang() {
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(win_27_4k(), 0.0, 0.0)).unwrap();
+        layout
+            .place_relative(mac_14_retina(), &DeviceId::new("win"), Edge::Right, Alignment::End)
+            .unwrap();
+
+        // Top-right corner of 27" monitor is above the 14" MacBook's top bezel: no crossing.
+        let top_right = layout.find_crossing(&DeviceId::new("win"), Edge::Right, 3839.0, 100.0);
+        assert!(top_right.is_none());
+
+        // Bottom-right of 27" monitor (~90% down) aligns physically near bottom of 14" MacBook.
+        let lower_right = layout
+            .find_crossing(&DeviceId::new("win"), Edge::Right, 3839.0, 1944.0)
+            .expect("should cross into MacBook");
+        assert_eq!(lower_right.target_device, DeviceId::new("mac"));
+        assert_eq!(lower_right.entry_edge, Edge::Left);
+        assert!((lower_right.entry_x_px - ENTRY_INSET_PX).abs() < 0.01);
+
+        // Verify physical millimeter height matches seamlessly across both screens!
+        let win_placed = layout.get(&DeviceId::new("win")).unwrap();
+        let mac_placed = layout.get(&DeviceId::new("mac")).unwrap();
+        let (_, win_gy) = win_placed.pixel_to_global_mm(3839.0, 1944.0);
+        let (_, mac_gy) = mac_placed.pixel_to_global_mm(lower_right.entry_x_px, lower_right.entry_y_px);
+        assert!((win_gy - mac_gy).abs() < 0.5, "win_gy={win_gy}, mac_gy={mac_gy}");
+    }
+
+    #[test]
+    fn pocket_device_never_accepts_mouse_crossing() {
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(win_27_4k(), 0.0, 0.0)).unwrap();
+        layout
+            .place_relative(android_pocket(), &DeviceId::new("win"), Edge::Bottom, Alignment::Center)
+            .unwrap();
+
+        let hit = layout.find_crossing(&DeviceId::new("win"), Edge::Bottom, 1920.0, 2159.0);
+        assert!(hit.is_none(), "pocket devices must not trap mouse edge crossing");
+    }
+}

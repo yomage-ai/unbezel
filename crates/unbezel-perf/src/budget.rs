@@ -1,0 +1,155 @@
+//! Single source of truth for M0 performance budgets and gate report types.
+
+use serde::{Deserialize, Serialize};
+
+/// M0 hard performance gates and engineering targets (synced with `docs/perf-budget.md`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct M0Budget {
+    // Deterministic wire & memory size gates (bytes)
+    pub max_pointer_delta_wire_bytes: usize,
+    pub max_scroll_wire_bytes: usize,
+    pub max_key_wire_bytes: usize,
+    pub max_mouse_button_wire_bytes: usize,
+    pub max_heartbeat_wire_bytes: usize,
+    pub max_clipboard_offer_wire_bytes: usize,
+    pub max_datagram_struct_bytes: usize,
+
+    // Deterministic hot-path heap allocation gate
+    pub max_hot_path_allocs: usize,
+
+    // Release latency hard gates (nanoseconds, p99)
+    pub max_local_pointer_p99_ns: u64,
+    pub max_remote_delta_p99_ns: u64,
+    pub max_key_translate_p99_ns: u64,
+    pub max_wire_roundtrip_p99_ns: u64,
+
+    // Release engineering targets (nanoseconds, p99)
+    pub target_local_pointer_p99_ns: u64,
+    pub target_remote_delta_p99_ns: u64,
+    pub target_key_translate_p99_ns: u64,
+    pub target_wire_roundtrip_p99_ns: u64,
+
+    // Release sustained throughput hard gate & target (events/sec)
+    pub min_pointer_pipeline_eps: u64,
+    pub target_pointer_pipeline_eps: u64,
+
+    // M1 QUIC transport gates (synced with docs/perf-budget.md)
+    pub target_quic_datagram_rtt_p99_us: u64,
+    pub max_quic_datagram_rtt_p99_us: u64,
+    pub target_quic_under_bulk_p99_us: u64,
+    pub max_quic_under_bulk_p99_us: u64,
+    pub target_self_heal_reconnect_ms: u64,
+    pub max_self_heal_reconnect_ms: u64,
+
+    // M2 platform hook callback gate
+    pub target_hook_callback_p99_ns: u64,
+    pub max_hook_callback_p99_ns: u64,
+
+    // M3 lazy clipboard & BLAKE3 file transfer gates
+    pub target_lazy_clipboard_idle_bytes: u64,
+    pub max_lazy_clipboard_idle_bytes: u64,
+    pub target_shelf_file_mib_s: u64,
+    pub min_shelf_file_mib_s: u64,
+}
+
+impl Default for M0Budget {
+    fn default() -> Self {
+        Self {
+            max_pointer_delta_wire_bytes: 16,
+            max_scroll_wire_bytes: 16,
+            max_key_wire_bytes: 8,
+            max_mouse_button_wire_bytes: 8,
+            max_heartbeat_wire_bytes: 12,
+            max_clipboard_offer_wire_bytes: 160,
+            max_datagram_struct_bytes: 24,
+
+            max_hot_path_allocs: 0,
+
+            max_local_pointer_p99_ns: 10_000,
+            max_remote_delta_p99_ns: 10_000,
+            max_key_translate_p99_ns: 15_000,
+            max_wire_roundtrip_p99_ns: 5_000,
+
+            target_local_pointer_p99_ns: 1_000,
+            target_remote_delta_p99_ns: 1_000,
+            target_key_translate_p99_ns: 2_000,
+            target_wire_roundtrip_p99_ns: 500,
+
+            min_pointer_pipeline_eps: 200_000,
+            target_pointer_pipeline_eps: 1_000_000,
+
+            target_quic_datagram_rtt_p99_us: 2_500,
+            max_quic_datagram_rtt_p99_us: 5_000,
+            target_quic_under_bulk_p99_us: 4_000,
+            max_quic_under_bulk_p99_us: 8_000,
+            target_self_heal_reconnect_ms: 1_000,
+            max_self_heal_reconnect_ms: 2_000,
+
+            target_hook_callback_p99_ns: 100_000,
+            max_hook_callback_p99_ns: 500_000,
+
+            target_lazy_clipboard_idle_bytes: 256,
+            max_lazy_clipboard_idle_bytes: 512,
+            target_shelf_file_mib_s: 100,
+            min_shelf_file_mib_s: 40,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GateCategory {
+    WireSize,
+    ZeroAlloc,
+    LatencyP99,
+    Throughput,
+    TransportM1,
+    PlatformM2,
+    PayloadM3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GateStatus {
+    PassTarget,
+    PassHardGate,
+    Fail,
+    SkippedDebug,
+}
+
+impl GateStatus {
+    pub const fn is_failure(self) -> bool {
+        matches!(self, Self::Fail)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateCheckResult {
+    pub name: String,
+    pub category: GateCategory,
+    pub measured: u64,
+    pub unit: String,
+    pub target: u64,
+    pub hard_gate: u64,
+    pub lower_is_better: bool,
+    pub detail: String,
+    pub status: GateStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateReport {
+    pub profile: String,
+    pub passed: bool,
+    pub budget: M0Budget,
+    pub checks: Vec<GateCheckResult>,
+}
+
+impl GateReport {
+    pub fn build(profile: impl Into<String>, budget: M0Budget, checks: Vec<GateCheckResult>) -> Self {
+        let passed = checks.iter().all(|c| !c.status.is_failure());
+        Self {
+            profile: profile.into(),
+            passed,
+            budget,
+            checks,
+        }
+    }
+}

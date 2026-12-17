@@ -1,0 +1,31 @@
+//! LAN discovery, mutual-TLS QUIC 3-lane transport, and self-healing peer sessions for `unbezel`.
+//!
+//! Enforces channel isolation directly at the QUIC layer:
+//! - Lane 1 (`UnreliableDatagram`): pointer deltas, scroll, microsecond RTT probes.
+//! - Lane 2 (`ReliableHighPriority`, priority +100): keys, focus transitions, heartbeats, clipboard offers.
+//! - Lane 3 (`ReliableBulk`, priority -100): file transfers and large clipboard payloads.
+
+#![forbid(unsafe_code)]
+
+pub mod bulk;
+pub mod discovery;
+pub mod error;
+pub mod framing;
+pub mod identity;
+pub mod quic;
+pub mod reconnect;
+
+pub use bulk::{
+    BulkPayloadKind, ReceivedBulkPayload, STREAM_TAG_TYPED_BULK, SentBulkSummary,
+    sanitize_relative_path,
+};
+
+pub use discovery::{
+    DiscoveredPeer, DiscoveryEvent, DiscoveryService, NetworkDiagnostic,
+    UNBEZEL_MDNS_SERVICE_TYPE, run_network_doctor,
+};
+pub use error::TransportError;
+pub use framing::{BulkStats, STREAM_TAG_BULK, STREAM_TAG_CONTROL};
+pub use identity::{NodeIdentity, PeerFingerprint, TrustMode, TrustStore};
+pub use quic::{PeerSession, QuicConfig, QuicNode, UNBEZEL_ALPN};
+pub use reconnect::{LinkEvent, ManagedPeerLink, ReconnectPolicy};

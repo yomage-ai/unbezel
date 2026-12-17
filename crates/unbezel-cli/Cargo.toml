@@ -1,0 +1,16 @@
+[package]
+name = "unbezel-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+unbezel-core.workspace = true
+unbezel-platform.workspace = true
+unbezel-proto.workspace = true
+unbezel-runtime.workspace = true
+unbezel-transport.workspace = true
+
+[lints]
+workspace = true

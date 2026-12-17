@@ -1,0 +1,21 @@
+//! Zero-OS-dependency Desk Space state machine for `unbezel`.
+//!
+//! All time-dependent logic accepts explicit `now_ms: u64` timestamps and emits
+//! deterministic [`EngineEffect`] values, making the entire core testable in memory
+//! without OS hooks or network sockets.
+
+#![forbid(unsafe_code)]
+
+pub mod clipboard;
+pub mod engine;
+pub mod error;
+pub mod keymap;
+pub mod layout;
+pub mod resistance;
+
+pub use clipboard::{ClipboardCoordinator, SpatialShelf};
+pub use engine::{DeskEngine, EngineConfig, EngineEffect, EngineInput, PeerState};
+pub use error::CoreError;
+pub use keymap::{KeyTranslator, KeymapConfig};
+pub use layout::{Alignment, CrossingMatch, PlacedDevice, SpaceLayout};
+pub use resistance::{EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker};

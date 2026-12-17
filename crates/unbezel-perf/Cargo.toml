@@ -1,0 +1,19 @@
+[package]
+name = "unbezel-perf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+unbezel-core.workspace = true
+unbezel-platform.workspace = true
+unbezel-proto.workspace = true
+unbezel-runtime.workspace = true
+unbezel-transport.workspace = true
+
+[lints]
+workspace = true

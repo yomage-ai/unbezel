@@ -1,0 +1,19 @@
+[package]
+name = "unbezel-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tokio.workspace = true
+unbezel-core.workspace = true
+unbezel-platform.workspace = true
+unbezel-proto.workspace = true
+unbezel-transport.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+
+[lints]
+workspace = true

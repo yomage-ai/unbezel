@@ -1,0 +1,991 @@
+//! Native Windows (Win32) platform backend for `unbezel`.
+//!
+//! Uses:
+//! - Per-Monitor DPI V2 + GDI `HORZSIZE`/`VERTSIZE` for physical millimeter dimensions
+//! - `WH_MOUSE_LL` + `WH_KEYBOARD_LL` on a dedicated pump thread with zero-blocking dispatch
+//! - `SendInput` with synthetic held-key tracking for stuck-key immunity
+//! - Win32 Clipboard (`CF_UNICODETEXT` + `PNG`) with sequence echo suppression
+//! - Transparent topmost `WS_EX_ACCEPTFILES` edge strip (`WM_DROPFILES`) for Spatial Shelf drops
+
+#![allow(unsafe_code, clippy::cast_possible_wrap)]
+
+use std::{
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
+    ptr,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use unbezel_proto::{
+    ButtonState, DisplaySpec, Edge, KeyCode, KeyState, MouseButton, PayloadOffer,
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{GetDC, GetDeviceCaps, HORZSIZE, ReleaseDC, VERTSIZE},
+    System::{
+        DataExchange::{
+            CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+            IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        },
+        LibraryLoader::GetModuleHandleW,
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+        Threading::GetCurrentThreadId,
+    },
+    UI::{
+        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+        Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+            MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+        },
+        Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
+        WindowsAndMessaging::{
+            CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
+            GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
+            GWL_EXSTYLE, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
+            LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW, SetCursorPos,
+            SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, SetWindowsHookExW,
+            ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+            TranslateMessage, UnhookWindowsHookEx, WHEEL_DELTA, WH_KEYBOARD_LL, WH_MOUSE_LL,
+            WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+            WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+            WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            XBUTTON1, XBUTTON2,
+        },
+    },
+};
+
+use crate::{
+    error::PlatformError,
+    keymap_win::{keycode_to_win_vk, win_vk_to_keycode},
+    latency::{HookDispatcher, HookLatencySnapshot, HookLatencyTracker},
+    traits::{
+        ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, LocalClipboardMeta,
+        PlatformBundle, PlatformEvent,
+    },
+};
+
+const CF_UNICODETEXT: u32 = 13;
+const EDGE_STRIP_PX: i32 = 4;
+
+#[derive(Debug)]
+struct HookRuntimeGlobals {
+    dispatcher: HookDispatcher,
+    origin: Instant,
+    locked: AtomicBool,
+    anchor_x: AtomicI32,
+    anchor_y: AtomicI32,
+    last_x: AtomicI32,
+    last_y: AtomicI32,
+    has_last: AtomicBool,
+    active_edge: AtomicU32, // 0=none, 1=Left, 2=Right, 3=Top, 4=Bottom
+}
+
+static HOOK_GLOBALS: OnceLock<Arc<HookRuntimeGlobals>> = OnceLock::new();
+
+/// Queries primary display pixel resolution and physical dimensions via Win32 GDI.
+pub fn query_primary_display() -> DisplaySpec {
+    // SAFETY: Standard Win32 DPI awareness & read-only display metric queries.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let px_w = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
+        let px_h = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
+        let hdc = GetDC(ptr::null_mut());
+        let (phys_w, phys_h) = if hdc.is_null() {
+            (0, 0)
+        } else {
+            let w = GetDeviceCaps(hdc, HORZSIZE as i32);
+            let h = GetDeviceCaps(hdc, VERTSIZE as i32);
+            ReleaseDC(ptr::null_mut(), hdc);
+            (w, h)
+        };
+        if phys_w > 50 && phys_h > 50 {
+            DisplaySpec {
+                pixel_width: px_w,
+                pixel_height: px_h,
+                physical_width_mm: phys_w as f32,
+                physical_height_mm: phys_h as f32,
+                scale_factor: 1.0,
+            }
+        } else {
+            DisplaySpec::from_diagonal_inches(px_w, px_h, 27.0, 1.0)
+        }
+    }
+}
+
+/// Starts the native Windows capture hooks, injector, clipboard backend, and edge catcher.
+pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
+    let display = query_primary_display();
+    let (tx, rx) = mpsc::sync_channel(4096);
+    let tracker = Arc::new(HookLatencyTracker::new());
+    let dispatcher = HookDispatcher::new(tx, tracker);
+
+    let globals = Arc::new(HookRuntimeGlobals {
+        dispatcher,
+        origin: Instant::now(),
+        locked: AtomicBool::new(false),
+        anchor_x: AtomicI32::new((display.pixel_width / 2) as i32),
+        anchor_y: AtomicI32::new((display.pixel_height / 2) as i32),
+        last_x: AtomicI32::new(0),
+        last_y: AtomicI32::new(0),
+        has_last: AtomicBool::new(false),
+        active_edge: AtomicU32::new(0),
+    });
+
+    if HOOK_GLOBALS.set(Arc::clone(&globals)).is_err() {
+        return Err(PlatformError::Os(
+            "Windows global input hook already initialized in this process".to_owned(),
+        ));
+    }
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u32, isize), String>>(1);
+    let pump_globals = Arc::clone(&globals);
+    let screen_w = display.pixel_width as i32;
+    let screen_h = display.pixel_height as i32;
+
+    std::thread::Builder::new()
+        .name("unbezel-win-hooks".to_owned())
+        .spawn(move || run_win_message_pump(&pump_globals, screen_w, screen_h, &ready_tx))
+        .map_err(|e| PlatformError::Os(format!("spawn win hook thread failed: {e}")))?;
+
+    let (thread_id, edge_hwnd_raw) = ready_rx
+        .recv()
+        .map_err(|_| PlatformError::Os("win hook thread exited before ready".to_owned()))?
+        .map_err(PlatformError::Os)?;
+
+    // Background poller for foreground app name & fullscreen state (lightweight, every 200ms).
+    let fg_globals = Arc::clone(&globals);
+    std::thread::Builder::new()
+        .name("unbezel-win-fg".to_owned())
+        .spawn(move || poll_foreground_app(&fg_globals, screen_w, screen_h))
+        .ok();
+
+    let capture = Arc::new(WinInputCapture {
+        globals: Arc::clone(&globals),
+        pump_thread_id: thread_id,
+    });
+    let injector = Arc::new(WinInputInjector::new(display));
+    let clipboard = Arc::new(WinClipboardBackend::new());
+    let edge_catcher = Arc::new(WinEdgeCatcher {
+        globals,
+        hwnd_raw: edge_hwnd_raw,
+        screen_w,
+        screen_h,
+    });
+
+    Ok(PlatformBundle {
+        capture,
+        injector,
+        clipboard,
+        edge_catcher,
+        events: rx,
+    })
+}
+
+fn run_win_message_pump(
+    _globals: &Arc<HookRuntimeGlobals>,
+    screen_w: i32,
+    screen_h: i32,
+    ready_tx: &mpsc::SyncSender<Result<(u32, isize), String>>,
+) {
+    // SAFETY: Installs Win32 low-level hooks and creates a hidden transparent drop-target
+    // window on this dedicated message-loop thread; unhooks cleanly before exit.
+    unsafe {
+        let tid = GetCurrentThreadId();
+        let hmod = GetModuleHandleW(ptr::null());
+        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0);
+        if mouse_hook.is_null() {
+            let _ = ready_tx.send(Err("SetWindowsHookExW(WH_MOUSE_LL) failed".to_owned()));
+            return;
+        }
+        let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0);
+        if kb_hook.is_null() {
+            UnhookWindowsHookEx(mouse_hook);
+            let _ = ready_tx.send(Err("SetWindowsHookExW(WH_KEYBOARD_LL) failed".to_owned()));
+            return;
+        }
+
+        let edge_hwnd = create_edge_catcher_window(hmod, screen_w, screen_h);
+        let _ = ready_tx.send(Ok((tid, edge_hwnd as isize)));
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
+        }
+
+        if !edge_hwnd.is_null() {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(edge_hwnd);
+        }
+        UnhookWindowsHookEx(kb_hook);
+        UnhookWindowsHookEx(mouse_hook);
+    }
+}
+
+unsafe extern "system" fn low_level_mouse_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0
+        && let Some(g) = HOOK_GLOBALS.get()
+    {
+        // SAFETY: `lparam` points to a valid `MSLLHOOKSTRUCT` when `code >= 0`.
+        let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+        if (info.flags & LLMHF_INJECTED) == 0 {
+            let now_ms = g.origin.elapsed().as_millis() as u64;
+            let locked = g.locked.load(Ordering::Acquire);
+            let msg = wparam as u32;
+
+            match msg {
+                WM_MOUSEMOVE => {
+                    let x = info.pt.x;
+                    let y = info.pt.y;
+                    if locked {
+                        let ax = g.anchor_x.load(Ordering::Relaxed);
+                        let ay = g.anchor_y.load(Ordering::Relaxed);
+                        let dx = (x - ax) as f32;
+                        let dy = (y - ay) as f32;
+                        if dx != 0.0 || dy != 0.0 {
+                            g.dispatcher.dispatch(PlatformEvent::PointerDelta {
+                                dx_px: dx,
+                                dy_px: dy,
+                                now_ms,
+                            });
+                            // SAFETY: Keeps hardware cursor pinned near anchor while locked.
+                            unsafe {
+                                SetCursorPos(ax, ay);
+                            }
+                        }
+                        return 1;
+                    }
+                    let (dx, dy) = if g.has_last.swap(true, Ordering::Relaxed) {
+                        let px = g.last_x.swap(x, Ordering::Relaxed);
+                        let py = g.last_y.swap(y, Ordering::Relaxed);
+                        ((x - px) as f32, (y - py) as f32)
+                    } else {
+                        g.last_x.store(x, Ordering::Relaxed);
+                        g.last_y.store(y, Ordering::Relaxed);
+                        (0.0, 0.0)
+                    };
+                    g.dispatcher.dispatch(PlatformEvent::PointerMove {
+                        x_px: x as f32,
+                        y_px: y as f32,
+                        dx_px: dx,
+                        dy_px: dy,
+                        now_ms,
+                    });
+                }
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+                | WM_MBUTTONUP => {
+                    let (button, state) = match msg {
+                        WM_LBUTTONDOWN => (MouseButton::Left, ButtonState::Down),
+                        WM_LBUTTONUP => (MouseButton::Left, ButtonState::Up),
+                        WM_RBUTTONDOWN => (MouseButton::Right, ButtonState::Down),
+                        WM_RBUTTONUP => (MouseButton::Right, ButtonState::Up),
+                        WM_MBUTTONDOWN => (MouseButton::Middle, ButtonState::Down),
+                        _ => (MouseButton::Middle, ButtonState::Up),
+                    };
+                    g.dispatcher
+                        .dispatch(PlatformEvent::MouseButton { button, state });
+                    if locked {
+                        return 1;
+                    }
+                }
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                    let raw_delta = ((info.mouseData >> 16) as i16) as f32 / WHEEL_DELTA as f32;
+                    let (dx, dy) = if msg == WM_MOUSEWHEEL {
+                        (0.0, raw_delta)
+                    } else {
+                        (raw_delta, 0.0)
+                    };
+                    g.dispatcher.dispatch(PlatformEvent::Scroll { dx, dy, now_ms });
+                    if locked {
+                        return 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // SAFETY: Chains unprocessed hook event to the next registered Windows hook.
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+unsafe extern "system" fn low_level_keyboard_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0
+        && let Some(g) = HOOK_GLOBALS.get()
+    {
+        // SAFETY: `lparam` points to a valid `KBDLLHOOKSTRUCT` when `code >= 0`.
+        let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        if (info.flags & LLKHF_INJECTED) == 0 {
+            let msg = wparam as u32;
+            let state = match msg {
+                WM_KEYDOWN | WM_SYSKEYDOWN => Some(KeyState::Down),
+                WM_KEYUP | WM_SYSKEYUP => Some(KeyState::Up),
+                _ => None,
+            };
+            if let Some(state) = state {
+                let extended = (info.flags & LLKHF_EXTENDED) != 0;
+                let key = win_vk_to_keycode(info.vkCode as u16, extended);
+                let now_ms = g.origin.elapsed().as_millis() as u64;
+                g.dispatcher.dispatch(PlatformEvent::Key {
+                    code: key,
+                    state,
+                    now_ms,
+                });
+                if g.locked.load(Ordering::Acquire) {
+                    return 1;
+                }
+            }
+        }
+    }
+    // SAFETY: Chains unprocessed hook event to the next registered Windows hook.
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+unsafe fn create_edge_catcher_window(hmod: *mut core::ffi::c_void, screen_w: i32, screen_h: i32) -> HWND {
+    let class_name: Vec<u16> = "UnbezelEdgeCatcher\0".encode_utf16().collect();
+    let wc = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(edge_catcher_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hmod,
+        hIcon: ptr::null_mut(),
+        hCursor: ptr::null_mut(),
+        hbrBackground: ptr::null_mut(),
+        lpszMenuName: ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+    };
+    // SAFETY: Registers a private window class and creates a hidden layered edge strip window.
+    unsafe {
+        RegisterClassW(&raw const wc);
+        let ex_style = WS_EX_LAYERED
+            | WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE
+            | WS_EX_TRANSPARENT
+            | WS_EX_ACCEPTFILES;
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_name.as_ptr(),
+            ptr::null(),
+            WS_POPUP,
+            screen_w - EDGE_STRIP_PX,
+            0,
+            EDGE_STRIP_PX,
+            screen_h,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hmod,
+            ptr::null(),
+        );
+        if !hwnd.is_null() {
+            SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+            DragAcceptFiles(hwnd, 1);
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        hwnd
+    }
+}
+
+unsafe extern "system" fn edge_catcher_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_DROPFILES
+        && let Some(g) = HOOK_GLOBALS.get()
+    {
+        let hdrop = wparam as HDROP;
+        let mut paths = Vec::new();
+        // SAFETY: Queries standard Win32 `WM_DROPFILES` handle and releases it via `DragFinish`.
+        unsafe {
+            let count = DragQueryFileW(hdrop, u32::MAX, ptr::null_mut(), 0);
+            for idx in 0..count {
+                let len = DragQueryFileW(hdrop, idx, ptr::null_mut(), 0);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let written = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), len + 1);
+                    if written > 0 {
+                        let os = OsString::from_wide(&buf[..written as usize]);
+                        paths.push(PathBuf::from(os));
+                    }
+                }
+            }
+            DragFinish(hdrop);
+        }
+        if !paths.is_empty() {
+            let edge = match g.active_edge.load(Ordering::Relaxed) {
+                1 => Edge::Left,
+                3 => Edge::Top,
+                4 => Edge::Bottom,
+                _ => Edge::Right,
+            };
+            g.dispatcher.dispatch(PlatformEvent::EdgeFilesDropped {
+                edge,
+                paths,
+                now_ms: g.origin.elapsed().as_millis() as u64,
+            });
+        }
+        return 0;
+    }
+    // SAFETY: Standard Win32 default window procedure.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn poll_foreground_app(globals: &Arc<HookRuntimeGlobals>, screen_w: i32, screen_h: i32) {
+    let mut last_title: Option<String> = None;
+    let mut last_fullscreen = false;
+
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        // SAFETY: Read-only Win32 foreground window title & bounding rect inspection.
+        let (title, fullscreen) = unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                (None, false)
+            } else {
+                let mut buf = [0u16; 256];
+                let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                let name = if len > 0 {
+                    Some(String::from_utf16_lossy(&buf[..len as usize]))
+                } else {
+                    None
+                };
+                let mut rect: RECT = std::mem::zeroed();
+                let fs = if GetWindowRect(hwnd, &raw mut rect) != 0 {
+                    rect.left <= 0
+                        && rect.top <= 0
+                        && rect.right >= screen_w
+                        && rect.bottom >= screen_h
+                } else {
+                    false
+                };
+                (name, fs)
+            }
+        };
+
+        if title != last_title || fullscreen != last_fullscreen {
+            last_title.clone_from(&title);
+            last_fullscreen = fullscreen;
+            globals.dispatcher.dispatch(PlatformEvent::ForegroundApp {
+                app_name: title,
+                fullscreen,
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WinInputCapture {
+    globals: Arc<HookRuntimeGlobals>,
+    pump_thread_id: u32,
+}
+
+impl Drop for WinInputCapture {
+    fn drop(&mut self) {
+        // SAFETY: Signals the dedicated Win32 message-pump thread to unhook and exit cleanly.
+        unsafe {
+            PostThreadMessageW(self.pump_thread_id, WM_QUIT, 0, 0);
+        }
+    }
+}
+
+impl InputCapture for WinInputCapture {
+    fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError> {
+        self.globals.locked.store(locked, Ordering::Release);
+        if locked {
+            let ax = self.globals.anchor_x.load(Ordering::Relaxed);
+            let ay = self.globals.anchor_y.load(Ordering::Relaxed);
+            // SAFETY: Moves local cursor to neutral center anchor while capturing remote deltas.
+            unsafe {
+                SetCursorPos(ax, ay);
+            }
+        }
+        Ok(())
+    }
+
+    fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
+        self.globals.locked.store(false, Ordering::Release);
+        self.globals.last_x.store(x_px as i32, Ordering::Relaxed);
+        self.globals.last_y.store(y_px as i32, Ordering::Relaxed);
+        self.globals.has_last.store(true, Ordering::Relaxed);
+        // SAFETY: Warps cursor to the exact physical crossing entry point on local display.
+        unsafe {
+            SetCursorPos(x_px as i32, y_px as i32);
+        }
+        Ok(())
+    }
+
+    fn hook_latency_snapshot(&self) -> HookLatencySnapshot {
+        self.globals.dispatcher.tracker().snapshot()
+    }
+}
+
+#[derive(Debug)]
+struct WinInputInjector {
+    display: DisplaySpec,
+    held_keys: Mutex<Vec<KeyCode>>,
+    held_buttons: Mutex<Vec<MouseButton>>,
+}
+
+impl WinInputInjector {
+    fn new(display: DisplaySpec) -> Self {
+        Self {
+            display,
+            held_keys: Mutex::new(Vec::with_capacity(16)),
+            held_buttons: Mutex::new(Vec::with_capacity(8)),
+        }
+    }
+
+    fn send_key_raw(code: KeyCode, state: KeyState) {
+        let Some((vk, extended)) = keycode_to_win_vk(code) else {
+            return;
+        };
+        let mut flags = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+        if state == KeyState::Up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        // SAFETY: Valid single `INPUT` struct passed to Win32 `SendInput`.
+        unsafe {
+            SendInput(1, &raw const input, size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn send_button_raw(button: MouseButton, state: ButtonState) {
+        let (flags, data) = match (button, state) {
+            (MouseButton::Left, ButtonState::Down) => (MOUSEEVENTF_LEFTDOWN, 0),
+            (MouseButton::Left, ButtonState::Up) => (MOUSEEVENTF_LEFTUP, 0),
+            (MouseButton::Right, ButtonState::Down) => (MOUSEEVENTF_RIGHTDOWN, 0),
+            (MouseButton::Right, ButtonState::Up) => (MOUSEEVENTF_RIGHTUP, 0),
+            (MouseButton::Middle, ButtonState::Down) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+            (MouseButton::Middle, ButtonState::Up) => (MOUSEEVENTF_MIDDLEUP, 0),
+            (MouseButton::Back, ButtonState::Down) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON1)),
+            (MouseButton::Back, ButtonState::Up) => (MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
+            (MouseButton::Forward, ButtonState::Down) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON2)),
+            (MouseButton::Forward, ButtonState::Up) => (MOUSEEVENTF_XUP, u32::from(XBUTTON2)),
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        // SAFETY: Valid single `INPUT` struct passed to Win32 `SendInput`.
+        unsafe {
+            SendInput(1, &raw const input, size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+impl InputInjector for WinInputInjector {
+    fn move_delta(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: dx.round() as i32,
+                    dy: dy.round() as i32,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        // SAFETY: Valid `INPUT` struct passed to Win32 `SendInput`.
+        unsafe {
+            SendInput(1, &raw const input, size_of::<INPUT>() as i32);
+        }
+        Ok(())
+    }
+
+    fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
+        let w = self.display.pixel_width.max(1) as f32;
+        let h = self.display.pixel_height.max(1) as f32;
+        let norm_x = ((x_px.clamp(0.0, w - 1.0) * 65535.0) / w).round() as i32;
+        let norm_y = ((y_px.clamp(0.0, h - 1.0) * 65535.0) / h).round() as i32;
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: norm_x,
+                    dy: norm_y,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        // SAFETY: Valid `INPUT` struct passed to Win32 `SendInput`.
+        unsafe {
+            SendInput(1, &raw const input, size_of::<INPUT>() as i32);
+        }
+        Ok(())
+    }
+
+    fn scroll(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
+        if dy != 0.0 {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: (dy * WHEEL_DELTA as f32).round() as i32 as u32,
+                        dwFlags: MOUSEEVENTF_WHEEL,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            // SAFETY: Valid `INPUT` struct passed to Win32 `SendInput`.
+            unsafe {
+                SendInput(1, &raw const input, size_of::<INPUT>() as i32);
+            }
+        }
+        if dx != 0.0 {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: (dx * WHEEL_DELTA as f32).round() as i32 as u32,
+                        dwFlags: MOUSEEVENTF_HWHEEL,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            // SAFETY: Valid `INPUT` struct passed to Win32 `SendInput`.
+            unsafe {
+                SendInput(1, &raw const input, size_of::<INPUT>() as i32);
+            }
+        }
+        Ok(())
+    }
+
+    fn key(&self, code: KeyCode, state: KeyState) -> Result<(), PlatformError> {
+        if let Ok(mut guard) = self.held_keys.lock() {
+            match state {
+                KeyState::Down => {
+                    if !guard.contains(&code) {
+                        guard.push(code);
+                    }
+                }
+                KeyState::Up => guard.retain(|k| *k != code),
+            }
+        }
+        Self::send_key_raw(code, state);
+        Ok(())
+    }
+
+    fn mouse_button(&self, button: MouseButton, state: ButtonState) -> Result<(), PlatformError> {
+        if let Ok(mut guard) = self.held_buttons.lock() {
+            match state {
+                ButtonState::Down => {
+                    if !guard.contains(&button) {
+                        guard.push(button);
+                    }
+                }
+                ButtonState::Up => guard.retain(|b| *b != button),
+            }
+        }
+        Self::send_button_raw(button, state);
+        Ok(())
+    }
+
+    fn release_all(&self) -> Result<(), PlatformError> {
+        if let Ok(mut keys) = self.held_keys.lock() {
+            for code in keys.drain(..) {
+                Self::send_key_raw(code, KeyState::Up);
+            }
+        }
+        if let Ok(mut buttons) = self.held_buttons.lock() {
+            for button in buttons.drain(..) {
+                Self::send_button_raw(button, ButtonState::Up);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct WinClipboardBackend {
+    png_format: u32,
+    last_written_seq: AtomicU64,
+    pending_remote_offer: Mutex<Option<PayloadOffer>>,
+}
+
+impl WinClipboardBackend {
+    fn new() -> Self {
+        let name: Vec<u16> = "PNG\0".encode_utf16().collect();
+        // SAFETY: Registers/queries standard Windows `"PNG"` clipboard format ID.
+        let png_format = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
+        Self {
+            png_format,
+            last_written_seq: AtomicU64::new(0),
+            pending_remote_offer: Mutex::new(None),
+        }
+    }
+}
+
+impl ClipboardBackend for WinClipboardBackend {
+    fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
+        // SAFETY: Read-only Win32 clipboard sequence & format availability inspection.
+        unsafe {
+            let seq = u64::from(GetClipboardSequenceNumber());
+            if seq == self.last_written_seq.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
+            let has_png = self.png_format != 0 && IsClipboardFormatAvailable(self.png_format) != 0;
+            if !has_text && !has_png {
+                return Ok(None);
+            }
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return Ok(None);
+            }
+            let mut mimes = Vec::new();
+            let mut total_bytes = 0u64;
+            if has_png {
+                let h = GetClipboardData(self.png_format);
+                if !h.is_null() {
+                    total_bytes = total_bytes.max(GlobalSize(h) as u64);
+                    mimes.push("image/png".to_owned());
+                }
+            }
+            if has_text {
+                let h = GetClipboardData(CF_UNICODETEXT);
+                if !h.is_null() {
+                    total_bytes = total_bytes.max(GlobalSize(h) as u64);
+                    mimes.push("text/plain".to_owned());
+                }
+            }
+            CloseClipboard();
+            if mimes.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(LocalClipboardMeta {
+                    sequence: seq,
+                    mime_types: mimes,
+                    total_bytes,
+                }))
+            }
+        }
+    }
+
+    fn read_local_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError> {
+        // SAFETY: Opens Win32 clipboard, locks global handle, copies out owned bytes, and closes.
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return Err(PlatformError::Clipboard("OpenClipboard failed".to_owned()));
+            }
+            let res = if mime_type == "image/png" && self.png_format != 0 {
+                read_global_clipboard_raw(self.png_format)
+            } else if mime_type == "text/plain" {
+                read_global_clipboard_utf16_as_utf8()
+            } else {
+                Err(PlatformError::Clipboard(format!(
+                    "unsupported Windows clipboard mime `{mime_type}`"
+                )))
+            };
+            CloseClipboard();
+            res
+        }
+    }
+
+    fn advertise_remote_lazy(&self, offer: &PayloadOffer) -> Result<(), PlatformError> {
+        if let Ok(mut guard) = self.pending_remote_offer.lock() {
+            *guard = Some(offer.clone());
+        }
+        Ok(())
+    }
+
+    fn write_local_bytes(&self, mime_type: &str, bytes: &[u8]) -> Result<(), PlatformError> {
+        let (fmt, raw_bytes): (u32, Vec<u8>) = if mime_type == "image/png" && self.png_format != 0 {
+            (self.png_format, bytes.to_vec())
+        } else if mime_type == "text/plain" {
+            let text = String::from_utf8_lossy(bytes);
+            let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut out = Vec::with_capacity(utf16.len() * 2);
+            for unit in utf16 {
+                out.extend_from_slice(&unit.to_ne_bytes());
+            }
+            (CF_UNICODETEXT, out)
+        } else {
+            return Err(PlatformError::Clipboard(format!(
+                "unsupported Windows clipboard write mime `{mime_type}`"
+            )));
+        };
+
+        // SAFETY: Allocates moveable Win32 global memory, writes payload, transfers ownership to clipboard.
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return Err(PlatformError::Clipboard("OpenClipboard failed".to_owned()));
+            }
+            EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, raw_bytes.len());
+            if hmem.is_null() {
+                CloseClipboard();
+                return Err(PlatformError::Clipboard("GlobalAlloc failed".to_owned()));
+            }
+            let dst = GlobalLock(hmem).cast::<u8>();
+            if dst.is_null() {
+                CloseClipboard();
+                return Err(PlatformError::Clipboard("GlobalLock failed".to_owned()));
+            }
+            ptr::copy_nonoverlapping(raw_bytes.as_ptr(), dst, raw_bytes.len());
+            GlobalUnlock(hmem);
+            let set_ok = !SetClipboardData(fmt, hmem).is_null();
+            CloseClipboard();
+            if !set_ok {
+                return Err(PlatformError::Clipboard("SetClipboardData failed".to_owned()));
+            }
+            self.last_written_seq
+                .store(u64::from(GetClipboardSequenceNumber()), Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+unsafe fn read_global_clipboard_raw(fmt: u32) -> Result<Vec<u8>, PlatformError> {
+    // SAFETY: Caller holds an open Win32 clipboard session.
+    unsafe {
+        let h = GetClipboardData(fmt);
+        if h.is_null() {
+            return Err(PlatformError::Clipboard("clipboard format absent".to_owned()));
+        }
+        let size = GlobalSize(h);
+        let ptr = GlobalLock(h).cast::<u8>();
+        if ptr.is_null() {
+            return Err(PlatformError::Clipboard("GlobalLock returned null".to_owned()));
+        }
+        let slice = std::slice::from_raw_parts(ptr, size);
+        let out = slice.to_vec();
+        GlobalUnlock(h);
+        Ok(out)
+    }
+}
+
+unsafe fn read_global_clipboard_utf16_as_utf8() -> Result<Vec<u8>, PlatformError> {
+    // SAFETY: Caller holds an open Win32 clipboard session containing `CF_UNICODETEXT`.
+    unsafe {
+        let h = GetClipboardData(CF_UNICODETEXT);
+        if h.is_null() {
+            return Err(PlatformError::Clipboard("CF_UNICODETEXT absent".to_owned()));
+        }
+        let byte_size = GlobalSize(h);
+        let ptr = GlobalLock(h).cast::<u16>();
+        if ptr.is_null() {
+            return Err(PlatformError::Clipboard("GlobalLock returned null".to_owned()));
+        }
+        let units = std::slice::from_raw_parts(ptr, byte_size / 2);
+        let nul_pos = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        let text = String::from_utf16_lossy(&units[..nul_pos]);
+        GlobalUnlock(h);
+        Ok(text.into_bytes())
+    }
+}
+
+#[derive(Debug)]
+struct WinEdgeCatcher {
+    globals: Arc<HookRuntimeGlobals>,
+    hwnd_raw: isize,
+    screen_w: i32,
+    screen_h: i32,
+}
+
+impl EdgeCatcher for WinEdgeCatcher {
+    fn set_active_edge(
+        &self,
+        edge: Option<Edge>,
+        _shelf_item_count: usize,
+    ) -> Result<(), PlatformError> {
+        let hwnd = self.hwnd_raw as HWND;
+        if hwnd.is_null() {
+            return Ok(());
+        }
+        let code = match edge {
+            None => 0,
+            Some(Edge::Left) => 1,
+            Some(Edge::Right) => 2,
+            Some(Edge::Top) => 3,
+            Some(Edge::Bottom) => 4,
+        };
+        self.globals.active_edge.store(code, Ordering::Relaxed);
+
+        // SAFETY: Repositions the private topmost edge strip and toggles `WS_EX_TRANSPARENT`.
+        unsafe {
+            match edge {
+                None => {
+                    let style = GetWindowLongW(hwnd, GWL_EXSTYLE) | (WS_EX_TRANSPARENT as i32);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, style);
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                Some(active) => {
+                    let (pos_x, pos_y, width, height) = match active {
+                        Edge::Left => (0, 0, EDGE_STRIP_PX, self.screen_h),
+                        Edge::Right => {
+                            (self.screen_w - EDGE_STRIP_PX, 0, EDGE_STRIP_PX, self.screen_h)
+                        }
+                        Edge::Top => (0, 0, self.screen_w, EDGE_STRIP_PX),
+                        Edge::Bottom => {
+                            (0, self.screen_h - EDGE_STRIP_PX, self.screen_w, EDGE_STRIP_PX)
+                        }
+                    };
+                    let style = GetWindowLongW(hwnd, GWL_EXSTYLE) & !(WS_EX_TRANSPARENT as i32);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, style);
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        pos_x,
+                        pos_y,
+                        width,
+                        height,
+                        SWP_NOACTIVATE,
+                    );
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+        Ok(())
+    }
+}
