@@ -264,7 +264,7 @@ async fn discover_first_peer(local_id: &str) -> Result<SocketAddr, String> {
     let found = timeout(Duration::from_secs(5), async {
         loop {
             if let Some(DiscoveryEvent::PeerFound(peer)) = rx.recv().await
-                && let Some(&addr) = peer.addrs.first()
+                && let Some(&addr) = peer.addrs.iter().find(|a| a.is_ipv4())
             {
                 println!("Discovered {} ({}) at {addr}", peer.device_id, peer.platform);
                 return Some(addr);

@@ -1,18 +1,23 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
-use tokio::time::timeout;
+use tokio::{sync::RwLock, time::timeout};
 use unbezel_platform::{query_primary_display, start_native_platform};
 use unbezel_proto::{
     DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, Edge, Platform,
 };
-use unbezel_runtime::{LivePeerRuntime, RuntimeConfig, RuntimeNotification};
-use unbezel_transport::{
-    DiscoveryEvent, DiscoveryService, NodeIdentity, QuicConfig, QuicNode, TrustStore,
+use unbezel_runtime::{
+    LivePeerRuntime, RuntimeConfig, RuntimeNotification, split_platform_bundle,
 };
+use unbezel_transport::{
+    DiscoveryEvent, DiscoveryService, NodeIdentity, PeerSession, QuicConfig, QuicNode, TrustStore,
+};
+
+use crate::ipc::{DaemonControlState, default_control_path, start_ipc_server};
 
 pub(crate) fn run_live_command(args: &[String]) {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -26,6 +31,7 @@ pub(crate) fn run_live_command(args: &[String]) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn exec_live(args: &[String]) -> Result<(), String> {
     let mode = parse_flag(args, "--mode").unwrap_or_else(|| "listen".to_owned());
     let id = parse_flag(args, "--id").unwrap_or_else(default_id);
@@ -33,10 +39,20 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
     let port: u16 = parse_flag(args, "--port")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let ctl_port: u16 = parse_flag(args, "--ctl-port")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let allow_agent = has_flag(args, "--allow-agent");
+    let once = has_flag(args, "--once");
     let inbox = parse_flag(args, "--inbox").map_or_else(
         || std::env::temp_dir().join("unbezel-shelf-inbox"),
         PathBuf::from,
     );
+
+    // Pre-flight native platform initialization BEFORE connecting/listening so permission errors
+    // fail fast and OS hooks persist seamlessly across peer reconnects.
+    let platform = start_native_platform().map_err(|e| e.to_string())?;
+    let (services, mut plat_rx) = split_platform_bundle(platform)?;
 
     let display = query_primary_display();
     let local_device = DeviceInfo::new(
@@ -58,44 +74,98 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    print_banner(&local_device, fp, side, &inbox);
+    let daemon_state = Arc::new(DaemonControlState {
+        local_device: local_device.clone(),
+        allow_agent,
+        services: services.clone(),
+        active_peer: RwLock::new(None),
+    });
+    let ipc_guard = start_ipc_server(Arc::clone(&daemon_state), ctl_port, default_control_path())
+        .await?;
 
-    let (session, discovery) =
-        establish_live_session(&node, &local_device, fp, &mode, &id, args).await?;
+    print_banner(&local_device, fp, side, &inbox, ipc_guard.info.port, allow_agent);
 
-    println!(
-        "[+] Linked with {} ({:?}) fp={} | RTT={:.2}ms",
-        session.remote_device().id,
-        session.remote_device().platform,
-        session.remote_fingerprint(),
-        session.rtt().as_secs_f64() * 1000.0
-    );
+    let bound_port = node.local_addr().map_err(|e| e.to_string())?.port();
+    let lan_ip = unbezel_transport::discovery::detect_local_lan_ipv4()
+        .unwrap_or(Ipv4Addr::LOCALHOST);
+    let mut discovery = DiscoveryService::new().ok();
+    if mode == "listen"
+        && let Some(ref mut d) = discovery
+        && let Err(e) = d.advertise(&local_device, fp, bound_port)
+    {
+        eprintln!("[warn] mDNS advertise failed ({e}); direct IP connect still works.");
+    }
 
-    let platform = start_native_platform().map_err(|e| e.to_string())?;
-    let mut handle = LivePeerRuntime::spawn(
-        local_device,
-        session,
-        platform,
-        RuntimeConfig::new(side, inbox),
-    )?;
-
-    println!("Live KVM + Lazy Clipboard + Spatial Shelf active. Press Ctrl+C to quit.");
     loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("\nShutting down cleanly...");
-                break;
-            }
-            Some(note) = handle.notifications.recv() => {
-                print_notification(&note);
-                if matches!(note, RuntimeNotification::Disconnected(_)) {
+        let session = if mode == "listen" {
+            println!("Listening on {lan_ip}:{bound_port} (mDNS active). Waiting for peer...");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    println!("\nShutting down cleanly...");
                     break;
+                }
+                accepted = node.accept() => {
+                    match accepted.map_err(|e| e.to_string())? {
+                        Some(s) => s,
+                        None => break,
+                    }
+                }
+            }
+        } else {
+            connect_to_peer(&node, &id, args).await?
+        };
+
+        // Drain stale idle OS events collected before peer connected.
+        while plat_rx.try_recv().is_ok() {}
+
+        println!(
+            "[+] Linked with {} ({:?}) fp={} | RTT={:.2}ms",
+            session.remote_device().id,
+            session.remote_device().platform,
+            session.remote_fingerprint(),
+            session.rtt().as_secs_f64() * 1000.0
+        );
+
+        let mut runtime_cfg = RuntimeConfig::new(side, inbox.clone());
+        runtime_cfg.allow_agent = allow_agent;
+
+        let mut handle = LivePeerRuntime::spawn_reusable(
+            local_device.clone(),
+            session,
+            services.clone(),
+            plat_rx,
+            runtime_cfg,
+        )?;
+        *daemon_state.active_peer.write().await = Some(handle.control());
+
+        println!("Live KVM + Lazy Clipboard + Spatial Shelf active. Press Ctrl+C to quit.");
+        let mut user_exit = false;
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    println!("\nShutting down cleanly...");
+                    user_exit = true;
+                    break;
+                }
+                Some(note) = handle.notifications.recv() => {
+                    print_notification(&note);
+                    if matches!(note, RuntimeNotification::Disconnected(_)) {
+                        break;
+                    }
                 }
             }
         }
+
+        *daemon_state.active_peer.write().await = None;
+        plat_rx = handle.shutdown_reusable().await?;
+
+        if user_exit || mode != "listen" || once {
+            break;
+        }
+        println!("[*] Peer disconnected; staying active and waiting for next connection...");
     }
 
-    handle.shutdown().await;
+    ipc_guard.shutdown();
     node.close("user exit");
     if let Some(d) = discovery {
         d.shutdown();
@@ -103,11 +173,33 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn connect_to_peer(
+    node: &QuicNode,
+    id: &str,
+    args: &[String],
+) -> Result<PeerSession, String> {
+    let target_arg = parse_flag(args, "--target").unwrap_or_else(|| "auto".to_owned());
+    let addr = if target_arg == "auto" {
+        discover_first(id).await?
+    } else {
+        target_arg
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("invalid target `{target_arg}`: {e}"))?
+    };
+    println!("Connecting to peer at {addr}...");
+    timeout(Duration::from_secs(5), node.connect(addr))
+        .await
+        .map_err(|_| "connect timed out after 5s".to_owned())?
+        .map_err(|e| e.to_string())
+}
+
 fn print_banner(
     local_device: &DeviceInfo,
     fp: unbezel_transport::PeerFingerprint,
     side: Edge,
     inbox: &std::path::Path,
+    ctl_port: u16,
+    allow_agent: bool,
 ) {
     let display = local_device.display;
     println!("=== unbezel M2+M3 Live Desk Space ===");
@@ -122,48 +214,11 @@ fn print_banner(
     );
     println!("  Fingerprint  : {fp}");
     println!("  Peer Side    : {side:?} | Shelf Inbox: {}", inbox.display());
+    println!(
+        "  Control IPC  : 127.0.0.1:{ctl_port} | Remote Agent: {}",
+        if allow_agent { "ENABLED (--allow-agent)" } else { "disabled" }
+    );
     println!("  Emergency Esc: Ctrl+Alt+Shift+Backspace or double-tap Esc");
-}
-
-async fn establish_live_session(
-    node: &QuicNode,
-    local_device: &DeviceInfo,
-    fp: unbezel_transport::PeerFingerprint,
-    mode: &str,
-    id: &str,
-    args: &[String],
-) -> Result<(unbezel_transport::PeerSession, Option<DiscoveryService>), String> {
-    let bound_port = node.local_addr().map_err(|e| e.to_string())?.port();
-    let lan_ip = unbezel_transport::discovery::detect_local_lan_ipv4()
-        .unwrap_or(Ipv4Addr::LOCALHOST);
-    let mut discovery = DiscoveryService::new().ok();
-
-    let session = if mode == "listen" {
-        if let Some(ref mut d) = discovery {
-            let _ = d.advertise(local_device, fp, bound_port);
-        }
-        println!("Listening on {lan_ip}:{bound_port} (mDNS active). Waiting for peer...");
-        node.accept()
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "endpoint closed before peer connected".to_owned())?
-    } else {
-        let target_arg = parse_flag(args, "--target").unwrap_or_else(|| "auto".to_owned());
-        let addr = if target_arg == "auto" {
-            discover_first(id).await?
-        } else {
-            target_arg
-                .parse::<SocketAddr>()
-                .map_err(|e| format!("invalid target `{target_arg}`: {e}"))?
-        };
-        println!("Connecting to peer at {addr}...");
-        timeout(Duration::from_secs(5), node.connect(addr))
-            .await
-            .map_err(|_| "connect timed out after 5s".to_owned())?
-            .map_err(|e| e.to_string())?
-    };
-
-    Ok((session, discovery))
 }
 
 fn print_notification(note: &RuntimeNotification) {
@@ -228,7 +283,7 @@ async fn discover_first(local_id: &str) -> Result<SocketAddr, String> {
     let found = timeout(Duration::from_secs(5), async {
         while let Some(ev) = rx.recv().await {
             if let DiscoveryEvent::PeerFound(peer) = ev
-                && let Some(&addr) = peer.addrs.first()
+                && let Some(&addr) = peer.addrs.iter().find(|a| a.is_ipv4())
             {
                 return Some(addr);
             }
@@ -246,6 +301,10 @@ fn parse_flag(args: &[String], flag: &str) -> Option<String> {
     args.windows(2)
         .find(|w| w[0] == flag)
         .map(|w| w[1].clone())
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
 }
 
 fn parse_edge(raw: &str) -> Edge {

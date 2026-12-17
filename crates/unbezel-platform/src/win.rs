@@ -23,11 +23,16 @@ use std::{
 };
 
 use unbezel_proto::{
-    ButtonState, DisplaySpec, Edge, KeyCode, KeyState, MouseButton, PayloadOffer,
+    ButtonState, CapturedScreen, DisplaySpec, Edge, KeyCode, KeyState, MouseButton, PayloadOffer,
+    ScreenCaptureRequest,
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{GetDC, GetDeviceCaps, HORZSIZE, ReleaseDC, VERTSIZE},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetDeviceCaps, HORZSIZE,
+        ReleaseDC, SRCCOPY, SelectObject, VERTSIZE,
+    },
     System::{
         DataExchange::{
             CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -41,36 +46,37 @@ use windows_sys::Win32::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-            KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-            MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+            KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+            MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+            MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
         },
         Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
         WindowsAndMessaging::{
-            CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
-            GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
-            GWL_EXSTYLE, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
-            LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW, SetCursorPos,
-            SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, SetWindowsHookExW,
-            ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-            TranslateMessage, UnhookWindowsHookEx, WHEEL_DELTA, WH_KEYBOARD_LL, WH_MOUSE_LL,
-            WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-            WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-            WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-            XBUTTON1, XBUTTON2,
+            CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
+            GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+            GetWindowTextW, GWL_EXSTYLE, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+            LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+            RegisterClassW, SetCursorPos, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos,
+            SetWindowsHookExW, ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, TranslateMessage, UnhookWindowsHookEx, WHEEL_DELTA, WH_KEYBOARD_LL,
+            WH_MOUSE_LL, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_ACCEPTFILES,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            WS_POPUP, XBUTTON1, XBUTTON2,
         },
     },
 };
 
 use crate::{
+    capture::{encode_rgba_png, resize_rgba_bilinear},
     error::PlatformError,
     keymap_win::{keycode_to_win_vk, win_vk_to_keycode},
     latency::{HookDispatcher, HookLatencySnapshot, HookLatencyTracker},
     traits::{
         ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, LocalClipboardMeta,
-        PlatformBundle, PlatformEvent,
+        PlatformBundle, PlatformEvent, ScreenCapture,
     },
 };
 
@@ -187,6 +193,7 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
         injector,
         clipboard,
         edge_catcher,
+        screen_capture: Arc::new(WinScreenCapture),
         events: rx,
     })
 }
@@ -732,6 +739,47 @@ impl InputInjector for WinInputInjector {
         Ok(())
     }
 
+    fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+        for unit in text.encode_utf16() {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+        if !inputs.is_empty() {
+            // SAFETY: Valid contiguous slice of `INPUT` structs passed to Win32 `SendInput`.
+            unsafe {
+                SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    size_of::<INPUT>() as i32,
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn release_all(&self) -> Result<(), PlatformError> {
         if let Ok(mut keys) = self.held_keys.lock() {
             for code in keys.drain(..) {
@@ -744,6 +792,25 @@ impl InputInjector for WinInputInjector {
             }
         }
         Ok(())
+    }
+
+    fn cursor_position(&self) -> (f32, f32) {
+        let mut pt = POINT { x: 0, y: 0 };
+        // SAFETY: Read-only Win32 cursor coordinate query.
+        unsafe {
+            if GetCursorPos(&raw mut pt) != 0 {
+                return (pt.x as f32, pt.y as f32);
+            }
+        }
+        (0.0, 0.0)
+    }
+
+    fn held_keys(&self) -> Vec<KeyCode> {
+        self.held_keys.lock().expect("keys lock").clone()
+    }
+
+    fn held_buttons(&self) -> Vec<MouseButton> {
+        self.held_buttons.lock().expect("buttons lock").clone()
     }
 }
 
@@ -987,5 +1054,138 @@ impl EdgeCatcher for WinEdgeCatcher {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct WinScreenCapture;
+
+impl ScreenCapture for WinScreenCapture {
+    fn capture_screen(
+        &self,
+        req: &ScreenCaptureRequest,
+    ) -> Result<CapturedScreen, PlatformError> {
+        let display = query_primary_display();
+        let (src_x, src_y, src_w, src_h) = if let Some(region) = req.region {
+            let x = region.x.min(display.pixel_width.saturating_sub(1));
+            let y = region.y.min(display.pixel_height.saturating_sub(1));
+            let w = region.width.max(1).min(display.pixel_width.saturating_sub(x).max(1));
+            let h = region.height.max(1).min(display.pixel_height.saturating_sub(y).max(1));
+            (x as i32, y as i32, w, h)
+        } else {
+            (0, 0, display.pixel_width.max(1), display.pixel_height.max(1))
+        };
+
+        let mut rgba = capture_gdi_rgba(src_x, src_y, src_w, src_h)?;
+        let (mut out_w, mut out_h) = (src_w, src_h);
+        if let Some(max_w) = req.max_width
+            && max_w > 0
+            && out_w > max_w
+        {
+            let target_h =
+                ((u64::from(out_h) * u64::from(max_w)) / u64::from(out_w.max(1))).max(1) as u32;
+            rgba = resize_rgba_bilinear(out_w, out_h, &rgba, max_w, target_h);
+            out_w = max_w;
+            out_h = target_h;
+        }
+        let bytes = encode_rgba_png(out_w, out_h, &rgba)?;
+        let scale_factor = (out_w as f32) / (src_w.max(1) as f32);
+
+        Ok(CapturedScreen {
+            request_id: req.request_id,
+            width: out_w,
+            height: out_h,
+            logical_width: src_w,
+            logical_height: src_h,
+            scale_factor,
+            mime_type: "image/png".to_owned(),
+            bytes,
+        })
+    }
+}
+
+fn capture_gdi_rgba(
+    src_x: i32,
+    src_y: i32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, PlatformError> {
+    // SAFETY: Standard Win32 GDI BitBlt + GetDIBits screen copy with deterministic cleanup.
+    unsafe {
+        let screen_dc = GetDC(ptr::null_mut());
+        if screen_dc.is_null() {
+            return Err(PlatformError::Os("GetDC(NULL) failed".to_owned()));
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            return Err(PlatformError::Os("CreateCompatibleDC failed".to_owned()));
+        }
+        let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+        if bmp.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            return Err(PlatformError::Os("CreateCompatibleBitmap failed".to_owned()));
+        }
+        let old_obj = SelectObject(mem_dc, bmp);
+        let blt_ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            screen_dc,
+            src_x,
+            src_y,
+            SRCCOPY,
+        );
+
+        let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32), // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+
+        let lines = if blt_ok != 0 {
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                height,
+                buf.as_mut_ptr().cast(),
+                &raw mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+
+        SelectObject(mem_dc, old_obj);
+        DeleteObject(bmp);
+        DeleteDC(mem_dc);
+        ReleaseDC(ptr::null_mut(), screen_dc);
+
+        if blt_ok == 0 || lines == 0 {
+            return Err(PlatformError::Os(
+                "Win32 GDI BitBlt/GetDIBits screen capture failed".to_owned(),
+            ));
+        }
+
+        // Convert BGRA (Windows DIB) -> RGBA (PNG).
+        for px in buf.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        Ok(buf)
     }
 }

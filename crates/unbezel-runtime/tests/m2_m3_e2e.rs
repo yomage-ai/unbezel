@@ -9,8 +9,9 @@ use unbezel_platform::{
     MockPlatform, PlatformEvent, mock::InjectedAction,
 };
 use unbezel_proto::{
-    DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge, KeyCode, KeyState,
-    Platform,
+    AgentAction, AgentKeyboardAction, AgentPointerAction, DeviceCapabilities, DeviceId, DeviceInfo,
+    DeviceRole, DisplaySpec, Edge, ImageFormat, KeyCode, KeyState, MouseButton, Platform,
+    ScreenCaptureRequest, ScreenRegion,
 };
 use unbezel_runtime::{
     LivePeerHandle, LivePeerRuntime, RuntimeCommand, RuntimeConfig, RuntimeNotification,
@@ -31,6 +32,10 @@ struct TwoNodeHarness {
 
 impl TwoNodeHarness {
     async fn start(test_name: &str) -> Self {
+        Self::start_with_agent(test_name, false).await
+    }
+
+    async fn start_with_agent(test_name: &str, allow_agent: bool) -> Self {
         let temp_dir = std::env::temp_dir().join(format!(
             "unbezel-test-{test_name}-{}",
             std::process::id()
@@ -89,8 +94,10 @@ impl TwoNodeHarness {
 
         let mut win_cfg = RuntimeConfig::new(Edge::Right, win_inbox);
         win_cfg.poll_local_clipboard = false;
+        win_cfg.allow_agent = allow_agent;
         let mut mac_cfg = RuntimeConfig::new(Edge::Left, mac_inbox);
         mac_cfg.poll_local_clipboard = false;
+        mac_cfg.allow_agent = allow_agent;
 
         let win_handle =
             LivePeerRuntime::spawn(win_dev, win_session, win_bundle, win_cfg).unwrap();
@@ -343,6 +350,129 @@ async fn m3_spatial_shelf_file_drop_take_blake3_and_path_traversal_guard() {
     assert_eq!(landed.len(), content.len());
     assert_eq!(blake3::hash(&landed).to_hex().to_string(), expected_hash);
     assert_eq!(h.mac_mock.shelf_badge_count(), 0);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn agent_remote_screenshot_actions_and_state_snapshot() {
+    let h = TwoNodeHarness::start_with_agent("agent_e2e", true).await;
+
+    // 1. Mac requests remote screenshot from Windows over QUIC Lane-3 Bulk with downscale.
+    let shot = h
+        .mac_handle
+        .capture_remote_screen(ScreenCaptureRequest {
+            request_id: 0,
+            region: Some(ScreenRegion {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 180,
+            }),
+            max_width: Some(160),
+            format: ImageFormat::Png,
+        })
+        .await
+        .expect("remote screenshot succeeds");
+    assert_eq!(shot.width, 160);
+    assert_eq!(shot.height, 90);
+    assert_eq!(shot.logical_width, 320);
+    assert_eq!(shot.logical_height, 180);
+    assert_eq!(shot.mime_type, "image/png");
+    assert_eq!(&shot.bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    // 2. Mac drives Windows pointer click + drag + Unicode typing + clipboard write/read.
+    let click_res = h
+        .mac_handle
+        .exec_remote_action(AgentAction::Pointer(AgentPointerAction::Click {
+            x_px: 512.0,
+            y_px: 256.0,
+            button: MouseButton::Left,
+            count: 2,
+        }))
+        .await
+        .expect("remote click");
+    assert!(click_res.ok, "click failed: {:?}", click_res.error);
+
+    let type_res = h
+        .mac_handle
+        .exec_remote_action(AgentAction::Keyboard(AgentKeyboardAction::TypeText {
+            text: "你好 unbezel!".to_owned(),
+        }))
+        .await
+        .expect("remote type");
+    assert!(type_res.ok);
+
+    let cb_write = h
+        .mac_handle
+        .exec_remote_action(AgentAction::ClipboardWrite {
+            mime_type: "text/plain".to_owned(),
+            bytes: b"cross-machine-ok".to_vec(),
+        })
+        .await
+        .expect("remote clipboard write");
+    assert!(cb_write.ok);
+
+    let cb_read = h
+        .mac_handle
+        .exec_remote_action(AgentAction::ClipboardRead {
+            mime_type: "text/plain".to_owned(),
+        })
+        .await
+        .expect("remote clipboard read");
+    assert!(cb_read.ok);
+    assert_eq!(
+        cb_read.clipboard_bytes.as_deref(),
+        Some(b"cross-machine-ok".as_slice())
+    );
+
+    // 3. Mac inspects Windows live state snapshot for deterministic assertions.
+    let state = h.mac_handle.remote_state().await.expect("remote state");
+    assert_eq!(state.device.id.as_str(), "win");
+    assert!(state.agent_enabled);
+    assert_eq!((state.cursor_x_px, state.cursor_y_px), (512.0, 256.0));
+    assert!(state.held_keys.is_empty());
+    assert!(state.held_buttons.is_empty());
+
+    let actions = h.win_mock.injected_actions();
+    assert!(actions.contains(&InjectedAction::WarpAbsolute(512.0, 256.0)));
+    assert!(actions.contains(&InjectedAction::TypeText("你好 unbezel!".to_owned())));
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn agent_remote_control_denied_unless_explicitly_enabled() {
+    let h = TwoNodeHarness::start_with_agent("agent_denied", false).await;
+
+    let cap_err = h
+        .mac_handle
+        .capture_remote_screen(ScreenCaptureRequest {
+            request_id: 0,
+            region: None,
+            max_width: Some(160),
+            format: ImageFormat::Png,
+        })
+        .await
+        .expect_err("capture must be denied when allow_agent is false");
+    assert!(cap_err.contains("--allow-agent"));
+
+    let act_res = h
+        .mac_handle
+        .exec_remote_action(AgentAction::Keyboard(AgentKeyboardAction::TypeText {
+            text: "blocked".to_owned(),
+        }))
+        .await
+        .expect("action response arrives");
+    assert!(!act_res.ok);
+    assert!(
+        act_res
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("--allow-agent")
+    );
+    assert!(h.win_mock.injected_actions().is_empty());
 
     h.cleanup().await;
 }

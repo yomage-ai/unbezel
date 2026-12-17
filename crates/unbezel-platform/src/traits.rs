@@ -3,7 +3,10 @@ use std::{
     sync::{Arc, mpsc::Receiver},
 };
 
-use unbezel_proto::{ButtonState, Edge, KeyCode, KeyState, MouseButton, PayloadOffer};
+use unbezel_proto::{
+    ButtonState, CapturedScreen, Edge, KeyCode, KeyState, MouseButton, PayloadOffer,
+    ScreenCaptureRequest,
+};
 
 use crate::{error::PlatformError, latency::HookLatencySnapshot};
 
@@ -73,8 +76,24 @@ pub trait InputInjector: Send + Sync + std::fmt::Debug {
     fn scroll(&self, dx: f32, dy: f32) -> Result<(), PlatformError>;
     fn key(&self, code: KeyCode, state: KeyState) -> Result<(), PlatformError>;
     fn mouse_button(&self, button: MouseButton, state: ButtonState) -> Result<(), PlatformError>;
+    /// Injects Unicode text directly into the focused control on the receiving OS.
+    fn type_text(&self, text: &str) -> Result<(), PlatformError>;
     /// Releases all synthetic keys and buttons tracked as currently held on this receiver.
     fn release_all(&self) -> Result<(), PlatformError>;
+    /// Returns the last known or OS-reported logical cursor coordinates `(x_px, y_px)`.
+    fn cursor_position(&self) -> (f32, f32);
+    /// Returns keys currently held via synthetic injection.
+    fn held_keys(&self) -> Vec<KeyCode>;
+    /// Returns mouse buttons currently held via synthetic injection.
+    fn held_buttons(&self) -> Vec<MouseButton>;
+}
+
+/// Captures the local primary display (or a logical pixel region) for AI observation and verification.
+pub trait ScreenCapture: Send + Sync + std::fmt::Debug {
+    fn capture_screen(
+        &self,
+        req: &ScreenCaptureRequest,
+    ) -> Result<CapturedScreen, PlatformError>;
 }
 
 /// Lazy universal clipboard backend (metadata inspection + on-demand byte read/write).
@@ -100,6 +119,7 @@ pub struct PlatformBundle {
     pub injector: Arc<dyn InputInjector>,
     pub clipboard: Arc<dyn ClipboardBackend>,
     pub edge_catcher: Arc<dyn EdgeCatcher>,
+    pub screen_capture: Arc<dyn ScreenCapture>,
     pub events: Receiver<PlatformEvent>,
 }
 
@@ -110,6 +130,7 @@ impl std::fmt::Debug for PlatformBundle {
             .field("injector", &self.injector)
             .field("clipboard", &self.clipboard)
             .field("edge_catcher", &self.edge_catcher)
+            .field("screen_capture", &self.screen_capture)
             .finish_non_exhaustive()
     }
 }

@@ -5,8 +5,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent_exec;
 pub mod session;
 
+pub use agent_exec::execute_agent_action;
 pub use session::{
-    LivePeerHandle, LivePeerRuntime, RuntimeCommand, RuntimeConfig, RuntimeNotification,
+    LiveControlClient, LivePeerHandle, LivePeerRuntime, PlatformServices, RuntimeCommand,
+    RuntimeConfig, RuntimeNotification, split_platform_bundle,
 };

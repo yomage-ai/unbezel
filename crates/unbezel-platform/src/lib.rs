@@ -2,6 +2,7 @@
 //!
 //! All OS-specific `unsafe` FFI calls are strictly confined to `win.rs` and `mac.rs`.
 
+pub mod capture;
 pub mod error;
 pub mod keymap_mac;
 pub mod keymap_win;
@@ -20,7 +21,7 @@ pub use latency::{HookDispatcher, HookLatencySnapshot, HookLatencyTracker};
 pub use mock::MockPlatform;
 pub use traits::{
     ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, LocalClipboardMeta,
-    PlatformBundle, PlatformEvent,
+    PlatformBundle, PlatformEvent, ScreenCapture,
 };
 
 use unbezel_proto::DisplaySpec;

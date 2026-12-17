@@ -1,4 +1,7 @@
+mod ctl;
+mod ipc;
 mod live;
+mod mcp;
 mod net;
 
 use std::io::{self, BufRead, Write};
@@ -19,8 +22,12 @@ fn main() {
         Some("repl") => run_repl(),
         Some("net") => net::run_net_command(&args[1..]),
         Some("run") => live::run_live_command(&args[1..]),
+        Some("ctl") => ctl::run_ctl_command(&args[1..]),
+        Some("mcp") => mcp::run_mcp_server(),
         Some(other) => {
-            eprintln!("Usage: unbezel-cli [demo|repl|net <doctor|listen|discover|connect>|run --mode <listen|connect>] (unknown: {other})");
+            eprintln!(
+                "Usage: unbezel-cli [demo|repl|net <doctor|listen|discover|connect>|run --mode <listen|connect> [--allow-agent]|ctl <peers|state|screenshot|pointer|keyboard|clipboard|focus|escape>|mcp] (unknown: {other})"
+            );
             std::process::exit(2);
         }
     }

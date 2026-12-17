@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent;
 pub mod device;
 pub mod focus;
 pub mod input;
@@ -17,6 +18,10 @@ pub mod stream;
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
+pub use agent::{
+    AgentAction, AgentActionResponse, AgentKeyboardAction, AgentPointerAction,
+    AgentStateSnapshot, CapturedScreen, ImageFormat, ScreenCaptureRequest, ScreenRegion,
+};
 pub use device::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
 pub use focus::{Edge, FocusReason, FocusState};
 pub use input::{ButtonState, ControlMessage, DatagramFrame, KeyCode, KeyState, MouseButton};

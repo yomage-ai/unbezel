@@ -9,14 +9,18 @@ use std::{
     },
 };
 
-use unbezel_proto::{ButtonState, Edge, KeyCode, KeyState, MouseButton, PayloadOffer};
+use unbezel_proto::{
+    ButtonState, CapturedScreen, Edge, KeyCode, KeyState, MouseButton, PayloadOffer,
+    ScreenCaptureRequest,
+};
 
 use crate::{
+    capture::{generate_synthetic_png, process_png_bytes},
     error::PlatformError,
     latency::{HookDispatcher, HookLatencySnapshot, HookLatencyTracker},
     traits::{
         ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, LocalClipboardMeta,
-        PlatformBundle, PlatformEvent,
+        PlatformBundle, PlatformEvent, ScreenCapture,
     },
 };
 
@@ -28,6 +32,7 @@ pub enum InjectedAction {
     Scroll(f32, f32),
     Key(KeyCode, KeyState),
     MouseButton(MouseButton, ButtonState),
+    TypeText(String),
     ReleaseAll,
 }
 
@@ -36,6 +41,7 @@ struct MockState {
     injected: Vec<InjectedAction>,
     held_keys: Vec<KeyCode>,
     held_buttons: Vec<MouseButton>,
+    cursor: (f32, f32),
     last_warp: Option<(f32, f32)>,
     clipboard_seq: u64,
     clipboard_data: HashMap<String, Vec<u8>>,
@@ -68,7 +74,8 @@ impl MockPlatform {
             capture: arc.clone(),
             injector: arc.clone(),
             clipboard: arc.clone(),
-            edge_catcher: arc,
+            edge_catcher: arc.clone(),
+            screen_capture: arc,
             events: rx,
         };
         (handle, bundle)
@@ -138,18 +145,17 @@ impl InputCapture for MockPlatform {
 
 impl InputInjector for MockPlatform {
     fn move_delta(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
-        self.state
-            .lock()
-            .expect("lock")
-            .injected
-            .push(InjectedAction::MoveDelta(dx, dy));
+        let mut guard = self.state.lock().expect("lock");
+        guard.cursor.0 += dx;
+        guard.cursor.1 += dy;
+        guard.injected.push(InjectedAction::MoveDelta(dx, dy));
         Ok(())
     }
 
     fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
-        self.state
-            .lock()
-            .expect("lock")
+        let mut guard = self.state.lock().expect("lock");
+        guard.cursor = (x_px, y_px);
+        guard
             .injected
             .push(InjectedAction::WarpAbsolute(x_px, y_px));
         Ok(())
@@ -194,13 +200,22 @@ impl InputInjector for MockPlatform {
         Ok(())
     }
 
+    fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.state
+            .lock()
+            .expect("lock")
+            .injected
+            .push(InjectedAction::TypeText(text.to_owned()));
+        Ok(())
+    }
+
     fn release_all(&self) -> Result<(), PlatformError> {
         let mut guard = self.state.lock().expect("lock");
-        let keys: Vec<KeyCode> = guard.held_keys.drain(..).collect();
+        let keys = std::mem::take(&mut guard.held_keys);
         for k in keys {
             guard.injected.push(InjectedAction::Key(k, KeyState::Up));
         }
-        let buttons: Vec<MouseButton> = guard.held_buttons.drain(..).collect();
+        let buttons = std::mem::take(&mut guard.held_buttons);
         for b in buttons {
             guard
                 .injected
@@ -208,6 +223,41 @@ impl InputInjector for MockPlatform {
         }
         guard.injected.push(InjectedAction::ReleaseAll);
         Ok(())
+    }
+
+    fn cursor_position(&self) -> (f32, f32) {
+        self.state.lock().expect("lock").cursor
+    }
+
+    fn held_keys(&self) -> Vec<KeyCode> {
+        self.state.lock().expect("lock").held_keys.clone()
+    }
+
+    fn held_buttons(&self) -> Vec<MouseButton> {
+        self.state.lock().expect("lock").held_buttons.clone()
+    }
+}
+
+impl ScreenCapture for MockPlatform {
+    fn capture_screen(
+        &self,
+        req: &ScreenCaptureRequest,
+    ) -> Result<CapturedScreen, PlatformError> {
+        let (src_w, src_h) = req
+            .region
+            .map_or((320, 180), |r| (r.width.max(1), r.height.max(1)));
+        let raw = generate_synthetic_png(src_w, src_h)?;
+        let (width, height, bytes) = process_png_bytes(&raw, req.max_width)?;
+        Ok(CapturedScreen {
+            request_id: req.request_id,
+            width,
+            height,
+            logical_width: src_w,
+            logical_height: src_h,
+            scale_factor: 1.0,
+            mime_type: "image/png".to_owned(),
+            bytes,
+        })
     }
 }
 

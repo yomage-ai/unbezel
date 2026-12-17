@@ -140,6 +140,16 @@ impl DiscoveryService {
                             .get_addresses()
                             .iter()
                             .copied()
+                            .filter(|ip| match ip {
+                                IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified(),
+                                // mdns-sd strips IPv6 scope_id, so link-local fe80::/10 addresses
+                                // cannot be dialed via SocketAddr without an interface index.
+                                IpAddr::V6(v6) => {
+                                    !v6.is_loopback()
+                                        && !v6.is_unspecified()
+                                        && (v6.segments()[0] & 0xffc0) != 0xfe80
+                                }
+                            })
                             .map(|ip| SocketAddr::new(ip, port))
                             .collect();
                         // Prefer IPv4 LAN addresses first for predictable Win <-> Mac connectivity.

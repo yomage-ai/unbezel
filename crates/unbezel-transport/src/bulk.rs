@@ -9,7 +9,7 @@ use std::{
 use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use unbezel_proto::{PayloadId, decode_frame, encode_frame};
+use unbezel_proto::{CapturedScreen, PayloadId, decode_frame, encode_frame};
 
 use crate::error::TransportError;
 
@@ -36,6 +36,15 @@ pub enum BulkPayloadKind {
         payload_id: PayloadId,
         relative_path: String,
     },
+    Screenshot {
+        request_id: u64,
+        width: u32,
+        height: u32,
+        logical_width: u32,
+        logical_height: u32,
+        scale_factor_bits: u32,
+        mime_type: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +68,18 @@ pub enum ReceivedBulkPayload {
         relative_path: String,
         saved_path: PathBuf,
         bytes_transferred: u64,
+        blake3_hex: String,
+        elapsed: Duration,
+    },
+    Screenshot {
+        request_id: u64,
+        width: u32,
+        height: u32,
+        logical_width: u32,
+        logical_height: u32,
+        scale_factor_bits: u32,
+        mime_type: String,
+        bytes: Vec<u8>,
         blake3_hex: String,
         elapsed: Duration,
     },
@@ -111,6 +132,46 @@ pub async fn write_clipboard_bulk(
 
     Ok(SentBulkSummary {
         bytes_transferred: bytes.len() as u64,
+        blake3_hex: hash.to_hex().to_string(),
+        elapsed: started.elapsed(),
+    })
+}
+
+/// Streams a captured screenshot over a low-priority QUIC stream with trailing BLAKE3 trailer.
+pub async fn write_screenshot_bulk(
+    send: &mut SendStream,
+    capture: &CapturedScreen,
+) -> Result<SentBulkSummary, TransportError> {
+    let started = Instant::now();
+    write_typed_header(
+        send,
+        &BulkPayloadHeader {
+            kind: BulkPayloadKind::Screenshot {
+                request_id: capture.request_id,
+                width: capture.width,
+                height: capture.height,
+                logical_width: capture.logical_width,
+                logical_height: capture.logical_height,
+                scale_factor_bits: capture.scale_factor.to_bits(),
+                mime_type: capture.mime_type.clone(),
+            },
+            total_bytes: capture.bytes.len() as u64,
+        },
+    )
+    .await?;
+
+    let mut hasher = blake3::Hasher::new();
+    for chunk in capture.bytes.chunks(BULK_CHUNK_BYTES) {
+        hasher.update(chunk);
+        send.write_all(chunk).await?;
+    }
+    let hash = hasher.finalize();
+    send.write_all(hash.as_bytes()).await?;
+    send.finish()
+        .map_err(|e| TransportError::Handshake(e.to_string()))?;
+
+    Ok(SentBulkSummary {
+        bytes_transferred: capture.bytes.len() as u64,
         blake3_hex: hash.to_hex().to_string(),
         elapsed: started.elapsed(),
     })
@@ -174,6 +235,7 @@ pub async fn write_shelf_file_bulk(
 
 /// Receives a typed bulk stream (clipboard bytes in RAM or shelf file atomically saved into `inbox_dir`)
 /// and verifies its trailing 32-byte BLAKE3 hash before returning.
+#[allow(clippy::too_many_lines)]
 pub async fn read_typed_bulk(
     recv: &mut RecvStream,
     inbox_dir: &Path,
@@ -265,6 +327,38 @@ pub async fn read_typed_bulk(
                 elapsed: started.elapsed(),
             })
         }
+        BulkPayloadKind::Screenshot {
+            request_id,
+            width,
+            height,
+            logical_width,
+            logical_height,
+            scale_factor_bits,
+            mime_type,
+        } => {
+            if header.total_bytes > MAX_CLIPBOARD_BULK_BYTES {
+                return Err(TransportError::Handshake(format!(
+                    "screenshot bulk payload {} exceeds {} byte cap",
+                    header.total_bytes, MAX_CLIPBOARD_BULK_BYTES
+                )));
+            }
+            let mut data = vec![0u8; header.total_bytes as usize];
+            recv.read_exact(&mut data).await?;
+            let actual = blake3::hash(&data);
+            verify_trailing_hash(recv, &actual).await?;
+            Ok(ReceivedBulkPayload::Screenshot {
+                request_id,
+                width,
+                height,
+                logical_width,
+                logical_height,
+                scale_factor_bits,
+                mime_type,
+                bytes: data,
+                blake3_hex: actual.to_hex().to_string(),
+                elapsed: started.elapsed(),
+            })
+        }
     }
 }
 
@@ -328,6 +422,12 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf, TransportError> {
         ));
     }
     let normalized = raw.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(TransportError::Handshake(format!(
+            "unsafe relative shelf path rejected: `{raw}`"
+        )));
+    }
     let mut clean = PathBuf::new();
     for comp in Path::new(&normalized).components() {
         match comp {

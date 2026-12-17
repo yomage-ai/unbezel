@@ -1,4 +1,4 @@
-//! Native macOS (CoreGraphics / CoreFoundation / ApplicationServices) platform backend.
+//! Native macOS (`CoreGraphics` / `CoreFoundation` / `ApplicationServices`) platform backend.
 //!
 //! Uses direct C ABI system framework bindings for zero-macro compilation reliability:
 //! - `CGDisplayScreenSize` + `CGDisplayPixelsWide/High` for physical millimeter EDID dimensions
@@ -22,16 +22,18 @@ use std::{
 };
 
 use unbezel_proto::{
-    ButtonState, DisplaySpec, Edge, KeyCode, KeyState, MouseButton, PayloadOffer,
+    ButtonState, CapturedScreen, DisplaySpec, Edge, KeyCode, KeyState, MouseButton, PayloadOffer,
+    ScreenCaptureRequest,
 };
 
 use crate::{
+    capture::process_png_bytes,
     error::PlatformError,
     keymap_mac::{keycode_to_mac_cgkeycode, mac_cgkeycode_to_keycode},
     latency::{HookDispatcher, HookLatencySnapshot, HookLatencyTracker},
     traits::{
         ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, LocalClipboardMeta,
-        PlatformBundle, PlatformEvent,
+        PlatformBundle, PlatformEvent, ScreenCapture,
     },
 };
 
@@ -78,13 +80,24 @@ const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
 const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
 const K_CG_EVENT_KEY_DOWN: u32 = 10;
 const K_CG_EVENT_KEY_UP: u32 = 11;
+const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
 const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
+const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1: u32 = 11;
 const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2: u32 = 12;
+const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+const UNBEZEL_EVENT_TAG: i64 = 0x554E_425A;
+
+const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -104,7 +117,10 @@ unsafe extern "C" {
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventGetFlags(event: CGEventRef) -> u64;
+    fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventCreateMouseEvent(
         source: *mut c_void,
         mouse_type: u32,
@@ -116,6 +132,11 @@ unsafe extern "C" {
         virtual_key: u16,
         key_down: bool,
     ) -> CGEventRef;
+    fn CGEventKeyboardSetUnicodeString(
+        event: CGEventRef,
+        string_length: usize,
+        unicode_string: *const u16,
+    );
     fn CGEventCreateScrollWheelEvent(
         source: *mut c_void,
         units: u32,
@@ -146,10 +167,12 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
 }
 
+#[derive(Debug)]
 struct MacHookGlobals {
     dispatcher: HookDispatcher,
     origin: Instant,
     locked: AtomicBool,
+    last_flags: AtomicU64,
 }
 
 static MAC_GLOBALS: OnceLock<Arc<MacHookGlobals>> = OnceLock::new();
@@ -192,6 +215,7 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
         dispatcher,
         origin: Instant::now(),
         locked: AtomicBool::new(false),
+        last_flags: AtomicU64::new(0),
     });
 
     if MAC_GLOBALS.set(Arc::clone(&globals)).is_err() {
@@ -203,7 +227,7 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize, String>>(1);
     std::thread::Builder::new()
         .name("unbezel-mac-tap".to_owned())
-        .spawn(move || run_mac_event_tap(ready_tx))
+        .spawn(move || run_mac_event_tap(&ready_tx))
         .map_err(|e| PlatformError::Os(format!("spawn mac tap thread failed: {e}")))?;
 
     let run_loop_raw = ready_rx
@@ -219,11 +243,12 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
         injector: Arc::new(MacInputInjector::new()),
         clipboard: Arc::new(MacClipboardBackend::new()),
         edge_catcher: Arc::new(MacEdgeCatcher),
+        screen_capture: Arc::new(MacScreenCapture::new()),
         events: rx,
     })
 }
 
-fn run_mac_event_tap(ready_tx: mpsc::SyncSender<Result<usize, String>>) {
+fn run_mac_event_tap(ready_tx: &mpsc::SyncSender<Result<usize, String>>) {
     let mask: u64 = (1 << K_CG_EVENT_MOUSE_MOVED)
         | (1 << K_CG_EVENT_LEFT_MOUSE_DOWN)
         | (1 << K_CG_EVENT_LEFT_MOUSE_UP)
@@ -231,8 +256,12 @@ fn run_mac_event_tap(ready_tx: mpsc::SyncSender<Result<usize, String>>) {
         | (1 << K_CG_EVENT_RIGHT_MOUSE_UP)
         | (1 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
         | (1 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
+        | (1 << K_CG_EVENT_OTHER_MOUSE_DOWN)
+        | (1 << K_CG_EVENT_OTHER_MOUSE_UP)
+        | (1 << K_CG_EVENT_OTHER_MOUSE_DRAGGED)
         | (1 << K_CG_EVENT_KEY_DOWN)
         | (1 << K_CG_EVENT_KEY_UP)
+        | (1 << K_CG_EVENT_FLAGS_CHANGED)
         | (1 << K_CG_EVENT_SCROLL_WHEEL);
 
     // SAFETY: Installs a CoreGraphics session event tap on this thread's CFRunLoop.
@@ -260,6 +289,7 @@ fn run_mac_event_tap(ready_tx: mpsc::SyncSender<Result<usize, String>>) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe extern "C" fn mac_event_tap_callback(
     _proxy: CGEventTapProxy,
     event_type: u32,
@@ -271,10 +301,14 @@ unsafe extern "C" fn mac_event_tap_callback(
         let locked = g.locked.load(Ordering::Acquire);
         // SAFETY: `event` is a valid CoreGraphics event pointer during the callback.
         unsafe {
+            if CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) == UNBEZEL_EVENT_TAG {
+                return event;
+            }
             match event_type {
                 K_CG_EVENT_MOUSE_MOVED
                 | K_CG_EVENT_LEFT_MOUSE_DRAGGED
-                | K_CG_EVENT_RIGHT_MOUSE_DRAGGED => {
+                | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
+                | K_CG_EVENT_OTHER_MOUSE_DRAGGED => {
                     let dx = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as f32;
                     let dy = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as f32;
                     if locked {
@@ -322,6 +356,20 @@ unsafe extern "C" fn mac_event_tap_callback(
                         return ptr::null_mut();
                     }
                 }
+                K_CG_EVENT_OTHER_MOUSE_DOWN | K_CG_EVENT_OTHER_MOUSE_UP => {
+                    let state = if event_type == K_CG_EVENT_OTHER_MOUSE_DOWN {
+                        ButtonState::Down
+                    } else {
+                        ButtonState::Up
+                    };
+                    g.dispatcher.dispatch(PlatformEvent::MouseButton {
+                        button: MouseButton::Middle,
+                        state,
+                    });
+                    if locked {
+                        return ptr::null_mut();
+                    }
+                }
                 K_CG_EVENT_KEY_DOWN | K_CG_EVENT_KEY_UP => {
                     let kc = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
                     let code = mac_cgkeycode_to_keycode(kc);
@@ -332,6 +380,33 @@ unsafe extern "C" fn mac_event_tap_callback(
                     };
                     g.dispatcher
                         .dispatch(PlatformEvent::Key { code, state, now_ms });
+                    if locked {
+                        return ptr::null_mut();
+                    }
+                }
+                K_CG_EVENT_FLAGS_CHANGED => {
+                    let flags = CGEventGetFlags(event);
+                    let prev = g.last_flags.swap(flags, Ordering::AcqRel);
+                    let diff = flags ^ prev;
+                    for (mask, code) in [
+                        (K_CG_EVENT_FLAG_MASK_SHIFT, KeyCode::ShiftLeft),
+                        (K_CG_EVENT_FLAG_MASK_CONTROL, KeyCode::ControlLeft),
+                        (K_CG_EVENT_FLAG_MASK_ALTERNATE, KeyCode::AltLeft),
+                        (K_CG_EVENT_FLAG_MASK_COMMAND, KeyCode::MetaLeft),
+                    ] {
+                        if diff & mask != 0 {
+                            let state = if flags & mask != 0 {
+                                KeyState::Down
+                            } else {
+                                KeyState::Up
+                            };
+                            g.dispatcher.dispatch(PlatformEvent::Key {
+                                code,
+                                state,
+                                now_ms,
+                            });
+                        }
+                    }
                     if locked {
                         return ptr::null_mut();
                     }
@@ -420,17 +495,48 @@ impl MacInputInjector {
         }
     }
 
-    fn post_key_raw(code: KeyCode, state: KeyState) {
+    fn modifier_flags(held_keys: &[KeyCode]) -> u64 {
+        let mut flags = 0u64;
+        for &k in held_keys {
+            match k {
+                KeyCode::ShiftLeft | KeyCode::ShiftRight => flags |= K_CG_EVENT_FLAG_MASK_SHIFT,
+                KeyCode::ControlLeft | KeyCode::ControlRight => {
+                    flags |= K_CG_EVENT_FLAG_MASK_CONTROL;
+                }
+                KeyCode::AltLeft | KeyCode::AltRight => flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE,
+                KeyCode::MetaLeft | KeyCode::MetaRight => flags |= K_CG_EVENT_FLAG_MASK_COMMAND,
+                _ => {}
+            }
+        }
+        flags
+    }
+
+    fn post_key_raw(code: KeyCode, state: KeyState, flags: u64) {
         let Some(kc) = keycode_to_mac_cgkeycode(code) else {
             return;
         };
-        // SAFETY: Allocates, posts, and releases a single CoreGraphics keyboard event.
+        // SAFETY: Allocates, tags, posts, and releases a single CoreGraphics keyboard event.
         unsafe {
             let ev = CGEventCreateKeyboardEvent(ptr::null_mut(), kc, state == KeyState::Down);
             if !ev.is_null() {
+                CGEventSetFlags(ev, flags);
+                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                 CFRelease(ev);
             }
+        }
+    }
+
+    fn move_event_type_and_button(&self) -> (u32, u32) {
+        let guard = self.held_buttons.lock().expect("buttons lock");
+        if guard.contains(&MouseButton::Left) {
+            (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0)
+        } else if guard.contains(&MouseButton::Right) {
+            (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1)
+        } else if guard.contains(&MouseButton::Middle) {
+            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 2)
+        } else {
+            (K_CG_EVENT_MOUSE_MOVED, 0)
         }
     }
 }
@@ -443,15 +549,14 @@ impl InputInjector for MacInputInjector {
             guard.1 = (guard.1 + f64::from(dy)).max(0.0);
             *guard
         };
-        // SAFETY: Posts synthetic mouse moved event and releases CF object.
+        let (ev_type, btn_num) = self.move_event_type_and_button();
+        let flags = Self::modifier_flags(&self.held_keys.lock().expect("keys lock"));
+        // SAFETY: Posts synthetic mouse move/drag event and releases CF object.
         unsafe {
-            let ev = CGEventCreateMouseEvent(
-                ptr::null_mut(),
-                K_CG_EVENT_MOUSE_MOVED,
-                CGPoint { x: nx, y: ny },
-                0,
-            );
+            let ev = CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x: nx, y: ny }, btn_num);
             if !ev.is_null() {
+                CGEventSetFlags(ev, flags);
+                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                 CFRelease(ev);
             }
@@ -460,20 +565,30 @@ impl InputInjector for MacInputInjector {
     }
 
     fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
+        let (nx, ny) = (f64::from(x_px).max(0.0), f64::from(y_px).max(0.0));
         if let Ok(mut guard) = self.cursor.lock() {
-            *guard = (f64::from(x_px), f64::from(y_px));
+            *guard = (nx, ny);
         }
-        // SAFETY: Warps cursor cleanly to absolute coordinate.
+        let (ev_type, btn_num) = self.move_event_type_and_button();
+        let flags = Self::modifier_flags(&self.held_keys.lock().expect("keys lock"));
+        // SAFETY: Warps cursor and posts synthetic mouse move/drag event for UI hover/drag fidelity.
         unsafe {
-            CGWarpMouseCursorPosition(CGPoint {
-                x: f64::from(x_px),
-                y: f64::from(y_px),
-            });
+            if ev_type == K_CG_EVENT_MOUSE_MOVED {
+                CGWarpMouseCursorPosition(CGPoint { x: nx, y: ny });
+            }
+            let ev = CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x: nx, y: ny }, btn_num);
+            if !ev.is_null() {
+                CGEventSetFlags(ev, flags);
+                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
+            }
         }
         Ok(())
     }
 
     fn scroll(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
+        let flags = Self::modifier_flags(&self.held_keys.lock().expect("keys lock"));
         // SAFETY: Posts synthetic 2-axis CoreGraphics scroll event and releases CF object.
         unsafe {
             let ev = CGEventCreateScrollWheelEvent(
@@ -484,6 +599,8 @@ impl InputInjector for MacInputInjector {
                 dx.round() as i32,
             );
             if !ev.is_null() {
+                CGEventSetFlags(ev, flags);
+                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                 CFRelease(ev);
             }
@@ -492,7 +609,8 @@ impl InputInjector for MacInputInjector {
     }
 
     fn key(&self, code: KeyCode, state: KeyState) -> Result<(), PlatformError> {
-        if let Ok(mut guard) = self.held_keys.lock() {
+        let flags = {
+            let mut guard = self.held_keys.lock().expect("keys lock");
             match state {
                 KeyState::Down => {
                     if !guard.contains(&code) {
@@ -501,8 +619,9 @@ impl InputInjector for MacInputInjector {
                 }
                 KeyState::Up => guard.retain(|k| *k != code),
             }
-        }
-        Self::post_key_raw(code, state);
+            Self::modifier_flags(&guard)
+        };
+        Self::post_key_raw(code, state, flags);
         Ok(())
     }
 
@@ -523,14 +642,43 @@ impl InputInjector for MacInputInjector {
             (MouseButton::Left, ButtonState::Up) => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
             (MouseButton::Right, ButtonState::Down) => (K_CG_EVENT_RIGHT_MOUSE_DOWN, 1),
             (MouseButton::Right, ButtonState::Up) => (K_CG_EVENT_RIGHT_MOUSE_UP, 1),
+            (MouseButton::Middle, ButtonState::Down) => (K_CG_EVENT_OTHER_MOUSE_DOWN, 2),
+            (MouseButton::Middle, ButtonState::Up) => (K_CG_EVENT_OTHER_MOUSE_UP, 2),
             _ => return Ok(()),
         };
+        let flags = Self::modifier_flags(&self.held_keys.lock().expect("keys lock"));
         // SAFETY: Posts synthetic mouse button event and releases CF object.
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x, y }, btn_num);
             if !ev.is_null() {
+                CGEventSetFlags(ev, flags);
+                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                 CFRelease(ev);
+            }
+        }
+        Ok(())
+    }
+
+    fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        for chunk in utf16.chunks(16) {
+            // SAFETY: Allocates, attaches UTF-16 slice, tags, posts, and releases synthetic key pair.
+            unsafe {
+                let down = CGEventCreateKeyboardEvent(ptr::null_mut(), 0, true);
+                if !down.is_null() {
+                    CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                    CGEventSetIntegerValueField(down, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
+                    CGEventPost(K_CG_HID_EVENT_TAP, down);
+                    CFRelease(down);
+                }
+                let up = CGEventCreateKeyboardEvent(ptr::null_mut(), 0, false);
+                if !up.is_null() {
+                    CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                    CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
+                    CGEventPost(K_CG_HID_EVENT_TAP, up);
+                    CFRelease(up);
+                }
             }
         }
         Ok(())
@@ -539,7 +687,7 @@ impl InputInjector for MacInputInjector {
     fn release_all(&self) -> Result<(), PlatformError> {
         if let Ok(mut keys) = self.held_keys.lock() {
             for code in keys.drain(..) {
-                Self::post_key_raw(code, KeyState::Up);
+                Self::post_key_raw(code, KeyState::Up, 0);
             }
         }
         if let Ok(mut buttons) = self.held_buttons.lock() {
@@ -548,6 +696,19 @@ impl InputInjector for MacInputInjector {
             }
         }
         Ok(())
+    }
+
+    fn cursor_position(&self) -> (f32, f32) {
+        let (x, y) = *self.cursor.lock().expect("cursor lock");
+        (x as f32, y as f32)
+    }
+
+    fn held_keys(&self) -> Vec<KeyCode> {
+        self.held_keys.lock().expect("keys lock").clone()
+    }
+
+    fn held_buttons(&self) -> Vec<MouseButton> {
+        self.held_buttons.lock().expect("buttons lock").clone()
     }
 }
 
@@ -654,5 +815,74 @@ impl EdgeCatcher for MacEdgeCatcher {
         _shelf_item_count: usize,
     ) -> Result<(), PlatformError> {
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct MacScreenCapture {
+    seq: AtomicU64,
+}
+
+impl MacScreenCapture {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+        }
+    }
+}
+
+impl ScreenCapture for MacScreenCapture {
+    fn capture_screen(
+        &self,
+        req: &ScreenCaptureRequest,
+    ) -> Result<CapturedScreen, PlatformError> {
+        let display = query_primary_display();
+        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "unbezel-capture-{}-{id}.png",
+            std::process::id()
+        ));
+
+        let mut cmd = Command::new("/usr/sbin/screencapture");
+        cmd.arg("-x").arg("-t").arg("png");
+        if let Some(region) = req.region {
+            cmd.arg("-R").arg(format!(
+                "{},{},{},{}",
+                region.x, region.y, region.width, region.height
+            ));
+        }
+        cmd.arg(&tmp_path);
+
+        let status = cmd
+            .status()
+            .map_err(|e| PlatformError::Os(format!("screencapture spawn failed: {e}")))?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PlatformError::PermissionDenied(
+                "macOS screencapture failed (grant Screen Recording permission in System Settings -> Privacy & Security -> Screen & System Audio Recording)".to_owned(),
+            ));
+        }
+
+        let raw = std::fs::read(&tmp_path)
+            .map_err(|e| PlatformError::Os(format!("read captured png failed: {e}")))?;
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let (width, height, bytes) = process_png_bytes(&raw, req.max_width)?;
+        let (logical_width, logical_height) = req.region.map_or(
+            (display.pixel_width, display.pixel_height),
+            |r| (r.width.max(1), r.height.max(1)),
+        );
+        let scale_factor = (width as f32) / (logical_width.max(1) as f32);
+
+        Ok(CapturedScreen {
+            request_id: req.request_id,
+            width,
+            height,
+            logical_width,
+            logical_height,
+            scale_factor,
+            mime_type: "image/png".to_owned(),
+            bytes,
+        })
     }
 }

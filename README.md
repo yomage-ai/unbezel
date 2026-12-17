@@ -55,3 +55,27 @@ cargo run -p unbezel-cli -- demo
 # 启动交互式状态机沙盒
 cargo run -p unbezel-cli -- repl
 ```
+
+## AI 跨机器操控、截屏与双端全自动联调（`--allow-agent` + `ctl` + `mcp`）
+
+两端启动时显式开启 `--allow-agent`（默认关闭；物理按 `Esc` 可随时强行接管并释放所有合成按键）：
+
+```powershell
+# 1) Windows 端常驻监听（对端断开后自动继续等待，不退出）
+.\target\release\unbezel-cli.exe run --mode listen --id win --side right --allow-agent
+```
+
+```bash
+# 2) macOS 端连接（需授权 辅助功能 + 屏幕录制）
+./dist/unbezel-0.1.0-macos-arm64/unbezel-cli run --mode connect --target auto --id mac --side left --allow-agent
+
+# 3) 通过本地控制 CLI 跨机器截屏、操控键鼠、查询状态快照
+./dist/unbezel-0.1.0-macos-arm64/unbezel-cli ctl peers
+./dist/unbezel-0.1.0-macos-arm64/unbezel-cli ctl state --target peer
+./dist/unbezel-0.1.0-macos-arm64/unbezel-cli ctl screenshot --target peer --max-width 1280 --out /tmp/win.png
+./dist/unbezel-0.1.0-macos-arm64/unbezel-cli ctl pointer --target peer --action click --x 640 --y 360
+./dist/unbezel-0.1.0-macos-arm64/unbezel-cli ctl keyboard --target peer --action type --text "hello from mac"
+
+# 4) 以标准 MCP Server (stdio) 暴露给 AI（提供 unbezel_peers / unbezel_state / unbezel_screenshot / unbezel_pointer / unbezel_keyboard / unbezel_clipboard / unbezel_focus）
+./dist/unbezel-0.1.0-macos-arm64/unbezel-cli mcp
+```

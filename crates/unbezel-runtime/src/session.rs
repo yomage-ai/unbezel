@@ -1,12 +1,15 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::{self, MissedTickBehavior},
 };
 use unbezel_core::{
@@ -14,12 +17,63 @@ use unbezel_core::{
 };
 use unbezel_platform::{
     ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, PlatformBundle, PlatformEvent,
+    ScreenCapture,
 };
 use unbezel_proto::{
-    ControlMessage, DatagramFrame, DeviceInfo, Edge, FileEntry, FocusState, PayloadId,
-    PayloadOffer, ShelfItem,
+    AgentAction, AgentActionResponse, AgentStateSnapshot, CapturedScreen, ControlMessage,
+    DatagramFrame, DeviceInfo, Edge, FileEntry, FocusState, KeyCode, KeyState, PayloadId,
+    PayloadOffer, ScreenCaptureRequest, ShelfItem,
 };
 use unbezel_transport::{PeerSession, ReceivedBulkPayload};
+
+use crate::agent_exec::execute_agent_action;
+
+/// Reusable, cloneable handles to OS platform services (without the single-consumer event stream).
+#[derive(Debug, Clone)]
+pub struct PlatformServices {
+    pub capture: Arc<dyn InputCapture>,
+    pub injector: Arc<dyn InputInjector>,
+    pub clipboard: Arc<dyn ClipboardBackend>,
+    pub edge_catcher: Arc<dyn EdgeCatcher>,
+    pub screen_capture: Arc<dyn ScreenCapture>,
+}
+
+/// Bridges a [`PlatformBundle`] into reusable [`PlatformServices`] plus an async event stream.
+pub fn split_platform_bundle(
+    bundle: PlatformBundle,
+) -> Result<(PlatformServices, mpsc::UnboundedReceiver<PlatformEvent>), String> {
+    let PlatformBundle {
+        capture,
+        injector,
+        clipboard,
+        edge_catcher,
+        screen_capture,
+        events: std_events_rx,
+    } = bundle;
+
+    let (plat_tx, plat_rx) = mpsc::unbounded_channel();
+    std::thread::Builder::new()
+        .name("unbezel-event-bridge".to_owned())
+        .spawn(move || {
+            while let Ok(ev) = std_events_rx.recv() {
+                if plat_tx.send(ev).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| format!("spawn event bridge thread failed: {e}"))?;
+
+    Ok((
+        PlatformServices {
+            capture,
+            injector,
+            clipboard,
+            edge_catcher,
+            screen_capture,
+        },
+        plat_rx,
+    ))
+}
 
 /// Configuration for a live two-peer Desk Space runtime.
 #[derive(Debug, Clone)]
@@ -32,6 +86,8 @@ pub struct RuntimeConfig {
     pub inbox_dir: PathBuf,
     /// Whether to poll local OS clipboard changes periodically (150ms).
     pub poll_local_clipboard: bool,
+    /// Explicit opt-in allowing an authenticated peer to capture screen, inspect state, and inject agent actions.
+    pub allow_agent: bool,
     /// Heartbeat transmission interval.
     pub heartbeat_interval: Duration,
     /// Engine tuning (edge resistance, keymap, heartbeat timeout).
@@ -45,6 +101,7 @@ impl RuntimeConfig {
             alignment: Alignment::End,
             inbox_dir,
             poll_local_clipboard: true,
+            allow_agent: false,
             heartbeat_interval: Duration::from_millis(100),
             engine_config: EngineConfig::default(),
         }
@@ -52,15 +109,44 @@ impl RuntimeConfig {
 }
 
 /// External commands controlling a running [`LivePeerRuntime`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum RuntimeCommand {
     FocusPeer,
     FocusLocal,
     EmergencyEscape,
     PublishLocalClipboardNow,
-    RequestRemoteClipboardPaste { mime_type: String },
-    DropFilesToEdge { edge: Edge, paths: Vec<PathBuf> },
-    TakeShelfItem { payload_id: PayloadId },
+    RequestRemoteClipboardPaste {
+        mime_type: String,
+    },
+    DropFilesToEdge {
+        edge: Edge,
+        paths: Vec<PathBuf>,
+    },
+    TakeShelfItem {
+        payload_id: PayloadId,
+    },
+    GetLocalState {
+        reply: oneshot::Sender<AgentStateSnapshot>,
+    },
+    GetRemoteState {
+        reply: oneshot::Sender<Result<AgentStateSnapshot, String>>,
+    },
+    CaptureLocalScreen {
+        request: ScreenCaptureRequest,
+        reply: oneshot::Sender<Result<CapturedScreen, String>>,
+    },
+    CaptureRemoteScreen {
+        request: ScreenCaptureRequest,
+        reply: oneshot::Sender<Result<CapturedScreen, String>>,
+    },
+    ExecuteLocalAgentAction {
+        action: AgentAction,
+        reply: oneshot::Sender<AgentActionResponse>,
+    },
+    ExecuteRemoteAgentAction {
+        action: AgentAction,
+        reply: oneshot::Sender<Result<AgentActionResponse, String>>,
+    },
     Shutdown,
 }
 
@@ -89,24 +175,162 @@ pub enum RuntimeNotification {
     Disconnected(String),
 }
 
-/// Async handle to send commands and receive notifications from a running [`LivePeerRuntime`].
-#[derive(Debug)]
-pub struct LivePeerHandle {
+/// Cloneable async control client for driving a running [`LivePeerRuntime`] from CLI/IPC/MCP.
+#[derive(Debug, Clone)]
+pub struct LiveControlClient {
     cmd_tx: mpsc::UnboundedSender<RuntimeCommand>,
-    pub notifications: mpsc::UnboundedReceiver<RuntimeNotification>,
-    task: tokio::task::JoinHandle<()>,
+    local_device: DeviceInfo,
+    remote_device: DeviceInfo,
+    next_req_id: Arc<AtomicU64>,
 }
 
-impl LivePeerHandle {
+impl LiveControlClient {
+    pub fn local_device(&self) -> &DeviceInfo {
+        &self.local_device
+    }
+
+    pub fn remote_device(&self) -> &DeviceInfo {
+        &self.remote_device
+    }
+
     pub fn send(&self, cmd: RuntimeCommand) -> Result<(), String> {
         self.cmd_tx
             .send(cmd)
             .map_err(|_| "runtime already shut down".to_owned())
     }
 
+    fn alloc_req_id(&self) -> u64 {
+        self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub async fn local_state(&self) -> Result<AgentStateSnapshot, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(RuntimeCommand::GetLocalState { reply: tx })?;
+        rx.await.map_err(|_| "runtime closed before state reply".to_owned())
+    }
+
+    pub async fn remote_state(&self) -> Result<AgentStateSnapshot, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(RuntimeCommand::GetRemoteState { reply: tx })?;
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| "remote state request timed out after 10s".to_owned())?
+            .map_err(|_| "runtime closed before remote state reply".to_owned())?
+    }
+
+    pub async fn capture_local_screen(
+        &self,
+        mut request: ScreenCaptureRequest,
+    ) -> Result<CapturedScreen, String> {
+        if request.request_id == 0 {
+            request.request_id = self.alloc_req_id();
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(RuntimeCommand::CaptureLocalScreen { request, reply: tx })?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| "local screenshot timed out after 15s".to_owned())?
+            .map_err(|_| "runtime closed before screenshot reply".to_owned())?
+    }
+
+    pub async fn capture_remote_screen(
+        &self,
+        mut request: ScreenCaptureRequest,
+    ) -> Result<CapturedScreen, String> {
+        if request.request_id == 0 {
+            request.request_id = self.alloc_req_id();
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(RuntimeCommand::CaptureRemoteScreen { request, reply: tx })?;
+        tokio::time::timeout(Duration::from_secs(20), rx)
+            .await
+            .map_err(|_| "remote screenshot timed out after 20s".to_owned())?
+            .map_err(|_| "runtime closed before remote screenshot reply".to_owned())?
+    }
+
+    pub async fn exec_local_action(&self, action: AgentAction) -> Result<AgentActionResponse, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(RuntimeCommand::ExecuteLocalAgentAction { action, reply: tx })?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| "local agent action timed out after 15s".to_owned())?
+            .map_err(|_| "runtime closed before action reply".to_owned())
+    }
+
+    pub async fn exec_remote_action(
+        &self,
+        action: AgentAction,
+    ) -> Result<AgentActionResponse, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(RuntimeCommand::ExecuteRemoteAgentAction { action, reply: tx })?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| "remote agent action timed out after 15s".to_owned())?
+            .map_err(|_| "runtime closed before remote action reply".to_owned())?
+    }
+}
+
+/// Async handle to send commands and receive notifications from a running [`LivePeerRuntime`].
+#[derive(Debug)]
+pub struct LivePeerHandle {
+    control: LiveControlClient,
+    pub notifications: mpsc::UnboundedReceiver<RuntimeNotification>,
+    task: tokio::task::JoinHandle<mpsc::UnboundedReceiver<PlatformEvent>>,
+}
+
+impl LivePeerHandle {
+    pub fn send(&self, cmd: RuntimeCommand) -> Result<(), String> {
+        self.control.send(cmd)
+    }
+
+    pub fn control(&self) -> LiveControlClient {
+        self.control.clone()
+    }
+
+    pub async fn local_state(&self) -> Result<AgentStateSnapshot, String> {
+        self.control.local_state().await
+    }
+
+    pub async fn remote_state(&self) -> Result<AgentStateSnapshot, String> {
+        self.control.remote_state().await
+    }
+
+    pub async fn capture_local_screen(
+        &self,
+        request: ScreenCaptureRequest,
+    ) -> Result<CapturedScreen, String> {
+        self.control.capture_local_screen(request).await
+    }
+
+    pub async fn capture_remote_screen(
+        &self,
+        request: ScreenCaptureRequest,
+    ) -> Result<CapturedScreen, String> {
+        self.control.capture_remote_screen(request).await
+    }
+
+    pub async fn exec_local_action(&self, action: AgentAction) -> Result<AgentActionResponse, String> {
+        self.control.exec_local_action(action).await
+    }
+
+    pub async fn exec_remote_action(
+        &self,
+        action: AgentAction,
+    ) -> Result<AgentActionResponse, String> {
+        self.control.exec_remote_action(action).await
+    }
+
     pub async fn shutdown(self) {
-        let _ = self.cmd_tx.send(RuntimeCommand::Shutdown);
+        let _ = self.control.send(RuntimeCommand::Shutdown);
         let _ = self.task.await;
+    }
+
+    /// Shuts down the session cleanly and returns the reusable OS event stream for subsequent sessions.
+    pub async fn shutdown_reusable(self) -> Result<mpsc::UnboundedReceiver<PlatformEvent>, String> {
+        let _ = self.control.send(RuntimeCommand::Shutdown);
+        self.task
+            .await
+            .map_err(|e| format!("runtime task join error: {e}"))
     }
 }
 
@@ -121,11 +345,19 @@ pub struct LivePeerRuntime {
     injector: Arc<dyn InputInjector>,
     clipboard: Arc<dyn ClipboardBackend>,
     edge_catcher: Arc<dyn EdgeCatcher>,
+    screen_capture: Arc<dyn ScreenCapture>,
     config: RuntimeConfig,
     origin: Instant,
     datagram_seq: u32,
     last_clipboard_seq: u64,
+    last_clipboard_offer: Option<PayloadOffer>,
+    shelf_count: usize,
     staged_files: HashMap<PayloadId, Vec<(String, PathBuf)>>,
+    next_remote_req_id: u64,
+    pending_captures: HashMap<u64, oneshot::Sender<Result<CapturedScreen, String>>>,
+    pending_actions: HashMap<u64, oneshot::Sender<Result<AgentActionResponse, String>>>,
+    pending_states: HashMap<u64, oneshot::Sender<Result<AgentStateSnapshot, String>>>,
+    agent_lease_until: Option<Instant>,
     notify_tx: mpsc::UnboundedSender<RuntimeNotification>,
 }
 
@@ -145,6 +377,19 @@ impl LivePeerRuntime {
         local_device: DeviceInfo,
         session: PeerSession,
         platform: PlatformBundle,
+        config: RuntimeConfig,
+    ) -> Result<LivePeerHandle, String> {
+        let (services, plat_rx) = split_platform_bundle(platform)?;
+        Self::spawn_reusable(local_device, session, services, plat_rx, config)
+    }
+
+    /// Spawns a live peer runtime using pre-initialized [`PlatformServices`] so OS hooks can
+    /// persist across peer disconnects and reconnects.
+    pub fn spawn_reusable(
+        local_device: DeviceInfo,
+        session: PeerSession,
+        services: PlatformServices,
+        plat_rx: mpsc::UnboundedReceiver<PlatformEvent>,
         config: RuntimeConfig,
     ) -> Result<LivePeerHandle, String> {
         let remote_device = session.remote_device().clone();
@@ -172,29 +417,15 @@ impl LivePeerRuntime {
             now_ms: 0,
         });
 
-        let PlatformBundle {
-            capture,
-            injector,
-            clipboard,
-            edge_catcher,
-            events: std_events_rx,
-        } = platform;
-
-        // Bridge blocking std::sync::mpsc receiver from OS hook thread to async Tokio channel.
-        let (plat_tx, plat_rx) = mpsc::unbounded_channel();
-        std::thread::Builder::new()
-            .name("unbezel-event-bridge".to_owned())
-            .spawn(move || {
-                while let Ok(ev) = std_events_rx.recv() {
-                    if plat_tx.send(ev).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| format!("spawn event bridge thread failed: {e}"))?;
-
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+
+        let control = LiveControlClient {
+            cmd_tx,
+            local_device: local_device.clone(),
+            remote_device: remote_device.clone(),
+            next_req_id: Arc::new(AtomicU64::new(0)),
+        };
 
         let runtime = Self {
             local_device,
@@ -202,22 +433,30 @@ impl LivePeerRuntime {
             engine,
             effects_buf: Vec::with_capacity(32),
             session,
-            capture,
-            injector,
-            clipboard,
-            edge_catcher,
+            capture: services.capture,
+            injector: services.injector,
+            clipboard: services.clipboard,
+            edge_catcher: services.edge_catcher,
+            screen_capture: services.screen_capture,
             config,
             origin: Instant::now(),
             datagram_seq: 0,
             last_clipboard_seq: 0,
+            last_clipboard_offer: None,
+            shelf_count: 0,
             staged_files: HashMap::new(),
+            next_remote_req_id: 0,
+            pending_captures: HashMap::new(),
+            pending_actions: HashMap::new(),
+            pending_states: HashMap::new(),
+            agent_lease_until: None,
             notify_tx,
         };
 
         let task = tokio::spawn(runtime.run_loop(plat_rx, cmd_rx));
 
         Ok(LivePeerHandle {
-            cmd_tx,
+            control,
             notifications: notify_rx,
             task,
         })
@@ -227,7 +466,7 @@ impl LivePeerRuntime {
         mut self,
         mut plat_rx: mpsc::UnboundedReceiver<PlatformEvent>,
         mut cmd_rx: mpsc::UnboundedReceiver<RuntimeCommand>,
-    ) {
+    ) -> mpsc::UnboundedReceiver<PlatformEvent> {
         let mut hb_tick = time::interval(self.config.heartbeat_interval);
         hb_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -274,8 +513,10 @@ impl LivePeerRuntime {
 
         bulk_task.abort();
         self.cleanup_on_disconnect(&disconnect_reason).await;
+        plat_rx
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_platform_event(&mut self, event: PlatformEvent) {
         match event {
             PlatformEvent::PointerMove {
@@ -321,6 +562,19 @@ impl LivePeerRuntime {
                 state,
                 now_ms,
             } => {
+                if code == KeyCode::Escape
+                    && state == KeyState::Down
+                    && self
+                        .agent_lease_until
+                        .is_some_and(|until| Instant::now() < until)
+                {
+                    self.agent_lease_until = None;
+                    let _ = self.injector.release_all();
+                    let _ = self.notify_tx.send(RuntimeNotification::Warning(
+                        "Human override (Esc): cancelled active remote agent lease and released synthetic inputs"
+                            .to_owned(),
+                    ));
+                }
                 self.dispatch_engine(EngineInput::LocalKey {
                     code,
                     state,
@@ -375,6 +629,7 @@ impl LivePeerRuntime {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_command(&mut self, cmd: RuntimeCommand) -> bool {
         let now_ms = self.now_ms();
         match cmd {
@@ -413,6 +668,70 @@ impl LivePeerRuntime {
                     .send_control(&ControlMessage::ShelfTake { payload_id, target })
                     .await;
             }
+            RuntimeCommand::GetLocalState { reply } => {
+                let _ = reply.send(self.build_local_state_snapshot());
+            }
+            RuntimeCommand::GetRemoteState { reply } => {
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                self.pending_states.insert(request_id, reply);
+                if let Err(e) = self
+                    .session
+                    .send_control(&ControlMessage::AgentStateRequest { request_id })
+                    .await
+                    && let Some(tx) = self.pending_states.remove(&request_id)
+                {
+                    let _ = tx.send(Err(format!("send state request failed: {e}")));
+                }
+            }
+            RuntimeCommand::CaptureLocalScreen { request, reply } => {
+                let capture = Arc::clone(&self.screen_capture);
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || capture.capture_screen(&request))
+                        .await
+                        .map_err(|e| format!("capture task panicked: {e}"))
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    let _ = reply.send(res);
+                });
+            }
+            RuntimeCommand::CaptureRemoteScreen { mut request, reply } => {
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                request.request_id = request_id;
+                self.pending_captures.insert(request_id, reply);
+                if let Err(e) = self
+                    .session
+                    .send_control(&ControlMessage::AgentCaptureRequest(Box::new(request)))
+                    .await
+                    && let Some(tx) = self.pending_captures.remove(&request_id)
+                {
+                    let _ = tx.send(Err(format!("send capture request failed: {e}")));
+                }
+            }
+            RuntimeCommand::ExecuteLocalAgentAction { action, reply } => {
+                let injector = Arc::clone(&self.injector);
+                let clipboard = Arc::clone(&self.clipboard);
+                tokio::spawn(async move {
+                    let resp = execute_agent_action(0, action, injector, clipboard).await;
+                    let _ = reply.send(resp);
+                });
+            }
+            RuntimeCommand::ExecuteRemoteAgentAction { action, reply } => {
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                self.pending_actions.insert(request_id, reply);
+                if let Err(e) = self
+                    .session
+                    .send_control(&ControlMessage::AgentActionRequest {
+                        request_id,
+                        action: Box::new(action),
+                    })
+                    .await
+                    && let Some(tx) = self.pending_actions.remove(&request_id)
+                {
+                    let _ = tx.send(Err(format!("send action request failed: {e}")));
+                }
+            }
             RuntimeCommand::Shutdown => return true,
         }
         false
@@ -438,6 +757,7 @@ impl LivePeerRuntime {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_incoming_control(&mut self, msg: ControlMessage) {
         let now_ms = self.now_ms();
         let remote_id = self.remote_device.id.clone();
@@ -481,6 +801,7 @@ impl LivePeerRuntime {
                     .await;
             }
             ControlMessage::ClipboardOffer(offer) => {
+                self.last_clipboard_offer = Some(offer.clone());
                 let _ = self.clipboard.advertise_remote_lazy(&offer);
                 let _ = self
                     .notify_tx
@@ -495,11 +816,48 @@ impl LivePeerRuntime {
                 self.serve_clipboard_fetch(offer_id, mime_type);
             }
             ControlMessage::ShelfPark(item) => {
-                let _ = self.edge_catcher.set_active_edge(Some(item.origin_edge.opposite()), 1);
+                self.shelf_count = self.shelf_count.saturating_add(1);
+                let _ = self
+                    .edge_catcher
+                    .set_active_edge(Some(item.origin_edge.opposite()), self.shelf_count);
                 let _ = self.notify_tx.send(RuntimeNotification::ShelfParked(item));
             }
             ControlMessage::ShelfTake { payload_id, .. } => {
                 self.serve_shelf_take(payload_id);
+            }
+            ControlMessage::AgentCaptureRequest(req) => {
+                self.serve_agent_capture(*req).await;
+            }
+            ControlMessage::AgentCaptureError { request_id, error } => {
+                if let Some(tx) = self.pending_captures.remove(&request_id) {
+                    let _ = tx.send(Err(error));
+                }
+            }
+            ControlMessage::AgentActionRequest { request_id, action } => {
+                self.serve_agent_action(request_id, *action).await;
+            }
+            ControlMessage::AgentActionResponse(resp) => {
+                if let Some(tx) = self.pending_actions.remove(&resp.request_id) {
+                    let _ = tx.send(Ok(*resp));
+                }
+            }
+            ControlMessage::AgentStateRequest { request_id } => {
+                let snapshot = self.build_local_state_snapshot();
+                let _ = self
+                    .session
+                    .send_control(&ControlMessage::AgentStateResponse {
+                        request_id,
+                        snapshot: Box::new(snapshot),
+                    })
+                    .await;
+            }
+            ControlMessage::AgentStateResponse {
+                request_id,
+                snapshot,
+            } => {
+                if let Some(tx) = self.pending_states.remove(&request_id) {
+                    let _ = tx.send(Ok(*snapshot));
+                }
             }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
@@ -542,7 +900,8 @@ impl LivePeerRuntime {
                 blake3_hex,
                 elapsed,
             } => {
-                let _ = self.edge_catcher.set_active_edge(None, 0);
+                self.shelf_count = self.shelf_count.saturating_sub(1);
+                let _ = self.edge_catcher.set_active_edge(None, self.shelf_count);
                 let _ = self
                     .notify_tx
                     .send(RuntimeNotification::ShelfFileReceived {
@@ -554,7 +913,120 @@ impl LivePeerRuntime {
                         elapsed,
                     });
             }
+            ReceivedBulkPayload::Screenshot {
+                request_id,
+                width,
+                height,
+                logical_width,
+                logical_height,
+                scale_factor_bits,
+                mime_type,
+                bytes,
+                ..
+            } => {
+                if let Some(tx) = self.pending_captures.remove(&request_id) {
+                    let _ = tx.send(Ok(CapturedScreen {
+                        request_id,
+                        width,
+                        height,
+                        logical_width,
+                        logical_height,
+                        scale_factor: f32::from_bits(scale_factor_bits),
+                        mime_type,
+                        bytes,
+                    }));
+                }
+            }
         }
+    }
+
+    fn build_local_state_snapshot(&self) -> AgentStateSnapshot {
+        let (cursor_x_px, cursor_y_px) = self.injector.cursor_position();
+        AgentStateSnapshot {
+            device: self.local_device.clone(),
+            focus: self.engine.focus().clone(),
+            cursor_x_px,
+            cursor_y_px,
+            held_keys: self.injector.held_keys(),
+            held_buttons: self.injector.held_buttons(),
+            agent_enabled: self.config.allow_agent,
+            last_clipboard_offer: self.last_clipboard_offer.clone(),
+            shelf_count: self.shelf_count,
+        }
+    }
+
+    async fn serve_agent_capture(&self, req: ScreenCaptureRequest) {
+        let request_id = req.request_id;
+        if !self.config.allow_agent {
+            let _ = self
+                .session
+                .send_control(&ControlMessage::AgentCaptureError {
+                    request_id,
+                    error: "remote agent control is disabled on this peer (restart with --allow-agent)"
+                        .to_owned(),
+                })
+                .await;
+            return;
+        }
+        let capture = Arc::clone(&self.screen_capture);
+        let session = self.session.clone();
+        let notify = self.notify_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || capture.capture_screen(&req))
+                .await
+                .map_err(|e| format!("screen capture task panicked: {e}"))
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            match result {
+                Ok(captured) => {
+                    if let Err(e) = session.send_screenshot_bulk(&captured).await {
+                        let _ = notify.send(RuntimeNotification::Warning(format!(
+                            "send screenshot bulk failed: {e}"
+                        )));
+                        let _ = session
+                            .send_control(&ControlMessage::AgentCaptureError {
+                                request_id,
+                                error: e.to_string(),
+                            })
+                            .await;
+                    }
+                }
+                Err(error) => {
+                    let _ = session
+                        .send_control(&ControlMessage::AgentCaptureError { request_id, error })
+                        .await;
+                }
+            }
+        });
+    }
+
+    async fn serve_agent_action(&mut self, request_id: u64, action: AgentAction) {
+        if !self.config.allow_agent {
+            let _ = self
+                .session
+                .send_control(&ControlMessage::AgentActionResponse(Box::new(
+                    AgentActionResponse {
+                        request_id,
+                        ok: false,
+                        error: Some(
+                            "remote agent control is disabled on this peer (restart with --allow-agent)"
+                                .to_owned(),
+                        ),
+                        clipboard_bytes: None,
+                    },
+                )))
+                .await;
+            return;
+        }
+        self.agent_lease_until = Some(Instant::now() + Duration::from_secs(5));
+        let injector = Arc::clone(&self.injector);
+        let clipboard = Arc::clone(&self.clipboard);
+        let session = self.session.clone();
+        tokio::spawn(async move {
+            let resp = execute_agent_action(request_id, action, injector, clipboard).await;
+            let _ = session
+                .send_control(&ControlMessage::AgentActionResponse(Box::new(resp)))
+                .await;
+        });
     }
 
     async fn handle_heartbeat_tick(&mut self) -> Result<(), String> {
@@ -622,7 +1094,7 @@ impl LivePeerRuntime {
             &mut self.effects_buf,
         );
 
-        let emitted: Vec<EngineEffect> = self.effects_buf.drain(..).collect();
+        let emitted: Vec<EngineEffect> = std::mem::take(&mut self.effects_buf);
         for effect in emitted {
             if let EngineEffect::BroadcastControl {
                 message: ControlMessage::ShelfPark(ref item),
@@ -691,7 +1163,7 @@ impl LivePeerRuntime {
 
     async fn dispatch_engine(&mut self, input: EngineInput) {
         self.engine.handle_into(input, &mut self.effects_buf);
-        let emitted: Vec<EngineEffect> = self.effects_buf.drain(..).collect();
+        let emitted: Vec<EngineEffect> = std::mem::take(&mut self.effects_buf);
         for effect in emitted {
             self.execute_effect(effect).await;
         }
@@ -748,6 +1220,16 @@ impl LivePeerRuntime {
     }
 
     async fn cleanup_on_disconnect(&mut self, reason: &str) {
+        for (_, tx) in self.pending_captures.drain() {
+            let _ = tx.send(Err(format!("peer disconnected: {reason}")));
+        }
+        for (_, tx) in self.pending_actions.drain() {
+            let _ = tx.send(Err(format!("peer disconnected: {reason}")));
+        }
+        for (_, tx) in self.pending_states.drain() {
+            let _ = tx.send(Err(format!("peer disconnected: {reason}")));
+        }
+        self.agent_lease_until = None;
         let _ = self.injector.release_all();
         let now_ms = self.now_ms();
         let remote_id = self.remote_device.id.clone();

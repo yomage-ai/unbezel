@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    agent::{
+        AgentAction, AgentActionResponse, AgentStateSnapshot, ScreenCaptureRequest,
+    },
     device::{DeviceId, DeviceInfo},
     payload::{PayloadId, PayloadOffer, ShelfItem},
     stream::StreamRoute,
@@ -206,4 +209,27 @@ pub enum ControlMessage {
     },
     ShelfClear,
     StreamRouteUpdate(StreamRoute),
+    /// Remote agent screen capture request (image bytes return on Lane-3 Bulk stream).
+    AgentCaptureRequest(Box<ScreenCaptureRequest>),
+    /// Error reply if a remote screen capture fails or is denied.
+    AgentCaptureError {
+        request_id: u64,
+        error: String,
+    },
+    /// Remote agent pointer/keyboard/clipboard action request.
+    AgentActionRequest {
+        request_id: u64,
+        action: Box<AgentAction>,
+    },
+    /// Completion reply for a remote agent action.
+    AgentActionResponse(Box<AgentActionResponse>),
+    /// Query peer runtime state for deterministic assertions or observation.
+    AgentStateRequest {
+        request_id: u64,
+    },
+    /// State snapshot reply.
+    AgentStateResponse {
+        request_id: u64,
+        snapshot: Box<AgentStateSnapshot>,
+    },
 }

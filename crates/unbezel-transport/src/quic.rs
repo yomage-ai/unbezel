@@ -7,12 +7,14 @@ use quinn::{
 };
 use rustls::pki_types::CertificateDer;
 use tokio::sync::Mutex;
-use unbezel_proto::{ControlMessage, DatagramFrame, DeviceInfo, PROTOCOL_VERSION, PayloadId};
+use unbezel_proto::{
+    CapturedScreen, ControlMessage, DatagramFrame, DeviceInfo, PROTOCOL_VERSION, PayloadId,
+};
 
 use crate::{
     bulk::{
         ReceivedBulkPayload, SentBulkSummary, read_typed_bulk, write_clipboard_bulk,
-        write_shelf_file_bulk,
+        write_screenshot_bulk, write_shelf_file_bulk,
     },
     error::TransportError,
     framing::{
@@ -288,6 +290,16 @@ impl PeerSession {
         let mut send = self.connection.open_uni().await?;
         let _ = send.set_priority(self.config.bulk_stream_priority);
         write_shelf_file_bulk(&mut send, payload_id, relative_path, source_path).await
+    }
+
+    /// Lane 3 (Agent): Streams a captured screen image with BLAKE3 integrity verification.
+    pub async fn send_screenshot_bulk(
+        &self,
+        capture: &CapturedScreen,
+    ) -> Result<SentBulkSummary, TransportError> {
+        let mut send = self.connection.open_uni().await?;
+        let _ = send.set_priority(self.config.bulk_stream_priority);
+        write_screenshot_bulk(&mut send, capture).await
     }
 
     /// Lane 3 (M3): Accepts the next incoming typed clipboard or shelf-file bulk stream.
