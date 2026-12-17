@@ -14,10 +14,9 @@ use unbezel_proto::{
     AgentAction, AgentKeyboardAction, AgentPointerAction, MouseButton, ScreenRegion,
 };
 
-use crate::{
-    ctl::{parse_key_code, parse_mouse_button},
-    ipc::{IpcCommand, call_daemon},
-};
+use unbezel_runtime::{IpcCommand, call_daemon};
+
+use crate::ctl::{parse_key_code, parse_mouse_button};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 

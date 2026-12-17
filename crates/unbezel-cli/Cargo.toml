@@ -6,8 +6,6 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
-blake3.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 unbezel-core.workspace = true

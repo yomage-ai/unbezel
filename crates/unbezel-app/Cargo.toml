@@ -1,0 +1,23 @@
+[package]
+name = "unbezel-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tao.workspace = true
+tokio.workspace = true
+unbezel-platform.workspace = true
+unbezel-proto.workspace = true
+unbezel-runtime.workspace = true
+unbezel-transport.workspace = true
+wry.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[lints]
+workspace = true

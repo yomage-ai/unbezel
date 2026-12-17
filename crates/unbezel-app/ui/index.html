@@ -1,0 +1,831 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unbezel — Desk Space</title>
+<style>
+:root {
+  --blue: #284ef5;
+  --blue-hover: #1d3fd9;
+  --blue-soft: #eef2ff;
+  --ink: #14161c;
+  --ink-2: #242834;
+  --muted: #667085;
+  --border: #e4e7ec;
+  --fog: #f5f7fb;
+  --white: #ffffff;
+  --ok: #12b76a;
+  --ok-soft: #ecfdf3;
+  --warn: #f79009;
+  --warn-soft: #fffaeb;
+  --err: #f04438;
+  --err-soft: #fef3f2;
+  --radius: 12px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%; overflow: hidden;
+  background: var(--fog); color: var(--ink);
+  font: 13px/1.5 var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+code, .mono { font-family: var(--font-mono); font-size: 12px; user-select: text; }
+
+.app { display: grid; grid-template-columns: 232px 1fr; height: 100vh; }
+
+/* Sidebar */
+.sidebar {
+  background: var(--white);
+  border-right: 1px solid var(--border);
+  display: flex; flex-direction: column;
+  padding: 18px 14px 14px;
+}
+.brand {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 2px 6px 16px;
+}
+.brand-logo svg { height: 22px; width: auto; display: block; }
+.ver-pill {
+  font: 600 10px/1 var(--font-mono);
+  background: var(--fog); color: var(--muted);
+  padding: 4px 7px; border-radius: 999px;
+}
+
+.nav { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+.nav-btn {
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 11px; border: 0; border-radius: 9px;
+  background: transparent; color: var(--muted);
+  font: 500 13px/1.2 var(--font-sans); cursor: pointer;
+  text-align: left; transition: all .14s;
+}
+.nav-btn:hover { background: var(--fog); color: var(--ink); }
+.nav-btn.active { background: var(--blue-soft); color: var(--blue); font-weight: 600; }
+.nav-dot {
+  margin-left: auto; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--warn); display: none;
+}
+.nav-dot.show { display: inline-block; }
+
+.local-card {
+  background: var(--fog); border: 1px solid var(--border);
+  border-radius: 11px; padding: 12px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.local-card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.local-card-title { font-weight: 600; font-size: 12px; color: var(--ink); }
+.status-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px;
+  background: #eceef4; color: var(--muted);
+}
+.status-pill .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.status-pill.listening { background: var(--blue-soft); color: var(--blue); }
+.status-pill.connected { background: var(--ok-soft); color: var(--ok); }
+.status-pill.connecting { background: var(--warn-soft); color: var(--warn); }
+.local-meta { font: 11px/1.45 var(--font-mono); color: var(--muted); word-break: break-all; }
+
+/* Main area */
+.main {
+  display: flex; flex-direction: column; height: 100vh; overflow: hidden;
+}
+.topbar {
+  background: var(--white); border-bottom: 1px solid var(--border);
+  padding: 12px 22px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.topbar-left h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -.2px; }
+.topbar-left p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+.topbar-actions { display: flex; align-items: center; gap: 8px; }
+
+.perm-banner {
+  background: var(--warn-soft); border-bottom: 1px solid #fedf89;
+  padding: 10px 22px; display: none; align-items: center; justify-content: space-between; gap: 12px;
+}
+.perm-banner.show { display: flex; }
+.perm-banner-text { font-size: 12.5px; color: #93370d; font-weight: 500; }
+
+.content {
+  flex: 1; overflow-y: auto; padding: 18px 22px 28px;
+}
+.tab-panel { display: none; flex-direction: column; gap: 16px; }
+.tab-panel.active { display: flex; }
+
+/* Buttons & inputs */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--white); color: var(--ink);
+  font: 500 12.5px/1.2 var(--font-sans); cursor: pointer; transition: all .14s;
+}
+.btn:hover { background: var(--fog); border-color: #d0d5dd; }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn-primary { background: var(--blue); border-color: var(--blue); color: var(--white); }
+.btn-primary:hover { background: var(--blue-hover); border-color: var(--blue-hover); }
+.btn-danger { background: var(--err-soft); border-color: #fecdca; color: var(--err); }
+.btn-danger:hover { background: #fee4e2; }
+.btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+
+.input {
+  height: 32px; padding: 0 10px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--white); color: var(--ink);
+  font: 12.5px var(--font-sans); outline: none;
+}
+.input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(40,78,245,.12); }
+
+/* Cards & Grids */
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.card {
+  background: var(--white); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 16px;
+  display: flex; flex-direction: column; gap: 12px;
+}
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.card-title { font-size: 13.5px; font-weight: 650; margin: 0; }
+.card-sub { font-size: 12px; color: var(--muted); margin: 0; }
+
+/* Desk Space Canvas */
+.stage {
+  background: radial-gradient(circle at 20% 0%, #1d2336, #14161c 70%);
+  border-radius: 14px; padding: 20px; color: var(--white);
+  position: relative; overflow: hidden; min-height: 256px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.stage::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background-image: radial-gradient(rgba(255,255,255,.07) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+.stage-top {
+  position: relative; z-index: 1;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.stage-canvas {
+  position: relative; z-index: 1; flex: 1; min-height: 170px;
+  display: flex; align-items: center; justify-content: center;
+}
+.desk-group {
+  display: flex; align-items: flex-end; justify-content: center; gap: 10px;
+}
+.desk-group.vertical { flex-direction: column; align-items: center; }
+
+.monitor {
+  background: linear-gradient(160deg, #22283a, #191d29);
+  border: 2px solid rgba(255,255,255,.16);
+  border-radius: 10px; padding: 10px 12px;
+  display: flex; flex-direction: column; justify-content: space-between;
+  cursor: pointer; transition: all .18s; position: relative;
+  min-width: 150px; min-height: 94px;
+}
+.monitor:hover { border-color: rgba(255,255,255,.35); transform: translateY(-1px); }
+.monitor.focused {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px rgba(40,78,245,.32), 0 12px 28px rgba(40,78,245,.25);
+}
+.monitor.ghost {
+  border-style: dashed; border-color: rgba(255,255,255,.22);
+  background: rgba(255,255,255,.04); cursor: default;
+}
+.monitor-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.monitor-name { font-weight: 650; font-size: 13px; }
+.focus-tag {
+  font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+  background: var(--blue); color: var(--white);
+}
+.monitor-spec { font: 11px/1.4 var(--font-mono); color: #98a2b3; }
+
+.side-picker {
+  display: inline-flex; background: rgba(255,255,255,.08);
+  padding: 3px; border-radius: 8px; gap: 2px;
+}
+.side-btn {
+  border: 0; background: transparent; color: #cbd5e1;
+  padding: 4px 9px; border-radius: 6px; font-size: 11.5px; cursor: pointer;
+}
+.side-btn.active { background: var(--blue); color: var(--white); font-weight: 600; }
+
+/* Peer List */
+.peer-list { display: flex; flex-direction: column; gap: 8px; }
+.peer-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--fog);
+}
+.peer-info { display: flex; flex-direction: column; gap: 2px; }
+.peer-name { font-weight: 600; font-size: 13px; }
+.peer-meta { font: 11px var(--font-mono); color: var(--muted); }
+.empty-hint {
+  padding: 18px; text-align: center; color: var(--muted); font-size: 12px;
+  border: 1px dashed var(--border); border-radius: 10px;
+}
+
+/* Toggle switch */
+.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.row-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.switch { position: relative; display: inline-block; width: 38px; height: 22px; flex-shrink: 0; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.slider {
+  position: absolute; cursor: pointer; inset: 0; background: #d0d5dd;
+  border-radius: 999px; transition: .2s;
+}
+.slider::before {
+  content: ""; position: absolute; height: 16px; width: 16px; left: 3px; bottom: 3px;
+  background: var(--white); border-radius: 50%; transition: .2s;
+  box-shadow: 0 1px 3px rgba(0,0,0,.2);
+}
+.switch input:checked + .slider { background: var(--blue); }
+.switch input:checked + .slider::before { transform: translateX(16px); }
+
+/* Permission cards */
+.perm-card {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  padding: 14px 16px; background: var(--white); border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.badge {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+}
+.badge-ok { background: var(--ok-soft); color: var(--ok); }
+.badge-warn { background: var(--warn-soft); color: #b54708; }
+.badge-blue { background: var(--blue-soft); color: var(--blue); }
+
+/* Screenshot Preview */
+.preview-box {
+  background: var(--ink); border-radius: 12px; min-height: 260px;
+  display: flex; align-items: center; justify-content: center;
+  overflow: hidden; position: relative; border: 1px solid #262b38;
+}
+.preview-box img {
+  max-width: 100%; max-height: 410px; display: block; cursor: crosshair;
+}
+.preview-empty { color: #98a2b3; font-size: 12.5px; padding: 36px; text-align: center; }
+
+/* Logs */
+.log-box {
+  background: var(--ink); color: #e4e7ec; border-radius: 11px;
+  padding: 12px 14px; height: 290px; overflow-y: auto;
+  font: 11.5px/1.6 var(--font-mono); user-select: text;
+}
+.log-line { display: flex; gap: 10px; }
+.log-time { color: #667085; flex-shrink: 0; }
+.log-ok { color: #32d583; }
+.log-warn { color: #fdb022; }
+.log-error { color: #f97066; }
+.log-info { color: #9cb2ff; }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Sidebar -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo"><!--UNBEZEL_LOGO_SVG--></div>
+      <span class="ver-pill">v0.1</span>
+    </div>
+
+    <nav class="nav">
+      <button class="nav-btn active" data-tab="desk" onclick="switchTab('desk')">
+        <span>⊞</span><span>桌面空间</span>
+      </button>
+      <button class="nav-btn" data-tab="perms" onclick="switchTab('perms')">
+        <span>🛡</span><span>权限与网络</span>
+        <span id="nav-perm-dot" class="nav-dot"></span>
+      </button>
+      <button class="nav-btn" data-tab="agent" onclick="switchTab('agent')">
+        <span>🖥</span><span>远程预览 &amp; AI</span>
+      </button>
+      <button class="nav-btn" data-tab="logs" onclick="switchTab('logs')">
+        <span>▤</span><span>中转架与日志</span>
+      </button>
+    </nav>
+
+    <div class="local-card">
+      <div class="local-card-head">
+        <span class="local-card-title" id="sb-device">本机</span>
+        <span id="sb-status" class="status-pill"><span class="dot"></span>未连接</span>
+      </div>
+      <div class="local-meta" id="sb-meta">正在初始化...</div>
+      <button class="btn btn-danger btn-sm" onclick="send({cmd:'emergency_escape'})">
+        ⎋ 紧急逃生（收回焦点）
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main -->
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1 id="page-title">桌面空间</h1>
+        <p id="page-sub">物理毫米拼接 · QUIC 三信道隔离 · Win ↔ Mac 无缝跨屏</p>
+      </div>
+      <div class="topbar-actions">
+        <span id="rtt-badge" class="badge badge-blue" style="display:none">RTT -- ms</span>
+        <button id="btn-top-stop" class="btn btn-danger btn-sm" style="display:none" onclick="send({cmd:'stop_session'})">停止会话</button>
+        <button id="btn-top-listen" class="btn btn-primary btn-sm" onclick="startListen()">启动常驻监听</button>
+      </div>
+    </header>
+
+    <div id="perm-banner" class="perm-banner">
+      <div class="perm-banner-text">
+        ⚠️ macOS 尚未授予 Unbezel「无障碍」权限，请先授权以启用跨屏键鼠接管（授权后 2 秒内自动生效）。
+      </div>
+      <div class="row-left">
+        <button class="btn btn-primary btn-sm" onclick="send({cmd:'request_permission',kind:'accessibility'})">一键申请授权</button>
+        <button class="btn btn-sm" onclick="send({cmd:'open_permission_settings',kind:'accessibility'})">打开系统设置</button>
+      </div>
+    </div>
+
+    <div class="content">
+      <!-- Tab 1: Desk Space -->
+      <section id="tab-desk" class="tab-panel active">
+        <div class="stage">
+          <div class="stage-top">
+            <div>
+              <strong style="font-size:13.5px">实时桌面布局（按物理毫米缩放）</strong>
+              <span id="stage-focus-info" style="margin-left:10px;font-size:12px;color:#98a2b3">点击屏幕可主动切换焦点</span>
+            </div>
+            <div class="side-picker">
+              <button class="side-btn" data-side="left" onclick="setSide('left')">对端在左</button>
+              <button class="side-btn" data-side="right" onclick="setSide('right')">对端在右</button>
+              <button class="side-btn" data-side="top" onclick="setSide('top')">对端在上</button>
+              <button class="side-btn" data-side="bottom" onclick="setSide('bottom')">对端在下</button>
+            </div>
+          </div>
+          <div class="stage-canvas">
+            <div id="desk-group" class="desk-group"></div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <!-- Connection Panel -->
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">本机配置与直连</h2>
+              <span id="listen-tag" class="mono" style="color:var(--blue)"></span>
+            </div>
+            <div class="row">
+              <label style="font-size:12px;color:var(--muted)">本机设备 ID</label>
+              <div class="row-left">
+                <input id="inp-device-id" class="input" style="width:130px" placeholder="mac / win">
+                <button class="btn btn-sm" onclick="saveDeviceId()">应用</button>
+              </div>
+            </div>
+            <div class="row">
+              <label style="font-size:12px;color:var(--muted)">手动 IP:端口直连</label>
+              <div class="row-left">
+                <input id="inp-target" class="input mono" style="width:170px" placeholder="192.168.2.223:54466">
+                <button class="btn btn-primary btn-sm" onclick="connectManual()">连接</button>
+              </div>
+            </div>
+            <div class="row" style="padding-top:4px;border-top:1px solid var(--border)">
+              <div>
+                <div style="font-weight:600;font-size:12.5px">允许远端 AI 截屏与操控（--allow-agent）</div>
+                <div style="font-size:11.5px;color:var(--muted)">同时开放本机 MCP / CLI 控制，按 Esc 随时中断</div>
+              </div>
+              <label class="switch">
+                <input id="chk-allow-agent" type="checkbox" checked onchange="toggleAllowAgent(this.checked)">
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Discovered Peers -->
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">附近局域网设备（mDNS 自动发现）</h2>
+              <span class="badge badge-blue">实时扫描中</span>
+            </div>
+            <div id="peer-list" class="peer-list">
+              <div class="empty-hint">暂未发现其他 Unbezel 设备，请在另一台电脑启动 Unbezel 监听模式</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Permissions & Network -->
+      <section id="tab-perms" class="tab-panel">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title" style="font-size:15px">系统权限向导</h2>
+            <p class="card-sub">macOS 建议以 Unbezel.app 身份一次授权，后续升级无需重复勾选；Windows 首次监听请在防火墙弹窗点击「允许」</p>
+          </div>
+          <button class="btn btn-sm" onclick="send({cmd:'refresh_permissions'})">↻ 刷新状态</button>
+        </div>
+
+        <div class="perm-card">
+          <div>
+            <div class="row-left">
+              <strong style="font-size:13.5px">1. 无障碍 / 辅助功能（Accessibility）</strong>
+              <span id="p-ax-badge" class="badge badge-warn">检测中</span>
+            </div>
+            <p class="card-sub" style="margin-top:4px">用于捕获边缘鼠标移动、隐藏锁定本机光标以及注入远端键鼠事件（跨屏必需）。</p>
+          </div>
+          <div class="row-left">
+            <button class="btn btn-primary btn-sm" onclick="send({cmd:'request_permission',kind:'accessibility'})">申请授权</button>
+            <button class="btn btn-sm" onclick="send({cmd:'open_permission_settings',kind:'accessibility'})">打开系统设置</button>
+          </div>
+        </div>
+
+        <div class="perm-card">
+          <div>
+            <div class="row-left">
+              <strong style="font-size:13.5px">2. 屏幕录制（Screen Recording）</strong>
+              <span id="p-sc-badge" class="badge badge-warn">检测中</span>
+            </div>
+            <p class="card-sub" style="margin-top:4px">用于远程屏幕预览与 AI MCP 跨机器截屏（纯键鼠跨屏可不授，开启远程截屏时需要）。</p>
+          </div>
+          <div class="row-left">
+            <button class="btn btn-primary btn-sm" onclick="send({cmd:'request_permission',kind:'screen_recording'})">申请授权</button>
+            <button class="btn btn-sm" onclick="send({cmd:'open_permission_settings',kind:'screen_recording'})">打开系统设置</button>
+          </div>
+        </div>
+
+        <div class="perm-card">
+          <div>
+            <div class="row-left">
+              <strong style="font-size:13.5px">3. 本地网络 / 防火墙</strong>
+              <span class="badge badge-blue">局域网 QUIC + mDNS</span>
+            </div>
+            <p class="card-sub" style="margin-top:4px">确保两台设备在同一局域网且防火墙放行 UDP；如使用代理软件，请避免 TUN 劫持内网段。</p>
+          </div>
+          <div class="row-left">
+            <button class="btn btn-sm" onclick="send({cmd:'open_permission_settings',kind:'local_network'})">打开系统设置</button>
+            <button class="btn btn-primary btn-sm" onclick="send({cmd:'run_net_doctor'})">运行网络自检</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">网络自检结果（Network Doctor）</h2>
+          </div>
+          <div id="net-doctor-out" class="mono" style="color:var(--muted);white-space:pre-wrap">点击上方「运行网络自检」检查本机 LAN IPv4、TUN 虚拟网卡、UDP 绑定与 mDNS 状态。</div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Remote Preview & Agent -->
+      <section id="tab-agent" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <div class="row-left">
+              <h2 class="card-title">实时屏幕预览与远程点击测试</h2>
+              <select id="sel-target" class="input" style="height:28px">
+                <option value="peer">对端设备 (Peer)</option>
+                <option value="local">本机 (Local)</option>
+              </select>
+            </div>
+            <div class="row-left">
+              <span id="shot-meta" class="mono" style="color:var(--muted)"></span>
+              <button class="btn btn-primary btn-sm" onclick="capturePreview()">📷 抓取屏幕</button>
+            </div>
+          </div>
+
+          <div class="preview-box" id="preview-box">
+            <div class="preview-empty">点击「抓取屏幕」通过 QUIC Lane-3 Bulk 获取实时画面。<br>加载后，直接点击画面任意位置即可向目标机器发送精确逻辑坐标点击！</div>
+          </div>
+
+          <div class="grid-2">
+            <div class="row-left">
+              <input id="inp-type-text" class="input" style="flex:1" placeholder="输入要发送到目标机器的文本（支持中文 Unicode）">
+              <button class="btn btn-sm" onclick="sendRemoteType()">发送文本</button>
+            </div>
+            <div class="row-left">
+              <input id="inp-clip-text" class="input" style="flex:1" placeholder="剪贴板读写测试文本">
+              <button class="btn btn-sm" onclick="writeClip()">写入剪贴板</button>
+              <button class="btn btn-sm" onclick="readClip()">读取</button>
+              <button class="btn btn-sm" onclick="send({cmd:'paste_remote_clipboard'})">拉取远端 Offer</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">本地控制 IPC 与 AI MCP 状态</h2>
+            <span id="ipc-badge" class="badge badge-ok">IPC 已就绪</span>
+          </div>
+          <div class="mono" id="ipc-info" style="color:var(--muted)">控制通道：127.0.0.1</div>
+          <p class="card-sub">Unbezel 桌面端运行期间会自动维护 <code>~/.unbezel/control.json</code>，已注册的 T3 Code <code>unbezel</code> MCP Server 与 <code>unbezel-cli ctl</code> 可直接复用当前连接，无需额外开终端。</p>
+        </div>
+      </section>
+
+      <!-- Tab 4: Shelf & Logs -->
+      <section id="tab-logs" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">空间中转架（Spatial Shelf）</h2>
+              <p id="inbox-path" class="card-sub mono"></p>
+            </div>
+            <button class="btn btn-sm" onclick="send({cmd:'open_inbox'})">📂 打开收件箱文件夹</button>
+          </div>
+          <div id="shelf-list" class="peer-list">
+            <div class="empty-hint">暂无通过空间中转架接收的文件</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">实时运行日志</h2>
+            <button class="btn btn-sm" onclick="clearLogs()">清空日志</button>
+          </div>
+          <div id="log-box" class="log-box"></div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<script>
+const state = {
+  data: null,
+  lastShot: null,
+};
+
+function send(obj) {
+  if (window.ipc && window.ipc.postMessage) {
+    window.ipc.postMessage(JSON.stringify(obj));
+  }
+}
+
+const TAB_TITLES = {
+  desk: ['桌面空间', '物理毫米拼接 · QUIC 三信道隔离 · Win ↔ Mac 无缝跨屏'],
+  perms: ['权限与网络', '一键引导授权 macOS 无障碍 / 屏幕录制与局域网自检'],
+  agent: ['远程预览 & AI 控制', '通过 QUIC Bulk 实时看屏、点击输入与 MCP 自动联调'],
+  logs: ['中转架与日志', 'BLAKE3 文件原子落盘记录与实时会话事件流'],
+};
+
+function switchTab(tab) {
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tab));
+  const meta = TAB_TITLES[tab] || ['Unbezel', ''];
+  document.getElementById('page-title').textContent = meta[0];
+  document.getElementById('page-sub').textContent = meta[1];
+}
+
+function setSide(side) {
+  send({ cmd: 'set_config', peer_side: side });
+}
+
+function saveDeviceId() {
+  const id = document.getElementById('inp-device-id').value.trim();
+  if (id) send({ cmd: 'set_config', device_id: id });
+}
+
+function toggleAllowAgent(checked) {
+  send({ cmd: 'set_config', allow_agent: checked });
+}
+
+function startListen() {
+  send({ cmd: 'start_listen', port: 0 });
+}
+
+function connectManual() {
+  const target = document.getElementById('inp-target').value.trim();
+  if (target) send({ cmd: 'connect_peer', target });
+}
+
+function connectPeerAddr(addr) {
+  document.getElementById('inp-target').value = addr;
+  send({ cmd: 'connect_peer', target: addr });
+}
+
+function capturePreview() {
+  const target = document.getElementById('sel-target').value;
+  send({ cmd: 'capture_screen', target, max_width: 1280 });
+}
+
+function sendRemoteType() {
+  const target = document.getElementById('sel-target').value;
+  const text = document.getElementById('inp-type-text').value;
+  if (text) send({ cmd: 'remote_type', target, text });
+}
+
+function writeClip() {
+  const target = document.getElementById('sel-target').value;
+  const text = document.getElementById('inp-clip-text').value;
+  send({ cmd: 'clipboard_write', target, text });
+}
+
+function readClip() {
+  const target = document.getElementById('sel-target').value;
+  send({ cmd: 'clipboard_read', target });
+}
+
+function clearLogs() {
+  document.getElementById('log-box').innerHTML = '';
+}
+
+function renderPermissions(perms) {
+  if (!perms) return;
+  const ax = document.getElementById('p-ax-badge');
+  const sc = document.getElementById('p-sc-badge');
+  ax.className = 'badge ' + (perms.accessibility ? 'badge-ok' : 'badge-warn');
+  ax.textContent = perms.accessibility ? '✓ 已授权' : '⚠ 未授权';
+
+  sc.className = 'badge ' + (perms.screen_recording ? 'badge-ok' : 'badge-warn');
+  sc.textContent = perms.screen_recording ? '✓ 已授权' : '⚠ 未授权';
+
+  const needAx = !perms.accessibility;
+  document.getElementById('perm-banner').classList.toggle('show', needAx);
+  document.getElementById('nav-perm-dot').classList.toggle('show', needAx || !perms.screen_recording);
+}
+
+function renderDeskCanvas(d) {
+  const group = document.getElementById('desk-group');
+  const side = d.peer_side || 'right';
+  const vertical = side === 'top' || side === 'bottom';
+  group.className = 'desk-group' + (vertical ? ' vertical' : '');
+
+  document.querySelectorAll('.side-btn').forEach(b => b.classList.toggle('active', b.dataset.side === side));
+
+  const local = d.local_device;
+  const peer = d.connected_peer;
+
+  // Scale monitors proportionally by physical millimeters
+  const maxMm = Math.max(
+    local.display.physical_width_mm || 344,
+    peer ? (peer.display.physical_width_mm || 600) : 600,
+    400
+  );
+  const pxPerMm = Math.min(0.42, 310 / maxMm);
+
+  const mkMon = (dev, isLocal) => {
+    const w = Math.max(155, Math.round((dev.display.physical_width_mm || 350) * pxPerMm));
+    const h = Math.max(98, Math.round((dev.display.physical_height_mm || 220) * pxPerMm));
+    const focused = d.active_focus === dev.id;
+    const el = document.createElement('div');
+    el.className = 'monitor' + (focused ? ' focused' : '');
+    el.style.width = w + 'px';
+    el.style.height = h + 'px';
+    el.onclick = () => send({ cmd: isLocal ? 'focus_local' : 'focus_peer' });
+    el.innerHTML = `
+      <div class="monitor-head">
+        <span class="monitor-name">${isLocal ? '本机 · ' : '对端 · '}${escapeHtml(dev.id)}</span>
+        ${focused ? '<span class="focus-tag">焦点</span>' : ''}
+      </div>
+      <div class="monitor-spec">
+        <div>${dev.platform} · ${dev.display.pixel_width}×${dev.display.pixel_height}px</div>
+        <div>${Math.round(dev.display.physical_width_mm)}×${Math.round(dev.display.physical_height_mm)} mm</div>
+      </div>
+    `;
+    return el;
+  };
+
+  const mkGhost = () => {
+    const el = document.createElement('div');
+    el.className = 'monitor ghost';
+    el.style.width = '180px';
+    el.style.height = '106px';
+    el.innerHTML = `
+      <div class="monitor-head"><span class="monitor-name" style="color:#98a2b3">等待对端加入</span></div>
+      <div class="monitor-spec">在下方选择发现的设备点击「连接」，或点击右上角启动监听</div>
+    `;
+    return el;
+  };
+
+  group.innerHTML = '';
+  const localEl = mkMon(local, true);
+  const peerEl = peer ? mkMon(peer, false) : mkGhost();
+
+  if (side === 'left' || side === 'top') {
+    group.appendChild(peerEl);
+    group.appendChild(localEl);
+  } else {
+    group.appendChild(localEl);
+    group.appendChild(peerEl);
+  }
+}
+
+function renderState(d) {
+  state.data = d;
+  document.getElementById('sb-device').textContent = `${d.local_device.id} (${d.local_device.platform})`;
+  document.getElementById('sb-meta').textContent =
+    `IP: ${d.lan_ip}\nFP: ${d.fingerprint}\n屏幕: ${d.local_device.display.pixel_width}×${d.local_device.display.pixel_height}`;
+
+  const pill = document.getElementById('sb-status');
+  const statusMap = {
+    idle: ['未连接', ''],
+    listening: ['等待接入', 'listening'],
+    connecting: ['连接中...', 'connecting'],
+    connected: ['已连接', 'connected'],
+  };
+  const [label, cls] = statusMap[d.mode] || ['未连接', ''];
+  pill.className = 'status-pill ' + cls;
+  pill.innerHTML = `<span class="dot"></span>${label}`;
+
+  const rttBadge = document.getElementById('rtt-badge');
+  if (d.connected_rtt_ms != null) {
+    rttBadge.style.display = 'inline-flex';
+    rttBadge.textContent = `QUIC RTT ${d.connected_rtt_ms.toFixed(2)} ms`;
+  } else {
+    rttBadge.style.display = 'none';
+  }
+
+  document.getElementById('btn-top-stop').style.display = d.mode !== 'idle' ? 'inline-flex' : 'none';
+  document.getElementById('btn-top-listen').style.display = d.mode === 'idle' ? 'inline-flex' : 'none';
+  document.getElementById('listen-tag').textContent = d.listen_addr ? `监听中: ${d.listen_addr}` : '';
+
+  const idInp = document.getElementById('inp-device-id');
+  if (document.activeElement !== idInp) idInp.value = d.local_device.id;
+  document.getElementById('chk-allow-agent').checked = !!d.allow_agent;
+
+  document.getElementById('ipc-info').textContent =
+    `本地 IPC: 127.0.0.1:${d.ctl_port} | 控制文件: ${d.control_file} | 远端 Agent: ${d.allow_agent ? '已启用' : '已关闭'}`;
+  document.getElementById('inbox-path').textContent = `收件箱目录：${d.inbox_dir}`;
+
+  renderPermissions(d.permissions);
+  renderDeskCanvas(d);
+
+  // Discovered peers
+  const list = document.getElementById('peer-list');
+  if (!d.discovered_peers || d.discovered_peers.length === 0) {
+    list.innerHTML = '<div class="empty-hint">暂未发现其他 Unbezel 设备，请在另一台电脑启动监听模式</div>';
+  } else {
+    list.innerHTML = d.discovered_peers.map(p => `
+      <div class="peer-item">
+        <div class="peer-info">
+          <div class="peer-name">${escapeHtml(p.id)} <span class="badge badge-blue">${escapeHtml(p.platform)}</span></div>
+          <div class="peer-meta">${escapeHtml(p.addr)} · FP ${escapeHtml(p.fingerprint)}</div>
+        </div>
+        <button class="btn btn-primary btn-sm" onclick="connectPeerAddr('${escapeAttr(p.addr)}')">连接</button>
+      </div>
+    `).join('');
+  }
+
+  // Shelf files
+  const shelf = document.getElementById('shelf-list');
+  if (!d.shelf_files || d.shelf_files.length === 0) {
+    shelf.innerHTML = '<div class="empty-hint">暂无通过空间中转架接收的文件</div>';
+  } else {
+    shelf.innerHTML = d.shelf_files.map(f => `
+      <div class="peer-item">
+        <div class="peer-info">
+          <div class="peer-name">${escapeHtml(f.relative_path)}</div>
+          <div class="peer-meta">${f.bytes} B · BLAKE3 ${escapeHtml(f.blake3)} · ${escapeHtml(f.time)}</div>
+        </div>
+      </div>
+    `).join('');
+  }
+}
+
+function renderScreenshot(shot) {
+  state.lastShot = shot;
+  document.getElementById('shot-meta').textContent =
+    `${shot.width}×${shot.height}px（逻辑 ${shot.logical_width}×${shot.logical_height}，${Math.round(shot.bytes_len/1024)} KB）`;
+  const box = document.getElementById('preview-box');
+  const img = document.createElement('img');
+  img.src = shot.data_url;
+  img.title = '点击画面任意位置向目标发送精确坐标点击';
+  img.onclick = (e) => {
+    const rect = img.getBoundingClientRect();
+    const rx = (e.clientX - rect.left) / rect.width;
+    const ry = (e.clientY - rect.top) / rect.height;
+    const x_px = rx * shot.logical_width;
+    const y_px = ry * shot.logical_height;
+    send({ cmd: 'remote_click', target: shot.target, x_px, y_px, button: 'left', count: 1 });
+  };
+  box.innerHTML = '';
+  box.appendChild(img);
+}
+
+function appendLog(log) {
+  const box = document.getElementById('log-box');
+  const line = document.createElement('div');
+  line.className = 'log-line';
+  line.innerHTML = `<span class="log-time">${escapeHtml(log.time)}</span><span class="log-${escapeAttr(log.level)}">${escapeHtml(log.message)}</span>`;
+  box.appendChild(line);
+  box.scrollTop = box.scrollHeight;
+}
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function escapeAttr(s) { return escapeHtml(s); }
+
+window.__unbezelReceive = function(msg) {
+  if (!msg || !msg.type) return;
+  if (msg.type === 'state') renderState(msg.data);
+  else if (msg.type === 'permissions') renderPermissions(msg.data);
+  else if (msg.type === 'log') appendLog(msg.data);
+  else if (msg.type === 'screenshot') renderScreenshot(msg.data);
+  else if (msg.type === 'clipboard_read') {
+    document.getElementById('inp-clip-text').value = msg.data.text || '';
+  } else if (msg.type === 'net_doctor') {
+    const d = msg.data;
+    document.getElementById('net-doctor-out').textContent =
+      `主局域网 IP : ${d.primary_ip || '未检测到'}\n` +
+      `全部 LAN IP : ${(d.all_ips || []).join(', ')}\n` +
+      `TUN 代理网卡: ${d.tun_proxy ? '检测到（已自动过滤）' : '无'}\n` +
+      `UDP 绑定    : ${d.udp_bind_ok ? 'OK' : 'FAIL'}\n` +
+      `mDNS 守护   : ${d.mdns_ok ? 'OK' : 'FAIL'}\n` +
+      (d.notes || []).map(n => `提示: ${n}`).join('\n');
+  }
+};
+
+window.addEventListener('DOMContentLoaded', () => send({ cmd: 'init' }));
+</script>
+</body>
+</html>

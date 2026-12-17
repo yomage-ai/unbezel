@@ -5,19 +5,18 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::RwLock, time::timeout};
+use tokio::time::timeout;
 use unbezel_platform::{MockPlatform, query_primary_display, start_native_platform};
 use unbezel_proto::{
     DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, Edge, Platform,
 };
 use unbezel_runtime::{
-    LivePeerRuntime, RuntimeConfig, RuntimeNotification, split_platform_bundle,
+    DaemonControlState, LivePeerRuntime, RuntimeConfig, RuntimeNotification, default_control_path,
+    split_platform_bundle, start_ipc_server,
 };
 use unbezel_transport::{
     DiscoveryEvent, DiscoveryService, NodeIdentity, PeerSession, QuicConfig, QuicNode, TrustStore,
 };
-
-use crate::ipc::{DaemonControlState, default_control_path, start_ipc_server};
 
 pub(crate) fn run_live_command(args: &[String]) {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -81,12 +80,11 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    let daemon_state = Arc::new(DaemonControlState {
-        local_device: local_device.clone(),
+    let daemon_state = Arc::new(DaemonControlState::new(
+        local_device.clone(),
         allow_agent,
-        services: services.clone(),
-        active_peer: RwLock::new(None),
-    });
+        Some(services.clone()),
+    ));
     let ipc_guard = start_ipc_server(Arc::clone(&daemon_state), ctl_port, default_control_path())
         .await?;
 

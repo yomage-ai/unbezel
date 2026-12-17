@@ -1,5 +1,4 @@
 mod ctl;
-mod ipc;
 mod live;
 mod mcp;
 mod net;

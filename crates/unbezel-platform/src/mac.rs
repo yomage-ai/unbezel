@@ -145,11 +145,25 @@ unsafe extern "C" {
         wheel2: i32,
     ) -> CGEventRef;
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
 }
+
+type CFDictionaryRef = *const c_void;
+type CFBooleanRef = *const c_void;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFRunLoopCommonModes: CFStringRef;
+    static kCFBooleanTrue: CFBooleanRef;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFDictionaryRef;
     fn CFMachPortCreateRunLoopSource(
         allocator: *const c_void,
         port: CFMachPortRef,
@@ -164,7 +178,72 @@ unsafe extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+}
+
+/// Checks current macOS Accessibility and Screen Recording permissions without prompting.
+pub fn check_permissions() -> crate::PermissionStatus {
+    // SAFETY: Read-only TCC permission status queries on macOS.
+    unsafe {
+        crate::PermissionStatus {
+            accessibility: AXIsProcessTrusted(),
+            screen_recording: CGPreflightScreenCaptureAccess(),
+            needs_accessibility_prompt: true,
+            needs_screen_recording_prompt: true,
+        }
+    }
+}
+
+/// Triggers the native macOS TCC prompt so this app is registered into Privacy & Security lists.
+pub fn request_permission(kind: crate::PermissionKind) -> bool {
+    // SAFETY: Standard CoreFoundation / ApplicationServices / CoreGraphics permission prompt calls.
+    unsafe {
+        match kind {
+            crate::PermissionKind::Accessibility => {
+                let keys = [kAXTrustedCheckOptionPrompt.cast::<c_void>()];
+                let vals = [kCFBooleanTrue];
+                let dict = CFDictionaryCreate(
+                    ptr::null(),
+                    keys.as_ptr(),
+                    vals.as_ptr(),
+                    1,
+                    ptr::null(),
+                    ptr::null(),
+                );
+                if dict.is_null() {
+                    AXIsProcessTrusted()
+                } else {
+                    let res = AXIsProcessTrustedWithOptions(dict);
+                    CFRelease(dict);
+                    res
+                }
+            }
+            crate::PermissionKind::ScreenRecording => CGRequestScreenCaptureAccess(),
+            crate::PermissionKind::LocalNetwork => true,
+        }
+    }
+}
+
+/// Opens the corresponding macOS System Settings privacy pane directly.
+pub fn open_permission_settings(kind: crate::PermissionKind) -> Result<(), PlatformError> {
+    let url = match kind {
+        crate::PermissionKind::Accessibility => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
+        crate::PermissionKind::ScreenRecording => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        crate::PermissionKind::LocalNetwork => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+        }
+    };
+    Command::new("open")
+        .arg(url)
+        .spawn()
+        .map_err(|e| PlatformError::Os(format!("open System Settings failed: {e}")))?;
+    Ok(())
 }
 
 #[derive(Debug)]

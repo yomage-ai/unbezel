@@ -6,9 +6,14 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_exec;
+pub mod ipc;
 pub mod session;
 
 pub use agent_exec::execute_agent_action;
+pub use ipc::{
+    ControlEndpointInfo, DaemonControlState, IpcCommand, IpcServerGuard, call_daemon,
+    default_control_path, start_ipc_server,
+};
 pub use session::{
     LiveControlClient, LivePeerHandle, LivePeerRuntime, PlatformServices, RuntimeCommand,
     RuntimeConfig, RuntimeNotification, split_platform_bundle,

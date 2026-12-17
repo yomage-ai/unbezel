@@ -7,7 +7,7 @@ use unbezel_proto::{
     AgentAction, AgentKeyboardAction, AgentPointerAction, KeyCode, MouseButton, ScreenRegion,
 };
 
-use crate::ipc::{IpcCommand, call_daemon};
+use unbezel_runtime::{IpcCommand, call_daemon};
 
 pub(crate) fn run_ctl_command(args: &[String]) {
     let sub = args.first().map_or("help", String::as_str);

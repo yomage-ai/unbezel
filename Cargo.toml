@@ -8,6 +8,7 @@ members = [
     "crates/unbezel-runtime",
     "crates/unbezel-cli",
     "crates/unbezel-perf",
+    "crates/unbezel-app",
 ]
 
 [workspace.package]
@@ -30,8 +31,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 sha2 = "0.10"
+tao = "0.38"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "signal"] }
+wry = "0.58"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

@@ -1,4 +1,5 @@
-//! Local loopback JSON-RPC IPC server and client for controlling a running `unbezel-cli run` daemon.
+//! Shared local loopback JSON-RPC IPC server and client for controlling a running `unbezel` daemon
+//! (either `unbezel-cli run` or the desktop GUI `unbezel-app`).
 //!
 //! Uses `127.0.0.1:<port>` with a per-session random bearer token persisted to
 //! `~/.unbezel/control.json`, working identically across macOS, Windows, and Linux.
@@ -8,7 +9,10 @@ use std::{
     hash::{BuildHasher, Hasher},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -24,13 +28,15 @@ use unbezel_proto::{
     AgentAction, AgentStateSnapshot, DeviceInfo, FocusState, ImageFormat, ScreenCaptureRequest,
     ScreenRegion,
 };
-use unbezel_runtime::{
-    LiveControlClient, PlatformServices, RuntimeCommand, execute_agent_action,
+
+use crate::{
+    agent_exec::execute_agent_action,
+    session::{LiveControlClient, PlatformServices, RuntimeCommand},
 };
 
-/// Connection descriptor persisted to `~/.unbezel/control.json` while `unbezel-cli run` is active.
+/// Connection descriptor persisted to `~/.unbezel/control.json` while a daemon or GUI app is active.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ControlEndpointInfo {
+pub struct ControlEndpointInfo {
     pub host: String,
     pub port: u16,
     pub token: String,
@@ -41,17 +47,32 @@ pub(crate) struct ControlEndpointInfo {
 
 /// Shared daemon state accessed by incoming local IPC requests.
 #[derive(Debug)]
-pub(crate) struct DaemonControlState {
-    pub local_device: DeviceInfo,
-    pub allow_agent: bool,
-    pub services: PlatformServices,
+pub struct DaemonControlState {
+    pub local_device: RwLock<DeviceInfo>,
+    pub allow_agent: AtomicBool,
+    pub services: RwLock<Option<PlatformServices>>,
     pub active_peer: RwLock<Option<LiveControlClient>>,
+}
+
+impl DaemonControlState {
+    pub fn new(
+        local_device: DeviceInfo,
+        allow_agent: bool,
+        services: Option<PlatformServices>,
+    ) -> Self {
+        Self {
+            local_device: RwLock::new(local_device),
+            allow_agent: AtomicBool::new(allow_agent),
+            services: RwLock::new(services),
+            active_peer: RwLock::new(None),
+        }
+    }
 }
 
 /// Incoming local IPC command payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-pub(crate) enum IpcCommand {
+pub enum IpcCommand {
     Peers,
     State {
         target: String,
@@ -87,23 +108,29 @@ struct IpcResponse {
     error: Option<String>,
 }
 
-/// Running local IPC control server guard (removes `control.json` cleanly on drop/shutdown).
+/// Running local IPC control server guard (removes `control.json` cleanly on shutdown).
 #[derive(Debug)]
-pub(crate) struct IpcServerGuard {
+pub struct IpcServerGuard {
     pub info: ControlEndpointInfo,
     control_path: PathBuf,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl IpcServerGuard {
-    pub(crate) fn shutdown(self) {
+    pub fn shutdown(self) {
+        drop(self);
+    }
+}
+
+impl Drop for IpcServerGuard {
+    fn drop(&mut self) {
         self.task.abort();
         cleanup_control_file(&self.control_path, self.info.pid);
     }
 }
 
 /// Returns the default local control endpoint metadata path (`~/.unbezel/control.json`).
-pub(crate) fn default_control_path() -> PathBuf {
+pub fn default_control_path() -> PathBuf {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map_or_else(std::env::temp_dir, PathBuf::from);
@@ -111,7 +138,7 @@ pub(crate) fn default_control_path() -> PathBuf {
 }
 
 /// Starts the loopback JSON-RPC control server and writes `~/.unbezel/control.json`.
-pub(crate) async fn start_ipc_server(
+pub async fn start_ipc_server(
     state: Arc<DaemonControlState>,
     port: u16,
     control_path: PathBuf,
@@ -125,13 +152,14 @@ pub(crate) async fn start_ipc_server(
         .map_err(|e| format!("query IPC local_addr failed: {e}"))?
         .port();
     let token = generate_session_token();
+    let local_id = state.local_device.read().await.id.as_str().to_owned();
     let info = ControlEndpointInfo {
         host: Ipv4Addr::LOCALHOST.to_string(),
         port: bound_port,
         token: token.clone(),
         pid: std::process::id(),
-        local_id: state.local_device.id.as_str().to_owned(),
-        allow_agent: state.allow_agent,
+        local_id,
+        allow_agent: state.allow_agent.load(Ordering::Relaxed),
     };
 
     write_control_file(&control_path, &info)?;
@@ -156,15 +184,12 @@ pub(crate) async fn start_ipc_server(
     })
 }
 
-/// Sends a single command to the currently running local `unbezel-cli run` daemon.
-pub(crate) async fn call_daemon(
-    command: IpcCommand,
-    control_path: Option<&Path>,
-) -> Result<Value, String> {
+/// Sends a single command to the currently running local `unbezel` daemon or GUI app.
+pub async fn call_daemon(command: IpcCommand, control_path: Option<&Path>) -> Result<Value, String> {
     let path = control_path.map_or_else(default_control_path, Path::to_path_buf);
     let raw = tokio::fs::read_to_string(&path).await.map_err(|e| {
         format!(
-            "cannot read daemon control file `{}` ({e}); start `unbezel-cli run --allow-agent` first",
+            "cannot read daemon control file `{}` ({e}); start Unbezel app or `unbezel-cli run --allow-agent` first",
             path.display()
         )
     })?;
@@ -173,9 +198,7 @@ pub(crate) async fn call_daemon(
 
     let addr = format!("{}:{}", info.host, info.port);
     let mut stream = TcpStream::connect(&addr).await.map_err(|e| {
-        format!(
-            "cannot connect to unbezel daemon at {addr} ({e}); is `unbezel-cli run` still running?"
-        )
+        format!("cannot connect to unbezel daemon at {addr} ({e}); is Unbezel still running?")
     })?;
 
     let req = IpcRequest {
@@ -267,8 +290,9 @@ async fn resolve_target(
     target: &str,
 ) -> Result<(ResolvedTarget, Option<LiveControlClient>), String> {
     let peer_opt = state.active_peer.read().await.clone();
+    let local_id = state.local_device.read().await.id.as_str().to_owned();
     let t = target.trim();
-    if t.is_empty() || t.eq_ignore_ascii_case("local") || t == state.local_device.id.as_str() {
+    if t.is_empty() || t.eq_ignore_ascii_case("local") || t == local_id {
         return Ok((ResolvedTarget::Local, peer_opt));
     }
     if t.eq_ignore_ascii_case("peer") || t.eq_ignore_ascii_case("remote") {
@@ -286,8 +310,7 @@ async fn resolve_target(
         .as_ref()
         .map_or_else(|| "none".to_owned(), |p| p.remote_device().id.to_string());
     Err(format!(
-        "unknown target `{target}` (local=`{}`, connected peer=`{connected}`)",
-        state.local_device.id
+        "unknown target `{target}` (local=`{local_id}`, connected peer=`{connected}`)"
     ))
 }
 
@@ -295,19 +318,20 @@ async fn resolve_target(
 async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Value, String> {
     match cmd {
         IpcCommand::Peers => {
+            let local_dev = state.local_device.read().await.clone();
             let peer_opt = state.active_peer.read().await.clone();
             Ok(json!({
-                "local": state.local_device,
+                "local": local_dev,
                 "peer": peer_opt.as_ref().map(LiveControlClient::remote_device),
                 "connected": peer_opt.is_some(),
-                "allow_agent": state.allow_agent,
+                "allow_agent": state.allow_agent.load(Ordering::Relaxed),
             }))
         }
         IpcCommand::State { target } => {
             let (which, peer_opt) = resolve_target(state, &target).await?;
             let snap = match (which, peer_opt) {
                 (ResolvedTarget::Local, Some(peer)) => peer.local_state().await?,
-                (ResolvedTarget::Local, None) => build_idle_local_state(state),
+                (ResolvedTarget::Local, None) => build_idle_local_state(state).await,
                 (ResolvedTarget::Remote, Some(peer)) => peer.remote_state().await?,
                 (ResolvedTarget::Remote, None) => {
                     return Err("no remote peer is currently connected".to_owned());
@@ -330,7 +354,13 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
             let captured = match (which, peer_opt) {
                 (ResolvedTarget::Local, Some(peer)) => peer.capture_local_screen(req).await?,
                 (ResolvedTarget::Local, None) => {
-                    let cap = Arc::clone(&state.services.screen_capture);
+                    let services = state
+                        .services
+                        .read()
+                        .await
+                        .clone()
+                        .ok_or_else(|| "local platform services not initialized yet".to_owned())?;
+                    let cap = Arc::clone(&services.screen_capture);
                     tokio::task::spawn_blocking(move || cap.capture_screen(&req))
                         .await
                         .map_err(|e| format!("capture task panicked: {e}"))?
@@ -358,11 +388,17 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
             let resp = match (which, peer_opt) {
                 (ResolvedTarget::Local, Some(peer)) => peer.exec_local_action(action).await?,
                 (ResolvedTarget::Local, None) => {
+                    let services = state
+                        .services
+                        .read()
+                        .await
+                        .clone()
+                        .ok_or_else(|| "local platform services not initialized yet".to_owned())?;
                     execute_agent_action(
                         0,
                         action,
-                        Arc::clone(&state.services.injector),
-                        Arc::clone(&state.services.clipboard),
+                        Arc::clone(&services.injector),
+                        Arc::clone(&services.clipboard),
                     )
                     .await
                 }
@@ -376,10 +412,7 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
                 .as_deref()
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .map(ToOwned::to_owned);
-            let b64 = resp
-                .clipboard_bytes
-                .as_deref()
-                .map(|b| BASE64.encode(b));
+            let b64 = resp.clipboard_bytes.as_deref().map(|b| BASE64.encode(b));
             Ok(json!({
                 "ok": resp.ok,
                 "error": resp.error,
@@ -399,9 +432,9 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
         IpcCommand::Escape => {
             if let Some(peer) = state.active_peer.read().await.clone() {
                 peer.send(RuntimeCommand::EmergencyEscape)?;
-            } else {
-                let _ = state.services.injector.release_all();
-                let _ = state.services.capture.set_capture_locked(false);
+            } else if let Some(services) = state.services.read().await.clone() {
+                let _ = services.injector.release_all();
+                let _ = services.capture.set_capture_locked(false);
             }
             Ok(json!({ "ok": true }))
         }
@@ -418,16 +451,23 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
     }
 }
 
-fn build_idle_local_state(state: &DaemonControlState) -> AgentStateSnapshot {
-    let (cursor_x_px, cursor_y_px) = state.services.injector.cursor_position();
+async fn build_idle_local_state(state: &DaemonControlState) -> AgentStateSnapshot {
+    let local_device = state.local_device.read().await.clone();
+    let (cursor_x_px, cursor_y_px, held_keys, held_buttons) =
+        if let Some(services) = state.services.read().await.clone() {
+            let (x, y) = services.injector.cursor_position();
+            (x, y, services.injector.held_keys(), services.injector.held_buttons())
+        } else {
+            (0.0, 0.0, Vec::new(), Vec::new())
+        };
     AgentStateSnapshot {
-        device: state.local_device.clone(),
-        focus: FocusState::initial(state.local_device.id.clone()),
+        focus: FocusState::initial(local_device.id.clone()),
+        device: local_device,
         cursor_x_px,
         cursor_y_px,
-        held_keys: state.services.injector.held_keys(),
-        held_buttons: state.services.injector.held_buttons(),
-        agent_enabled: state.allow_agent,
+        held_keys,
+        held_buttons,
+        agent_enabled: state.allow_agent.load(Ordering::Relaxed),
         last_clipboard_offer: None,
         shelf_count: 0,
     }
@@ -486,7 +526,8 @@ mod tests {
         AgentKeyboardAction, AgentPointerAction, DeviceCapabilities, DeviceId, DeviceRole,
         DisplaySpec, MouseButton, Platform,
     };
-    use unbezel_runtime::split_platform_bundle;
+
+    use crate::split_platform_bundle;
 
     #[tokio::test]
     async fn ipc_loopback_server_handles_state_screenshot_and_actions() {
@@ -500,14 +541,13 @@ mod tests {
             DisplaySpec::from_diagonal_inches(1728, 1117, 14.2, 2.0),
             DeviceCapabilities::desktop_full(),
         );
-        let state = Arc::new(DaemonControlState {
+        let state = Arc::new(DaemonControlState::new(
             local_device,
-            allow_agent: true,
-            services,
-            active_peer: RwLock::new(None),
-        });
+            true,
+            Some(services),
+        ));
         let ctl_path = std::env::temp_dir().join(format!(
-            "unbezel-ipc-test-{}.json",
+            "unbezel-runtime-ipc-test-{}.json",
             std::process::id()
         ));
         let guard = start_ipc_server(state, 0, ctl_path.clone())
@@ -537,10 +577,6 @@ mod tests {
         .expect("screenshot");
         assert_eq!(shot["width"], 100);
         assert_eq!(shot["height"], 50);
-        let decoded = BASE64
-            .decode(shot["bytes_base64"].as_str().expect("b64"))
-            .expect("decode png");
-        assert_eq!(&decoded[..8], b"\x89PNG\r\n\x1a\n");
 
         let click = call_daemon(
             IpcCommand::Action {

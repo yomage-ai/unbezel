@@ -26,6 +26,75 @@ pub use traits::{
 
 use unbezel_proto::DisplaySpec;
 
+/// OS privacy permission category relevant to `unbezel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionKind {
+    Accessibility,
+    ScreenRecording,
+    LocalNetwork,
+}
+
+/// Live snapshot of OS-level permissions required for input hooks and remote screen capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionStatus {
+    pub accessibility: bool,
+    pub screen_recording: bool,
+    pub needs_accessibility_prompt: bool,
+    pub needs_screen_recording_prompt: bool,
+}
+
+/// Checks OS privacy permissions (macOS TCC; Windows does not require separate Accessibility/Screen TCC prompts).
+pub fn check_os_permissions() -> PermissionStatus {
+    #[cfg(target_os = "macos")]
+    {
+        mac::check_permissions()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        PermissionStatus {
+            accessibility: true,
+            screen_recording: true,
+            needs_accessibility_prompt: false,
+            needs_screen_recording_prompt: false,
+        }
+    }
+}
+
+/// Requests an OS permission (shows native macOS prompt and registers this app in Privacy lists).
+pub fn request_os_permission(kind: PermissionKind) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::request_permission(kind)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = kind;
+        true
+    }
+}
+
+/// Opens the relevant OS privacy / firewall settings panel.
+pub fn open_permission_settings(kind: PermissionKind) -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::open_permission_settings(kind)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = kind;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", "ms-settings:windowsdefender"])
+            .spawn()
+            .map_err(|e| PlatformError::Os(format!("open Windows settings failed: {e}")))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = kind;
+        Ok(())
+    }
+}
+
 /// Queries the primary display's pixel resolution and physical millimeter dimensions.
 pub fn query_primary_display() -> DisplaySpec {
     #[cfg(target_os = "windows")]
