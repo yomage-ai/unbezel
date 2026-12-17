@@ -6,7 +6,7 @@ use std::{
 };
 
 use tokio::{sync::RwLock, time::timeout};
-use unbezel_platform::{query_primary_display, start_native_platform};
+use unbezel_platform::{MockPlatform, query_primary_display, start_native_platform};
 use unbezel_proto::{
     DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, Edge, Platform,
 };
@@ -43,6 +43,7 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let allow_agent = has_flag(args, "--allow-agent");
+    let headless = has_flag(args, "--headless");
     let once = has_flag(args, "--once");
     let inbox = parse_flag(args, "--inbox").map_or_else(
         || std::env::temp_dir().join("unbezel-shelf-inbox"),
@@ -51,7 +52,13 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
 
     // Pre-flight native platform initialization BEFORE connecting/listening so permission errors
     // fail fast and OS hooks persist seamlessly across peer reconnects.
-    let platform = start_native_platform().map_err(|e| e.to_string())?;
+    // `--headless` uses MockPlatform locally so AI/CI controllers can drive remote peers without OS hook permissions.
+    let platform = if headless {
+        let (_mock, bundle) = MockPlatform::create();
+        bundle
+    } else {
+        start_native_platform().map_err(|e| e.to_string())?
+    };
     let (services, mut plat_rx) = split_platform_bundle(platform)?;
 
     let display = query_primary_display();
