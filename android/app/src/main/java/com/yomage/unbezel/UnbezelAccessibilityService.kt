@@ -1,0 +1,340 @@
+package com.yomage.unbezel
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Display
+import android.view.Gravity
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import java.io.ByteArrayOutputStream
+import kotlin.math.hypot
+import kotlin.math.max
+
+/**
+ * Rootless Android input & screen-capture engine powered by AccessibilityService.
+ * Renders the Unbezel pointer overlay, dispatches tap/drag/scroll gestures, injects
+ * Unicode text into focused inputs, and captures screenshots on Android 11+.
+ */
+class UnbezelAccessibilityService : AccessibilityService() {
+    companion object {
+        @Volatile
+        var instance: UnbezelAccessibilityService? = null
+            private set
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var wm: WindowManager? = null
+    private var cursorView: CursorOverlayView? = null
+
+    private var dragActive = false
+    private var dragStartX = 0f
+    private var dragStartY = 0f
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        UnbezelState.accessibilityConnected = true
+        UnbezelState.appendLog("ok", "Android 无障碍服务已连接（支持光标、手势、文本注入与截屏）")
+        attachCursorOverlay()
+        UnbezelState.notifyChanged()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Focus tracking handled on demand via rootInActiveWindow.
+    }
+
+    override fun onInterrupt() {
+        hideCursor()
+    }
+
+    override fun onDestroy() {
+        detachCursorOverlay()
+        instance = null
+        UnbezelState.accessibilityConnected = false
+        UnbezelState.notifyChanged()
+        super.onDestroy()
+    }
+
+    private fun attachCursorOverlay() {
+        mainHandler.post {
+            try {
+                if (cursorView != null) return@post
+                val manager = getSystemService(WINDOW_SERVICE) as WindowManager
+                val view = CursorOverlayView(this)
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                }
+                manager.addView(view, params)
+                wm = manager
+                cursorView = view
+            } catch (t: Throwable) {
+                UnbezelState.appendLog("warn", "光标悬浮层初始化失败: ${t.message}")
+            }
+        }
+    }
+
+    private fun detachCursorOverlay() {
+        mainHandler.post {
+            try {
+                cursorView?.let { wm?.removeView(it) }
+            } catch (_: Throwable) {
+            }
+            cursorView = null
+            wm = null
+        }
+    }
+
+    fun movePointer(xPx: Float, yPx: Float, visible: Boolean) {
+        mainHandler.post {
+            cursorView?.updateCursor(xPx, yPx, visible)
+        }
+    }
+
+    fun hideCursor() {
+        dragActive = false
+        mainHandler.post {
+            cursorView?.updateCursor(-100f, -100f, false)
+        }
+    }
+
+    fun handleMouseButton(xPx: Float, yPx: Float, button: Int, down: Boolean) {
+        mainHandler.post {
+            when (button) {
+                0 -> { // Left button: tap or drag
+                    if (down) {
+                        dragActive = true
+                        dragStartX = xPx
+                        dragStartY = yPx
+                    } else if (dragActive) {
+                        dragActive = false
+                        val dist = hypot(xPx - dragStartX, yPx - dragStartY)
+                        if (dist < 18f) {
+                            dispatchTap(xPx, yPx)
+                        } else {
+                            dispatchDrag(dragStartX, dragStartY, xPx, yPx, 240L)
+                        }
+                    }
+                }
+                1 -> { // Right button -> Android Back
+                    if (down) performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+                2 -> { // Middle button -> Android Home
+                    if (down) performGlobalAction(GLOBAL_ACTION_HOME)
+                }
+                3 -> { // Back button -> Back
+                    if (down) performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+                4 -> { // Forward button -> Recents
+                    if (down) performGlobalAction(GLOBAL_ACTION_RECENTS)
+                }
+            }
+        }
+    }
+
+    fun handleScroll(xPx: Float, yPx: Float, dx: Float, dy: Float) {
+        mainHandler.post {
+            val dm = resources.displayMetrics
+            val cx = xPx.coerceIn(40f, dm.widthPixels - 40f)
+            val cy = yPx.coerceIn(120f, dm.heightPixels - 120f)
+            val stepY = (dy * 65f).coerceIn(-360f, 360f)
+            val stepX = (dx * 65f).coerceIn(-360f, 360f)
+            if (hypot(stepX, stepY) < 4f) return@post
+            val endX = (cx + stepX).coerceIn(20f, dm.widthPixels - 20f)
+            val endY = (cy + stepY).coerceIn(40f, dm.heightPixels - 40f)
+            dispatchDrag(cx, cy, endX, endY, 120L)
+        }
+    }
+
+    fun handleKey(keyName: String, down: Boolean) {
+        if (!down) return
+        mainHandler.post {
+            when (keyName) {
+                "Escape" -> performGlobalAction(GLOBAL_ACTION_BACK)
+                "Home", "MetaLeft", "MetaRight" -> performGlobalAction(GLOBAL_ACTION_HOME)
+                "Backspace" -> mutateFocusedText { existing ->
+                    if (existing.isNotEmpty()) existing.dropLast(1) else existing
+                }
+                "Space" -> appendText(" ")
+                "Enter" -> {
+                    val focused = findFocusedEditable()
+                    if (focused != null) {
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                        }
+                        focused.recycle()
+                    }
+                }
+                else -> {
+                    val ch = keyNameToChar(keyName)
+                    if (ch != null) appendText(ch.toString())
+                }
+            }
+        }
+    }
+
+    fun handleTypeText(text: String) {
+        mainHandler.post {
+            appendText(text)
+        }
+    }
+
+    fun captureScreenAsync(requestId: Long, maxWidth: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            UnbezelNative.nativeCompleteScreenshot(
+                requestId,
+                null,
+                0,
+                0,
+                "Android 11+ (API 30) required for Accessibility takeScreenshot"
+            )
+            return
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        Thread {
+                            try {
+                                val hwBuf = screenshot.hardwareBuffer
+                                val cs = screenshot.colorSpace
+                                val hwBmp = Bitmap.wrapHardwareBuffer(hwBuf, cs)
+                                hwBuf.close()
+                                if (hwBmp == null) {
+                                    UnbezelNative.nativeCompleteScreenshot(
+                                        requestId,
+                                        null,
+                                        0,
+                                        0,
+                                        "wrapHardwareBuffer returned null"
+                                    )
+                                    return@Thread
+                                }
+                                val softBmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                hwBmp.recycle()
+
+                                val finalBmp = if (maxWidth > 0 && softBmp.width > maxWidth) {
+                                    val targetH = max(
+                                        1,
+                                        (softBmp.height.toLong() * maxWidth / softBmp.width).toInt()
+                                    )
+                                    Bitmap.createScaledBitmap(softBmp, maxWidth, targetH, true).also {
+                                        softBmp.recycle()
+                                    }
+                                } else {
+                                    softBmp
+                                }
+
+                                val out = ByteArrayOutputStream(64 * 1024)
+                                finalBmp.compress(Bitmap.CompressFormat.PNG, 90, out)
+                                val w = finalBmp.width
+                                val h = finalBmp.height
+                                finalBmp.recycle()
+
+                                UnbezelNative.nativeCompleteScreenshot(
+                                    requestId,
+                                    out.toByteArray(),
+                                    w,
+                                    h,
+                                    ""
+                                )
+                            } catch (t: Throwable) {
+                                UnbezelNative.nativeCompleteScreenshot(
+                                    requestId,
+                                    null,
+                                    0,
+                                    0,
+                                    "screenshot encode error: ${t.message}"
+                                )
+                            }
+                        }.start()
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        UnbezelNative.nativeCompleteScreenshot(
+                            requestId,
+                            null,
+                            0,
+                            0,
+                            "Android takeScreenshot failed (code=$errorCode)"
+                        )
+                    }
+                }
+            )
+        } catch (t: Throwable) {
+            UnbezelNative.nativeCompleteScreenshot(
+                requestId,
+                null,
+                0,
+                0,
+                "takeScreenshot exception: ${t.message}"
+            )
+        }
+    }
+
+    private fun dispatchTap(x: Float, y: Float) {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 40L)
+        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    private fun dispatchDrag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+        val path = Path().apply {
+            moveTo(x1, y1)
+            lineTo(x2, y2)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    private fun findFocusedEditable(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        return root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+    }
+
+    private fun appendText(text: String) {
+        mutateFocusedText { existing -> existing + text }
+    }
+
+    private fun mutateFocusedText(transform: (String) -> String) {
+        val node = findFocusedEditable() ?: return
+        try {
+            val current = node.text?.toString() ?: ""
+            val updated = transform(current)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
+            }
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        } finally {
+            node.recycle()
+        }
+    }
+
+    private fun keyNameToChar(name: String): Char? {
+        if (name.startsWith("Key") && name.length == 4) {
+            return name[3].lowercaseChar()
+        }
+        if (name.startsWith("Digit") && name.length == 6) {
+            return name[5]
+        }
+        return null
+    }
+}

@@ -1,5 +1,10 @@
 /target
 /dist
+/android/.gradle
+/android/build
+/android/app/build
+/android/app/src/main/jniLibs
+/android/local.properties
 **/*.rs.bk
 *.pdb
 .DS_Store

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="unbezel_blue">#284EF5</color>
+    <color name="unbezel_blue_dark">#1D3FD9</color>
+    <color name="unbezel_blue_soft">#EEF2FF</color>
+    <color name="unbezel_ink">#14161C</color>
+    <color name="unbezel_fog">#F5F7FB</color>
+    <color name="unbezel_muted">#667085</color>
+    <color name="unbezel_border">#E4E7EC</color>
+    <color name="unbezel_ok">#12B76A</color>
+    <color name="unbezel_warn">#F79009</color>
+    <color name="unbezel_err">#F04438</color>
+    <color name="white">#FFFFFF</color>
+</resources>
