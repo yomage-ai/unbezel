@@ -874,6 +874,11 @@ impl InputInjector for WinInputInjector {
     }
 }
 
+/// Creates a standalone Windows clipboard backend without installing input hooks.
+pub fn create_local_clipboard() -> Arc<dyn ClipboardBackend> {
+    Arc::new(WinClipboardBackend::new())
+}
+
 #[derive(Debug)]
 struct WinClipboardBackend {
     png_format: u32,

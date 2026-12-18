@@ -6,9 +6,13 @@
 mod bridge;
 
 use std::{
+    collections::HashSet,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -20,12 +24,13 @@ use jni::{
 use serde_json::json;
 use tokio::{
     runtime::Runtime,
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::timeout,
 };
 use unbezel_platform::PlatformEvent;
 use unbezel_proto::{
-    DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge, Platform,
+    DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge, PayloadId,
+    PayloadKind, Platform,
 };
 use unbezel_runtime::{
     LiveControlClient, LivePeerRuntime, PlatformServices, RuntimeCommand, RuntimeConfig,
@@ -40,6 +45,12 @@ struct ActiveSession {
     join: tokio::task::JoinHandle<mpsc::UnboundedReceiver<PlatformEvent>>,
 }
 
+struct PendingInboundSlot {
+    req_id: u64,
+    fingerprint: String,
+    reply: oneshot::Sender<bool>,
+}
+
 struct AndroidEngine {
     rt: Runtime,
     local_device: DeviceInfo,
@@ -50,6 +61,10 @@ struct AndroidEngine {
     services: PlatformServices,
     plat_rx: Option<mpsc::UnboundedReceiver<PlatformEvent>>,
     active_peer: Arc<tokio::sync::RwLock<Option<LiveControlClient>>>,
+    allow_agent: Arc<AtomicBool>,
+    trusted_fps: Arc<Mutex<HashSet<String>>>,
+    pending_inbound: Arc<Mutex<Option<PendingInboundSlot>>>,
+    next_pending_id: Arc<AtomicU64>,
     session: Option<ActiveSession>,
 }
 
@@ -189,6 +204,10 @@ fn init_inner(
         services,
         plat_rx: Some(plat_rx),
         active_peer: Arc::new(tokio::sync::RwLock::new(None)),
+        allow_agent: Arc::new(AtomicBool::new(false)),
+        trusted_fps: Arc::new(Mutex::new(HashSet::new())),
+        pending_inbound: Arc::new(Mutex::new(None)),
+        next_pending_id: Arc::new(AtomicU64::new(1)),
         session: None,
     });
 
@@ -205,14 +224,20 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeStartListen(
     port: jint,
     side: JString<'_>,
     allow_agent: jboolean,
+    trusted_fps: JString<'_>,
 ) -> jstring {
     let side_str: String = env
         .get_string(&side)
         .map_or_else(|_| "top".to_owned(), Into::into);
+    let trusted_csv: String = if trusted_fps.is_null() {
+        String::new()
+    } else {
+        env.get_string(&trusted_fps).map_or_default(Into::into)
+    };
     let edge = parse_edge(&side_str);
     let allow = allow_agent != 0;
 
-    let res = start_listen_inner(port.max(0) as u16, edge, allow);
+    let res = start_listen_inner(port.max(0) as u16, edge, allow, &trusted_csv);
     let out = match res {
         Ok(v) => v.to_string(),
         Err(e) => json!({ "ok": false, "error": e }).to_string(),
@@ -226,12 +251,24 @@ fn start_listen_inner(
     port: u16,
     side: Edge,
     allow_agent: bool,
+    trusted_csv: &str,
 ) -> Result<serde_json::Value, String> {
     let mut guard = engine_cell().lock().expect("engine lock");
     let eng = guard
         .as_mut()
         .ok_or_else(|| "Unbezel engine not initialized".to_owned())?;
     stop_active(eng);
+
+    {
+        let mut set = eng.trusted_fps.lock().expect("trusted_fps lock");
+        set.clear();
+        for token in trusted_csv.split(',') {
+            let clean = token.trim();
+            if !clean.is_empty() {
+                set.insert(clean.to_ascii_uppercase());
+            }
+        }
+    }
 
     let plat_rx = eng
         .plat_rx
@@ -261,6 +298,11 @@ fn start_listen_inner(
     let services = eng.services.clone();
     let bridge = Arc::clone(&eng.bridge);
     let active_peer = Arc::clone(&eng.active_peer);
+    eng.allow_agent.store(allow_agent, Ordering::Relaxed);
+    let allow_flag = Arc::clone(&eng.allow_agent);
+    let trusted_fps = Arc::clone(&eng.trusted_fps);
+    let pending_inbound = Arc::clone(&eng.pending_inbound);
+    let next_pending_id = Arc::clone(&eng.next_pending_id);
     let addr_copy = listen_addr.clone();
 
     let join = eng.rt.spawn(async move {
@@ -289,12 +331,77 @@ fn start_listen_inner(
             };
 
             let peer = session.remote_device().clone();
+            let peer_fp = session.remote_fingerprint().short_code();
+            let already_trusted = trusted_fps
+                .lock()
+                .expect("trusted_fps lock")
+                .contains(&peer_fp.to_ascii_uppercase());
+
+            if !already_trusted {
+                // Hold untrusted inbound peer outside LivePeerRuntime until user explicitly approves.
+                let req_id = next_pending_id.fetch_add(1, Ordering::Relaxed);
+                let (reply_tx, reply_rx) = oneshot::channel();
+                {
+                    let mut slot = pending_inbound.lock().expect("pending_inbound lock");
+                    *slot = Some(PendingInboundSlot {
+                        req_id,
+                        fingerprint: peer_fp.clone(),
+                        reply: reply_tx,
+                    });
+                }
+                let plat_str = format!("{:?}", peer.platform);
+                let remote_addr = session.remote_addr().to_string();
+                bridge.emit_inbound_pending(
+                    req_id,
+                    peer.id.as_str(),
+                    &plat_str,
+                    &peer_fp,
+                    &remote_addr,
+                );
+                bridge.emit_log(
+                    "warn",
+                    &format!("收到未知设备「{}」（配对码 {peer_fp}）接入请求，等待人工确认", peer.id),
+                );
+
+                let decision = tokio::select! {
+                    _ = stop_rx.changed() => None,
+                    res = timeout(Duration::from_secs(60), reply_rx) => match res {
+                        Ok(Ok(approved)) => Some(approved),
+                        _ => Some(false),
+                    }
+                };
+                {
+                    let mut slot = pending_inbound.lock().expect("pending_inbound lock");
+                    if slot.as_ref().is_some_and(|s| s.req_id == req_id) {
+                        *slot = None;
+                    }
+                }
+                bridge.emit_inbound_cleared(req_id);
+
+                match decision {
+                    None => {
+                        session.close("listener stopped");
+                        break;
+                    }
+                    Some(false) => {
+                        session.close("inbound connection rejected or timed out");
+                        bridge.emit_log(
+                            "warn",
+                            &format!("已拒绝或超时关闭设备「{}」（配对码 {peer_fp}）的接入请求", peer.id),
+                        );
+                        continue;
+                    }
+                    Some(true) => {}
+                }
+            }
+
             let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
             bridge.emit_state_json(
                 &json!({
                     "mode": "connected",
                     "listen_addr": addr_copy,
                     "peer": peer,
+                    "peer_fp": peer_fp,
                     "rtt_ms": rtt_ms,
                 })
                 .to_string(),
@@ -305,7 +412,8 @@ fn start_listen_inner(
             );
 
             let mut cfg = RuntimeConfig::new(side, inbox_dir.clone());
-            cfg.allow_agent = allow_agent;
+            cfg.allow_agent = allow_flag.load(Ordering::Acquire);
+            cfg.allow_agent_flag = Some(Arc::clone(&allow_flag));
             cfg.engine_config.heartbeat_timeout_ms = 4_000;
             let mut handle = match LivePeerRuntime::spawn_reusable(
                 local_device.clone(),
@@ -367,15 +475,23 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeConnect(
     target: JString<'_>,
     side: JString<'_>,
     allow_agent: jboolean,
+    expected_fp: JString<'_>,
+    attempt_id: jlong,
 ) -> jstring {
     let target_str: String = env.get_string(&target).map_or_default(Into::into);
     let side_str: String = env
         .get_string(&side)
         .map_or_else(|_| "top".to_owned(), Into::into);
+    let expected_fp_str: String = if expected_fp.is_null() {
+        String::new()
+    } else {
+        env.get_string(&expected_fp).map_or_default(Into::into)
+    };
     let edge = parse_edge(&side_str);
     let allow = allow_agent != 0;
+    let pin = (!expected_fp_str.trim().is_empty()).then(|| expected_fp_str.trim().to_owned());
 
-    let res = connect_inner(&target_str, edge, allow);
+    let res = connect_inner(&target_str, edge, allow, pin, attempt_id);
     let out = match res {
         Ok(v) => v.to_string(),
         Err(e) => json!({ "ok": false, "error": e }).to_string(),
@@ -389,6 +505,8 @@ fn connect_inner(
     target_str: &str,
     side: Edge,
     allow_agent: bool,
+    expected_fp: Option<String>,
+    attempt_id: i64,
 ) -> Result<serde_json::Value, String> {
     let addr: SocketAddr = target_str
         .trim()
@@ -413,6 +531,8 @@ fn connect_inner(
     let services = eng.services.clone();
     let bridge = Arc::clone(&eng.bridge);
     let active_peer = Arc::clone(&eng.active_peer);
+    eng.allow_agent.store(allow_agent, Ordering::Relaxed);
+    let allow_flag = Arc::clone(&eng.allow_agent);
 
     let join = eng.rt.spawn(async move {
         let mut rx = plat_rx;
@@ -436,7 +556,10 @@ fn connect_inner(
                 break;
             }
             attempt = attempt.saturating_add(1);
-            bridge.emit_state_json(&json!({ "mode": "connecting", "target": addr.to_string() }).to_string());
+            bridge.emit_state_json(
+                &json!({ "mode": "connecting", "target": addr.to_string(), "attempt_id": attempt_id })
+                    .to_string(),
+            );
             bridge.emit_log("info", &format!("正在连接 {addr}..."));
 
             let session = tokio::select! {
@@ -467,12 +590,27 @@ fn connect_inner(
             };
 
             let peer = session.remote_device().clone();
+            let actual_fp = session.remote_fingerprint().short_code();
+            if let Some(ref pinned) = expected_fp
+                && !pinned.eq_ignore_ascii_case(&actual_fp)
+            {
+                session.close("fingerprint mismatch");
+                bridge.emit_log(
+                    "error",
+                    &format!(
+                        "配对码校验失败：远端实际为 {actual_fp}，与预期 {pinned} 不一致，已断开"
+                    ),
+                );
+                break;
+            }
             let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
             bridge.emit_state_json(
                 &json!({
                     "mode": "connected",
                     "peer": peer,
+                    "peer_fp": actual_fp,
                     "rtt_ms": rtt_ms,
+                    "attempt_id": attempt_id,
                 })
                 .to_string(),
             );
@@ -482,7 +620,8 @@ fn connect_inner(
             );
 
             let mut cfg = RuntimeConfig::new(side, inbox_dir.clone());
-            cfg.allow_agent = allow_agent;
+            cfg.allow_agent = allow_flag.load(Ordering::Acquire);
+            cfg.allow_agent_flag = Some(Arc::clone(&allow_flag));
             cfg.engine_config.heartbeat_timeout_ms = 4_000;
             let mut handle = match LivePeerRuntime::spawn_reusable(
                 local_device.clone(),
@@ -530,12 +669,43 @@ fn connect_inner(
         }
 
         node.close("done");
-        bridge.emit_state_json(&json!({ "mode": "idle", "peer": serde_json::Value::Null }).to_string());
+        bridge.emit_state_json(
+            &json!({ "mode": "idle", "peer": serde_json::Value::Null, "attempt_id": attempt_id })
+                .to_string(),
+        );
         rx
     });
 
     eng.session = Some(ActiveSession { stop_tx, join });
     Ok(json!({ "ok": true }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeRespondInbound(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    req_id: jlong,
+    approve: jboolean,
+    remember: jboolean,
+) {
+    let approved = approve != 0;
+    let should_remember = approved && remember != 0;
+    if let Ok(guard) = engine_cell().lock()
+        && let Some(eng) = guard.as_ref()
+    {
+        let mut slot = eng.pending_inbound.lock().expect("pending_inbound lock");
+        if slot.as_ref().is_some_and(|s| s.req_id == req_id.max(0) as u64)
+            && let Some(pending) = slot.take()
+        {
+            if should_remember {
+                eng.trusted_fps
+                    .lock()
+                    .expect("trusted_fps lock")
+                    .insert(pending.fingerprint.to_ascii_uppercase());
+            }
+            let _ = pending.reply.send(approved);
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -622,6 +792,49 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendFile(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetAllowAgent(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    allow_agent: jboolean,
+) {
+    let allow = allow_agent != 0;
+    if let Ok(guard) = engine_cell().lock()
+        && let Some(eng) = guard.as_ref()
+    {
+        // Authoritative atomic store read live by LivePeerRuntime::is_agent_allowed();
+        // avoids task-reordering races on rapid On -> Off toggles.
+        eng.allow_agent.store(allow, Ordering::Release);
+        eng.bridge.emit_log(
+            if allow { "warn" } else { "info" },
+            if allow {
+                "已开启远端 AI 截屏与操控"
+            } else {
+                "已关闭远端 AI 截屏与操控"
+            },
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeTakeShelfItem(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    payload_id: jlong,
+) {
+    if let Ok(guard) = engine_cell().lock()
+        && let Some(eng) = guard.as_ref()
+    {
+        let peer_lock = Arc::clone(&eng.active_peer);
+        let id = PayloadId(payload_id.max(0) as u64);
+        eng.rt.spawn(async move {
+            if let Some(peer) = peer_lock.read().await.clone() {
+                let _ = peer.send(RuntimeCommand::TakeShelfItem { payload_id: id });
+            }
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCompleteScreenshot(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
@@ -696,16 +909,34 @@ fn handle_note(bridge: &AndroidPlatformBridge, note: RuntimeNotification) -> boo
             false
         }
         RuntimeNotification::ShelfParked(item) => {
+            let (summary, file_count) = match &item.offer.kind {
+                PayloadKind::Files { entries } if entries.len() == 1 => {
+                    (entries[0].relative_path.clone(), 1usize)
+                }
+                PayloadKind::Files { entries } if !entries.is_empty() => (
+                    format!("{} 等 {} 个文件", entries[0].relative_path, entries.len()),
+                    entries.len(),
+                ),
+                _ => ("共享文件".to_owned(), 1usize),
+            };
+            bridge.emit_shelf_parked(
+                item.offer.id.0,
+                item.offer.source.as_str(),
+                &summary,
+                item.offer.total_bytes,
+                file_count,
+            );
             bridge.emit_log(
                 "info",
                 &format!(
-                    "中转架收到 {} 的文件（{} B）",
+                    "收到 {} 发来的文件「{summary}」（{} B）",
                     item.offer.source, item.offer.total_bytes
                 ),
             );
             false
         }
         RuntimeNotification::ShelfFileReceived {
+            payload_id,
             relative_path,
             saved_path,
             bytes_transferred,
@@ -713,6 +944,7 @@ fn handle_note(bridge: &AndroidPlatformBridge, note: RuntimeNotification) -> boo
             ..
         } => {
             bridge.emit_file_received(
+                payload_id.0,
                 &relative_path,
                 &saved_path.display().to_string(),
                 bytes_transferred,

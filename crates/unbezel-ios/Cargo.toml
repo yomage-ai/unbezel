@@ -1,0 +1,22 @@
+[package]
+name = "unbezel-ios"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "unbezel_ios"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+unbezel-platform.workspace = true
+unbezel-proto.workspace = true
+unbezel-runtime.workspace = true
+unbezel-transport.workspace = true
+
+[lints]
+workspace = true

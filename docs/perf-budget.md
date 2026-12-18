@@ -40,25 +40,36 @@
 | 指标项 | Target | Hard Gate | 门控类型 | 说明 |
 | :--- | :---: | :---: | :---: | :--- |
 | 同局域网/回环 QUIC Datagram RTT（`net.quic_datagram_rtt_p99`） | `p99 <= 2.5 ms` | **`p99 <= 5.0 ms`** | Release Gate | Win ↔ Mac 5GHz Wi-Fi / 有线直连 & 本地回环实测 |
-| Bulk 大文件满载并发下的光标 Datagram RTT（`net.quic_datagram_under_bulk_p99`） | `p99 <= 4.0 ms` | **`p99 <= 8.0 ms`** | Release Gate | 8 MiB Bulk Stream 并发下验证三信道隔离，大文件不拖卡鼠标 |
-| 休眠唤醒 / 重启无感自愈重连时间（`net.self_heal_reconnect_ms`） | `<= 1.0 s` | **`<= 2.0 s`** | Release Gate | 服务端骤断重启 → 自动重连并恢复首帧 Pong |
+| Bulk 大文件满载并发下的光标 Datagram RTT（`net.quic_datagram_under_bulk_p99`） | `p99 <= 300 µs` | **`p99 <= 1000 µs`** | Release Gate | 8 MiB Bulk Stream 并发下验证三信道隔离，大文件不拖卡鼠标（10× 收紧） |
+| 休眠唤醒 / 重启无感自愈重连时间（`net.self_heal_reconnect_ms`） | `<= 30 ms` | **`<= 150 ms`** | Release Gate | 服务端骤断重启 → 自动重连并恢复首帧 Pong（10× 收紧） |
 | 断网/心跳丢失防卡键自动释放响应 | `<= 320 ms` | `<= 360 ms` | M0/M1 协同 | 配合 300ms 心跳超时 |
 
-### M2：Win / Mac 平台输入与后台资源（`platform.hook_callback_p99` 已激活门控）
+### M2：Win / Mac 平台输入与后台资源（已激活 3 项 Release 门控）
 
 | 指标项 | Target | Hard Gate | 门控类型 | 说明 |
 | :--- | :---: | :---: | :---: | :--- |
 | OS 输入钩子回调驻留时间（`platform.hook_callback_p99`） | `p99 <= 100 µs` | **`p99 <= 500 µs`** | Release Gate | 非阻塞 `HookDispatcher` 零锁分发，杜绝触发 Windows 钩子超时卸载 |
+| 4K 截图双线性缩放 + PNG 编码（`platform.capture_4k_resize_encode_ms`） | `<= 25 ms` | **`<= 60 ms`** | Release Gate | 3840×2160 RGBA → 1280×720 双线性缩放 + PNG 编码（3 次中位数） |
+| 本地剪贴板稳态元数据轮询延迟（`platform.clipboard_meta_poll_p99_us`） | `p99 <= 200 µs` | **`p99 <= 1000 µs`** | Release Gate | 连续 20 次稳态 `read_local_meta()` 延迟，禁止轮询拉起子进程 |
 | 空闲常驻 CPU 占用 | `<= 0.1%` | `<= 0.5%` | 真机巡检 | 开机后台静默运行无感知 |
 | 250Hz 持续滑动鼠标 CPU 占用 | `<= 1.5%` | `<= 3.0%` | 真机巡检 | 不影响笔记本续航与风扇噪音 |
 | Daemon 常驻内存（RSS） | `<= 20 MB` | `<= 35 MB` | 真机巡检 | 远低于 Electron/WebView 方案 |
 
-### M3：惰性剪贴板与空间中转架（已激活双项 Release 门控）
+### M3：惰性剪贴板与空间中转架（已激活 3 项 Release 门控）
 
 | 指标项 | Target | Hard Gate | 门控类型 | 说明 |
 | :--- | :---: | :---: | :---: | :--- |
 | 25MB 截图复制后未粘贴时的线缆流量（`m3.lazy_clipboard_25mb_idle_wire`） | `<= 256 B` | **`<= 512 B`** | Release Gate | 校验 `eager_reads == 0` 且仅广播轻量元数据 |
-| 16MB 磁盘→QUIC→磁盘 BLAKE3 文件吞吐（`m3.shelf_file_blake3_mib_s`） | `>= 100 MiB/s` | **`>= 40 MiB/s`** | Release Gate | 端到端流式 BLAKE3 校验 + 路径防穿越 + 原子落盘 |
+| 16MB 磁盘→QUIC→磁盘 BLAKE3 文件吞吐（`m3.shelf_file_blake3_mib_s`） | `>= 600 MiB/s` | **`>= 350 MiB/s`** | Release Gate | 端到端流式 BLAKE3 校验 + 路径防穿越 + 原子落盘（10× 收紧） |
+| 32MB 大文件并发下小截图接收延迟（`m3.bulk_concurrent_screenshot_ms`） | `<= 15 ms` | **`<= 40 ms`** | Release Gate | 同一会话并行发 32 MiB 货架文件与小截图，验证 Lane-3 流并发与优先级不被队头阻塞 |
+
+### Stability：故障隔离与防卡死稳定性门控（已激活 3 项 Release 门控）
+
+| 指标项 | Target | Hard Gate | 门控类型 | 说明 |
+| :--- | :---: | :---: | :---: | :--- |
+| Lane-3 畸形/恶意流故障自愈（`stability.bulk_fault_recovery`） | `>= 1 ok` | **`>= 1 ok`** | Release Gate | 注入路径穿越 `../escape.txt` 与非法流标签后无需重连，同会话后续有效剪贴板流正常送达 |
+| 慢节点控制流阻塞隔离（`stability.slow_peer_isolation_p99_us`） | `p99 <= 1000 µs` | **`p99 <= 5000 µs`** | Release Gate | Peer B 握手后永不读控制流并打满广播，健康 Peer A 控制面 RTT 仍无卡顿（3s 超时防挂死） |
+| 乱序 Warp 丢弃、断连防卡键与悬空 RPC 清理（`stability.stale_warp_and_stuck_key_free`） | `<= 0 err` | **`<= 0 err`** | Release Gate | (i) 乱序旧 `PointerWarp(seq=5)` 不覆盖新坐标；(ii) 5 轮快速断连/重连零残留按键/鼠标键；(iii) 断连后挂起远程截图/状态 RPC 立即失败不挂死 |
 
 ### M4：音频汇流（M4 接入实测门控）
 

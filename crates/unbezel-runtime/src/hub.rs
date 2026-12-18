@@ -2,10 +2,10 @@
 //! Windows, macOS, Linux, and Android with live 2D millimeter layout updates.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -29,7 +29,7 @@ use unbezel_proto::{
     DatagramFrame, DeviceId, DeviceInfo, Edge, FileEntry, FocusState, KeyCode, KeyState, PayloadId,
     PayloadOffer, ScreenCaptureRequest, ShelfItem,
 };
-use unbezel_transport::{PeerSession, ReceivedBulkPayload};
+use unbezel_transport::{PeerSession, ReceivedBulkPayload, TransportError};
 
 use crate::{agent_exec::execute_agent_action, session::PlatformServices};
 
@@ -118,6 +118,12 @@ pub enum HubCommand {
         edge: Edge,
         paths: Vec<PathBuf>,
     },
+    SendFilesToPeer {
+        target: DeviceId,
+        edge: Edge,
+        paths: Vec<PathBuf>,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
     TakeShelfItem {
         payload_id: PayloadId,
         from: Option<DeviceId>,
@@ -204,6 +210,25 @@ impl DeskHubClient {
 
     fn alloc_req_id(&self) -> u64 {
         self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub async fn send_files_to_peer(
+        &self,
+        target: DeviceId,
+        edge: Edge,
+        paths: Vec<PathBuf>,
+    ) -> Result<usize, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::SendFilesToPeer {
+            target,
+            edge,
+            paths,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| "sending file offer timed out after 15s".to_owned())?
+            .map_err(|_| "hub closed before file offer reply".to_owned())?
     }
 
     pub async fn list_peers(&self) -> Result<Vec<HubPeerSnapshot>, String> {
@@ -333,6 +358,11 @@ enum PeerWireEvent {
         conn_gen: u64,
         payload: ReceivedBulkPayload,
     },
+    BulkError {
+        peer_id: DeviceId,
+        conn_gen: u64,
+        error: String,
+    },
     Disconnected {
         peer_id: DeviceId,
         conn_gen: u64,
@@ -352,6 +382,12 @@ impl ConnectedPeer {
             task.abort();
         }
     }
+}
+
+#[derive(Clone)]
+struct StagedOffer {
+    allowed_recipient: Option<DeviceId>,
+    files: Vec<(String, PathBuf)>,
 }
 
 /// Persistent multi-peer Desk Space runtime orchestrating arbitrary simultaneous peers.
@@ -374,7 +410,8 @@ pub struct DeskHubRuntime {
     last_clipboard_seq: u64,
     last_clipboard_offer: Option<PayloadOffer>,
     shelf_count: usize,
-    staged_files: HashMap<PayloadId, Vec<(String, PathBuf)>>,
+    staged_files: HashMap<PayloadId, StagedOffer>,
+    active_shelf_sends: Arc<Mutex<HashSet<(DeviceId, PayloadId)>>>,
     next_remote_req_id: u64,
     pending_captures: HashMap<u64, (DeviceId, oneshot::Sender<Result<CapturedScreen, String>>)>,
     pending_actions: HashMap<u64, (DeviceId, oneshot::Sender<Result<AgentActionResponse, String>>)>,
@@ -442,6 +479,7 @@ impl DeskHubRuntime {
             last_clipboard_offer: None,
             shelf_count: 0,
             staged_files: HashMap::new(),
+            active_shelf_sends: Arc::new(Mutex::new(HashSet::new())),
             next_remote_req_id: 0,
             pending_captures: HashMap::new(),
             pending_actions: HashMap::new(),
@@ -714,6 +752,22 @@ impl DeskHubRuntime {
                 }
                 self.handle_received_bulk(payload);
             }
+            PeerWireEvent::BulkError {
+                peer_id,
+                conn_gen,
+                error,
+            } => {
+                if self
+                    .peers
+                    .get(&peer_id)
+                    .is_none_or(|p| p.conn_gen != conn_gen)
+                {
+                    return;
+                }
+                let _ = self.notify_tx.send(HubNotification::Warning(format!(
+                    "bulk receive from `{peer_id}` failed: {error}"
+                )));
+            }
             PeerWireEvent::Disconnected {
                 peer_id,
                 conn_gen,
@@ -952,6 +1006,17 @@ impl DeskHubRuntime {
             }
             HubCommand::DropFilesToEdge { edge, paths } => {
                 self.stage_and_park_files(edge, paths, now_ms).await;
+            }
+            HubCommand::SendFilesToPeer {
+                target,
+                edge,
+                paths,
+                reply,
+            } => {
+                let res = self
+                    .stage_and_send_files_to_peer(&target, edge, paths, now_ms)
+                    .await;
+                let _ = reply.send(res);
             }
             HubCommand::TakeShelfItem { payload_id, from } => {
                 let target = self.local_device.id.clone();
@@ -1456,10 +1521,102 @@ impl DeskHubRuntime {
                 message: ControlMessage::ShelfPark(ref item),
             } = effect
             {
-                self.staged_files.insert(item.offer.id, staged.clone());
+                if self.staged_files.len() >= 32
+                    && let Some(oldest) = self.staged_files.keys().min().copied()
+                {
+                    self.staged_files.remove(&oldest);
+                }
+                self.staged_files.insert(
+                    item.offer.id,
+                    StagedOffer {
+                        allowed_recipient: None,
+                        files: staged.clone(),
+                    },
+                );
             }
             self.execute_effect(effect).await;
         }
+    }
+
+    async fn stage_and_send_files_to_peer(
+        &mut self,
+        target: &DeviceId,
+        edge: Edge,
+        paths: Vec<PathBuf>,
+        now_ms: u64,
+    ) -> Result<usize, String> {
+        let Some(peer_session) = self.peers.get(target).map(|p| p.session.clone()) else {
+            return Err(format!("设备 `{target}` 当前未连接"));
+        };
+
+        let mut entries = Vec::new();
+        let mut staged = Vec::new();
+
+        for path in paths {
+            let Ok(meta) = tokio::fs::metadata(&path).await else {
+                continue;
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            let rel_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file.bin")
+                .to_owned();
+            entries.push(FileEntry {
+                relative_path: rel_name.clone(),
+                size_bytes: meta.len(),
+                is_dir: false,
+            });
+            staged.push((rel_name, path));
+        }
+
+        if entries.is_empty() {
+            return Err("未找到可发送的文件（暂不支持直接发送文件夹）".to_owned());
+        }
+        let count = entries.len();
+
+        self.engine.handle_into(
+            EngineInput::EdgeShelfDrop {
+                edge,
+                entries,
+                now_ms,
+            },
+            &mut self.effects_buf,
+        );
+        let emitted: Vec<EngineEffect> = std::mem::take(&mut self.effects_buf);
+        let mut sent_offer = false;
+        for effect in emitted {
+            if let EngineEffect::BroadcastControl {
+                message: ControlMessage::ShelfPark(ref item),
+            } = effect
+            {
+                if self.staged_files.len() >= 32
+                    && let Some(oldest) = self.staged_files.keys().min().copied()
+                {
+                    self.staged_files.remove(&oldest);
+                }
+                self.staged_files.insert(
+                    item.offer.id,
+                    StagedOffer {
+                        allowed_recipient: Some(target.clone()),
+                        files: staged.clone(),
+                    },
+                );
+                peer_session
+                    .send_control(&ControlMessage::ShelfPark(item.clone()))
+                    .await
+                    .map_err(|e| format!("向 `{target}` 发送文件通知失败: {e}"))?;
+                sent_offer = true;
+            } else {
+                self.execute_effect(effect).await;
+            }
+        }
+        if !sent_offer {
+            return Err("未能创建文件中转架传输通知".to_owned());
+        }
+        Ok(count)
     }
 
     fn serve_clipboard_fetch(&self, peer_id: &DeviceId, offer_id: PayloadId, mime_type: String) {
@@ -1504,13 +1661,28 @@ impl DeskHubRuntime {
         let Some(peer) = self.peers.get(peer_id) else {
             return;
         };
-        let Some(files) = self.staged_files.remove(&payload_id) else {
+        let Some(offer) = self.staged_files.get(&payload_id).cloned() else {
             return;
         };
+        // Enforce recipient authorization for directed offers so other peers cannot pull them.
+        if let Some(ref allowed) = offer.allowed_recipient
+            && allowed != peer_id
+        {
+            return;
+        }
+        let key = (peer_id.clone(), payload_id);
+        {
+            let mut active = self.active_shelf_sends.lock().expect("active shelf lock");
+            if !active.insert(key.clone()) {
+                // Already sending this offer to this peer; deduplicate concurrent retries.
+                return;
+            }
+        }
+        let active_sends = Arc::clone(&self.active_shelf_sends);
         let session = peer.session.clone();
         let notify = self.notify_tx.clone();
         tokio::spawn(async move {
-            for (rel_path, src_path) in files {
+            for (rel_path, src_path) in offer.files {
                 if let Err(e) = session
                     .send_shelf_file_bulk(payload_id, rel_path, &src_path)
                     .await
@@ -1520,6 +1692,7 @@ impl DeskHubRuntime {
                     )));
                 }
             }
+            active_sends.lock().expect("active shelf lock").remove(&key);
         });
     }
 
@@ -1694,16 +1867,33 @@ fn spawn_peer_readers(
     });
 
     let bulk_task = tokio::spawn(async move {
-        while let Ok(payload) = session.accept_typed_bulk(&inbox_dir).await {
-            if wire_tx
-                .send(PeerWireEvent::Bulk {
-                    peer_id: peer_id.clone(),
-                    conn_gen,
-                    payload,
-                })
-                .is_err()
-            {
-                break;
+        loop {
+            match session.accept_typed_bulk(&inbox_dir).await {
+                Ok(payload) => {
+                    if wire_tx
+                        .send(PeerWireEvent::Bulk {
+                            peer_id: peer_id.clone(),
+                            conn_gen,
+                            payload,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(TransportError::Connection(_) | TransportError::Disconnected) => break,
+                Err(e) => {
+                    if wire_tx
+                        .send(PeerWireEvent::BulkError {
+                            peer_id: peer_id.clone(),
+                            conn_gen,
+                            error: e.to_string(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
     });

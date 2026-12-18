@@ -6,10 +6,13 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+png.workspace = true
+rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tao.workspace = true
 tokio.workspace = true
+tray-icon.workspace = true
 unbezel-platform.workspace = true
 unbezel-proto.workspace = true
 unbezel-runtime.workspace = true

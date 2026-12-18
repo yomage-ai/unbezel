@@ -129,3 +129,54 @@ pub fn start_native_platform() -> Result<PlatformBundle, PlatformError> {
         ))
     }
 }
+
+/// Creates a standalone local OS clipboard backend without starting input hooks
+/// or requiring Accessibility permission.
+pub fn create_local_clipboard() -> std::sync::Arc<dyn ClipboardBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        win::create_local_clipboard()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac::create_local_clipboard()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::sync::Arc::new(UnsupportedClipboard)
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[derive(Debug)]
+struct UnsupportedClipboard;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+impl ClipboardBackend for UnsupportedClipboard {
+    fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "native local clipboard backend is not implemented on this OS".to_owned(),
+        ))
+    }
+
+    fn read_local_bytes(&self, _mime_type: &str) -> Result<Vec<u8>, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "native local clipboard backend is not implemented on this OS".to_owned(),
+        ))
+    }
+
+    fn advertise_remote_lazy(
+        &self,
+        _offer: &unbezel_proto::PayloadOffer,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "native local clipboard backend is not implemented on this OS".to_owned(),
+        ))
+    }
+
+    fn write_local_bytes(&self, _mime_type: &str, _bytes: &[u8]) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "native local clipboard backend is not implemented on this OS".to_owned(),
+        ))
+    }
+}

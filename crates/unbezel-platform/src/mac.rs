@@ -927,6 +927,12 @@ impl InputInjector for MacInputInjector {
     }
 }
 
+/// Creates a standalone macOS clipboard backend without installing input hooks
+/// or requiring Accessibility permission.
+pub fn create_local_clipboard() -> Arc<dyn ClipboardBackend> {
+    Arc::new(MacClipboardBackend::new())
+}
+
 #[derive(Debug)]
 struct MacClipboardBackend {
     seq: AtomicU64,

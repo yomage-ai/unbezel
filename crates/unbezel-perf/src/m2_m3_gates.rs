@@ -1,7 +1,7 @@
 //! M2 + M3 performance gates:
 //! - M2 `platform.hook_callback_p99`: non-blocking OS hook callback dwell time (`<= 500 us`)
 //! - M3 `m3.lazy_clipboard_25mb_idle_wire`: bytes transmitted when copying 25 MiB screenshot before paste (`<= 512 B`)
-//! - M3 `m3.shelf_file_blake3_mib_s`: 16 MiB disk-to-disk QUIC Lane-3 file transfer with streaming BLAKE3 (`>= 40 MiB/s`)
+//! - M3 `m3.shelf_file_blake3_mib_s`: 16 MiB disk-to-disk QUIC Lane-3 file transfer with streaming BLAKE3 (`>= 350 MiB/s`)
 
 use std::{
     net::{Ipv4Addr, SocketAddr},

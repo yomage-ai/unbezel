@@ -3,36 +3,89 @@ package com.yomage.unbezel
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.Gravity
-import android.widget.EditText
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.webkit.MimeTypeMap
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.snackbar.Snackbar
+import com.google.android.material.textfield.TextInputEditText
 import java.io.File
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
+    companion object {
+        private const val PREFS_NAME = "unbezel_prefs"
+        private const val KEY_LAST_TARGET = "last_target"
+        private const val KEY_CONTROL_ROLE = "control_role"
+        private const val KEY_ALLOW_AGENT = "allow_agent"
+        private const val KEY_TRUSTED_FPS = "trusted_fingerprints"
+        private const val STATE_INTENT_CONSUMED = "intent_consumed"
+        private const val STATE_PAIR_PEER_ID = "pair_peer_id"
+        private const val STATE_PAIR_PLATFORM = "pair_platform"
+        private const val STATE_PAIR_ADDR = "pair_addr"
+        private const val STATE_PAIR_FP = "pair_fp"
+    }
+
+    private lateinit var rootCoordinator: View
     private lateinit var tvDeviceMeta: TextView
     private lateinit var tvStatusPill: TextView
+    private lateinit var cardPendingInbound: MaterialCardView
+    private lateinit var tvPendingInboundDetail: TextView
+    private lateinit var cardActiveBanner: MaterialCardView
+    private lateinit var tvActiveDetail: TextView
     private lateinit var tvAccessibilityStatus: TextView
+    private lateinit var btnAccSettingsMini: MaterialButton
+    private lateinit var llAccExpanded: LinearLayout
     private lateinit var swControlRole: MaterialSwitch
     private lateinit var swAllowAgent: MaterialSwitch
     private lateinit var btnListen: MaterialButton
     private lateinit var btnStop: MaterialButton
-    private lateinit var etTargetAddr: EditText
+    private lateinit var etTargetAddr: TextInputEditText
     private lateinit var llPeerList: LinearLayout
+    private lateinit var tvShareHint: TextView
+    private lateinit var btnPushClipboard: MaterialButton
+    private lateinit var btnPullClipboard: MaterialButton
+    private lateinit var btnSendFile: MaterialButton
+    private lateinit var llParkedFiles: LinearLayout
+    private lateinit var llReceivedFilesSection: LinearLayout
+    private lateinit var llReceivedFiles: LinearLayout
+    private lateinit var tvLogsToggle: TextView
     private lateinit var tvLogs: TextView
 
+    private var logsExpanded = false
+    private var suppressSwitchCallbacks = false
+    private var lastShownNoticeSeq = 0L
+    private var intentConsumed = false
+    private var pendingPairPeerId: String? = null
+    private var pendingPairPlatform: String? = null
+    private var pendingPairAddr: String? = null
+    private var pendingPairFp: String? = null
+    private var pairDialog: AlertDialog? = null
+
     private val stateListener: () -> Unit = { render() }
+    private val noticeListener: (UiNotice) -> Unit = { notice ->
+        if (notice.seq > lastShownNoticeSeq) {
+            lastShownNoticeSeq = notice.seq
+            showFeedback(notice.message, notice.level == "error")
+        }
+    }
 
     private val notifPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -50,22 +103,40 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        rootCoordinator = findViewById(R.id.rootCoordinator)
         tvDeviceMeta = findViewById(R.id.tvDeviceMeta)
         tvStatusPill = findViewById(R.id.tvStatusPill)
+        cardPendingInbound = findViewById(R.id.cardPendingInbound)
+        tvPendingInboundDetail = findViewById(R.id.tvPendingInboundDetail)
+        cardActiveBanner = findViewById(R.id.cardActiveBanner)
+        tvActiveDetail = findViewById(R.id.tvActiveDetail)
         tvAccessibilityStatus = findViewById(R.id.tvAccessibilityStatus)
+        btnAccSettingsMini = findViewById(R.id.btnAccSettingsMini)
+        llAccExpanded = findViewById(R.id.llAccExpanded)
         swControlRole = findViewById(R.id.swControlRole)
         swAllowAgent = findViewById(R.id.swAllowAgent)
         btnListen = findViewById(R.id.btnListen)
         btnStop = findViewById(R.id.btnStop)
         etTargetAddr = findViewById(R.id.etTargetAddr)
         llPeerList = findViewById(R.id.llPeerList)
+        tvShareHint = findViewById(R.id.tvShareHint)
+        btnPushClipboard = findViewById(R.id.btnPushClipboard)
+        btnPullClipboard = findViewById(R.id.btnPullClipboard)
+        btnSendFile = findViewById(R.id.btnSendFile)
+        llParkedFiles = findViewById(R.id.llParkedFiles)
+        llReceivedFilesSection = findViewById(R.id.llReceivedFilesSection)
+        llReceivedFiles = findViewById(R.id.llReceivedFiles)
+        tvLogsToggle = findViewById(R.id.tvLogsToggle)
         tvLogs = findViewById(R.id.tvLogs)
 
-        val prefs = getSharedPreferences("unbezel_prefs", MODE_PRIVATE)
-        val savedTarget = prefs.getString("last_target", "") ?: ""
-        if (savedTarget.isNotEmpty()) {
-            etTargetAddr.setText(savedTarget)
-        }
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val savedTarget = prefs.getString(KEY_LAST_TARGET, "") ?: ""
+        if (savedTarget.isNotEmpty()) etTargetAddr.setText(savedTarget)
+
+        suppressSwitchCallbacks = true
+        swControlRole.isChecked = prefs.getBoolean(KEY_CONTROL_ROLE, true)
+        swAllowAgent.isChecked = prefs.getBoolean(KEY_ALLOW_AGENT, false)
+        suppressSwitchCallbacks = false
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -74,78 +145,295 @@ class MainActivity : AppCompatActivity() {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        findViewById<MaterialButton>(R.id.btnOpenAccessibility).setOnClickListener {
+        val openAcc = View.OnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+        findViewById<MaterialButton>(R.id.btnOpenAccessibility).setOnClickListener(openAcc)
+        btnAccSettingsMini.setOnClickListener(openAcc)
+
+        findViewById<MaterialButton>(R.id.btnBatterySettings).setOnClickListener {
+            openBatteryOptimizationSettings()
+        }
+
+        swControlRole.setOnCheckedChangeListener { _, checked ->
+            if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(KEY_CONTROL_ROLE, checked).apply()
+            if (UnbezelState.mode == "idle") {
+                sendServiceAction(null)
+                showFeedback(
+                    if (checked) "已开启跨屏鼠标控制" else "已切换为仅剪贴板与文件模式",
+                    false
+                )
+            } else {
+                showFeedback("已保存跨屏角色设置，重新连接后生效", false)
+            }
+        }
+
+        swAllowAgent.setOnCheckedChangeListener { _, checked ->
+            if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(KEY_ALLOW_AGENT, checked).apply()
+            sendServiceAction(UnbezelService.ACTION_SET_ALLOW_AGENT)
+            showFeedback(
+                if (checked) "已实时开启远端 AI 截屏与操控" else "已实时关闭远端 AI 截屏与操控",
+                false
+            )
+        }
+
+        findViewById<MaterialButton>(R.id.btnInboundApproveTrust).setOnClickListener {
+            respondPendingInbound(approve = true, remember = true)
+        }
+        findViewById<MaterialButton>(R.id.btnInboundApproveOnce).setOnClickListener {
+            respondPendingInbound(approve = true, remember = false)
+        }
+        findViewById<MaterialButton>(R.id.btnInboundReject).setOnClickListener {
+            respondPendingInbound(approve = false, remember = false)
         }
 
         btnListen.setOnClickListener {
             sendServiceAction(UnbezelService.ACTION_START_LISTEN)
         }
-        btnStop.setOnClickListener {
+        val stopListener = View.OnClickListener {
             sendServiceAction(UnbezelService.ACTION_STOP)
         }
+        btnStop.setOnClickListener(stopListener)
+        findViewById<MaterialButton>(R.id.btnBannerStop).setOnClickListener(stopListener)
+
         findViewById<MaterialButton>(R.id.btnConnect).setOnClickListener {
-            val target = etTargetAddr.text.toString().trim()
-            if (target.isNotEmpty()) {
-                getSharedPreferences("unbezel_prefs", MODE_PRIVATE)
-                    .edit()
-                    .putString("last_target", target)
-                    .apply()
-                sendServiceAction(UnbezelService.ACTION_CONNECT) {
-                    putExtra(UnbezelService.EXTRA_TARGET, target)
-                }
+            connectFromInput()
+        }
+        etTargetAddr.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                connectFromInput()
+                true
+            } else {
+                false
             }
         }
-        findViewById<MaterialButton>(R.id.btnPushClipboard).setOnClickListener {
+
+        btnPushClipboard.setOnClickListener {
             sendServiceAction(UnbezelService.ACTION_PUSH_CLIPBOARD)
         }
-        findViewById<MaterialButton>(R.id.btnPullClipboard).setOnClickListener {
+        btnPullClipboard.setOnClickListener {
             sendServiceAction(UnbezelService.ACTION_PULL_CLIPBOARD)
         }
-        findViewById<MaterialButton>(R.id.btnSendFile).setOnClickListener {
+        btnSendFile.setOnClickListener {
             filePickerLauncher.launch(arrayOf("*/*"))
         }
 
-        // Start foreground service to initialize Rust core & LAN mDNS discovery.
+        findViewById<View>(R.id.llLogsHeader).setOnClickListener {
+            logsExpanded = !logsExpanded
+            tvLogs.visibility = if (logsExpanded) View.VISIBLE else View.GONE
+            tvLogsToggle.text = if (logsExpanded) "收起" else "展开"
+        }
+
         sendServiceAction(null)
-        handleAutomationIntent(intent)
+        intentConsumed = savedInstanceState?.getBoolean(STATE_INTENT_CONSUMED, false) ?: false
+        if (!intentConsumed) {
+            handleIncomingIntent(intent)
+        } else {
+            val pId = savedInstanceState?.getString(STATE_PAIR_PEER_ID)
+            val pPlatform = savedInstanceState?.getString(STATE_PAIR_PLATFORM)
+            val pAddr = savedInstanceState?.getString(STATE_PAIR_ADDR)
+            val pFp = savedInstanceState?.getString(STATE_PAIR_FP)
+            if (!pId.isNullOrEmpty() && !pAddr.isNullOrEmpty() && !pFp.isNullOrEmpty()) {
+                promptPairingAndConnect(pId, pPlatform ?: "桌面设备", pAddr, pFp)
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_INTENT_CONSUMED, intentConsumed)
+        outState.putString(STATE_PAIR_PEER_ID, pendingPairPeerId)
+        outState.putString(STATE_PAIR_PLATFORM, pendingPairPlatform)
+        outState.putString(STATE_PAIR_ADDR, pendingPairAddr)
+        outState.putString(STATE_PAIR_FP, pendingPairFp)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleAutomationIntent(intent)
+        intentConsumed = false
+        handleIncomingIntent(intent)
     }
 
-    private fun handleAutomationIntent(intent: Intent?) {
-        val actionCmd = intent?.getStringExtra("action")?.lowercase() ?: return
+    private fun consumeIntent() {
+        intentConsumed = true
+        setIntent(Intent(this, MainActivity::class.java))
+    }
+
+    private fun respondPendingInbound(approve: Boolean, remember: Boolean) {
+        val req = UnbezelState.pendingInbound ?: return
+        sendServiceAction(UnbezelService.ACTION_RESPOND_INBOUND) {
+            putExtra(UnbezelService.EXTRA_REQ_ID, req.reqId)
+            putExtra(UnbezelService.EXTRA_APPROVE, approve)
+            putExtra(UnbezelService.EXTRA_REMEMBER_TRUST, remember)
+        }
+    }
+
+    private fun buildPinnedUri(addr: String, peerId: String, fp: String): String {
+        val encodedId = Uri.encode(peerId.take(18))
+        val encodedFp = Uri.encode(fp.trim())
+        return "unbezel://$addr?id=$encodedId&fp=$encodedFp"
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val dataUri = intent?.data
+        if (dataUri != null && dataUri.scheme.equals("unbezel", ignoreCase = true)) {
+            consumeIntent()
+            val host = dataUri.host.orEmpty()
+            val port = dataUri.port
+            val fp = dataUri.getQueryParameter("fp")?.trim().orEmpty()
+            if (host.isEmpty() || port <= 0 || fp.isEmpty()) {
+                showFeedback("配对链接缺少有效地址或配对码（fp），已拒绝未校验连接", true)
+                return
+            }
+            val addr = "$host:$port"
+            val peerId = dataUri.getQueryParameter("id")?.trim().orEmpty().ifEmpty { host }
+            etTargetAddr.setText(buildPinnedUri(addr, peerId, fp))
+            promptPairingAndConnect(peerId, "桌面设备", addr, fp)
+            return
+        }
+
+        val actionCmd = intent?.getStringExtra("action")?.lowercase(Locale.US) ?: return
+        consumeIntent()
         when (actionCmd) {
             "listen" -> sendServiceAction(UnbezelService.ACTION_START_LISTEN)
             "stop" -> sendServiceAction(UnbezelService.ACTION_STOP)
             "connect" -> {
                 val target = intent.getStringExtra("target")?.trim().orEmpty()
                 if (target.isNotEmpty()) {
-                    etTargetAddr.setText(target)
-                    getSharedPreferences("unbezel_prefs", MODE_PRIVATE)
-                        .edit()
-                        .putString("last_target", target)
-                        .apply()
-                    sendServiceAction(UnbezelService.ACTION_CONNECT) {
-                        putExtra(UnbezelService.EXTRA_TARGET, target)
-                    }
+                    performConnect(target, target, null, false)
                 }
             }
         }
     }
 
+    private fun connectFromInput() {
+        val raw = etTargetAddr.text?.toString()?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            showFeedback("请输入电脑端的 IP:端口，或扫码打开链接", true)
+            return
+        }
+        if (raw.startsWith("unbezel://", ignoreCase = true)) {
+            val uri = Uri.parse(raw)
+            val host = uri.host.orEmpty()
+            val port = uri.port
+            val fp = uri.getQueryParameter("fp")?.trim().orEmpty()
+            if (host.isEmpty() || port <= 0 || fp.isEmpty()) {
+                showFeedback("配对链接必须包含有效的地址和配对码（fp）", true)
+                return
+            }
+            val addr = "$host:$port"
+            val peerId = uri.getQueryParameter("id")?.trim().orEmpty().ifEmpty { host }
+            promptPairingAndConnect(peerId, "桌面设备", addr, fp)
+            return
+        }
+        performConnect(raw, raw, null, false)
+    }
+
+    private fun isFingerprintTrusted(fp: String): Boolean {
+        val clean = fp.trim().uppercase(Locale.US)
+        if (clean.isEmpty()) return false
+        val set = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getStringSet(KEY_TRUSTED_FPS, emptySet()) ?: emptySet()
+        return set.any { it.equals(clean, ignoreCase = true) }
+    }
+
+    private fun clearPendingPairState() {
+        pendingPairPeerId = null
+        pendingPairPlatform = null
+        pendingPairAddr = null
+        pendingPairFp = null
+    }
+
+    private fun promptPairingAndConnect(
+        peerId: String,
+        platform: String,
+        addr: String,
+        fp: String
+    ) {
+        val cleanFp = fp.trim()
+        if (cleanFp.isEmpty()) {
+            showFeedback("该设备未提供有效配对码，无法通过配对流程验证", true)
+            return
+        }
+        val displayPinned = buildPinnedUri(addr, peerId, cleanFp)
+        if (isFingerprintTrusted(cleanFp)) {
+            performConnect(addr, displayPinned, cleanFp, false)
+            return
+        }
+        pendingPairPeerId = peerId
+        pendingPairPlatform = platform
+        pendingPairAddr = addr
+        pendingPairFp = cleanFp
+
+        pairDialog?.dismiss()
+        pairDialog = MaterialAlertDialogBuilder(this)
+            .setTitle("核对配对码并连接")
+            .setMessage("即将连接到「$peerId」（$platform）\n地址：$addr\n\n握手时将强制校验电脑端配对码：\n$cleanFp")
+            .setNegativeButton("取消") { _, _ -> clearPendingPairState() }
+            .setOnCancelListener { clearPendingPairState() }
+            .setNeutralButton("仅本次连接") { _, _ ->
+                clearPendingPairState()
+                performConnect(addr, displayPinned, cleanFp, false)
+            }
+            .setPositiveButton("信任并连接") { _, _ ->
+                clearPendingPairState()
+                // Trust is persisted by UnbezelService ONLY after authenticated QUIC handshake verifies fp.
+                performConnect(addr, displayPinned, cleanFp, true)
+            }
+            .show()
+    }
+
+    private fun performConnect(
+        addr: String,
+        displayTarget: String,
+        expectedFp: String?,
+        rememberTrust: Boolean
+    ) {
+        // Keep full pinned unbezel:// URI in input/prefs so pressing Connect again retains pin verification.
+        etTargetAddr.setText(displayTarget)
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_TARGET, displayTarget)
+            .apply()
+        sendServiceAction(UnbezelService.ACTION_CONNECT) {
+            putExtra(UnbezelService.EXTRA_TARGET, addr)
+            if (!expectedFp.isNullOrEmpty()) {
+                putExtra(UnbezelService.EXTRA_EXPECTED_FP, expectedFp)
+            }
+            putExtra(UnbezelService.EXTRA_REMEMBER_TRUST, rememberTrust)
+        }
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (_: Throwable) {
+            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", packageName, null)
+            }
+            startActivity(fallback)
+        }
+    }
+
+    override fun onDestroy() {
+        pairDialog?.dismiss()
+        pairDialog = null
+        super.onDestroy()
+    }
+
     override fun onStart() {
         super.onStart()
         UnbezelState.addListener(stateListener)
+        UnbezelState.addNoticeListener(noticeListener)
         render()
     }
 
     override fun onStop() {
         UnbezelState.removeListener(stateListener)
+        UnbezelState.removeNoticeListener(noticeListener)
         super.onStop()
     }
 
@@ -161,38 +449,101 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.startForegroundService(this, intent)
     }
 
-    private fun render() {
-        val dm = resources.displayMetrics
-        val fp = UnbezelState.fingerprint.ifEmpty { "..." }
-        tvDeviceMeta.text = "${Build.MODEL} · ${dm.widthPixels}×${dm.heightPixels} · FP $fp"
-
-        val accOn = UnbezelState.accessibilityConnected
-        tvAccessibilityStatus.text = if (accOn) "✓ 已开启" else "⚠ 未开启"
-        tvAccessibilityStatus.setTextColor(
-            Color.parseColor(if (accOn) "#12B76A" else "#F79009")
+    private fun showFeedback(message: String, isError: Boolean) {
+        val sb = Snackbar.make(
+            rootCoordinator,
+            message,
+            if (isError) Snackbar.LENGTH_LONG else Snackbar.LENGTH_SHORT
         )
+        sb.show()
+    }
 
-        val mode = UnbezelState.mode
-        tvStatusPill.text = when (mode) {
-            "listening" -> "监听中 ${UnbezelState.listenAddr}"
-            "connecting" -> "连接中..."
-            "connected" -> {
-                val rtt = UnbezelState.rttMs?.let { String.format(" %.1fms", it) } ?: ""
-                "已连接 ${UnbezelState.peerLabel}$rtt"
-            }
-            else -> "未连接"
+    private fun render() {
+        val fp = UnbezelState.fingerprint.ifEmpty { "..." }
+        tvDeviceMeta.text = "${Build.MODEL} · 配对码 $fp"
+
+        // Pending Inbound Approval Card
+        val pendingIn = UnbezelState.pendingInbound
+        if (pendingIn != null) {
+            cardPendingInbound.visibility = View.VISIBLE
+            tvPendingInboundDetail.text =
+                "设备「${pendingIn.deviceId}」（${pendingIn.platform} · ${pendingIn.remoteAddr}）\n请核对电脑端配对码：${pendingIn.fingerprint}"
+        } else {
+            cardPendingInbound.visibility = View.GONE
         }
-        // Prevent accidental taps on "启动常驻监听" while connected from tearing down an active link.
+
+        // Collapsible Accessibility Card
+        val accOn = UnbezelState.accessibilityConnected
+        tvAccessibilityStatus.text = if (accOn) "已开启" else "未开启"
+        tvAccessibilityStatus.setTextColor(
+            ContextCompat.getColor(this, if (accOn) R.color.unbezel_ok_text else R.color.unbezel_warn_text)
+        )
+        llAccExpanded.visibility = if (accOn) View.GONE else View.VISIBLE
+        btnAccSettingsMini.visibility = if (accOn) View.VISIBLE else View.GONE
+
+        // Dynamic rounded status pill + active detail strip
+        val mode = UnbezelState.mode
+        val pillBgColor: Int
+        val pillTextColor: Int
+        when (mode) {
+            "connected" -> {
+                tvStatusPill.text = "已连接"
+                pillBgColor = R.color.unbezel_ok_soft
+                pillTextColor = R.color.unbezel_ok_text
+                val rtt = UnbezelState.rttMs?.let { String.format(Locale.US, " · 延迟 %.1fms", it) } ?: ""
+                tvActiveDetail.text = "已连接 ${UnbezelState.peerLabel}$rtt"
+                cardActiveBanner.visibility = View.VISIBLE
+            }
+            "listening" -> {
+                tvStatusPill.text = "监听中"
+                pillBgColor = R.color.unbezel_blue_soft
+                pillTextColor = R.color.unbezel_blue
+                tvActiveDetail.text = "正在监听 ${UnbezelState.listenAddr}（等待电脑加入）"
+                cardActiveBanner.visibility = View.VISIBLE
+            }
+            "connecting" -> {
+                tvStatusPill.text = "连接中"
+                pillBgColor = R.color.unbezel_warn_soft
+                pillTextColor = R.color.unbezel_warn_text
+                tvActiveDetail.text = "正在与桌面设备建立加密连接..."
+                cardActiveBanner.visibility = View.VISIBLE
+            }
+            else -> {
+                tvStatusPill.text = "未连接"
+                pillBgColor = R.color.unbezel_idle_soft
+                pillTextColor = R.color.unbezel_muted
+                cardActiveBanner.visibility = View.GONE
+            }
+        }
+        val pillDrawable = (tvStatusPill.background.mutate() as? GradientDrawable)
+            ?: GradientDrawable().apply { cornerRadius = 999f }
+        pillDrawable.setColor(ContextCompat.getColor(this, pillBgColor))
+        tvStatusPill.background = pillDrawable
+        tvStatusPill.setTextColor(ContextCompat.getColor(this, pillTextColor))
+
+        // Connection controls
         btnListen.isEnabled = mode == "idle"
         btnListen.text = when (mode) {
-            "connected" -> "已连接（点右侧停止）"
-            "listening" -> "常驻监听中..."
-            "connecting" -> "连接中..."
-            else -> "启动常驻监听"
+            "connected" -> "已连接桌面设备"
+            "listening" -> "正在监听中..."
+            "connecting" -> "正在连接..."
+            else -> "等待电脑连接（监听）"
         }
         btnStop.isEnabled = mode != "idle"
 
+        // Clipboard & File controls enabled only while connected
+        val isConnected = mode == "connected"
+        btnPushClipboard.isEnabled = isConnected
+        btnPullClipboard.isEnabled = isConnected
+        btnSendFile.isEnabled = isConnected
+        tvShareHint.text = if (isConnected) "已就绪" else "连接后可用"
+        tvShareHint.setTextColor(
+            ContextCompat.getColor(this, if (isConnected) R.color.unbezel_ok_text else R.color.unbezel_muted)
+        )
+
         renderPeers()
+        renderParkedFiles()
+        renderReceivedFiles()
         tvLogs.text = UnbezelState.snapshotLogs().ifEmpty { "等待事件..." }
     }
 
@@ -201,32 +552,32 @@ class MainActivity : AppCompatActivity() {
         val peers = UnbezelState.snapshotPeers()
         if (peers.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "暂未发现桌面设备，请在 Mac/Windows 打开 Unbezel 启动监听"
-                setTextColor(Color.parseColor("#667085"))
+                text = "暂未发现附近电脑，请在 Mac 或 Windows 打开 Unbezel 并点击「启动监听」"
+                setTextColor(ContextCompat.getColor(context, R.color.unbezel_muted))
                 textSize = 12f
-                setPadding(0, 8, 0, 8)
+                setPadding(0, 6, 0, 4)
             }
             llPeerList.addView(empty)
             return
         }
 
+        val dp = resources.displayMetrics.density
         for (p in peers) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(16, 14, 16, 14)
-                setBackgroundColor(Color.parseColor("#F5F7FB"))
-                val lp = LinearLayout.LayoutParams(
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                setBackgroundResource(R.drawable.bg_peer_item)
+                layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-                lp.bottomMargin = 10
-                layoutParams = lp
+                ).apply { bottomMargin = (8 * dp).toInt() }
             }
+            val trustedTag = if (isFingerprintTrusted(p.fingerprint)) " · 已信任" else ""
             val info = TextView(this).apply {
-                text = "${p.id} (${p.platform})\n${p.addr} · FP ${p.fingerprint}"
+                text = "${p.id} (${p.platform})$trustedTag\n${p.addr} · 配对码 ${p.fingerprint}"
                 textSize = 12.5f
-                setTextColor(Color.parseColor("#14161C"))
+                setTextColor(ContextCompat.getColor(context, R.color.unbezel_ink))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             val alreadyLinked = UnbezelState.mode == "connected" &&
@@ -235,19 +586,144 @@ class MainActivity : AppCompatActivity() {
                 text = if (alreadyLinked) "已连接" else "连接"
                 isEnabled = !alreadyLinked
                 setOnClickListener {
-                    etTargetAddr.setText(p.addr)
-                    getSharedPreferences("unbezel_prefs", MODE_PRIVATE)
-                        .edit()
-                        .putString("last_target", p.addr)
-                        .apply()
-                    sendServiceAction(UnbezelService.ACTION_CONNECT) {
-                        putExtra(UnbezelService.EXTRA_TARGET, p.addr)
-                    }
+                    promptPairingAndConnect(p.id, p.platform, p.addr, p.fingerprint)
                 }
             }
             row.addView(info)
             row.addView(btn)
             llPeerList.addView(row)
+        }
+    }
+
+    private fun renderParkedFiles() {
+        val parked = UnbezelState.snapshotParkedShelf()
+        llParkedFiles.removeAllViews()
+        if (parked.isEmpty()) {
+            llParkedFiles.visibility = View.GONE
+            return
+        }
+        llParkedFiles.visibility = View.VISIBLE
+        val dp = resources.displayMetrics.density
+        for (item in parked) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                setBackgroundResource(R.drawable.bg_incoming_item)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = (8 * dp).toInt() }
+            }
+            val progressTag = if (item.fileCount > 1 && item.receivedCount > 0) {
+                " · 已完成 ${item.receivedCount}/${item.fileCount}"
+            } else {
+                ""
+            }
+            val errLine = if (!item.error.isNullOrEmpty()) "\n${item.error}" else ""
+            val info = TextView(this).apply {
+                text = "${item.summary}\n来自 ${item.source} · ${formatBytes(item.totalBytes)}$progressTag$errLine"
+                textSize = 12.5f
+                setTextColor(
+                    ContextCompat.getColor(
+                        context,
+                        if (!item.error.isNullOrEmpty() || item.expired) R.color.unbezel_err else R.color.unbezel_ink
+                    )
+                )
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val btn = MaterialButton(this).apply {
+                text = when {
+                    item.receiving -> "接收中..."
+                    item.expired -> "清除"
+                    !item.error.isNullOrEmpty() -> "重试"
+                    else -> "接收"
+                }
+                isEnabled = !item.receiving
+                setOnClickListener {
+                    if (item.expired) {
+                        sendServiceAction(UnbezelService.ACTION_DISMISS_SHELF) {
+                            putExtra(UnbezelService.EXTRA_PAYLOAD_ID, item.payloadId)
+                        }
+                    } else {
+                        sendServiceAction(UnbezelService.ACTION_TAKE_SHELF) {
+                            putExtra(UnbezelService.EXTRA_PAYLOAD_ID, item.payloadId)
+                        }
+                    }
+                }
+            }
+            row.addView(info)
+            row.addView(btn)
+            llParkedFiles.addView(row)
+        }
+    }
+
+    private fun renderReceivedFiles() {
+        val files = UnbezelState.snapshotReceivedFiles()
+        llReceivedFiles.removeAllViews()
+        if (files.isEmpty()) {
+            llReceivedFilesSection.visibility = View.GONE
+            return
+        }
+        llReceivedFilesSection.visibility = View.VISIBLE
+        val dp = resources.displayMetrics.density
+        for (f in files) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+                setBackgroundResource(R.drawable.bg_peer_item)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = (6 * dp).toInt() }
+                setOnClickListener { openReceivedFile(f) }
+            }
+            val info = TextView(this).apply {
+                text = "${f.name}\n${formatBytes(f.bytes)} · ${f.timeText}"
+                textSize = 12.5f
+                setTextColor(ContextCompat.getColor(context, R.color.unbezel_ink))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val openLabel = TextView(this).apply {
+                text = "打开"
+                textSize = 12.5f
+                setTextColor(ContextCompat.getColor(context, R.color.unbezel_blue))
+                setPadding((10 * dp).toInt(), 0, 0, 0)
+            }
+            row.addView(info)
+            row.addView(openLabel)
+            llReceivedFiles.addView(row)
+        }
+    }
+
+    private fun openReceivedFile(item: ReceivedFileItem) {
+        val file = File(item.savedPath)
+        if (!file.exists()) {
+            showFeedback("文件不存在或已被移除", true)
+            return
+        }
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val ext = file.extension.lowercase(Locale.US)
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(viewIntent, "打开 ${item.name}"))
+        } catch (t: Throwable) {
+            showFeedback("无法打开文件：${t.message}", true)
+        }
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        val b = bytes.toDouble()
+        return when {
+            b >= 1_073_741_824.0 -> String.format(Locale.US, "%.2f GB", b / 1_073_741_824.0)
+            b >= 1_048_576.0 -> String.format(Locale.US, "%.1f MB", b / 1_048_576.0)
+            b >= 1_024.0 -> String.format(Locale.US, "%.1f KB", b / 1_024.0)
+            else -> "$bytes B"
         }
     }
 
@@ -269,6 +745,7 @@ class MainActivity : AppCompatActivity() {
             dst
         } catch (t: Throwable) {
             UnbezelState.appendLog("error", "读取所选文件失败: ${t.message}")
+            showFeedback("读取文件失败：${t.message}", true)
             null
         }
     }

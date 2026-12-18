@@ -157,6 +157,7 @@ class UnbezelAccessibilityService : AccessibilityService() {
 
     fun hideCursor() {
         dragActive = false
+        mainHandler.post { cursorView?.setPressedFeedback(false) }
         movePointer(-100f, -100f, false)
     }
 
@@ -164,6 +165,7 @@ class UnbezelAccessibilityService : AccessibilityService() {
         mainHandler.post {
             when (button) {
                 0 -> { // Left button: tap or drag
+                    cursorView?.setPressedFeedback(down)
                     if (down) {
                         dragActive = true
                         dragStartX = xPx

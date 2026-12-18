@@ -19,6 +19,7 @@ import android.os.Looper
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 /**
  * Foreground Service keeping the Rust QUIC 3-lane runtime, NSD discovery, and clipboard sync alive.
@@ -28,17 +29,29 @@ class UnbezelService : Service(), UnbezelCallback {
         const val ACTION_START_LISTEN = "com.yomage.unbezel.START_LISTEN"
         const val ACTION_CONNECT = "com.yomage.unbezel.CONNECT"
         const val ACTION_STOP = "com.yomage.unbezel.STOP"
+        const val ACTION_SET_ALLOW_AGENT = "com.yomage.unbezel.SET_ALLOW_AGENT"
         const val ACTION_PUSH_CLIPBOARD = "com.yomage.unbezel.PUSH_CLIPBOARD"
         const val ACTION_PULL_CLIPBOARD = "com.yomage.unbezel.PULL_CLIPBOARD"
         const val ACTION_SEND_FILE = "com.yomage.unbezel.SEND_FILE"
+        const val ACTION_TAKE_SHELF = "com.yomage.unbezel.TAKE_SHELF"
+        const val ACTION_DISMISS_SHELF = "com.yomage.unbezel.DISMISS_SHELF"
+        const val ACTION_RESPOND_INBOUND = "com.yomage.unbezel.RESPOND_INBOUND"
 
         const val EXTRA_ROLE = "role"
         const val EXTRA_ALLOW_AGENT = "allow_agent"
         const val EXTRA_TARGET = "target"
+        const val EXTRA_EXPECTED_FP = "expected_fp"
+        const val EXTRA_REMEMBER_TRUST = "remember_trust"
         const val EXTRA_FILE_PATH = "file_path"
+        const val EXTRA_PAYLOAD_ID = "payload_id"
+        const val EXTRA_REQ_ID = "req_id"
+        const val EXTRA_APPROVE = "approve"
 
+        private const val PREFS_NAME = "unbezel_prefs"
+        private const val KEY_TRUSTED_FPS = "trusted_fingerprints"
         private const val CHANNEL_ID = "unbezel_live"
         private const val NOTIF_ID = 1001
+        private const val SHELF_TIMEOUT_MS = 60_000L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -46,8 +59,15 @@ class UnbezelService : Service(), UnbezelCallback {
     private var wifiLock: WifiManager.WifiLock? = null
     private var initializedRole: String? = null
     private var lastWrittenClip: String = ""
+    @Volatile
+    private var activeConnectAttemptId: Long = 0L
+    @Volatile
+    private var pendingTrustAttemptId: Long = 0L
+    @Volatile
+    private var pendingTrustFp: String? = null
+    private val shelfTimeouts = HashMap<Long, Runnable>()
     private val deviceId: String by lazy {
-        val raw = (Build.MODEL ?: "android").lowercase().replace(Regex("[^a-z0-9]+"), "-")
+        val raw = (Build.MODEL ?: "android").lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "-")
         "android-${raw.take(12).trim('-')}"
     }
 
@@ -81,14 +101,15 @@ class UnbezelService : Service(), UnbezelCallback {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundCompat("Unbezel 桌面空间运行中")
+        startForegroundCompat(buildNotificationText(), UnbezelState.mode != "idle")
         val role = intent?.getStringExtra(EXTRA_ROLE) ?: "control"
-        val allowAgent = intent?.getBooleanExtra(EXTRA_ALLOW_AGENT, true) ?: true
+        val allowAgent = intent?.getBooleanExtra(EXTRA_ALLOW_AGENT, false) ?: false
 
         when (intent?.action) {
             ACTION_START_LISTEN -> {
                 ensureNativeInit(role)
-                val raw = UnbezelNative.nativeStartListen(0, "top", allowAgent)
+                val trustedCsv = getTrustedFingerprintsCsv()
+                val raw = UnbezelNative.nativeStartListen(0, "top", allowAgent, trustedCsv)
                 val obj = JSONObject(raw)
                 if (obj.optBoolean("ok")) {
                     val port = obj.optInt("port", 0)
@@ -97,47 +118,163 @@ class UnbezelService : Service(), UnbezelCallback {
                     UnbezelState.listenAddr = addr
                     UnbezelState.fingerprint = fp
                     if (port > 0) nsdManager?.registerService(deviceId, fp, port)
+                    UnbezelState.emitNotice("ok", "已开启监听：$addr")
+                    refreshNotification()
                 } else {
-                    UnbezelState.appendLog("error", "启动监听失败: ${obj.optString("error")}")
+                    val err = obj.optString("error")
+                    UnbezelState.appendLog("error", "启动监听失败: $err")
+                    UnbezelState.emitNotice("error", "启动监听失败：$err")
                 }
             }
             ACTION_CONNECT -> {
-                val target = intent.getStringExtra(EXTRA_TARGET) ?: ""
+                val rawTarget = intent.getStringExtra(EXTRA_TARGET) ?: ""
+                val isPairingUri = rawTarget.trim().startsWith("unbezel://", ignoreCase = true)
+                val (target, uriFp) = parseTargetUri(rawTarget)
+                val expectedFp = intent.getStringExtra(EXTRA_EXPECTED_FP)
+                    ?.trim()
+                    ?.ifEmpty { null }
+                    ?: uriFp
+                val rememberTrust = intent.getBooleanExtra(EXTRA_REMEMBER_TRUST, false)
+
+                if (isPairingUri && expectedFp.isNullOrEmpty()) {
+                    UnbezelState.emitNotice("error", "配对链接缺少配对码（fp），已拒绝未校验连接")
+                    return START_STICKY
+                }
+                if (rememberTrust && expectedFp.isNullOrEmpty()) {
+                    UnbezelState.emitNotice("error", "缺少预期配对码，无法直接保存信任")
+                    return START_STICKY
+                }
+
+                val attemptId = activeConnectAttemptId + 1L
+                activeConnectAttemptId = attemptId
+                if (rememberTrust && !expectedFp.isNullOrEmpty()) {
+                    pendingTrustAttemptId = attemptId
+                    pendingTrustFp = expectedFp
+                } else {
+                    pendingTrustAttemptId = 0L
+                    pendingTrustFp = null
+                }
+
                 ensureNativeInit(role)
                 nsdManager?.unregisterService()
-                val raw = UnbezelNative.nativeConnect(target, "top", allowAgent)
+                val raw = UnbezelNative.nativeConnect(
+                    target,
+                    "top",
+                    allowAgent,
+                    expectedFp.orEmpty(),
+                    attemptId
+                )
                 val obj = JSONObject(raw)
                 if (!obj.optBoolean("ok")) {
-                    UnbezelState.appendLog("error", "连接失败: ${obj.optString("error")}")
+                    if (pendingTrustAttemptId == attemptId) {
+                        pendingTrustAttemptId = 0L
+                        pendingTrustFp = null
+                    }
+                    val err = obj.optString("error")
+                    UnbezelState.appendLog("error", "连接失败: $err")
+                    UnbezelState.emitNotice("error", "连接失败：$err")
+                } else {
+                    UnbezelState.emitNotice("info", "正在连接 $target...")
+                }
+            }
+            ACTION_RESPOND_INBOUND -> {
+                val reqId = intent.getLongExtra(EXTRA_REQ_ID, -1L)
+                val approve = intent.getBooleanExtra(EXTRA_APPROVE, false)
+                val remember = intent.getBooleanExtra(EXTRA_REMEMBER_TRUST, false)
+                val cur = UnbezelState.pendingInbound
+                if (reqId >= 0L && cur != null && cur.reqId == reqId) {
+                    if (approve && remember && cur.fingerprint.isNotEmpty()) {
+                        persistTrustedFingerprint(cur.fingerprint)
+                    }
+                    UnbezelNative.nativeRespondInbound(reqId, approve, remember)
+                    UnbezelState.pendingInbound = null
+                    UnbezelState.notifyChanged()
+                    refreshNotification()
                 }
             }
             ACTION_STOP -> {
+                activeConnectAttemptId += 1L
+                pendingTrustAttemptId = 0L
+                pendingTrustFp = null
+                cancelAllShelfTimeouts()
                 nsdManager?.unregisterService()
                 UnbezelNative.nativeStop()
                 UnbezelAccessibilityService.instance?.hideCursor()
                 UnbezelState.mode = "idle"
                 UnbezelState.peerLabel = ""
                 UnbezelState.listenAddr = ""
+                UnbezelState.rttMs = null
+                UnbezelState.pendingInbound = null
+                UnbezelState.clearParkedShelf()
                 UnbezelState.notifyChanged()
+                UnbezelState.emitNotice("info", "已断开连接并停止监听")
+                refreshNotification()
+            }
+            ACTION_SET_ALLOW_AGENT -> {
+                ensureNativeInit(role)
+                UnbezelNative.nativeSetAllowAgent(allowAgent)
             }
             ACTION_PUSH_CLIPBOARD -> {
+                if (UnbezelState.mode != "connected") {
+                    UnbezelState.emitNotice("warn", "请先连接电脑后再推送剪贴板")
+                    return START_STICKY
+                }
                 val text = readLocalClipboardText()
                 if (text.isNotEmpty()) {
                     UnbezelNative.nativePushClipboard(text)
                     UnbezelState.appendLog("ok", "已推送本机剪贴板（${text.length} 字符）")
+                    UnbezelState.emitNotice("ok", "已推送剪贴板（${text.length} 字符）")
                 } else {
                     UnbezelState.appendLog("warn", "当前 Android 剪贴板为空")
+                    UnbezelState.emitNotice("warn", "当前手机剪贴板为空")
                 }
             }
             ACTION_PULL_CLIPBOARD -> {
+                if (UnbezelState.mode != "connected") {
+                    UnbezelState.emitNotice("warn", "请先连接电脑后再拉取剪贴板")
+                    return START_STICKY
+                }
                 UnbezelNative.nativeRequestRemotePaste()
                 UnbezelState.appendLog("info", "已请求拉取桌面端剪贴板...")
+                UnbezelState.emitNotice("info", "正在拉取电脑端剪贴板...")
             }
             ACTION_SEND_FILE -> {
+                if (UnbezelState.mode != "connected") {
+                    UnbezelState.emitNotice("warn", "请先连接电脑后再发送文件")
+                    return START_STICKY
+                }
                 val path = intent.getStringExtra(EXTRA_FILE_PATH) ?: ""
                 if (path.isNotEmpty()) {
+                    val fileName = File(path).name
                     UnbezelNative.nativeSendFile(path)
-                    UnbezelState.appendLog("info", "已将文件放入空间中转架: ${File(path).name}")
+                    UnbezelState.appendLog("info", "已发送文件至中转架: $fileName")
+                    UnbezelState.emitNotice("ok", "已将「$fileName」发往电脑，请在电脑端点击接收")
+                }
+            }
+            ACTION_TAKE_SHELF -> {
+                val payloadId = intent.getLongExtra(EXTRA_PAYLOAD_ID, -1L)
+                if (payloadId >= 0L) {
+                    val cur = UnbezelState.snapshotParkedShelf().find { it.payloadId == payloadId }
+                    if (cur?.expired == true) {
+                        UnbezelState.emitNotice("warn", "发送方此前已断开，请让对方重新发送")
+                        return START_STICKY
+                    }
+                    if (UnbezelState.mode != "connected") {
+                        UnbezelState.expireParkedShelf("发送方已断开，请让对方重新发送")
+                        UnbezelState.emitNotice("error", "当前未连接电脑，无法接收文件")
+                        return START_STICKY
+                    }
+                    UnbezelState.markParkedReceiving(payloadId)
+                    scheduleShelfTimeout(payloadId)
+                    UnbezelNative.nativeTakeShelfItem(payloadId)
+                    UnbezelState.emitNotice("info", "开始接收文件...")
+                }
+            }
+            ACTION_DISMISS_SHELF -> {
+                val payloadId = intent.getLongExtra(EXTRA_PAYLOAD_ID, -1L)
+                if (payloadId >= 0L) {
+                    cancelShelfTimeout(payloadId)
+                    UnbezelState.removeParkedShelf(payloadId)
                 }
             }
             else -> ensureNativeInit(role)
@@ -160,8 +297,68 @@ class UnbezelService : Service(), UnbezelCallback {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun parseTargetUri(raw: String): Pair<String, String?> {
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("unbezel://", ignoreCase = true)) {
+            val uri = android.net.Uri.parse(trimmed)
+            val host = uri.host.orEmpty()
+            val port = uri.port
+            val addr = if (host.isNotEmpty() && port > 0) {
+                "$host:$port"
+            } else {
+                trimmed.substring("unbezel://".length).substringBefore('?').substringBefore('/').trim()
+            }
+            val fp = uri.getQueryParameter("fp")?.trim()?.ifEmpty { null }
+            return Pair(addr, fp)
+        }
+        return Pair(trimmed, null)
+    }
+
+    private fun scheduleShelfTimeout(payloadId: Long) {
+        mainHandler.post {
+            shelfTimeouts.remove(payloadId)?.let { mainHandler.removeCallbacks(it) }
+            val r = Runnable {
+                shelfTimeouts.remove(payloadId)
+                UnbezelState.markParkedFailed(payloadId, "接收超时，请检查连接后点击重试")
+                UnbezelState.emitNotice("error", "文件接收超时，请在列表中点击重试")
+            }
+            shelfTimeouts[payloadId] = r
+            mainHandler.postDelayed(r, SHELF_TIMEOUT_MS)
+        }
+    }
+
+    private fun cancelShelfTimeout(payloadId: Long) {
+        mainHandler.post {
+            shelfTimeouts.remove(payloadId)?.let { mainHandler.removeCallbacks(it) }
+        }
+    }
+
+    private fun cancelAllShelfTimeouts() {
+        mainHandler.post {
+            for (r in shelfTimeouts.values) mainHandler.removeCallbacks(r)
+            shelfTimeouts.clear()
+        }
+    }
+
+    private fun getTrustedFingerprintsCsv(): String {
+        val set = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getStringSet(KEY_TRUSTED_FPS, emptySet()) ?: emptySet()
+        return set.joinToString(",")
+    }
+
+    private fun persistTrustedFingerprint(fp: String) {
+        val clean = fp.trim().uppercase(Locale.US)
+        if (clean.isEmpty()) return
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val updated = HashSet(prefs.getStringSet(KEY_TRUSTED_FPS, emptySet()) ?: emptySet())
+        if (updated.add(clean)) {
+            prefs.edit().putStringSet(KEY_TRUSTED_FPS, updated).apply()
+        }
+    }
+
     private fun ensureNativeInit(role: String) {
         if (initializedRole == role) return
+        if (initializedRole != null && UnbezelState.mode != "idle") return
         val dm = resources.displayMetrics
         val widthPx = dm.widthPixels.coerceAtLeast(1)
         val heightPx = dm.heightPixels.coerceAtLeast(1)
@@ -210,20 +407,53 @@ class UnbezelService : Service(), UnbezelCallback {
         nm.createNotificationChannel(channel)
     }
 
-    private fun startForegroundCompat(text: String) {
+    private fun buildNotificationText(): String {
+        val pending = UnbezelState.pendingInbound
+        if (pending != null) {
+            return "新设备「${pending.deviceId}」请求接入，请点击核对"
+        }
+        return when (UnbezelState.mode) {
+            "connected" -> {
+                val rtt = UnbezelState.rttMs?.let { String.format(Locale.US, " · %.1fms", it) } ?: ""
+                "已连接 ${UnbezelState.peerLabel}$rtt"
+            }
+            "listening" -> "正在监听 ${UnbezelState.listenAddr}，等待电脑连接"
+            "connecting" -> "正在连接桌面设备..."
+            else -> "后台待命中，点此打开 Unbezel"
+        }
+    }
+
+    private fun buildNotification(text: String, showStopAction: Boolean): Notification {
         val pending = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Unbezel 桌面空间")
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Unbezel")
             .setContentText(text)
             .setSmallIcon(R.mipmap.unbezel)
             .setContentIntent(pending)
             .setOngoing(true)
-            .build()
+
+        if (showStopAction) {
+            val stopIntent = Intent(this, UnbezelService::class.java).apply {
+                action = ACTION_STOP
+            }
+            val stopPending = PendingIntent.getService(
+                this,
+                1,
+                stopIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.addAction(0, "断开连接", stopPending)
+        }
+        return builder.build()
+    }
+
+    private fun startForegroundCompat(text: String, showStopAction: Boolean) {
+        val notif = buildNotification(text, showStopAction)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {
@@ -231,12 +461,24 @@ class UnbezelService : Service(), UnbezelCallback {
         }
     }
 
+    private fun refreshNotification() {
+        mainHandler.post {
+            try {
+                val nm = getSystemService(NotificationManager::class.java)
+                nm.notify(NOTIF_ID, buildNotification(buildNotificationText(), UnbezelState.mode != "idle"))
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     // --- UnbezelCallback invoked from Rust JNI threads ---
 
     override fun onStateJson(json: String) {
         try {
+            val prevMode = UnbezelState.mode
             val obj = JSONObject(json)
-            UnbezelState.mode = obj.optString("mode", "idle")
+            val newMode = obj.optString("mode", "idle")
+            UnbezelState.mode = newMode
             if (obj.has("listen_addr")) {
                 UnbezelState.listenAddr = obj.optString("listen_addr", "")
             }
@@ -246,14 +488,46 @@ class UnbezelService : Service(), UnbezelCallback {
             } else {
                 ""
             }
+            val attemptId = obj.optLong("attempt_id", 0L)
             UnbezelState.rttMs = if (obj.has("rtt_ms")) obj.optDouble("rtt_ms") else null
+            if (newMode == "connected") {
+                val verifiedFp = obj.optString("peer_fp", "")
+                if (attemptId > 0L && attemptId == pendingTrustAttemptId) {
+                    val pending = pendingTrustFp
+                    if (pending != null && verifiedFp.equals(pending, ignoreCase = true)) {
+                        persistTrustedFingerprint(verifiedFp)
+                    }
+                    pendingTrustAttemptId = 0L
+                    pendingTrustFp = null
+                }
+            } else if (newMode == "idle") {
+                // Only clear pendingTrust if this idle callback belongs to the same connect attempt.
+                if (attemptId > 0L && attemptId == pendingTrustAttemptId) {
+                    pendingTrustAttemptId = 0L
+                    pendingTrustFp = null
+                }
+                cancelAllShelfTimeouts()
+                UnbezelState.expireParkedShelf("连接已断开，请让发送方重新发送")
+            }
+            if (prevMode != "connected" && newMode == "connected" && UnbezelState.peerLabel.isNotEmpty()) {
+                UnbezelState.emitNotice("ok", "已连接 ${UnbezelState.peerLabel}")
+            }
             UnbezelState.notifyChanged()
+            refreshNotification()
         } catch (_: Throwable) {
         }
     }
 
     override fun onLog(level: String, message: String) {
         UnbezelState.appendLog(level, message)
+        if (level == "error") {
+            UnbezelState.emitNotice("error", message)
+        }
+        if ((level == "warn" || level == "error") &&
+            (message.contains("bulk", ignoreCase = true) || message.contains("shelf", ignoreCase = true))
+        ) {
+            UnbezelState.markReceivingFailed(message)
+        }
     }
 
     override fun onPointerMove(xPx: Float, yPx: Float, visible: Boolean) {
@@ -281,6 +555,7 @@ class UnbezelService : Service(), UnbezelCallback {
             lastWrittenClip = text
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("Unbezel", text))
+            UnbezelState.emitNotice("ok", "剪贴板已同步到手机（${text.length} 字符）")
         }
     }
 
@@ -303,7 +578,57 @@ class UnbezelService : Service(), UnbezelCallback {
         acc.captureScreenAsync(requestId, maxWidth)
     }
 
-    override fun onFileReceived(relativePath: String, savedPath: String, bytes: Long, blake3: String) {
+    override fun onShelfParked(
+        payloadId: Long,
+        source: String,
+        fileSummary: String,
+        totalBytes: Long,
+        fileCount: Int
+    ) {
+        UnbezelState.addParkedShelf(
+            ParkedShelfItem(payloadId, source, fileSummary, totalBytes, fileCount = fileCount.coerceAtLeast(1))
+        )
+        UnbezelState.emitNotice("info", "收到来自 $source 的文件「$fileSummary」，请点击接收")
+    }
+
+    override fun onFileReceived(
+        payloadId: Long,
+        relativePath: String,
+        savedPath: String,
+        bytes: Long,
+        blake3: String
+    ) {
+        val complete = UnbezelState.recordParkedFileLanded(payloadId)
+        if (complete) {
+            cancelShelfTimeout(payloadId)
+        } else {
+            // Refresh progress-based stall timer while remaining files in batch are landing.
+            scheduleShelfTimeout(payloadId)
+        }
+        UnbezelState.addReceivedFile(relativePath, savedPath, bytes, blake3)
         UnbezelState.appendLog("ok", "文件已保存: $savedPath ($bytes B)")
+        UnbezelState.emitNotice("ok", "已接收「$relativePath」，点击列表项即可打开")
+    }
+
+    override fun onInboundPending(
+        reqId: Long,
+        deviceId: String,
+        platform: String,
+        fingerprint: String,
+        remoteAddr: String
+    ) {
+        UnbezelState.pendingInbound =
+            PendingInboundRequest(reqId, deviceId, platform, fingerprint, remoteAddr)
+        UnbezelState.notifyChanged()
+        UnbezelState.emitNotice("warn", "新设备「$deviceId」（配对码 $fingerprint）请求接入，请在顶部确认")
+        refreshNotification()
+    }
+
+    override fun onInboundCleared(reqId: Long) {
+        if (UnbezelState.pendingInbound?.reqId == reqId) {
+            UnbezelState.pendingInbound = null
+            UnbezelState.notifyChanged()
+            refreshNotification()
+        }
     }
 }

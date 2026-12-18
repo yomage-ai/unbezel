@@ -1,8 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -25,7 +25,7 @@ use unbezel_proto::{
     DatagramFrame, DeviceInfo, Edge, FileEntry, FocusState, KeyCode, KeyState, PayloadId,
     PayloadOffer, ScreenCaptureRequest, ShelfItem,
 };
-use unbezel_transport::{PeerSession, ReceivedBulkPayload};
+use unbezel_transport::{PeerSession, ReceivedBulkPayload, TransportError};
 
 use crate::agent_exec::execute_agent_action;
 
@@ -89,6 +89,8 @@ pub struct RuntimeConfig {
     pub poll_local_clipboard: bool,
     /// Explicit opt-in allowing an authenticated peer to capture screen, inspect state, and inject agent actions.
     pub allow_agent: bool,
+    /// Optional shared authoritative flag checked live at every agent capture/action boundary.
+    pub allow_agent_flag: Option<Arc<AtomicBool>>,
     /// Heartbeat transmission interval.
     pub heartbeat_interval: Duration,
     /// Engine tuning (edge resistance, keymap, heartbeat timeout).
@@ -110,6 +112,7 @@ impl RuntimeConfig {
             inbox_dir,
             poll_local_clipboard: true,
             allow_agent: false,
+            allow_agent_flag: None,
             heartbeat_interval: Duration::from_millis(100),
             engine_config,
         }
@@ -122,6 +125,9 @@ pub enum RuntimeCommand {
     FocusPeer,
     FocusLocal,
     EmergencyEscape,
+    SetAllowAgent {
+        allow: bool,
+    },
     PublishLocalClipboardNow,
     RequestRemoteClipboardPaste {
         mime_type: String,
@@ -361,6 +367,7 @@ pub struct LivePeerRuntime {
     last_clipboard_offer: Option<PayloadOffer>,
     shelf_count: usize,
     staged_files: HashMap<PayloadId, Vec<(String, PathBuf)>>,
+    active_shelf_sends: Arc<Mutex<HashSet<PayloadId>>>,
     next_remote_req_id: u64,
     pending_captures: HashMap<u64, oneshot::Sender<Result<CapturedScreen, String>>>,
     pending_actions: HashMap<u64, oneshot::Sender<Result<AgentActionResponse, String>>>,
@@ -453,6 +460,7 @@ impl LivePeerRuntime {
             last_clipboard_offer: None,
             shelf_count: 0,
             staged_files: HashMap::new(),
+            active_shelf_sends: Arc::new(Mutex::new(HashSet::new())),
             next_remote_req_id: 0,
             pending_captures: HashMap::new(),
             pending_actions: HashMap::new(),
@@ -489,6 +497,7 @@ impl LivePeerRuntime {
             self.session.clone(),
             self.config.inbox_dir.clone(),
             bulk_tx,
+            self.notify_tx.clone(),
         );
 
         let disconnect_reason = loop {
@@ -688,6 +697,12 @@ impl LivePeerRuntime {
             RuntimeCommand::EmergencyEscape => {
                 self.dispatch_engine(EngineInput::EmergencyEscape { now_ms })
                     .await;
+            }
+            RuntimeCommand::SetAllowAgent { allow } => {
+                self.config.allow_agent = allow;
+                if let Some(ref flag) = self.config.allow_agent_flag {
+                    flag.store(allow, Ordering::Release);
+                }
             }
             RuntimeCommand::PublishLocalClipboardNow => {
                 self.poll_and_publish_clipboard(true).await;
@@ -982,6 +997,13 @@ impl LivePeerRuntime {
         }
     }
 
+    fn is_agent_allowed(&self) -> bool {
+        self.config
+            .allow_agent_flag
+            .as_ref()
+            .map_or(self.config.allow_agent, |flag| flag.load(Ordering::Acquire))
+    }
+
     fn build_local_state_snapshot(&self) -> AgentStateSnapshot {
         let (cursor_x_px, cursor_y_px) = self.injector.cursor_position();
         AgentStateSnapshot {
@@ -991,7 +1013,7 @@ impl LivePeerRuntime {
             cursor_y_px,
             held_keys: self.injector.held_keys(),
             held_buttons: self.injector.held_buttons(),
-            agent_enabled: self.config.allow_agent,
+            agent_enabled: self.is_agent_allowed(),
             last_clipboard_offer: self.last_clipboard_offer.clone(),
             shelf_count: self.shelf_count,
         }
@@ -999,7 +1021,7 @@ impl LivePeerRuntime {
 
     async fn serve_agent_capture(&self, req: ScreenCaptureRequest) {
         let request_id = req.request_id;
-        if !self.config.allow_agent {
+        if !self.is_agent_allowed() {
             let _ = self
                 .session
                 .send_control(&ControlMessage::AgentCaptureError {
@@ -1013,11 +1035,37 @@ impl LivePeerRuntime {
         let capture = Arc::clone(&self.screen_capture);
         let session = self.session.clone();
         let notify = self.notify_tx.clone();
+        let allow_flag = self.config.allow_agent_flag.clone();
         tokio::spawn(async move {
+            if allow_flag
+                .as_ref()
+                .is_some_and(|f| !f.load(Ordering::Acquire))
+            {
+                let _ = session
+                    .send_control(&ControlMessage::AgentCaptureError {
+                        request_id,
+                        error: "remote agent control was disabled".to_owned(),
+                    })
+                    .await;
+                return;
+            }
             let result = tokio::task::spawn_blocking(move || capture.capture_screen(&req))
                 .await
                 .map_err(|e| format!("screen capture task panicked: {e}"))
                 .and_then(|r| r.map_err(|e| e.to_string()));
+            if allow_flag
+                .as_ref()
+                .is_some_and(|f| !f.load(Ordering::Acquire))
+            {
+                let _ = session
+                    .send_control(&ControlMessage::AgentCaptureError {
+                        request_id,
+                        error: "remote agent control was disabled before screenshot release"
+                            .to_owned(),
+                    })
+                    .await;
+                return;
+            }
             match result {
                 Ok(captured) => {
                     if let Err(e) = session.send_screenshot_bulk(&captured).await {
@@ -1042,7 +1090,7 @@ impl LivePeerRuntime {
     }
 
     async fn serve_agent_action(&mut self, request_id: u64, action: AgentAction) {
-        if !self.config.allow_agent {
+        if !self.is_agent_allowed() {
             let _ = self
                 .session
                 .send_control(&ControlMessage::AgentActionResponse(Box::new(
@@ -1063,7 +1111,24 @@ impl LivePeerRuntime {
         let injector = Arc::clone(&self.injector);
         let clipboard = Arc::clone(&self.clipboard);
         let session = self.session.clone();
+        let allow_flag = self.config.allow_agent_flag.clone();
         tokio::spawn(async move {
+            if allow_flag
+                .as_ref()
+                .is_some_and(|f| !f.load(Ordering::Acquire))
+            {
+                let _ = session
+                    .send_control(&ControlMessage::AgentActionResponse(Box::new(
+                        AgentActionResponse {
+                            request_id,
+                            ok: false,
+                            error: Some("remote agent control was disabled".to_owned()),
+                            clipboard_bytes: None,
+                        },
+                    )))
+                    .await;
+                return;
+            }
             let resp = execute_agent_action(request_id, action, injector, clipboard).await;
             let _ = session
                 .send_control(&ControlMessage::AgentActionResponse(Box::new(resp)))
@@ -1138,6 +1203,11 @@ impl LivePeerRuntime {
                 message: ControlMessage::ShelfPark(ref item),
             } = effect
             {
+                if self.staged_files.len() >= 32
+                    && let Some(oldest) = self.staged_files.keys().min().copied()
+                {
+                    self.staged_files.remove(&oldest);
+                }
                 self.staged_files.insert(item.offer.id, staged.clone());
             }
             self.execute_effect(effect).await;
@@ -1180,9 +1250,16 @@ impl LivePeerRuntime {
     }
 
     fn serve_shelf_take(&mut self, payload_id: PayloadId) {
-        let Some(files) = self.staged_files.remove(&payload_id) else {
+        let Some(files) = self.staged_files.get(&payload_id).cloned() else {
             return;
         };
+        {
+            let mut active = self.active_shelf_sends.lock().expect("active shelf lock");
+            if !active.insert(payload_id) {
+                return;
+            }
+        }
+        let active_sends = Arc::clone(&self.active_shelf_sends);
         let session = self.session.clone();
         let notify = self.notify_tx.clone();
         tokio::spawn(async move {
@@ -1196,6 +1273,10 @@ impl LivePeerRuntime {
                     )));
                 }
             }
+            active_sends
+                .lock()
+                .expect("active shelf lock")
+                .remove(&payload_id);
         });
     }
 
@@ -1291,11 +1372,22 @@ fn spawn_bulk_receiver(
     session: PeerSession,
     inbox_dir: PathBuf,
     tx: mpsc::UnboundedSender<ReceivedBulkPayload>,
+    notify_tx: mpsc::UnboundedSender<RuntimeNotification>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        while let Ok(payload) = session.accept_typed_bulk(&inbox_dir).await {
-            if tx.send(payload).is_err() {
-                break;
+        loop {
+            match session.accept_typed_bulk(&inbox_dir).await {
+                Ok(payload) => {
+                    if tx.send(payload).is_err() {
+                        break;
+                    }
+                }
+                Err(TransportError::Connection(_) | TransportError::Disconnected) => break,
+                Err(e) => {
+                    let _ = notify_tx.send(RuntimeNotification::Warning(format!(
+                        "bulk receive failed: {e}"
+                    )));
+                }
             }
         }
     })

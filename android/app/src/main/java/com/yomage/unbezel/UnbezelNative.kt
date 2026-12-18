@@ -11,7 +11,10 @@ interface UnbezelCallback {
     fun onClipboardWrite(text: String)
     fun onFocusLost()
     fun onScreenshotRequest(requestId: Long, maxWidth: Int)
-    fun onFileReceived(relativePath: String, savedPath: String, bytes: Long, blake3: String)
+    fun onShelfParked(payloadId: Long, source: String, fileSummary: String, totalBytes: Long, fileCount: Int)
+    fun onFileReceived(payloadId: Long, relativePath: String, savedPath: String, bytes: Long, blake3: String)
+    fun onInboundPending(reqId: Long, deviceId: String, platform: String, fingerprint: String, remoteAddr: String)
+    fun onInboundCleared(reqId: Long)
 }
 
 object UnbezelNative {
@@ -31,12 +34,15 @@ object UnbezelNative {
         callback: UnbezelCallback
     ): String
 
-    external fun nativeStartListen(port: Int, side: String, allowAgent: Boolean): String
-    external fun nativeConnect(target: String, side: String, allowAgent: Boolean): String
+    external fun nativeStartListen(port: Int, side: String, allowAgent: Boolean, trustedFps: String): String
+    external fun nativeConnect(target: String, side: String, allowAgent: Boolean, expectedFp: String, attemptId: Long): String
+    external fun nativeRespondInbound(reqId: Long, approve: Boolean, remember: Boolean)
     external fun nativeStop()
+    external fun nativeSetAllowAgent(allowAgent: Boolean)
     external fun nativePushClipboard(text: String)
     external fun nativeRequestRemotePaste()
     external fun nativeSendFile(path: String): String
+    external fun nativeTakeShelfItem(payloadId: Long)
     external fun nativeCompleteScreenshot(
         requestId: Long,
         pngBytes: ByteArray?,

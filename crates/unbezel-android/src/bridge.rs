@@ -122,6 +122,7 @@ impl AndroidPlatformBridge {
 
     pub(crate) fn emit_file_received(
         &self,
+        payload_id: u64,
         relative_path: &str,
         saved_path: &str,
         bytes: u64,
@@ -137,13 +138,88 @@ impl AndroidPlatformBridge {
             let _ = env.call_method(
                 self.callback.as_obj(),
                 "onFileReceived",
-                "(Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;)V",
+                "(JLjava/lang/String;Ljava/lang/String;JLjava/lang/String;)V",
                 &[
+                    JValue::Long(payload_id.cast_signed()),
                     JValue::Object(&j_rel),
                     JValue::Object(&j_saved),
                     JValue::Long(bytes.cast_signed()),
                     JValue::Object(&j_hash),
                 ],
+            );
+            clear_exc(&mut env);
+        }
+    }
+
+    pub(crate) fn emit_shelf_parked(
+        &self,
+        payload_id: u64,
+        source: &str,
+        file_summary: &str,
+        total_bytes: u64,
+        file_count: usize,
+    ) {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently()
+            && let (Ok(j_source), Ok(j_summary)) = (
+                env.new_string(source),
+                env.new_string(file_summary),
+            )
+        {
+            let _ = env.call_method(
+                self.callback.as_obj(),
+                "onShelfParked",
+                "(JLjava/lang/String;Ljava/lang/String;JI)V",
+                &[
+                    JValue::Long(payload_id.cast_signed()),
+                    JValue::Object(&j_source),
+                    JValue::Object(&j_summary),
+                    JValue::Long(total_bytes.cast_signed()),
+                    JValue::Int(i32::try_from(file_count.max(1)).unwrap_or(i32::MAX)),
+                ],
+            );
+            clear_exc(&mut env);
+        }
+    }
+
+    pub(crate) fn emit_inbound_pending(
+        &self,
+        req_id: u64,
+        device_id: &str,
+        platform: &str,
+        fingerprint: &str,
+        remote_addr: &str,
+    ) {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently()
+            && let (Ok(j_dev), Ok(j_plat), Ok(j_fp), Ok(j_addr)) = (
+                env.new_string(device_id),
+                env.new_string(platform),
+                env.new_string(fingerprint),
+                env.new_string(remote_addr),
+            )
+        {
+            let _ = env.call_method(
+                self.callback.as_obj(),
+                "onInboundPending",
+                "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Long(req_id.cast_signed()),
+                    JValue::Object(&j_dev),
+                    JValue::Object(&j_plat),
+                    JValue::Object(&j_fp),
+                    JValue::Object(&j_addr),
+                ],
+            );
+            clear_exc(&mut env);
+        }
+    }
+
+    pub(crate) fn emit_inbound_cleared(&self, req_id: u64) {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
+            let _ = env.call_method(
+                self.callback.as_obj(),
+                "onInboundCleared",
+                "(J)V",
+                &[JValue::Long(req_id.cast_signed())],
             );
             clear_exc(&mut env);
         }

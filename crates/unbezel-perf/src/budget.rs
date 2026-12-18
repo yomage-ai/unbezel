@@ -45,11 +45,27 @@ pub struct M0Budget {
     pub target_hook_callback_p99_ns: u64,
     pub max_hook_callback_p99_ns: u64,
 
-    // M3 lazy clipboard & BLAKE3 file transfer gates
+    // M3 lazy clipboard, BLAKE3 file transfer & concurrent bulk isolation gates
     pub target_lazy_clipboard_idle_bytes: u64,
     pub max_lazy_clipboard_idle_bytes: u64,
     pub target_shelf_file_mib_s: u64,
     pub min_shelf_file_mib_s: u64,
+    pub target_bulk_concurrent_screenshot_ms: u64,
+    pub max_bulk_concurrent_screenshot_ms: u64,
+
+    // Stability & fault-isolation gates
+    pub target_bulk_fault_recovery: u64,
+    pub min_bulk_fault_recovery: u64,
+    pub target_slow_peer_isolation_p99_us: u64,
+    pub max_slow_peer_isolation_p99_us: u64,
+    pub target_stale_warp_and_stuck_key_anomalies: u64,
+    pub max_stale_warp_and_stuck_key_anomalies: u64,
+
+    // Platform capture & clipboard polling gates
+    pub target_capture_4k_resize_encode_ms: u64,
+    pub max_capture_4k_resize_encode_ms: u64,
+    pub target_clipboard_meta_poll_p99_us: u64,
+    pub max_clipboard_meta_poll_p99_us: u64,
 }
 
 impl Default for M0Budget {
@@ -80,18 +96,32 @@ impl Default for M0Budget {
 
             target_quic_datagram_rtt_p99_us: 2_500,
             max_quic_datagram_rtt_p99_us: 5_000,
-            target_quic_under_bulk_p99_us: 4_000,
-            max_quic_under_bulk_p99_us: 8_000,
-            target_self_heal_reconnect_ms: 1_000,
-            max_self_heal_reconnect_ms: 2_000,
+            target_quic_under_bulk_p99_us: 300,
+            max_quic_under_bulk_p99_us: 1_000,
+            target_self_heal_reconnect_ms: 30,
+            max_self_heal_reconnect_ms: 150,
 
             target_hook_callback_p99_ns: 100_000,
             max_hook_callback_p99_ns: 500_000,
 
             target_lazy_clipboard_idle_bytes: 256,
             max_lazy_clipboard_idle_bytes: 512,
-            target_shelf_file_mib_s: 100,
-            min_shelf_file_mib_s: 40,
+            target_shelf_file_mib_s: 600,
+            min_shelf_file_mib_s: 350,
+            target_bulk_concurrent_screenshot_ms: 15,
+            max_bulk_concurrent_screenshot_ms: 40,
+
+            target_bulk_fault_recovery: 1,
+            min_bulk_fault_recovery: 1,
+            target_slow_peer_isolation_p99_us: 1_000,
+            max_slow_peer_isolation_p99_us: 5_000,
+            target_stale_warp_and_stuck_key_anomalies: 0,
+            max_stale_warp_and_stuck_key_anomalies: 0,
+
+            target_capture_4k_resize_encode_ms: 25,
+            max_capture_4k_resize_encode_ms: 60,
+            target_clipboard_meta_poll_p99_us: 200,
+            max_clipboard_meta_poll_p99_us: 1_000,
         }
     }
 }
@@ -105,6 +135,7 @@ pub enum GateCategory {
     TransportM1,
     PlatformM2,
     PayloadM3,
+    Stability,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +144,7 @@ pub enum GateStatus {
     PassHardGate,
     Fail,
     SkippedDebug,
+    SkippedUnavailable,
 }
 
 impl GateStatus {

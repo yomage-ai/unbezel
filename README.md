@@ -1,11 +1,23 @@
-# unbezel
+# Unbezel
 
-跨平台多设备「桌面空间（Desk Space）」引擎——用纯 Rust 核心把 Windows、macOS、Linux 与移动设备无缝拼合成同一张桌面。
+**One device. Control them all.** 从一台设备，操作你的所有设备。
 
-## 四个一等公民
+Unbezel 是一个跨平台的多设备操作工具。你可以用一套键鼠在设备间切换，也可以让脚本或 AI 按设备 ID 查询状态、截屏和操作界面。桌面应用、命令行和 MCP 是同一个产品的三个入口。
+
+[产品定位与开发路线图](docs/product-roadmap.md) · [性能预算与门控](docs/perf-budget.md) · [品牌资源](assets/brand/README.md)
+
+## 现在可以做什么
+
+- **桌面端**支持 Windows 和 macOS。发现并连接局域网设备，拖动调整屏幕布局，跨屏使用键鼠、剪贴板和文件中转架。
+- **Android 端**通过系统无障碍服务提供光标、手势和截屏能力，实际可用范围取决于系统版本与授权。
+- **CLI 与 MCP**复用本机正在运行的连接。按设备 ID 查询状态、获取截图、操作键鼠与剪贴板，或显式切换键鼠焦点。目标设备无需运行另一个 AI。
+
+**接下来的目标**是一次配对，按需使用已授权的设备能力。先完善持久设备身份与分项授权，再接入标准 SSH、原生远程 Shell 和双向文件操作，后续支持实时画面。上述规划功能尚未提供，当前可运行的命令见下文。
+
+## 核心概念
 
 1. **Spatial Device（空间设备）**：带真实物理尺寸（毫米）、空间坐标与角色（`Control` / `Display` / `Portal` / `Pocket`）的平等设备节点。
-2. **Attention / Focus（人的焦点）**：全局唯一注意力焦点状态机，驱动输入路由、防卡键保护、紧急逃生与跨屏接力。
+2. **Attention / Focus（人的焦点）**：决定人的键鼠输入送到哪里，负责防卡键、紧急逃生与跨屏接力。按设备 ID 发起的操作可独立指定目标。
 3. **Capability Stream（能力流）**：在协议层按 QUIC 信道语义隔离的标准化流（不可靠 Datagram 跑高频鼠标、高优可靠 Stream 跑按键与控制、低优大块 Stream 跑文件）。
 4. **Spatial Payload（空间数据物）**：统一惰性剪贴板（延迟拉取）与边缘空间中转架（Spatial Shelf）的跨设备数据载体。
 
@@ -13,28 +25,36 @@
 
 ```text
 unbezel/
+├── android/               # Android 应用与无障碍服务
 ├── docs/
-│   └── perf-budget.md   # M0–M4 全阶段性能预算与门控规范
+│   ├── product-roadmap.md # 产品定位、优先级与验收场景
+│   └── perf-budget.md     # M0–M4 全阶段性能预算与门控规范
 ├── scripts/
-│   ├── gate.ps1         # Windows 一键全门控（clippy + test + release perf-gate）
-│   └── gate.sh          # macOS/Linux 一键全门控
+│   ├── gate.ps1           # Windows 一键全门控（clippy + test + release perf-gate）
+│   ├── gate.sh            # macOS/Linux 一键全门控
+│   ├── package-android-apk.sh
+│   └── package-mac-app.sh
 └── crates/
-    ├── unbezel-proto/     # 四个一等公民数据模型 + postcard 零分配二进制编解码（零 OS 依赖）
+    ├── unbezel-app/       # 桌面应用、多设备连接与可拖拽布局
+    ├── unbezel-android/   # Android JNI 桥接与设备会话
+    ├── unbezel-proto/     # 设备、焦点、输入与数据传输模型 + postcard 零分配二进制编解码（零 OS 依赖）
     ├── unbezel-core/      # 纯内存桌面空间状态机：物理毫米拼接、边缘阻力、焦点路由、防卡键、Win↔Mac 快捷键翻译、惰性剪贴板与中转架
     ├── unbezel-transport/ # M1+M3 传输层：mDNS 自动发现 + Ed25519 双向 TLS QUIC 三信道隔离 + BLAKE3 流式文件/剪贴板传输 + 自愈重连
     ├── unbezel-platform/  # M2+M3 平台层：Win32 (`WH_MOUSE_LL`/`SendInput`/剪贴板/边缘捕手) + macOS (`CGEventTap`/`CGEventPost`) + MockPlatform
     ├── unbezel-runtime/   # M2+M3 实时编排层：串联状态机、三信道 QUIC、双向键鼠、惰性剪贴板与原子落盘中转架
     ├── unbezel-perf/      # M0–M3 全阶段性能门控引擎（包体/零分配/核心延迟/QUIC RTT/大文件并发隔离/钩子驻留/25MB 惰性剪贴板/BLAKE3 文件吞吐）
-    └── unbezel-cli/       # M0 沙盒 + M1 局域网诊断测速 + M2/M3 Win↔Mac 真机跨屏启动命令
+    └── unbezel-cli/       # 命令行入口、网络诊断、双端会话、ctl 控制与 MCP 服务
 ```
 
-## 快速运行（全门控与 Win ↔ Mac 真机跨屏）
+## 快速运行
+
+桌面端可运行 `cargo run --release -p unbezel-app`，在多台设备上打开应用后连接附近设备。Android 构建入口见 [APK 打包脚本](scripts/package-android-apk.sh)。
+
+> **连接前请检查权限。** 桌面端和 Android 界面默认勾选「允许远端 AI 截屏与操控」，不需要时请在连接前关闭。命令行 `unbezel-cli run` 默认关闭这项能力，使用 `--allow-agent` 显式启用。当前版本建议仅在可信局域网内与自己的设备联调。
+
+### Windows 与 macOS 双端命令行
 
 ```powershell
-# 一键运行静态检查 + 全量单测/集成测试（含零分配与包体门控）+ M0–M3 Release 性能门控
-.\scripts\gate.ps1        # Windows
-./scripts/gate.sh         # macOS / Linux
-
 # Win ↔ Mac 真机 M2+M3 跨屏互联（键鼠跨屏 + 惰性剪贴板 + 边缘文件传输）：
 # 1) 在 Windows 主机启动（假设 Mac 摆在右侧）
 cargo run --release -p unbezel-cli -- run --mode listen --id win --side right
@@ -45,10 +65,6 @@ cargo run --release -p unbezel-cli -- run --mode connect --target auto --id mac 
 # 3) 若局域网互访受阻，一键诊断
 cargo run --release -p unbezel-cli -- net doctor
 
-# 单独运行 Release 性能门控（或输出 JSON 报告）
-cargo perf-gate
-cargo perf-json
-
 # 观看 M0 完整场景演练（Win 27" 4K ↔ MacBook 14" 物理拼接 + 边缘阻力 + 智能键位 + 断连防卡键 + 惰性剪贴板 + 中转架）
 cargo run -p unbezel-cli -- demo
 
@@ -56,26 +72,32 @@ cargo run -p unbezel-cli -- demo
 cargo run -p unbezel-cli -- repl
 ```
 
-## AI 跨机器操控、截屏与双端全自动联调（`--allow-agent` + `ctl` + `mcp`）
+### 脚本和 AI 调用
 
-两端启动时显式开启 `--allow-agent`（默认关闭；物理按 `Esc` 可随时强行接管并释放所有合成按键）：
+在本机运行桌面端或 `unbezel-cli run` 建立连接。以下示例使用上面的双端配置，在两端的 `run` 命令末尾加上 `--allow-agent`，并按系统提示授予所需权限。若要截取 Mac 画面，还需开启屏幕录制权限。控制端只需操作远端时可另加 `--headless`，跳过本机原生输入捕获。
 
-```powershell
-# 1) Windows 端常驻监听（对端断开后自动继续等待，不退出）
-.\target\release\unbezel-cli.exe run --mode listen --id win --side right --allow-agent
-```
+在 Mac 的另一个终端中运行以下命令。多台设备在线时先查看设备列表，再把 `win` 换成目标 ID。`peer` 在多设备模式下会选择列表中的第一台远端设备。
 
 ```bash
-# 2) macOS 端连接（需授权 辅助功能 + 屏幕录制）
-./dist/unbezel-0.1.0-macos-arm64/unbezel-cli run --mode connect --target auto --id mac --side left --allow-agent
+./target/release/unbezel-cli ctl peers
+./target/release/unbezel-cli ctl state --target win
+./target/release/unbezel-cli ctl screenshot --target win --max-width 1280 --out /tmp/win.png
+```
 
-# 3) 通过本地控制 CLI 跨机器截屏、操控键鼠、查询状态快照
-./dist/unbezel-0.1.0-macos-arm64/unbezel-cli ctl peers
-./dist/unbezel-0.1.0-macos-arm64/unbezel-cli ctl state --target peer
-./dist/unbezel-0.1.0-macos-arm64/unbezel-cli ctl screenshot --target peer --max-width 1280 --out /tmp/win.png
-./dist/unbezel-0.1.0-macos-arm64/unbezel-cli ctl pointer --target peer --action click --x 640 --y 360
-./dist/unbezel-0.1.0-macos-arm64/unbezel-cli ctl keyboard --target peer --action type --text "hello from mac"
+确认目标设备已打开可输入的测试窗口后，可用以下命令验证点击与输入。坐标按目标窗口的实际位置调整。
 
-# 4) 以标准 MCP Server (stdio) 暴露给 AI（提供 unbezel_peers / unbezel_state / unbezel_screenshot / unbezel_pointer / unbezel_keyboard / unbezel_clipboard / unbezel_focus）
-./dist/unbezel-0.1.0-macos-arm64/unbezel-cli mcp
+```bash
+./target/release/unbezel-cli ctl pointer --target win --action click --x 640 --y 360
+./target/release/unbezel-cli ctl keyboard --target win --action type --text "hello from mac"
+```
+
+在支持 stdio 的 MCP 客户端中，将启动命令设为本机 `unbezel-cli` 可执行文件的绝对路径，参数为 `mcp`。可用工具包括 `unbezel_peers`、`unbezel_state`、`unbezel_screenshot`、`unbezel_pointer`、`unbezel_keyboard`、`unbezel_clipboard` 和 `unbezel_focus`。
+
+### 开发检查
+
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run --release -p unbezel-perf -- check
+cargo run --release -p unbezel-perf -- json
 ```

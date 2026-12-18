@@ -1,0 +1,4 @@
+module UnbezelCore {
+    header "unbezel_ios.h"
+    export *
+}
