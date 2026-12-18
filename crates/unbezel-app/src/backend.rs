@@ -44,6 +44,29 @@ use crate::config::AppConfig;
 
 const PENDING_INBOUND_TTL_MS: u64 = 60_000;
 const SHELF_RECEIVE_TIMEOUT_MS: u64 = 60_000;
+const RECONNECT_INITIAL_BACKOFF_MS: u64 = 500;
+const RECONNECT_MAX_BACKOFF_MS: u64 = 30_000;
+
+#[derive(Debug, Clone)]
+struct ReconnectTarget {
+    device_id: String,
+    addr: SocketAddr,
+    expected_fingerprint: Option<String>,
+    remember_trust: bool,
+    attempt: u32,
+    next_retry_at: tokio::time::Instant,
+    in_flight: bool,
+}
+
+impl ReconnectTarget {
+    fn next_backoff(&self) -> Duration {
+        let shift = self.attempt.min(6);
+        let ms = RECONNECT_INITIAL_BACKOFF_MS
+            .saturating_mul(1u64 << shift)
+            .min(RECONNECT_MAX_BACKOFF_MS);
+        Duration::from_millis(ms)
+    }
+}
 
 /// Startup options parsed from CLI arguments (e.g. `--auto-listen --port 54466`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -317,12 +340,16 @@ enum InternalEvent {
         session: PeerSession,
         expected_fingerprint: Option<String>,
         remember_trust: bool,
+        is_reconnect: bool,
+        reconnect_device_id: Option<String>,
         reply: Option<oneshot::Sender<Result<Value, String>>>,
     },
     OutboundFailed {
         session_gen: u64,
         target: SocketAddr,
         error: String,
+        is_reconnect: bool,
+        reconnect_device_id: Option<String>,
         reply: Option<oneshot::Sender<Result<Value, String>>>,
     },
     FilesPicked {
@@ -358,6 +385,8 @@ struct BackendState {
     platform_error: Option<String>,
     hub_client: Option<DeskHubClient>,
     hub_task: Option<JoinHandle<()>>,
+    client_node: Option<QuicNode>,
+    reconnect_targets: HashMap<String, ReconnectTarget>,
     listener: Option<ListenerHandle>,
     listening: bool,
     listen_addr: Option<String>,
@@ -481,6 +510,8 @@ async fn run_backend(
         platform_error: None,
         hub_client: None,
         hub_task: None,
+        client_node: None,
+        reconnect_targets: HashMap::new(),
         listener: None,
         listening: false,
         listen_addr: None,
@@ -518,6 +549,9 @@ async fn run_backend(
     let mut perm_tick = time::interval(Duration::from_secs(2));
     perm_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+    let mut reconnect_tick = time::interval(Duration::from_millis(500));
+    reconnect_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
     st.push_state();
     st.push_log(
         "info",
@@ -544,6 +578,9 @@ async fn run_backend(
             }
             Some(ev) = internal_rx.recv() => {
                 handle_internal_event(&mut st, ev);
+            }
+            _ = reconnect_tick.tick() => {
+                drive_auto_reconnect(&mut st);
             }
             _ = perm_tick.tick() => {
                 let perms = check_os_permissions();
@@ -898,9 +935,26 @@ impl BackendState {
         self.listen_addr = None;
     }
 
+    fn ensure_client_node(&mut self) -> Result<QuicNode, String> {
+        if let Some(ref node) = self.client_node {
+            return Ok(node.clone());
+        }
+        let node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            self.local_device.clone(),
+            self.identity.clone(),
+            self.trust_store.clone(),
+            QuicConfig::default(),
+        )
+        .map_err(|e| format!("创建本地网络端点失败: {e}"))?;
+        self.client_node = Some(node.clone());
+        Ok(node)
+    }
+
     fn disconnect_all_peers(&mut self) {
         self.session_gen = self.session_gen.saturating_add(1);
         self.connecting_count = 0;
+        self.reconnect_targets.clear();
         self.drag_pin = None;
         for pending in self.pending_inbound.drain(..) {
             pending.session.close("session stopped");
@@ -1043,6 +1097,9 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 st.local_device.name = format!("Unbezel ({trimmed})");
                 // Keep TLS identity & fingerprint stable across display-name renames so an active
                 // listener and its QR pairing code never diverge.
+                // Drop cached client handle (without closing existing connections) so future
+                // outbound connects advertise the updated local DeviceInfo.
+                st.client_node = None;
                 *st.daemon_state.local_device.write().await = st.local_device.clone();
                 st.config.device_id.clone_from(&trimmed);
                 config_dirty = true;
@@ -1255,6 +1312,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             spawn_outbound_connect(st, &target, expected_fingerprint, remember_trust, None).await;
         }
         UiCommand::DisconnectPeer { device_id } => {
+            st.reconnect_targets.remove(&device_id);
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.send(HubCommand::RemovePeer {
                     device_id: DeviceId::new(device_id.as_str()),
@@ -1366,13 +1424,21 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 }
                 st.trust_store.revoke_code(&clean_fp);
 
-                // Disconnect any active peer currently using this revoked fingerprint.
+                // Disconnect any active peer currently using this revoked fingerprint and stop
+                // any auto-reconnect targeting it.
                 let victims: Vec<String> = st
                     .peer_fingerprints
                     .iter()
                     .filter(|(_, fp)| fp.eq_ignore_ascii_case(&clean_fp))
                     .map(|(id, _)| id.clone())
                     .collect();
+                st.reconnect_targets.retain(|id, t| {
+                    !victims.contains(id)
+                        && !t
+                            .expected_fingerprint
+                            .as_deref()
+                            .is_some_and(|fp| fp.eq_ignore_ascii_case(&clean_fp))
+                });
                 if let Some(ref hub) = st.hub_client {
                     for dev_id in &victims {
                         let _ = hub.send(HubCommand::RemovePeer {
@@ -2003,9 +2069,17 @@ async fn spawn_outbound_connect(
         }
     };
 
-    let local_dev = st.local_device.clone();
-    let identity = st.identity.clone();
-    let trust_store = st.trust_store.clone();
+    let node = match st.ensure_client_node() {
+        Ok(n) => n,
+        Err(err) => {
+            st.push_log("error", &err);
+            st.push_toast("error", "无法发起连接", &err, Some("perms"));
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(err));
+            }
+            return;
+        }
+    };
     let tx = st.internal_tx.clone();
     let session_gen = st.session_gen;
 
@@ -2014,24 +2088,6 @@ async fn spawn_outbound_connect(
     st.push_state();
 
     tokio::spawn(async move {
-        let node = match QuicNode::bind(
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            local_dev,
-            identity,
-            trust_store,
-            QuicConfig::default(),
-        ) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = tx.send(InternalEvent::OutboundFailed {
-                    session_gen,
-                    target: addr,
-                    error: format!("创建本地网络端点失败: {e}"),
-                    reply,
-                });
-                return;
-            }
-        };
         match timeout(Duration::from_secs(6), node.connect(addr)).await {
             Ok(Ok(session)) => {
                 let _ = tx.send(InternalEvent::OutboundConnected {
@@ -2039,29 +2095,116 @@ async fn spawn_outbound_connect(
                     session,
                     expected_fingerprint: effective_expected_fp,
                     remember_trust,
+                    is_reconnect: false,
+                    reconnect_device_id: None,
                     reply,
                 });
             }
             Ok(Err(e)) => {
-                node.close("connect error");
                 let _ = tx.send(InternalEvent::OutboundFailed {
                     session_gen,
                     target: addr,
                     error: format!("连接被拒绝或握手失败: {e}"),
+                    is_reconnect: false,
+                    reconnect_device_id: None,
                     reply,
                 });
             }
             Err(_) => {
-                node.close("connect timeout");
                 let _ = tx.send(InternalEvent::OutboundFailed {
                     session_gen,
                     target: addr,
                     error: "连接超时（6秒），请确认对端已开启监听且局域网/防火墙放行 UDP".to_owned(),
+                    is_reconnect: false,
+                    reconnect_device_id: None,
                     reply,
                 });
             }
         }
     });
+}
+
+fn drive_auto_reconnect(st: &mut BackendState) {
+    if !st.platform_ready || st.reconnect_targets.is_empty() {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    let due_ids: Vec<String> = st
+        .reconnect_targets
+        .iter()
+        .filter(|(id, t)| {
+            !t.in_flight
+                && now >= t.next_retry_at
+                && !st
+                    .connected_peers
+                    .iter()
+                    .any(|p| p.device.id.as_str() == id.as_str())
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    if due_ids.is_empty() {
+        return;
+    }
+    let Ok(node) = st.ensure_client_node() else {
+        return;
+    };
+
+    for dev_id in due_ids {
+        let Some(target) = st.reconnect_targets.get_mut(&dev_id) else {
+            continue;
+        };
+        // Pick up any fresher mDNS/UDP discovered address before dialing.
+        if let Some(card) = st.discovered.get(&dev_id)
+            && let Ok(fresh_addr) = card.addr.parse::<SocketAddr>()
+        {
+            target.addr = fresh_addr;
+        }
+        target.in_flight = true;
+        target.attempt = target.attempt.saturating_add(1);
+        let addr = target.addr;
+        let expected_fingerprint = target.expected_fingerprint.clone();
+        let remember_trust = target.remember_trust;
+        let tx = st.internal_tx.clone();
+        let session_gen = st.session_gen;
+        let node_clone = node.clone();
+
+        tokio::spawn(async move {
+            match timeout(Duration::from_secs(6), node_clone.connect(addr)).await {
+                Ok(Ok(session)) => {
+                    let _ = tx.send(InternalEvent::OutboundConnected {
+                        session_gen,
+                        session,
+                        expected_fingerprint,
+                        remember_trust,
+                        is_reconnect: true,
+                        reconnect_device_id: Some(dev_id),
+                        reply: None,
+                    });
+                }
+                Ok(Err(e)) => {
+                    let _ = tx.send(InternalEvent::OutboundFailed {
+                        session_gen,
+                        target: addr,
+                        error: format!("自动重连失败: {e}"),
+                        is_reconnect: true,
+                        reconnect_device_id: Some(dev_id),
+                        reply: None,
+                    });
+                }
+                Err(_) => {
+                    let _ = tx.send(InternalEvent::OutboundFailed {
+                        session_gen,
+                        target: addr,
+                        error: "自动重连超时".to_owned(),
+                        is_reconnect: true,
+                        reconnect_device_id: Some(dev_id),
+                        reply: None,
+                    });
+                }
+            }
+        });
+    }
 }
 
 /// Parses both `ip:port` and `unbezel://ip:port?id=...&fp=XXXX-XXXX-XXXX` URIs.
@@ -2394,6 +2537,8 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             session,
             expected_fingerprint,
             remember_trust,
+            is_reconnect,
+            reconnect_device_id,
             reply,
         } => {
             if session_gen != st.session_gen {
@@ -2403,15 +2548,29 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 }
                 return;
             }
-            st.connecting_count = st.connecting_count.saturating_sub(1);
+            if !is_reconnect {
+                st.connecting_count = st.connecting_count.saturating_sub(1);
+            }
             let peer_info = session.remote_device().clone();
             let peer_id = peer_info.id.as_str().to_owned();
+            // Respect explicit user DisconnectPeer / RevokeTrustedPeer that occurred while reconnect was in flight.
+            if is_reconnect {
+                let target_key = reconnect_device_id.as_deref().unwrap_or(peer_id.as_str());
+                if !st.reconnect_targets.contains_key(target_key)
+                    && !st.reconnect_targets.contains_key(&peer_id)
+                {
+                    session.close("auto-reconnect cancelled by user");
+                    return;
+                }
+            }
             let actual_fp = session.remote_fingerprint().short_code();
+            let remote_addr = session.remote_addr();
 
             if let Some(ref expected) = expected_fingerprint
                 && !expected.trim().eq_ignore_ascii_case(&actual_fp)
             {
                 session.close("fingerprint mismatch");
+                st.reconnect_targets.remove(&peer_id);
                 let err = format!(
                     "配对码校验失败：远端实际为 {actual_fp}，与预期 {} 不一致，已自动断开",
                     expected.trim()
@@ -2436,6 +2595,20 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 let _ = st.persist_config();
             }
 
+            // Register/refresh supervised auto-reconnect target pinned to verified fingerprint.
+            st.reconnect_targets.insert(
+                peer_id.clone(),
+                ReconnectTarget {
+                    device_id: peer_id,
+                    addr: remote_addr,
+                    expected_fingerprint: Some(actual_fp),
+                    remember_trust,
+                    attempt: 0,
+                    next_retry_at: tokio::time::Instant::now(),
+                    in_flight: false,
+                },
+            );
+
             let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
             st.activate_peer_session(session);
             if let Some(tx) = reply {
@@ -2451,11 +2624,35 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             session_gen,
             target,
             error,
+            is_reconnect,
+            reconnect_device_id,
             reply,
         } => {
             if session_gen != st.session_gen {
                 if let Some(tx) = reply {
                     let _ = tx.send(Err("session stopped".to_owned()));
+                }
+                return;
+            }
+            if is_reconnect {
+                let first_fail_msg = if let Some(dev_id) = reconnect_device_id
+                    && let Some(entry) = st.reconnect_targets.get_mut(&dev_id)
+                {
+                    entry.in_flight = false;
+                    let backoff = entry.next_backoff();
+                    entry.next_retry_at = tokio::time::Instant::now() + backoff;
+                    (entry.attempt == 1).then(|| {
+                        format!(
+                            "自动重连 `{}`（{target}）失败，{}ms 后重试：{error}",
+                            entry.device_id,
+                            backoff.as_millis()
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some(msg) = first_fail_msg {
+                    st.push_log("warn", &msg);
                 }
                 return;
             }
@@ -2495,6 +2692,13 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
         },
         InternalEvent::Hub(note) => match note {
             HubNotification::PeerConnected(snap) => {
+                if let Some(entry) = st.reconnect_targets.get_mut(snap.device.id.as_str()) {
+                    entry.attempt = 0;
+                    entry.in_flight = false;
+                    if let Ok(addr) = snap.remote_addr.parse::<SocketAddr>() {
+                        entry.addr = addr;
+                    }
+                }
                 st.push_log(
                     "ok",
                     &format!(
@@ -2522,7 +2726,30 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         item.started_at_ms = None;
                     }
                 }
+                let scheduled_addr = if reason == "user disconnected" {
+                    st.reconnect_targets.remove(device_id.as_str());
+                    None
+                } else if let Some(entry) = st.reconnect_targets.get_mut(device_id.as_str()) {
+                    if let Some(card) = st.discovered.get(device_id.as_str())
+                        && let Ok(fresh_addr) = card.addr.parse::<SocketAddr>()
+                    {
+                        entry.addr = fresh_addr;
+                    }
+                    entry.attempt = 0;
+                    entry.in_flight = false;
+                    entry.next_retry_at =
+                        tokio::time::Instant::now() + Duration::from_millis(RECONNECT_INITIAL_BACKOFF_MS);
+                    Some(entry.addr)
+                } else {
+                    None
+                };
                 st.push_log("warn", &format!("设备 `{device_id}` 已断开：{reason}"));
+                if let Some(addr) = scheduled_addr {
+                    st.push_log(
+                        "info",
+                        &format!("已为 `{device_id}` 开启后台指数退避自动重连（{addr}）"),
+                    );
+                }
                 st.push_toast("warn", &format!("设备 `{device_id}` 已断开"), &reason, None);
             }
             HubNotification::LayoutChanged(peers) => {
@@ -2964,6 +3191,25 @@ fn handle_discovery_event(st: &mut BackendState, ev: DiscoveryEvent) {
             }
             if let Some(addr) = addrs.iter().find(|a| a.is_ipv4()) {
                 let id_s = device_id.as_str().to_owned();
+                let is_connected = st
+                    .connected_peers
+                    .iter()
+                    .any(|p| p.device.id.as_str() == id_s.as_str());
+                // Refresh auto-reconnect target address on mDNS/UDP rediscovery (e.g. sleep/wake or DHCP change).
+                for entry in st.reconnect_targets.values_mut() {
+                    let fp_match = !fingerprint.is_empty()
+                        && entry
+                            .expected_fingerprint
+                            .as_deref()
+                            .is_some_and(|fp| fp.eq_ignore_ascii_case(&fingerprint));
+                    if entry.device_id == id_s || fp_match {
+                        entry.addr = *addr;
+                        if !is_connected && !entry.in_flight {
+                            entry.attempt = 0;
+                            entry.next_retry_at = tokio::time::Instant::now();
+                        }
+                    }
+                }
                 st.discovered.insert(
                     id_s.clone(),
                     PeerCardDto {

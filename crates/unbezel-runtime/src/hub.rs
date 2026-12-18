@@ -25,22 +25,28 @@ use unbezel_platform::{
     ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, PlatformEvent, ScreenCapture,
 };
 use unbezel_proto::{
-    AgentAction, AgentActionResponse, AgentStateSnapshot, CapturedScreen, CommandOutcome,
-    ControlMessage, DatagramFrame, DenialReason, DeviceCapabilityReport, DeviceId, DeviceInfo,
-    Edge, FileEntry, FileOpResponse, FileReadRequest, FileWritePrepareRequest, FocusState,
-    KeyCode, KeyState, OverwritePolicy, PayloadId, PayloadOffer, PermissionPolicy,
+    AgentAction, AgentActionResponse, AgentStateSnapshot, ButtonState, CapturedScreen,
+    CommandOutcome, ControlMessage, DatagramFrame, DenialReason, DeviceCapabilityReport, DeviceId,
+    DeviceInfo, Edge, FileEntry, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
+    FocusState, KeyCode, KeyState, OverwritePolicy, PayloadId, PayloadOffer, PermissionPolicy,
     RemoteCommandRequest, RemoteCommandResult, ScreenCaptureRequest, ShelfItem,
 };
 use unbezel_transport::{PeerSession, ReceivedBulkPayload, TransportError};
 
 use crate::{
     agent_exec::execute_agent_action,
+    control_writer::{
+        PeerControlTx, accept_monotonic_seq, coalesce_platform_event, spawn_peer_control_writer,
+    },
     session::PlatformServices,
     shell::{
         build_local_capability_report, commit_staged_file, evaluate_file_write_prepare,
         spawn_commit_incoming_file_push, spawn_serve_file_read, spawn_serve_remote_command,
     },
 };
+
+const PENDING_RPC_TTL: Duration = Duration::from_secs(20);
+const PENDING_FILE_TTL: Duration = Duration::from_secs(120);
 
 /// Serializable snapshot of a connected remote peer and its physical millimeter placement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -506,7 +512,10 @@ enum PeerWireEvent {
 struct ConnectedPeer {
     conn_gen: u64,
     session: PeerSession,
-    tasks: [JoinHandle<()>; 3],
+    control: PeerControlTx,
+    last_warp_seq: Option<u32>,
+    last_activity: Instant,
+    tasks: [JoinHandle<()>; 4],
 }
 
 impl ConnectedPeer {
@@ -523,12 +532,19 @@ struct StagedOffer {
     files: Vec<(String, PathBuf)>,
 }
 
-type PendingHubPull = (
-    DeviceId,
-    PathBuf,
-    OverwritePolicy,
-    oneshot::Sender<Result<FileOpResponse, String>>,
-);
+struct PendingPeerRpc<T> {
+    peer_id: DeviceId,
+    deadline: Instant,
+    reply: oneshot::Sender<Result<T, String>>,
+}
+
+struct PendingHubPull {
+    peer_id: DeviceId,
+    deadline: Instant,
+    local_path: PathBuf,
+    overwrite: OverwritePolicy,
+    reply: oneshot::Sender<Result<FileOpResponse, String>>,
+}
 
 /// Persistent multi-peer Desk Space runtime orchestrating arbitrary simultaneous peers.
 pub struct DeskHubRuntime {
@@ -536,6 +552,7 @@ pub struct DeskHubRuntime {
     engine: DeskEngine,
     effects_buf: Vec<EngineEffect>,
     peers: HashMap<DeviceId, ConnectedPeer>,
+    controlling_peer: Option<DeviceId>,
     remembered_positions: HashMap<DeviceId, (f32, f32)>,
     next_conn_gen: u64,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
@@ -553,13 +570,13 @@ pub struct DeskHubRuntime {
     staged_files: HashMap<PayloadId, StagedOffer>,
     active_shelf_sends: Arc<Mutex<HashSet<(DeviceId, PayloadId)>>>,
     next_remote_req_id: u64,
-    pending_captures: HashMap<u64, (DeviceId, oneshot::Sender<Result<CapturedScreen, String>>)>,
-    pending_actions: HashMap<u64, (DeviceId, oneshot::Sender<Result<AgentActionResponse, String>>)>,
-    pending_states: HashMap<u64, (DeviceId, oneshot::Sender<Result<AgentStateSnapshot, String>>)>,
-    pending_caps: HashMap<u64, (DeviceId, oneshot::Sender<Result<DeviceCapabilityReport, String>>)>,
-    pending_cmds: HashMap<u64, (DeviceId, oneshot::Sender<Result<RemoteCommandResult, String>>)>,
-    pending_file_prepares: HashMap<u64, (DeviceId, oneshot::Sender<Result<FileOpResponse, String>>)>,
-    pending_file_pushes: HashMap<u64, (DeviceId, oneshot::Sender<Result<FileOpResponse, String>>)>,
+    pending_captures: HashMap<u64, PendingPeerRpc<CapturedScreen>>,
+    pending_actions: HashMap<u64, PendingPeerRpc<AgentActionResponse>>,
+    pending_states: HashMap<u64, PendingPeerRpc<AgentStateSnapshot>>,
+    pending_caps: HashMap<u64, PendingPeerRpc<DeviceCapabilityReport>>,
+    pending_cmds: HashMap<u64, PendingPeerRpc<RemoteCommandResult>>,
+    pending_file_prepares: HashMap<u64, PendingPeerRpc<FileOpResponse>>,
+    pending_file_pushes: HashMap<u64, PendingPeerRpc<FileOpResponse>>,
     pending_file_pulls: HashMap<u64, PendingHubPull>,
     active_cmd_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
     agent_lease_until: Option<Instant>,
@@ -610,6 +627,7 @@ impl DeskHubRuntime {
             engine,
             effects_buf: Vec::with_capacity(32),
             peers: HashMap::new(),
+            controlling_peer: None,
             remembered_positions: HashMap::new(),
             next_conn_gen: 0,
             wire_tx,
@@ -667,7 +685,12 @@ impl DeskHubRuntime {
         loop {
             tokio::select! {
                 Some(ev) = plat_rx.recv() => {
-                    self.handle_platform_event(ev).await;
+                    let mut current = Some(ev);
+                    while let Some(item) = current.take() {
+                        let (coalesced, next) = coalesce_platform_event(item, &mut plat_rx);
+                        self.handle_platform_event(coalesced).await;
+                        current = next;
+                    }
                 }
                 Some(cmd) = cmd_rx.recv() => {
                     if self.handle_command(cmd).await {
@@ -683,8 +706,7 @@ impl DeskHubRuntime {
                         self.dispatch_engine(EngineInput::LocalClipboardChanged {
                             mime_types: meta.mime_types,
                             total_bytes: meta.total_bytes,
-                        })
-                        .await;
+                        });
                     }
                 }
                 _ = cb_tick.tick(), if self.config.poll_local_clipboard && !self.peers.is_empty() => {
@@ -705,7 +727,7 @@ impl DeskHubRuntime {
                     }
                 }
                 _ = hb_tick.tick(), if !self.peers.is_empty() => {
-                    self.handle_heartbeat_tick().await;
+                    self.handle_heartbeat_tick();
                 }
             }
         }
@@ -728,12 +750,23 @@ impl DeskHubRuntime {
         }
 
         // Replace existing session with same ID cleanly (e.g. fast reconnect).
+        let now_ms = self.now_ms();
         if let Some(prev) = self.peers.remove(&peer_id) {
             prev.abort_all();
             prev.session.close("replaced by newer connection");
+            let _ = self.injector.release_all();
+            if self.controlling_peer.as_ref() == Some(&peer_id) {
+                self.controlling_peer = None;
+            }
+            self.fail_pending_rpcs_for_peer(&peer_id, "replaced by newer connection");
+            if self.engine.focus().active_device == peer_id {
+                self.dispatch_engine(EngineInput::PeerDisconnected {
+                    device: peer_id.clone(),
+                    now_ms,
+                });
+            }
         }
 
-        let now_ms = self.now_ms();
         let placement_res = if let Some((ox, oy)) =
             origin_mm.or_else(|| self.remembered_positions.get(&peer_id).copied())
         {
@@ -763,13 +796,24 @@ impl DeskHubRuntime {
         self.next_conn_gen = self.next_conn_gen.wrapping_add(1);
         let conn_gen = self.next_conn_gen;
 
-        let tasks = spawn_peer_readers(
+        let [dg_task, ctrl_task, bulk_task] = spawn_peer_readers(
             peer_id.clone(),
             conn_gen,
             session.clone(),
             self.config.inbox_dir.clone(),
             self.wire_tx.clone(),
         );
+        let (control, writer_task) = spawn_peer_control_writer(session.clone(), {
+            let wire_tx = self.wire_tx.clone();
+            let peer_id = peer_id.clone();
+            move |reason| {
+                let _ = wire_tx.send(PeerWireEvent::Disconnected {
+                    peer_id,
+                    conn_gen,
+                    reason,
+                });
+            }
+        });
 
         let snap = HubPeerSnapshot {
             device: remote_device,
@@ -786,7 +830,10 @@ impl DeskHubRuntime {
             ConnectedPeer {
                 conn_gen,
                 session,
-                tasks,
+                control,
+                last_warp_seq: None,
+                last_activity: Instant::now(),
+                tasks: [dg_task, ctrl_task, bulk_task, writer_task],
             },
         );
 
@@ -826,32 +873,23 @@ impl DeskHubRuntime {
         preferred
     }
 
-    async fn remove_peer_internal(&mut self, peer_id: &DeviceId, reason: &str, close_quic: bool) {
-        if let Some(entry) = self.peers.remove(peer_id) {
-            entry.abort_all();
-            if close_quic {
-                entry.session.close(reason);
-            }
-        } else {
-            return;
-        }
-
-        // Fail any pending RPCs targeting this disconnected peer only.
-        self.pending_captures.retain(|_, (id, _)| id != peer_id);
-        self.pending_actions.retain(|_, (id, _)| id != peer_id);
-        self.pending_states.retain(|_, (id, _)| id != peer_id);
-        self.pending_caps.retain(|_, (id, _)| id != peer_id);
+    fn fail_pending_rpcs_for_peer(&mut self, peer_id: &DeviceId, reason: &str) {
+        let err_msg = format!("peer `{peer_id}` disconnected: {reason}");
+        fail_peer_rpc_map(&mut self.pending_captures, peer_id, &err_msg);
+        fail_peer_rpc_map(&mut self.pending_actions, peer_id, &err_msg);
+        fail_peer_rpc_map(&mut self.pending_states, peer_id, &err_msg);
+        fail_peer_rpc_map(&mut self.pending_caps, peer_id, &err_msg);
 
         let disconnected_cmds: Vec<u64> = self
             .pending_cmds
             .iter()
-            .filter_map(|(k, (id, _))| (id == peer_id).then_some(*k))
+            .filter_map(|(k, entry)| (entry.peer_id == *peer_id).then_some(*k))
             .collect();
         for req_id in disconnected_cmds {
-            if let Some((target, tx)) = self.pending_cmds.remove(&req_id) {
-                let _ = tx.send(Ok(RemoteCommandResult {
+            if let Some(entry) = self.pending_cmds.remove(&req_id) {
+                let _ = entry.reply.send(Ok(RemoteCommandResult {
                     request_id: req_id,
-                    target_device: target.to_string(),
+                    target_device: entry.peer_id.to_string(),
                     transport: "native_quic".to_owned(),
                     execution_account: "unknown".to_owned(),
                     outcome: CommandOutcome::DisconnectedUnknown,
@@ -861,25 +899,77 @@ impl DeskHubRuntime {
                     duration_ms: 0,
                     denial_reason: Some(DenialReason::DeviceOffline),
                     error: Some(format!(
-                        "peer `{target}` disconnected mid-command ({reason}); remote outcome unknown (not retried)"
+                        "peer `{}` disconnected mid-command ({reason}); remote outcome unknown (not retried)",
+                        entry.peer_id
                     )),
                 }));
             }
         }
-        self.pending_file_prepares.retain(|_, (id, _)| id != peer_id);
-        self.pending_file_pushes.retain(|_, (id, _)| id != peer_id);
-        self.pending_file_pulls
-            .retain(|_, (id, _, _, _)| id != peer_id);
+        fail_peer_rpc_map(&mut self.pending_file_prepares, peer_id, &err_msg);
+        fail_peer_rpc_map(&mut self.pending_file_pushes, peer_id, &err_msg);
+
+        let disconnected_pulls: Vec<u64> = self
+            .pending_file_pulls
+            .iter()
+            .filter_map(|(k, entry)| (entry.peer_id == *peer_id).then_some(*k))
+            .collect();
+        for req_id in disconnected_pulls {
+            if let Some(entry) = self.pending_file_pulls.remove(&req_id) {
+                let _ = entry.reply.send(Err(err_msg.clone()));
+            }
+        }
+    }
+
+    fn sweep_expired_pending_rpcs(&mut self, now: Instant) {
+        sweep_expired_rpc_map(&mut self.pending_captures, now, "remote capture");
+        sweep_expired_rpc_map(&mut self.pending_actions, now, "remote action");
+        sweep_expired_rpc_map(&mut self.pending_states, now, "remote state");
+        sweep_expired_rpc_map(&mut self.pending_caps, now, "remote capabilities");
+        sweep_expired_rpc_map(&mut self.pending_cmds, now, "remote command");
+        sweep_expired_rpc_map(&mut self.pending_file_prepares, now, "file prepare");
+        sweep_expired_rpc_map(&mut self.pending_file_pushes, now, "file push");
+
+        let expired_pulls: Vec<u64> = self
+            .pending_file_pulls
+            .iter()
+            .filter_map(|(k, entry)| (entry.deadline <= now).then_some(*k))
+            .collect();
+        for req_id in expired_pulls {
+            if let Some(entry) = self.pending_file_pulls.remove(&req_id) {
+                let _ = entry
+                    .reply
+                    .send(Err("file pull request timed out (TTL expired)".to_owned()));
+            }
+        }
+    }
+
+    fn remove_peer_internal(&mut self, peer_id: &DeviceId, reason: &str, close_quic: bool) {
+        if let Some(entry) = self.peers.remove(peer_id) {
+            entry.abort_all();
+            if close_quic {
+                entry.session.close(reason);
+            }
+        } else {
+            return;
+        }
+
+        // Always release all held local synthetic inputs on any peer disconnect so held keys/buttons
+        // can never leak across churn cycles even while bystander peers remain connected.
+        let _ = self.injector.release_all();
+        if self.controlling_peer.as_ref() == Some(peer_id) {
+            self.controlling_peer = None;
+        }
+
+        self.fail_pending_rpcs_for_peer(peer_id, reason);
 
         let now_ms = self.now_ms();
         let effects = self.engine.remove_peer_device(peer_id, now_ms);
         for effect in effects {
-            self.execute_effect(effect).await;
+            self.execute_effect(effect);
         }
 
         if self.peers.is_empty() {
             self.agent_lease_until = None;
-            let _ = self.injector.release_all();
             let _ = self.capture.set_capture_locked(false);
         }
 
@@ -899,12 +989,13 @@ impl DeskHubRuntime {
                 conn_gen,
                 frame,
             } => {
-                let Some(peer) = self.peers.get(&peer_id) else {
+                let Some(peer) = self.peers.get_mut(&peer_id) else {
                     return;
                 };
                 if peer.conn_gen != conn_gen {
                     return;
                 }
+                peer.last_activity = Instant::now();
                 self.handle_incoming_datagram(&peer_id, frame);
             }
             PeerWireEvent::Control {
@@ -912,13 +1003,13 @@ impl DeskHubRuntime {
                 conn_gen,
                 msg,
             } => {
-                if self
-                    .peers
-                    .get(&peer_id)
-                    .is_none_or(|p| p.conn_gen != conn_gen)
-                {
+                let Some(peer) = self.peers.get_mut(&peer_id) else {
+                    return;
+                };
+                if peer.conn_gen != conn_gen {
                     return;
                 }
+                peer.last_activity = Instant::now();
                 self.handle_incoming_control(&peer_id, msg).await;
             }
             PeerWireEvent::Bulk {
@@ -926,13 +1017,13 @@ impl DeskHubRuntime {
                 conn_gen,
                 payload,
             } => {
-                if self
-                    .peers
-                    .get(&peer_id)
-                    .is_none_or(|p| p.conn_gen != conn_gen)
-                {
+                let Some(peer) = self.peers.get_mut(&peer_id) else {
+                    return;
+                };
+                if peer.conn_gen != conn_gen {
                     return;
                 }
+                peer.last_activity = Instant::now();
                 self.handle_received_bulk(&peer_id, payload);
             }
             PeerWireEvent::BulkError {
@@ -961,7 +1052,7 @@ impl DeskHubRuntime {
                     .get(&peer_id)
                     .is_some_and(|p| p.conn_gen == conn_gen)
                 {
-                    self.remove_peer_internal(&peer_id, &reason, false).await;
+                    self.remove_peer_internal(&peer_id, &reason, false);
                 }
             }
         }
@@ -986,8 +1077,7 @@ impl DeskHubRuntime {
                     dx_px,
                     dy_px,
                     now_ms,
-                })
-                .await;
+                });
             }
             PlatformEvent::PointerDelta {
                 dx_px,
@@ -998,8 +1088,7 @@ impl DeskHubRuntime {
                     dx_px,
                     dy_px,
                     now_ms,
-                })
-                .await;
+                });
             }
             PlatformEvent::Scroll { dx, dy, .. } => {
                 if self.engine.focus().is_remote() {
@@ -1037,14 +1126,12 @@ impl DeskHubRuntime {
                         code,
                         state,
                         now_ms,
-                    })
-                    .await;
+                    });
                 }
             }
             PlatformEvent::MouseButton { button, state } => {
                 if self.engine.focus().is_remote() {
-                    self.dispatch_engine(EngineInput::LocalMouseButton { button, state })
-                        .await;
+                    self.dispatch_engine(EngineInput::LocalMouseButton { button, state });
                 }
             }
             PlatformEvent::ForegroundApp {
@@ -1055,18 +1142,16 @@ impl DeskHubRuntime {
                 self.dispatch_engine(EngineInput::SetFullscreen {
                     device: local_id.clone(),
                     fullscreen,
-                })
-                .await;
+                });
                 self.dispatch_engine(EngineInput::SetForegroundApp {
                     device: local_id.clone(),
                     app_name: app_name.clone(),
-                })
-                .await;
+                });
                 let msg = ControlMessage::ForegroundAppChanged {
                     device: local_id,
                     app_name,
                 };
-                self.broadcast_control(&msg).await;
+                self.broadcast_control(&msg);
             }
             PlatformEvent::ClipboardChanged {
                 mime_types,
@@ -1076,8 +1161,7 @@ impl DeskHubRuntime {
                     self.dispatch_engine(EngineInput::LocalClipboardChanged {
                         mime_types,
                         total_bytes,
-                    })
-                    .await;
+                    });
                 }
             }
             PlatformEvent::EdgeFilesDropped {
@@ -1104,8 +1188,7 @@ impl DeskHubRuntime {
                 self.add_peer(session, preferred_edge, origin_mm);
             }
             HubCommand::RemovePeer { device_id } => {
-                self.remove_peer_internal(&device_id, "user disconnected", true)
-                    .await;
+                self.remove_peer_internal(&device_id, "user disconnected", true);
             }
             HubCommand::UpdateDevicePosition {
                 device_id,
@@ -1175,28 +1258,24 @@ impl DeskHubRuntime {
                 self.engine.set_edge_dwell_ms(dwell_ms);
             }
             HubCommand::FocusDevice { target } => {
-                self.dispatch_engine(EngineInput::FocusDevice { target, now_ms })
-                    .await;
+                self.dispatch_engine(EngineInput::FocusDevice { target, now_ms });
             }
             HubCommand::FocusLocal => {
                 let target = self.local_device.id.clone();
-                self.dispatch_engine(EngineInput::FocusDevice { target, now_ms })
-                    .await;
+                self.dispatch_engine(EngineInput::FocusDevice { target, now_ms });
             }
             HubCommand::EmergencyEscape => {
-                self.dispatch_engine(EngineInput::EmergencyEscape { now_ms })
-                    .await;
+                self.dispatch_engine(EngineInput::EmergencyEscape { now_ms });
             }
             HubCommand::PublishLocalClipboardNow => {
-                self.poll_and_publish_clipboard(true).await;
+                self.poll_and_publish_clipboard(true);
             }
             HubCommand::RequestRemoteClipboardPaste { mime_type } => {
                 let requester = self.local_device.id.clone();
                 self.dispatch_engine(EngineInput::RequestClipboardPaste {
                     requester,
                     mime_type,
-                })
-                .await;
+                });
             }
             HubCommand::DropFilesToEdge { edge, paths } => {
                 self.stage_and_park_files(edge, paths, now_ms).await;
@@ -1216,11 +1295,9 @@ impl DeskHubRuntime {
                 let target = self.local_device.id.clone();
                 let msg = ControlMessage::ShelfTake { payload_id, target };
                 if let Some(peer_id) = from {
-                    if let Some(peer) = self.peers.get(&peer_id) {
-                        let _ = peer.session.send_control(&msg).await;
-                    }
+                    let _ = self.enqueue_control(&peer_id, msg);
                 } else {
-                    self.broadcast_control(&msg).await;
+                    self.broadcast_control(&msg);
                 }
             }
             HubCommand::ListPeers { reply } => {
@@ -1230,20 +1307,28 @@ impl DeskHubRuntime {
                 let _ = reply.send(self.build_local_state_snapshot());
             }
             HubCommand::GetRemoteState { target, reply } => {
-                let Some(peer) = self.peers.get(&target) else {
+                if !self.peers.contains_key(&target) {
                     let _ = reply.send(Err(format!("peer `{target}` is not connected")));
                     return false;
-                };
+                }
                 self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
                 let request_id = self.next_remote_req_id;
-                let session = peer.session.clone();
-                self.pending_states.insert(request_id, (target, reply));
-                if let Err(e) = session
-                    .send_control(&ControlMessage::AgentStateRequest { request_id })
-                    .await
-                    && let Some((_, tx)) = self.pending_states.remove(&request_id)
+                let deadline = Instant::now() + PENDING_RPC_TTL;
+                self.pending_states.insert(
+                    request_id,
+                    PendingPeerRpc {
+                        peer_id: target.clone(),
+                        deadline,
+                        reply,
+                    },
+                );
+                if let Err(e) =
+                    self.enqueue_control(&target, ControlMessage::AgentStateRequest { request_id })
+                    && let Some(entry) = self.pending_states.remove(&request_id)
                 {
-                    let _ = tx.send(Err(format!("send state request failed: {e}")));
+                    let _ = entry
+                        .reply
+                        .send(Err(format!("send state request failed: {e}")));
                 }
             }
             HubCommand::CaptureLocalScreen { request, reply } => {
@@ -1261,21 +1346,30 @@ impl DeskHubRuntime {
                 mut request,
                 reply,
             } => {
-                let Some(peer) = self.peers.get(&target) else {
+                if !self.peers.contains_key(&target) {
                     let _ = reply.send(Err(format!("peer `{target}` is not connected")));
                     return false;
-                };
+                }
                 self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
                 let request_id = self.next_remote_req_id;
                 request.request_id = request_id;
-                let session = peer.session.clone();
-                self.pending_captures.insert(request_id, (target, reply));
-                if let Err(e) = session
-                    .send_control(&ControlMessage::AgentCaptureRequest(Box::new(request)))
-                    .await
-                    && let Some((_, tx)) = self.pending_captures.remove(&request_id)
+                let deadline = Instant::now() + PENDING_RPC_TTL;
+                self.pending_captures.insert(
+                    request_id,
+                    PendingPeerRpc {
+                        peer_id: target.clone(),
+                        deadline,
+                        reply,
+                    },
+                );
+                if let Err(e) = self.enqueue_control(
+                    &target,
+                    ControlMessage::AgentCaptureRequest(Box::new(request)),
+                ) && let Some(entry) = self.pending_captures.remove(&request_id)
                 {
-                    let _ = tx.send(Err(format!("send capture request failed: {e}")));
+                    let _ = entry
+                        .reply
+                        .send(Err(format!("send capture request failed: {e}")));
                 }
             }
             HubCommand::ExecuteLocalAgentAction { action, reply } => {
@@ -1291,23 +1385,32 @@ impl DeskHubRuntime {
                 action,
                 reply,
             } => {
-                let Some(peer) = self.peers.get(&target) else {
+                if !self.peers.contains_key(&target) {
                     let _ = reply.send(Err(format!("peer `{target}` is not connected")));
                     return false;
-                };
+                }
                 self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
                 let request_id = self.next_remote_req_id;
-                let session = peer.session.clone();
-                self.pending_actions.insert(request_id, (target, reply));
-                if let Err(e) = session
-                    .send_control(&ControlMessage::AgentActionRequest {
+                let deadline = Instant::now() + PENDING_RPC_TTL;
+                self.pending_actions.insert(
+                    request_id,
+                    PendingPeerRpc {
+                        peer_id: target.clone(),
+                        deadline,
+                        reply,
+                    },
+                );
+                if let Err(e) = self.enqueue_control(
+                    &target,
+                    ControlMessage::AgentActionRequest {
                         request_id,
                         action: Box::new(action),
-                    })
-                    .await
-                    && let Some((_, tx)) = self.pending_actions.remove(&request_id)
+                    },
+                ) && let Some(entry) = self.pending_actions.remove(&request_id)
                 {
-                    let _ = tx.send(Err(format!("send action request failed: {e}")));
+                    let _ = entry
+                        .reply
+                        .send(Err(format!("send action request failed: {e}")));
                 }
             }
             HubCommand::GetLocalCapabilities { reply } => {
@@ -1319,20 +1422,29 @@ impl DeskHubRuntime {
                 let _ = reply.send(report);
             }
             HubCommand::GetRemoteCapabilities { target, reply } => {
-                let Some(peer) = self.peers.get(&target) else {
+                if !self.peers.contains_key(&target) {
                     let _ = reply.send(Err(format!("peer `{target}` is not connected")));
                     return false;
-                };
+                }
                 self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
                 let request_id = self.next_remote_req_id;
-                let session = peer.session.clone();
-                self.pending_caps.insert(request_id, (target, reply));
-                if let Err(e) = session
-                    .send_control(&ControlMessage::CapabilitiesRequest { request_id })
-                    .await
-                    && let Some((_, tx)) = self.pending_caps.remove(&request_id)
+                let deadline = Instant::now() + PENDING_RPC_TTL;
+                self.pending_caps.insert(
+                    request_id,
+                    PendingPeerRpc {
+                        peer_id: target.clone(),
+                        deadline,
+                        reply,
+                    },
+                );
+                if let Err(e) = self.enqueue_control(
+                    &target,
+                    ControlMessage::CapabilitiesRequest { request_id },
+                ) && let Some(entry) = self.pending_caps.remove(&request_id)
                 {
-                    let _ = tx.send(Err(format!("send capabilities request failed: {e}")));
+                    let _ = entry
+                        .reply
+                        .send(Err(format!("send capabilities request failed: {e}")));
                 }
             }
             HubCommand::ExecRemoteCommand {
@@ -1340,30 +1452,42 @@ impl DeskHubRuntime {
                 mut request,
                 reply,
             } => {
-                let Some(peer) = self.peers.get(&target) else {
+                if !self.peers.contains_key(&target) {
                     let _ = reply.send(Err(format!("peer `{target}` is not connected")));
                     return false;
-                };
+                }
                 self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
                 let request_id = self.next_remote_req_id;
                 request.request_id = request_id;
-                let session = peer.session.clone();
-                self.pending_cmds.insert(request_id, (target, reply));
-                if let Err(e) = session
-                    .send_control(&ControlMessage::RemoteCommandExec(Box::new(request)))
-                    .await
-                    && let Some((_, tx)) = self.pending_cmds.remove(&request_id)
+                let ttl_ms = if request.timeout_ms == 0 {
+                    40_000
+                } else {
+                    request.timeout_ms.saturating_add(15_000).clamp(35_000, 320_000)
+                };
+                let deadline = Instant::now() + Duration::from_millis(ttl_ms);
+                self.pending_cmds.insert(
+                    request_id,
+                    PendingPeerRpc {
+                        peer_id: target.clone(),
+                        deadline,
+                        reply,
+                    },
+                );
+                if let Err(e) = self.enqueue_control(
+                    &target,
+                    ControlMessage::RemoteCommandExec(Box::new(request)),
+                ) && let Some(entry) = self.pending_cmds.remove(&request_id)
                 {
-                    let _ = tx.send(Err(format!("send remote command failed: {e}")));
+                    let _ = entry
+                        .reply
+                        .send(Err(format!("send remote command failed: {e}")));
                 }
             }
             HubCommand::CancelRemoteCommand { target, request_id } => {
-                if let Some(peer) = self.peers.get(&target) {
-                    let _ = peer
-                        .session
-                        .send_control(&ControlMessage::RemoteCommandCancel { request_id })
-                        .await;
-                }
+                let _ = self.enqueue_control(
+                    &target,
+                    ControlMessage::RemoteCommandCancel { request_id },
+                );
             }
             HubCommand::PushFile {
                 target,
@@ -1372,7 +1496,7 @@ impl DeskHubRuntime {
                 overwrite,
                 reply,
             } => {
-                let Some(peer) = self.peers.get(&target) else {
+                let Some(session) = self.peers.get(&target).map(|p| p.session.clone()) else {
                     let _ = reply.send(Err(format!("peer `{target}` is not connected")));
                     return false;
                 };
@@ -1392,13 +1516,25 @@ impl DeskHubRuntime {
                 }
                 self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
                 let request_id = self.next_remote_req_id;
-                let session = peer.session.clone();
+                let now = Instant::now();
                 let (prep_tx, prep_rx) = oneshot::channel();
-                self.pending_file_prepares
-                    .insert(request_id, (target.clone(), prep_tx));
+                self.pending_file_prepares.insert(
+                    request_id,
+                    PendingPeerRpc {
+                        peer_id: target.clone(),
+                        deadline: now + PENDING_RPC_TTL,
+                        reply: prep_tx,
+                    },
+                );
                 let (done_tx, done_rx) = oneshot::channel();
-                self.pending_file_pushes
-                    .insert(request_id, (target, done_tx));
+                self.pending_file_pushes.insert(
+                    request_id,
+                    PendingPeerRpc {
+                        peer_id: target.clone(),
+                        deadline: now + PENDING_FILE_TTL,
+                        reply: done_tx,
+                    },
+                );
 
                 let prep_req = FileWritePrepareRequest {
                     request_id,
@@ -1406,10 +1542,10 @@ impl DeskHubRuntime {
                     overwrite,
                     total_bytes: meta.len(),
                 };
-                if let Err(e) = session
-                    .send_control(&ControlMessage::FileWritePrepare(Box::new(prep_req)))
-                    .await
-                {
+                if let Err(e) = self.enqueue_control(
+                    &target,
+                    ControlMessage::FileWritePrepare(Box::new(prep_req)),
+                ) {
                     self.pending_file_prepares.remove(&request_id);
                     self.pending_file_pushes.remove(&request_id);
                     let _ = reply.send(Err(format!("send file prepare failed: {e}")));
@@ -1463,10 +1599,10 @@ impl DeskHubRuntime {
                 overwrite,
                 reply,
             } => {
-                let Some(peer) = self.peers.get(&target) else {
+                if !self.peers.contains_key(&target) {
                     let _ = reply.send(Err(format!("peer `{target}` is not connected")));
                     return false;
-                };
+                }
                 if overwrite == OverwritePolicy::FailIfExists
                     && tokio::fs::try_exists(&local_path).await.unwrap_or(false)
                 {
@@ -1486,18 +1622,28 @@ impl DeskHubRuntime {
                 }
                 self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
                 let request_id = self.next_remote_req_id;
-                let session = peer.session.clone();
-                self.pending_file_pulls
-                    .insert(request_id, (target, local_path, overwrite, reply));
-                if let Err(e) = session
-                    .send_control(&ControlMessage::FileReadReq(Box::new(FileReadRequest {
+                let deadline = Instant::now() + PENDING_FILE_TTL;
+                self.pending_file_pulls.insert(
+                    request_id,
+                    PendingHubPull {
+                        peer_id: target.clone(),
+                        deadline,
+                        local_path,
+                        overwrite,
+                        reply,
+                    },
+                );
+                if let Err(e) = self.enqueue_control(
+                    &target,
+                    ControlMessage::FileReadReq(Box::new(FileReadRequest {
                         request_id,
                         path: remote_path,
-                    })))
-                    .await
-                    && let Some((_, _, _, tx)) = self.pending_file_pulls.remove(&request_id)
+                    })),
+                ) && let Some(entry) = self.pending_file_pulls.remove(&request_id)
                 {
-                    let _ = tx.send(Err(format!("send file read request failed: {e}")));
+                    let _ = entry
+                        .reply
+                        .send(Err(format!("send file read request failed: {e}")));
                 }
             }
             HubCommand::Shutdown => return true,
@@ -1505,12 +1651,18 @@ impl DeskHubRuntime {
         false
     }
 
-    fn handle_incoming_datagram(&self, peer_id: &DeviceId, frame: DatagramFrame) {
+    fn handle_incoming_datagram(&mut self, peer_id: &DeviceId, frame: DatagramFrame) {
         match frame {
             DatagramFrame::PointerDelta { dx, dy, .. } => {
                 let _ = self.injector.move_delta(dx, dy);
             }
-            DatagramFrame::PointerWarp { x_px, y_px, .. } => {
+            DatagramFrame::PointerWarp { seq, x_px, y_px } => {
+                let Some(peer) = self.peers.get_mut(peer_id) else {
+                    return;
+                };
+                if !accept_monotonic_seq(&mut peer.last_warp_seq, seq) {
+                    return;
+                }
                 let _ = self.injector.warp_absolute(x_px, y_px);
             }
             DatagramFrame::Scroll { dx, dy, .. } => {
@@ -1535,41 +1687,46 @@ impl DeskHubRuntime {
                 self.dispatch_engine(EngineInput::HeartbeatReceived {
                     device: peer_id.clone(),
                     now_ms,
-                })
-                .await;
-                if let Some(peer) = self.peers.get(peer_id) {
-                    let _ = peer
-                        .session
-                        .send_control(&ControlMessage::HeartbeatAck { sent_at_ms })
-                        .await;
-                }
+                });
+                let _ = self.enqueue_control(
+                    peer_id,
+                    ControlMessage::HeartbeatAck { sent_at_ms },
+                );
             }
             ControlMessage::HeartbeatAck { .. } => {
                 self.dispatch_engine(EngineInput::HeartbeatReceived {
                     device: peer_id.clone(),
                     now_ms,
-                })
-                .await;
+                });
             }
             ControlMessage::FocusEnter {
                 entry_x_px,
                 entry_y_px,
                 ..
             } => {
+                self.controlling_peer = Some(peer_id.clone());
                 let _ = self.injector.warp_absolute(entry_x_px, entry_y_px);
             }
             ControlMessage::FocusLeave { .. } | ControlMessage::ReleaseAllInputs => {
+                if self.controlling_peer.as_ref() == Some(peer_id) {
+                    self.controlling_peer = None;
+                }
                 let _ = self.injector.release_all();
             }
             ControlMessage::Key { code, state } => {
+                if state == KeyState::Down {
+                    self.controlling_peer = Some(peer_id.clone());
+                }
                 let _ = self.injector.key(code, state);
             }
             ControlMessage::MouseButton { button, state } => {
+                if state == ButtonState::Down {
+                    self.controlling_peer = Some(peer_id.clone());
+                }
                 let _ = self.injector.mouse_button(button, state);
             }
             ControlMessage::ForegroundAppChanged { device, app_name } => {
-                self.dispatch_engine(EngineInput::SetForegroundApp { device, app_name })
-                    .await;
+                self.dispatch_engine(EngineInput::SetForegroundApp { device, app_name });
             }
             ControlMessage::ClipboardOffer(offer) => {
                 self.last_clipboard_offer = Some(offer.clone());
@@ -1577,8 +1734,7 @@ impl DeskHubRuntime {
                 let _ = self
                     .notify_tx
                     .send(HubNotification::ClipboardOfferReceived(offer.clone()));
-                self.dispatch_engine(EngineInput::RemoteClipboardOffer(offer))
-                    .await;
+                self.dispatch_engine(EngineInput::RemoteClipboardOffer(offer));
             }
             ControlMessage::ClipboardFetchRequest {
                 offer_id,
@@ -1597,39 +1753,37 @@ impl DeskHubRuntime {
                 self.serve_shelf_take(peer_id, payload_id);
             }
             ControlMessage::AgentCaptureRequest(req) => {
-                self.serve_agent_capture(peer_id, *req).await;
+                self.serve_agent_capture(peer_id, *req);
             }
             ControlMessage::AgentCaptureError { request_id, error } => {
-                if let Some((_, tx)) = self.pending_captures.remove(&request_id) {
-                    let _ = tx.send(Err(error));
+                if let Some(entry) = self.pending_captures.remove(&request_id) {
+                    let _ = entry.reply.send(Err(error));
                 }
             }
             ControlMessage::AgentActionRequest { request_id, action } => {
-                self.serve_agent_action(peer_id, request_id, *action).await;
+                self.serve_agent_action(peer_id, request_id, *action);
             }
             ControlMessage::AgentActionResponse(resp) => {
-                if let Some((_, tx)) = self.pending_actions.remove(&resp.request_id) {
-                    let _ = tx.send(Ok(*resp));
+                if let Some(entry) = self.pending_actions.remove(&resp.request_id) {
+                    let _ = entry.reply.send(Ok(*resp));
                 }
             }
             ControlMessage::AgentStateRequest { request_id } => {
                 let snapshot = self.build_local_state_snapshot();
-                if let Some(peer) = self.peers.get(peer_id) {
-                    let _ = peer
-                        .session
-                        .send_control(&ControlMessage::AgentStateResponse {
-                            request_id,
-                            snapshot: Box::new(snapshot),
-                        })
-                        .await;
-                }
+                let _ = self.enqueue_control(
+                    peer_id,
+                    ControlMessage::AgentStateResponse {
+                        request_id,
+                        snapshot: Box::new(snapshot),
+                    },
+                );
             }
             ControlMessage::AgentStateResponse {
                 request_id,
                 snapshot,
             } => {
-                if let Some((_, tx)) = self.pending_states.remove(&request_id) {
-                    let _ = tx.send(Ok(*snapshot));
+                if let Some(entry) = self.pending_states.remove(&request_id) {
+                    let _ = entry.reply.send(Ok(*snapshot));
                 }
             }
             ControlMessage::CapabilitiesRequest { request_id } => {
@@ -1638,19 +1792,17 @@ impl DeskHubRuntime {
                     &self.config.local_fingerprint,
                     &self.config.permission_policy,
                 );
-                if let Some(peer) = self.peers.get(peer_id) {
-                    let _ = peer
-                        .session
-                        .send_control(&ControlMessage::CapabilitiesResponse {
-                            request_id,
-                            report: Box::new(report),
-                        })
-                        .await;
-                }
+                let _ = self.enqueue_control(
+                    peer_id,
+                    ControlMessage::CapabilitiesResponse {
+                        request_id,
+                        report: Box::new(report),
+                    },
+                );
             }
             ControlMessage::CapabilitiesResponse { request_id, report } => {
-                if let Some((_, tx)) = self.pending_caps.remove(&request_id) {
-                    let _ = tx.send(Ok(*report));
+                if let Some(entry) = self.pending_caps.remove(&request_id) {
+                    let _ = entry.reply.send(Ok(*report));
                 }
             }
             ControlMessage::RemoteCommandExec(req) => {
@@ -1672,8 +1824,8 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::RemoteCommandDone(result) => {
-                if let Some((_, tx)) = self.pending_cmds.remove(&result.request_id) {
-                    let _ = tx.send(Ok(*result));
+                if let Some(entry) = self.pending_cmds.remove(&result.request_id) {
+                    let _ = entry.reply.send(Ok(*result));
                 }
             }
             ControlMessage::FileWritePrepare(req) => {
@@ -1683,12 +1835,7 @@ impl DeskHubRuntime {
                     &req,
                 )
                 .await;
-                if let Some(peer) = self.peers.get(peer_id) {
-                    let _ = peer
-                        .session
-                        .send_control(&ControlMessage::FileOpResp(Box::new(resp)))
-                        .await;
-                }
+                let _ = self.enqueue_control(peer_id, ControlMessage::FileOpResp(Box::new(resp)));
             }
             ControlMessage::FileReadReq(req) => {
                 if let Some(peer) = self.peers.get(peer_id) {
@@ -1701,16 +1848,15 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::FileOpResp(resp) => {
-                if let Some((_, tx)) = self.pending_file_prepares.remove(&resp.request_id) {
+                if let Some(entry) = self.pending_file_prepares.remove(&resp.request_id) {
                     if !resp.ok {
                         self.pending_file_pushes.remove(&resp.request_id);
                     }
-                    let _ = tx.send(Ok(*resp));
-                } else if let Some((_, tx)) = self.pending_file_pushes.remove(&resp.request_id) {
-                    let _ = tx.send(Ok(*resp));
-                } else if let Some((_, _, _, tx)) = self.pending_file_pulls.remove(&resp.request_id)
-                {
-                    let _ = tx.send(Ok(*resp));
+                    let _ = entry.reply.send(Ok(*resp));
+                } else if let Some(entry) = self.pending_file_pushes.remove(&resp.request_id) {
+                    let _ = entry.reply.send(Ok(*resp));
+                } else if let Some(entry) = self.pending_file_pulls.remove(&resp.request_id) {
+                    let _ = entry.reply.send(Ok(*resp));
                 }
             }
             ControlMessage::Hello { .. }
@@ -1778,8 +1924,8 @@ impl DeskHubRuntime {
                 bytes,
                 ..
             } => {
-                if let Some((_, tx)) = self.pending_captures.remove(&request_id) {
-                    let _ = tx.send(Ok(CapturedScreen {
+                if let Some(entry) = self.pending_captures.remove(&request_id) {
+                    let _ = entry.reply.send(Ok(CapturedScreen {
                         request_id,
                         width,
                         height,
@@ -1802,8 +1948,12 @@ impl DeskHubRuntime {
                 ..
             } => {
                 if is_pull_reply {
-                    if let Some((_, local_dest, ov, tx)) =
-                        self.pending_file_pulls.remove(&request_id)
+                    if let Some(PendingHubPull {
+                        local_path: local_dest,
+                        overwrite: ov,
+                        reply: tx,
+                        ..
+                    }) = self.pending_file_pulls.remove(&request_id)
                     {
                         tokio::spawn(async move {
                             match commit_staged_file(&staged_path, &local_dest, ov).await {
@@ -1890,19 +2040,21 @@ impl DeskHubRuntime {
         }
     }
 
-    async fn serve_agent_capture(&self, peer_id: &DeviceId, req: ScreenCaptureRequest) {
+    fn serve_agent_capture(&self, peer_id: &DeviceId, req: ScreenCaptureRequest) {
         let Some(peer) = self.peers.get(peer_id) else {
             return;
         };
         let request_id = req.request_id;
         let session = peer.session.clone();
+        let control = peer.control.clone();
         if !self.config.allow_agent || !self.config.permission_policy.screenshot {
-            let _ = session
-                .send_control(&ControlMessage::AgentCaptureError {
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::AgentCaptureError {
                     request_id,
                     error: "user_denied: remote screenshot is disabled on this peer".to_owned(),
-                })
-                .await;
+                },
+            );
             return;
         }
         let capture = Arc::clone(&self.screen_capture);
@@ -1918,24 +2070,23 @@ impl DeskHubRuntime {
                         let _ = notify.send(HubNotification::Warning(format!(
                             "send screenshot bulk failed: {e}"
                         )));
-                        let _ = session
-                            .send_control(&ControlMessage::AgentCaptureError {
-                                request_id,
-                                error: e.to_string(),
-                            })
-                            .await;
+                        let _ = control.try_send(ControlMessage::AgentCaptureError {
+                            request_id,
+                            error: e.to_string(),
+                        });
                     }
                 }
                 Err(error) => {
-                    let _ = session
-                        .send_control(&ControlMessage::AgentCaptureError { request_id, error })
-                        .await;
+                    let _ = control.try_send(ControlMessage::AgentCaptureError {
+                        request_id,
+                        error,
+                    });
                 }
             }
         });
     }
 
-    async fn serve_agent_action(
+    fn serve_agent_action(
         &mut self,
         peer_id: &DeviceId,
         request_id: u64,
@@ -1944,7 +2095,7 @@ impl DeskHubRuntime {
         let Some(peer) = self.peers.get(peer_id) else {
             return;
         };
-        let session = peer.session.clone();
+        let control = peer.control.clone();
         let action_allowed = match &action {
             AgentAction::Pointer(_) | AgentAction::Keyboard(_) => {
                 self.config.allow_agent && self.config.permission_policy.input
@@ -1954,19 +2105,18 @@ impl DeskHubRuntime {
             }
         };
         if !action_allowed {
-            let _ = session
-                .send_control(&ControlMessage::AgentActionResponse(Box::new(
-                    AgentActionResponse {
-                        request_id,
-                        ok: false,
-                        error: Some(
-                            "user_denied: requested remote capability is disabled on this peer"
-                                .to_owned(),
-                        ),
-                        clipboard_bytes: None,
-                    },
-                )))
-                .await;
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::AgentActionResponse(Box::new(AgentActionResponse {
+                    request_id,
+                    ok: false,
+                    error: Some(
+                        "user_denied: requested remote capability is disabled on this peer"
+                            .to_owned(),
+                    ),
+                    clipboard_bytes: None,
+                })),
+            );
             return;
         }
         self.agent_lease_until = Some(Instant::now() + Duration::from_secs(5));
@@ -1974,37 +2124,43 @@ impl DeskHubRuntime {
         let clipboard = Arc::clone(&self.clipboard);
         tokio::spawn(async move {
             let resp = execute_agent_action(request_id, action, injector, clipboard).await;
-            let _ = session
-                .send_control(&ControlMessage::AgentActionResponse(Box::new(resp)))
-                .await;
+            let _ = control.try_send(ControlMessage::AgentActionResponse(Box::new(resp)));
         });
     }
 
-    async fn handle_heartbeat_tick(&mut self) {
+    fn handle_heartbeat_tick(&mut self) {
         let now_ms = self.now_ms();
-        let peer_sessions: Vec<(DeviceId, PeerSession)> = self
-            .peers
-            .iter()
-            .map(|(id, p)| (id.clone(), p.session.clone()))
-            .collect();
+        let now = Instant::now();
+        self.broadcast_control(&ControlMessage::Heartbeat { sent_at_ms: now_ms });
+        self.sweep_expired_pending_rpcs(now);
 
-        let mut failed = Vec::new();
-        for (id, session) in peer_sessions {
-            if let Err(e) = session
-                .send_control(&ControlMessage::Heartbeat { sent_at_ms: now_ms })
-                .await
-            {
-                failed.push((id, format!("heartbeat send failed: {e}")));
+        // Receiver-side dead-man's switch: if local injector holds synthetic keys/buttons and
+        // the controlling peer has gone silent beyond heartbeat_timeout_ms, force-release all.
+        let has_held =
+            !self.injector.held_keys().is_empty() || !self.injector.held_buttons().is_empty();
+        if has_held && self.agent_lease_until.is_none_or(|until| now >= until) {
+            let timeout_dur = Duration::from_millis(self.config.engine_config.heartbeat_timeout_ms);
+            let controller_silent = match &self.controlling_peer {
+                None => true,
+                Some(id) => self
+                    .peers
+                    .get(id)
+                    .is_none_or(|p| now.saturating_duration_since(p.last_activity) > timeout_dur),
+            };
+            if controller_silent {
+                let _ = self.injector.release_all();
+                if let Some(id) = self.controlling_peer.take() {
+                    let _ = self.notify_tx.send(HubNotification::Warning(format!(
+                        "controlling peer `{id}` went silent; released all held local inputs"
+                    )));
+                }
             }
         }
-        for (id, reason) in failed {
-            self.remove_peer_internal(&id, &reason, false).await;
-        }
 
-        self.dispatch_engine(EngineInput::Tick { now_ms }).await;
+        self.dispatch_engine(EngineInput::Tick { now_ms });
     }
 
-    async fn poll_and_publish_clipboard(&mut self, force: bool) {
+    fn poll_and_publish_clipboard(&mut self, force: bool) {
         if let Ok(Some(meta)) = self.clipboard.read_local_meta()
             && (force || meta.sequence != self.last_clipboard_seq)
         {
@@ -2012,8 +2168,7 @@ impl DeskHubRuntime {
             self.dispatch_engine(EngineInput::LocalClipboardChanged {
                 mime_types: meta.mime_types,
                 total_bytes: meta.total_bytes,
-            })
-            .await;
+            });
         }
     }
 
@@ -2072,7 +2227,7 @@ impl DeskHubRuntime {
                     },
                 );
             }
-            self.execute_effect(effect).await;
+            self.execute_effect(effect);
         }
     }
 
@@ -2083,9 +2238,9 @@ impl DeskHubRuntime {
         paths: Vec<PathBuf>,
         now_ms: u64,
     ) -> Result<usize, String> {
-        let Some(peer_session) = self.peers.get(target).map(|p| p.session.clone()) else {
+        if !self.peers.contains_key(target) {
             return Err(format!("设备 `{target}` 当前未连接"));
-        };
+        }
 
         let mut entries = Vec::new();
         let mut staged = Vec::new();
@@ -2142,13 +2297,11 @@ impl DeskHubRuntime {
                         files: staged.clone(),
                     },
                 );
-                peer_session
-                    .send_control(&ControlMessage::ShelfPark(item.clone()))
-                    .await
+                self.enqueue_control(target, ControlMessage::ShelfPark(item.clone()))
                     .map_err(|e| format!("向 `{target}` 发送文件通知失败: {e}"))?;
                 sent_offer = true;
             } else {
-                self.execute_effect(effect).await;
+                self.execute_effect(effect);
             }
         }
         if !sent_offer {
@@ -2234,21 +2387,48 @@ impl DeskHubRuntime {
         });
     }
 
-    async fn broadcast_control(&self, msg: &ControlMessage) {
-        for peer in self.peers.values() {
-            let _ = peer.session.send_control(msg).await;
+    fn enqueue_control(&self, peer_id: &DeviceId, msg: ControlMessage) -> Result<(), String> {
+        let Some(peer) = self.peers.get(peer_id) else {
+            return Err(format!("peer `{peer_id}` is not connected"));
+        };
+        if let Err(reason) = peer.control.try_send(msg) {
+            if peer.control.mark_disconnect_signaled() {
+                let _ = self.wire_tx.send(PeerWireEvent::Disconnected {
+                    peer_id: peer_id.clone(),
+                    conn_gen: peer.conn_gen,
+                    reason: reason.clone(),
+                });
+            }
+            peer.session.close(&reason);
+            return Err(reason);
+        }
+        Ok(())
+    }
+
+    fn broadcast_control(&self, msg: &ControlMessage) {
+        for (peer_id, peer) in &self.peers {
+            if let Err(reason) = peer.control.try_send(msg.clone()) {
+                if peer.control.mark_disconnect_signaled() {
+                    let _ = self.wire_tx.send(PeerWireEvent::Disconnected {
+                        peer_id: peer_id.clone(),
+                        conn_gen: peer.conn_gen,
+                        reason: reason.clone(),
+                    });
+                }
+                peer.session.close(&reason);
+            }
         }
     }
 
-    async fn dispatch_engine(&mut self, input: EngineInput) {
+    fn dispatch_engine(&mut self, input: EngineInput) {
         self.engine.handle_into(input, &mut self.effects_buf);
         let emitted: Vec<EngineEffect> = std::mem::take(&mut self.effects_buf);
         for effect in emitted {
-            self.execute_effect(effect).await;
+            self.execute_effect(effect);
         }
     }
 
-    async fn execute_effect(&self, effect: EngineEffect) {
+    fn execute_effect(&self, effect: EngineEffect) {
         match effect {
             EngineEffect::CaptureLocalInput { lock_cursor } => {
                 let _ = self.capture.set_capture_locked(lock_cursor);
@@ -2265,12 +2445,10 @@ impl DeskHubRuntime {
                 }
             }
             EngineEffect::SendControl { target, message } => {
-                if let Some(peer) = self.peers.get(&target) {
-                    let _ = peer.session.send_control(&message).await;
-                }
+                let _ = self.enqueue_control(&target, message);
             }
             EngineEffect::BroadcastControl { message } => {
-                self.broadcast_control(&message).await;
+                self.broadcast_control(&message);
             }
             EngineEffect::FocusChanged(state) => {
                 let _ = self.notify_tx.send(HubNotification::FocusChanged(state));
@@ -2281,15 +2459,13 @@ impl DeskHubRuntime {
                 mime_type,
                 ..
             } => {
-                if let Some(peer) = self.peers.get(&from) {
-                    let _ = peer
-                        .session
-                        .send_control(&ControlMessage::ClipboardFetchRequest {
-                            offer_id,
-                            mime_type,
-                        })
-                        .await;
-                }
+                let _ = self.enqueue_control(
+                    &from,
+                    ControlMessage::ClipboardFetchRequest {
+                        offer_id,
+                        mime_type,
+                    },
+                );
             }
             EngineEffect::ShelfUpdated { count } => {
                 let edge = if count > 0 {
@@ -2306,34 +2482,35 @@ impl DeskHubRuntime {
     }
 
     fn shutdown_all_peers(&mut self) {
-        for (_, (_, tx)) in self.pending_captures.drain() {
-            let _ = tx.send(Err("hub shut down".to_owned()));
+        for (_, entry) in self.pending_captures.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
-        for (_, (_, tx)) in self.pending_actions.drain() {
-            let _ = tx.send(Err("hub shut down".to_owned()));
+        for (_, entry) in self.pending_actions.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
-        for (_, (_, tx)) in self.pending_states.drain() {
-            let _ = tx.send(Err("hub shut down".to_owned()));
+        for (_, entry) in self.pending_states.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
-        for (_, (_, tx)) in self.pending_caps.drain() {
-            let _ = tx.send(Err("hub shut down".to_owned()));
+        for (_, entry) in self.pending_caps.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
-        for (_, (_, tx)) in self.pending_cmds.drain() {
-            let _ = tx.send(Err("hub shut down".to_owned()));
+        for (_, entry) in self.pending_cmds.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
-        for (_, (_, tx)) in self.pending_file_prepares.drain() {
-            let _ = tx.send(Err("hub shut down".to_owned()));
+        for (_, entry) in self.pending_file_prepares.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
-        for (_, (_, tx)) in self.pending_file_pushes.drain() {
-            let _ = tx.send(Err("hub shut down".to_owned()));
+        for (_, entry) in self.pending_file_pushes.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
-        for (_, (_, _, _, tx)) in self.pending_file_pulls.drain() {
-            let _ = tx.send(Err("hub shut down".to_owned()));
+        for (_, entry) in self.pending_file_pulls.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
         for (_, entry) in self.peers.drain() {
             entry.abort_all();
             entry.session.close("hub shutdown");
         }
+        self.controlling_peer = None;
         self.agent_lease_until = None;
         let _ = self.injector.release_all();
         let _ = self.capture.set_capture_locked(false);
@@ -2341,6 +2518,40 @@ impl DeskHubRuntime {
 
     fn now_ms(&self) -> u64 {
         self.origin.elapsed().as_millis() as u64
+    }
+}
+
+fn fail_peer_rpc_map<T>(
+    map: &mut HashMap<u64, PendingPeerRpc<T>>,
+    peer_id: &DeviceId,
+    err_msg: &str,
+) {
+    let ids: Vec<u64> = map
+        .iter()
+        .filter_map(|(k, entry)| (entry.peer_id == *peer_id).then_some(*k))
+        .collect();
+    for id in ids {
+        if let Some(entry) = map.remove(&id) {
+            let _ = entry.reply.send(Err(err_msg.to_owned()));
+        }
+    }
+}
+
+fn sweep_expired_rpc_map<T>(
+    map: &mut HashMap<u64, PendingPeerRpc<T>>,
+    now: Instant,
+    label: &str,
+) {
+    let expired: Vec<u64> = map
+        .iter()
+        .filter_map(|(k, entry)| (entry.deadline <= now).then_some(*k))
+        .collect();
+    for id in expired {
+        if let Some(entry) = map.remove(&id) {
+            let _ = entry
+                .reply
+                .send(Err(format!("{label} request timed out (TTL expired)")));
+        }
     }
 }
 
@@ -2583,5 +2794,227 @@ mod tests {
         );
 
         let _ = hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slow_peer_isolated_and_evicted_without_blocking_healthy_peer() {
+        let hub_dev = make_device("hub-iso-t", Platform::Windows, 2560, 1440, 27.0);
+        let healthy_dev = make_device("healthy-t", Platform::MacOs, 2560, 1440, 27.0);
+        let stalled_dev = make_device("stalled-t", Platform::Android, 1080, 2400, 6.7);
+
+        let bind_node = |dev: &DeviceInfo| {
+            QuicNode::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                dev.clone(),
+                NodeIdentity::generate(dev.id.as_str()).unwrap(),
+                TrustStore::allow_pairing_tofu(),
+                QuicConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let hub_node = bind_node(&hub_dev);
+        let addr = hub_node.local_addr().unwrap();
+        let healthy_node = bind_node(&healthy_dev);
+        let stalled_node = bind_node(&stalled_dev);
+
+        let (ha, pa) = tokio::join!(hub_node.accept(), healthy_node.connect(addr));
+        let (hb, pb_stalled) = tokio::join!(hub_node.accept(), stalled_node.connect(addr));
+
+        let (hub_mock, hub_bundle) = MockPlatform::create();
+        let (services, rx) = split_platform_bundle(hub_bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let mut hub = DeskHubRuntime::spawn(hub_dev, services, rx, cfg).unwrap();
+
+        hub.send(HubCommand::AddPeer {
+            session: ha.unwrap().unwrap(),
+            preferred_edge: Some(Edge::Left),
+            origin_mm: None,
+        })
+        .unwrap();
+        hub.send(HubCommand::AddPeer {
+            session: hb.unwrap().unwrap(),
+            preferred_edge: Some(Edge::Right),
+            origin_mm: None,
+        })
+        .unwrap();
+        assert_eq!(hub.client().list_peers().await.unwrap().len(), 2);
+
+        let pa = pa.unwrap();
+        let pb_stalled = pb_stalled.unwrap();
+
+        let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
+        let reader = tokio::spawn({
+            let s = pa.clone();
+            async move {
+                while let Ok(Some(msg)) = s.recv_control().await {
+                    if let ControlMessage::HeartbeatAck { sent_at_ms } = msg {
+                        let _ = ack_tx.send(sent_at_ms);
+                    }
+                }
+            }
+        });
+
+        // Flood 128 KiB foreground updates so stalled peer B hits QUIC flow control + write timeout.
+        let pad = "Z".repeat(128 * 1024);
+        for i in 0..64 {
+            hub_mock.emit_event(PlatformEvent::ForegroundApp {
+                app_name: Some(format!("burst-{i}-{pad}")),
+                fullscreen: false,
+            });
+        }
+
+        // Healthy peer A must still answer heartbeat promptly despite peer B stalling.
+        pa.send_control(&ControlMessage::Heartbeat { sent_at_ms: 4242 })
+            .await
+            .unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(tok) = ack_rx.recv().await {
+                if tok == 4242 {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(ack, "healthy peer A must stay responsive while peer B stalls");
+
+        // Wait for stalled peer B to be evicted via write timeout / backpressure.
+        let evicted = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(note) = hub.notifications.recv().await {
+                if let HubNotification::PeerDisconnected { device_id, reason } = note
+                    && device_id == stalled_dev.id
+                    && reason.contains("backpressure")
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(evicted, "stalled peer B must be evicted due to backpressure");
+
+        // Healthy peer A must remain connected after peer B eviction.
+        let remaining = hub.client().list_peers().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].device.id, healthy_dev.id);
+
+        reader.abort();
+        pa.close("done");
+        pb_stalled.close("done");
+        healthy_node.close("done");
+        stalled_node.close("done");
+        hub_node.close("done");
+        let _ = hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn receiver_dead_mans_switch_releases_held_inputs_on_silence() {
+        let hub_dev = make_device("hub-dms", Platform::Windows, 1920, 1080, 24.0);
+        let peer_dev = make_device("peer-dms", Platform::MacOs, 1920, 1080, 24.0);
+
+        let hub_node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            hub_dev.clone(),
+            NodeIdentity::generate("hub-dms").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr = hub_node.local_addr().unwrap();
+        let peer_node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            peer_dev.clone(),
+            NodeIdentity::generate("peer-dms").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (hs, ps) = tokio::join!(hub_node.accept(), peer_node.connect(addr));
+        let (hub_mock, hub_bundle) = MockPlatform::create();
+        let (services, rx) = split_platform_bundle(hub_bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.heartbeat_interval = Duration::from_millis(50);
+        cfg.engine_config.heartbeat_timeout_ms = 150;
+        let hub = DeskHubRuntime::spawn(hub_dev, services, rx, cfg).unwrap();
+
+        hub.send(HubCommand::AddPeer {
+            session: hs.unwrap().unwrap(),
+            preferred_edge: Some(Edge::Right),
+            origin_mm: None,
+        })
+        .unwrap();
+        let _ = hub.client().list_peers().await.unwrap();
+
+        let ps = ps.unwrap();
+        ps.send_control(&ControlMessage::Key {
+            code: KeyCode::ShiftLeft,
+            state: KeyState::Down,
+        })
+        .await
+        .unwrap();
+
+        // Wait for key down to register on mock injector.
+        let mut down = false;
+        for _ in 0..50 {
+            if hub_mock.held_keys().contains(&KeyCode::ShiftLeft) {
+                down = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(down, "ShiftLeft should be held");
+
+        // Peer stops sending anything (still connected, just silent); dead-man's switch must release.
+        let mut released = false;
+        for _ in 0..50 {
+            if hub_mock.held_keys().is_empty() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(released, "dead-man's switch must release held keys when controlling peer goes silent");
+
+        ps.close("done");
+        peer_node.close("done");
+        hub_node.close("done");
+        let _ = hub.shutdown().await;
+    }
+
+    #[test]
+    fn pending_rpc_ttl_sweep_expires_old_entries_only() {
+        let mut map: HashMap<u64, PendingPeerRpc<u32>> = HashMap::new();
+        let now = Instant::now();
+        let (tx_old, mut rx_old) = oneshot::channel();
+        let (tx_fresh, mut rx_fresh) = oneshot::channel();
+
+        map.insert(
+            1,
+            PendingPeerRpc {
+                peer_id: DeviceId::new("p1"),
+                deadline: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+                reply: tx_old,
+            },
+        );
+        map.insert(
+            2,
+            PendingPeerRpc {
+                peer_id: DeviceId::new("p1"),
+                deadline: now + Duration::from_secs(10),
+                reply: tx_fresh,
+            },
+        );
+
+        sweep_expired_rpc_map(&mut map, now, "test rpc");
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&2));
+        assert!(matches!(rx_old.try_recv(), Ok(Err(msg)) if msg.contains("timed out")));
+        assert!(rx_fresh.try_recv().is_err());
     }
 }

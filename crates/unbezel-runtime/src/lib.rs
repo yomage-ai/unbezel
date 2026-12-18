@@ -8,6 +8,7 @@
 
 pub mod agent_exec;
 pub mod audit;
+mod control_writer;
 pub mod hub;
 pub mod ipc;
 pub mod session;

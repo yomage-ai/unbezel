@@ -116,6 +116,9 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
         eprintln!("[warn] mDNS advertise failed ({e}); direct IP connect still works.");
     }
 
+    let mut reconnect_backoff_ms = 200u64;
+    let max_reconnect_backoff_ms = 10_000u64;
+
     loop {
         let session = if mode == "listen" {
             println!("Listening on {lan_ip}:{bound_port} (mDNS active). Waiting for peer...");
@@ -132,7 +135,36 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
                 }
             }
         } else {
-            connect_to_peer(&node, &id, args).await?
+            let connect_res = tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    println!("\nShutting down cleanly...");
+                    break;
+                }
+                res = connect_to_peer(&node, &id, args) => res,
+            };
+            match connect_res {
+                Ok(s) => {
+                    reconnect_backoff_ms = 200;
+                    s
+                }
+                Err(err) => {
+                    if once {
+                        return Err(err);
+                    }
+                    eprintln!(
+                        "[warn] connect failed ({err}); retrying in {reconnect_backoff_ms}ms..."
+                    );
+                    let wait = Duration::from_millis(reconnect_backoff_ms);
+                    reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(max_reconnect_backoff_ms);
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            println!("\nShutting down cleanly...");
+                            break;
+                        }
+                        () = tokio::time::sleep(wait) => continue,
+                    }
+                }
+            }
         };
 
         // Drain stale idle OS events collected before peer connected.
@@ -181,10 +213,25 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
         *daemon_state.active_peer.write().await = None;
         plat_rx = handle.shutdown_reusable().await?;
 
-        if user_exit || mode != "listen" || once {
+        if user_exit || once {
             break;
         }
-        println!("[*] Peer disconnected; staying active and waiting for next connection...");
+        if mode == "listen" {
+            println!("[*] Peer disconnected; staying active and waiting for next connection...");
+        } else {
+            println!(
+                "[*] Peer disconnected; reconnecting in {reconnect_backoff_ms}ms (Ctrl+C to quit)..."
+            );
+            let wait = Duration::from_millis(reconnect_backoff_ms);
+            reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(max_reconnect_backoff_ms);
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    println!("\nShutting down cleanly...");
+                    break;
+                }
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
     }
 
     ipc_guard.shutdown();
