@@ -4,6 +4,7 @@
 use std::{
     io::{Read as _, Write as _},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -32,6 +33,9 @@ const FILE_SEND_CHANNEL_DEPTH: usize = 8;
 
 /// Bounded pipeline depth for inbound QUIC reader -> disk-writer chunks.
 const FILE_RECV_CHANNEL_DEPTH: usize = 32;
+
+/// Process-local monotonic counter ensuring concurrent `.part` staging files never collide.
+static PART_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Handle to an accepted incoming Lane-3 unidirectional bulk stream whose body has not yet been read.
 ///
@@ -471,17 +475,18 @@ pub async fn read_typed_bulk(
             if let Some(parent) = final_path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
+            let seq = PART_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_name = format!(
-                ".{}.unbezel.part",
+                ".{}.{}.{seq}.unbezel.part",
                 final_path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("payload")
+                    .unwrap_or("payload"),
+                payload_id.0
             );
             let tmp_path = final_path.with_file_name(tmp_name);
 
-            let write_res =
-                stream_to_temp_file(recv, &tmp_path, header.total_bytes).await;
+            let write_res = stream_to_temp_file(recv, &tmp_path, header.total_bytes).await;
             let actual_hash = match write_res {
                 Ok(h) => h,
                 Err(e) => {
@@ -490,10 +495,14 @@ pub async fn read_typed_bulk(
                 }
             };
 
+            #[cfg(windows)]
             if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
                 let _ = tokio::fs::remove_file(&final_path).await;
             }
-            tokio::fs::rename(&tmp_path, &final_path).await?;
+            if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(e.into());
+            }
 
             Ok(ReceivedBulkPayload::ShelfFile {
                 payload_id,
@@ -544,10 +553,12 @@ pub async fn read_typed_bulk(
         } => {
             let staging_dir = inbox_dir.join(".unbezel-staging");
             tokio::fs::create_dir_all(&staging_dir).await?;
+            let seq = PART_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
-            let staged_path = staging_dir.join(format!(".direct-{request_id}-{nonce}.part"));
+            let staged_path =
+                staging_dir.join(format!(".direct-{request_id}-{nonce}-{seq}.part"));
 
             let write_res = stream_to_temp_file(recv, &staged_path, header.total_bytes).await;
             let actual_hash = match write_res {
