@@ -6,6 +6,7 @@ use unbezel_perf::{
     gates::{run_timing_and_throughput_gates, run_wire_size_gates, run_zero_alloc_gates},
     m1_gates::run_m1_transport_gates,
     m2_m3_gates::run_m2_m3_gates,
+    stability_gates::run_stability_and_platform_gates,
 };
 
 #[global_allocator]
@@ -35,6 +36,7 @@ fn main() -> ExitCode {
     checks.extend(run_timing_and_throughput_gates(&budget, allow_debug));
     checks.extend(run_m1_transport_gates(&budget, allow_debug));
     checks.extend(run_m2_m3_gates(&budget, allow_debug));
+    checks.extend(run_stability_and_platform_gates(&budget, allow_debug));
 
     let profile = if cfg!(debug_assertions) {
         "debug"
@@ -58,12 +60,15 @@ fn main() -> ExitCode {
 }
 
 fn print_table(report: &GateReport) {
-    println!("=== unbezel M0–M3 Performance Gate Report (profile={}) ===", report.profile);
     println!(
-        "{:<36} {:>12} {:>12} {:>12} {:<10} Detail",
+        "=== unbezel Performance & Stability Gate Report (profile={}) ===",
+        report.profile
+    );
+    println!(
+        "{:<40} {:>12} {:>12} {:>12} {:<10} Detail",
         "Metric", "Measured", "Target", "HardGate", "Status"
     );
-    println!("{}", "-".repeat(108));
+    println!("{}", "-".repeat(112));
 
     for c in &report.checks {
         let op = if c.lower_is_better { "<=" } else { ">=" };
@@ -75,14 +80,15 @@ fn print_table(report: &GateReport) {
             GateStatus::PassHardGate => "PASS",
             GateStatus::Fail => "FAIL",
             GateStatus::SkippedDebug => "SKIP(dbg)",
+            GateStatus::SkippedUnavailable => "SKIP(n/a)",
         };
         println!(
-            "{:<36} {:>12} {:>12} {:>12} {:<10} {}",
+            "{:<40} {:>12} {:>12} {:>12} {:<10} {}",
             c.name, measured, target, hard, status, c.detail
         );
     }
 
-    println!("{}", "-".repeat(108));
+    println!("{}", "-".repeat(112));
     println!(
         "Verdict: {} (PASS* = beats engineering target, PASS = within hard gate)",
         if report.passed { "PASSED" } else { "FAILED" }
