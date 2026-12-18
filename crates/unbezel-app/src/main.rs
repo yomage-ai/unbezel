@@ -10,15 +10,37 @@ use tao::{
 };
 use wry::WebViewBuilder;
 
-use crate::backend::{UiCommand, UiPushEvent, spawn_backend};
+use crate::backend::{LaunchOptions, UiCommand, UiPushEvent, spawn_backend};
 
 const APP_HTML_TEMPLATE: &str = include_str!("../ui/index.html");
 const BRAND_LOGO_SVG: &str = include_str!("../../../assets/brand/logo/horizontal.svg");
 
+fn parse_launch_options() -> LaunchOptions {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut auto_listen = false;
+    let mut port: u16 = 0;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--auto-listen" => auto_listen = true,
+            "--port" => {
+                if let Some(p) = args.get(idx + 1).and_then(|s| s.parse::<u16>().ok()) {
+                    port = p;
+                    idx += 1;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    LaunchOptions { auto_listen, port }
+}
+
 fn main() {
+    let launch_opts = parse_launch_options();
     let event_loop = EventLoopBuilder::<UiPushEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
-    let backend_tx = spawn_backend(proxy);
+    let backend_tx = spawn_backend(proxy, launch_opts);
 
     let window = WindowBuilder::new()
         .with_title("Unbezel — Desk Space")

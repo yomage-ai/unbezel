@@ -17,8 +17,8 @@ pub use hub::{
 };
 pub use unbezel_core::{Alignment, default_alignment_for_edge};
 pub use ipc::{
-    ControlEndpointInfo, DaemonControlState, IpcCommand, IpcServerGuard, call_daemon,
-    default_control_path, start_ipc_server,
+    AppIpcRequest, ControlEndpointInfo, DaemonControlState, IpcCommand, IpcServerGuard,
+    call_daemon, default_control_path, start_ipc_server,
 };
 pub use session::{
     LiveControlClient, LivePeerHandle, LivePeerRuntime, PlatformServices, RuntimeCommand,

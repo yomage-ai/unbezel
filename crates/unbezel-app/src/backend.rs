@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::{self, MissedTickBehavior, timeout},
 };
@@ -27,14 +27,21 @@ use unbezel_proto::{
     DeviceRole, Edge, ImageFormat, MouseButton, Platform, ScreenCaptureRequest,
 };
 use unbezel_runtime::{
-    DaemonControlState, DeskHubClient, DeskHubRuntime, HubCommand, HubConfig, HubNotification,
-    HubPeerSnapshot, IpcServerGuard, default_alignment_for_edge, default_control_path,
-    execute_agent_action, split_platform_bundle, start_ipc_server,
+    AppIpcRequest, DaemonControlState, DeskHubClient, DeskHubRuntime, HubCommand, HubConfig,
+    HubNotification, HubPeerSnapshot, IpcCommand, IpcServerGuard, default_alignment_for_edge,
+    default_control_path, execute_agent_action, split_platform_bundle, start_ipc_server,
 };
 use unbezel_transport::{
     DiscoveredPeer, DiscoveryEvent, DiscoveryService, NodeIdentity, PeerSession, QuicConfig,
     QuicNode, TrustStore, run_network_doctor,
 };
+
+/// Startup options parsed from CLI arguments (e.g. `--auto-listen --port 54466`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LaunchOptions {
+    pub(crate) auto_listen: bool,
+    pub(crate) port: u16,
+}
 
 /// Custom event pushed from the Tokio backend into the `tao` UI event loop.
 #[derive(Debug, Clone)]
@@ -154,10 +161,12 @@ enum InternalEvent {
     SessionAccepted(PeerSession),
     OutboundConnected {
         session: PeerSession,
+        reply: Option<oneshot::Sender<Result<Value, String>>>,
     },
     OutboundFailed {
         target: SocketAddr,
         error: String,
+        reply: Option<oneshot::Sender<Result<Value, String>>>,
     },
     Hub(HubNotification),
 }
@@ -182,6 +191,7 @@ struct BackendState {
     listener: Option<ListenerHandle>,
     listening: bool,
     listen_addr: Option<String>,
+    pending_listen_replies: Vec<oneshot::Sender<Result<Value, String>>>,
     connecting_count: usize,
     connected_peers: Vec<HubPeerSnapshot>,
     active_focus: String,
@@ -193,7 +203,10 @@ struct BackendState {
 }
 
 /// Spawns the dedicated Tokio backend thread and returns the command sender for the `WebView` IPC handler.
-pub(crate) fn spawn_backend(proxy: EventLoopProxy<UiPushEvent>) -> mpsc::UnboundedSender<UiCommand> {
+pub(crate) fn spawn_backend(
+    proxy: EventLoopProxy<UiPushEvent>,
+    launch_opts: LaunchOptions,
+) -> mpsc::UnboundedSender<UiCommand> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("unbezel-app-backend".to_owned())
@@ -202,7 +215,7 @@ pub(crate) fn spawn_backend(proxy: EventLoopProxy<UiPushEvent>) -> mpsc::Unbound
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
-            rt.block_on(run_backend(proxy, rx));
+            rt.block_on(run_backend(proxy, rx, launch_opts));
         })
         .expect("spawn backend thread");
     tx
@@ -212,6 +225,7 @@ pub(crate) fn spawn_backend(proxy: EventLoopProxy<UiPushEvent>) -> mpsc::Unbound
 async fn run_backend(
     proxy: EventLoopProxy<UiPushEvent>,
     mut ui_rx: mpsc::UnboundedReceiver<UiCommand>,
+    launch_opts: LaunchOptions,
 ) {
     let default_id = default_device_id();
     let display = query_primary_display();
@@ -233,6 +247,9 @@ async fn run_backend(
         true,
         None,
     ));
+
+    let (app_ipc_tx, mut app_ipc_rx) = mpsc::unbounded_channel::<AppIpcRequest>();
+    *daemon_state.app_ipc.write().await = Some(app_ipc_tx);
 
     let ipc_guard = start_ipc_server(Arc::clone(&daemon_state), 0, default_control_path())
         .await
@@ -268,6 +285,7 @@ async fn run_backend(
         listener: None,
         listening: false,
         listen_addr: None,
+        pending_listen_replies: Vec::new(),
         connecting_count: 0,
         connected_peers: Vec::new(),
         active_focus: default_id.clone(),
@@ -279,6 +297,15 @@ async fn run_backend(
     };
 
     st.try_init_platform().await;
+    if launch_opts.auto_listen && st.platform_ready {
+        handle_ui_command(
+            &mut st,
+            UiCommand::StartListen {
+                port: Some(launch_opts.port),
+            },
+        )
+        .await;
+    }
 
     let mut perm_tick = time::interval(Duration::from_secs(2));
     perm_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -301,6 +328,9 @@ async fn run_backend(
             Some(cmd) = ui_rx.recv() => {
                 handle_ui_command(&mut st, cmd).await;
             }
+            Some(req) = app_ipc_rx.recv() => {
+                handle_app_ipc_request(&mut st, req).await;
+            }
             Some(dev) = disc_rx.recv() => {
                 handle_discovery_event(&mut st, dev);
             }
@@ -311,6 +341,15 @@ async fn run_backend(
                 let perms = check_os_permissions();
                 if perms.accessibility && !st.platform_ready {
                     st.try_init_platform().await;
+                    if launch_opts.auto_listen && st.platform_ready && !st.listening {
+                        handle_ui_command(
+                            &mut st,
+                            UiCommand::StartListen {
+                                port: Some(launch_opts.port),
+                            },
+                        )
+                        .await;
+                    }
                 }
                 st.push_permissions();
             }
@@ -410,7 +449,7 @@ impl BackendState {
         );
     }
 
-    fn push_state(&self) {
+    fn state_snapshot_json(&self) -> Value {
         let p = check_os_permissions();
         let mut peers: Vec<&PeerCardDto> = self.discovered.values().collect();
         peers.sort_by(|a, b| a.id.cmp(&b.id));
@@ -418,40 +457,41 @@ impl BackendState {
             .map_or_else(|| "127.0.0.1".to_owned(), |ip| ip.to_string());
 
         let first_peer = self.connected_peers.first();
-        self.push_event(
-            "state",
-            &json!({
-                "os": std::env::consts::OS,
-                "local_device": self.local_device,
-                "fingerprint": self.fingerprint,
-                "lan_ip": lan_ip,
-                "peer_side": format!("{:?}", self.peer_side).to_ascii_lowercase(),
-                "allow_agent": self.allow_agent,
-                "edge_dwell_ms": self.edge_dwell_ms,
-                "ctl_port": self.ctl_port,
-                "control_file": default_control_path().display().to_string(),
-                "inbox_dir": self.inbox_dir.display().to_string(),
-                "mode": self.derived_mode(),
-                "listening": self.listening,
-                "listen_addr": self.listen_addr,
-                "connected_peers": self.connected_peers,
-                "connected_peer": first_peer.map(|p| &p.device),
-                "connected_rtt_ms": first_peer.map(|p| p.rtt_ms),
-                "active_focus": self.active_focus,
-                "focus_reason": self.focus_reason,
-                "discovered_peers": peers,
-                "last_offer": self.last_offer,
-                "shelf_files": self.shelf_files,
-                "permissions": {
-                    "accessibility": p.accessibility,
-                    "screen_recording": p.screen_recording,
-                    "needs_accessibility_prompt": p.needs_accessibility_prompt,
-                    "needs_screen_recording_prompt": p.needs_screen_recording_prompt,
-                    "platform_ready": self.platform_ready,
-                    "platform_error": self.platform_error,
-                }
-            }),
-        );
+        json!({
+            "os": std::env::consts::OS,
+            "local_device": self.local_device,
+            "fingerprint": self.fingerprint,
+            "lan_ip": lan_ip,
+            "peer_side": format!("{:?}", self.peer_side).to_ascii_lowercase(),
+            "allow_agent": self.allow_agent,
+            "edge_dwell_ms": self.edge_dwell_ms,
+            "ctl_port": self.ctl_port,
+            "control_file": default_control_path().display().to_string(),
+            "inbox_dir": self.inbox_dir.display().to_string(),
+            "mode": self.derived_mode(),
+            "listening": self.listening,
+            "listen_addr": self.listen_addr,
+            "connected_peers": self.connected_peers,
+            "connected_peer": first_peer.map(|p| &p.device),
+            "connected_rtt_ms": first_peer.map(|p| p.rtt_ms),
+            "active_focus": self.active_focus,
+            "focus_reason": self.focus_reason,
+            "discovered_peers": peers,
+            "last_offer": self.last_offer,
+            "shelf_files": self.shelf_files,
+            "permissions": {
+                "accessibility": p.accessibility,
+                "screen_recording": p.screen_recording,
+                "needs_accessibility_prompt": p.needs_accessibility_prompt,
+                "needs_screen_recording_prompt": p.needs_screen_recording_prompt,
+                "platform_ready": self.platform_ready,
+                "platform_error": self.platform_error,
+            }
+        })
+    }
+
+    fn push_state(&self) {
+        self.push_event("state", &self.state_snapshot_json());
     }
 
     async fn stop_listener(&mut self) {
@@ -662,71 +702,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             st.push_state();
         }
         UiCommand::ConnectPeer { target } => {
-            if !st.platform_ready {
-                st.try_init_platform().await;
-            }
-            if !st.platform_ready {
-                let err = st
-                    .platform_error
-                    .clone()
-                    .unwrap_or_else(|| "请先完成无障碍权限授权".to_owned());
-                st.push_log("error", &format!("无法连接：{err}"));
-                st.push_state();
-                return;
-            }
-            let addr: SocketAddr = match target.trim().parse() {
-                Ok(a) => a,
-                Err(e) => {
-                    st.push_log("error", &format!("目标地址 `{target}` 格式无效: {e}"));
-                    return;
-                }
-            };
-
-            let local_dev = st.local_device.clone();
-            let identity = st.identity.clone();
-            let tx = st.internal_tx.clone();
-
-            st.connecting_count = st.connecting_count.saturating_add(1);
-            st.push_log("info", &format!("正在连接新设备 {addr}..."));
-            st.push_state();
-
-            tokio::spawn(async move {
-                let node = match QuicNode::bind(
-                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-                    local_dev,
-                    identity,
-                    TrustStore::allow_pairing_tofu(),
-                    QuicConfig::default(),
-                ) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        let _ = tx.send(InternalEvent::OutboundFailed {
-                            target: addr,
-                            error: format!("创建本地 QUIC 端点失败: {e}"),
-                        });
-                        return;
-                    }
-                };
-                match timeout(Duration::from_secs(6), node.connect(addr)).await {
-                    Ok(Ok(session)) => {
-                        let _ = tx.send(InternalEvent::OutboundConnected { session });
-                    }
-                    Ok(Err(e)) => {
-                        node.close("connect error");
-                        let _ = tx.send(InternalEvent::OutboundFailed {
-                            target: addr,
-                            error: format!("连接失败: {e}"),
-                        });
-                    }
-                    Err(_) => {
-                        node.close("connect timeout");
-                        let _ = tx.send(InternalEvent::OutboundFailed {
-                            target: addr,
-                            error: "连接超时（6s），请检查对端防火墙与地址".to_owned(),
-                        });
-                    }
-                }
-            });
+            spawn_outbound_connect(st, &target, None).await;
         }
         UiCommand::DisconnectPeer { device_id } => {
             if let Some(ref hub) = st.hub_client {
@@ -861,6 +837,184 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
     }
 }
 
+async fn spawn_outbound_connect(
+    st: &mut BackendState,
+    target: &str,
+    reply: Option<oneshot::Sender<Result<Value, String>>>,
+) {
+    if !st.platform_ready {
+        st.try_init_platform().await;
+    }
+    if !st.platform_ready {
+        let err = st
+            .platform_error
+            .clone()
+            .unwrap_or_else(|| "请先完成无障碍权限授权".to_owned());
+        st.push_log("error", &format!("无法连接：{err}"));
+        st.push_state();
+        if let Some(tx) = reply {
+            let _ = tx.send(Err(err));
+        }
+        return;
+    }
+    let addr: SocketAddr = match target.trim().parse() {
+        Ok(a) => a,
+        Err(e) => {
+            let msg = format!("目标地址 `{target}` 格式无效: {e}");
+            st.push_log("error", &msg);
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(msg));
+            }
+            return;
+        }
+    };
+
+    let local_dev = st.local_device.clone();
+    let identity = st.identity.clone();
+    let tx = st.internal_tx.clone();
+
+    st.connecting_count = st.connecting_count.saturating_add(1);
+    st.push_log("info", &format!("正在连接新设备 {addr}..."));
+    st.push_state();
+
+    tokio::spawn(async move {
+        let node = match QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            local_dev,
+            identity,
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = tx.send(InternalEvent::OutboundFailed {
+                    target: addr,
+                    error: format!("创建本地 QUIC 端点失败: {e}"),
+                    reply,
+                });
+                return;
+            }
+        };
+        match timeout(Duration::from_secs(6), node.connect(addr)).await {
+            Ok(Ok(session)) => {
+                let _ = tx.send(InternalEvent::OutboundConnected { session, reply });
+            }
+            Ok(Err(e)) => {
+                node.close("connect error");
+                let _ = tx.send(InternalEvent::OutboundFailed {
+                    target: addr,
+                    error: format!("连接失败: {e}"),
+                    reply,
+                });
+            }
+            Err(_) => {
+                node.close("connect timeout");
+                let _ = tx.send(InternalEvent::OutboundFailed {
+                    target: addr,
+                    error: "连接超时（6s），请检查对端防火墙与地址".to_owned(),
+                    reply,
+                });
+            }
+        }
+    });
+}
+
+async fn handle_app_ipc_request(st: &mut BackendState, req: AppIpcRequest) {
+    match req.command {
+        IpcCommand::Status => {
+            let _ = req.reply.send(Ok(st.state_snapshot_json()));
+        }
+        IpcCommand::Discovered => {
+            let mut peers: Vec<&PeerCardDto> = st.discovered.values().collect();
+            peers.sort_by(|a, b| a.id.cmp(&b.id));
+            let _ = req.reply.send(Ok(json!({ "discovered_peers": peers })));
+        }
+        IpcCommand::StartListen { port } => {
+            if st.listening
+                && let Some(ref addr) = st.listen_addr
+            {
+                let _ = req.reply.send(Ok(json!({
+                    "listening": true,
+                    "listen_addr": addr,
+                })));
+                return;
+            }
+            if !st.platform_ready {
+                st.try_init_platform().await;
+            }
+            if !st.platform_ready {
+                let err = st
+                    .platform_error
+                    .clone()
+                    .unwrap_or_else(|| "platform not ready (accessibility required)".to_owned());
+                let _ = req.reply.send(Err(err));
+                return;
+            }
+            st.pending_listen_replies.push(req.reply);
+            if !st.listening {
+                handle_ui_command(st, UiCommand::StartListen { port }).await;
+            }
+        }
+        IpcCommand::Connect { target } => {
+            spawn_outbound_connect(st, &target, Some(req.reply)).await;
+        }
+        IpcCommand::Disconnect { device_id } => {
+            handle_ui_command(st, UiCommand::DisconnectPeer { device_id: device_id.clone() }).await;
+            let _ = req
+                .reply
+                .send(Ok(json!({ "ok": true, "disconnected": device_id })));
+        }
+        IpcCommand::SetLayout {
+            device_id,
+            edge,
+            origin_x_mm,
+            origin_y_mm,
+        } => {
+            if let Some(edge_str) = edge {
+                handle_ui_command(
+                    st,
+                    UiCommand::PlacePeerRelative {
+                        device_id: device_id.clone(),
+                        edge: edge_str.clone(),
+                    },
+                )
+                .await;
+                let _ = req.reply.send(Ok(json!({
+                    "ok": true,
+                    "device_id": device_id,
+                    "edge": edge_str,
+                })));
+            } else if let (Some(x), Some(y)) = (origin_x_mm, origin_y_mm) {
+                handle_ui_command(
+                    st,
+                    UiCommand::UpdateDevicePosition {
+                        device_id: device_id.clone(),
+                        origin_x_mm: x,
+                        origin_y_mm: y,
+                    },
+                )
+                .await;
+                let _ = req.reply.send(Ok(json!({
+                    "ok": true,
+                    "device_id": device_id,
+                    "origin_x_mm": x,
+                    "origin_y_mm": y,
+                })));
+            } else {
+                let _ = req.reply.send(Err(
+                    "specify either --edge <left|right|top|bottom> or --x-mm <f> --y-mm <f>"
+                        .to_owned(),
+                ));
+            }
+        }
+        _ => {
+            let _ = req
+                .reply
+                .send(Err("unsupported app IPC command".to_owned()));
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
     match ev {
@@ -876,6 +1030,13 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             {
                 st.push_log("warn", &format!("mDNS/UDP 广播注册失败（仍支持 IP 直连）: {e}"));
             }
+            for tx in st.pending_listen_replies.drain(..) {
+                let _ = tx.send(Ok(json!({
+                    "listening": true,
+                    "listen_addr": listen_addr,
+                    "port": bound_port,
+                })));
+            }
             st.push_log(
                 "info",
                 &format!("正在监听 {listen_addr}（mDNS + UDP 广播中），可同时接入多台设备..."),
@@ -889,6 +1050,12 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             st.listener = None;
             st.listening = false;
             st.listen_addr = None;
+            let err_msg = err
+                .clone()
+                .unwrap_or_else(|| "listener stopped before ready".to_owned());
+            for tx in st.pending_listen_replies.drain(..) {
+                let _ = tx.send(Err(err_msg.clone()));
+            }
             if let Some(e) = err {
                 st.push_log("error", &e);
             }
@@ -903,8 +1070,10 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 });
             }
         }
-        InternalEvent::OutboundConnected { session } => {
+        InternalEvent::OutboundConnected { session, reply } => {
             st.connecting_count = st.connecting_count.saturating_sub(1);
+            let peer_info = session.remote_device().clone();
+            let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.send(HubCommand::AddPeer {
                     session,
@@ -912,11 +1081,25 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     origin_mm: None,
                 });
             }
+            if let Some(tx) = reply {
+                let _ = tx.send(Ok(json!({
+                    "ok": true,
+                    "peer": peer_info,
+                    "rtt_ms": rtt_ms,
+                })));
+            }
             st.push_state();
         }
-        InternalEvent::OutboundFailed { target, error } => {
+        InternalEvent::OutboundFailed {
+            target,
+            error,
+            reply,
+        } => {
             st.connecting_count = st.connecting_count.saturating_sub(1);
             st.push_log("error", &format!("连接 {target} 失败：{error}"));
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(format!("connect {target} failed: {error}")));
+            }
             st.push_state();
         }
         InternalEvent::Hub(note) => match note {

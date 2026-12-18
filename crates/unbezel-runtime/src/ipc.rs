@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::RwLock,
+    sync::{RwLock, mpsc, oneshot},
 };
 use unbezel_proto::{
     AgentAction, AgentStateSnapshot, DeviceId, DeviceInfo, FocusState, ImageFormat,
@@ -46,6 +46,13 @@ pub struct ControlEndpointInfo {
     pub allow_agent: bool,
 }
 
+/// Request forwarded from the loopback IPC server to a hosting GUI application backend.
+#[derive(Debug)]
+pub struct AppIpcRequest {
+    pub command: IpcCommand,
+    pub reply: oneshot::Sender<Result<Value, String>>,
+}
+
 /// Shared daemon state accessed by incoming local IPC requests.
 #[derive(Debug)]
 pub struct DaemonControlState {
@@ -54,6 +61,7 @@ pub struct DaemonControlState {
     pub services: RwLock<Option<PlatformServices>>,
     pub active_peer: RwLock<Option<LiveControlClient>>,
     pub active_hub: RwLock<Option<DeskHubClient>>,
+    pub app_ipc: RwLock<Option<mpsc::UnboundedSender<AppIpcRequest>>>,
 }
 
 impl DaemonControlState {
@@ -68,6 +76,7 @@ impl DaemonControlState {
             services: RwLock::new(services),
             active_peer: RwLock::new(None),
             active_hub: RwLock::new(None),
+            app_ipc: RwLock::new(None),
         }
     }
 }
@@ -95,6 +104,23 @@ pub enum IpcCommand {
     Escape,
     PasteClipboard {
         mime_type: String,
+    },
+    Status,
+    Discovered,
+    StartListen {
+        port: Option<u16>,
+    },
+    Connect {
+        target: String,
+    },
+    Disconnect {
+        device_id: String,
+    },
+    SetLayout {
+        device_id: String,
+        edge: Option<String>,
+        origin_x_mm: Option<f32>,
+        origin_y_mm: Option<f32>,
     },
 }
 
@@ -526,6 +552,30 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
                 .ok_or_else(|| "no remote peer is currently connected".to_owned())?;
             peer.send(RuntimeCommand::RequestRemoteClipboardPaste { mime_type })?;
             Ok(json!({ "ok": true }))
+        }
+        app_cmd @ (IpcCommand::Status
+        | IpcCommand::Discovered
+        | IpcCommand::StartListen { .. }
+        | IpcCommand::Connect { .. }
+        | IpcCommand::Disconnect { .. }
+        | IpcCommand::SetLayout { .. }) => {
+            let app_tx = state
+                .app_ipc
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| "command requires running Unbezel desktop app".to_owned())?;
+            let (tx, rx) = oneshot::channel();
+            app_tx
+                .send(AppIpcRequest {
+                    command: app_cmd,
+                    reply: tx,
+                })
+                .map_err(|_| "Unbezel app IPC backend closed".to_owned())?;
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+                .await
+                .map_err(|_| "Unbezel app IPC command timed out after 10s".to_owned())?
+                .map_err(|_| "Unbezel app IPC backend dropped reply".to_owned())?
         }
     }
 }

@@ -18,6 +18,12 @@ pub(crate) fn run_ctl_command(args: &[String]) {
 
     let res = match sub {
         "peers" => rt.block_on(cmd_peers()),
+        "status" => rt.block_on(cmd_status()),
+        "discovered" => rt.block_on(cmd_discovered()),
+        "listen" => rt.block_on(cmd_listen(&args[1..])),
+        "connect" => rt.block_on(cmd_connect(&args[1..])),
+        "disconnect" => rt.block_on(cmd_disconnect(&args[1..])),
+        "layout" => rt.block_on(cmd_layout(&args[1..])),
         "state" => rt.block_on(cmd_state(&args[1..])),
         "screenshot" => rt.block_on(cmd_screenshot(&args[1..])),
         "pointer" => rt.block_on(cmd_pointer(&args[1..])),
@@ -41,6 +47,12 @@ fn print_ctl_help() {
     println!(
         "Usage: unbezel-cli ctl <subcommand>\n\
          \x20 peers                                           List local and connected peer devices (JSON)\n\
+         \x20 status                                          Query full desktop app status & permissions (JSON)\n\
+         \x20 discovered                                      List LAN peers discovered via mDNS + UDP beacon\n\
+         \x20 listen [--port <n>]                             Start multi-peer listener in Unbezel desktop app\n\
+         \x20 connect --target <ip:port>                      Connect Unbezel desktop app to another peer\n\
+         \x20 disconnect --target <device_id>                 Disconnect a specific peer\n\
+         \x20 layout --target <id> [--edge left|right|top|bottom] [--x-mm <f> --y-mm <f>]\n\
          \x20 state [--target local|peer|<id>]                Query live state snapshot (JSON)\n\
          \x20 screenshot [--target local|peer|<id>] [--out <file.png>] [--max-width <px>] [--region x,y,w,h]\n\
          \x20 pointer --action <move|click|double-click|right-click|middle-click|drag|scroll> [--target <t>]\n\
@@ -54,6 +66,66 @@ fn print_ctl_help() {
 
 async fn cmd_peers() -> Result<(), String> {
     let val = call_daemon(IpcCommand::Peers, None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_status() -> Result<(), String> {
+    let val = call_daemon(IpcCommand::Status, None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_discovered() -> Result<(), String> {
+    let val = call_daemon(IpcCommand::Discovered, None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_listen(args: &[String]) -> Result<(), String> {
+    let port = parse_flag(args, "--port")
+        .map(|s| s.parse::<u16>().map_err(|e| format!("invalid --port: {e}")))
+        .transpose()?;
+    let val = call_daemon(IpcCommand::StartListen { port }, None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_connect(args: &[String]) -> Result<(), String> {
+    let target = parse_flag(args, "--target")
+        .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
+        .ok_or_else(|| "missing --target <ip:port>".to_owned())?;
+    let val = call_daemon(IpcCommand::Connect { target }, None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_disconnect(args: &[String]) -> Result<(), String> {
+    let device_id = parse_flag(args, "--target")
+        .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
+        .ok_or_else(|| "missing --target <device_id>".to_owned())?;
+    let val = call_daemon(IpcCommand::Disconnect { device_id }, None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_layout(args: &[String]) -> Result<(), String> {
+    let device_id = parse_flag(args, "--target")
+        .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
+        .ok_or_else(|| "missing --target <device_id>".to_owned())?;
+    let edge = parse_flag(args, "--edge");
+    let origin_x_mm = opt_f32(args, "--x-mm")?;
+    let origin_y_mm = opt_f32(args, "--y-mm")?;
+    let val = call_daemon(
+        IpcCommand::SetLayout {
+            device_id,
+            edge,
+            origin_x_mm,
+            origin_y_mm,
+        },
+        None,
+    )
+    .await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
 }

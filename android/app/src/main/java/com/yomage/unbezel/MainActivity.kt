@@ -108,6 +108,34 @@ class MainActivity : AppCompatActivity() {
 
         // Start foreground service to initialize Rust core & LAN mDNS discovery.
         sendServiceAction(null)
+        handleAutomationIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAutomationIntent(intent)
+    }
+
+    private fun handleAutomationIntent(intent: Intent?) {
+        val actionCmd = intent?.getStringExtra("action")?.lowercase() ?: return
+        when (actionCmd) {
+            "listen" -> sendServiceAction(UnbezelService.ACTION_START_LISTEN)
+            "stop" -> sendServiceAction(UnbezelService.ACTION_STOP)
+            "connect" -> {
+                val target = intent.getStringExtra("target")?.trim().orEmpty()
+                if (target.isNotEmpty()) {
+                    etTargetAddr.setText(target)
+                    getSharedPreferences("unbezel_prefs", MODE_PRIVATE)
+                        .edit()
+                        .putString("last_target", target)
+                        .apply()
+                    sendServiceAction(UnbezelService.ACTION_CONNECT) {
+                        putExtra(UnbezelService.EXTRA_TARGET, target)
+                    }
+                }
+            }
+        }
     }
 
     override fun onStart() {
