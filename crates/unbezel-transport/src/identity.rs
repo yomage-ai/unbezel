@@ -58,6 +58,34 @@ impl PeerFingerprint {
         }
         out
     }
+
+    /// Parses a 64-character hexadecimal SHA-256 certificate fingerprint (case-insensitive).
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let bytes = hex.trim().as_bytes();
+        if bytes.len() != 64 {
+            return None;
+        }
+        let (pairs, remainder) = bytes.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (dst, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
+            let hi = hex_nibble(hi_b)?;
+            let lo = hex_nibble(lo_b)?;
+            *dst = (hi << 4) | lo;
+        }
+        Some(Self(out))
+    }
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 impl fmt::Debug for PeerFingerprint {
@@ -91,6 +119,13 @@ struct PersistedIdentity {
 }
 
 impl NodeIdentity {
+    /// Loads a persisted Ed25519 identity from `path`, or generates and persists a new one
+    /// atomically (with `0600` Unix permissions) so this device keeps a stable cryptographic
+    /// identity across restarts, renames, and IP changes.
+    pub fn load_or_generate(path: &Path, device_id: &str) -> Result<Self, TransportError> {
+        Self::load_or_create(path, device_id)
+    }
+
     /// Loads a persisted Ed25519 identity from `path`, or generates and persists a new one
     /// atomically so this device keeps a stable cryptographic identity across restarts, renames,
     /// and IP changes.
@@ -155,12 +190,28 @@ impl NodeIdentity {
         };
         let encoded = serde_json::to_string_pretty(&payload)
             .map_err(|e| TransportError::Tls(format!("serialize identity: {e}")))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, encoded)?;
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp = PathBuf::from(tmp_os);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            use std::{
+                io::Write as _,
+                os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+            };
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(encoded.as_bytes())?;
+            file.sync_all()?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&tmp, encoded)?;
         }
         fs::rename(&tmp, path)?;
         Ok(())
