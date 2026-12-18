@@ -7,3 +7,4 @@ pub mod fixtures;
 pub mod gates;
 pub mod m1_gates;
 pub mod m2_m3_gates;
+pub mod stability_gates;
