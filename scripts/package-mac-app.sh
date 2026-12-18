@@ -58,7 +58,12 @@ PLIST
 echo "[3/3] Signing ${APP_DIR}..."
 SIGN_IDENTITY="${UNBEZEL_SIGN_IDENTITY:-}"
 if [[ -z "${SIGN_IDENTITY}" ]]; then
-  if security find-identity -p codesigning 2>/dev/null | grep -q '"Unbezel Local Dev"'; then
+  # Prefer a valid trusted Apple Development identity so macOS TCC permanently preserves
+  # Accessibility & Screen Recording permissions across rebuilds without manual trust overrides.
+  APPLE_DEV_HASH="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/ {print $2; exit}')"
+  if [[ -n "${APPLE_DEV_HASH}" ]]; then
+    SIGN_IDENTITY="${APPLE_DEV_HASH}"
+  elif security find-identity -v -p codesigning 2>/dev/null | grep -q '"Unbezel Local Dev"'; then
     SIGN_IDENTITY="Unbezel Local Dev"
   else
     SIGN_IDENTITY="-"
