@@ -56,7 +56,21 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "[3/3] Signing ${APP_DIR}..."
-codesign --force --deep --sign - --identifier "com.yomage.unbezel" "${APP_DIR}"
+SIGN_IDENTITY="${UNBEZEL_SIGN_IDENTITY:-}"
+if [[ -z "${SIGN_IDENTITY}" ]]; then
+  if security find-identity -p codesigning 2>/dev/null | grep -q '"Unbezel Local Dev"'; then
+    SIGN_IDENTITY="Unbezel Local Dev"
+  else
+    SIGN_IDENTITY="-"
+  fi
+fi
+
+echo "Using signing identity: ${SIGN_IDENTITY}"
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+  codesign --force --deep --sign - --identifier "com.yomage.unbezel" "${APP_DIR}"
+else
+  codesign --force --deep --sign "${SIGN_IDENTITY}" --identifier "com.yomage.unbezel" "${APP_DIR}"
+fi
 codesign --verify --deep --strict "${APP_DIR}"
 
 echo ""
