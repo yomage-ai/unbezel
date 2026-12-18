@@ -13,7 +13,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::{self, MissedTickBehavior},
 };
@@ -25,18 +25,28 @@ use unbezel_platform::{
     ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, PlatformEvent, ScreenCapture,
 };
 use unbezel_proto::{
-    AgentAction, AgentActionResponse, AgentStateSnapshot, CapturedScreen, ControlMessage,
-    DatagramFrame, DeviceId, DeviceInfo, Edge, FileEntry, FocusState, KeyCode, KeyState, PayloadId,
-    PayloadOffer, ScreenCaptureRequest, ShelfItem,
+    AgentAction, AgentActionResponse, AgentStateSnapshot, CapturedScreen, CommandOutcome,
+    ControlMessage, DatagramFrame, DenialReason, DeviceCapabilityReport, DeviceId, DeviceInfo,
+    Edge, FileEntry, FileOpResponse, FileReadRequest, FileWritePrepareRequest, FocusState,
+    KeyCode, KeyState, OverwritePolicy, PayloadId, PayloadOffer, PermissionPolicy,
+    RemoteCommandRequest, RemoteCommandResult, ScreenCaptureRequest, ShelfItem,
 };
 use unbezel_transport::{PeerSession, ReceivedBulkPayload, TransportError};
 
-use crate::{agent_exec::execute_agent_action, session::PlatformServices};
+use crate::{
+    agent_exec::execute_agent_action,
+    session::PlatformServices,
+    shell::{
+        build_local_capability_report, commit_staged_file, evaluate_file_write_prepare,
+        spawn_commit_incoming_file_push, spawn_serve_file_read, spawn_serve_remote_command,
+    },
+};
 
 /// Serializable snapshot of a connected remote peer and its physical millimeter placement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubPeerSnapshot {
     pub device: DeviceInfo,
+    pub fingerprint: String,
     pub origin_x_mm: f32,
     pub origin_y_mm: f32,
     pub rtt_ms: f64,
@@ -51,6 +61,8 @@ pub struct HubConfig {
     pub inbox_dir: PathBuf,
     pub poll_local_clipboard: bool,
     pub allow_agent: bool,
+    pub permission_policy: PermissionPolicy,
+    pub local_fingerprint: String,
     pub heartbeat_interval: Duration,
     pub engine_config: EngineConfig,
 }
@@ -69,6 +81,8 @@ impl HubConfig {
             inbox_dir,
             poll_local_clipboard: true,
             allow_agent: true,
+            permission_policy: PermissionPolicy::from_allow_agent(true),
+            local_fingerprint: String::new(),
             heartbeat_interval: Duration::from_millis(100),
             engine_config,
         }
@@ -101,6 +115,9 @@ pub enum HubCommand {
     },
     SetAllowAgent {
         allow: bool,
+    },
+    SetPermissionPolicy {
+        policy: PermissionPolicy,
     },
     SetEdgeDwellMs {
         dwell_ms: u64,
@@ -155,6 +172,36 @@ pub enum HubCommand {
         target: DeviceId,
         action: AgentAction,
         reply: oneshot::Sender<Result<AgentActionResponse, String>>,
+    },
+    GetLocalCapabilities {
+        reply: oneshot::Sender<DeviceCapabilityReport>,
+    },
+    GetRemoteCapabilities {
+        target: DeviceId,
+        reply: oneshot::Sender<Result<DeviceCapabilityReport, String>>,
+    },
+    ExecRemoteCommand {
+        target: DeviceId,
+        request: RemoteCommandRequest,
+        reply: oneshot::Sender<Result<RemoteCommandResult, String>>,
+    },
+    CancelRemoteCommand {
+        target: DeviceId,
+        request_id: u64,
+    },
+    PushFile {
+        target: DeviceId,
+        local_path: PathBuf,
+        remote_path: String,
+        overwrite: OverwritePolicy,
+        reply: oneshot::Sender<Result<FileOpResponse, String>>,
+    },
+    PullFile {
+        target: DeviceId,
+        remote_path: String,
+        local_path: PathBuf,
+        overwrite: OverwritePolicy,
+        reply: oneshot::Sender<Result<FileOpResponse, String>>,
     },
     Shutdown,
 }
@@ -315,6 +362,92 @@ impl DeskHubClient {
             .map_err(|_| "remote agent action timed out after 15s".to_owned())?
             .map_err(|_| "hub closed before remote action reply".to_owned())?
     }
+
+    pub async fn local_capabilities(&self) -> Result<DeviceCapabilityReport, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::GetLocalCapabilities { reply: tx })?;
+        rx.await
+            .map_err(|_| "hub closed before local capabilities reply".to_owned())
+    }
+
+    pub async fn remote_capabilities(
+        &self,
+        target: DeviceId,
+    ) -> Result<DeviceCapabilityReport, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::GetRemoteCapabilities { target, reply: tx })?;
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| "remote capabilities request timed out after 10s".to_owned())?
+            .map_err(|_| "hub closed before remote capabilities reply".to_owned())?
+    }
+
+    pub async fn exec_remote_command(
+        &self,
+        target: DeviceId,
+        mut request: RemoteCommandRequest,
+    ) -> Result<RemoteCommandResult, String> {
+        if request.request_id == 0 {
+            request.request_id = self.alloc_req_id();
+        }
+        let wait_ms = if request.timeout_ms == 0 {
+            35_000
+        } else {
+            request.timeout_ms.saturating_add(10_000).min(315_000)
+        };
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::ExecRemoteCommand {
+            target,
+            request,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_millis(wait_ms), rx)
+            .await
+            .map_err(|_| format!("remote command timed out waiting for reply after {wait_ms}ms"))?
+            .map_err(|_| "hub closed before remote command reply".to_owned())?
+    }
+
+    pub async fn push_file(
+        &self,
+        target: DeviceId,
+        local_path: PathBuf,
+        remote_path: String,
+        overwrite: OverwritePolicy,
+    ) -> Result<FileOpResponse, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::PushFile {
+            target,
+            local_path,
+            remote_path,
+            overwrite,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(120), rx)
+            .await
+            .map_err(|_| "file push timed out after 120s".to_owned())?
+            .map_err(|_| "hub closed before file push reply".to_owned())?
+    }
+
+    pub async fn pull_file(
+        &self,
+        target: DeviceId,
+        remote_path: String,
+        local_path: PathBuf,
+        overwrite: OverwritePolicy,
+    ) -> Result<FileOpResponse, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::PullFile {
+            target,
+            remote_path,
+            local_path,
+            overwrite,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(120), rx)
+            .await
+            .map_err(|_| "file pull timed out after 120s".to_owned())?
+            .map_err(|_| "hub closed before file pull reply".to_owned())?
+    }
 }
 
 /// Running handle for [`DeskHubRuntime`].
@@ -390,6 +523,13 @@ struct StagedOffer {
     files: Vec<(String, PathBuf)>,
 }
 
+type PendingHubPull = (
+    DeviceId,
+    PathBuf,
+    OverwritePolicy,
+    oneshot::Sender<Result<FileOpResponse, String>>,
+);
+
 /// Persistent multi-peer Desk Space runtime orchestrating arbitrary simultaneous peers.
 pub struct DeskHubRuntime {
     local_device: DeviceInfo,
@@ -416,6 +556,12 @@ pub struct DeskHubRuntime {
     pending_captures: HashMap<u64, (DeviceId, oneshot::Sender<Result<CapturedScreen, String>>)>,
     pending_actions: HashMap<u64, (DeviceId, oneshot::Sender<Result<AgentActionResponse, String>>)>,
     pending_states: HashMap<u64, (DeviceId, oneshot::Sender<Result<AgentStateSnapshot, String>>)>,
+    pending_caps: HashMap<u64, (DeviceId, oneshot::Sender<Result<DeviceCapabilityReport, String>>)>,
+    pending_cmds: HashMap<u64, (DeviceId, oneshot::Sender<Result<RemoteCommandResult, String>>)>,
+    pending_file_prepares: HashMap<u64, (DeviceId, oneshot::Sender<Result<FileOpResponse, String>>)>,
+    pending_file_pushes: HashMap<u64, (DeviceId, oneshot::Sender<Result<FileOpResponse, String>>)>,
+    pending_file_pulls: HashMap<u64, PendingHubPull>,
+    active_cmd_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
     agent_lease_until: Option<Instant>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
@@ -484,6 +630,12 @@ impl DeskHubRuntime {
             pending_captures: HashMap::new(),
             pending_actions: HashMap::new(),
             pending_states: HashMap::new(),
+            pending_caps: HashMap::new(),
+            pending_cmds: HashMap::new(),
+            pending_file_prepares: HashMap::new(),
+            pending_file_pushes: HashMap::new(),
+            pending_file_pulls: HashMap::new(),
+            active_cmd_cancels: Arc::new(Mutex::new(HashMap::new())),
             agent_lease_until: None,
             notify_tx,
         };
@@ -621,6 +773,7 @@ impl DeskHubRuntime {
 
         let snap = HubPeerSnapshot {
             device: remote_device,
+            fingerprint: session.remote_fingerprint().short_code(),
             origin_x_mm: placed.origin_x_mm,
             origin_y_mm: placed.origin_y_mm,
             rtt_ms: session.rtt().as_secs_f64() * 1000.0,
@@ -687,6 +840,36 @@ impl DeskHubRuntime {
         self.pending_captures.retain(|_, (id, _)| id != peer_id);
         self.pending_actions.retain(|_, (id, _)| id != peer_id);
         self.pending_states.retain(|_, (id, _)| id != peer_id);
+        self.pending_caps.retain(|_, (id, _)| id != peer_id);
+
+        let disconnected_cmds: Vec<u64> = self
+            .pending_cmds
+            .iter()
+            .filter_map(|(k, (id, _))| (id == peer_id).then_some(*k))
+            .collect();
+        for req_id in disconnected_cmds {
+            if let Some((target, tx)) = self.pending_cmds.remove(&req_id) {
+                let _ = tx.send(Ok(RemoteCommandResult {
+                    request_id: req_id,
+                    target_device: target.to_string(),
+                    transport: "native_quic".to_owned(),
+                    execution_account: "unknown".to_owned(),
+                    outcome: CommandOutcome::DisconnectedUnknown,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 0,
+                    denial_reason: Some(DenialReason::DeviceOffline),
+                    error: Some(format!(
+                        "peer `{target}` disconnected mid-command ({reason}); remote outcome unknown (not retried)"
+                    )),
+                }));
+            }
+        }
+        self.pending_file_prepares.retain(|_, (id, _)| id != peer_id);
+        self.pending_file_pushes.retain(|_, (id, _)| id != peer_id);
+        self.pending_file_pulls
+            .retain(|_, (id, _, _, _)| id != peer_id);
 
         let now_ms = self.now_ms();
         let effects = self.engine.remove_peer_device(peer_id, now_ms);
@@ -750,7 +933,7 @@ impl DeskHubRuntime {
                 {
                     return;
                 }
-                self.handle_received_bulk(payload);
+                self.handle_received_bulk(&peer_id, payload);
             }
             PeerWireEvent::BulkError {
                 peer_id,
@@ -975,6 +1158,17 @@ impl DeskHubRuntime {
             }
             HubCommand::SetAllowAgent { allow } => {
                 self.config.allow_agent = allow;
+                self.config.permission_policy.screenshot = allow;
+                self.config.permission_policy.input = allow;
+                self.config.permission_policy.file_read = allow;
+            }
+            HubCommand::SetPermissionPolicy { policy } => {
+                self.config.allow_agent = policy.screenshot
+                    || policy.input
+                    || policy.file_read
+                    || policy.file_write
+                    || policy.command_exec;
+                self.config.permission_policy = policy;
             }
             HubCommand::SetEdgeDwellMs { dwell_ms } => {
                 self.config.engine_config.resistance.dwell_ms = dwell_ms;
@@ -1116,6 +1310,196 @@ impl DeskHubRuntime {
                     let _ = tx.send(Err(format!("send action request failed: {e}")));
                 }
             }
+            HubCommand::GetLocalCapabilities { reply } => {
+                let report = build_local_capability_report(
+                    &self.local_device,
+                    &self.config.local_fingerprint,
+                    &self.config.permission_policy,
+                );
+                let _ = reply.send(report);
+            }
+            HubCommand::GetRemoteCapabilities { target, reply } => {
+                let Some(peer) = self.peers.get(&target) else {
+                    let _ = reply.send(Err(format!("peer `{target}` is not connected")));
+                    return false;
+                };
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                let session = peer.session.clone();
+                self.pending_caps.insert(request_id, (target, reply));
+                if let Err(e) = session
+                    .send_control(&ControlMessage::CapabilitiesRequest { request_id })
+                    .await
+                    && let Some((_, tx)) = self.pending_caps.remove(&request_id)
+                {
+                    let _ = tx.send(Err(format!("send capabilities request failed: {e}")));
+                }
+            }
+            HubCommand::ExecRemoteCommand {
+                target,
+                mut request,
+                reply,
+            } => {
+                let Some(peer) = self.peers.get(&target) else {
+                    let _ = reply.send(Err(format!("peer `{target}` is not connected")));
+                    return false;
+                };
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                request.request_id = request_id;
+                let session = peer.session.clone();
+                self.pending_cmds.insert(request_id, (target, reply));
+                if let Err(e) = session
+                    .send_control(&ControlMessage::RemoteCommandExec(Box::new(request)))
+                    .await
+                    && let Some((_, tx)) = self.pending_cmds.remove(&request_id)
+                {
+                    let _ = tx.send(Err(format!("send remote command failed: {e}")));
+                }
+            }
+            HubCommand::CancelRemoteCommand { target, request_id } => {
+                if let Some(peer) = self.peers.get(&target) {
+                    let _ = peer
+                        .session
+                        .send_control(&ControlMessage::RemoteCommandCancel { request_id })
+                        .await;
+                }
+            }
+            HubCommand::PushFile {
+                target,
+                local_path,
+                remote_path,
+                overwrite,
+                reply,
+            } => {
+                let Some(peer) = self.peers.get(&target) else {
+                    let _ = reply.send(Err(format!("peer `{target}` is not connected")));
+                    return false;
+                };
+                let Ok(meta) = tokio::fs::metadata(&local_path).await else {
+                    let _ = reply.send(Err(format!(
+                        "local source file `{}` not found",
+                        local_path.display()
+                    )));
+                    return false;
+                };
+                if !meta.is_file() {
+                    let _ = reply.send(Err(format!(
+                        "local path `{}` is not a regular file",
+                        local_path.display()
+                    )));
+                    return false;
+                }
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                let session = peer.session.clone();
+                let (prep_tx, prep_rx) = oneshot::channel();
+                self.pending_file_prepares
+                    .insert(request_id, (target.clone(), prep_tx));
+                let (done_tx, done_rx) = oneshot::channel();
+                self.pending_file_pushes
+                    .insert(request_id, (target, done_tx));
+
+                let prep_req = FileWritePrepareRequest {
+                    request_id,
+                    path: remote_path.clone(),
+                    overwrite,
+                    total_bytes: meta.len(),
+                };
+                if let Err(e) = session
+                    .send_control(&ControlMessage::FileWritePrepare(Box::new(prep_req)))
+                    .await
+                {
+                    self.pending_file_prepares.remove(&request_id);
+                    self.pending_file_pushes.remove(&request_id);
+                    let _ = reply.send(Err(format!("send file prepare failed: {e}")));
+                    return false;
+                }
+
+                tokio::spawn(async move {
+                    let prep_resp = match tokio::time::timeout(Duration::from_secs(15), prep_rx).await
+                    {
+                        Ok(Ok(Ok(r))) => r,
+                        Ok(Ok(Err(e))) => {
+                            let _ = reply.send(Err(e));
+                            return;
+                        }
+                        _ => {
+                            let _ = reply.send(Err("file push prepare timed out".to_owned()));
+                            return;
+                        }
+                    };
+                    if !prep_resp.ok {
+                        let _ = reply.send(Ok(prep_resp));
+                        return;
+                    }
+                    if let Err(e) = session
+                        .send_direct_file_bulk(
+                            request_id,
+                            remote_path,
+                            overwrite == OverwritePolicy::Overwrite,
+                            false,
+                            &local_path,
+                        )
+                        .await
+                    {
+                        let _ = reply.send(Err(format!("bulk file push failed: {e}")));
+                        return;
+                    }
+                    match tokio::time::timeout(Duration::from_secs(60), done_rx).await {
+                        Ok(Ok(res)) => {
+                            let _ = reply.send(res);
+                        }
+                        _ => {
+                            let _ = reply.send(Err("timed out waiting for remote commit".to_owned()));
+                        }
+                    }
+                });
+            }
+            HubCommand::PullFile {
+                target,
+                remote_path,
+                local_path,
+                overwrite,
+                reply,
+            } => {
+                let Some(peer) = self.peers.get(&target) else {
+                    let _ = reply.send(Err(format!("peer `{target}` is not connected")));
+                    return false;
+                };
+                if overwrite == OverwritePolicy::FailIfExists
+                    && tokio::fs::try_exists(&local_path).await.unwrap_or(false)
+                {
+                    let _ = reply.send(Ok(FileOpResponse {
+                        request_id: 0,
+                        ok: false,
+                        path: local_path.display().to_string(),
+                        bytes_len: 0,
+                        blake3_hex: None,
+                        denial_reason: Some(DenialReason::UserDenied),
+                        error: Some(format!(
+                            "local file `{}` already exists (overwrite policy is fail_if_exists)",
+                            local_path.display()
+                        )),
+                    }));
+                    return false;
+                }
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                let session = peer.session.clone();
+                self.pending_file_pulls
+                    .insert(request_id, (target, local_path, overwrite, reply));
+                if let Err(e) = session
+                    .send_control(&ControlMessage::FileReadReq(Box::new(FileReadRequest {
+                        request_id,
+                        path: remote_path,
+                    })))
+                    .await
+                    && let Some((_, _, _, tx)) = self.pending_file_pulls.remove(&request_id)
+                {
+                    let _ = tx.send(Err(format!("send file read request failed: {e}")));
+                }
+            }
             HubCommand::Shutdown => return true,
         }
         false
@@ -1248,13 +1632,96 @@ impl DeskHubRuntime {
                     let _ = tx.send(Ok(*snapshot));
                 }
             }
+            ControlMessage::CapabilitiesRequest { request_id } => {
+                let report = build_local_capability_report(
+                    &self.local_device,
+                    &self.config.local_fingerprint,
+                    &self.config.permission_policy,
+                );
+                if let Some(peer) = self.peers.get(peer_id) {
+                    let _ = peer
+                        .session
+                        .send_control(&ControlMessage::CapabilitiesResponse {
+                            request_id,
+                            report: Box::new(report),
+                        })
+                        .await;
+                }
+            }
+            ControlMessage::CapabilitiesResponse { request_id, report } => {
+                if let Some((_, tx)) = self.pending_caps.remove(&request_id) {
+                    let _ = tx.send(Ok(*report));
+                }
+            }
+            ControlMessage::RemoteCommandExec(req) => {
+                if let Some(peer) = self.peers.get(peer_id) {
+                    spawn_serve_remote_command(
+                        peer.session.clone(),
+                        self.local_device.clone(),
+                        &self.config.permission_policy,
+                        *req,
+                        Arc::clone(&self.active_cmd_cancels),
+                    );
+                }
+            }
+            ControlMessage::RemoteCommandCancel { request_id } => {
+                if let Ok(guard) = self.active_cmd_cancels.lock()
+                    && let Some(cancel_tx) = guard.get(&request_id)
+                {
+                    let _ = cancel_tx.send(true);
+                }
+            }
+            ControlMessage::RemoteCommandDone(result) => {
+                if let Some((_, tx)) = self.pending_cmds.remove(&result.request_id) {
+                    let _ = tx.send(Ok(*result));
+                }
+            }
+            ControlMessage::FileWritePrepare(req) => {
+                let resp = evaluate_file_write_prepare(
+                    &self.config.permission_policy,
+                    &self.config.inbox_dir,
+                    &req,
+                )
+                .await;
+                if let Some(peer) = self.peers.get(peer_id) {
+                    let _ = peer
+                        .session
+                        .send_control(&ControlMessage::FileOpResp(Box::new(resp)))
+                        .await;
+                }
+            }
+            ControlMessage::FileReadReq(req) => {
+                if let Some(peer) = self.peers.get(peer_id) {
+                    spawn_serve_file_read(
+                        peer.session.clone(),
+                        self.config.permission_policy.clone(),
+                        self.config.inbox_dir.clone(),
+                        *req,
+                    );
+                }
+            }
+            ControlMessage::FileOpResp(resp) => {
+                if let Some((_, tx)) = self.pending_file_prepares.remove(&resp.request_id) {
+                    if !resp.ok {
+                        self.pending_file_pushes.remove(&resp.request_id);
+                    }
+                    let _ = tx.send(Ok(*resp));
+                } else if let Some((_, tx)) = self.pending_file_pushes.remove(&resp.request_id) {
+                    let _ = tx.send(Ok(*resp));
+                } else if let Some((_, _, _, tx)) = self.pending_file_pulls.remove(&resp.request_id)
+                {
+                    let _ = tx.send(Ok(*resp));
+                }
+            }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
-            | ControlMessage::StreamRouteUpdate(_) => {}
+            | ControlMessage::StreamRouteUpdate(_)
+            | ControlMessage::RemoteCommandOutput { .. } => {}
         }
     }
 
-    fn handle_received_bulk(&mut self, bulk: ReceivedBulkPayload) {
+    #[allow(clippy::too_many_lines)]
+    fn handle_received_bulk(&mut self, peer_id: &DeviceId, bulk: ReceivedBulkPayload) {
         match bulk {
             ReceivedBulkPayload::Clipboard {
                 offer_id,
@@ -1324,6 +1791,65 @@ impl DeskHubRuntime {
                     }));
                 }
             }
+            ReceivedBulkPayload::DirectFile {
+                request_id,
+                target_path,
+                overwrite,
+                is_pull_reply,
+                staged_path,
+                bytes_transferred,
+                blake3_hex,
+                ..
+            } => {
+                if is_pull_reply {
+                    if let Some((_, local_dest, ov, tx)) =
+                        self.pending_file_pulls.remove(&request_id)
+                    {
+                        tokio::spawn(async move {
+                            match commit_staged_file(&staged_path, &local_dest, ov).await {
+                                Ok(()) => {
+                                    let _ = tx.send(Ok(FileOpResponse {
+                                        request_id,
+                                        ok: true,
+                                        path: local_dest.display().to_string(),
+                                        bytes_len: bytes_transferred,
+                                        blake3_hex: Some(blake3_hex),
+                                        denial_reason: None,
+                                        error: None,
+                                    }));
+                                }
+                                Err((reason, err)) => {
+                                    let _ = tx.send(Ok(FileOpResponse {
+                                        request_id,
+                                        ok: false,
+                                        path: local_dest.display().to_string(),
+                                        bytes_len: 0,
+                                        blake3_hex: None,
+                                        denial_reason: Some(reason),
+                                        error: Some(err),
+                                    }));
+                                }
+                            }
+                        });
+                    } else {
+                        let _ = std::fs::remove_file(&staged_path);
+                    }
+                } else if let Some(peer) = self.peers.get(peer_id) {
+                    spawn_commit_incoming_file_push(
+                        peer.session.clone(),
+                        self.config.permission_policy.clone(),
+                        self.config.inbox_dir.clone(),
+                        request_id,
+                        target_path,
+                        overwrite,
+                        staged_path,
+                        bytes_transferred,
+                        blake3_hex,
+                    );
+                } else {
+                    let _ = std::fs::remove_file(&staged_path);
+                }
+            }
         }
     }
 
@@ -1337,6 +1863,7 @@ impl DeskHubRuntime {
                 .map_or((0.0, 0.0), |p| (p.origin_x_mm, p.origin_y_mm));
             out.push(HubPeerSnapshot {
                 device: entry.session.remote_device().clone(),
+                fingerprint: entry.session.remote_fingerprint().short_code(),
                 origin_x_mm: ox,
                 origin_y_mm: oy,
                 rtt_ms: entry.session.rtt().as_secs_f64() * 1000.0,
@@ -1369,11 +1896,11 @@ impl DeskHubRuntime {
         };
         let request_id = req.request_id;
         let session = peer.session.clone();
-        if !self.config.allow_agent {
+        if !self.config.allow_agent || !self.config.permission_policy.screenshot {
             let _ = session
                 .send_control(&ControlMessage::AgentCaptureError {
                     request_id,
-                    error: "remote agent control is disabled on this peer".to_owned(),
+                    error: "user_denied: remote screenshot is disabled on this peer".to_owned(),
                 })
                 .await;
             return;
@@ -1418,13 +1945,24 @@ impl DeskHubRuntime {
             return;
         };
         let session = peer.session.clone();
-        if !self.config.allow_agent {
+        let action_allowed = match &action {
+            AgentAction::Pointer(_) | AgentAction::Keyboard(_) => {
+                self.config.allow_agent && self.config.permission_policy.input
+            }
+            AgentAction::ClipboardRead { .. } | AgentAction::ClipboardWrite { .. } => {
+                self.config.allow_agent && self.config.permission_policy.clipboard
+            }
+        };
+        if !action_allowed {
             let _ = session
                 .send_control(&ControlMessage::AgentActionResponse(Box::new(
                     AgentActionResponse {
                         request_id,
                         ok: false,
-                        error: Some("remote agent control is disabled on this peer".to_owned()),
+                        error: Some(
+                            "user_denied: requested remote capability is disabled on this peer"
+                                .to_owned(),
+                        ),
                         clipboard_bytes: None,
                     },
                 )))
@@ -1775,6 +2313,21 @@ impl DeskHubRuntime {
             let _ = tx.send(Err("hub shut down".to_owned()));
         }
         for (_, (_, tx)) in self.pending_states.drain() {
+            let _ = tx.send(Err("hub shut down".to_owned()));
+        }
+        for (_, (_, tx)) in self.pending_caps.drain() {
+            let _ = tx.send(Err("hub shut down".to_owned()));
+        }
+        for (_, (_, tx)) in self.pending_cmds.drain() {
+            let _ = tx.send(Err("hub shut down".to_owned()));
+        }
+        for (_, (_, tx)) in self.pending_file_prepares.drain() {
+            let _ = tx.send(Err("hub shut down".to_owned()));
+        }
+        for (_, (_, tx)) in self.pending_file_pushes.drain() {
+            let _ = tx.send(Err("hub shut down".to_owned()));
+        }
+        for (_, (_, _, _, tx)) in self.pending_file_pulls.drain() {
             let _ = tx.send(Err("hub shut down".to_owned()));
         }
         for (_, entry) in self.peers.drain() {

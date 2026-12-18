@@ -12,6 +12,7 @@ pub mod agent;
 pub mod device;
 pub mod focus;
 pub mod input;
+pub mod ops;
 pub mod payload;
 pub mod stream;
 
@@ -25,6 +26,11 @@ pub use agent::{
 pub use device::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
 pub use focus::{Edge, FocusReason, FocusState};
 pub use input::{ButtonState, ControlMessage, DatagramFrame, KeyCode, KeyState, MouseButton};
+pub use ops::{
+    ActivityRecord, CallerIdentity, CallerKind, CapabilityKind, CapabilityStatus, CommandOutcome,
+    DenialReason, DeviceCapabilityReport, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
+    OverwritePolicy, PermissionPolicy, RemoteCommandRequest, RemoteCommandResult,
+};
 pub use payload::{FileEntry, PayloadId, PayloadKind, PayloadOffer, ShelfItem};
 pub use stream::{ChannelClass, StreamKind, StreamRoute};
 

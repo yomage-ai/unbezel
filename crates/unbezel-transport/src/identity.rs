@@ -1,9 +1,12 @@
 use std::{
     collections::HashSet,
     fmt,
+    fs,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
 use rustls::{
     DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme,
@@ -14,9 +17,18 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::TransportError;
+
+/// Default persistent Ed25519 identity path on desktop platforms (`~/.unbezel/identity.json`).
+pub fn default_identity_path() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(std::env::temp_dir, PathBuf::from);
+    home.join(".unbezel").join("identity.json")
+}
 
 /// SHA-256 fingerprint of a peer's Ed25519 X.509 certificate.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,7 +80,92 @@ pub struct NodeIdentity {
     fingerprint: PeerFingerprint,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedIdentity {
+    version: u8,
+    device_id: String,
+    fingerprint_short: String,
+    fingerprint_hex: String,
+    cert_der_b64: String,
+    key_der_b64: String,
+}
+
 impl NodeIdentity {
+    /// Loads a persisted Ed25519 identity from `path`, or generates and persists a new one
+    /// atomically so this device keeps a stable cryptographic identity across restarts, renames,
+    /// and IP changes.
+    pub fn load_or_create(path: &Path, device_id: &str) -> Result<Self, TransportError> {
+        if path.exists()
+            && let Ok(loaded) = Self::load_from_file(path)
+        {
+            return Ok(loaded);
+        }
+        let fresh = Self::generate(device_id)?;
+        fresh.save_to_file(path, device_id)?;
+        Ok(fresh)
+    }
+
+    /// Loads a persisted [`NodeIdentity`] from disk and validates its SHA-256 certificate digest.
+    pub fn load_from_file(path: &Path) -> Result<Self, TransportError> {
+        let raw = fs::read_to_string(path).map_err(TransportError::Io)?;
+        let persisted: PersistedIdentity = serde_json::from_str(&raw)
+            .map_err(|e| TransportError::Tls(format!("invalid identity file JSON: {e}")))?;
+        let cert_bytes = BASE64
+            .decode(persisted.cert_der_b64.trim())
+            .map_err(|e| TransportError::Tls(format!("decode cert_der_b64: {e}")))?;
+        let key_bytes = BASE64
+            .decode(persisted.key_der_b64.trim())
+            .map_err(|e| TransportError::Tls(format!("decode key_der_b64: {e}")))?;
+        if cert_bytes.is_empty() || key_bytes.is_empty() {
+            return Err(TransportError::Tls(
+                "identity file contains empty cert or key".to_owned(),
+            ));
+        }
+        let fingerprint = PeerFingerprint::from_cert_der(&cert_bytes);
+        if !persisted.fingerprint_hex.is_empty()
+            && !persisted
+                .fingerprint_hex
+                .eq_ignore_ascii_case(&fingerprint.full_hex())
+        {
+            return Err(TransportError::Tls(
+                "persisted identity fingerprint mismatch".to_owned(),
+            ));
+        }
+        Ok(Self {
+            cert_der: CertificateDer::from(cert_bytes),
+            key_der: key_bytes,
+            fingerprint,
+        })
+    }
+
+    /// Saves this identity atomically to `path` (restricting permissions to `0600` on Unix).
+    pub fn save_to_file(&self, path: &Path, device_id: &str) -> Result<(), TransportError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let payload = PersistedIdentity {
+            version: 1,
+            device_id: device_id.to_owned(),
+            fingerprint_short: self.fingerprint.short_code(),
+            fingerprint_hex: self.fingerprint.full_hex(),
+            cert_der_b64: BASE64.encode(self.cert_der.as_ref()),
+            key_der_b64: BASE64.encode(&self.key_der),
+        };
+        let encoded = serde_json::to_string_pretty(&payload)
+            .map_err(|e| TransportError::Tls(format!("serialize identity: {e}")))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, encoded)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
     /// Generates a fresh Ed25519 self-signed certificate for `device_id`.
     pub fn generate(device_id: &str) -> Result<Self, TransportError> {
         let key_pair =
@@ -124,6 +221,12 @@ pub struct TrustStore {
 struct TrustInner {
     mode: TrustMode,
     trusted: HashSet<PeerFingerprint>,
+    trusted_codes: HashSet<String>,
+    revoked_codes: HashSet<String>,
+}
+
+fn normalize_fp_code(code: &str) -> String {
+    code.trim().to_ascii_uppercase()
 }
 
 impl TrustStore {
@@ -132,6 +235,8 @@ impl TrustStore {
             inner: Arc::new(RwLock::new(TrustInner {
                 mode,
                 trusted: HashSet::new(),
+                trusted_codes: HashSet::new(),
+                revoked_codes: HashSet::new(),
             })),
         }
     }
@@ -144,23 +249,105 @@ impl TrustStore {
         Self::new(TrustMode::PinnedOnly)
     }
 
+    pub fn set_mode(&self, mode: TrustMode) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.mode = mode;
+        }
+    }
+
+    pub fn mode(&self) -> TrustMode {
+        self.inner
+            .read()
+            .map_or(TrustMode::PinnedOnly, |guard| guard.mode)
+    }
+
     pub fn trust(&self, fp: PeerFingerprint) {
         if let Ok(mut guard) = self.inner.write() {
+            let short = normalize_fp_code(&fp.short_code());
+            let full = normalize_fp_code(&fp.full_hex());
+            guard.revoked_codes.remove(&short);
+            guard.revoked_codes.remove(&full);
+            guard.trusted_codes.insert(short);
+            guard.trusted_codes.insert(full);
             guard.trusted.insert(fp);
         }
     }
 
+    /// Trusts a peer by its short pairing code (`XXXX-XXXX-XXXX`) or full 64-char SHA-256 hex.
+    pub fn trust_code(&self, code: &str) {
+        let norm = normalize_fp_code(code);
+        if norm.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.write() {
+            guard.revoked_codes.remove(&norm);
+            guard.trusted_codes.insert(norm);
+        }
+    }
+
+    /// Revokes a peer fingerprint so active & future TLS handshakes reject it until re-trusted.
+    pub fn revoke(&self, fp: PeerFingerprint) {
+        if let Ok(mut guard) = self.inner.write() {
+            let short = normalize_fp_code(&fp.short_code());
+            let full = normalize_fp_code(&fp.full_hex());
+            guard.trusted.remove(&fp);
+            guard.trusted_codes.remove(&short);
+            guard.trusted_codes.remove(&full);
+            guard.revoked_codes.insert(short);
+            guard.revoked_codes.insert(full);
+        }
+    }
+
+    /// Revokes a peer by short pairing code (`XXXX-XXXX-XXXX`) or full 64-char SHA-256 hex.
+    pub fn revoke_code(&self, code: &str) {
+        let norm = normalize_fp_code(code);
+        if norm.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.write() {
+            guard.trusted.retain(|fp| {
+                normalize_fp_code(&fp.short_code()) != norm
+                    && normalize_fp_code(&fp.full_hex()) != norm
+            });
+            guard.trusted_codes.remove(&norm);
+            guard.revoked_codes.insert(norm);
+        }
+    }
+
     pub fn is_trusted(&self, fp: PeerFingerprint) -> bool {
-        self.inner
-            .read()
-            .is_ok_and(|guard| guard.trusted.contains(&fp))
+        self.inner.read().is_ok_and(|guard| {
+            let short = normalize_fp_code(&fp.short_code());
+            let full = normalize_fp_code(&fp.full_hex());
+            if guard.revoked_codes.contains(&short) || guard.revoked_codes.contains(&full) {
+                return false;
+            }
+            guard.trusted.contains(&fp)
+                || guard.trusted_codes.contains(&short)
+                || guard.trusted_codes.contains(&full)
+        })
+    }
+
+    pub fn is_revoked(&self, fp: PeerFingerprint) -> bool {
+        self.inner.read().is_ok_and(|guard| {
+            let short = normalize_fp_code(&fp.short_code());
+            let full = normalize_fp_code(&fp.full_hex());
+            guard.revoked_codes.contains(&short) || guard.revoked_codes.contains(&full)
+        })
     }
 
     pub fn verify_or_record(&self, fp: PeerFingerprint) -> bool {
         let Ok(mut guard) = self.inner.write() else {
             return false;
         };
-        if guard.trusted.contains(&fp) {
+        let short = normalize_fp_code(&fp.short_code());
+        let full = normalize_fp_code(&fp.full_hex());
+        if guard.revoked_codes.contains(&short) || guard.revoked_codes.contains(&full) {
+            return false;
+        }
+        if guard.trusted.contains(&fp)
+            || guard.trusted_codes.contains(&short)
+            || guard.trusted_codes.contains(&full)
+        {
             return true;
         }
         match guard.mode {
@@ -283,5 +470,39 @@ impl ClientCertVerifier for FingerprintVerifier {
 
     fn client_auth_mandatory(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_identity_survives_reload_and_trust_revocation_blocks_handshake() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbezel-id-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let path = dir.join("identity.json");
+
+        let id1 = NodeIdentity::load_or_create(&path, "mac-test").expect("create identity");
+        let id2 = NodeIdentity::load_or_create(&path, "mac-renamed").expect("reload identity");
+        assert_eq!(id1.fingerprint(), id2.fingerprint());
+        assert_eq!(id1.fingerprint().short_code(), id2.fingerprint().short_code());
+
+        let trust = TrustStore::allow_pairing_tofu();
+        assert!(trust.verify_or_record(id1.fingerprint()));
+        trust.revoke_code(&id1.fingerprint().short_code());
+        assert!(trust.is_revoked(id1.fingerprint()));
+        assert!(!trust.verify_or_record(id1.fingerprint()));
+
+        trust.trust_code(&id1.fingerprint().short_code());
+        assert!(!trust.is_revoked(id1.fingerprint()));
+        assert!(trust.is_trusted(id1.fingerprint()));
+        assert!(trust.verify_or_record(id1.fingerprint()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

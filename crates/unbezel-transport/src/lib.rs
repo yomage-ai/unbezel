@@ -26,6 +26,8 @@ pub use discovery::{
 };
 pub use error::TransportError;
 pub use framing::{BulkStats, STREAM_TAG_BULK, STREAM_TAG_CONTROL};
-pub use identity::{NodeIdentity, PeerFingerprint, TrustMode, TrustStore};
+pub use identity::{
+    NodeIdentity, PeerFingerprint, TrustMode, TrustStore, default_identity_path,
+};
 pub use quic::{PeerSession, QuicConfig, QuicNode, UNBEZEL_ALPN};
 pub use reconnect::{LinkEvent, ManagedPeerLink, ReconnectPolicy};

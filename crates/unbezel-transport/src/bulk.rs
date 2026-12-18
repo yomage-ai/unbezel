@@ -45,6 +45,12 @@ pub enum BulkPayloadKind {
         scale_factor_bits: u32,
         mime_type: String,
     },
+    DirectFile {
+        request_id: u64,
+        target_path: String,
+        overwrite: bool,
+        is_pull_reply: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +86,16 @@ pub enum ReceivedBulkPayload {
         scale_factor_bits: u32,
         mime_type: String,
         bytes: Vec<u8>,
+        blake3_hex: String,
+        elapsed: Duration,
+    },
+    DirectFile {
+        request_id: u64,
+        target_path: String,
+        overwrite: bool,
+        is_pull_reply: bool,
+        staged_path: PathBuf,
+        bytes_transferred: u64,
         blake3_hex: String,
         elapsed: Duration,
     },
@@ -194,6 +210,67 @@ pub async fn write_shelf_file_bulk(
             kind: BulkPayloadKind::ShelfFile {
                 payload_id,
                 relative_path,
+            },
+            total_bytes,
+        },
+    )
+    .await?;
+
+    let mut file = tokio::fs::File::open(source_path).await?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; BULK_CHUNK_BYTES];
+    let mut sent = 0u64;
+
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        send.write_all(&buf[..n]).await?;
+        sent += n as u64;
+    }
+
+    if sent != total_bytes {
+        return Err(TransportError::Handshake(format!(
+            "source file size changed mid-transfer: expected {total_bytes}, sent {sent}"
+        )));
+    }
+
+    let hash = hasher.finalize();
+    send.write_all(hash.as_bytes()).await?;
+    send.finish()
+        .map_err(|e| TransportError::Handshake(e.to_string()))?;
+
+    Ok(SentBulkSummary {
+        bytes_transferred: sent,
+        blake3_hex: hash.to_hex().to_string(),
+        elapsed: started.elapsed(),
+    })
+}
+
+/// Streams a file from disk for an authorized bidirectional file push or pull operation,
+/// appending a trailing 32-byte BLAKE3 integrity digest.
+pub async fn write_direct_file_bulk(
+    send: &mut SendStream,
+    request_id: u64,
+    target_path: String,
+    overwrite: bool,
+    is_pull_reply: bool,
+    source_path: &Path,
+) -> Result<SentBulkSummary, TransportError> {
+    let started = Instant::now();
+    let meta = tokio::fs::metadata(source_path).await?;
+    let total_bytes = meta.len();
+
+    write_typed_header(
+        send,
+        &BulkPayloadHeader {
+            kind: BulkPayloadKind::DirectFile {
+                request_id,
+                target_path,
+                overwrite,
+                is_pull_reply,
             },
             total_bytes,
         },
@@ -356,6 +433,39 @@ pub async fn read_typed_bulk(
                 mime_type,
                 bytes: data,
                 blake3_hex: actual.to_hex().to_string(),
+                elapsed: started.elapsed(),
+            })
+        }
+        BulkPayloadKind::DirectFile {
+            request_id,
+            target_path,
+            overwrite,
+            is_pull_reply,
+        } => {
+            let staging_dir = inbox_dir.join(".unbezel-staging");
+            tokio::fs::create_dir_all(&staging_dir).await?;
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let staged_path = staging_dir.join(format!(".direct-{request_id}-{nonce}.part"));
+
+            let write_res = stream_to_temp_file(recv, &staged_path, header.total_bytes).await;
+            let actual_hash = match write_res {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&staged_path).await;
+                    return Err(e);
+                }
+            };
+
+            Ok(ReceivedBulkPayload::DirectFile {
+                request_id,
+                target_path,
+                overwrite,
+                is_pull_reply,
+                staged_path,
+                bytes_transferred: header.total_bytes,
+                blake3_hex: actual_hash.to_hex().to_string(),
                 elapsed: started.elapsed(),
             })
         }

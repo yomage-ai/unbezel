@@ -4,10 +4,20 @@ use std::path::PathBuf;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use unbezel_proto::{
-    AgentAction, AgentKeyboardAction, AgentPointerAction, KeyCode, MouseButton, ScreenRegion,
+    AgentAction, AgentKeyboardAction, AgentPointerAction, CallerIdentity, CallerKind, KeyCode,
+    MouseButton, OverwritePolicy, PermissionPolicy, ScreenRegion,
 };
 
-use unbezel_runtime::{IpcCommand, call_daemon};
+use unbezel_runtime::{IpcCommand, call_daemon, call_daemon_as};
+
+fn cli_caller(args: &[String]) -> CallerIdentity {
+    let id = parse_flag(args, "--caller-id").unwrap_or_else(|| "cli".to_owned());
+    CallerIdentity {
+        caller_id: id,
+        kind: CallerKind::Cli,
+        label: Some("unbezel-cli".to_owned()),
+    }
+}
 
 pub(crate) fn run_ctl_command(args: &[String]) {
     let sub = args.first().map_or("help", String::as_str);
@@ -17,13 +27,25 @@ pub(crate) fn run_ctl_command(args: &[String]) {
         .expect("build tokio runtime");
 
     let res = match sub {
-        "peers" => rt.block_on(cmd_peers()),
-        "status" => rt.block_on(cmd_status()),
-        "discovered" => rt.block_on(cmd_discovered()),
+        "peers" => rt.block_on(cmd_peers(&args[1..])),
+        "status" => rt.block_on(cmd_status(&args[1..])),
+        "discovered" => rt.block_on(cmd_discovered(&args[1..])),
         "listen" => rt.block_on(cmd_listen(&args[1..])),
         "connect" => rt.block_on(cmd_connect(&args[1..])),
         "disconnect" => rt.block_on(cmd_disconnect(&args[1..])),
         "layout" => rt.block_on(cmd_layout(&args[1..])),
+        "capabilities" => rt.block_on(cmd_capabilities(&args[1..])),
+        "policy" => rt.block_on(cmd_policy(&args[1..])),
+        "callers" => rt.block_on(cmd_callers(&args[1..])),
+        "revoke-caller" => rt.block_on(cmd_revoke_caller(&args[1..])),
+        "restore-caller" => rt.block_on(cmd_restore_caller(&args[1..])),
+        "activity" => rt.block_on(cmd_activity(&args[1..])),
+        "ssh-hosts" => rt.block_on(cmd_ssh_hosts(&args[1..])),
+        "exec" => rt.block_on(cmd_exec(&args[1..])),
+        "push-file" => rt.block_on(cmd_push_file(&args[1..])),
+        "pull-file" => rt.block_on(cmd_pull_file(&args[1..])),
+        "trust-peer" => rt.block_on(cmd_trust_peer(&args[1..])),
+        "revoke-peer" => rt.block_on(cmd_revoke_peer(&args[1..])),
         "state" => rt.block_on(cmd_state(&args[1..])),
         "screenshot" => rt.block_on(cmd_screenshot(&args[1..])),
         "pointer" => rt.block_on(cmd_pointer(&args[1..])),
@@ -46,9 +68,22 @@ pub(crate) fn run_ctl_command(args: &[String]) {
 fn print_ctl_help() {
     println!(
         "Usage: unbezel-cli ctl <subcommand>\n\
-         \x20 peers                                           List local and connected peer devices (JSON)\n\
+         \x20 peers                                           List local, connected QUIC peers & SSH hosts (JSON)\n\
          \x20 status                                          Query full desktop app status & permissions (JSON)\n\
          \x20 discovered                                      List LAN peers discovered via mDNS + UDP beacon\n\
+         \x20 capabilities [--target local|<id>|ssh:<host>]   Inspect granular capabilities & denial reasons\n\
+         \x20 policy [--screenshot true|false] [--input ...] [--clipboard ...] [--file-read ...] [--file-write ...]\n\
+         \x20        [--command-exec true|false] [--allow-root <dir>]\n\
+         \x20 callers                                         List known CLI/MCP callers and revocation state\n\
+         \x20 revoke-caller --id <caller_id>                  Revoke a specific CLI/MCP caller without affecting others\n\
+         \x20 restore-caller --id <caller_id>                 Restore a previously revoked caller\n\
+         \x20 activity [--limit <n>]                          Inspect privacy-safe activity audit records\n\
+         \x20 ssh-hosts                                       List hosts discovered from ~/.ssh/config\n\
+         \x20 exec --target <id|ssh:host> --cmd <shell_cmd> [--cwd <dir>] [--timeout-ms <ms>]\n\
+         \x20 push-file --target <id|ssh:host> --local <src> --remote <dst> [--overwrite]\n\
+         \x20 pull-file --target <id|ssh:host> --remote <src> --local <dst> [--overwrite]\n\
+         \x20 trust-peer --fp <XXXX-XXXX-XXXX> [--id <name>]  Trust a peer fingerprint\n\
+         \x20 revoke-peer --fp <XXXX-XXXX-XXXX>               Revoke trust and disconnect active peer\n\
          \x20 listen [--port <n>]                             Start multi-peer listener in Unbezel desktop app\n\
          \x20 connect --target <ip:port>                      Connect Unbezel desktop app to another peer\n\
          \x20 disconnect --target <device_id>                 Disconnect a specific peer\n\
@@ -64,20 +99,20 @@ fn print_ctl_help() {
     );
 }
 
-async fn cmd_peers() -> Result<(), String> {
-    let val = call_daemon(IpcCommand::Peers, None).await?;
+async fn cmd_peers(args: &[String]) -> Result<(), String> {
+    let val = call_daemon_as(IpcCommand::Peers, cli_caller(args), None).await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
 }
 
-async fn cmd_status() -> Result<(), String> {
-    let val = call_daemon(IpcCommand::Status, None).await?;
+async fn cmd_status(args: &[String]) -> Result<(), String> {
+    let val = call_daemon_as(IpcCommand::Status, cli_caller(args), None).await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
 }
 
-async fn cmd_discovered() -> Result<(), String> {
-    let val = call_daemon(IpcCommand::Discovered, None).await?;
+async fn cmd_discovered(args: &[String]) -> Result<(), String> {
+    let val = call_daemon_as(IpcCommand::Discovered, cli_caller(args), None).await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
 }
@@ -357,6 +392,223 @@ async fn cmd_escape() -> Result<(), String> {
     let val = call_daemon(IpcCommand::Escape, None).await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
+}
+
+async fn cmd_capabilities(args: &[String]) -> Result<(), String> {
+    let target = parse_flag(args, "--target").unwrap_or_else(|| "local".to_owned());
+    let val = call_daemon_as(IpcCommand::Capabilities { target }, cli_caller(args), None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_policy(args: &[String]) -> Result<(), String> {
+    let caller = cli_caller(args);
+    let current = call_daemon_as(
+        IpcCommand::Capabilities {
+            target: "local".to_owned(),
+        },
+        caller.clone(),
+        None,
+    )
+    .await?;
+    let mut policy: PermissionPolicy = current
+        .get("policy")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    if let Some(v) = parse_bool_flag(args, "--screenshot")? {
+        policy.screenshot = v;
+    }
+    if let Some(v) = parse_bool_flag(args, "--input")? {
+        policy.input = v;
+    }
+    if let Some(v) = parse_bool_flag(args, "--clipboard")? {
+        policy.clipboard = v;
+    }
+    if let Some(v) = parse_bool_flag(args, "--file-read")? {
+        policy.file_read = v;
+    }
+    if let Some(v) = parse_bool_flag(args, "--file-write")? {
+        policy.file_write = v;
+    }
+    if let Some(v) = parse_bool_flag(args, "--command-exec")? {
+        policy.command_exec = v;
+    }
+    let mut roots = Vec::new();
+    for i in 0..args.len() {
+        if args[i] == "--allow-root"
+            && let Some(val) = args.get(i + 1)
+        {
+            roots.push(val.clone());
+        }
+    }
+    if !roots.is_empty() {
+        policy.allowed_file_roots = roots;
+    }
+
+    let val = call_daemon_as(IpcCommand::SetPolicy { policy }, caller, None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_callers(args: &[String]) -> Result<(), String> {
+    let val = call_daemon_as(IpcCommand::ListCallers, cli_caller(args), None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_revoke_caller(args: &[String]) -> Result<(), String> {
+    let caller_id = parse_flag(args, "--id")
+        .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
+        .ok_or_else(|| "missing --id <caller_id>".to_owned())?;
+    let val = call_daemon_as(IpcCommand::RevokeCaller { caller_id }, cli_caller(args), None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_restore_caller(args: &[String]) -> Result<(), String> {
+    let caller_id = parse_flag(args, "--id")
+        .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
+        .ok_or_else(|| "missing --id <caller_id>".to_owned())?;
+    let val =
+        call_daemon_as(IpcCommand::RestoreCaller { caller_id }, cli_caller(args), None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_activity(args: &[String]) -> Result<(), String> {
+    let limit = parse_flag(args, "--limit")
+        .map(|s| s.parse::<usize>().map_err(|e| format!("invalid --limit: {e}")))
+        .transpose()?;
+    let val = call_daemon_as(IpcCommand::ActivityLog { limit }, cli_caller(args), None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_ssh_hosts(args: &[String]) -> Result<(), String> {
+    let val = call_daemon_as(IpcCommand::SshHosts, cli_caller(args), None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_exec(args: &[String]) -> Result<(), String> {
+    let target = parse_flag(args, "--target")
+        .ok_or_else(|| "missing --target <device_id|ssh:host|local>".to_owned())?;
+    let command = parse_flag(args, "--cmd")
+        .or_else(|| parse_flag(args, "--command"))
+        .ok_or_else(|| "missing --cmd <command>".to_owned())?;
+    let cwd = parse_flag(args, "--cwd");
+    let timeout_ms = parse_flag(args, "--timeout-ms")
+        .map(|s| s.parse::<u64>().map_err(|e| format!("invalid --timeout-ms: {e}")))
+        .transpose()?;
+    let val = call_daemon_as(
+        IpcCommand::ExecCommand {
+            target,
+            command,
+            args: Vec::new(),
+            cwd,
+            timeout_ms,
+            use_shell: true,
+        },
+        cli_caller(args),
+        None,
+    )
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_push_file(args: &[String]) -> Result<(), String> {
+    let target = parse_flag(args, "--target")
+        .ok_or_else(|| "missing --target <device_id|ssh:host>".to_owned())?;
+    let local_path = parse_flag(args, "--local")
+        .ok_or_else(|| "missing --local <local_file>".to_owned())?;
+    let remote_path = parse_flag(args, "--remote")
+        .ok_or_else(|| "missing --remote <remote_path>".to_owned())?;
+    let overwrite = if args.iter().any(|a| a == "--overwrite") {
+        OverwritePolicy::Overwrite
+    } else {
+        OverwritePolicy::FailIfExists
+    };
+    let val = call_daemon_as(
+        IpcCommand::FilePush {
+            target,
+            local_path,
+            remote_path,
+            overwrite,
+        },
+        cli_caller(args),
+        None,
+    )
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_pull_file(args: &[String]) -> Result<(), String> {
+    let target = parse_flag(args, "--target")
+        .ok_or_else(|| "missing --target <device_id|ssh:host>".to_owned())?;
+    let remote_path = parse_flag(args, "--remote")
+        .ok_or_else(|| "missing --remote <remote_path>".to_owned())?;
+    let local_path = parse_flag(args, "--local")
+        .ok_or_else(|| "missing --local <local_dest>".to_owned())?;
+    let overwrite = if args.iter().any(|a| a == "--overwrite") {
+        OverwritePolicy::Overwrite
+    } else {
+        OverwritePolicy::FailIfExists
+    };
+    let val = call_daemon_as(
+        IpcCommand::FilePull {
+            target,
+            remote_path,
+            local_path,
+            overwrite,
+        },
+        cli_caller(args),
+        None,
+    )
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_trust_peer(args: &[String]) -> Result<(), String> {
+    let fingerprint = parse_flag(args, "--fp")
+        .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
+        .ok_or_else(|| "missing --fp <XXXX-XXXX-XXXX>".to_owned())?;
+    let device_id = parse_flag(args, "--id");
+    let val = call_daemon_as(
+        IpcCommand::TrustPeer {
+            fingerprint,
+            device_id,
+        },
+        cli_caller(args),
+        None,
+    )
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_revoke_peer(args: &[String]) -> Result<(), String> {
+    let fingerprint = parse_flag(args, "--fp")
+        .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
+        .ok_or_else(|| "missing --fp <XXXX-XXXX-XXXX>".to_owned())?;
+    let val = call_daemon_as(IpcCommand::RevokePeer { fingerprint }, cli_caller(args), None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+fn parse_bool_flag(args: &[String], flag: &str) -> Result<Option<bool>, String> {
+    match parse_flag(args, flag) {
+        None => Ok(None),
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(Some(true)),
+            "false" | "0" | "no" | "off" => Ok(Some(false)),
+            other => Err(format!("invalid boolean `{other}` for {flag}")),
+        },
+    }
 }
 
 pub(crate) fn parse_mouse_button(raw: &str) -> Result<MouseButton, String> {

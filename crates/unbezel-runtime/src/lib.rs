@@ -1,26 +1,39 @@
 //! Live M2+M3 Desk Space runtime uniting `unbezel-core`, `unbezel-transport`, and `unbezel-platform`.
 //!
 //! Coordinates bidirectional KVM input, stuck-key safety, lazy clipboard offers/fetches,
-//! and BLAKE3-verified Spatial Shelf file transfers over 3-lane QUIC.
+//! BLAKE3-verified Spatial Shelf & bidirectional file transfers, remote Shell/SSH execution,
+//! fine-grained capability policies, caller revocation, and activity auditing.
 
 #![forbid(unsafe_code)]
 
 pub mod agent_exec;
+pub mod audit;
 pub mod hub;
 pub mod ipc;
 pub mod session;
+pub mod shell;
+pub mod ssh;
 
 pub use agent_exec::execute_agent_action;
+pub use audit::{AuditAndCallerState, CallerRecord};
 pub use hub::{
     DeskHubClient, DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig, HubNotification,
     HubPeerSnapshot,
 };
-pub use unbezel_core::{Alignment, default_alignment_for_edge};
 pub use ipc::{
     AppIpcRequest, ControlEndpointInfo, DaemonControlState, IpcCommand, IpcServerGuard,
-    call_daemon, default_control_path, start_ipc_server,
+    call_daemon, call_daemon_as, default_control_path, start_ipc_server,
 };
 pub use session::{
     LiveControlClient, LivePeerHandle, LivePeerRuntime, PlatformServices, RuntimeCommand,
     RuntimeConfig, RuntimeNotification, split_platform_bundle,
 };
+pub use shell::{
+    build_local_capability_report, commit_staged_file, current_execution_account,
+    execute_local_command, validate_authorized_path,
+};
+pub use ssh::{
+    SshHostEntry, default_ssh_config_path, list_ssh_hosts, parse_ssh_config, run_ssh_command,
+    ssh_pull_file, ssh_push_file, strip_ssh_prefix,
+};
+pub use unbezel_core::{Alignment, default_alignment_for_edge};

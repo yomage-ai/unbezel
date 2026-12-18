@@ -37,7 +37,7 @@ serde_json = "1.0"
 sha2 = "0.10"
 tao = "0.38"
 thiserror = "2.0"
-tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "signal"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "signal", "process"] }
 tray-icon = "0.28"
 wry = "0.58"
 windows-sys = { version = "0.59", features = [

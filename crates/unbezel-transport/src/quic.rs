@@ -14,7 +14,7 @@ use unbezel_proto::{
 use crate::{
     bulk::{
         ReceivedBulkPayload, SentBulkSummary, read_typed_bulk, write_clipboard_bulk,
-        write_screenshot_bulk, write_shelf_file_bulk,
+        write_direct_file_bulk, write_screenshot_bulk, write_shelf_file_bulk,
     },
     error::TransportError,
     framing::{
@@ -300,6 +300,28 @@ impl PeerSession {
         let mut send = self.connection.open_uni().await?;
         let _ = send.set_priority(self.config.bulk_stream_priority);
         write_screenshot_bulk(&mut send, capture).await
+    }
+
+    /// Lane 3 (P1): Streams a file for bidirectional authorized path push or pull with BLAKE3 verification.
+    pub async fn send_direct_file_bulk(
+        &self,
+        request_id: u64,
+        target_path: String,
+        overwrite: bool,
+        is_pull_reply: bool,
+        source_path: &Path,
+    ) -> Result<SentBulkSummary, TransportError> {
+        let mut send = self.connection.open_uni().await?;
+        let _ = send.set_priority(self.config.bulk_stream_priority);
+        write_direct_file_bulk(
+            &mut send,
+            request_id,
+            target_path,
+            overwrite,
+            is_pull_reply,
+            source_path,
+        )
+        .await
     }
 
     /// Lane 3 (M3): Accepts the next incoming typed clipboard or shelf-file bulk stream.

@@ -11,10 +11,11 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Value, json};
 use unbezel_proto::{
-    AgentAction, AgentKeyboardAction, AgentPointerAction, MouseButton, ScreenRegion,
+    AgentAction, AgentKeyboardAction, AgentPointerAction, CallerIdentity, CallerKind, MouseButton,
+    OverwritePolicy, ScreenRegion,
 };
 
-use unbezel_runtime::{IpcCommand, call_daemon};
+use unbezel_runtime::{IpcCommand, call_daemon_as};
 
 use crate::ctl::{parse_key_code, parse_mouse_button};
 
@@ -29,6 +30,11 @@ pub(crate) fn run_mcp_server() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut caller = CallerIdentity {
+        caller_id: "mcp:default".to_owned(),
+        kind: CallerKind::McpClient,
+        label: Some("MCP Client".to_owned()),
+    };
 
     for line_res in stdin.lock().lines() {
         let Ok(line) = line_res else {
@@ -40,7 +46,7 @@ pub(crate) fn run_mcp_server() {
         }
 
         let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => rt.block_on(handle_jsonrpc_message(msg)),
+            Ok(msg) => rt.block_on(handle_jsonrpc_message(msg, &mut caller)),
             Err(e) => Some(jsonrpc_error(
                 &Value::Null,
                 -32700,
@@ -57,25 +63,47 @@ pub(crate) fn run_mcp_server() {
     }
 }
 
-async fn handle_jsonrpc_message(msg: Value) -> Option<Value> {
+async fn handle_jsonrpc_message(msg: Value, caller: &mut CallerIdentity) -> Option<Value> {
     let id = msg.get("id")?.clone();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
     match method {
-        "initialize" => Some(jsonrpc_ok(
-            &id,
-            &json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "unbezel",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
-        )),
+        "initialize" => {
+            if let Some(client_name) = params
+                .get("clientInfo")
+                .and_then(|c| c.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let slug: String = client_name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect();
+                caller.caller_id = format!("mcp:{slug}");
+                caller.label = Some(client_name.to_owned());
+            }
+            Some(jsonrpc_ok(
+                &id,
+                &json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "unbezel",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            ))
+        }
         "ping" => Some(jsonrpc_ok(&id, &json!({}))),
         "tools/list" => Some(jsonrpc_ok(&id, &json!({ "tools": tool_definitions() }))),
         "tools/call" => {
@@ -84,7 +112,7 @@ async fn handle_jsonrpc_message(msg: Value) -> Option<Value> {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match call_tool(name, &args).await {
+            match call_tool(name, &args, caller).await {
                 Ok(content) => Some(jsonrpc_ok(
                     &id,
                     &json!({
@@ -109,28 +137,50 @@ async fn handle_jsonrpc_message(msg: Value) -> Option<Value> {
     }
 }
 
-async fn call_tool(name: &str, args: &Value) -> Result<Vec<Value>, String> {
+async fn call_tool(name: &str, args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
     match name {
         "unbezel_peers" => {
-            let val = call_daemon(IpcCommand::Peers, None).await?;
+            let val = call_daemon_as(IpcCommand::Peers, caller.clone(), None).await?;
             Ok(vec![text_content(&pretty(&val))])
         }
         "unbezel_state" => {
             let target = str_arg(args, "target").unwrap_or("local").to_owned();
-            let val = call_daemon(IpcCommand::State { target }, None).await?;
+            let val = call_daemon_as(IpcCommand::State { target }, caller.clone(), None).await?;
             Ok(vec![text_content(&pretty(&val))])
         }
-        "unbezel_screenshot" => call_screenshot_tool(args).await,
-        "unbezel_pointer" => call_pointer_tool(args).await,
-        "unbezel_keyboard" => call_keyboard_tool(args).await,
-        "unbezel_clipboard" => call_clipboard_tool(args).await,
+        "unbezel_capabilities" => {
+            let target = str_arg(args, "target").unwrap_or("local").to_owned();
+            let val =
+                call_daemon_as(IpcCommand::Capabilities { target }, caller.clone(), None).await?;
+            Ok(vec![text_content(&pretty(&val))])
+        }
+        "unbezel_exec" => call_exec_tool(args, caller).await,
+        "unbezel_file_push" => call_file_push_tool(args, caller).await,
+        "unbezel_file_pull" => call_file_pull_tool(args, caller).await,
+        "unbezel_ssh_hosts" => {
+            let val = call_daemon_as(IpcCommand::SshHosts, caller.clone(), None).await?;
+            Ok(vec![text_content(&pretty(&val))])
+        }
+        "unbezel_activity" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let val =
+                call_daemon_as(IpcCommand::ActivityLog { limit }, caller.clone(), None).await?;
+            Ok(vec![text_content(&pretty(&val))])
+        }
+        "unbezel_screenshot" => call_screenshot_tool(args, caller).await,
+        "unbezel_pointer" => call_pointer_tool(args, caller).await,
+        "unbezel_keyboard" => call_keyboard_tool(args, caller).await,
+        "unbezel_clipboard" => call_clipboard_tool(args, caller).await,
         "unbezel_focus" => {
             let action = str_arg(args, "action").unwrap_or("focus");
             let val = if action.eq_ignore_ascii_case("escape") {
-                call_daemon(IpcCommand::Escape, None).await?
+                call_daemon_as(IpcCommand::Escape, caller.clone(), None).await?
             } else {
                 let target = str_arg(args, "target").unwrap_or("peer").to_owned();
-                call_daemon(IpcCommand::Focus { target }, None).await?
+                call_daemon_as(IpcCommand::Focus { target }, caller.clone(), None).await?
             };
             Ok(vec![text_content(&pretty(&val))])
         }
@@ -138,7 +188,105 @@ async fn call_tool(name: &str, args: &Value) -> Result<Vec<Value>, String> {
     }
 }
 
-async fn call_screenshot_tool(args: &Value) -> Result<Vec<Value>, String> {
+async fn call_exec_tool(args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
+    let target = str_arg(args, "target")
+        .ok_or_else(|| "missing `target` (device_id, 'local', or 'ssh:<host>')".to_owned())?
+        .to_owned();
+    let command = str_arg(args, "command")
+        .ok_or_else(|| "missing `command`".to_owned())?
+        .to_owned();
+    let cwd = str_arg(args, "cwd").map(ToOwned::to_owned);
+    let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+    let use_shell = args
+        .get("use_shell")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let val = call_daemon_as(
+        IpcCommand::ExecCommand {
+            target,
+            command,
+            args: Vec::new(),
+            cwd,
+            timeout_ms,
+            use_shell,
+        },
+        caller.clone(),
+        None,
+    )
+    .await?;
+    Ok(vec![text_content(&pretty(&val))])
+}
+
+async fn call_file_push_tool(args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
+    let target = str_arg(args, "target")
+        .ok_or_else(|| "missing `target` (device_id or 'ssh:<host>')".to_owned())?
+        .to_owned();
+    let local_path = str_arg(args, "local_path")
+        .ok_or_else(|| "missing `local_path`".to_owned())?
+        .to_owned();
+    let remote_path = str_arg(args, "remote_path")
+        .ok_or_else(|| "missing `remote_path`".to_owned())?
+        .to_owned();
+    let overwrite = if args
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        OverwritePolicy::Overwrite
+    } else {
+        OverwritePolicy::FailIfExists
+    };
+    let val = call_daemon_as(
+        IpcCommand::FilePush {
+            target,
+            local_path,
+            remote_path,
+            overwrite,
+        },
+        caller.clone(),
+        None,
+    )
+    .await?;
+    Ok(vec![text_content(&pretty(&val))])
+}
+
+async fn call_file_pull_tool(args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
+    let target = str_arg(args, "target")
+        .ok_or_else(|| "missing `target` (device_id or 'ssh:<host>')".to_owned())?
+        .to_owned();
+    let remote_path = str_arg(args, "remote_path")
+        .ok_or_else(|| "missing `remote_path`".to_owned())?
+        .to_owned();
+    let local_path = str_arg(args, "local_path")
+        .ok_or_else(|| "missing `local_path`".to_owned())?
+        .to_owned();
+    let overwrite = if args
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        OverwritePolicy::Overwrite
+    } else {
+        OverwritePolicy::FailIfExists
+    };
+    let val = call_daemon_as(
+        IpcCommand::FilePull {
+            target,
+            remote_path,
+            local_path,
+            overwrite,
+        },
+        caller.clone(),
+        None,
+    )
+    .await?;
+    Ok(vec![text_content(&pretty(&val))])
+}
+
+async fn call_screenshot_tool(
+    args: &Value,
+    caller: &CallerIdentity,
+) -> Result<Vec<Value>, String> {
     let target = str_arg(args, "target").unwrap_or("peer").to_owned();
     let max_width = args
         .get("max_width")
@@ -148,12 +296,13 @@ async fn call_screenshot_tool(args: &Value) -> Result<Vec<Value>, String> {
     let region = parse_region_arg(args)?;
     let save_path = str_arg(args, "save_path").map(PathBuf::from);
 
-    let mut val = call_daemon(
+    let mut val = call_daemon_as(
         IpcCommand::Screenshot {
             target,
             region,
             max_width,
         },
+        caller.clone(),
         None,
     )
     .await?;
@@ -200,7 +349,7 @@ async fn call_screenshot_tool(args: &Value) -> Result<Vec<Value>, String> {
     ])
 }
 
-async fn call_pointer_tool(args: &Value) -> Result<Vec<Value>, String> {
+async fn call_pointer_tool(args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
     let target = str_arg(args, "target").unwrap_or("peer").to_owned();
     let action = str_arg(args, "action").ok_or_else(|| "missing `action`".to_owned())?;
 
@@ -262,18 +411,19 @@ async fn call_pointer_tool(args: &Value) -> Result<Vec<Value>, String> {
         other => return Err(format!("unknown pointer action `{other}`")),
     };
 
-    let val = call_daemon(
+    let val = call_daemon_as(
         IpcCommand::Action {
             target,
             action: AgentAction::Pointer(ptr_action),
         },
+        caller.clone(),
         None,
     )
     .await?;
     Ok(vec![text_content(&pretty(&val))])
 }
 
-async fn call_keyboard_tool(args: &Value) -> Result<Vec<Value>, String> {
+async fn call_keyboard_tool(args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
     let target = str_arg(args, "target").unwrap_or("peer").to_owned();
     let action = str_arg(args, "action").ok_or_else(|| "missing `action`".to_owned())?;
 
@@ -309,18 +459,22 @@ async fn call_keyboard_tool(args: &Value) -> Result<Vec<Value>, String> {
         other => return Err(format!("unknown keyboard action `{other}`")),
     };
 
-    let val = call_daemon(
+    let val = call_daemon_as(
         IpcCommand::Action {
             target,
             action: AgentAction::Keyboard(kb_action),
         },
+        caller.clone(),
         None,
     )
     .await?;
     Ok(vec![text_content(&pretty(&val))])
 }
 
-async fn call_clipboard_tool(args: &Value) -> Result<Vec<Value>, String> {
+async fn call_clipboard_tool(
+    args: &Value,
+    caller: &CallerIdentity,
+) -> Result<Vec<Value>, String> {
     let target = str_arg(args, "target").unwrap_or("peer").to_owned();
     let action = str_arg(args, "action").ok_or_else(|| "missing `action`".to_owned())?;
     let mime_type = str_arg(args, "mime_type")
@@ -329,11 +483,12 @@ async fn call_clipboard_tool(args: &Value) -> Result<Vec<Value>, String> {
 
     let val = match action.to_ascii_lowercase().as_str() {
         "read" => {
-            call_daemon(
+            call_daemon_as(
                 IpcCommand::Action {
                     target,
                     action: AgentAction::ClipboardRead { mime_type },
                 },
+                caller.clone(),
                 None,
             )
             .await?
@@ -342,7 +497,7 @@ async fn call_clipboard_tool(args: &Value) -> Result<Vec<Value>, String> {
             let text = str_arg(args, "text")
                 .ok_or_else(|| "missing `text` for clipboard write".to_owned())?
                 .to_owned();
-            call_daemon(
+            call_daemon_as(
                 IpcCommand::Action {
                     target,
                     action: AgentAction::ClipboardWrite {
@@ -350,11 +505,12 @@ async fn call_clipboard_tool(args: &Value) -> Result<Vec<Value>, String> {
                         bytes: text.into_bytes(),
                     },
                 },
+                caller.clone(),
                 None,
             )
             .await?
         }
-        "paste" => call_daemon(IpcCommand::PasteClipboard { mime_type }, None).await?,
+        "paste" => call_daemon_as(IpcCommand::PasteClipboard { mime_type }, caller.clone(), None).await?,
         other => return Err(format!("unknown clipboard action `{other}`")),
     };
     Ok(vec![text_content(&pretty(&val))])
@@ -490,6 +646,77 @@ fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "unbezel_capabilities",
+            "description": "Query effective capabilities, OS privacy permissions, trust status, and typed denial reasons for a local, QUIC peer, or SSH host.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Device target: 'local', device ID, or 'ssh:<host>'." }
+                }
+            }
+        }),
+        json!({
+            "name": "unbezel_exec",
+            "description": "Execute a single command on a paired peer (native QUIC shell when enabled) or configured SSH host (`ssh:<alias>`), returning separated stdout, stderr, exit_code, execution_account, and outcome without auto-retrying.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Target device ID, 'local', or 'ssh:<host>'." },
+                    "command": { "type": "string", "description": "Command line to execute." },
+                    "cwd": { "type": "string", "description": "Optional working directory on the target." },
+                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (default 30000)." },
+                    "use_shell": { "type": "boolean", "description": "Execute via OS shell (default true)." }
+                },
+                "required": ["target", "command"]
+            }
+        }),
+        json!({
+            "name": "unbezel_file_push",
+            "description": "Push a local file to an authorized path on a paired QUIC peer (Lane-3 BLAKE3 verified) or SSH host.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Target device ID or 'ssh:<host>'." },
+                    "local_path": { "type": "string", "description": "Path to the local source file." },
+                    "remote_path": { "type": "string", "description": "Destination path inside an authorized directory on the target." },
+                    "overwrite": { "type": "boolean", "description": "Whether to overwrite an existing destination file (default false)." }
+                },
+                "required": ["target", "local_path", "remote_path"]
+            }
+        }),
+        json!({
+            "name": "unbezel_file_pull",
+            "description": "Pull a file from an authorized path on a paired QUIC peer (Lane-3 BLAKE3 verified) or SSH host to a local destination.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Target device ID or 'ssh:<host>'." },
+                    "remote_path": { "type": "string", "description": "Source file path inside an authorized directory on the target." },
+                    "local_path": { "type": "string", "description": "Local destination path." },
+                    "overwrite": { "type": "boolean", "description": "Whether to overwrite an existing local file (default false)." }
+                },
+                "required": ["target", "remote_path", "local_path"]
+            }
+        }),
+        json!({
+            "name": "unbezel_ssh_hosts",
+            "description": "List concrete SSH host aliases discovered from the local user's ~/.ssh/config.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "unbezel_activity",
+            "description": "Inspect recent privacy-safe activity audit records (caller, target, operation, account, transport, outcome).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "Maximum records to return (default 100)." }
+                }
+            }
+        }),
     ]
 }
 
@@ -538,33 +765,48 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_initialize_and_tools_list_conform_to_jsonrpc() {
-        let init = handle_jsonrpc_message(json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {}
-        }))
+        let mut caller = CallerIdentity {
+            caller_id: "mcp:default".to_owned(),
+            kind: CallerKind::McpClient,
+            label: None,
+        };
+        let init = handle_jsonrpc_message(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "clientInfo": { "name": "T3 Code" } }
+            }),
+            &mut caller,
+        )
         .await
         .expect("init response");
         assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
         assert_eq!(init["result"]["serverInfo"]["name"], "unbezel");
+        assert_eq!(caller.caller_id, "mcp:t3-code");
 
-        let notif = handle_jsonrpc_message(json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        }))
+        let notif = handle_jsonrpc_message(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
+            &mut caller,
+        )
         .await;
         assert!(notif.is_none());
 
-        let list = handle_jsonrpc_message(json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {}
-        }))
+        let list = handle_jsonrpc_message(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }),
+            &mut caller,
+        )
         .await
         .expect("tools list");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 13);
     }
 }

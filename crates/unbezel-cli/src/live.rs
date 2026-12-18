@@ -8,7 +8,7 @@ use std::{
 use tokio::time::timeout;
 use unbezel_platform::{MockPlatform, query_primary_display, start_native_platform};
 use unbezel_proto::{
-    DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, Edge, Platform,
+    DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, Edge, PermissionPolicy, Platform,
 };
 use unbezel_runtime::{
     DaemonControlState, LivePeerRuntime, RuntimeConfig, RuntimeNotification, default_control_path,
@@ -16,6 +16,7 @@ use unbezel_runtime::{
 };
 use unbezel_transport::{
     DiscoveryEvent, DiscoveryService, NodeIdentity, PeerSession, QuicConfig, QuicNode, TrustStore,
+    default_identity_path,
 };
 
 pub(crate) fn run_live_command(args: &[String]) {
@@ -42,6 +43,9 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let allow_agent = has_flag(args, "--allow-agent");
+    let allow_command_exec = has_flag(args, "--allow-command-exec");
+    let allow_file_write = has_flag(args, "--allow-file-write");
+    let allowed_file_root = parse_flag(args, "--allow-file-root");
     let headless = has_flag(args, "--headless");
     let once = has_flag(args, "--once");
     let inbox = parse_flag(args, "--inbox").map_or_else(
@@ -69,8 +73,16 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
         display,
         DeviceCapabilities::desktop_full(),
     );
-    let identity = NodeIdentity::generate(&id).map_err(|e| e.to_string())?;
+    let identity = NodeIdentity::load_or_create(&default_identity_path(), &id)
+        .or_else(|_| NodeIdentity::generate(&id))
+        .map_err(|e| e.to_string())?;
     let fp = identity.fingerprint();
+    let mut perm_policy = PermissionPolicy::from_allow_agent(allow_agent);
+    perm_policy.command_exec = allow_command_exec;
+    perm_policy.file_write = allow_file_write;
+    if let Some(root) = allowed_file_root {
+        perm_policy.allowed_file_roots.push(root);
+    }
     let node = QuicNode::bind(
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
         local_device.clone(),
@@ -82,9 +94,12 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
 
     let daemon_state = Arc::new(DaemonControlState::new(
         local_device.clone(),
-        allow_agent,
+        allow_agent || allow_command_exec || allow_file_write,
         Some(services.clone()),
     ));
+    *daemon_state.local_fingerprint.write().await = fp.short_code();
+    *daemon_state.permission_policy.write().await = perm_policy.clone();
+    *daemon_state.inbox_dir.write().await = inbox.clone();
     let ipc_guard = start_ipc_server(Arc::clone(&daemon_state), ctl_port, default_control_path())
         .await?;
 
@@ -132,7 +147,9 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
         );
 
         let mut runtime_cfg = RuntimeConfig::new(side, inbox.clone());
-        runtime_cfg.allow_agent = allow_agent;
+        runtime_cfg.allow_agent = allow_agent || allow_command_exec || allow_file_write;
+        runtime_cfg.permission_policy = daemon_state.permission_policy.read().await.clone();
+        runtime_cfg.local_fingerprint = fp.short_code();
 
         let mut handle = LivePeerRuntime::spawn_reusable(
             local_device.clone(),

@@ -198,7 +198,13 @@ fn init_inner(
         display,
         caps,
     );
-    let identity = NodeIdentity::generate(clean_id).map_err(|e| e.to_string())?;
+    let id_path = inbox
+        .parent()
+        .unwrap_or(&inbox)
+        .join("unbezel-identity.json");
+    let identity = NodeIdentity::load_or_create(&id_path, clean_id)
+        .or_else(|_| NodeIdentity::generate(clean_id))
+        .map_err(|e| e.to_string())?;
     let fingerprint = identity.fingerprint().to_string();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -302,6 +308,7 @@ fn start_listen_inner(
     eng.allow_agent.store(allow_agent, Ordering::Relaxed);
     let allow_flag = Arc::clone(&eng.allow_agent);
     let addr_copy = listen_addr.clone();
+    let fp_for_task = fp.clone();
 
     let join = eng.rt.spawn(async move {
         let mut rx = plat_rx;
@@ -342,6 +349,9 @@ fn start_listen_inner(
 
             let mut cfg = RuntimeConfig::new(side, inbox_dir.clone());
             cfg.allow_agent = allow_flag.load(Ordering::Relaxed);
+            cfg.permission_policy =
+                unbezel_proto::PermissionPolicy::from_allow_agent(cfg.allow_agent);
+            cfg.local_fingerprint.clone_from(&fp_for_task);
             cfg.engine_config.heartbeat_timeout_ms = 4_000;
             let mut handle = match LivePeerRuntime::spawn_reusable(
                 local_device.clone(),
@@ -437,6 +447,7 @@ fn connect_inner(
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let local_device = eng.local_device.clone();
     let identity = eng.identity.clone();
+    let fp_for_task = eng.fingerprint.clone();
     let inbox_dir = eng.inbox_dir.clone();
     let services = eng.services.clone();
     let bridge = Arc::clone(&eng.bridge);
@@ -515,6 +526,9 @@ fn connect_inner(
 
             let mut cfg = RuntimeConfig::new(side, inbox_dir.clone());
             cfg.allow_agent = allow_flag.load(Ordering::Relaxed);
+            cfg.permission_policy =
+                unbezel_proto::PermissionPolicy::from_allow_agent(cfg.allow_agent);
+            cfg.local_fingerprint.clone_from(&fp_for_task);
             cfg.engine_config.heartbeat_timeout_ms = 4_000;
             let mut handle = match LivePeerRuntime::spawn_reusable(
                 local_device.clone(),

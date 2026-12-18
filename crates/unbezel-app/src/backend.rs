@@ -24,18 +24,20 @@ use unbezel_platform::{
     request_os_permission, start_native_platform,
 };
 use unbezel_proto::{
-    AgentAction, AgentKeyboardAction, AgentPointerAction, DeviceCapabilities, DeviceId, DeviceInfo,
-    DeviceRole, Edge, ImageFormat, MouseButton, PayloadId, PayloadKind, Platform,
+    AgentAction, AgentKeyboardAction, AgentPointerAction, CallerIdentity, CallerKind,
+    CommandOutcome, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, Edge, ImageFormat,
+    MouseButton, PayloadId, PayloadKind, PermissionPolicy, Platform, RemoteCommandRequest,
     ScreenCaptureRequest,
 };
 use unbezel_runtime::{
     AppIpcRequest, DaemonControlState, DeskHubClient, DeskHubRuntime, HubCommand, HubConfig,
     HubNotification, HubPeerSnapshot, IpcCommand, IpcServerGuard, default_alignment_for_edge,
-    default_control_path, execute_agent_action, split_platform_bundle, start_ipc_server,
+    default_control_path, execute_agent_action, list_ssh_hosts, run_ssh_command,
+    split_platform_bundle, start_ipc_server, strip_ssh_prefix,
 };
 use unbezel_transport::{
     DiscoveredPeer, DiscoveryEvent, DiscoveryService, NodeIdentity, PeerSession, QuicConfig,
-    QuicNode, TrustStore, run_network_doctor,
+    QuicNode, TrustMode, TrustStore, default_identity_path, run_network_doctor,
 };
 
 use crate::config::AppConfig;
@@ -134,6 +136,23 @@ pub(crate) enum UiCommand {
     },
     RevokeTrustedPeer {
         fingerprint: String,
+    },
+    SetPermissionPolicy {
+        policy: PermissionPolicy,
+    },
+    SetRequireTrustedPairing {
+        require: bool,
+    },
+    RevokeCaller {
+        caller_id: String,
+    },
+    RestoreCaller {
+        caller_id: String,
+    },
+    ExecRemoteCommand {
+        target: String,
+        command: String,
+        cwd: Option<String>,
     },
     StopSession,
     FocusLocal,
@@ -324,6 +343,7 @@ struct BackendState {
     config: AppConfig,
     local_device: DeviceInfo,
     identity: NodeIdentity,
+    trust_store: TrustStore,
     fingerprint: String,
     peer_side: Edge,
     allow_agent: bool,
@@ -397,8 +417,11 @@ async fn run_backend(
         display,
         DeviceCapabilities::desktop_full(),
     );
-    let identity = NodeIdentity::generate(&default_id).expect("generate node identity");
+    let identity = NodeIdentity::load_or_create(&default_identity_path(), &default_id)
+        .or_else(|_| NodeIdentity::generate(&default_id))
+        .expect("load or generate node identity");
     let fingerprint = identity.fingerprint().to_string();
+    let trust_store = build_trust_store_from_config(&config);
     let inbox_dir = std::env::temp_dir().join("unbezel-shelf-inbox");
     let _ = std::fs::create_dir_all(&inbox_dir);
     let cli_path = detect_cli_executable_path();
@@ -408,6 +431,18 @@ async fn run_backend(
         config.allow_agent,
         None,
     ));
+    *daemon_state.local_fingerprint.write().await = fingerprint.clone();
+    *daemon_state.inbox_dir.write().await = inbox_dir.clone();
+    let mut effective_policy = config.permission_policy.clone();
+    if config.allow_agent {
+        effective_policy.screenshot = true;
+        effective_policy.input = true;
+        effective_policy.file_read = true;
+    }
+    *daemon_state.permission_policy.write().await = effective_policy;
+    daemon_state
+        .audit
+        .load_revoked_callers(config.revoked_callers.iter().cloned());
 
     let (app_ipc_tx, mut app_ipc_rx) = mpsc::unbounded_channel::<AppIpcRequest>();
     *daemon_state.app_ipc.write().await = Some(app_ipc_tx);
@@ -431,6 +466,7 @@ async fn run_backend(
         config,
         local_device,
         identity,
+        trust_store,
         fingerprint,
         peer_side,
         allow_agent,
@@ -544,6 +580,14 @@ impl BackendState {
                     *self.daemon_state.services.write().await = Some(services.clone());
                     let mut cfg = HubConfig::new(self.peer_side, self.inbox_dir.clone());
                     cfg.allow_agent = self.allow_agent;
+                    let mut pol = self.config.permission_policy.clone();
+                    if self.allow_agent {
+                        pol.screenshot = true;
+                        pol.input = true;
+                        pol.file_read = true;
+                    }
+                    cfg.permission_policy = pol;
+                    cfg.local_fingerprint.clone_from(&self.fingerprint);
                     cfg.engine_config.resistance.dwell_ms = self.edge_dwell_ms;
                     match DeskHubRuntime::spawn(self.local_device.clone(), services, rx, cfg) {
                         Ok(mut handle) => {
@@ -796,6 +840,12 @@ impl BackendState {
             "connected_rtt_ms": first_peer.map(|p| p.rtt_ms),
             "peer_fingerprints": self.peer_fingerprints,
             "trusted_fingerprints": self.config.trusted_fingerprints,
+            "revoked_fingerprints": self.config.revoked_fingerprints,
+            "require_trusted_pairing": self.config.require_trusted_pairing,
+            "permission_policy": self.config.permission_policy,
+            "ssh_hosts": list_ssh_hosts(),
+            "callers": self.daemon_state.audit.list_callers(),
+            "activity_records": self.daemon_state.audit.recent_activity(40),
             "pending_inbound": pending_inbound,
             "active_focus": self.active_focus,
             "focus_reason": self.focus_reason,
@@ -1025,8 +1075,13 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             if let Some(allow) = allow_agent {
                 st.allow_agent = allow;
                 st.config.allow_agent = allow;
+                st.config.permission_policy.screenshot = allow;
+                st.config.permission_policy.input = allow;
+                st.config.permission_policy.file_read = allow;
                 config_dirty = true;
                 st.daemon_state.allow_agent.store(allow, Ordering::Relaxed);
+                *st.daemon_state.permission_policy.write().await =
+                    st.config.permission_policy.clone();
                 if let Some(ref hub) = st.hub_client {
                     let _ = hub.send(HubCommand::SetAllowAgent { allow });
                 }
@@ -1179,6 +1234,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 session_gen,
                 local_dev,
                 identity,
+                st.trust_store.clone(),
                 bind_port,
                 stop_rx,
                 tx,
@@ -1220,6 +1276,10 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     st.config
                         .trusted_fingerprints
                         .insert(pending.fingerprint.clone(), pending.device_id.clone());
+                    st.config
+                        .revoked_fingerprints
+                        .retain(|f| !f.eq_ignore_ascii_case(&pending.fingerprint));
+                    st.trust_store.trust_code(&pending.fingerprint);
                     let saved = st.persist_config();
                     if saved {
                         st.push_log(
@@ -1271,27 +1331,211 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             fingerprint,
             device_id,
         } => {
-            if !fingerprint.trim().is_empty() {
+            let clean_fp = fingerprint.trim().to_ascii_uppercase();
+            if !clean_fp.is_empty() {
                 st.config
                     .trusted_fingerprints
-                    .insert(fingerprint.trim().to_owned(), device_id.clone());
+                    .insert(clean_fp.clone(), device_id.clone());
+                st.config
+                    .revoked_fingerprints
+                    .retain(|f| !f.eq_ignore_ascii_case(&clean_fp));
+                st.trust_store.trust_code(&clean_fp);
                 let saved = st.persist_config();
-                st.push_log("ok", &format!("已信任设备 `{device_id}`（配对码 {fingerprint}）"));
+                st.push_log("ok", &format!("已信任设备 `{device_id}`（配对码 {clean_fp}）"));
                 if saved {
-                    st.push_toast("ok", "已记住信任设备", &format!("{device_id}（{fingerprint}）"), None);
+                    st.push_toast("ok", "已记住信任设备", &format!("{device_id}（{clean_fp}）"), None);
                 }
                 st.push_state();
             }
         }
         UiCommand::RevokeTrustedPeer { fingerprint } => {
-            if let Some(name) = st.config.trusted_fingerprints.remove(fingerprint.trim()) {
+            let clean_fp = fingerprint.trim().to_ascii_uppercase();
+            if !clean_fp.is_empty() {
+                let removed_name = st
+                    .config
+                    .trusted_fingerprints
+                    .remove(&clean_fp)
+                    .or_else(|| st.config.trusted_fingerprints.remove(fingerprint.trim()));
+                if !st
+                    .config
+                    .revoked_fingerprints
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(&clean_fp))
+                {
+                    st.config.revoked_fingerprints.push(clean_fp.clone());
+                }
+                st.trust_store.revoke_code(&clean_fp);
+
+                // Disconnect any active peer currently using this revoked fingerprint.
+                let victims: Vec<String> = st
+                    .peer_fingerprints
+                    .iter()
+                    .filter(|(_, fp)| fp.eq_ignore_ascii_case(&clean_fp))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if let Some(ref hub) = st.hub_client {
+                    for dev_id in &victims {
+                        let _ = hub.send(HubCommand::RemovePeer {
+                            device_id: DeviceId::new(dev_id.as_str()),
+                        });
+                    }
+                }
                 let saved = st.persist_config();
-                st.push_log("info", &format!("已撤销对 `{name}`（{fingerprint}）的信任记录"));
+                let label = removed_name
+                    .or_else(|| victims.first().cloned())
+                    .unwrap_or_else(|| clean_fp.clone());
+                st.push_log(
+                    "warn",
+                    &format!("已撤销对 `{label}`（{clean_fp}）的信任并断开旧授权连接"),
+                );
                 if saved {
-                    st.push_toast("info", "已移除信任记录", &format!("{name} 下次接入时需重新核对。"), None);
+                    st.push_toast(
+                        "info",
+                        "已撤销设备信任",
+                        &format!("{label} 已断开，重新信任前无法再次接入。"),
+                        None,
+                    );
                 }
                 st.push_state();
             }
+        }
+        UiCommand::SetPermissionPolicy { policy } => {
+            let any_agent = policy.screenshot
+                || policy.input
+                || policy.file_read
+                || policy.file_write
+                || policy.command_exec;
+            st.allow_agent = any_agent;
+            st.config.allow_agent = any_agent;
+            st.config.permission_policy = policy.clone();
+            st.daemon_state.allow_agent.store(any_agent, Ordering::Relaxed);
+            *st.daemon_state.permission_policy.write().await = policy.clone();
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::SetPermissionPolicy { policy });
+            }
+            let _ = st.persist_config();
+            st.push_log("info", "已更新分项能力授权策略");
+            st.push_state();
+        }
+        UiCommand::SetRequireTrustedPairing { require } => {
+            st.config.require_trusted_pairing = require;
+            st.trust_store.set_mode(if require {
+                TrustMode::PinnedOnly
+            } else {
+                TrustMode::AllowPairingTofu
+            });
+            let _ = st.persist_config();
+            st.push_log(
+                "info",
+                if require {
+                    "已开启严格已配对模式（未信任设备在 TLS 握手层直接拦截）"
+                } else {
+                    "已切换为标准配对模式（未知设备接入需顶部横幅人工核对）"
+                },
+            );
+            st.push_state();
+        }
+        UiCommand::RevokeCaller { caller_id } => {
+            st.daemon_state.audit.revoke_caller(&caller_id);
+            st.config.revoked_callers = st.daemon_state.audit.revoked_caller_ids();
+            let _ = st.persist_config();
+            st.push_log("warn", &format!("已撤销调用端 `{caller_id}` 的自动化授权"));
+            st.push_state();
+        }
+        UiCommand::RestoreCaller { caller_id } => {
+            st.daemon_state.audit.restore_caller(&caller_id);
+            st.config.revoked_callers = st.daemon_state.audit.revoked_caller_ids();
+            let _ = st.persist_config();
+            st.push_log("ok", &format!("已恢复调用端 `{caller_id}` 的自动化授权"));
+            st.push_state();
+        }
+        UiCommand::ExecRemoteCommand {
+            target,
+            command,
+            cwd,
+        } => {
+            let trimmed_cmd = command.trim().to_owned();
+            if trimmed_cmd.is_empty() {
+                return;
+            }
+            let proxy = st.proxy.clone();
+            let hub_opt = st.hub_client.clone();
+            let daemon_state = Arc::clone(&st.daemon_state);
+            let target_trimmed = target.trim().to_owned();
+            let caller = CallerIdentity {
+                caller_id: "ui:desktop".to_owned(),
+                kind: CallerKind::HumanUi,
+                label: Some("Unbezel Desktop".to_owned()),
+            };
+            tokio::spawn(async move {
+                let res = if let Some(ssh_host) = strip_ssh_prefix(&target_trimmed) {
+                    Ok(run_ssh_command(0, ssh_host, &trimmed_cmd, cwd.as_deref(), 30_000, None).await)
+                } else if let Some(hub) = hub_opt {
+                    hub.exec_remote_command(
+                        DeviceId::new(target_trimmed.as_str()),
+                        RemoteCommandRequest {
+                            request_id: 0,
+                            command: trimmed_cmd,
+                            args: Vec::new(),
+                            cwd,
+                            timeout_ms: 30_000,
+                            use_shell: true,
+                        },
+                    )
+                    .await
+                } else {
+                    Err("当前未连接目标设备".to_owned())
+                };
+                match res {
+                    Ok(out) => {
+                        daemon_state.audit.record_activity(
+                            &caller,
+                            &out.target_device,
+                            "exec_command",
+                            Some(out.execution_account.clone()),
+                            &out.transport,
+                            out.outcome == CommandOutcome::Completed && out.exit_code == Some(0),
+                            out.denial_reason,
+                            format!(
+                                "outcome={:?} exit_code={:?} duration_ms={}",
+                                out.outcome, out.exit_code, out.duration_ms
+                            ),
+                        );
+                        if let Ok(val) = serde_json::to_value(&out) {
+                            let msg = json!({ "type": "command_result", "data": val }).to_string();
+                            let _ = proxy.send_event(UiPushEvent::Json(msg));
+                        }
+                    }
+                    Err(e) => {
+                        daemon_state.audit.record_activity(
+                            &caller,
+                            &target_trimmed,
+                            "exec_command",
+                            None,
+                            "quic",
+                            false,
+                            None,
+                            "dispatch failed",
+                        );
+                        let msg = json!({
+                            "type": "command_result",
+                            "data": {
+                                "target_device": target_trimmed,
+                                "transport": "quic",
+                                "execution_account": "-",
+                                "outcome": "failed_to_start",
+                                "exit_code": null,
+                                "stdout": "",
+                                "stderr": "",
+                                "duration_ms": 0,
+                                "error": e,
+                            }
+                        })
+                        .to_string();
+                        let _ = proxy.send_event(UiPushEvent::Json(msg));
+                    }
+                }
+            });
         }
         UiCommand::StopSession => {
             st.stop_listener().await;
@@ -1761,6 +2005,7 @@ async fn spawn_outbound_connect(
 
     let local_dev = st.local_device.clone();
     let identity = st.identity.clone();
+    let trust_store = st.trust_store.clone();
     let tx = st.internal_tx.clone();
     let session_gen = st.session_gen;
 
@@ -1773,7 +2018,7 @@ async fn spawn_outbound_connect(
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             local_dev,
             identity,
-            TrustStore::allow_pairing_tofu(),
+            trust_store,
             QuicConfig::default(),
         ) {
             Ok(n) => n,
@@ -1963,6 +2208,47 @@ async fn handle_app_ipc_request(st: &mut BackendState, req: AppIpcRequest) {
                 ));
             }
         }
+        IpcCommand::SetPolicy { policy } => {
+            handle_ui_command(st, UiCommand::SetPermissionPolicy { policy }).await;
+            let _ = req.reply.send(Ok(json!({ "ok": true })));
+        }
+        IpcCommand::RevokeCaller { caller_id } => {
+            handle_ui_command(st, UiCommand::RevokeCaller { caller_id }).await;
+            let _ = req.reply.send(Ok(json!({ "ok": true })));
+        }
+        IpcCommand::RestoreCaller { caller_id } => {
+            handle_ui_command(st, UiCommand::RestoreCaller { caller_id }).await;
+            let _ = req.reply.send(Ok(json!({ "ok": true })));
+        }
+        IpcCommand::TrustPeer {
+            fingerprint,
+            device_id,
+        } => {
+            let label = device_id.unwrap_or_else(|| fingerprint.clone());
+            handle_ui_command(
+                st,
+                UiCommand::TrustPeer {
+                    fingerprint: fingerprint.clone(),
+                    device_id: label,
+                },
+            )
+            .await;
+            let _ = req
+                .reply
+                .send(Ok(json!({ "ok": true, "trusted": fingerprint })));
+        }
+        IpcCommand::RevokePeer { fingerprint } => {
+            handle_ui_command(
+                st,
+                UiCommand::RevokeTrustedPeer {
+                    fingerprint: fingerprint.clone(),
+                },
+            )
+            .await;
+            let _ = req
+                .reply
+                .send(Ok(json!({ "ok": true, "revoked": fingerprint })));
+        }
         _ => {
             let _ = req
                 .reply
@@ -2044,7 +2330,17 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             let fp = session.remote_fingerprint().short_code();
             let remote_addr = session.remote_addr().to_string();
 
-            if st.config.trusted_fingerprints.contains_key(&fp) {
+            let is_trusted_fp = st.config.trusted_fingerprints.contains_key(&fp);
+            let prior_fp_for_same_id = st
+                .config
+                .trusted_fingerprints
+                .iter()
+                .find(|(known_fp, known_id)| {
+                    *known_id == &peer_id && !known_fp.eq_ignore_ascii_case(&fp)
+                })
+                .map(|(known_fp, _)| known_fp.clone());
+
+            if is_trusted_fp {
                 st.activate_peer_session(session);
                 st.push_state();
             } else {
@@ -2065,16 +2361,31 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     session,
                 });
                 let _ = st.proxy.send_event(UiPushEvent::AttentionPendingInbound);
-                st.push_log(
-                    "warn",
-                    &format!("收到未知设备「{peer_id}」（配对码 {fp}）的接入请求，等待人工确认"),
-                );
-                st.push_toast(
-                    "warn",
-                    &format!("新设备「{peer_id}」请求接入"),
-                    &format!("配对码 {fp} · 尚未激活会话，请在顶部横幅核对后点击允许。"),
-                    Some("desk"),
-                );
+                if let Some(old_fp) = prior_fp_for_same_id {
+                    st.push_log(
+                        "error",
+                        &format!(
+                            "警告：同名设备「{peer_id}」身份指纹发生变化（旧={old_fp} -> 新={fp}），已拦截自动信任，需人工重新核对"
+                        ),
+                    );
+                    st.push_toast(
+                        "error",
+                        &format!("同名设备「{peer_id}」指纹已变化"),
+                        &format!("旧指纹 {old_fp}，新指纹 {fp}。已拒绝沿用历史授权，请确认后决定是否允许。"),
+                        Some("desk"),
+                    );
+                } else {
+                    st.push_log(
+                        "warn",
+                        &format!("收到未知设备「{peer_id}」（配对码 {fp}）的接入请求，等待人工确认"),
+                    );
+                    st.push_toast(
+                        "warn",
+                        &format!("新设备「{peer_id}」请求接入"),
+                        &format!("配对码 {fp} · 尚未激活会话，请在顶部横幅核对后点击允许。"),
+                        Some("desk"),
+                    );
+                }
                 st.push_state();
             }
         }
@@ -2117,7 +2428,11 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             if remember_trust && expected_fingerprint.is_some() {
                 st.config
                     .trusted_fingerprints
-                    .insert(actual_fp, peer_id.clone());
+                    .insert(actual_fp.clone(), peer_id.clone());
+                st.config
+                    .revoked_fingerprints
+                    .retain(|f| !f.eq_ignore_ascii_case(&actual_fp));
+                st.trust_store.trust_code(&actual_fp);
                 let _ = st.persist_config();
             }
 
@@ -2403,10 +2718,27 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
     }
 }
 
+fn build_trust_store_from_config(config: &AppConfig) -> TrustStore {
+    let mode = if config.require_trusted_pairing {
+        TrustMode::PinnedOnly
+    } else {
+        TrustMode::AllowPairingTofu
+    };
+    let store = TrustStore::new(mode);
+    for fp in config.trusted_fingerprints.keys() {
+        store.trust_code(fp);
+    }
+    for fp in &config.revoked_fingerprints {
+        store.revoke_code(fp);
+    }
+    store
+}
+
 async fn run_multi_peer_listener(
     session_gen: u64,
     local_device: DeviceInfo,
     identity: NodeIdentity,
+    trust_store: TrustStore,
     port: u16,
     mut stop_rx: watch::Receiver<bool>,
     tx: mpsc::UnboundedSender<InternalEvent>,
@@ -2415,7 +2747,7 @@ async fn run_multi_peer_listener(
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
         local_device,
         identity,
-        TrustStore::allow_pairing_tofu(),
+        trust_store,
         QuicConfig::default(),
     ) {
         Ok(n) => n,

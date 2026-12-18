@@ -5,6 +5,10 @@ use crate::{
         AgentAction, AgentActionResponse, AgentStateSnapshot, ScreenCaptureRequest,
     },
     device::{DeviceId, DeviceInfo},
+    ops::{
+        DeviceCapabilityReport, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
+        RemoteCommandRequest, RemoteCommandResult,
+    },
     payload::{PayloadId, PayloadOffer, ShelfItem},
     stream::StreamRoute,
 };
@@ -232,4 +236,33 @@ pub enum ControlMessage {
         request_id: u64,
         snapshot: Box<AgentStateSnapshot>,
     },
+    /// P0: Query remote peer's effective capabilities, OS permissions, and policy.
+    CapabilitiesRequest {
+        request_id: u64,
+    },
+    /// P0: Capability report reply.
+    CapabilitiesResponse {
+        request_id: u64,
+        report: Box<DeviceCapabilityReport>,
+    },
+    /// P1: Execute a single remote command over native QUIC shell (requires explicit opt-in).
+    RemoteCommandExec(Box<RemoteCommandRequest>),
+    /// P1: Cancel an in-flight remote command by `request_id`.
+    RemoteCommandCancel {
+        request_id: u64,
+    },
+    /// P1: Streaming stdout/stderr chunk for an active remote command.
+    RemoteCommandOutput {
+        request_id: u64,
+        is_stderr: bool,
+        chunk: Vec<u8>,
+    },
+    /// P1: Final command completion/denial/timeout/cancel reply.
+    RemoteCommandDone(Box<RemoteCommandResult>),
+    /// P1: Pre-flight authorization check before pushing a file over Lane-3 Bulk.
+    FileWritePrepare(Box<FileWritePrepareRequest>),
+    /// P1: Request remote peer to stream an authorized file over Lane-3 Bulk.
+    FileReadReq(Box<FileReadRequest>),
+    /// P1: Reply to `FileWritePrepare`, completed `DirectFile` push, or denied `FileReadReq`.
+    FileOpResp(Box<FileOpResponse>),
 }

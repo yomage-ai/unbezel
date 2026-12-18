@@ -922,6 +922,24 @@ details summary::-webkit-details-marker { display: none; }
           </div>
         </div>
 
+        <!-- P1: Remote Command Execution (Native QUIC Shell + Standard SSH) -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">远程命令执行（原生 Shell / SSH）</h2>
+              <p class="card-sub" style="margin-top:2px">直接获取退出码、stdout 与 stderr，无需模拟打字；目标设备需显式开启命令权限或已配置 ~/.ssh/config。</p>
+            </div>
+            <select id="sel-exec-target" class="input" style="height:28px;min-width:150px"></select>
+          </div>
+          <div class="row-left">
+            <input id="inp-exec-cmd" class="input mono" style="flex:1" placeholder="输入命令，例如 hostname 或 cargo test">
+            <input id="inp-exec-cwd" class="input mono" style="width:180px" placeholder="工作目录（可选）">
+            <button id="btn-exec-cmd" class="btn btn-primary btn-sm" onclick="runRemoteCommand()">执行</button>
+          </div>
+          <div id="exec-meta" class="mono" style="color:var(--muted);font-size:11px"></div>
+          <pre id="exec-out" class="code-block" style="display:none;max-height:220px;overflow:auto"></pre>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <div>
@@ -1024,11 +1042,50 @@ details summary::-webkit-details-marker { display: none; }
         <div class="card">
           <div class="card-head">
             <h2 class="card-title">已信任设备记录</h2>
-            <span class="card-sub">撤销后该设备下次连入时会重新弹出核对横幅</span>
+            <label class="row-left" style="font-size:12px;color:var(--muted);cursor:pointer;gap:6px">
+              <input id="chk-strict-pairing" type="checkbox" onchange="toggleStrictPairing(this.checked)">
+              <span>仅允许已信任设备握手</span>
+            </label>
           </div>
           <div id="trusted-list" class="list">
             <div class="empty-hint">暂无已记住的信任设备</div>
           </div>
+        </div>
+
+        <!-- P0: Fine-Grained Permission Policy -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">分项能力授权策略（P0）</h2>
+              <p class="card-sub" style="margin-top:2px">分开控制截屏、键鼠、剪贴板、文件读写与原生命令执行（远程命令与写文件默认关闭）。</p>
+            </div>
+            <button class="btn btn-primary btn-xs" onclick="savePermissionPolicy()">保存策略</button>
+          </div>
+          <div class="row-left" style="flex-wrap:wrap;gap:14px">
+            <label class="row-left" style="font-size:12.5px;cursor:pointer;gap:5px"><input id="pol-screenshot" type="checkbox"><span>远端截屏</span></label>
+            <label class="row-left" style="font-size:12.5px;cursor:pointer;gap:5px"><input id="pol-input" type="checkbox"><span>远端键鼠输入</span></label>
+            <label class="row-left" style="font-size:12.5px;cursor:pointer;gap:5px"><input id="pol-clipboard" type="checkbox"><span>剪贴板读写</span></label>
+            <label class="row-left" style="font-size:12.5px;cursor:pointer;gap:5px"><input id="pol-file-read" type="checkbox"><span>授权目录读文件</span></label>
+            <label class="row-left" style="font-size:12.5px;cursor:pointer;gap:5px"><input id="pol-file-write" type="checkbox"><span>授权目录写文件</span></label>
+            <label class="row-left" style="font-size:12.5px;cursor:pointer;gap:5px"><input id="pol-command-exec" type="checkbox"><span>原生远程命令</span></label>
+          </div>
+          <div class="row-left" style="margin-top:6px">
+            <input id="pol-file-roots" class="input mono" style="flex:1" placeholder="授权读写目录白名单（多个目录用英文逗号分隔；留空默认仅限收件箱目录）">
+          </div>
+        </div>
+
+        <!-- P0/P1: Callers & Privacy-Safe Audit Records -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">调用端授权与活动审计</h2>
+              <p class="card-sub" style="margin-top:2px">可单独撤销某个 CLI / MCP 客户端；活动记录仅保存来源、目标、账号与结果，不记录命令正文或剪贴板内容。</p>
+            </div>
+          </div>
+          <div id="caller-list" class="list">
+            <div class="empty-hint">暂无外部 CLI / MCP 调用记录</div>
+          </div>
+          <div id="activity-list" class="list" style="margin-top:8px"></div>
         </div>
 
         <!-- Runtime Logs -->
@@ -2425,6 +2482,8 @@ function renderState(d) {
 
   // Trusted fingerprints management list
   const trustedList = document.getElementById('trusted-list');
+  const strictChk = document.getElementById('chk-strict-pairing');
+  if (strictChk) strictChk.checked = !!d.require_trusted_pairing;
   const trustedEntries = Object.entries(trusted);
   if (trustedEntries.length === 0) {
     trustedList.innerHTML = '<div class="empty-hint">暂无已记住的信任设备</div>';
@@ -2435,9 +2494,79 @@ function renderState(d) {
           <div class="item-title">${escapeHtml(name)}</div>
           <div class="item-meta">配对码 ${escapeHtml(fp)}</div>
         </div>
-        <button class="btn btn-xs btn-danger" data-action="revoke-trust" data-index="${idx}">移除信任</button>
+        <button class="btn btn-xs btn-danger" data-action="revoke-trust" data-index="${idx}">撤销信任</button>
       </div>
     `).join('');
+  }
+
+  // Sync P0 Permission Policy controls
+  if (d.permission_policy) {
+    const pol = d.permission_policy;
+    const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
+    setChk('pol-screenshot', pol.screenshot);
+    setChk('pol-input', pol.input);
+    setChk('pol-clipboard', pol.clipboard);
+    setChk('pol-file-read', pol.file_read);
+    setChk('pol-file-write', pol.file_write);
+    setChk('pol-command-exec', pol.command_exec);
+    const rootsEl = document.getElementById('pol-file-roots');
+    if (rootsEl && document.activeElement !== rootsEl) {
+      rootsEl.value = (pol.allowed_file_roots || []).join(', ');
+    }
+  }
+
+  // Populate P1 remote command targets (QUIC peers + ~/.ssh/config hosts)
+  const execSel = document.getElementById('sel-exec-target');
+  if (execSel) {
+    const prevExec = execSel.value;
+    const opts = [];
+    for (const p of peers) {
+      opts.push({ value: p.device.id, label: `${p.device.id} (${platformLabel(p.device.platform)} · QUIC)` });
+    }
+    for (const h of (d.ssh_hosts || [])) {
+      opts.push({ value: `ssh:${h.alias}`, label: `ssh:${h.alias}${h.hostname ? ' (' + h.hostname + ')' : ''}` });
+    }
+    execSel.innerHTML = opts.length
+      ? opts.map(o => `<option value="${escapeAttr(o.value)}">${escapeHtml(o.label)}</option>`).join('')
+      : '<option value="">无可用设备或 SSH 主机</option>';
+    if (opts.some(o => o.value === prevExec)) execSel.value = prevExec;
+  }
+
+  // Callers revocation list
+  const callerList = document.getElementById('caller-list');
+  if (callerList) {
+    const callers = d.callers || [];
+    if (callers.length === 0) {
+      callerList.innerHTML = '<div class="empty-hint">暂无外部 CLI / MCP 调用记录</div>';
+    } else {
+      callerList.innerHTML = callers.map((c, idx) => `
+        <div class="item-row">
+          <div class="item-info">
+            <div class="item-title">${escapeHtml(c.label || c.caller_id)} <span class="badge ${c.revoked ? 'badge-danger' : 'badge-ok'}">${c.revoked ? '已撤销' : '正常'}</span></div>
+            <div class="item-meta mono">${escapeHtml(c.caller_id)} · ${escapeHtml(c.kind)} · 调用 ${Number(c.request_count || 0)} 次</div>
+          </div>
+          <button class="btn btn-xs ${c.revoked ? '' : 'btn-danger'}" data-action="${c.revoked ? 'restore-caller' : 'revoke-caller'}" data-index="${idx}">${c.revoked ? '恢复授权' : '撤销'}</button>
+        </div>
+      `).join('');
+    }
+  }
+
+  // Privacy-safe activity records
+  const actList = document.getElementById('activity-list');
+  if (actList) {
+    const recs = (d.activity_records || []).slice(0, 12);
+    actList.innerHTML = recs.map(r => {
+      const t = new Date(r.timestamp_ms).toLocaleTimeString([], { hour12: false });
+      return `
+        <div class="item-row">
+          <div class="item-info">
+            <div class="item-title mono" style="font-size:12px">${escapeHtml(t)} · ${escapeHtml(r.caller_id)} → ${escapeHtml(r.target_device)} · ${escapeHtml(r.operation)}</div>
+            <div class="item-meta">${escapeHtml(r.transport)}${r.execution_account ? ' · 账号 ' + escapeHtml(r.execution_account) : ''} · ${escapeHtml(r.summary)}${r.denial_reason ? ' (' + escapeHtml(r.denial_reason) + ')' : ''}</div>
+          </div>
+          <span class="badge ${r.ok ? 'badge-ok' : 'badge-warn'}">${r.ok ? '成功' : '拒绝/失败'}</span>
+        </div>
+      `;
+    }).join('');
   }
 
   // Live refresh QR modal if currently open
@@ -2542,6 +2671,12 @@ document.addEventListener('click', (ev) => {
     const keys = Object.keys(d.trusted_fingerprints);
     const fp = keys[Number(btn.dataset.index)];
     if (fp) send({ cmd: 'revoke_trusted_peer', fingerprint: fp });
+  } else if (action === 'revoke-caller' && d && d.callers) {
+    const c = d.callers[Number(btn.dataset.index)];
+    if (c) send({ cmd: 'revoke_caller', caller_id: c.caller_id });
+  } else if (action === 'restore-caller' && d && d.callers) {
+    const c = d.callers[Number(btn.dataset.index)];
+    if (c) send({ cmd: 'restore_caller', caller_id: c.caller_id });
   } else if (action === 'copy-qr-addr' && state.lastQrAddr) {
     copyText(state.lastQrAddr, '已复制监听地址');
   } else if (action === 'copy-qr-uri' && state.lastQrUri) {
@@ -2576,6 +2711,7 @@ window.addEventListener('DOMContentLoaded', () => {
   bindEnter('inp-target', connectManual);
   bindEnter('inp-type-text', sendRemoteType);
   bindEnter('inp-clip-text', writeClip);
+  bindEnter('inp-exec-cmd', runRemoteCommand);
   const selTarget = document.getElementById('sel-target');
   if (selTarget) {
     selTarget.addEventListener('change', () => {
@@ -2594,6 +2730,56 @@ window.addEventListener('DOMContentLoaded', () => {
 window.addEventListener('resize', () => {
   if (state.data) renderDeskCanvas(state.data);
 });
+
+function toggleStrictPairing(require) {
+  send({ cmd: 'set_require_trusted_pairing', require: !!require });
+}
+
+function savePermissionPolicy() {
+  const rootsRaw = (document.getElementById('pol-file-roots')?.value || '').trim();
+  const allowed_file_roots = rootsRaw
+    ? rootsRaw.split(',').map(s => s.trim()).filter(Boolean)
+    : [];
+  send({
+    cmd: 'set_permission_policy',
+    policy: {
+      screenshot: !!document.getElementById('pol-screenshot')?.checked,
+      input: !!document.getElementById('pol-input')?.checked,
+      clipboard: !!document.getElementById('pol-clipboard')?.checked,
+      file_read: !!document.getElementById('pol-file-read')?.checked,
+      file_write: !!document.getElementById('pol-file-write')?.checked,
+      command_exec: !!document.getElementById('pol-command-exec')?.checked,
+      allowed_file_roots,
+    },
+  });
+}
+
+function runRemoteCommand() {
+  const target = document.getElementById('sel-exec-target')?.value || '';
+  const command = (document.getElementById('inp-exec-cmd')?.value || '').trim();
+  const cwd = (document.getElementById('inp-exec-cwd')?.value || '').trim() || null;
+  if (!target) { showToast('warn', '请选择目标设备或 SSH 主机', ''); return; }
+  if (!command) return;
+  const btn = document.getElementById('btn-exec-cmd');
+  if (btn) { btn.disabled = true; btn.textContent = '执行中...'; }
+  document.getElementById('exec-meta').textContent = `正在 ${target} 上执行...`;
+  send({ cmd: 'exec_remote_command', target, command, cwd });
+}
+
+function renderCommandResult(res) {
+  const btn = document.getElementById('btn-exec-cmd');
+  if (btn) { btn.disabled = false; btn.textContent = '执行'; }
+  const meta = document.getElementById('exec-meta');
+  const out = document.getElementById('exec-out');
+  if (!meta || !out) return;
+  meta.textContent = `目标=${res.target_device} | 通道=${res.transport} | 账号=${res.execution_account} | 状态=${res.outcome} | 退出码=${res.exit_code ?? '-'} | 耗时=${res.duration_ms}ms`;
+  const parts = [];
+  if (res.error) parts.push(`[ERROR] ${res.error}`);
+  if (res.stdout) parts.push(res.stdout);
+  if (res.stderr) parts.push(`[STDERR]\n${res.stderr}`);
+  out.textContent = parts.join('\n') || '(无输出)';
+  out.style.display = 'block';
+}
 
 function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -2620,6 +2806,8 @@ window.__unbezelReceive = function(msg) {
     }
   } else if (msg.type === 'clipboard_read') {
     document.getElementById('inp-clip-text').value = msg.data.text || '';
+  } else if (msg.type === 'command_result') {
+    renderCommandResult(msg.data);
   } else if (msg.type === 'net_doctor') {
     const btn = document.getElementById('btn-net-doctor');
     btn.disabled = false;

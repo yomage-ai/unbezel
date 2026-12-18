@@ -8,6 +8,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use unbezel_proto::PermissionPolicy;
 use unbezel_runtime::default_control_path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,14 +17,21 @@ pub(crate) struct AppConfig {
     pub(crate) device_id: String,
     pub(crate) peer_side: String,
     pub(crate) allow_agent: bool,
+    pub(crate) permission_policy: PermissionPolicy,
     pub(crate) edge_dwell_ms: u64,
     pub(crate) auto_listen: bool,
     pub(crate) minimize_to_tray: bool,
     pub(crate) theme: String,
+    /// When true, only explicitly trusted fingerprints can complete the QUIC TLS handshake.
+    pub(crate) require_trusted_pairing: bool,
     /// Saved `(origin_x_mm, origin_y_mm)` layout positions keyed by remote `device_id`.
     pub(crate) saved_layouts: HashMap<String, [f32; 2]>,
     /// User-confirmed trusted peers keyed by short Ed25519 fingerprint -> last known device ID.
     pub(crate) trusted_fingerprints: HashMap<String, String>,
+    /// Explicitly revoked fingerprints blocked at the TLS handshake until re-approved.
+    pub(crate) revoked_fingerprints: Vec<String>,
+    /// Revoked CLI / MCP caller IDs blocked by the local IPC server.
+    pub(crate) revoked_callers: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -37,12 +45,16 @@ impl Default for AppConfig {
             },
             // Privacy-first default: require explicit opt-in before exposing remote AI control.
             allow_agent: false,
+            permission_policy: PermissionPolicy::default(),
             edge_dwell_ms: 0,
             auto_listen: false,
             minimize_to_tray: true,
             theme: "auto".to_owned(),
+            require_trusted_pairing: false,
             saved_layouts: HashMap::new(),
             trusted_fingerprints: HashMap::new(),
+            revoked_fingerprints: Vec::new(),
+            revoked_callers: Vec::new(),
         }
     }
 }

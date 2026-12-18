@@ -25,14 +25,21 @@ use tokio::{
     sync::{RwLock, mpsc, oneshot},
 };
 use unbezel_proto::{
-    AgentAction, AgentStateSnapshot, DeviceId, DeviceInfo, FocusState, ImageFormat,
+    AgentAction, AgentStateSnapshot, CallerIdentity, CapabilityKind, CapabilityStatus,
+    CommandOutcome, DenialReason, DeviceCapabilityReport, DeviceId, DeviceInfo, FocusState,
+    ImageFormat, OverwritePolicy, PermissionPolicy, Platform, RemoteCommandRequest,
     ScreenCaptureRequest, ScreenRegion,
 };
 
 use crate::{
     agent_exec::execute_agent_action,
+    audit::AuditAndCallerState,
     hub::{DeskHubClient, HubCommand},
     session::{LiveControlClient, PlatformServices, RuntimeCommand},
+    shell::{
+        build_local_capability_report, current_execution_account, execute_local_command,
+    },
+    ssh::{list_ssh_hosts, run_ssh_command, ssh_pull_file, ssh_push_file, strip_ssh_prefix},
 };
 
 /// Connection descriptor persisted to `~/.unbezel/control.json` while a daemon or GUI app is active.
@@ -58,6 +65,10 @@ pub struct AppIpcRequest {
 pub struct DaemonControlState {
     pub local_device: RwLock<DeviceInfo>,
     pub allow_agent: AtomicBool,
+    pub permission_policy: RwLock<PermissionPolicy>,
+    pub local_fingerprint: RwLock<String>,
+    pub inbox_dir: RwLock<PathBuf>,
+    pub audit: AuditAndCallerState,
     pub services: RwLock<Option<PlatformServices>>,
     pub active_peer: RwLock<Option<LiveControlClient>>,
     pub active_hub: RwLock<Option<DeskHubClient>>,
@@ -73,6 +84,10 @@ impl DaemonControlState {
         Self {
             local_device: RwLock::new(local_device),
             allow_agent: AtomicBool::new(allow_agent),
+            permission_policy: RwLock::new(PermissionPolicy::from_allow_agent(allow_agent)),
+            local_fingerprint: RwLock::new(String::new()),
+            inbox_dir: RwLock::new(std::env::temp_dir().join("unbezel-shelf-inbox")),
+            audit: AuditAndCallerState::new(),
             services: RwLock::new(services),
             active_peer: RwLock::new(None),
             active_hub: RwLock::new(None),
@@ -122,11 +137,65 @@ pub enum IpcCommand {
         origin_x_mm: Option<f32>,
         origin_y_mm: Option<f32>,
     },
+    Capabilities {
+        target: String,
+    },
+    SetPolicy {
+        policy: PermissionPolicy,
+    },
+    ListCallers,
+    RevokeCaller {
+        caller_id: String,
+    },
+    RestoreCaller {
+        caller_id: String,
+    },
+    ActivityLog {
+        limit: Option<usize>,
+    },
+    SshHosts,
+    ExecCommand {
+        target: String,
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        cwd: Option<String>,
+        timeout_ms: Option<u64>,
+        #[serde(default = "default_use_shell")]
+        use_shell: bool,
+    },
+    FilePush {
+        target: String,
+        local_path: String,
+        remote_path: String,
+        #[serde(default)]
+        overwrite: OverwritePolicy,
+    },
+    FilePull {
+        target: String,
+        remote_path: String,
+        local_path: String,
+        #[serde(default)]
+        overwrite: OverwritePolicy,
+    },
+    TrustPeer {
+        fingerprint: String,
+        device_id: Option<String>,
+    },
+    RevokePeer {
+        fingerprint: String,
+    },
+}
+
+const fn default_use_shell() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct IpcRequest {
     token: String,
+    #[serde(default)]
+    caller: CallerIdentity,
     command: IpcCommand,
 }
 
@@ -213,8 +282,19 @@ pub async fn start_ipc_server(
     })
 }
 
-/// Sends a single command to the currently running local `unbezel` daemon or GUI app.
+/// Sends a single command to the currently running local `unbezel` daemon or GUI app
+/// using the default CLI caller identity.
 pub async fn call_daemon(command: IpcCommand, control_path: Option<&Path>) -> Result<Value, String> {
+    call_daemon_as(command, CallerIdentity::default(), control_path).await
+}
+
+/// Sends a single command to the currently running local `unbezel` daemon or GUI app
+/// tagged with an explicit [`CallerIdentity`] (distinguishing Human UI, CLI, and specific MCP clients).
+pub async fn call_daemon_as(
+    command: IpcCommand,
+    caller: CallerIdentity,
+    control_path: Option<&Path>,
+) -> Result<Value, String> {
     let path = control_path.map_or_else(default_control_path, Path::to_path_buf);
     let raw = tokio::fs::read_to_string(&path).await.map_err(|e| {
         format!(
@@ -232,6 +312,7 @@ pub async fn call_daemon(command: IpcCommand, control_path: Option<&Path>) -> Re
 
     let req = IpcRequest {
         token: info.token,
+        caller,
         command,
     };
     let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
@@ -277,18 +358,38 @@ async fn handle_ipc_connection(
     }
 
     let response = match serde_json::from_str::<IpcRequest>(&line) {
-        Ok(req) if req.token == expected_token => match dispatch_ipc(&state, req.command).await {
-            Ok(result) => IpcResponse {
-                ok: true,
-                result: Some(result),
-                error: None,
-            },
-            Err(error) => IpcResponse {
-                ok: false,
-                result: None,
-                error: Some(error),
-            },
-        },
+        Ok(req) if req.token == expected_token => {
+            if let Err((reason, msg)) = state.audit.check_and_touch(&req.caller) {
+                state.audit.record_activity(
+                    &req.caller,
+                    "local",
+                    command_op_name(&req.command),
+                    None,
+                    "ipc",
+                    false,
+                    Some(reason),
+                    "caller revoked",
+                );
+                IpcResponse {
+                    ok: false,
+                    result: None,
+                    error: Some(format!("{}: {msg}", reason.as_code())),
+                }
+            } else {
+                match dispatch_ipc(&state, &req.caller, req.command).await {
+                    Ok(result) => IpcResponse {
+                        ok: true,
+                        result: Some(result),
+                        error: None,
+                    },
+                    Err(error) => IpcResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(error),
+                    },
+                }
+            }
+        }
         Ok(_) => IpcResponse {
             ok: false,
             result: None,
@@ -308,16 +409,48 @@ async fn handle_ipc_connection(
     }
 }
 
+fn command_op_name(cmd: &IpcCommand) -> &'static str {
+    match cmd {
+        IpcCommand::Peers => "peers",
+        IpcCommand::State { .. } => "state",
+        IpcCommand::Screenshot { .. } => "screenshot",
+        IpcCommand::Action { .. } => "action",
+        IpcCommand::Focus { .. } => "focus",
+        IpcCommand::Escape => "escape",
+        IpcCommand::PasteClipboard { .. } => "paste_clipboard",
+        IpcCommand::Status => "status",
+        IpcCommand::Discovered => "discovered",
+        IpcCommand::StartListen { .. } => "start_listen",
+        IpcCommand::Connect { .. } => "connect",
+        IpcCommand::Disconnect { .. } => "disconnect",
+        IpcCommand::SetLayout { .. } => "set_layout",
+        IpcCommand::Capabilities { .. } => "capabilities",
+        IpcCommand::SetPolicy { .. } => "set_policy",
+        IpcCommand::ListCallers => "list_callers",
+        IpcCommand::RevokeCaller { .. } => "revoke_caller",
+        IpcCommand::RestoreCaller { .. } => "restore_caller",
+        IpcCommand::ActivityLog { .. } => "activity_log",
+        IpcCommand::SshHosts => "ssh_hosts",
+        IpcCommand::ExecCommand { .. } => "exec_command",
+        IpcCommand::FilePush { .. } => "file_push",
+        IpcCommand::FilePull { .. } => "file_pull",
+        IpcCommand::TrustPeer { .. } => "trust_peer",
+        IpcCommand::RevokePeer { .. } => "revoke_peer",
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ResolvedTarget {
     Local,
     HubRemote(DeskHubClient, DeviceId),
     LegacyRemote(LiveControlClient),
+    Ssh(String),
 }
 
 async fn resolve_target(
     state: &DaemonControlState,
     target: &str,
+    allow_ssh: bool,
 ) -> Result<(ResolvedTarget, Option<DeskHubClient>, Option<LiveControlClient>), String> {
     let hub_opt = state.active_hub.read().await.clone();
     let peer_opt = state.active_peer.read().await.clone();
@@ -327,17 +460,36 @@ async fn resolve_target(
         return Ok((ResolvedTarget::Local, hub_opt, peer_opt));
     }
 
+    if allow_ssh
+        && let Some(ssh_host) = strip_ssh_prefix(t)
+        && !ssh_host.is_empty()
+    {
+        return Ok((ResolvedTarget::Ssh(ssh_host.to_owned()), hub_opt, peer_opt));
+    }
+
     if let Some(hub) = hub_opt.clone() {
         let peers = hub.list_peers().await.unwrap_or_default();
         if t.eq_ignore_ascii_case("peer") || t.eq_ignore_ascii_case("remote") {
-            if let Some(first) = peers.first() {
+            if peers.len() == 1 {
                 return Ok((
-                    ResolvedTarget::HubRemote(hub, first.device.id.clone()),
+                    ResolvedTarget::HubRemote(hub, peers[0].device.id.clone()),
                     hub_opt,
                     peer_opt,
                 ));
             }
-            return Err("no remote peer is currently connected".to_owned());
+            if peers.len() > 1 {
+                let ids: Vec<&str> = peers.iter().map(|p| p.device.id.as_str()).collect();
+                return Err(format!(
+                    "{}: ambiguous target `{target}` with {} peers connected [{}]; pass an explicit device_id",
+                    DenialReason::TargetAmbiguous.as_code(),
+                    peers.len(),
+                    ids.join(", ")
+                ));
+            }
+            return Err(format!(
+                "{}: no remote peer is currently connected",
+                DenialReason::DeviceOffline.as_code()
+            ));
         }
         if let Some(found) = peers.iter().find(|p| p.device.id.as_str() == t) {
             return Ok((
@@ -346,6 +498,9 @@ async fn resolve_target(
                 peer_opt,
             ));
         }
+        if allow_ssh && list_ssh_hosts().iter().any(|h| h.alias == t) {
+            return Ok((ResolvedTarget::Ssh(t.to_owned()), hub_opt, peer_opt));
+        }
         let ids: Vec<&str> = peers.iter().map(|p| p.device.id.as_str()).collect();
         let connected = if ids.is_empty() {
             "none".to_owned()
@@ -353,7 +508,8 @@ async fn resolve_target(
             ids.join(", ")
         };
         return Err(format!(
-            "unknown target `{target}` (local=`{local_id}`, connected peers=[{connected}])"
+            "{}: unknown target `{target}` (local=`{local_id}`, connected peers=[{connected}])",
+            DenialReason::DeviceOffline.as_code()
         ));
     }
 
@@ -361,33 +517,48 @@ async fn resolve_target(
         if let Some(peer) = peer_opt.clone() {
             return Ok((ResolvedTarget::LegacyRemote(peer), None, peer_opt));
         }
-        return Err("no remote peer is currently connected".to_owned());
+        return Err(format!(
+            "{}: no remote peer is currently connected",
+            DenialReason::DeviceOffline.as_code()
+        ));
     }
     if let Some(ref peer) = peer_opt
         && t == peer.remote_device().id.as_str()
     {
         return Ok((ResolvedTarget::LegacyRemote(peer.clone()), None, peer_opt));
     }
+    if allow_ssh && list_ssh_hosts().iter().any(|h| h.alias == t) {
+        return Ok((ResolvedTarget::Ssh(t.to_owned()), None, peer_opt));
+    }
     let connected = peer_opt
         .as_ref()
         .map_or_else(|| "none".to_owned(), |p| p.remote_device().id.to_string());
     Err(format!(
-        "unknown target `{target}` (local=`{local_id}`, connected peer=`{connected}`)"
+        "{}: unknown target `{target}` (local=`{local_id}`, connected peer=`{connected}`)",
+        DenialReason::DeviceOffline.as_code()
     ))
 }
 
 #[allow(clippy::too_many_lines)]
-async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Value, String> {
+async fn dispatch_ipc(
+    state: &DaemonControlState,
+    caller: &CallerIdentity,
+    cmd: IpcCommand,
+) -> Result<Value, String> {
     match cmd {
         IpcCommand::Peers => {
             let local_dev = state.local_device.read().await.clone();
+            let local_fp = state.local_fingerprint.read().await.clone();
+            let ssh_hosts = list_ssh_hosts();
             if let Some(hub) = state.active_hub.read().await.clone() {
                 let peers = hub.list_peers().await.unwrap_or_default();
                 let first_dev = peers.first().map(|p| p.device.clone());
                 return Ok(json!({
                     "local": local_dev,
+                    "local_fingerprint": local_fp,
                     "peer": first_dev,
                     "peers": peers,
+                    "ssh_hosts": ssh_hosts,
                     "connected": !peers.is_empty(),
                     "allow_agent": state.allow_agent.load(Ordering::Relaxed),
                 }));
@@ -395,16 +566,18 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
             let peer_opt = state.active_peer.read().await.clone();
             Ok(json!({
                 "local": local_dev,
+                "local_fingerprint": local_fp,
                 "peer": peer_opt.as_ref().map(LiveControlClient::remote_device),
                 "peers": peer_opt
                     .as_ref()
                     .map_or_default(|p| vec![json!({ "device": p.remote_device(), "connected": true })]),
+                "ssh_hosts": ssh_hosts,
                 "connected": peer_opt.is_some(),
                 "allow_agent": state.allow_agent.load(Ordering::Relaxed),
             }))
         }
         IpcCommand::State { target } => {
-            let (which, hub_opt, peer_opt) = resolve_target(state, &target).await?;
+            let (which, hub_opt, peer_opt) = resolve_target(state, &target, false).await?;
             let snap = match which {
                 ResolvedTarget::Local => {
                     if let Some(hub) = hub_opt {
@@ -417,6 +590,12 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
                 }
                 ResolvedTarget::HubRemote(hub, id) => hub.remote_state(id).await?,
                 ResolvedTarget::LegacyRemote(peer) => peer.remote_state().await?,
+                ResolvedTarget::Ssh(host) => {
+                    return Err(format!(
+                        "{}: SSH-only host `{host}` does not expose desktop state",
+                        DenialReason::PlatformUnsupported.as_code()
+                    ));
+                }
             };
             serde_json::to_value(snap).map_err(|e| e.to_string())
         }
@@ -425,19 +604,19 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
             region,
             max_width,
         } => {
-            let (which, hub_opt, peer_opt) = resolve_target(state, &target).await?;
+            let (which, hub_opt, peer_opt) = resolve_target(state, &target, false).await?;
             let req = ScreenCaptureRequest {
                 request_id: 0,
                 region,
                 max_width,
                 format: ImageFormat::Png,
             };
-            let captured = match which {
+            let (transport, target_label, captured) = match which {
                 ResolvedTarget::Local => {
-                    if let Some(hub) = hub_opt {
-                        hub.capture_local_screen(req).await?
+                    let cap = if let Some(hub) = hub_opt {
+                        hub.capture_local_screen(req).await
                     } else if let Some(peer) = peer_opt {
-                        peer.capture_local_screen(req).await?
+                        peer.capture_local_screen(req).await
                     } else {
                         let services = state
                             .services
@@ -448,12 +627,53 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
                         let cap = Arc::clone(&services.screen_capture);
                         tokio::task::spawn_blocking(move || cap.capture_screen(&req))
                             .await
-                            .map_err(|e| format!("capture task panicked: {e}"))?
-                            .map_err(|e| e.to_string())?
-                    }
+                            .map_err(|e| format!("capture task panicked: {e}"))
+                            .and_then(|r| r.map_err(|e| e.to_string()))
+                    };
+                    ("local", "local".to_owned(), cap)
                 }
-                ResolvedTarget::HubRemote(hub, id) => hub.capture_remote_screen(id, req).await?,
-                ResolvedTarget::LegacyRemote(peer) => peer.capture_remote_screen(req).await?,
+                ResolvedTarget::HubRemote(hub, id) => {
+                    let lbl = id.to_string();
+                    ("quic", lbl, hub.capture_remote_screen(id, req).await)
+                }
+                ResolvedTarget::LegacyRemote(peer) => {
+                    let lbl = peer.remote_device().id.to_string();
+                    ("quic", lbl, peer.capture_remote_screen(req).await)
+                }
+                ResolvedTarget::Ssh(host) => {
+                    return Err(format!(
+                        "{}: SSH-only host `{host}` does not support screenshot",
+                        DenialReason::PlatformUnsupported.as_code()
+                    ));
+                }
+            };
+            let captured = match captured {
+                Ok(c) => {
+                    state.audit.record_activity(
+                        caller,
+                        &target_label,
+                        "screenshot",
+                        None,
+                        transport,
+                        true,
+                        None,
+                        format!("{}x{} PNG ({} B)", c.width, c.height, c.bytes.len()),
+                    );
+                    c
+                }
+                Err(e) => {
+                    state.audit.record_activity(
+                        caller,
+                        &target_label,
+                        "screenshot",
+                        None,
+                        transport,
+                        false,
+                        infer_denial_reason(&e),
+                        "screenshot denied or failed",
+                    );
+                    return Err(e);
+                }
             };
             let b64 = BASE64.encode(&captured.bytes);
             Ok(json!({
@@ -468,10 +688,16 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
             }))
         }
         IpcCommand::Action { target, action } => {
-            let (which, hub_opt, peer_opt) = resolve_target(state, &target).await?;
-            let resp = match which {
+            let (which, hub_opt, peer_opt) = resolve_target(state, &target, false).await?;
+            let op_label = match &action {
+                AgentAction::Pointer(_) => "pointer",
+                AgentAction::Keyboard(_) => "keyboard",
+                AgentAction::ClipboardRead { .. } => "clipboard_read",
+                AgentAction::ClipboardWrite { .. } => "clipboard_write",
+            };
+            let (transport, target_label, resp) = match which {
                 ResolvedTarget::Local => {
-                    if let Some(hub) = hub_opt {
+                    let r = if let Some(hub) = hub_opt {
                         hub.exec_local_action(action).await?
                     } else if let Some(peer) = peer_opt {
                         peer.exec_local_action(action).await?
@@ -489,11 +715,34 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
                             Arc::clone(&services.clipboard),
                         )
                         .await
-                    }
+                    };
+                    ("local", "local".to_owned(), r)
                 }
-                ResolvedTarget::HubRemote(hub, id) => hub.exec_remote_action(id, action).await?,
-                ResolvedTarget::LegacyRemote(peer) => peer.exec_remote_action(action).await?,
+                ResolvedTarget::HubRemote(hub, id) => {
+                    let lbl = id.to_string();
+                    ("quic", lbl, hub.exec_remote_action(id, action).await?)
+                }
+                ResolvedTarget::LegacyRemote(peer) => {
+                    let lbl = peer.remote_device().id.to_string();
+                    ("quic", lbl, peer.exec_remote_action(action).await?)
+                }
+                ResolvedTarget::Ssh(host) => {
+                    return Err(format!(
+                        "{}: SSH-only host `{host}` does not support GUI input actions",
+                        DenialReason::PlatformUnsupported.as_code()
+                    ));
+                }
             };
+            state.audit.record_activity(
+                caller,
+                target_label,
+                op_label,
+                None,
+                transport,
+                resp.ok,
+                resp.error.as_deref().and_then(infer_denial_reason),
+                if resp.ok { "ok" } else { "denied or failed" },
+            );
             let text = resp
                 .clipboard_bytes
                 .as_deref()
@@ -508,7 +757,7 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
             }))
         }
         IpcCommand::Focus { target } => {
-            let (which, hub_opt, peer_opt) = resolve_target(state, &target).await?;
+            let (which, hub_opt, peer_opt) = resolve_target(state, &target, false).await?;
             match which {
                 ResolvedTarget::Local => {
                     if let Some(hub) = hub_opt {
@@ -525,7 +774,23 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
                 ResolvedTarget::LegacyRemote(peer) => {
                     peer.send(RuntimeCommand::FocusPeer)?;
                 }
+                ResolvedTarget::Ssh(host) => {
+                    return Err(format!(
+                        "{}: SSH-only host `{host}` has no desktop focus",
+                        DenialReason::PlatformUnsupported.as_code()
+                    ));
+                }
             }
+            state.audit.record_activity(
+                caller,
+                &target,
+                "focus",
+                None,
+                "quic",
+                true,
+                None,
+                "focus switched",
+            );
             Ok(json!({ "ok": true, "target": target }))
         }
         IpcCommand::Escape => {
@@ -553,12 +818,305 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
             peer.send(RuntimeCommand::RequestRemoteClipboardPaste { mime_type })?;
             Ok(json!({ "ok": true }))
         }
+        IpcCommand::Capabilities { target } => {
+            let (which, hub_opt, peer_opt) = resolve_target(state, &target, true).await?;
+            let report = match which {
+                ResolvedTarget::Local => {
+                    if let Some(hub) = hub_opt {
+                        hub.local_capabilities().await?
+                    } else if let Some(peer) = peer_opt {
+                        peer.local_capabilities().await?
+                    } else {
+                        let dev = state.local_device.read().await.clone();
+                        let fp = state.local_fingerprint.read().await.clone();
+                        let pol = state.permission_policy.read().await.clone();
+                        build_local_capability_report(&dev, &fp, &pol)
+                    }
+                }
+                ResolvedTarget::HubRemote(hub, id) => hub.remote_capabilities(id).await?,
+                ResolvedTarget::LegacyRemote(peer) => peer.remote_capabilities().await?,
+                ResolvedTarget::Ssh(host) => build_ssh_capability_report(&host),
+            };
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        IpcCommand::SetPolicy { policy } => {
+            *state.permission_policy.write().await = policy.clone();
+            let any_agent = policy.screenshot
+                || policy.input
+                || policy.file_read
+                || policy.file_write
+                || policy.command_exec;
+            state.allow_agent.store(any_agent, Ordering::Relaxed);
+            if let Some(hub) = state.active_hub.read().await.clone() {
+                let _ = hub.send(HubCommand::SetPermissionPolicy {
+                    policy: policy.clone(),
+                });
+            }
+            if let Some(peer) = state.active_peer.read().await.clone() {
+                let _ = peer.send(RuntimeCommand::SetPermissionPolicy {
+                    policy: policy.clone(),
+                });
+            }
+            if let Some(app_tx) = state.app_ipc.read().await.clone() {
+                let (tx, rx) = oneshot::channel();
+                let _ = app_tx.send(AppIpcRequest {
+                    command: IpcCommand::SetPolicy {
+                        policy: policy.clone(),
+                    },
+                    reply: tx,
+                });
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
+            }
+            state.audit.record_activity(
+                caller,
+                "local",
+                "set_policy",
+                Some(current_execution_account()),
+                "local",
+                true,
+                None,
+                format!(
+                    "screenshot={} input={} file_read={} file_write={} command_exec={}",
+                    policy.screenshot,
+                    policy.input,
+                    policy.file_read,
+                    policy.file_write,
+                    policy.command_exec
+                ),
+            );
+            serde_json::to_value(policy).map_err(|e| e.to_string())
+        }
+        IpcCommand::ListCallers => Ok(json!({
+            "callers": state.audit.list_callers(),
+        })),
+        IpcCommand::RevokeCaller { caller_id } => {
+            state.audit.revoke_caller(&caller_id);
+            if let Some(app_tx) = state.app_ipc.read().await.clone() {
+                let (tx, rx) = oneshot::channel();
+                let _ = app_tx.send(AppIpcRequest {
+                    command: IpcCommand::RevokeCaller {
+                        caller_id: caller_id.clone(),
+                    },
+                    reply: tx,
+                });
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
+            }
+            state.audit.record_activity(
+                caller,
+                "local",
+                "revoke_caller",
+                None,
+                "local",
+                true,
+                None,
+                format!("revoked caller `{caller_id}`"),
+            );
+            Ok(json!({ "ok": true, "caller_id": caller_id, "revoked": true }))
+        }
+        IpcCommand::RestoreCaller { caller_id } => {
+            state.audit.restore_caller(&caller_id);
+            if let Some(app_tx) = state.app_ipc.read().await.clone() {
+                let (tx, rx) = oneshot::channel();
+                let _ = app_tx.send(AppIpcRequest {
+                    command: IpcCommand::RestoreCaller {
+                        caller_id: caller_id.clone(),
+                    },
+                    reply: tx,
+                });
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
+            }
+            state.audit.record_activity(
+                caller,
+                "local",
+                "restore_caller",
+                None,
+                "local",
+                true,
+                None,
+                format!("restored caller `{caller_id}`"),
+            );
+            Ok(json!({ "ok": true, "caller_id": caller_id, "revoked": false }))
+        }
+        IpcCommand::ActivityLog { limit } => Ok(json!({
+            "records": state.audit.recent_activity(limit.unwrap_or(100)),
+        })),
+        IpcCommand::SshHosts => Ok(json!({
+            "hosts": list_ssh_hosts(),
+        })),
+        IpcCommand::ExecCommand {
+            target,
+            command,
+            args,
+            cwd,
+            timeout_ms,
+            use_shell,
+        } => {
+            let (which, _, _) = resolve_target(state, &target, true).await?;
+            let req = RemoteCommandRequest {
+                request_id: 0,
+                command: command.clone(),
+                args,
+                cwd: cwd.clone(),
+                timeout_ms: timeout_ms.unwrap_or(30_000),
+                use_shell,
+            };
+            let result = match which {
+                ResolvedTarget::Local => {
+                    let pol = state.permission_policy.read().await.clone();
+                    if pol.command_exec {
+                        let (_tx, rx) = tokio::sync::watch::channel(false);
+                        execute_local_command(
+                            req,
+                            state.local_device.read().await.id.to_string(),
+                            "local".to_owned(),
+                            rx,
+                            Arc::new(|_, _| {}),
+                        )
+                        .await
+                    } else {
+                        unbezel_proto::RemoteCommandResult {
+                            request_id: 0,
+                            target_device: state.local_device.read().await.id.to_string(),
+                            transport: "local".to_owned(),
+                            execution_account: current_execution_account(),
+                            outcome: CommandOutcome::Denied,
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            duration_ms: 0,
+                            denial_reason: Some(DenialReason::UserDenied),
+                            error: Some(
+                                "local command_exec is disabled in permission policy".to_owned(),
+                            ),
+                        }
+                    }
+                }
+                ResolvedTarget::HubRemote(hub, id) => hub.exec_remote_command(id, req).await?,
+                ResolvedTarget::LegacyRemote(peer) => peer.exec_remote_command(req).await?,
+                ResolvedTarget::Ssh(host) => {
+                    run_ssh_command(0, &host, &command, cwd.as_deref(), req.timeout_ms, None).await
+                }
+            };
+            // Privacy-safe audit: never record command body or stdout/stderr.
+            state.audit.record_activity(
+                caller,
+                &result.target_device,
+                "exec_command",
+                Some(result.execution_account.clone()),
+                &result.transport,
+                result.outcome == CommandOutcome::Completed && result.exit_code == Some(0),
+                result.denial_reason,
+                format!(
+                    "outcome={:?} exit_code={:?} duration_ms={}",
+                    result.outcome, result.exit_code, result.duration_ms
+                ),
+            );
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+        IpcCommand::FilePush {
+            target,
+            local_path,
+            remote_path,
+            overwrite,
+        } => {
+            let (which, _, _) = resolve_target(state, &target, true).await?;
+            let src = PathBuf::from(&local_path);
+            let (transport, target_label, resp) = match which {
+                ResolvedTarget::Local => {
+                    return Err(
+                        "file_push requires a remote peer or SSH host target".to_owned(),
+                    );
+                }
+                ResolvedTarget::HubRemote(hub, id) => {
+                    let lbl = id.to_string();
+                    (
+                        "quic",
+                        lbl,
+                        hub.push_file(id, src, remote_path, overwrite).await?,
+                    )
+                }
+                ResolvedTarget::LegacyRemote(peer) => {
+                    let lbl = peer.remote_device().id.to_string();
+                    (
+                        "quic",
+                        lbl,
+                        peer.push_file(src, remote_path, overwrite).await?,
+                    )
+                }
+                ResolvedTarget::Ssh(host) => (
+                    "ssh",
+                    format!("ssh:{host}"),
+                    ssh_push_file(0, &host, &src, &remote_path, overwrite).await?,
+                ),
+            };
+            state.audit.record_activity(
+                caller,
+                target_label,
+                "file_push",
+                None,
+                transport,
+                resp.ok,
+                resp.denial_reason,
+                format!("bytes={} ok={}", resp.bytes_len, resp.ok),
+            );
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
+        IpcCommand::FilePull {
+            target,
+            remote_path,
+            local_path,
+            overwrite,
+        } => {
+            let (which, _, _) = resolve_target(state, &target, true).await?;
+            let dst = PathBuf::from(&local_path);
+            let (transport, target_label, resp) = match which {
+                ResolvedTarget::Local => {
+                    return Err(
+                        "file_pull requires a remote peer or SSH host target".to_owned(),
+                    );
+                }
+                ResolvedTarget::HubRemote(hub, id) => {
+                    let lbl = id.to_string();
+                    (
+                        "quic",
+                        lbl,
+                        hub.pull_file(id, remote_path, dst, overwrite).await?,
+                    )
+                }
+                ResolvedTarget::LegacyRemote(peer) => {
+                    let lbl = peer.remote_device().id.to_string();
+                    (
+                        "quic",
+                        lbl,
+                        peer.pull_file(remote_path, dst, overwrite).await?,
+                    )
+                }
+                ResolvedTarget::Ssh(host) => (
+                    "ssh",
+                    format!("ssh:{host}"),
+                    ssh_pull_file(0, &host, &remote_path, &dst, overwrite).await?,
+                ),
+            };
+            state.audit.record_activity(
+                caller,
+                target_label,
+                "file_pull",
+                None,
+                transport,
+                resp.ok,
+                resp.denial_reason,
+                format!("bytes={} ok={}", resp.bytes_len, resp.ok),
+            );
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
         app_cmd @ (IpcCommand::Status
         | IpcCommand::Discovered
         | IpcCommand::StartListen { .. }
         | IpcCommand::Connect { .. }
         | IpcCommand::Disconnect { .. }
-        | IpcCommand::SetLayout { .. }) => {
+        | IpcCommand::SetLayout { .. }
+        | IpcCommand::TrustPeer { .. }
+        | IpcCommand::RevokePeer { .. }) => {
             let app_tx = state
                 .app_ipc
                 .read()
@@ -577,6 +1135,81 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
                 .map_err(|_| "Unbezel app IPC command timed out after 10s".to_owned())?
                 .map_err(|_| "Unbezel app IPC backend dropped reply".to_owned())?
         }
+    }
+}
+
+fn infer_denial_reason(msg: &str) -> Option<DenialReason> {
+    if msg.contains("user_denied") || msg.contains("disabled") {
+        Some(DenialReason::UserDenied)
+    } else if msg.contains("platform_unsupported") {
+        Some(DenialReason::PlatformUnsupported)
+    } else if msg.contains("os_permission_missing") {
+        Some(DenialReason::OsPermissionMissing)
+    } else if msg.contains("path_out_of_bounds") {
+        Some(DenialReason::PathOutOfBounds)
+    } else if msg.contains("caller_revoked") {
+        Some(DenialReason::CallerRevoked)
+    } else if msg.contains("device_offline") || msg.contains("not connected") {
+        Some(DenialReason::DeviceOffline)
+    } else {
+        None
+    }
+}
+
+fn build_ssh_capability_report(host: &str) -> DeviceCapabilityReport {
+    DeviceCapabilityReport {
+        device_id: DeviceId::new(format!("ssh:{host}")),
+        platform: Platform::Linux,
+        fingerprint: format!("ssh:{host}"),
+        trusted: true,
+        identity_changed: false,
+        policy: PermissionPolicy {
+            screenshot: false,
+            input: false,
+            clipboard: false,
+            file_read: true,
+            file_write: true,
+            command_exec: true,
+            allowed_file_roots: Vec::new(),
+        },
+        capabilities: vec![
+            CapabilityStatus {
+                capability: CapabilityKind::Screenshot,
+                available: false,
+                reason: Some(DenialReason::PlatformUnsupported),
+                detail: Some("SSH-only host does not provide desktop screenshot".to_owned()),
+            },
+            CapabilityStatus {
+                capability: CapabilityKind::Input,
+                available: false,
+                reason: Some(DenialReason::PlatformUnsupported),
+                detail: Some("SSH-only host does not provide GUI input".to_owned()),
+            },
+            CapabilityStatus {
+                capability: CapabilityKind::Clipboard,
+                available: false,
+                reason: Some(DenialReason::PlatformUnsupported),
+                detail: Some("SSH-only host does not provide clipboard sync".to_owned()),
+            },
+            CapabilityStatus {
+                capability: CapabilityKind::FileRead,
+                available: true,
+                reason: None,
+                detail: Some("via standard scp".to_owned()),
+            },
+            CapabilityStatus {
+                capability: CapabilityKind::FileWrite,
+                available: true,
+                reason: None,
+                detail: Some("via standard scp".to_owned()),
+            },
+            CapabilityStatus {
+                capability: CapabilityKind::CommandExec,
+                available: true,
+                reason: None,
+                detail: Some("via standard ssh (~/.ssh/config)".to_owned()),
+            },
+        ],
     }
 }
 

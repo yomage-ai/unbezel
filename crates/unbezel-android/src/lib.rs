@@ -167,7 +167,14 @@ fn init_inner(
         display,
         caps,
     );
-    let identity = NodeIdentity::generate(&id_str).map_err(|e| e.to_string())?;
+    let inbox_path = PathBuf::from(&inbox_str);
+    let id_path = inbox_path
+        .parent()
+        .unwrap_or(&inbox_path)
+        .join("unbezel-identity.json");
+    let identity = NodeIdentity::load_or_create(&id_path, &id_str)
+        .or_else(|_| NodeIdentity::generate(&id_str))
+        .map_err(|e| e.to_string())?;
     let fingerprint = identity.fingerprint().to_string();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
