@@ -693,3 +693,104 @@ async fn accept_bulk_stream_handle_runs_concurrent_readers_and_classifies_errors
     mac_node.close("done");
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+#[tokio::test]
+async fn concurrent_shelf_files_same_relative_path_do_not_clobber_temp_files() {
+    let dir = unique_test_dir("same-name-bulk");
+    let inbox = dir.join("inbox");
+    tokio::fs::create_dir_all(&inbox).await.unwrap();
+
+    let src_a = dir.join("src_a.bin");
+    let src_b = dir.join("src_b.bin");
+    let bytes_a = vec![0xAAu8; 2 * 1024 * 1024];
+    let bytes_b = vec![0x55u8; 2 * 1024 * 1024];
+    let hash_a = blake3::hash(&bytes_a).to_hex().to_string();
+    let hash_b = blake3::hash(&bytes_b).to_hex().to_string();
+    tokio::fs::write(&src_a, &bytes_a).await.unwrap();
+    tokio::fs::write(&src_b, &bytes_b).await.unwrap();
+
+    let win_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sample_device("win-same", Platform::Windows),
+        NodeIdentity::generate("win-same").unwrap(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let win_addr = win_node.local_addr().unwrap();
+
+    let mac_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sample_device("mac-same", Platform::MacOs),
+        NodeIdentity::generate("mac-same").unwrap(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+
+    let (mac_session, win_session) = tokio::join!(mac_node.connect(win_addr), win_node.accept());
+    let mac_session = mac_session.unwrap();
+    let win_session = win_session.unwrap().unwrap();
+
+    let recv_loop = tokio::spawn({
+        let s = win_session.clone();
+        let inbox = inbox.clone();
+        async move {
+            let h1 = s.accept_bulk_stream_handle().await.unwrap();
+            let h2 = s.accept_bulk_stream_handle().await.unwrap();
+            let d1 = inbox.clone();
+            let t1 = tokio::spawn(async move { h1.receive(&d1).await });
+            let t2 = tokio::spawn(async move { h2.receive(&inbox).await });
+            (t1.await.unwrap(), t2.await.unwrap())
+        }
+    });
+
+    let (send_a, send_b) = tokio::join!(
+        mac_session.send_shelf_file_bulk(PayloadId(101), "shared/report.bin".to_owned(), &src_a),
+        mac_session.send_shelf_file_bulk(PayloadId(102), "shared/report.bin".to_owned(), &src_b),
+    );
+    assert_eq!(send_a.unwrap().blake3_hex, hash_a);
+    assert_eq!(send_b.unwrap().blake3_hex, hash_b);
+
+    let (r1, r2) = timeout(Duration::from_secs(5), recv_loop)
+        .await
+        .expect("both concurrent same-name transfers finish")
+        .unwrap();
+
+    let mut received_hashes = Vec::new();
+    for res in [r1, r2] {
+        match res.expect("same-name shelf stream must not fail due to .part collision") {
+            ReceivedBulkPayload::ShelfFile { blake3_hex, .. } => received_hashes.push(blake3_hex),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+    received_hashes.sort();
+    let mut expected_hashes = vec![hash_a.clone(), hash_b.clone()];
+    expected_hashes.sort();
+    assert_eq!(received_hashes, expected_hashes);
+
+    // Final landed file on disk must be an intact copy of either A or B, with no lingering .part files.
+    let landed_bytes = tokio::fs::read(inbox.join("shared/report.bin"))
+        .await
+        .unwrap();
+    let landed_hash = blake3::hash(&landed_bytes).to_hex().to_string();
+    assert!(
+        landed_hash == hash_a || landed_hash == hash_b,
+        "landed file must match either complete payload, got {landed_hash}"
+    );
+    let mut entries = tokio::fs::read_dir(inbox.join("shared")).await.unwrap();
+    while let Some(entry) = entries.next_entry().await.unwrap() {
+        let path = entry.path();
+        assert!(
+            !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("part")),
+            "no leftover .part staging file expected, found {}",
+            path.display()
+        );
+    }
+
+    win_node.close("done");
+    mac_node.close("done");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
