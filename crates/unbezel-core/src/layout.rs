@@ -8,7 +8,7 @@ use crate::error::CoreError;
 pub const SEAM_EPSILON_MM: f32 = 2.0;
 
 /// Entry inset in pixels so crossing into a neighbor does not immediately bounce back.
-pub const ENTRY_INSET_PX: f32 = 2.0;
+pub const ENTRY_INSET_PX: f32 = 10.0;
 
 /// Alignment along the shared edge when placing one device relative to another.
 #[derive(Debug, Clone, Copy, PartialEq)]

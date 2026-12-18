@@ -58,7 +58,7 @@ pub struct HubConfig {
 impl HubConfig {
     pub fn new(default_edge: Edge, inbox_dir: PathBuf) -> Self {
         let mut engine_config = EngineConfig {
-            heartbeat_timeout_ms: 1_500,
+            heartbeat_timeout_ms: 3_000,
             ..EngineConfig::default()
         };
         // Default live desktop crossing to seamless (0ms dwell), matching native multi-monitor feel

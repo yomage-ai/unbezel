@@ -2,7 +2,7 @@
 //! `DeskHubRuntime`, local Control IPC, and remote AI test-bench operations for `unbezel-app`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
@@ -199,6 +199,7 @@ struct BackendState {
     discovered: HashMap<String, PeerCardDto>,
     last_offer: Option<ClipboardOfferDto>,
     shelf_files: Vec<ShelfLandingDto>,
+    recent_logs: VecDeque<String>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 }
 
@@ -293,6 +294,7 @@ async fn run_backend(
         discovered: HashMap::new(),
         last_offer: None,
         shelf_files: Vec::new(),
+        recent_logs: VecDeque::with_capacity(64),
         internal_tx,
     };
 
@@ -423,11 +425,16 @@ impl BackendState {
         let _ = self.proxy.send_event(UiPushEvent::Json(msg.to_string()));
     }
 
-    fn push_log(&self, level: &str, message: &str) {
+    fn push_log(&mut self, level: &str, message: &str) {
+        let ts = now_epoch_ms();
+        if self.recent_logs.len() >= 60 {
+            self.recent_logs.pop_front();
+        }
+        self.recent_logs.push_back(format!("[{level}] {message}"));
         self.push_event(
             "log",
             &json!({
-                "ts_ms": now_epoch_ms(),
+                "ts_ms": ts,
                 "level": level,
                 "message": message,
             }),
@@ -479,6 +486,7 @@ impl BackendState {
             "discovered_peers": peers,
             "last_offer": self.last_offer,
             "shelf_files": self.shelf_files,
+            "recent_logs": self.recent_logs,
             "permissions": {
                 "accessibility": p.accessibility,
                 "screen_recording": p.screen_recording,
@@ -1286,7 +1294,7 @@ fn resolve_ui_target(st: &BackendState, target: &str) -> Result<Option<DeviceId>
     Err(format!("目标设备 `{target}` 当前未连接"))
 }
 
-async fn handle_capture_screen(st: &BackendState, target: &str, max_width: Option<u32>) {
+async fn handle_capture_screen(st: &mut BackendState, target: &str, max_width: Option<u32>) {
     let req = ScreenCaptureRequest {
         request_id: 0,
         region: None,
@@ -1372,7 +1380,12 @@ async fn run_action_for_target(
     }
 }
 
-async fn exec_ui_agent_action(st: &BackendState, target: &str, action: AgentAction, label: &str) {
+async fn exec_ui_agent_action(
+    st: &mut BackendState,
+    target: &str,
+    action: AgentAction,
+    label: &str,
+) {
     match run_action_for_target(st, target, action).await {
         Ok(resp) if resp.ok => st.push_log("ok", &format!("[{target}] {label} 成功")),
         Ok(resp) => st.push_log(

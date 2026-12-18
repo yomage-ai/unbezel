@@ -306,6 +306,7 @@ fn start_listen_inner(
 
             let mut cfg = RuntimeConfig::new(side, inbox_dir.clone());
             cfg.allow_agent = allow_agent;
+            cfg.engine_config.heartbeat_timeout_ms = 4_000;
             let mut handle = match LivePeerRuntime::spawn_reusable(
                 local_device.clone(),
                 session,
@@ -482,6 +483,7 @@ fn connect_inner(
 
             let mut cfg = RuntimeConfig::new(side, inbox_dir.clone());
             cfg.allow_agent = allow_agent;
+            cfg.engine_config.heartbeat_timeout_ms = 4_000;
             let mut handle = match LivePeerRuntime::spawn_reusable(
                 local_device.clone(),
                 session,

@@ -2,6 +2,7 @@ package com.yomage.unbezel
 
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -41,6 +42,7 @@ object UnbezelState {
     fun appendLog(level: String, msg: String) {
         val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
         val line = "[$ts] [${level.uppercase(Locale.US)}] $msg"
+        Log.i("Unbezel", line)
         synchronized(logs) {
             logs.addLast(line)
             while (logs.size > 50) logs.removeFirst()

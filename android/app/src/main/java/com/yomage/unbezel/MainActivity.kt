@@ -182,6 +182,14 @@ class MainActivity : AppCompatActivity() {
             }
             else -> "未连接"
         }
+        // Prevent accidental taps on "启动常驻监听" while connected from tearing down an active link.
+        btnListen.isEnabled = mode == "idle"
+        btnListen.text = when (mode) {
+            "connected" -> "已连接（点右侧停止）"
+            "listening" -> "常驻监听中..."
+            "connecting" -> "连接中..."
+            else -> "启动常驻监听"
+        }
         btnStop.isEnabled = mode != "idle"
 
         renderPeers()
@@ -221,8 +229,11 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(Color.parseColor("#14161C"))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
+            val alreadyLinked = UnbezelState.mode == "connected" &&
+                UnbezelState.peerLabel.startsWith(p.id)
             val btn = MaterialButton(this).apply {
-                text = "连接"
+                text = if (alreadyLinked) "已连接" else "连接"
+                isEnabled = !alreadyLinked
                 setOnClickListener {
                     etTargetAddr.setText(p.addr)
                     getSharedPreferences("unbezel_prefs", MODE_PRIVATE)

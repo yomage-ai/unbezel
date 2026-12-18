@@ -85,8 +85,14 @@ const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
 const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+const K_CG_EVENT_GESTURE: u32 = 29;
+const K_CG_EVENT_MAGNIFY: u32 = 30;
+const K_CG_EVENT_SWIPE: u32 = 31;
+const K_CG_EVENT_PRESSURE: u32 = 34;
 const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
@@ -107,8 +113,17 @@ unsafe extern "C" {
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
     fn CGDisplayScreenSize(display: CGDirectDisplayID) -> CGSize;
-    fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+    fn CGDisplayHideCursor(display: CGDirectDisplayID) -> i32;
+    fn CGDisplayShowCursor(display: CGDirectDisplayID) -> i32;
+    fn CGSMainConnectionID() -> u32;
+    fn CGSSetConnectionProperty(
+        cid: u32,
+        target_cid: u32,
+        key: CFStringRef,
+        value: CFBooleanRef,
+    ) -> i32;
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -176,6 +191,11 @@ unsafe extern "C" {
     fn CFRunLoopRun();
     fn CFRunLoopStop(rl: CFRunLoopRef);
     fn CFRelease(cf: *const c_void);
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const core::ffi::c_char,
+        encoding: u32,
+    ) -> CFStringRef;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -253,11 +273,33 @@ struct MacHookGlobals {
     dispatcher: HookDispatcher,
     origin: Instant,
     locked: AtomicBool,
+    cursor_hidden: AtomicBool,
+    anchor_x: f64,
+    anchor_y: f64,
     last_flags: AtomicU64,
     tap_raw: AtomicUsize,
 }
 
 static MAC_GLOBALS: OnceLock<Arc<MacHookGlobals>> = OnceLock::new();
+
+/// Enables macOS `WindowServer` background cursor hiding and mouse disassociation so
+/// `CGDisplayHideCursor` and `CGAssociateMouseAndMouseCursorPosition(0)` work even when
+/// Unbezel is not the foreground application (standard technique used by Synergy/Deskflow).
+fn enable_background_cursor_control() {
+    // SAFETY: Standard CoreGraphics connection property setter using a valid NUL-terminated UTF-8 CFString.
+    unsafe {
+        let key = CFStringCreateWithCString(
+            ptr::null(),
+            c"SetsCursorInBackground".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if !key.is_null() {
+            let cid = CGSMainConnectionID();
+            let _ = CGSSetConnectionProperty(cid, cid, key, kCFBooleanTrue);
+            CFRelease(key);
+        }
+    }
+}
 
 pub fn query_primary_display() -> DisplaySpec {
     // SAFETY: Read-only CoreGraphics display metric queries.
@@ -289,6 +331,8 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
         ));
     }
 
+    enable_background_cursor_control();
+    let display = query_primary_display();
     let (tx, rx) = mpsc::sync_channel(4096);
     let tracker = Arc::new(HookLatencyTracker::new());
     let dispatcher = HookDispatcher::new(tx, tracker);
@@ -297,6 +341,9 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
         dispatcher,
         origin: Instant::now(),
         locked: AtomicBool::new(false),
+        cursor_hidden: AtomicBool::new(false),
+        anchor_x: f64::from(display.pixel_width) * 0.5,
+        anchor_y: f64::from(display.pixel_height) * 0.5,
         last_flags: AtomicU64::new(0),
         tap_raw: AtomicUsize::new(0),
     });
@@ -345,18 +392,33 @@ fn run_mac_event_tap(ready_tx: &mpsc::SyncSender<Result<usize, String>>) {
         | (1 << K_CG_EVENT_KEY_DOWN)
         | (1 << K_CG_EVENT_KEY_UP)
         | (1 << K_CG_EVENT_FLAGS_CHANGED)
-        | (1 << K_CG_EVENT_SCROLL_WHEEL);
+        | (1 << K_CG_EVENT_SCROLL_WHEEL)
+        | (1 << K_CG_EVENT_GESTURE)
+        | (1 << K_CG_EVENT_MAGNIFY)
+        | (1 << K_CG_EVENT_SWIPE)
+        | (1 << K_CG_EVENT_PRESSURE);
 
-    // SAFETY: Installs a CoreGraphics session event tap on this thread's CFRunLoop.
+    // SAFETY: Installs a CoreGraphics active event tap (preferring HID tap so clicks, hover,
+    // Dock, and Force Touch are intercepted before WindowServer; falling back to Session tap).
     unsafe {
-        let tap = CGEventTapCreate(
-            K_CG_SESSION_EVENT_TAP,
+        let mut tap = CGEventTapCreate(
+            K_CG_HID_EVENT_TAP,
             K_CG_HEAD_INSERT_EVENT_TAP,
             K_CG_EVENT_TAP_OPTION_DEFAULT,
             mask,
             mac_event_tap_callback,
             ptr::null_mut(),
         );
+        if tap.is_null() {
+            tap = CGEventTapCreate(
+                K_CG_SESSION_EVENT_TAP,
+                K_CG_HEAD_INSERT_EVENT_TAP,
+                K_CG_EVENT_TAP_OPTION_DEFAULT,
+                mask,
+                mac_event_tap_callback,
+                ptr::null_mut(),
+            );
+        }
         if tap.is_null() {
             let _ = ready_tx.send(Err("CGEventTapCreate returned null".to_owned()));
             return;
@@ -413,11 +475,22 @@ unsafe extern "C" fn mac_event_tap_callback(
                     let dx = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as f32;
                     let dy = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as f32;
                     if locked {
-                        g.dispatcher.dispatch(PlatformEvent::PointerDelta {
-                            dx_px: dx,
-                            dy_px: dy,
-                            now_ms,
-                        });
+                        if dx != 0.0 || dy != 0.0 {
+                            g.dispatcher.dispatch(PlatformEvent::PointerDelta {
+                                dx_px: dx,
+                                dy_px: dy,
+                                now_ms,
+                            });
+                        }
+                        // Guard against macOS Trackpad / WindowServer re-associating cursor in background.
+                        let loc = CGEventGetLocation(event);
+                        if (loc.x - g.anchor_x).abs() > 2.0 || (loc.y - g.anchor_y).abs() > 2.0 {
+                            let _ = CGAssociateMouseAndMouseCursorPosition(0);
+                            let _ = CGWarpMouseCursorPosition(CGPoint {
+                                x: g.anchor_x,
+                                y: g.anchor_y,
+                            });
+                        }
                         return ptr::null_mut();
                     }
                     let loc = CGEventGetLocation(event);
@@ -527,6 +600,12 @@ unsafe extern "C" fn mac_event_tap_callback(
                         return ptr::null_mut();
                     }
                 }
+                K_CG_EVENT_GESTURE | K_CG_EVENT_MAGNIFY | K_CG_EVENT_SWIPE
+                | K_CG_EVENT_PRESSURE
+                    if locked =>
+                {
+                    return ptr::null_mut();
+                }
                 _ => {}
             }
         }
@@ -542,9 +621,12 @@ struct MacInputCapture {
 
 impl Drop for MacInputCapture {
     fn drop(&mut self) {
-        // SAFETY: Re-associates cursor and stops the dedicated CFRunLoop thread.
+        // SAFETY: Restores cursor visibility/association and stops the dedicated CFRunLoop thread.
         unsafe {
-            let _ = CGAssociateMouseAndMouseCursorPosition(true);
+            let _ = CGAssociateMouseAndMouseCursorPosition(1);
+            if self.globals.cursor_hidden.swap(false, Ordering::AcqRel) {
+                let _ = CGDisplayShowCursor(CGMainDisplayID());
+            }
             if self.run_loop_raw != 0 {
                 CFRunLoopStop(self.run_loop_raw as CFRunLoopRef);
             }
@@ -556,12 +638,33 @@ impl InputCapture for MacInputCapture {
     fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError> {
         self.globals.locked.store(locked, Ordering::Release);
         let tap = self.globals.tap_raw.load(Ordering::Acquire) as CFMachPortRef;
-        // SAFETY: Ensures event tap is active and disassociates physical mouse while controlling peer.
+        // SAFETY: Ensures event tap is active, hides & pins cursor while controlling a remote peer,
+        // and restores cursor visibility & association on unlock.
         unsafe {
             if !tap.is_null() {
                 CGEventTapEnable(tap, true);
             }
-            CGAssociateMouseAndMouseCursorPosition(!locked);
+            if locked {
+                enable_background_cursor_control();
+                let _ = CGWarpMouseCursorPosition(CGPoint {
+                    x: self.globals.anchor_x,
+                    y: self.globals.anchor_y,
+                });
+                let _ = CGAssociateMouseAndMouseCursorPosition(0);
+                if self
+                    .globals
+                    .cursor_hidden
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let _ = CGDisplayHideCursor(CGMainDisplayID());
+                }
+            } else {
+                let _ = CGAssociateMouseAndMouseCursorPosition(1);
+                if self.globals.cursor_hidden.swap(false, Ordering::AcqRel) {
+                    let _ = CGDisplayShowCursor(CGMainDisplayID());
+                }
+            }
         }
         Ok(())
     }
@@ -569,16 +672,19 @@ impl InputCapture for MacInputCapture {
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         self.globals.locked.store(false, Ordering::Release);
         let tap = self.globals.tap_raw.load(Ordering::Acquire) as CFMachPortRef;
-        // SAFETY: Restores local cursor association, ensures tap enabled, and warps to crossing point.
+        // SAFETY: Restores local cursor association/visibility, ensures tap enabled, and warps to crossing point.
         unsafe {
             if !tap.is_null() {
                 CGEventTapEnable(tap, true);
             }
-            CGAssociateMouseAndMouseCursorPosition(true);
-            CGWarpMouseCursorPosition(CGPoint {
+            let _ = CGAssociateMouseAndMouseCursorPosition(1);
+            let _ = CGWarpMouseCursorPosition(CGPoint {
                 x: f64::from(x_px),
                 y: f64::from(y_px),
             });
+            if self.globals.cursor_hidden.swap(false, Ordering::AcqRel) {
+                let _ = CGDisplayShowCursor(CGMainDisplayID());
+            }
         }
         Ok(())
     }
