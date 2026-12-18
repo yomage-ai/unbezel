@@ -2,13 +2,15 @@
 //! and path-traversal-safe atomic file landing.
 
 use std::{
+    io::{Read as _, Write as _},
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
 use unbezel_proto::{CapturedScreen, PayloadId, decode_frame, encode_frame};
 
 use crate::error::TransportError;
@@ -23,7 +25,37 @@ const MAX_META_BYTES: usize = 64 * 1024;
 pub const MAX_CLIPBOARD_BULK_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Chunk size used for streaming files and clipboard bytes over QUIC Lane 3.
-pub const BULK_CHUNK_BYTES: usize = 64 * 1024;
+pub const BULK_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Bounded pipeline depth for outbound disk-reader -> QUIC writer chunks (4 MiB max in flight).
+const FILE_SEND_CHANNEL_DEPTH: usize = 8;
+
+/// Bounded pipeline depth for inbound QUIC reader -> disk-writer chunks.
+const FILE_RECV_CHANNEL_DEPTH: usize = 32;
+
+/// Handle to an accepted incoming Lane-3 unidirectional bulk stream whose body has not yet been read.
+///
+/// Spawn a task calling [`IncomingBulkStream::receive`] so large file transfers and small
+/// interactive payloads (screenshots, clipboard fetches) execute concurrently without blocking
+/// the session's accept loop.
+#[derive(Debug)]
+pub struct IncomingBulkStream {
+    recv: RecvStream,
+}
+
+impl IncomingBulkStream {
+    pub(crate) fn new(recv: RecvStream) -> Self {
+        Self { recv }
+    }
+
+    /// Reads, verifies (BLAKE3), and materializes the typed bulk payload into `inbox_dir`.
+    pub async fn receive(
+        mut self,
+        inbox_dir: &Path,
+    ) -> Result<ReceivedBulkPayload, TransportError> {
+        read_typed_bulk(&mut self.recv, inbox_dir).await
+    }
+}
 
 /// Descriptor sent at the start of a typed Lane-3 bulk stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,33 +148,81 @@ impl SentBulkSummary {
     }
 }
 
-/// Streams an in-memory clipboard payload over a low-priority QUIC stream with trailing BLAKE3 trailer.
+/// Streams an in-memory clipboard payload over a QUIC bulk stream with trailing BLAKE3 trailer.
 pub async fn write_clipboard_bulk(
     send: &mut SendStream,
     offer_id: PayloadId,
     mime_type: String,
     bytes: &[u8],
 ) -> Result<SentBulkSummary, TransportError> {
-    let started = Instant::now();
-    write_typed_header(
+    write_in_memory_bulk(
         send,
-        &BulkPayloadHeader {
-            kind: BulkPayloadKind::Clipboard {
-                offer_id,
-                mime_type,
-            },
-            total_bytes: bytes.len() as u64,
+        BulkPayloadKind::Clipboard {
+            offer_id,
+            mime_type,
         },
+        bytes,
     )
-    .await?;
+    .await
+}
 
-    let mut hasher = blake3::Hasher::new();
-    for chunk in bytes.chunks(BULK_CHUNK_BYTES) {
-        hasher.update(chunk);
-        send.write_all(chunk).await?;
-    }
-    let hash = hasher.finalize();
-    send.write_all(hash.as_bytes()).await?;
+/// Streams a captured screenshot over a QUIC bulk stream with trailing BLAKE3 trailer.
+pub async fn write_screenshot_bulk(
+    send: &mut SendStream,
+    capture: &CapturedScreen,
+) -> Result<SentBulkSummary, TransportError> {
+    write_in_memory_bulk(
+        send,
+        BulkPayloadKind::Screenshot {
+            request_id: capture.request_id,
+            width: capture.width,
+            height: capture.height,
+            logical_width: capture.logical_width,
+            logical_height: capture.logical_height,
+            scale_factor_bits: capture.scale_factor.to_bits(),
+            mime_type: capture.mime_type.clone(),
+        },
+        &capture.bytes,
+    )
+    .await
+}
+
+async fn write_in_memory_bulk(
+    send: &mut SendStream,
+    kind: BulkPayloadKind,
+    bytes: &[u8],
+) -> Result<SentBulkSummary, TransportError> {
+    let started = Instant::now();
+    let header = BulkPayloadHeader {
+        kind,
+        total_bytes: bytes.len() as u64,
+    };
+
+    let hash = if bytes.len() <= BULK_CHUNK_BYTES {
+        let encoded_meta = encode_frame(&header)?;
+        let meta_len = u32::try_from(encoded_meta.len())
+            .map_err(|_| TransportError::Handshake("bulk header too large".to_owned()))?;
+        let hash = blake3::hash(bytes);
+        let mut frame = Vec::with_capacity(1 + 4 + encoded_meta.len() + bytes.len() + 32);
+        frame.push(STREAM_TAG_TYPED_BULK);
+        frame.extend_from_slice(&meta_len.to_be_bytes());
+        frame.extend_from_slice(&encoded_meta);
+        frame.extend_from_slice(bytes);
+        frame.extend_from_slice(hash.as_bytes());
+        send.write_chunk(Bytes::from(frame)).await?;
+        hash
+    } else {
+        write_typed_header(send, &header).await?;
+        let mut hasher = blake3::Hasher::new();
+        for chunk in bytes.chunks(BULK_CHUNK_BYTES) {
+            hasher.update(chunk);
+            send.write_all(chunk).await?;
+        }
+        let hash = hasher.finalize();
+        send.write_all(hash.as_bytes()).await?;
+        hash
+    };
+
     send.finish()
         .map_err(|e| TransportError::Handshake(e.to_string()))?;
 
@@ -153,104 +233,26 @@ pub async fn write_clipboard_bulk(
     })
 }
 
-/// Streams a captured screenshot over a low-priority QUIC stream with trailing BLAKE3 trailer.
-pub async fn write_screenshot_bulk(
-    send: &mut SendStream,
-    capture: &CapturedScreen,
-) -> Result<SentBulkSummary, TransportError> {
-    let started = Instant::now();
-    write_typed_header(
-        send,
-        &BulkPayloadHeader {
-            kind: BulkPayloadKind::Screenshot {
-                request_id: capture.request_id,
-                width: capture.width,
-                height: capture.height,
-                logical_width: capture.logical_width,
-                logical_height: capture.logical_height,
-                scale_factor_bits: capture.scale_factor.to_bits(),
-                mime_type: capture.mime_type.clone(),
-            },
-            total_bytes: capture.bytes.len() as u64,
-        },
-    )
-    .await?;
-
-    let mut hasher = blake3::Hasher::new();
-    for chunk in capture.bytes.chunks(BULK_CHUNK_BYTES) {
-        hasher.update(chunk);
-        send.write_all(chunk).await?;
-    }
-    let hash = hasher.finalize();
-    send.write_all(hash.as_bytes()).await?;
-    send.finish()
-        .map_err(|e| TransportError::Handshake(e.to_string()))?;
-
-    Ok(SentBulkSummary {
-        bytes_transferred: capture.bytes.len() as u64,
-        blake3_hex: hash.to_hex().to_string(),
-        elapsed: started.elapsed(),
-    })
-}
-
-/// Streams a file from disk over a low-priority QUIC stream with streaming BLAKE3 integrity trailer.
+/// Streams a file from disk over a low-priority QUIC stream with pipelined disk I/O + BLAKE3 hashing.
 pub async fn write_shelf_file_bulk(
     send: &mut SendStream,
     payload_id: PayloadId,
     relative_path: String,
     source_path: &Path,
 ) -> Result<SentBulkSummary, TransportError> {
-    let started = Instant::now();
-    let meta = tokio::fs::metadata(source_path).await?;
-    let total_bytes = meta.len();
-
-    write_typed_header(
+    write_file_bulk_pipelined(
         send,
-        &BulkPayloadHeader {
-            kind: BulkPayloadKind::ShelfFile {
-                payload_id,
-                relative_path,
-            },
-            total_bytes,
+        BulkPayloadKind::ShelfFile {
+            payload_id,
+            relative_path,
         },
+        source_path,
     )
-    .await?;
-
-    let mut file = tokio::fs::File::open(source_path).await?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; BULK_CHUNK_BYTES];
-    let mut sent = 0u64;
-
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        send.write_all(&buf[..n]).await?;
-        sent += n as u64;
-    }
-
-    if sent != total_bytes {
-        return Err(TransportError::Handshake(format!(
-            "source file size changed mid-transfer: expected {total_bytes}, sent {sent}"
-        )));
-    }
-
-    let hash = hasher.finalize();
-    send.write_all(hash.as_bytes()).await?;
-    send.finish()
-        .map_err(|e| TransportError::Handshake(e.to_string()))?;
-
-    Ok(SentBulkSummary {
-        bytes_transferred: sent,
-        blake3_hex: hash.to_hex().to_string(),
-        elapsed: started.elapsed(),
-    })
+    .await
 }
 
 /// Streams a file from disk for an authorized bidirectional file push or pull operation,
-/// appending a trailing 32-byte BLAKE3 integrity digest.
+/// pipelining disk reads + BLAKE3 hashing concurrently with QUIC transmission.
 pub async fn write_direct_file_bulk(
     send: &mut SendStream,
     request_id: u64,
@@ -259,38 +261,137 @@ pub async fn write_direct_file_bulk(
     is_pull_reply: bool,
     source_path: &Path,
 ) -> Result<SentBulkSummary, TransportError> {
-    let started = Instant::now();
-    let meta = tokio::fs::metadata(source_path).await?;
-    let total_bytes = meta.len();
-
-    write_typed_header(
+    write_file_bulk_pipelined(
         send,
-        &BulkPayloadHeader {
-            kind: BulkPayloadKind::DirectFile {
-                request_id,
-                target_path,
-                overwrite,
-                is_pull_reply,
-            },
-            total_bytes,
+        BulkPayloadKind::DirectFile {
+            request_id,
+            target_path,
+            overwrite,
+            is_pull_reply,
         },
+        source_path,
     )
-    .await?;
+    .await
+}
 
-    let mut file = tokio::fs::File::open(source_path).await?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; BULK_CHUNK_BYTES];
-    let mut sent = 0u64;
-
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
+fn spawn_file_reader_pipeline(
+    path_owned: PathBuf,
+    meta_tx: oneshot::Sender<std::io::Result<u64>>,
+    chunk_tx: mpsc::Sender<std::io::Result<Bytes>>,
+) -> tokio::task::JoinHandle<std::io::Result<(u64, blake3::Hash)>> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<(u64, blake3::Hash)> {
+        let mut file = match std::fs::File::open(&path_owned) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = meta_tx.send(Err(e));
+                return Ok((0, blake3::Hasher::new().finalize()));
+            }
+        };
+        let total_bytes = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => {
+                let _ = meta_tx.send(Err(e));
+                return Ok((0, blake3::Hasher::new().finalize()));
+            }
+        };
+        if meta_tx.send(Ok(total_bytes)).is_err() {
+            return Ok((0, blake3::Hasher::new().finalize()));
         }
-        hasher.update(&buf[..n]);
-        send.write_all(&buf[..n]).await?;
-        sent += n as u64;
+
+        let parallel_hasher = if total_bytes > BULK_CHUNK_BYTES as u64 {
+            let (htx, mut hrx) = mpsc::channel::<Bytes>(FILE_SEND_CHANNEL_DEPTH * 2);
+            let (hres_tx, hres_rx) = oneshot::channel::<blake3::Hash>();
+            tokio::runtime::Handle::current().spawn_blocking(move || {
+                let mut hasher = blake3::Hasher::new();
+                while let Some(chunk) = hrx.blocking_recv() {
+                    hasher.update(&chunk);
+                }
+                let _ = hres_tx.send(hasher.finalize());
+            });
+            Some((htx, hres_rx))
+        } else {
+            None
+        };
+
+        let mut inline_hasher = parallel_hasher.is_none().then(blake3::Hasher::new);
+        let mut sent = 0u64;
+        loop {
+            let mut buf = vec![0u8; BULK_CHUNK_BYTES];
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match file.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        let _ = chunk_tx.blocking_send(Err(e));
+                        drop(parallel_hasher);
+                        return Ok((sent, blake3::Hasher::new().finalize()));
+                    }
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            buf.truncate(filled);
+            sent += filled as u64;
+            let bytes = Bytes::from(buf);
+            if let Some((ref htx, _)) = parallel_hasher {
+                if chunk_tx.blocking_send(Ok(bytes.clone())).is_err()
+                    || htx.blocking_send(bytes).is_err()
+                {
+                    break;
+                }
+            } else {
+                if let Some(ref mut hasher) = inline_hasher {
+                    hasher.update(&bytes);
+                }
+                if chunk_tx.blocking_send(Ok(bytes)).is_err() {
+                    break;
+                }
+            }
+        }
+
+        let hash = if let Some((htx, hres_rx)) = parallel_hasher {
+            drop(htx);
+            hres_rx
+                .blocking_recv()
+                .map_err(|_| std::io::Error::other("sender blake3 worker exited unexpectedly"))?
+        } else {
+            inline_hasher
+                .unwrap_or_else(blake3::Hasher::new)
+                .finalize()
+        };
+        Ok((sent, hash))
+    })
+}
+
+async fn write_file_bulk_pipelined(
+    send: &mut SendStream,
+    kind: BulkPayloadKind,
+    source_path: &Path,
+) -> Result<SentBulkSummary, TransportError> {
+    let started = Instant::now();
+    let (meta_tx, meta_rx) = oneshot::channel::<std::io::Result<u64>>();
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<std::io::Result<Bytes>>(FILE_SEND_CHANNEL_DEPTH);
+    let reader_task = spawn_file_reader_pipeline(source_path.to_path_buf(), meta_tx, chunk_tx);
+
+    let total_bytes = meta_rx
+        .await
+        .map_err(|_| {
+            TransportError::Handshake("file reader task exited before metadata".to_owned())
+        })??;
+
+    write_typed_header(send, &BulkPayloadHeader { kind, total_bytes }).await?;
+
+    while let Some(chunk_res) = chunk_rx.recv().await {
+        let chunk = chunk_res?;
+        send.write_chunk(chunk).await?;
     }
+
+    let (sent, hash) = reader_task
+        .await
+        .map_err(|e| TransportError::Handshake(format!("file reader task join failed: {e}")))??;
 
     if sent != total_bytes {
         return Err(TransportError::Handshake(format!(
@@ -298,7 +399,6 @@ pub async fn write_direct_file_bulk(
         )));
     }
 
-    let hash = hasher.finalize();
     send.write_all(hash.as_bytes()).await?;
     send.finish()
         .map_err(|e| TransportError::Handshake(e.to_string()))?;
@@ -479,10 +579,70 @@ async fn write_typed_header(
     let encoded = encode_frame(header)?;
     let len = u32::try_from(encoded.len())
         .map_err(|_| TransportError::Handshake("bulk header too large".to_owned()))?;
-    send.write_all(&[STREAM_TAG_TYPED_BULK]).await?;
-    send.write_all(&len.to_be_bytes()).await?;
-    send.write_all(&encoded).await?;
+    let mut buf = Vec::with_capacity(1 + 4 + encoded.len());
+    buf.push(STREAM_TAG_TYPED_BULK);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(&encoded);
+    send.write_all(&buf).await?;
     Ok(())
+}
+
+type WriterJoinHandle = tokio::task::JoinHandle<std::io::Result<Option<blake3::Hash>>>;
+type HasherJoinHandle = tokio::task::JoinHandle<blake3::Hash>;
+
+struct RecvFileWorkers {
+    write_tx: mpsc::Sender<Bytes>,
+    hash_tx: Option<mpsc::Sender<Bytes>>,
+    writer_task: WriterJoinHandle,
+    hash_task: Option<HasherJoinHandle>,
+}
+
+fn spawn_recv_file_workers(tmp_path: PathBuf, total_bytes: u64) -> RecvFileWorkers {
+    let (write_tx, mut write_rx) = mpsc::channel::<Bytes>(FILE_RECV_CHANNEL_DEPTH);
+    let use_parallel_hash = total_bytes > BULK_CHUNK_BYTES as u64;
+
+    let (hash_tx, hash_task) = if use_parallel_hash {
+        let (htx, mut hrx) = mpsc::channel::<Bytes>(FILE_RECV_CHANNEL_DEPTH);
+        let htask = tokio::task::spawn_blocking(move || -> blake3::Hash {
+            let mut hasher = blake3::Hasher::new();
+            while let Some(chunk) = hrx.blocking_recv() {
+                hasher.update(&chunk);
+            }
+            hasher.finalize()
+        });
+        (Some(htx), Some(htask))
+    } else {
+        (None, None)
+    };
+
+    let writer_task =
+        tokio::task::spawn_blocking(move || -> std::io::Result<Option<blake3::Hash>> {
+            let file = std::fs::File::create(&tmp_path)?;
+            let mut writer = std::io::BufWriter::with_capacity(BULK_CHUNK_BYTES, file);
+            let mut inline_hasher = (!use_parallel_hash).then(blake3::Hasher::new);
+            while let Some(chunk) = write_rx.blocking_recv() {
+                if let Some(ref mut hasher) = inline_hasher {
+                    hasher.update(&chunk);
+                }
+                writer.write_all(&chunk)?;
+            }
+            writer.flush()?;
+            Ok(inline_hasher.map(|h| h.finalize()))
+        });
+
+    RecvFileWorkers {
+        write_tx,
+        hash_tx,
+        writer_task,
+        hash_task,
+    }
+}
+
+async fn drain_recv_workers(writer_task: WriterJoinHandle, hash_task: Option<HasherJoinHandle>) {
+    let _ = writer_task.await;
+    if let Some(htask) = hash_task {
+        let _ = htask.await;
+    }
 }
 
 async fn stream_to_temp_file(
@@ -490,23 +650,88 @@ async fn stream_to_temp_file(
     tmp_path: &Path,
     total_bytes: u64,
 ) -> Result<blake3::Hash, TransportError> {
-    let mut file = tokio::fs::File::create(tmp_path).await?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; BULK_CHUNK_BYTES];
+    let RecvFileWorkers {
+        write_tx,
+        mut hash_tx,
+        writer_task,
+        hash_task,
+    } = spawn_recv_file_workers(tmp_path.to_path_buf(), total_bytes);
+
     let mut remaining = total_bytes;
-
+    let mut pipe_failed = false;
     while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        recv.read_exact(&mut buf[..to_read]).await?;
-        hasher.update(&buf[..to_read]);
-        file.write_all(&buf[..to_read]).await?;
-        remaining -= to_read as u64;
+        let to_read = usize::try_from(remaining)
+            .unwrap_or(BULK_CHUNK_BYTES)
+            .min(BULK_CHUNK_BYTES);
+        let chunk = match recv.read_chunk(to_read, true).await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                drop(write_tx);
+                drop(hash_tx);
+                drain_recv_workers(writer_task, hash_task).await;
+                return Err(TransportError::Handshake(format!(
+                    "bulk stream truncated with {remaining} bytes remaining"
+                )));
+            }
+            Err(e) => {
+                drop(write_tx);
+                drop(hash_tx);
+                drain_recv_workers(writer_task, hash_task).await;
+                return Err(match e {
+                    quinn::ReadError::ConnectionLost(ce) => TransportError::Connection(ce),
+                    other => TransportError::Handshake(format!("bulk stream read error: {other}")),
+                });
+            }
+        };
+        remaining -= chunk.bytes.len() as u64;
+        if let Some(ref htx) = hash_tx
+            && htx.send(chunk.bytes.clone()).await.is_err()
+        {
+            pipe_failed = true;
+            break;
+        }
+        if write_tx.send(chunk.bytes).await.is_err() {
+            pipe_failed = true;
+            break;
+        }
     }
-    file.flush().await?;
-    drop(file);
+    drop(write_tx);
+    drop(hash_tx.take());
 
-    let actual = hasher.finalize();
-    verify_trailing_hash(recv, &actual).await?;
+    if pipe_failed {
+        let io_res = writer_task
+            .await
+            .map_err(|e| TransportError::Handshake(format!("bulk writer join failed: {e}")))?;
+        if let Some(htask) = hash_task {
+            let _ = htask.await;
+        }
+        io_res?;
+        return Err(TransportError::Handshake(
+            "bulk writer exited before stream completed".to_owned(),
+        ));
+    }
+
+    // Read trailing 32-byte BLAKE3 digest while writer flushes & closes the temp file
+    // and the parallel hasher finalizes the last chunk.
+    let mut expected = [0u8; 32];
+    let hash_read = recv.read_exact(&mut expected).await;
+    let inline_hash = writer_task
+        .await
+        .map_err(|e| TransportError::Handshake(format!("bulk writer join failed: {e}")))??;
+    let actual = if let Some(htask) = hash_task {
+        htask
+            .await
+            .map_err(|e| TransportError::Handshake(format!("bulk hasher join failed: {e}")))?
+    } else {
+        inline_hash.unwrap_or_else(|| blake3::Hasher::new().finalize())
+    };
+    hash_read?;
+
+    if actual.as_bytes() != &expected {
+        return Err(TransportError::Handshake(
+            "BLAKE3 integrity check failed on bulk transfer".to_owned(),
+        ));
+    }
     Ok(actual)
 }
 

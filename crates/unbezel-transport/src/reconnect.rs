@@ -28,7 +28,7 @@ pub struct ReconnectPolicy {
 impl Default for ReconnectPolicy {
     fn default() -> Self {
         Self {
-            initial_backoff: Duration::from_millis(40),
+            initial_backoff: Duration::from_millis(8),
             max_backoff: Duration::from_millis(800),
             heartbeat_interval: Duration::from_millis(100),
             heartbeat_timeout: Duration::from_millis(300),
@@ -129,6 +129,7 @@ async fn run_supervisor(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut backoff = policy.initial_backoff;
+    let mut consecutive_failures: u32 = 0;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -143,6 +144,7 @@ async fn run_supervisor(
 
         if let Ok(session) = connect_result {
             backoff = policy.initial_backoff;
+            consecutive_failures = 0;
             {
                 let mut guard = active.lock().await;
                 *guard = Some(session.clone());
@@ -166,13 +168,19 @@ async fn run_supervisor(
                 reason,
             });
         } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 _ = addr_rx.changed() => {
                     backoff = policy.initial_backoff;
+                    consecutive_failures = 0;
                 }
                 () = time::sleep(backoff) => {
-                    backoff = (backoff * 2).min(policy.max_backoff);
+                    // Keep the first few retries at `initial_backoff` for fast peer restarts
+                    // and sleep-wake rebinds, then ramp exponentially up to `max_backoff`.
+                    if consecutive_failures >= 4 {
+                        backoff = (backoff * 2).min(policy.max_backoff);
+                    }
                 }
             }
         }

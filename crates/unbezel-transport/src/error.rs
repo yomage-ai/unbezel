@@ -25,3 +25,21 @@ pub enum TransportError {
     #[error("peer link is currently disconnected")]
     Disconnected,
 }
+
+impl TransportError {
+    /// Returns `true` when this error represents loss of the underlying QUIC connection or
+    /// endpoint shutdown, and `false` for per-stream framing/integrity/policy or local disk errors.
+    pub fn is_connection_closed(&self) -> bool {
+        matches!(
+            self,
+            Self::Disconnected
+                | Self::Connection(_)
+                | Self::Connect(quinn::ConnectError::EndpointStopping)
+                | Self::Write(quinn::WriteError::ConnectionLost(_))
+                | Self::ReadExact(quinn::ReadExactError::ReadError(
+                    quinn::ReadError::ConnectionLost(_)
+                ))
+                | Self::SendDatagram(quinn::SendDatagramError::ConnectionLost(_))
+        )
+    }
+}

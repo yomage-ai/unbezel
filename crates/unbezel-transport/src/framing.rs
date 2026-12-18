@@ -18,6 +18,9 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum stack buffer size for unreliable datagram encoding.
 const DATAGRAM_STACK_BUF: usize = 64;
 
+/// Maximum stack-encoded payload size for single-write coalesced control frames.
+const CONTROL_COALESCE_STACK_PAYLOAD: usize = 512;
+
 /// Summary statistics for a completed bulk transfer stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BulkStats {
@@ -45,10 +48,23 @@ pub fn decode_datagram_bytes(bytes: &[u8]) -> Result<DatagramFrame, TransportErr
 }
 
 /// Writes a length-prefixed [`ControlMessage`] onto the high-priority control stream.
+///
+/// Coalesces the 4-byte length prefix and payload into a single `write_all` call (using a
+/// stack buffer when `payload.len() <= 512` to avoid heap allocation on hot control traffic).
 pub async fn write_control_frame(
     send: &mut SendStream,
     msg: &ControlMessage,
 ) -> Result<(), TransportError> {
+    let mut stack = [0u8; 4 + CONTROL_COALESCE_STACK_PAYLOAD];
+    if let Ok(encoded) = encode_frame_into(msg, &mut stack[4..]) {
+        let len = encoded.len();
+        let len_u32 = u32::try_from(len)
+            .map_err(|_| TransportError::Handshake("control frame exceeds u32 length".to_owned()))?;
+        stack[..4].copy_from_slice(&len_u32.to_be_bytes());
+        send.write_all(&stack[..4 + len]).await?;
+        return Ok(());
+    }
+
     let payload = encode_frame(msg)?;
     let len = u32::try_from(payload.len())
         .map_err(|_| TransportError::Handshake("control frame exceeds u32 length".to_owned()))?;
@@ -59,8 +75,10 @@ pub async fn write_control_frame(
             MAX_CONTROL_FRAME_BYTES
         )));
     }
-    send.write_all(&len.to_be_bytes()).await?;
-    send.write_all(&payload).await?;
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    send.write_all(&frame).await?;
     Ok(())
 }
 
@@ -100,16 +118,19 @@ pub async fn write_bulk_stream(
     header[9..17].copy_from_slice(&total_bytes.to_be_bytes());
     send.write_all(&header).await?;
 
-    let chunk_len = chunk_size.clamp(4 * 1024, 256 * 1024);
-    let chunk = vec![0xA5u8; chunk_len];
+    let chunk_len = chunk_size.clamp(4 * 1024, 1024 * 1024);
+    let chunk = Bytes::from(vec![0xA5u8; chunk_len]);
     let mut remaining = total_bytes;
     while remaining > 0 {
         let to_write = (remaining as usize).min(chunk.len());
-        send.write_all(&chunk[..to_write]).await?;
+        send.write_chunk(chunk.slice(..to_write)).await?;
         remaining -= to_write as u64;
     }
     send.finish()
         .map_err(|e| TransportError::Handshake(e.to_string()))?;
+    // Wait for peer acknowledgement of FIN (or STOP_SENDING) so `elapsed` reflects true
+    // end-to-end wire transfer completion rather than local send-window queueing.
+    let _ = send.stopped().await;
 
     Ok(BulkStats {
         payload_id,
@@ -137,14 +158,16 @@ pub async fn read_bulk_stream(recv: &mut RecvStream) -> Result<BulkStats, Transp
     total_bytes_arr.copy_from_slice(&header[9..17]);
     let expected_bytes = u64::from_be_bytes(total_bytes_arr);
 
-    let mut scratch = vec![0u8; 64 * 1024];
     let mut received: u64 = 0;
-    while let Some(n) = recv
-        .read(&mut scratch)
+    while let Some(chunk) = recv
+        .read_chunk(512 * 1024, true)
         .await
-        .map_err(|e| TransportError::Handshake(format!("bulk read failed: {e}")))?
+        .map_err(|e| match e {
+            quinn::ReadError::ConnectionLost(ce) => TransportError::Connection(ce),
+            other => TransportError::Handshake(format!("bulk read failed: {other}")),
+        })?
     {
-        received += n as u64;
+        received += chunk.bytes.len() as u64;
     }
     if received != expected_bytes {
         return Err(TransportError::Handshake(format!(
