@@ -1,0 +1,1834 @@
+//! Multi-peer live Desk Space hub runtime supporting simultaneous connections across
+//! Windows, macOS, Linux, and Android with live 2D millimeter layout updates.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::{self, MissedTickBehavior},
+};
+use unbezel_core::{
+    Alignment, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice, SpaceLayout,
+    default_alignment_for_edge,
+};
+use unbezel_platform::{
+    ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, PlatformEvent, ScreenCapture,
+};
+use unbezel_proto::{
+    AgentAction, AgentActionResponse, AgentStateSnapshot, CapturedScreen, ControlMessage,
+    DatagramFrame, DeviceId, DeviceInfo, Edge, FileEntry, FocusState, KeyCode, KeyState, PayloadId,
+    PayloadOffer, ScreenCaptureRequest, ShelfItem,
+};
+use unbezel_transport::{PeerSession, ReceivedBulkPayload};
+
+use crate::{agent_exec::execute_agent_action, session::PlatformServices};
+
+/// Serializable snapshot of a connected remote peer and its physical millimeter placement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubPeerSnapshot {
+    pub device: DeviceInfo,
+    pub origin_x_mm: f32,
+    pub origin_y_mm: f32,
+    pub rtt_ms: f64,
+    pub remote_addr: String,
+    pub connected: bool,
+}
+
+/// Configuration for [`DeskHubRuntime`].
+#[derive(Debug, Clone)]
+pub struct HubConfig {
+    pub default_edge: Edge,
+    pub inbox_dir: PathBuf,
+    pub poll_local_clipboard: bool,
+    pub allow_agent: bool,
+    pub heartbeat_interval: Duration,
+    pub engine_config: EngineConfig,
+}
+
+impl HubConfig {
+    pub fn new(default_edge: Edge, inbox_dir: PathBuf) -> Self {
+        let engine_config = EngineConfig {
+            heartbeat_timeout_ms: 1_500,
+            ..EngineConfig::default()
+        };
+        Self {
+            default_edge,
+            inbox_dir,
+            poll_local_clipboard: true,
+            allow_agent: true,
+            heartbeat_interval: Duration::from_millis(100),
+            engine_config,
+        }
+    }
+}
+
+/// Commands controlling a live multi-peer [`DeskHubRuntime`].
+#[derive(Debug)]
+pub enum HubCommand {
+    AddPeer {
+        session: PeerSession,
+        preferred_edge: Option<Edge>,
+        origin_mm: Option<(f32, f32)>,
+    },
+    RemovePeer {
+        device_id: DeviceId,
+    },
+    UpdateDevicePosition {
+        device_id: DeviceId,
+        origin_x_mm: f32,
+        origin_y_mm: f32,
+    },
+    PlacePeerRelative {
+        device_id: DeviceId,
+        edge: Edge,
+        alignment: Alignment,
+    },
+    SetDefaultEdge {
+        edge: Edge,
+    },
+    SetAllowAgent {
+        allow: bool,
+    },
+    FocusDevice {
+        target: DeviceId,
+    },
+    FocusLocal,
+    EmergencyEscape,
+    PublishLocalClipboardNow,
+    RequestRemoteClipboardPaste {
+        mime_type: String,
+    },
+    DropFilesToEdge {
+        edge: Edge,
+        paths: Vec<PathBuf>,
+    },
+    TakeShelfItem {
+        payload_id: PayloadId,
+        from: Option<DeviceId>,
+    },
+    ListPeers {
+        reply: oneshot::Sender<Vec<HubPeerSnapshot>>,
+    },
+    GetLocalState {
+        reply: oneshot::Sender<AgentStateSnapshot>,
+    },
+    GetRemoteState {
+        target: DeviceId,
+        reply: oneshot::Sender<Result<AgentStateSnapshot, String>>,
+    },
+    CaptureLocalScreen {
+        request: ScreenCaptureRequest,
+        reply: oneshot::Sender<Result<CapturedScreen, String>>,
+    },
+    CaptureRemoteScreen {
+        target: DeviceId,
+        request: ScreenCaptureRequest,
+        reply: oneshot::Sender<Result<CapturedScreen, String>>,
+    },
+    ExecuteLocalAgentAction {
+        action: AgentAction,
+        reply: oneshot::Sender<AgentActionResponse>,
+    },
+    ExecuteRemoteAgentAction {
+        target: DeviceId,
+        action: AgentAction,
+        reply: oneshot::Sender<Result<AgentActionResponse, String>>,
+    },
+    Shutdown,
+}
+
+/// Notifications emitted by [`DeskHubRuntime`] for GUI / CLI / telemetry consumers.
+#[derive(Debug, Clone)]
+pub enum HubNotification {
+    PeerConnected(HubPeerSnapshot),
+    PeerDisconnected {
+        device_id: DeviceId,
+        reason: String,
+    },
+    LayoutChanged(Vec<HubPeerSnapshot>),
+    FocusChanged(FocusState),
+    ClipboardOfferReceived(PayloadOffer),
+    ClipboardMaterialized {
+        offer_id: PayloadId,
+        mime_type: String,
+        bytes_len: usize,
+        blake3_hex: String,
+        elapsed: Duration,
+    },
+    ShelfParked(ShelfItem),
+    ShelfFileReceived {
+        payload_id: PayloadId,
+        relative_path: String,
+        saved_path: PathBuf,
+        bytes_transferred: u64,
+        blake3_hex: String,
+        elapsed: Duration,
+    },
+    Warning(String),
+}
+
+/// Cloneable async client for driving a multi-peer [`DeskHubRuntime`].
+#[derive(Debug, Clone)]
+pub struct DeskHubClient {
+    cmd_tx: mpsc::UnboundedSender<HubCommand>,
+    local_device: DeviceInfo,
+    next_req_id: Arc<AtomicU64>,
+}
+
+impl DeskHubClient {
+    pub fn local_device(&self) -> &DeviceInfo {
+        &self.local_device
+    }
+
+    pub fn send(&self, cmd: HubCommand) -> Result<(), String> {
+        self.cmd_tx
+            .send(cmd)
+            .map_err(|_| "desk hub runtime shut down".to_owned())
+    }
+
+    fn alloc_req_id(&self) -> u64 {
+        self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub async fn list_peers(&self) -> Result<Vec<HubPeerSnapshot>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::ListPeers { reply: tx })?;
+        rx.await.map_err(|_| "hub closed before peers reply".to_owned())
+    }
+
+    pub async fn local_state(&self) -> Result<AgentStateSnapshot, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::GetLocalState { reply: tx })?;
+        rx.await.map_err(|_| "hub closed before local state reply".to_owned())
+    }
+
+    pub async fn remote_state(&self, target: DeviceId) -> Result<AgentStateSnapshot, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::GetRemoteState { target, reply: tx })?;
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| "remote state request timed out after 10s".to_owned())?
+            .map_err(|_| "hub closed before remote state reply".to_owned())?
+    }
+
+    pub async fn capture_local_screen(
+        &self,
+        mut request: ScreenCaptureRequest,
+    ) -> Result<CapturedScreen, String> {
+        if request.request_id == 0 {
+            request.request_id = self.alloc_req_id();
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::CaptureLocalScreen { request, reply: tx })?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| "local screenshot timed out after 15s".to_owned())?
+            .map_err(|_| "hub closed before local screenshot reply".to_owned())?
+    }
+
+    pub async fn capture_remote_screen(
+        &self,
+        target: DeviceId,
+        mut request: ScreenCaptureRequest,
+    ) -> Result<CapturedScreen, String> {
+        if request.request_id == 0 {
+            request.request_id = self.alloc_req_id();
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::CaptureRemoteScreen {
+            target,
+            request,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(20), rx)
+            .await
+            .map_err(|_| "remote screenshot timed out after 20s".to_owned())?
+            .map_err(|_| "hub closed before remote screenshot reply".to_owned())?
+    }
+
+    pub async fn exec_local_action(
+        &self,
+        action: AgentAction,
+    ) -> Result<AgentActionResponse, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::ExecuteLocalAgentAction { action, reply: tx })?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| "local agent action timed out after 15s".to_owned())?
+            .map_err(|_| "hub closed before action reply".to_owned())
+    }
+
+    pub async fn exec_remote_action(
+        &self,
+        target: DeviceId,
+        action: AgentAction,
+    ) -> Result<AgentActionResponse, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::ExecuteRemoteAgentAction {
+            target,
+            action,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| "remote agent action timed out after 15s".to_owned())?
+            .map_err(|_| "hub closed before remote action reply".to_owned())?
+    }
+}
+
+/// Running handle for [`DeskHubRuntime`].
+#[derive(Debug)]
+pub struct DeskHubHandle {
+    client: DeskHubClient,
+    pub notifications: mpsc::UnboundedReceiver<HubNotification>,
+    task: JoinHandle<mpsc::UnboundedReceiver<PlatformEvent>>,
+}
+
+impl DeskHubHandle {
+    pub fn client(&self) -> DeskHubClient {
+        self.client.clone()
+    }
+
+    pub fn send(&self, cmd: HubCommand) -> Result<(), String> {
+        self.client.send(cmd)
+    }
+
+    pub async fn shutdown(self) -> Result<mpsc::UnboundedReceiver<PlatformEvent>, String> {
+        let _ = self.client.send(HubCommand::Shutdown);
+        self.task
+            .await
+            .map_err(|e| format!("hub task join error: {e}"))
+    }
+}
+
+enum PeerWireEvent {
+    Datagram {
+        peer_id: DeviceId,
+        conn_gen: u64,
+        frame: DatagramFrame,
+    },
+    Control {
+        peer_id: DeviceId,
+        conn_gen: u64,
+        msg: ControlMessage,
+    },
+    Bulk {
+        peer_id: DeviceId,
+        conn_gen: u64,
+        payload: ReceivedBulkPayload,
+    },
+    Disconnected {
+        peer_id: DeviceId,
+        conn_gen: u64,
+        reason: String,
+    },
+}
+
+struct ConnectedPeer {
+    conn_gen: u64,
+    session: PeerSession,
+    tasks: [JoinHandle<()>; 3],
+}
+
+impl ConnectedPeer {
+    fn abort_all(&self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// Persistent multi-peer Desk Space runtime orchestrating arbitrary simultaneous peers.
+pub struct DeskHubRuntime {
+    local_device: DeviceInfo,
+    engine: DeskEngine,
+    effects_buf: Vec<EngineEffect>,
+    peers: HashMap<DeviceId, ConnectedPeer>,
+    remembered_positions: HashMap<DeviceId, (f32, f32)>,
+    next_conn_gen: u64,
+    wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
+    capture: Arc<dyn InputCapture>,
+    injector: Arc<dyn InputInjector>,
+    clipboard: Arc<dyn ClipboardBackend>,
+    edge_catcher: Arc<dyn EdgeCatcher>,
+    screen_capture: Arc<dyn ScreenCapture>,
+    config: HubConfig,
+    origin: Instant,
+    datagram_seq: u32,
+    last_clipboard_seq: u64,
+    last_clipboard_offer: Option<PayloadOffer>,
+    shelf_count: usize,
+    staged_files: HashMap<PayloadId, Vec<(String, PathBuf)>>,
+    next_remote_req_id: u64,
+    pending_captures: HashMap<u64, (DeviceId, oneshot::Sender<Result<CapturedScreen, String>>)>,
+    pending_actions: HashMap<u64, (DeviceId, oneshot::Sender<Result<AgentActionResponse, String>>)>,
+    pending_states: HashMap<u64, (DeviceId, oneshot::Sender<Result<AgentStateSnapshot, String>>)>,
+    agent_lease_until: Option<Instant>,
+    notify_tx: mpsc::UnboundedSender<HubNotification>,
+}
+
+impl std::fmt::Debug for DeskHubRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeskHubRuntime")
+            .field("local", &self.local_device.id)
+            .field("peers", &self.peers.len())
+            .field("focus", self.engine.focus())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeskHubRuntime {
+    /// Spawns a persistent multi-peer hub runtime onto the current Tokio runtime.
+    pub fn spawn(
+        local_device: DeviceInfo,
+        services: PlatformServices,
+        plat_rx: mpsc::UnboundedReceiver<PlatformEvent>,
+        config: HubConfig,
+    ) -> Result<DeskHubHandle, String> {
+        let mut layout = SpaceLayout::new();
+        layout
+            .add_device(PlacedDevice::new(local_device.clone(), 0.0, 0.0))
+            .map_err(|e| e.to_string())?;
+        let engine = DeskEngine::new(
+            local_device.id.clone(),
+            layout,
+            config.engine_config.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+        let (wire_tx, wire_rx) = mpsc::unbounded_channel();
+
+        let client = DeskHubClient {
+            cmd_tx,
+            local_device: local_device.clone(),
+            next_req_id: Arc::new(AtomicU64::new(0)),
+        };
+
+        let runtime = Self {
+            local_device,
+            engine,
+            effects_buf: Vec::with_capacity(32),
+            peers: HashMap::new(),
+            remembered_positions: HashMap::new(),
+            next_conn_gen: 0,
+            wire_tx,
+            capture: services.capture,
+            injector: services.injector,
+            clipboard: services.clipboard,
+            edge_catcher: services.edge_catcher,
+            screen_capture: services.screen_capture,
+            config,
+            origin: Instant::now(),
+            datagram_seq: 0,
+            last_clipboard_seq: 0,
+            last_clipboard_offer: None,
+            shelf_count: 0,
+            staged_files: HashMap::new(),
+            next_remote_req_id: 0,
+            pending_captures: HashMap::new(),
+            pending_actions: HashMap::new(),
+            pending_states: HashMap::new(),
+            agent_lease_until: None,
+            notify_tx,
+        };
+
+        let task = tokio::spawn(runtime.run_loop(plat_rx, cmd_rx, wire_rx));
+
+        Ok(DeskHubHandle {
+            client,
+            notifications: notify_rx,
+            task,
+        })
+    }
+
+    async fn run_loop(
+        mut self,
+        mut plat_rx: mpsc::UnboundedReceiver<PlatformEvent>,
+        mut cmd_rx: mpsc::UnboundedReceiver<HubCommand>,
+        mut wire_rx: mpsc::UnboundedReceiver<PeerWireEvent>,
+    ) -> mpsc::UnboundedReceiver<PlatformEvent> {
+        let mut hb_tick = time::interval(self.config.heartbeat_interval);
+        hb_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let mut cb_tick = time::interval(Duration::from_millis(500));
+        cb_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let (cb_tx, mut cb_rx) =
+            mpsc::unbounded_channel::<unbezel_platform::LocalClipboardMeta>();
+        let cb_inflight = Arc::new(AtomicBool::new(false));
+
+        loop {
+            tokio::select! {
+                Some(ev) = plat_rx.recv() => {
+                    self.handle_platform_event(ev).await;
+                }
+                Some(cmd) = cmd_rx.recv() => {
+                    if self.handle_command(cmd).await {
+                        break;
+                    }
+                }
+                Some(wire) = wire_rx.recv() => {
+                    self.handle_wire_event(wire).await;
+                }
+                Some(meta) = cb_rx.recv() => {
+                    if !self.peers.is_empty() && meta.sequence != self.last_clipboard_seq {
+                        self.last_clipboard_seq = meta.sequence;
+                        self.dispatch_engine(EngineInput::LocalClipboardChanged {
+                            mime_types: meta.mime_types,
+                            total_bytes: meta.total_bytes,
+                        })
+                        .await;
+                    }
+                }
+                _ = cb_tick.tick(), if self.config.poll_local_clipboard && !self.peers.is_empty() => {
+                    if cb_inflight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let clipboard = Arc::clone(&self.clipboard);
+                        let tx = cb_tx.clone();
+                        let inflight = Arc::clone(&cb_inflight);
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || clipboard.read_local_meta()).await;
+                            inflight.store(false, Ordering::Release);
+                            if let Ok(Ok(Some(meta))) = res {
+                                let _ = tx.send(meta);
+                            }
+                        });
+                    }
+                }
+                _ = hb_tick.tick(), if !self.peers.is_empty() => {
+                    self.handle_heartbeat_tick().await;
+                }
+            }
+        }
+
+        self.shutdown_all_peers();
+        plat_rx
+    }
+
+    fn add_peer(
+        &mut self,
+        session: PeerSession,
+        preferred_edge: Option<Edge>,
+        origin_mm: Option<(f32, f32)>,
+    ) {
+        let remote_device = session.remote_device().clone();
+        let peer_id = remote_device.id.clone();
+        if peer_id == self.local_device.id {
+            session.close("self connection ignored");
+            return;
+        }
+
+        // Replace existing session with same ID cleanly (e.g. fast reconnect).
+        if let Some(prev) = self.peers.remove(&peer_id) {
+            prev.abort_all();
+            prev.session.close("replaced by newer connection");
+        }
+
+        let now_ms = self.now_ms();
+        let placement_res = if let Some((ox, oy)) =
+            origin_mm.or_else(|| self.remembered_positions.get(&peer_id).copied())
+        {
+            self.engine
+                .upsert_peer_device(PlacedDevice::new(remote_device.clone(), ox, oy), now_ms)
+                .map(|()| PlacedDevice::new(remote_device.clone(), ox, oy))
+        } else {
+            let edge = self.choose_free_edge(preferred_edge.unwrap_or(self.config.default_edge));
+            let align = default_alignment_for_edge(edge);
+            self.engine
+                .place_or_move_peer_relative(remote_device.clone(), edge, align, now_ms)
+        };
+
+        let placed = match placement_res {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = self.notify_tx.send(HubNotification::Warning(format!(
+                    "无法将设备 `{peer_id}` 加入桌面拓扑: {e}"
+                )));
+                session.close("layout error");
+                return;
+            }
+        };
+        self.remembered_positions
+            .insert(peer_id.clone(), (placed.origin_x_mm, placed.origin_y_mm));
+
+        self.next_conn_gen = self.next_conn_gen.wrapping_add(1);
+        let conn_gen = self.next_conn_gen;
+
+        let tasks = spawn_peer_readers(
+            peer_id.clone(),
+            conn_gen,
+            session.clone(),
+            self.config.inbox_dir.clone(),
+            self.wire_tx.clone(),
+        );
+
+        let snap = HubPeerSnapshot {
+            device: remote_device,
+            origin_x_mm: placed.origin_x_mm,
+            origin_y_mm: placed.origin_y_mm,
+            rtt_ms: session.rtt().as_secs_f64() * 1000.0,
+            remote_addr: session.remote_addr().to_string(),
+            connected: true,
+        };
+
+        self.peers.insert(
+            peer_id,
+            ConnectedPeer {
+                conn_gen,
+                session,
+                tasks,
+            },
+        );
+
+        let _ = self.notify_tx.send(HubNotification::PeerConnected(snap));
+        let _ = self
+            .notify_tx
+            .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+    }
+
+    fn choose_free_edge(&self, preferred: Edge) -> Edge {
+        let Some(local) = self.engine.layout().get(&self.local_device.id) else {
+            return preferred;
+        };
+        let order = [
+            preferred,
+            Edge::Right,
+            Edge::Left,
+            Edge::Bottom,
+            Edge::Top,
+        ];
+        for edge in order {
+            let occupied = self.engine.layout().devices().any(|d| {
+                if d.info.id == self.local_device.id {
+                    return false;
+                }
+                match edge {
+                    Edge::Right => (d.left_mm() - local.right_mm()).abs() <= 5.0,
+                    Edge::Left => (local.left_mm() - d.right_mm()).abs() <= 5.0,
+                    Edge::Bottom => (d.top_mm() - local.bottom_mm()).abs() <= 5.0,
+                    Edge::Top => (local.top_mm() - d.bottom_mm()).abs() <= 5.0,
+                }
+            });
+            if !occupied {
+                return edge;
+            }
+        }
+        preferred
+    }
+
+    async fn remove_peer_internal(&mut self, peer_id: &DeviceId, reason: &str, close_quic: bool) {
+        if let Some(entry) = self.peers.remove(peer_id) {
+            entry.abort_all();
+            if close_quic {
+                entry.session.close(reason);
+            }
+        } else {
+            return;
+        }
+
+        // Fail any pending RPCs targeting this disconnected peer only.
+        self.pending_captures.retain(|_, (id, _)| id != peer_id);
+        self.pending_actions.retain(|_, (id, _)| id != peer_id);
+        self.pending_states.retain(|_, (id, _)| id != peer_id);
+
+        let now_ms = self.now_ms();
+        let effects = self.engine.remove_peer_device(peer_id, now_ms);
+        for effect in effects {
+            self.execute_effect(effect).await;
+        }
+
+        if self.peers.is_empty() {
+            self.agent_lease_until = None;
+            let _ = self.injector.release_all();
+            let _ = self.capture.set_capture_locked(false);
+        }
+
+        let _ = self.notify_tx.send(HubNotification::PeerDisconnected {
+            device_id: peer_id.clone(),
+            reason: reason.to_owned(),
+        });
+        let _ = self
+            .notify_tx
+            .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+    }
+
+    async fn handle_wire_event(&mut self, ev: PeerWireEvent) {
+        match ev {
+            PeerWireEvent::Datagram {
+                peer_id,
+                conn_gen,
+                frame,
+            } => {
+                let Some(peer) = self.peers.get(&peer_id) else {
+                    return;
+                };
+                if peer.conn_gen != conn_gen {
+                    return;
+                }
+                self.handle_incoming_datagram(&peer_id, frame);
+            }
+            PeerWireEvent::Control {
+                peer_id,
+                conn_gen,
+                msg,
+            } => {
+                if self
+                    .peers
+                    .get(&peer_id)
+                    .is_none_or(|p| p.conn_gen != conn_gen)
+                {
+                    return;
+                }
+                self.handle_incoming_control(&peer_id, msg).await;
+            }
+            PeerWireEvent::Bulk {
+                peer_id,
+                conn_gen,
+                payload,
+            } => {
+                if self
+                    .peers
+                    .get(&peer_id)
+                    .is_none_or(|p| p.conn_gen != conn_gen)
+                {
+                    return;
+                }
+                self.handle_received_bulk(payload);
+            }
+            PeerWireEvent::Disconnected {
+                peer_id,
+                conn_gen,
+                reason,
+            } => {
+                if self
+                    .peers
+                    .get(&peer_id)
+                    .is_some_and(|p| p.conn_gen == conn_gen)
+                {
+                    self.remove_peer_internal(&peer_id, &reason, false).await;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_platform_event(&mut self, event: PlatformEvent) {
+        match event {
+            PlatformEvent::PointerMove {
+                x_px,
+                y_px,
+                dx_px,
+                dy_px,
+                now_ms,
+            } => {
+                if self.peers.is_empty() {
+                    return;
+                }
+                self.dispatch_engine(EngineInput::LocalPointerMove {
+                    x_px,
+                    y_px,
+                    dx_px,
+                    dy_px,
+                    now_ms,
+                })
+                .await;
+            }
+            PlatformEvent::PointerDelta {
+                dx_px,
+                dy_px,
+                now_ms,
+            } => {
+                self.dispatch_engine(EngineInput::RemotePointerDelta {
+                    dx_px,
+                    dy_px,
+                    now_ms,
+                })
+                .await;
+            }
+            PlatformEvent::Scroll { dx, dy, .. } => {
+                if self.engine.focus().is_remote() {
+                    let active = self.engine.focus().active_device.clone();
+                    if let Some(peer) = self.peers.get(&active) {
+                        self.datagram_seq = self.datagram_seq.wrapping_add(1);
+                        let _ = peer.session.send_datagram(&DatagramFrame::Scroll {
+                            seq: self.datagram_seq,
+                            dx,
+                            dy,
+                        });
+                    }
+                }
+            }
+            PlatformEvent::Key {
+                code,
+                state,
+                now_ms,
+            } => {
+                if code == KeyCode::Escape
+                    && state == KeyState::Down
+                    && self
+                        .agent_lease_until
+                        .is_some_and(|until| Instant::now() < until)
+                {
+                    self.agent_lease_until = None;
+                    let _ = self.injector.release_all();
+                    let _ = self.notify_tx.send(HubNotification::Warning(
+                        "Human override (Esc): cancelled active remote agent lease and released synthetic inputs"
+                            .to_owned(),
+                    ));
+                }
+                if !self.peers.is_empty() || self.engine.focus().is_remote() {
+                    self.dispatch_engine(EngineInput::LocalKey {
+                        code,
+                        state,
+                        now_ms,
+                    })
+                    .await;
+                }
+            }
+            PlatformEvent::MouseButton { button, state } => {
+                if self.engine.focus().is_remote() {
+                    self.dispatch_engine(EngineInput::LocalMouseButton { button, state })
+                        .await;
+                }
+            }
+            PlatformEvent::ForegroundApp {
+                app_name,
+                fullscreen,
+            } => {
+                let local_id = self.local_device.id.clone();
+                self.dispatch_engine(EngineInput::SetFullscreen {
+                    device: local_id.clone(),
+                    fullscreen,
+                })
+                .await;
+                self.dispatch_engine(EngineInput::SetForegroundApp {
+                    device: local_id.clone(),
+                    app_name: app_name.clone(),
+                })
+                .await;
+                let msg = ControlMessage::ForegroundAppChanged {
+                    device: local_id,
+                    app_name,
+                };
+                self.broadcast_control(&msg).await;
+            }
+            PlatformEvent::ClipboardChanged {
+                mime_types,
+                total_bytes,
+            } => {
+                if !self.peers.is_empty() {
+                    self.dispatch_engine(EngineInput::LocalClipboardChanged {
+                        mime_types,
+                        total_bytes,
+                    })
+                    .await;
+                }
+            }
+            PlatformEvent::EdgeFilesDropped {
+                edge,
+                paths,
+                now_ms,
+            } => {
+                if !self.peers.is_empty() {
+                    self.stage_and_park_files(edge, paths, now_ms).await;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_command(&mut self, cmd: HubCommand) -> bool {
+        let now_ms = self.now_ms();
+        match cmd {
+            HubCommand::AddPeer {
+                session,
+                preferred_edge,
+                origin_mm,
+            } => {
+                self.add_peer(session, preferred_edge, origin_mm);
+            }
+            HubCommand::RemovePeer { device_id } => {
+                self.remove_peer_internal(&device_id, "user disconnected", true)
+                    .await;
+            }
+            HubCommand::UpdateDevicePosition {
+                device_id,
+                origin_x_mm,
+                origin_y_mm,
+            } => {
+                self.remembered_positions
+                    .insert(device_id.clone(), (origin_x_mm, origin_y_mm));
+                if let Err(e) =
+                    self.engine
+                        .update_device_position(&device_id, origin_x_mm, origin_y_mm)
+                {
+                    let _ = self.notify_tx.send(HubNotification::Warning(format!(
+                        "更新设备 `{device_id}` 布局失败: {e}"
+                    )));
+                } else {
+                    let _ = self
+                        .notify_tx
+                        .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+                }
+            }
+            HubCommand::PlacePeerRelative {
+                device_id,
+                edge,
+                alignment,
+            } => {
+                if let Some(peer) = self.peers.get(&device_id) {
+                    let dev = peer.session.remote_device().clone();
+                    match self
+                        .engine
+                        .place_or_move_peer_relative(dev, edge, alignment, now_ms)
+                    {
+                        Ok(placed) => {
+                            self.remembered_positions
+                                .insert(device_id, (placed.origin_x_mm, placed.origin_y_mm));
+                            let _ = self
+                                .notify_tx
+                                .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+                        }
+                        Err(e) => {
+                            let _ = self.notify_tx.send(HubNotification::Warning(format!(
+                                "重排设备 `{device_id}` 失败: {e}"
+                            )));
+                        }
+                    }
+                }
+            }
+            HubCommand::SetDefaultEdge { edge } => {
+                self.config.default_edge = edge;
+            }
+            HubCommand::SetAllowAgent { allow } => {
+                self.config.allow_agent = allow;
+            }
+            HubCommand::FocusDevice { target } => {
+                self.dispatch_engine(EngineInput::FocusDevice { target, now_ms })
+                    .await;
+            }
+            HubCommand::FocusLocal => {
+                let target = self.local_device.id.clone();
+                self.dispatch_engine(EngineInput::FocusDevice { target, now_ms })
+                    .await;
+            }
+            HubCommand::EmergencyEscape => {
+                self.dispatch_engine(EngineInput::EmergencyEscape { now_ms })
+                    .await;
+            }
+            HubCommand::PublishLocalClipboardNow => {
+                self.poll_and_publish_clipboard(true).await;
+            }
+            HubCommand::RequestRemoteClipboardPaste { mime_type } => {
+                let requester = self.local_device.id.clone();
+                self.dispatch_engine(EngineInput::RequestClipboardPaste {
+                    requester,
+                    mime_type,
+                })
+                .await;
+            }
+            HubCommand::DropFilesToEdge { edge, paths } => {
+                self.stage_and_park_files(edge, paths, now_ms).await;
+            }
+            HubCommand::TakeShelfItem { payload_id, from } => {
+                let target = self.local_device.id.clone();
+                let msg = ControlMessage::ShelfTake { payload_id, target };
+                if let Some(peer_id) = from {
+                    if let Some(peer) = self.peers.get(&peer_id) {
+                        let _ = peer.session.send_control(&msg).await;
+                    }
+                } else {
+                    self.broadcast_control(&msg).await;
+                }
+            }
+            HubCommand::ListPeers { reply } => {
+                let _ = reply.send(self.build_peer_snapshots());
+            }
+            HubCommand::GetLocalState { reply } => {
+                let _ = reply.send(self.build_local_state_snapshot());
+            }
+            HubCommand::GetRemoteState { target, reply } => {
+                let Some(peer) = self.peers.get(&target) else {
+                    let _ = reply.send(Err(format!("peer `{target}` is not connected")));
+                    return false;
+                };
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                let session = peer.session.clone();
+                self.pending_states.insert(request_id, (target, reply));
+                if let Err(e) = session
+                    .send_control(&ControlMessage::AgentStateRequest { request_id })
+                    .await
+                    && let Some((_, tx)) = self.pending_states.remove(&request_id)
+                {
+                    let _ = tx.send(Err(format!("send state request failed: {e}")));
+                }
+            }
+            HubCommand::CaptureLocalScreen { request, reply } => {
+                let capture = Arc::clone(&self.screen_capture);
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || capture.capture_screen(&request))
+                        .await
+                        .map_err(|e| format!("capture task panicked: {e}"))
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    let _ = reply.send(res);
+                });
+            }
+            HubCommand::CaptureRemoteScreen {
+                target,
+                mut request,
+                reply,
+            } => {
+                let Some(peer) = self.peers.get(&target) else {
+                    let _ = reply.send(Err(format!("peer `{target}` is not connected")));
+                    return false;
+                };
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                request.request_id = request_id;
+                let session = peer.session.clone();
+                self.pending_captures.insert(request_id, (target, reply));
+                if let Err(e) = session
+                    .send_control(&ControlMessage::AgentCaptureRequest(Box::new(request)))
+                    .await
+                    && let Some((_, tx)) = self.pending_captures.remove(&request_id)
+                {
+                    let _ = tx.send(Err(format!("send capture request failed: {e}")));
+                }
+            }
+            HubCommand::ExecuteLocalAgentAction { action, reply } => {
+                let injector = Arc::clone(&self.injector);
+                let clipboard = Arc::clone(&self.clipboard);
+                tokio::spawn(async move {
+                    let resp = execute_agent_action(0, action, injector, clipboard).await;
+                    let _ = reply.send(resp);
+                });
+            }
+            HubCommand::ExecuteRemoteAgentAction {
+                target,
+                action,
+                reply,
+            } => {
+                let Some(peer) = self.peers.get(&target) else {
+                    let _ = reply.send(Err(format!("peer `{target}` is not connected")));
+                    return false;
+                };
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                let session = peer.session.clone();
+                self.pending_actions.insert(request_id, (target, reply));
+                if let Err(e) = session
+                    .send_control(&ControlMessage::AgentActionRequest {
+                        request_id,
+                        action: Box::new(action),
+                    })
+                    .await
+                    && let Some((_, tx)) = self.pending_actions.remove(&request_id)
+                {
+                    let _ = tx.send(Err(format!("send action request failed: {e}")));
+                }
+            }
+            HubCommand::Shutdown => return true,
+        }
+        false
+    }
+
+    fn handle_incoming_datagram(&self, peer_id: &DeviceId, frame: DatagramFrame) {
+        match frame {
+            DatagramFrame::PointerDelta { dx, dy, .. } => {
+                let _ = self.injector.move_delta(dx, dy);
+            }
+            DatagramFrame::PointerWarp { x_px, y_px, .. } => {
+                let _ = self.injector.warp_absolute(x_px, y_px);
+            }
+            DatagramFrame::Scroll { dx, dy, .. } => {
+                let _ = self.injector.scroll(dx, dy);
+            }
+            DatagramFrame::Ping { seq, sent_at_us } => {
+                if let Some(peer) = self.peers.get(peer_id) {
+                    let _ = peer
+                        .session
+                        .send_datagram(&DatagramFrame::Pong { seq, sent_at_us });
+                }
+            }
+            DatagramFrame::Pong { .. } => {}
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_incoming_control(&mut self, peer_id: &DeviceId, msg: ControlMessage) {
+        let now_ms = self.now_ms();
+        match msg {
+            ControlMessage::Heartbeat { sent_at_ms } => {
+                self.dispatch_engine(EngineInput::HeartbeatReceived {
+                    device: peer_id.clone(),
+                    now_ms,
+                })
+                .await;
+                if let Some(peer) = self.peers.get(peer_id) {
+                    let _ = peer
+                        .session
+                        .send_control(&ControlMessage::HeartbeatAck { sent_at_ms })
+                        .await;
+                }
+            }
+            ControlMessage::HeartbeatAck { .. } => {
+                self.dispatch_engine(EngineInput::HeartbeatReceived {
+                    device: peer_id.clone(),
+                    now_ms,
+                })
+                .await;
+            }
+            ControlMessage::FocusEnter {
+                entry_x_px,
+                entry_y_px,
+                ..
+            } => {
+                let _ = self.injector.warp_absolute(entry_x_px, entry_y_px);
+            }
+            ControlMessage::FocusLeave { .. } | ControlMessage::ReleaseAllInputs => {
+                let _ = self.injector.release_all();
+            }
+            ControlMessage::Key { code, state } => {
+                let _ = self.injector.key(code, state);
+            }
+            ControlMessage::MouseButton { button, state } => {
+                let _ = self.injector.mouse_button(button, state);
+            }
+            ControlMessage::ForegroundAppChanged { device, app_name } => {
+                self.dispatch_engine(EngineInput::SetForegroundApp { device, app_name })
+                    .await;
+            }
+            ControlMessage::ClipboardOffer(offer) => {
+                self.last_clipboard_offer = Some(offer.clone());
+                let _ = self.clipboard.advertise_remote_lazy(&offer);
+                let _ = self
+                    .notify_tx
+                    .send(HubNotification::ClipboardOfferReceived(offer.clone()));
+                self.dispatch_engine(EngineInput::RemoteClipboardOffer(offer))
+                    .await;
+            }
+            ControlMessage::ClipboardFetchRequest {
+                offer_id,
+                mime_type,
+            } => {
+                self.serve_clipboard_fetch(peer_id, offer_id, mime_type);
+            }
+            ControlMessage::ShelfPark(item) => {
+                self.shelf_count = self.shelf_count.saturating_add(1);
+                let _ = self
+                    .edge_catcher
+                    .set_active_edge(Some(item.origin_edge.opposite()), self.shelf_count);
+                let _ = self.notify_tx.send(HubNotification::ShelfParked(item));
+            }
+            ControlMessage::ShelfTake { payload_id, .. } => {
+                self.serve_shelf_take(peer_id, payload_id);
+            }
+            ControlMessage::AgentCaptureRequest(req) => {
+                self.serve_agent_capture(peer_id, *req).await;
+            }
+            ControlMessage::AgentCaptureError { request_id, error } => {
+                if let Some((_, tx)) = self.pending_captures.remove(&request_id) {
+                    let _ = tx.send(Err(error));
+                }
+            }
+            ControlMessage::AgentActionRequest { request_id, action } => {
+                self.serve_agent_action(peer_id, request_id, *action).await;
+            }
+            ControlMessage::AgentActionResponse(resp) => {
+                if let Some((_, tx)) = self.pending_actions.remove(&resp.request_id) {
+                    let _ = tx.send(Ok(*resp));
+                }
+            }
+            ControlMessage::AgentStateRequest { request_id } => {
+                let snapshot = self.build_local_state_snapshot();
+                if let Some(peer) = self.peers.get(peer_id) {
+                    let _ = peer
+                        .session
+                        .send_control(&ControlMessage::AgentStateResponse {
+                            request_id,
+                            snapshot: Box::new(snapshot),
+                        })
+                        .await;
+                }
+            }
+            ControlMessage::AgentStateResponse {
+                request_id,
+                snapshot,
+            } => {
+                if let Some((_, tx)) = self.pending_states.remove(&request_id) {
+                    let _ = tx.send(Ok(*snapshot));
+                }
+            }
+            ControlMessage::Hello { .. }
+            | ControlMessage::ShelfClear
+            | ControlMessage::StreamRouteUpdate(_) => {}
+        }
+    }
+
+    fn handle_received_bulk(&mut self, bulk: ReceivedBulkPayload) {
+        match bulk {
+            ReceivedBulkPayload::Clipboard {
+                offer_id,
+                mime_type,
+                bytes,
+                blake3_hex,
+                elapsed,
+            } => {
+                if let Err(e) = self.clipboard.write_local_bytes(&mime_type, &bytes) {
+                    let _ = self.notify_tx.send(HubNotification::Warning(format!(
+                        "write clipboard failed: {e}"
+                    )));
+                }
+                if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
+                    self.last_clipboard_seq = meta.sequence;
+                }
+                let _ = self
+                    .notify_tx
+                    .send(HubNotification::ClipboardMaterialized {
+                        offer_id,
+                        mime_type,
+                        bytes_len: bytes.len(),
+                        blake3_hex,
+                        elapsed,
+                    });
+            }
+            ReceivedBulkPayload::ShelfFile {
+                payload_id,
+                relative_path,
+                saved_path,
+                bytes_transferred,
+                blake3_hex,
+                elapsed,
+            } => {
+                self.shelf_count = self.shelf_count.saturating_sub(1);
+                let _ = self.edge_catcher.set_active_edge(None, self.shelf_count);
+                let _ = self.notify_tx.send(HubNotification::ShelfFileReceived {
+                    payload_id,
+                    relative_path,
+                    saved_path,
+                    bytes_transferred,
+                    blake3_hex,
+                    elapsed,
+                });
+            }
+            ReceivedBulkPayload::Screenshot {
+                request_id,
+                width,
+                height,
+                logical_width,
+                logical_height,
+                scale_factor_bits,
+                mime_type,
+                bytes,
+                ..
+            } => {
+                if let Some((_, tx)) = self.pending_captures.remove(&request_id) {
+                    let _ = tx.send(Ok(CapturedScreen {
+                        request_id,
+                        width,
+                        height,
+                        logical_width,
+                        logical_height,
+                        scale_factor: f32::from_bits(scale_factor_bits),
+                        mime_type,
+                        bytes,
+                    }));
+                }
+            }
+        }
+    }
+
+    fn build_peer_snapshots(&self) -> Vec<HubPeerSnapshot> {
+        let mut out = Vec::with_capacity(self.peers.len());
+        for (id, entry) in &self.peers {
+            let (ox, oy) = self
+                .engine
+                .layout()
+                .get(id)
+                .map_or((0.0, 0.0), |p| (p.origin_x_mm, p.origin_y_mm));
+            out.push(HubPeerSnapshot {
+                device: entry.session.remote_device().clone(),
+                origin_x_mm: ox,
+                origin_y_mm: oy,
+                rtt_ms: entry.session.rtt().as_secs_f64() * 1000.0,
+                remote_addr: entry.session.remote_addr().to_string(),
+                connected: true,
+            });
+        }
+        out.sort_by(|a, b| a.device.id.cmp(&b.device.id));
+        out
+    }
+
+    fn build_local_state_snapshot(&self) -> AgentStateSnapshot {
+        let (cursor_x_px, cursor_y_px) = self.injector.cursor_position();
+        AgentStateSnapshot {
+            device: self.local_device.clone(),
+            focus: self.engine.focus().clone(),
+            cursor_x_px,
+            cursor_y_px,
+            held_keys: self.injector.held_keys(),
+            held_buttons: self.injector.held_buttons(),
+            agent_enabled: self.config.allow_agent,
+            last_clipboard_offer: self.last_clipboard_offer.clone(),
+            shelf_count: self.shelf_count,
+        }
+    }
+
+    async fn serve_agent_capture(&self, peer_id: &DeviceId, req: ScreenCaptureRequest) {
+        let Some(peer) = self.peers.get(peer_id) else {
+            return;
+        };
+        let request_id = req.request_id;
+        let session = peer.session.clone();
+        if !self.config.allow_agent {
+            let _ = session
+                .send_control(&ControlMessage::AgentCaptureError {
+                    request_id,
+                    error: "remote agent control is disabled on this peer".to_owned(),
+                })
+                .await;
+            return;
+        }
+        let capture = Arc::clone(&self.screen_capture);
+        let notify = self.notify_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || capture.capture_screen(&req))
+                .await
+                .map_err(|e| format!("screen capture task panicked: {e}"))
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            match result {
+                Ok(captured) => {
+                    if let Err(e) = session.send_screenshot_bulk(&captured).await {
+                        let _ = notify.send(HubNotification::Warning(format!(
+                            "send screenshot bulk failed: {e}"
+                        )));
+                        let _ = session
+                            .send_control(&ControlMessage::AgentCaptureError {
+                                request_id,
+                                error: e.to_string(),
+                            })
+                            .await;
+                    }
+                }
+                Err(error) => {
+                    let _ = session
+                        .send_control(&ControlMessage::AgentCaptureError { request_id, error })
+                        .await;
+                }
+            }
+        });
+    }
+
+    async fn serve_agent_action(
+        &mut self,
+        peer_id: &DeviceId,
+        request_id: u64,
+        action: AgentAction,
+    ) {
+        let Some(peer) = self.peers.get(peer_id) else {
+            return;
+        };
+        let session = peer.session.clone();
+        if !self.config.allow_agent {
+            let _ = session
+                .send_control(&ControlMessage::AgentActionResponse(Box::new(
+                    AgentActionResponse {
+                        request_id,
+                        ok: false,
+                        error: Some("remote agent control is disabled on this peer".to_owned()),
+                        clipboard_bytes: None,
+                    },
+                )))
+                .await;
+            return;
+        }
+        self.agent_lease_until = Some(Instant::now() + Duration::from_secs(5));
+        let injector = Arc::clone(&self.injector);
+        let clipboard = Arc::clone(&self.clipboard);
+        tokio::spawn(async move {
+            let resp = execute_agent_action(request_id, action, injector, clipboard).await;
+            let _ = session
+                .send_control(&ControlMessage::AgentActionResponse(Box::new(resp)))
+                .await;
+        });
+    }
+
+    async fn handle_heartbeat_tick(&mut self) {
+        let now_ms = self.now_ms();
+        let peer_sessions: Vec<(DeviceId, PeerSession)> = self
+            .peers
+            .iter()
+            .map(|(id, p)| (id.clone(), p.session.clone()))
+            .collect();
+
+        let mut failed = Vec::new();
+        for (id, session) in peer_sessions {
+            if let Err(e) = session
+                .send_control(&ControlMessage::Heartbeat { sent_at_ms: now_ms })
+                .await
+            {
+                failed.push((id, format!("heartbeat send failed: {e}")));
+            }
+        }
+        for (id, reason) in failed {
+            self.remove_peer_internal(&id, &reason, false).await;
+        }
+
+        self.dispatch_engine(EngineInput::Tick { now_ms }).await;
+    }
+
+    async fn poll_and_publish_clipboard(&mut self, force: bool) {
+        if let Ok(Some(meta)) = self.clipboard.read_local_meta()
+            && (force || meta.sequence != self.last_clipboard_seq)
+        {
+            self.last_clipboard_seq = meta.sequence;
+            self.dispatch_engine(EngineInput::LocalClipboardChanged {
+                mime_types: meta.mime_types,
+                total_bytes: meta.total_bytes,
+            })
+            .await;
+        }
+    }
+
+    async fn stage_and_park_files(&mut self, edge: Edge, paths: Vec<PathBuf>, now_ms: u64) {
+        let mut entries = Vec::new();
+        let mut staged = Vec::new();
+
+        for path in paths {
+            let Ok(meta) = tokio::fs::metadata(&path).await else {
+                continue;
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            let rel_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file.bin")
+                .to_owned();
+            entries.push(FileEntry {
+                relative_path: rel_name.clone(),
+                size_bytes: meta.len(),
+                is_dir: false,
+            });
+            staged.push((rel_name, path));
+        }
+
+        if entries.is_empty() {
+            return;
+        }
+
+        self.engine.handle_into(
+            EngineInput::EdgeShelfDrop {
+                edge,
+                entries,
+                now_ms,
+            },
+            &mut self.effects_buf,
+        );
+        let emitted: Vec<EngineEffect> = std::mem::take(&mut self.effects_buf);
+        for effect in emitted {
+            if let EngineEffect::BroadcastControl {
+                message: ControlMessage::ShelfPark(ref item),
+            } = effect
+            {
+                self.staged_files.insert(item.offer.id, staged.clone());
+            }
+            self.execute_effect(effect).await;
+        }
+    }
+
+    fn serve_clipboard_fetch(&self, peer_id: &DeviceId, offer_id: PayloadId, mime_type: String) {
+        let Some(peer) = self.peers.get(peer_id) else {
+            return;
+        };
+        let clipboard = Arc::clone(&self.clipboard);
+        let session = peer.session.clone();
+        let notify = self.notify_tx.clone();
+        tokio::spawn(async move {
+            let bytes = match tokio::task::spawn_blocking(move || {
+                clipboard.read_local_bytes(&mime_type).map(|b| (mime_type, b))
+            })
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    let _ = notify.send(HubNotification::Warning(format!(
+                        "read local clipboard failed: {e}"
+                    )));
+                    return;
+                }
+                Err(e) => {
+                    let _ = notify.send(HubNotification::Warning(format!(
+                        "clipboard worker join failed: {e}"
+                    )));
+                    return;
+                }
+            };
+            if let Err(e) = session
+                .send_clipboard_bulk(offer_id, bytes.0, &bytes.1)
+                .await
+            {
+                let _ = notify.send(HubNotification::Warning(format!(
+                    "clipboard bulk send failed: {e}"
+                )));
+            }
+        });
+    }
+
+    fn serve_shelf_take(&mut self, peer_id: &DeviceId, payload_id: PayloadId) {
+        let Some(peer) = self.peers.get(peer_id) else {
+            return;
+        };
+        let Some(files) = self.staged_files.remove(&payload_id) else {
+            return;
+        };
+        let session = peer.session.clone();
+        let notify = self.notify_tx.clone();
+        tokio::spawn(async move {
+            for (rel_path, src_path) in files {
+                if let Err(e) = session
+                    .send_shelf_file_bulk(payload_id, rel_path, &src_path)
+                    .await
+                {
+                    let _ = notify.send(HubNotification::Warning(format!(
+                        "shelf file send failed: {e}"
+                    )));
+                }
+            }
+        });
+    }
+
+    async fn broadcast_control(&self, msg: &ControlMessage) {
+        for peer in self.peers.values() {
+            let _ = peer.session.send_control(msg).await;
+        }
+    }
+
+    async fn dispatch_engine(&mut self, input: EngineInput) {
+        self.engine.handle_into(input, &mut self.effects_buf);
+        let emitted: Vec<EngineEffect> = std::mem::take(&mut self.effects_buf);
+        for effect in emitted {
+            self.execute_effect(effect).await;
+        }
+    }
+
+    async fn execute_effect(&self, effect: EngineEffect) {
+        match effect {
+            EngineEffect::CaptureLocalInput { lock_cursor } => {
+                let _ = self.capture.set_capture_locked(lock_cursor);
+            }
+            EngineEffect::ReleaseLocalInput {
+                warp_x_px,
+                warp_y_px,
+            } => {
+                let _ = self.capture.release_and_warp(warp_x_px, warp_y_px);
+            }
+            EngineEffect::SendDatagram { target, frame } => {
+                if let Some(peer) = self.peers.get(&target) {
+                    let _ = peer.session.send_datagram(&frame);
+                }
+            }
+            EngineEffect::SendControl { target, message } => {
+                if let Some(peer) = self.peers.get(&target) {
+                    let _ = peer.session.send_control(&message).await;
+                }
+            }
+            EngineEffect::BroadcastControl { message } => {
+                self.broadcast_control(&message).await;
+            }
+            EngineEffect::FocusChanged(state) => {
+                let _ = self.notify_tx.send(HubNotification::FocusChanged(state));
+            }
+            EngineEffect::FetchClipboardPayload {
+                from,
+                offer_id,
+                mime_type,
+                ..
+            } => {
+                if let Some(peer) = self.peers.get(&from) {
+                    let _ = peer
+                        .session
+                        .send_control(&ControlMessage::ClipboardFetchRequest {
+                            offer_id,
+                            mime_type,
+                        })
+                        .await;
+                }
+            }
+            EngineEffect::ShelfUpdated { count } => {
+                let edge = if count > 0 {
+                    Some(self.config.default_edge)
+                } else {
+                    None
+                };
+                let _ = self.edge_catcher.set_active_edge(edge, count);
+            }
+            EngineEffect::DiagnosticWarning(msg) => {
+                let _ = self.notify_tx.send(HubNotification::Warning(msg));
+            }
+        }
+    }
+
+    fn shutdown_all_peers(&mut self) {
+        for (_, (_, tx)) in self.pending_captures.drain() {
+            let _ = tx.send(Err("hub shut down".to_owned()));
+        }
+        for (_, (_, tx)) in self.pending_actions.drain() {
+            let _ = tx.send(Err("hub shut down".to_owned()));
+        }
+        for (_, (_, tx)) in self.pending_states.drain() {
+            let _ = tx.send(Err("hub shut down".to_owned()));
+        }
+        for (_, entry) in self.peers.drain() {
+            entry.abort_all();
+            entry.session.close("hub shutdown");
+        }
+        self.agent_lease_until = None;
+        let _ = self.injector.release_all();
+        let _ = self.capture.set_capture_locked(false);
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+}
+
+fn spawn_peer_readers(
+    peer_id: DeviceId,
+    conn_gen: u64,
+    session: PeerSession,
+    inbox_dir: PathBuf,
+    wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
+) -> [JoinHandle<()>; 3] {
+    let dg_session = session.clone();
+    let dg_id = peer_id.clone();
+    let dg_tx = wire_tx.clone();
+    let dg_task = tokio::spawn(async move {
+        loop {
+            match dg_session.recv_datagram().await {
+                Ok(frame) => {
+                    if dg_tx
+                        .send(PeerWireEvent::Datagram {
+                            peer_id: dg_id.clone(),
+                            conn_gen,
+                            frame,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = dg_tx.send(PeerWireEvent::Disconnected {
+                        peer_id: dg_id,
+                        conn_gen,
+                        reason: format!("datagram channel closed: {e}"),
+                    });
+                    break;
+                }
+            }
+        }
+    });
+
+    let ctrl_session = session.clone();
+    let ctrl_id = peer_id.clone();
+    let ctrl_tx = wire_tx.clone();
+    let ctrl_task = tokio::spawn(async move {
+        loop {
+            match ctrl_session.recv_control().await {
+                Ok(Some(msg)) => {
+                    if ctrl_tx
+                        .send(PeerWireEvent::Control {
+                            peer_id: ctrl_id.clone(),
+                            conn_gen,
+                            msg,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = ctrl_tx.send(PeerWireEvent::Disconnected {
+                        peer_id: ctrl_id,
+                        conn_gen,
+                        reason: "peer closed control stream".to_owned(),
+                    });
+                    break;
+                }
+                Err(e) => {
+                    let _ = ctrl_tx.send(PeerWireEvent::Disconnected {
+                        peer_id: ctrl_id,
+                        conn_gen,
+                        reason: format!("control stream error: {e}"),
+                    });
+                    break;
+                }
+            }
+        }
+    });
+
+    let bulk_task = tokio::spawn(async move {
+        while let Ok(payload) = session.accept_typed_bulk(&inbox_dir).await {
+            if wire_tx
+                .send(PeerWireEvent::Bulk {
+                    peer_id: peer_id.clone(),
+                    conn_gen,
+                    payload,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    [dg_task, ctrl_task, bulk_task]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use unbezel_platform::MockPlatform;
+    use unbezel_proto::{DeviceCapabilities, DeviceRole, DisplaySpec, Platform};
+    use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
+
+    use super::*;
+    use crate::split_platform_bundle;
+
+    fn make_device(id: &str, platform: Platform, w: u32, h: u32, diag_in: f32) -> DeviceInfo {
+        DeviceInfo::new(
+            DeviceId::new(id),
+            id,
+            platform,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(w, h, diag_in, 1.0),
+            DeviceCapabilities::desktop_full(),
+        )
+    }
+
+    #[tokio::test]
+    async fn multi_peer_hub_live_relayout_and_bottom_crossing() {
+        let win_dev = make_device("win", Platform::Windows, 3440, 1440, 34.0);
+        let mac_dev = make_device("mac", Platform::MacOs, 1728, 1117, 14.2);
+        let android_dev = make_device("android", Platform::Android, 1080, 2400, 6.7);
+
+        let win_node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            win_dev.clone(),
+            NodeIdentity::generate("win").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr = win_node.local_addr().unwrap();
+
+        let mac_node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            mac_dev.clone(),
+            NodeIdentity::generate("mac").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let android_node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            android_dev.clone(),
+            NodeIdentity::generate("android").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (win_mock, win_bundle) = MockPlatform::create();
+        let (win_services, win_rx) = split_platform_bundle(win_bundle).unwrap();
+        let mut hub = DeskHubRuntime::spawn(
+            win_dev.clone(),
+            win_services,
+            win_rx,
+            HubConfig::new(Edge::Right, std::env::temp_dir()),
+        )
+        .unwrap();
+
+        let (s_mac, _c_mac) = tokio::join!(win_node.accept(), mac_node.connect(addr));
+        let (s_and, _c_and) = tokio::join!(win_node.accept(), android_node.connect(addr));
+
+        hub.send(HubCommand::AddPeer {
+            session: s_mac.unwrap().unwrap(),
+            preferred_edge: Some(Edge::Left),
+            origin_mm: None,
+        })
+        .unwrap();
+        hub.send(HubCommand::AddPeer {
+            session: s_and.unwrap().unwrap(),
+            preferred_edge: Some(Edge::Right),
+            origin_mm: None,
+        })
+        .unwrap();
+
+        let peers = hub.client().list_peers().await.unwrap();
+        assert_eq!(peers.len(), 2);
+
+        // Live-move Android to Bottom (centered under Windows) without disconnecting!
+        hub.send(HubCommand::PlacePeerRelative {
+            device_id: DeviceId::new("android"),
+            edge: Edge::Bottom,
+            alignment: default_alignment_for_edge(Edge::Bottom),
+        })
+        .unwrap();
+
+        let peers_after = hub.client().list_peers().await.unwrap();
+        let and_snap = peers_after
+            .iter()
+            .find(|p| p.device.id == DeviceId::new("android"))
+            .unwrap();
+        // Centered horizontally under Windows and flush to bottom seam!
+        assert!((and_snap.origin_y_mm - win_dev.display.physical_height_mm).abs() < 0.5);
+        assert!(and_snap.origin_x_mm > 100.0 && and_snap.origin_x_mm < win_dev.display.physical_width_mm * 0.6);
+
+        // Push cursor downward from center of Windows display -> should cross into Android!
+        for step in 0..8u64 {
+            win_mock.emit_event(PlatformEvent::PointerMove {
+                x_px: 1720.0,
+                y_px: 1439.0,
+                dx_px: 0.0,
+                dy_px: 12.0,
+                now_ms: step * 20,
+            });
+        }
+
+        let mut crossed_to_android = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(HubNotification::FocusChanged(f))) =
+                tokio::time::timeout(Duration::from_millis(200), hub.notifications.recv()).await
+                && f.active_device == DeviceId::new("android")
+            {
+                crossed_to_android = true;
+                break;
+            }
+        }
+        assert!(
+            crossed_to_android,
+            "pushing downward from Windows center must cross into bottom-placed Android"
+        );
+
+        let _ = hub.shutdown().await;
+    }
+}

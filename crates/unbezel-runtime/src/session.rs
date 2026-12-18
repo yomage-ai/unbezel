@@ -14,6 +14,7 @@ use tokio::{
 };
 use unbezel_core::{
     Alignment, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice, SpaceLayout,
+    default_alignment_for_edge,
 };
 use unbezel_platform::{
     ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, PlatformBundle, PlatformEvent,
@@ -104,7 +105,7 @@ impl RuntimeConfig {
         };
         Self {
             remote_side,
-            alignment: Alignment::End,
+            alignment: default_alignment_for_edge(remote_side),
             inbox_dir,
             poll_local_clipboard: true,
             allow_agent: false,

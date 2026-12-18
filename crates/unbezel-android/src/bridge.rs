@@ -107,7 +107,7 @@ impl AndroidPlatformBridge {
     }
 
     pub(crate) fn emit_log(&self, level: &str, message: &str) {
-        if let Ok(mut env) = self.jvm.attach_current_thread()
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently()
             && let (Ok(j_lvl), Ok(j_msg)) = (env.new_string(level), env.new_string(message))
         {
             let _ = env.call_method(
@@ -127,7 +127,7 @@ impl AndroidPlatformBridge {
         bytes: u64,
         blake3: &str,
     ) {
-        if let Ok(mut env) = self.jvm.attach_current_thread()
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently()
             && let (Ok(j_rel), Ok(j_saved), Ok(j_hash)) = (
                 env.new_string(relative_path),
                 env.new_string(saved_path),
@@ -150,7 +150,7 @@ impl AndroidPlatformBridge {
     }
 
     fn call_void_str(&self, method: &str, arg: &str) {
-        if let Ok(mut env) = self.jvm.attach_current_thread()
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently()
             && let Ok(j_arg) = env.new_string(arg)
         {
             let _ = env.call_method(
@@ -164,7 +164,7 @@ impl AndroidPlatformBridge {
     }
 
     fn call_pointer_move(&self, x: f32, y: f32, visible: bool) {
-        if let Ok(mut env) = self.jvm.attach_current_thread() {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
             let _ = env.call_method(
                 self.callback.as_obj(),
                 "onPointerMove",
@@ -187,7 +187,7 @@ impl AndroidPlatformBridge {
             MouseButton::Back => 3,
             MouseButton::Forward => 4,
         };
-        if let Ok(mut env) = self.jvm.attach_current_thread() {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
             let _ = env.call_method(
                 self.callback.as_obj(),
                 "onMouseButton",
@@ -204,7 +204,7 @@ impl AndroidPlatformBridge {
     }
 
     fn call_scroll(&self, x: f32, y: f32, dx: f32, dy: f32) {
-        if let Ok(mut env) = self.jvm.attach_current_thread() {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
             let _ = env.call_method(
                 self.callback.as_obj(),
                 "onScroll",
@@ -222,7 +222,7 @@ impl AndroidPlatformBridge {
 
     fn call_key(&self, code: KeyCode, down: bool) {
         let name = format!("{code:?}");
-        if let Ok(mut env) = self.jvm.attach_current_thread()
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently()
             && let Ok(j_name) = env.new_string(&name)
         {
             let _ = env.call_method(
@@ -236,14 +236,14 @@ impl AndroidPlatformBridge {
     }
 
     fn call_focus_lost(&self) {
-        if let Ok(mut env) = self.jvm.attach_current_thread() {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
             let _ = env.call_method(self.callback.as_obj(), "onFocusLost", "()V", &[]);
             clear_exc(&mut env);
         }
     }
 
     fn call_screenshot_request(&self, request_id: u64, max_width: u32) {
-        if let Ok(mut env) = self.jvm.attach_current_thread() {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
             let _ = env.call_method(
                 self.callback.as_obj(),
                 "onScreenshotRequest",

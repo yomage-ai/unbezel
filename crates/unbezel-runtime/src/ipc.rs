@@ -25,12 +25,13 @@ use tokio::{
     sync::RwLock,
 };
 use unbezel_proto::{
-    AgentAction, AgentStateSnapshot, DeviceInfo, FocusState, ImageFormat, ScreenCaptureRequest,
-    ScreenRegion,
+    AgentAction, AgentStateSnapshot, DeviceId, DeviceInfo, FocusState, ImageFormat,
+    ScreenCaptureRequest, ScreenRegion,
 };
 
 use crate::{
     agent_exec::execute_agent_action,
+    hub::{DeskHubClient, HubCommand},
     session::{LiveControlClient, PlatformServices, RuntimeCommand},
 };
 
@@ -52,6 +53,7 @@ pub struct DaemonControlState {
     pub allow_agent: AtomicBool,
     pub services: RwLock<Option<PlatformServices>>,
     pub active_peer: RwLock<Option<LiveControlClient>>,
+    pub active_hub: RwLock<Option<DeskHubClient>>,
 }
 
 impl DaemonControlState {
@@ -65,6 +67,7 @@ impl DaemonControlState {
             allow_agent: AtomicBool::new(allow_agent),
             services: RwLock::new(services),
             active_peer: RwLock::new(None),
+            active_hub: RwLock::new(None),
         }
     }
 }
@@ -279,32 +282,65 @@ async fn handle_ipc_connection(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum ResolvedTarget {
     Local,
-    Remote,
+    HubRemote(DeskHubClient, DeviceId),
+    LegacyRemote(LiveControlClient),
 }
 
 async fn resolve_target(
     state: &DaemonControlState,
     target: &str,
-) -> Result<(ResolvedTarget, Option<LiveControlClient>), String> {
+) -> Result<(ResolvedTarget, Option<DeskHubClient>, Option<LiveControlClient>), String> {
+    let hub_opt = state.active_hub.read().await.clone();
     let peer_opt = state.active_peer.read().await.clone();
     let local_id = state.local_device.read().await.id.as_str().to_owned();
     let t = target.trim();
     if t.is_empty() || t.eq_ignore_ascii_case("local") || t == local_id {
-        return Ok((ResolvedTarget::Local, peer_opt));
+        return Ok((ResolvedTarget::Local, hub_opt, peer_opt));
     }
+
+    if let Some(hub) = hub_opt.clone() {
+        let peers = hub.list_peers().await.unwrap_or_default();
+        if t.eq_ignore_ascii_case("peer") || t.eq_ignore_ascii_case("remote") {
+            if let Some(first) = peers.first() {
+                return Ok((
+                    ResolvedTarget::HubRemote(hub, first.device.id.clone()),
+                    hub_opt,
+                    peer_opt,
+                ));
+            }
+            return Err("no remote peer is currently connected".to_owned());
+        }
+        if let Some(found) = peers.iter().find(|p| p.device.id.as_str() == t) {
+            return Ok((
+                ResolvedTarget::HubRemote(hub, found.device.id.clone()),
+                hub_opt,
+                peer_opt,
+            ));
+        }
+        let ids: Vec<&str> = peers.iter().map(|p| p.device.id.as_str()).collect();
+        let connected = if ids.is_empty() {
+            "none".to_owned()
+        } else {
+            ids.join(", ")
+        };
+        return Err(format!(
+            "unknown target `{target}` (local=`{local_id}`, connected peers=[{connected}])"
+        ));
+    }
+
     if t.eq_ignore_ascii_case("peer") || t.eq_ignore_ascii_case("remote") {
-        if peer_opt.is_some() {
-            return Ok((ResolvedTarget::Remote, peer_opt));
+        if let Some(peer) = peer_opt.clone() {
+            return Ok((ResolvedTarget::LegacyRemote(peer), None, peer_opt));
         }
         return Err("no remote peer is currently connected".to_owned());
     }
     if let Some(ref peer) = peer_opt
         && t == peer.remote_device().id.as_str()
     {
-        return Ok((ResolvedTarget::Remote, peer_opt));
+        return Ok((ResolvedTarget::LegacyRemote(peer.clone()), None, peer_opt));
     }
     let connected = peer_opt
         .as_ref()
@@ -319,23 +355,42 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
     match cmd {
         IpcCommand::Peers => {
             let local_dev = state.local_device.read().await.clone();
+            if let Some(hub) = state.active_hub.read().await.clone() {
+                let peers = hub.list_peers().await.unwrap_or_default();
+                let first_dev = peers.first().map(|p| p.device.clone());
+                return Ok(json!({
+                    "local": local_dev,
+                    "peer": first_dev,
+                    "peers": peers,
+                    "connected": !peers.is_empty(),
+                    "allow_agent": state.allow_agent.load(Ordering::Relaxed),
+                }));
+            }
             let peer_opt = state.active_peer.read().await.clone();
             Ok(json!({
                 "local": local_dev,
                 "peer": peer_opt.as_ref().map(LiveControlClient::remote_device),
+                "peers": peer_opt
+                    .as_ref()
+                    .map_or_default(|p| vec![json!({ "device": p.remote_device(), "connected": true })]),
                 "connected": peer_opt.is_some(),
                 "allow_agent": state.allow_agent.load(Ordering::Relaxed),
             }))
         }
         IpcCommand::State { target } => {
-            let (which, peer_opt) = resolve_target(state, &target).await?;
-            let snap = match (which, peer_opt) {
-                (ResolvedTarget::Local, Some(peer)) => peer.local_state().await?,
-                (ResolvedTarget::Local, None) => build_idle_local_state(state).await,
-                (ResolvedTarget::Remote, Some(peer)) => peer.remote_state().await?,
-                (ResolvedTarget::Remote, None) => {
-                    return Err("no remote peer is currently connected".to_owned());
+            let (which, hub_opt, peer_opt) = resolve_target(state, &target).await?;
+            let snap = match which {
+                ResolvedTarget::Local => {
+                    if let Some(hub) = hub_opt {
+                        hub.local_state().await?
+                    } else if let Some(peer) = peer_opt {
+                        peer.local_state().await?
+                    } else {
+                        build_idle_local_state(state).await
+                    }
                 }
+                ResolvedTarget::HubRemote(hub, id) => hub.remote_state(id).await?,
+                ResolvedTarget::LegacyRemote(peer) => peer.remote_state().await?,
             };
             serde_json::to_value(snap).map_err(|e| e.to_string())
         }
@@ -344,32 +399,35 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
             region,
             max_width,
         } => {
-            let (which, peer_opt) = resolve_target(state, &target).await?;
+            let (which, hub_opt, peer_opt) = resolve_target(state, &target).await?;
             let req = ScreenCaptureRequest {
                 request_id: 0,
                 region,
                 max_width,
                 format: ImageFormat::Png,
             };
-            let captured = match (which, peer_opt) {
-                (ResolvedTarget::Local, Some(peer)) => peer.capture_local_screen(req).await?,
-                (ResolvedTarget::Local, None) => {
-                    let services = state
-                        .services
-                        .read()
-                        .await
-                        .clone()
-                        .ok_or_else(|| "local platform services not initialized yet".to_owned())?;
-                    let cap = Arc::clone(&services.screen_capture);
-                    tokio::task::spawn_blocking(move || cap.capture_screen(&req))
-                        .await
-                        .map_err(|e| format!("capture task panicked: {e}"))?
-                        .map_err(|e| e.to_string())?
+            let captured = match which {
+                ResolvedTarget::Local => {
+                    if let Some(hub) = hub_opt {
+                        hub.capture_local_screen(req).await?
+                    } else if let Some(peer) = peer_opt {
+                        peer.capture_local_screen(req).await?
+                    } else {
+                        let services = state
+                            .services
+                            .read()
+                            .await
+                            .clone()
+                            .ok_or_else(|| "local platform services not initialized yet".to_owned())?;
+                        let cap = Arc::clone(&services.screen_capture);
+                        tokio::task::spawn_blocking(move || cap.capture_screen(&req))
+                            .await
+                            .map_err(|e| format!("capture task panicked: {e}"))?
+                            .map_err(|e| e.to_string())?
+                    }
                 }
-                (ResolvedTarget::Remote, Some(peer)) => peer.capture_remote_screen(req).await?,
-                (ResolvedTarget::Remote, None) => {
-                    return Err("no remote peer is currently connected".to_owned());
-                }
+                ResolvedTarget::HubRemote(hub, id) => hub.capture_remote_screen(id, req).await?,
+                ResolvedTarget::LegacyRemote(peer) => peer.capture_remote_screen(req).await?,
             };
             let b64 = BASE64.encode(&captured.bytes);
             Ok(json!({
@@ -384,28 +442,31 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
             }))
         }
         IpcCommand::Action { target, action } => {
-            let (which, peer_opt) = resolve_target(state, &target).await?;
-            let resp = match (which, peer_opt) {
-                (ResolvedTarget::Local, Some(peer)) => peer.exec_local_action(action).await?,
-                (ResolvedTarget::Local, None) => {
-                    let services = state
-                        .services
-                        .read()
+            let (which, hub_opt, peer_opt) = resolve_target(state, &target).await?;
+            let resp = match which {
+                ResolvedTarget::Local => {
+                    if let Some(hub) = hub_opt {
+                        hub.exec_local_action(action).await?
+                    } else if let Some(peer) = peer_opt {
+                        peer.exec_local_action(action).await?
+                    } else {
+                        let services = state
+                            .services
+                            .read()
+                            .await
+                            .clone()
+                            .ok_or_else(|| "local platform services not initialized yet".to_owned())?;
+                        execute_agent_action(
+                            0,
+                            action,
+                            Arc::clone(&services.injector),
+                            Arc::clone(&services.clipboard),
+                        )
                         .await
-                        .clone()
-                        .ok_or_else(|| "local platform services not initialized yet".to_owned())?;
-                    execute_agent_action(
-                        0,
-                        action,
-                        Arc::clone(&services.injector),
-                        Arc::clone(&services.clipboard),
-                    )
-                    .await
+                    }
                 }
-                (ResolvedTarget::Remote, Some(peer)) => peer.exec_remote_action(action).await?,
-                (ResolvedTarget::Remote, None) => {
-                    return Err("no remote peer is currently connected".to_owned());
-                }
+                ResolvedTarget::HubRemote(hub, id) => hub.exec_remote_action(id, action).await?,
+                ResolvedTarget::LegacyRemote(peer) => peer.exec_remote_action(action).await?,
             };
             let text = resp
                 .clipboard_bytes
@@ -421,16 +482,30 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
             }))
         }
         IpcCommand::Focus { target } => {
-            let (which, peer_opt) = resolve_target(state, &target).await?;
-            let peer = peer_opt.ok_or_else(|| "no remote peer is currently connected".to_owned())?;
+            let (which, hub_opt, peer_opt) = resolve_target(state, &target).await?;
             match which {
-                ResolvedTarget::Local => peer.send(RuntimeCommand::FocusLocal)?,
-                ResolvedTarget::Remote => peer.send(RuntimeCommand::FocusPeer)?,
+                ResolvedTarget::Local => {
+                    if let Some(hub) = hub_opt {
+                        hub.send(HubCommand::FocusLocal)?;
+                    } else if let Some(peer) = peer_opt {
+                        peer.send(RuntimeCommand::FocusLocal)?;
+                    } else {
+                        return Err("no remote peer is currently connected".to_owned());
+                    }
+                }
+                ResolvedTarget::HubRemote(hub, id) => {
+                    hub.send(HubCommand::FocusDevice { target: id })?;
+                }
+                ResolvedTarget::LegacyRemote(peer) => {
+                    peer.send(RuntimeCommand::FocusPeer)?;
+                }
             }
             Ok(json!({ "ok": true, "target": target }))
         }
         IpcCommand::Escape => {
-            if let Some(peer) = state.active_peer.read().await.clone() {
+            if let Some(hub) = state.active_hub.read().await.clone() {
+                hub.send(HubCommand::EmergencyEscape)?;
+            } else if let Some(peer) = state.active_peer.read().await.clone() {
                 peer.send(RuntimeCommand::EmergencyEscape)?;
             } else if let Some(services) = state.services.read().await.clone() {
                 let _ = services.injector.release_all();
@@ -439,6 +514,10 @@ async fn dispatch_ipc(state: &DaemonControlState, cmd: IpcCommand) -> Result<Val
             Ok(json!({ "ok": true }))
         }
         IpcCommand::PasteClipboard { mime_type } => {
+            if let Some(hub) = state.active_hub.read().await.clone() {
+                hub.send(HubCommand::RequestRemoteClipboardPaste { mime_type })?;
+                return Ok(json!({ "ok": true }));
+            }
             let peer = state
                 .active_peer
                 .read()

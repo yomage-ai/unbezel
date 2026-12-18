@@ -48,8 +48,8 @@ use windows_sys::Win32::{
             INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
             KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
             MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-            MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-            MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+            MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+            MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
         },
         Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
         WindowsAndMessaging::{
@@ -58,7 +58,8 @@ use windows_sys::Win32::{
             GetWindowTextW, GWL_EXSTYLE, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
             LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
             RegisterClassW, SetCursorPos, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos,
-            SetWindowsHookExW, ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
+            SetWindowsHookExW, ShowWindow, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
             SWP_NOACTIVATE, TranslateMessage, UnhookWindowsHookEx, WHEEL_DELTA, WH_KEYBOARD_LL,
             WH_MOUSE_LL, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
             WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
@@ -88,6 +89,8 @@ struct HookRuntimeGlobals {
     dispatcher: HookDispatcher,
     origin: Instant,
     locked: AtomicBool,
+    virt_x: i32,
+    virt_y: i32,
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
     last_x: AtomicI32,
@@ -98,49 +101,83 @@ struct HookRuntimeGlobals {
 
 static HOOK_GLOBALS: OnceLock<Arc<HookRuntimeGlobals>> = OnceLock::new();
 
-/// Queries primary display pixel resolution and physical dimensions via Win32 GDI.
-pub fn query_primary_display() -> DisplaySpec {
+/// Queries the full Windows virtual desktop bounding box `(origin_x, origin_y, width, height)`
+/// spanning all attached monitors, plus the primary monitor dimensions `(prim_w, prim_h)`.
+fn query_virtual_desktop_metrics() -> (i32, i32, u32, u32, u32, u32) {
     // SAFETY: Standard Win32 DPI awareness & read-only display metric queries.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let px_w = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
-        let px_h = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
+        let prim_w = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
+        let prim_h = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw_raw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh_raw = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let vw = if vw_raw > 0 { vw_raw as u32 } else { prim_w };
+        let vh = if vh_raw > 0 { vh_raw as u32 } else { prim_h };
+        (vx, vy, vw, vh, prim_w, prim_h)
+    }
+}
+
+/// Queries the Windows virtual desktop pixel resolution and proportionally scaled physical
+/// millimeter dimensions via Win32 GDI so multi-monitor setups never false-trigger edge crosses
+/// between local monitors.
+pub fn query_primary_display() -> DisplaySpec {
+    let (_vx, _vy, vw, vh, prim_w, prim_h) = query_virtual_desktop_metrics();
+    // SAFETY: Standard Win32 read-only GDI physical size query on desktop DC.
+    let (phys_w, phys_h) = unsafe {
         let hdc = GetDC(ptr::null_mut());
-        let (phys_w, phys_h) = if hdc.is_null() {
+        if hdc.is_null() {
             (0, 0)
         } else {
             let w = GetDeviceCaps(hdc, HORZSIZE as i32);
             let h = GetDeviceCaps(hdc, VERTSIZE as i32);
             ReleaseDC(ptr::null_mut(), hdc);
             (w, h)
-        };
-        if phys_w > 50 && phys_h > 50 {
-            DisplaySpec {
-                pixel_width: px_w,
-                pixel_height: px_h,
-                physical_width_mm: phys_w as f32,
-                physical_height_mm: phys_h as f32,
-                scale_factor: 1.0,
-            }
-        } else {
-            DisplaySpec::from_diagonal_inches(px_w, px_h, 27.0, 1.0)
         }
+    };
+
+    let primary = if phys_w > 50 && phys_h > 50 {
+        DisplaySpec {
+            pixel_width: prim_w,
+            pixel_height: prim_h,
+            physical_width_mm: phys_w as f32,
+            physical_height_mm: phys_h as f32,
+            scale_factor: 1.0,
+        }
+    } else {
+        DisplaySpec::from_diagonal_inches(prim_w, prim_h, 27.0, 1.0)
+    };
+
+    let scale_w = (vw as f32) / (prim_w.max(1) as f32);
+    let scale_h = (vh as f32) / (prim_h.max(1) as f32);
+    DisplaySpec {
+        pixel_width: vw,
+        pixel_height: vh,
+        physical_width_mm: (primary.physical_width_mm * scale_w).max(50.0),
+        physical_height_mm: (primary.physical_height_mm * scale_h).max(50.0),
+        scale_factor: 1.0,
     }
 }
 
 /// Starts the native Windows capture hooks, injector, clipboard backend, and edge catcher.
 pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
+    let (virt_x, virt_y, virt_w, virt_h, prim_w, prim_h) = query_virtual_desktop_metrics();
     let display = query_primary_display();
     let (tx, rx) = mpsc::sync_channel(4096);
     let tracker = Arc::new(HookLatencyTracker::new());
     let dispatcher = HookDispatcher::new(tx, tracker);
 
+    // Pin hardware cursor anchor inside the primary monitor center `(prim_w/2, prim_h/2)` so it is
+    // always on a real monitor even in asymmetric/L-shaped multi-monitor topologies.
     let globals = Arc::new(HookRuntimeGlobals {
         dispatcher,
         origin: Instant::now(),
         locked: AtomicBool::new(false),
-        anchor_x: AtomicI32::new((display.pixel_width / 2) as i32),
-        anchor_y: AtomicI32::new((display.pixel_height / 2) as i32),
+        virt_x,
+        virt_y,
+        anchor_x: AtomicI32::new((prim_w / 2) as i32),
+        anchor_y: AtomicI32::new((prim_h / 2) as i32),
         last_x: AtomicI32::new(0),
         last_y: AtomicI32::new(0),
         has_last: AtomicBool::new(false),
@@ -155,12 +192,14 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u32, isize), String>>(1);
     let pump_globals = Arc::clone(&globals);
-    let screen_w = display.pixel_width as i32;
-    let screen_h = display.pixel_height as i32;
+    let screen_w = virt_w as i32;
+    let screen_h = virt_h as i32;
 
     std::thread::Builder::new()
         .name("unbezel-win-hooks".to_owned())
-        .spawn(move || run_win_message_pump(&pump_globals, screen_w, screen_h, &ready_tx))
+        .spawn(move || {
+            run_win_message_pump(&pump_globals, virt_x, virt_y, screen_w, screen_h, &ready_tx);
+        })
         .map_err(|e| PlatformError::Os(format!("spawn win hook thread failed: {e}")))?;
 
     let (thread_id, edge_hwnd_raw) = ready_rx
@@ -170,20 +209,24 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
 
     // Background poller for foreground app name & fullscreen state (lightweight, every 200ms).
     let fg_globals = Arc::clone(&globals);
+    let prim_w_i32 = prim_w as i32;
+    let prim_h_i32 = prim_h as i32;
     std::thread::Builder::new()
         .name("unbezel-win-fg".to_owned())
-        .spawn(move || poll_foreground_app(&fg_globals, screen_w, screen_h))
+        .spawn(move || poll_foreground_app(&fg_globals, prim_w_i32, prim_h_i32))
         .ok();
 
     let capture = Arc::new(WinInputCapture {
         globals: Arc::clone(&globals),
         pump_thread_id: thread_id,
     });
-    let injector = Arc::new(WinInputInjector::new(display));
+    let injector = Arc::new(WinInputInjector::new(display, virt_x, virt_y));
     let clipboard = Arc::new(WinClipboardBackend::new());
     let edge_catcher = Arc::new(WinEdgeCatcher {
         globals,
         hwnd_raw: edge_hwnd_raw,
+        virt_x,
+        virt_y,
         screen_w,
         screen_h,
     });
@@ -200,6 +243,8 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
 
 fn run_win_message_pump(
     _globals: &Arc<HookRuntimeGlobals>,
+    virt_x: i32,
+    virt_y: i32,
     screen_w: i32,
     screen_h: i32,
     ready_tx: &mpsc::SyncSender<Result<(u32, isize), String>>,
@@ -221,7 +266,7 @@ fn run_win_message_pump(
             return;
         }
 
-        let edge_hwnd = create_edge_catcher_window(hmod, screen_w, screen_h);
+        let edge_hwnd = create_edge_catcher_window(hmod, virt_x, virt_y, screen_w, screen_h);
         let _ = ready_tx.send(Ok((tid, edge_hwnd as isize)));
 
         let mut msg: MSG = std::mem::zeroed();
@@ -255,13 +300,13 @@ unsafe extern "system" fn low_level_mouse_proc(
 
             match msg {
                 WM_MOUSEMOVE => {
-                    let x = info.pt.x;
-                    let y = info.pt.y;
+                    let raw_x = info.pt.x;
+                    let raw_y = info.pt.y;
                     if locked {
                         let ax = g.anchor_x.load(Ordering::Relaxed);
                         let ay = g.anchor_y.load(Ordering::Relaxed);
-                        let dx = (x - ax) as f32;
-                        let dy = (y - ay) as f32;
+                        let dx = (raw_x - ax) as f32;
+                        let dy = (raw_y - ay) as f32;
                         if dx != 0.0 || dy != 0.0 {
                             g.dispatcher.dispatch(PlatformEvent::PointerDelta {
                                 dx_px: dx,
@@ -275,6 +320,8 @@ unsafe extern "system" fn low_level_mouse_proc(
                         }
                         return 1;
                     }
+                    let x = raw_x - g.virt_x;
+                    let y = raw_y - g.virt_y;
                     let (dx, dy) = if g.has_last.swap(true, Ordering::Relaxed) {
                         let px = g.last_x.swap(x, Ordering::Relaxed);
                         let py = g.last_y.swap(y, Ordering::Relaxed);
@@ -364,7 +411,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
-unsafe fn create_edge_catcher_window(hmod: *mut core::ffi::c_void, screen_w: i32, screen_h: i32) -> HWND {
+unsafe fn create_edge_catcher_window(
+    hmod: *mut core::ffi::c_void,
+    virt_x: i32,
+    virt_y: i32,
+    screen_w: i32,
+    screen_h: i32,
+) -> HWND {
     let class_name: Vec<u16> = "UnbezelEdgeCatcher\0".encode_utf16().collect();
     let wc = WNDCLASSW {
         style: 0,
@@ -392,8 +445,8 @@ unsafe fn create_edge_catcher_window(hmod: *mut core::ffi::c_void, screen_w: i32
             class_name.as_ptr(),
             ptr::null(),
             WS_POPUP,
-            screen_w - EDGE_STRIP_PX,
-            0,
+            virt_x + screen_w - EDGE_STRIP_PX,
+            virt_y,
             EDGE_STRIP_PX,
             screen_h,
             ptr::null_mut(),
@@ -477,10 +530,7 @@ fn poll_foreground_app(globals: &Arc<HookRuntimeGlobals>, screen_w: i32, screen_
                 };
                 let mut rect: RECT = std::mem::zeroed();
                 let fs = if GetWindowRect(hwnd, &raw mut rect) != 0 {
-                    rect.left <= 0
-                        && rect.top <= 0
-                        && rect.right >= screen_w
-                        && rect.bottom >= screen_h
+                    (rect.right - rect.left) >= screen_w && (rect.bottom - rect.top) >= screen_h
                 } else {
                     false
                 };
@@ -530,12 +580,16 @@ impl InputCapture for WinInputCapture {
 
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         self.globals.locked.store(false, Ordering::Release);
-        self.globals.last_x.store(x_px as i32, Ordering::Relaxed);
-        self.globals.last_y.store(y_px as i32, Ordering::Relaxed);
+        let nx = x_px as i32;
+        let ny = y_px as i32;
+        self.globals.last_x.store(nx, Ordering::Relaxed);
+        self.globals.last_y.store(ny, Ordering::Relaxed);
         self.globals.has_last.store(true, Ordering::Relaxed);
-        // SAFETY: Warps cursor to the exact physical crossing entry point on local display.
+        let raw_x = self.globals.virt_x + nx;
+        let raw_y = self.globals.virt_y + ny;
+        // SAFETY: Warps cursor to the exact physical crossing entry point on local virtual desktop.
         unsafe {
-            SetCursorPos(x_px as i32, y_px as i32);
+            SetCursorPos(raw_x, raw_y);
         }
         Ok(())
     }
@@ -548,14 +602,18 @@ impl InputCapture for WinInputCapture {
 #[derive(Debug)]
 struct WinInputInjector {
     display: DisplaySpec,
+    virt_x: i32,
+    virt_y: i32,
     held_keys: Mutex<Vec<KeyCode>>,
     held_buttons: Mutex<Vec<MouseButton>>,
 }
 
 impl WinInputInjector {
-    fn new(display: DisplaySpec) -> Self {
+    fn new(display: DisplaySpec, virt_x: i32, virt_y: i32) -> Self {
         Self {
             display,
+            virt_x,
+            virt_y,
             held_keys: Mutex::new(Vec::with_capacity(16)),
             held_buttons: Mutex::new(Vec::with_capacity(8)),
         }
@@ -645,8 +703,10 @@ impl InputInjector for WinInputInjector {
     fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         let w = self.display.pixel_width.max(1) as f32;
         let h = self.display.pixel_height.max(1) as f32;
-        let norm_x = ((x_px.clamp(0.0, w - 1.0) * 65535.0) / w).round() as i32;
-        let norm_y = ((y_px.clamp(0.0, h - 1.0) * 65535.0) / h).round() as i32;
+        let max_x = (w - 1.0).max(1.0);
+        let max_y = (h - 1.0).max(1.0);
+        let norm_x = ((x_px.clamp(0.0, max_x) * 65535.0) / max_x).round() as i32;
+        let norm_y = ((y_px.clamp(0.0, max_y) * 65535.0) / max_y).round() as i32;
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -654,7 +714,7 @@ impl InputInjector for WinInputInjector {
                     dx: norm_x,
                     dy: norm_y,
                     mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -799,7 +859,7 @@ impl InputInjector for WinInputInjector {
         // SAFETY: Read-only Win32 cursor coordinate query.
         unsafe {
             if GetCursorPos(&raw mut pt) != 0 {
-                return (pt.x as f32, pt.y as f32);
+                return ((pt.x - self.virt_x) as f32, (pt.y - self.virt_y) as f32);
             }
         }
         (0.0, 0.0)
@@ -996,6 +1056,8 @@ unsafe fn read_global_clipboard_utf16_as_utf8() -> Result<Vec<u8>, PlatformError
 struct WinEdgeCatcher {
     globals: Arc<HookRuntimeGlobals>,
     hwnd_raw: isize,
+    virt_x: i32,
+    virt_y: i32,
     screen_w: i32,
     screen_h: i32,
 }
@@ -1029,14 +1091,20 @@ impl EdgeCatcher for WinEdgeCatcher {
                 }
                 Some(active) => {
                     let (pos_x, pos_y, width, height) = match active {
-                        Edge::Left => (0, 0, EDGE_STRIP_PX, self.screen_h),
-                        Edge::Right => {
-                            (self.screen_w - EDGE_STRIP_PX, 0, EDGE_STRIP_PX, self.screen_h)
-                        }
-                        Edge::Top => (0, 0, self.screen_w, EDGE_STRIP_PX),
-                        Edge::Bottom => {
-                            (0, self.screen_h - EDGE_STRIP_PX, self.screen_w, EDGE_STRIP_PX)
-                        }
+                        Edge::Left => (self.virt_x, self.virt_y, EDGE_STRIP_PX, self.screen_h),
+                        Edge::Right => (
+                            self.virt_x + self.screen_w - EDGE_STRIP_PX,
+                            self.virt_y,
+                            EDGE_STRIP_PX,
+                            self.screen_h,
+                        ),
+                        Edge::Top => (self.virt_x, self.virt_y, self.screen_w, EDGE_STRIP_PX),
+                        Edge::Bottom => (
+                            self.virt_x,
+                            self.virt_y + self.screen_h - EDGE_STRIP_PX,
+                            self.screen_w,
+                            EDGE_STRIP_PX,
+                        ),
                     };
                     let style = GetWindowLongW(hwnd, GWL_EXSTYLE) & !(WS_EX_TRANSPARENT as i32);
                     SetWindowLongW(hwnd, GWL_EXSTYLE, style);
@@ -1065,15 +1133,15 @@ impl ScreenCapture for WinScreenCapture {
         &self,
         req: &ScreenCaptureRequest,
     ) -> Result<CapturedScreen, PlatformError> {
-        let display = query_primary_display();
+        let (virt_x, virt_y, virt_w, virt_h, _, _) = query_virtual_desktop_metrics();
         let (src_x, src_y, src_w, src_h) = if let Some(region) = req.region {
-            let x = region.x.min(display.pixel_width.saturating_sub(1));
-            let y = region.y.min(display.pixel_height.saturating_sub(1));
-            let w = region.width.max(1).min(display.pixel_width.saturating_sub(x).max(1));
-            let h = region.height.max(1).min(display.pixel_height.saturating_sub(y).max(1));
-            (x as i32, y as i32, w, h)
+            let x = region.x.min(virt_w.saturating_sub(1));
+            let y = region.y.min(virt_h.saturating_sub(1));
+            let w = region.width.max(1).min(virt_w.saturating_sub(x).max(1));
+            let h = region.height.max(1).min(virt_h.saturating_sub(y).max(1));
+            (virt_x + x as i32, virt_y + y as i32, w, h)
         } else {
-            (0, 0, display.pixel_width.max(1), display.pixel_height.max(1))
+            (virt_x, virt_y, virt_w.max(1), virt_h.max(1))
         };
 
         let mut rgba = capture_gdi_rgba(src_x, src_y, src_w, src_h)?;

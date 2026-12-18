@@ -11,10 +11,13 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Display
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.FrameLayout
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
 import kotlin.math.max
 
@@ -32,7 +35,33 @@ class UnbezelAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var wm: WindowManager? = null
+    private var overlayContainer: FrameLayout? = null
     private var cursorView: CursorOverlayView? = null
+
+    @Volatile
+    private var pendingCursorX: Float = -100f
+    @Volatile
+    private var pendingCursorY: Float = -100f
+    @Volatile
+    private var pendingCursorVisible: Boolean = false
+    private val frameScheduled = AtomicBoolean(false)
+
+    private val applyCursorFrame = Runnable {
+        frameScheduled.set(false)
+        val cv = cursorView ?: return@Runnable
+        if (!pendingCursorVisible) {
+            if (cv.visibility != View.INVISIBLE) {
+                cv.visibility = View.INVISIBLE
+            }
+            return@Runnable
+        }
+        if (cv.visibility != View.VISIBLE) {
+            cv.visibility = View.VISIBLE
+        }
+        val offset = cv.hotspotOffsetPx
+        cv.translationX = pendingCursorX - offset
+        cv.translationY = pendingCursorY - offset
+    }
 
     private var dragActive = false
     private var dragStartX = 0f
@@ -66,9 +95,17 @@ class UnbezelAccessibilityService : AccessibilityService() {
     private fun attachCursorOverlay() {
         mainHandler.post {
             try {
-                if (cursorView != null) return@post
+                if (overlayContainer != null) return@post
                 val manager = getSystemService(WINDOW_SERVICE) as WindowManager
+                val container = FrameLayout(this).apply {
+                    clipChildren = false
+                    clipToPadding = false
+                }
                 val view = CursorOverlayView(this)
+                container.addView(
+                    view,
+                    FrameLayout.LayoutParams(view.spriteSizePx, view.spriteSizePx)
+                )
                 val params = WindowManager.LayoutParams(
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.MATCH_PARENT,
@@ -76,13 +113,15 @@ class UnbezelAccessibilityService : AccessibilityService() {
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                         WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                        WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                     PixelFormat.TRANSLUCENT
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
                 }
-                manager.addView(view, params)
+                manager.addView(container, params)
                 wm = manager
+                overlayContainer = container
                 cursorView = view
             } catch (t: Throwable) {
                 UnbezelState.appendLog("warn", "光标悬浮层初始化失败: ${t.message}")
@@ -93,25 +132,32 @@ class UnbezelAccessibilityService : AccessibilityService() {
     private fun detachCursorOverlay() {
         mainHandler.post {
             try {
-                cursorView?.let { wm?.removeView(it) }
+                overlayContainer?.let { wm?.removeView(it) }
             } catch (_: Throwable) {
             }
+            overlayContainer = null
             cursorView = null
             wm = null
         }
     }
 
     fun movePointer(xPx: Float, yPx: Float, visible: Boolean) {
-        mainHandler.post {
-            cursorView?.updateCursor(xPx, yPx, visible)
+        pendingCursorX = xPx
+        pendingCursorY = yPx
+        pendingCursorVisible = visible
+        if (frameScheduled.compareAndSet(false, true)) {
+            val container = overlayContainer
+            if (container != null) {
+                container.postOnAnimation(applyCursorFrame)
+            } else {
+                mainHandler.post(applyCursorFrame)
+            }
         }
     }
 
     fun hideCursor() {
         dragActive = false
-        mainHandler.post {
-            cursorView?.updateCursor(-100f, -100f, false)
-        }
+        movePointer(-100f, -100f, false)
     }
 
     fun handleMouseButton(xPx: Float, yPx: Float, button: Int, down: Boolean) {

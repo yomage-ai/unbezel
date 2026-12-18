@@ -17,5 +17,7 @@ pub use clipboard::{ClipboardCoordinator, SpatialShelf};
 pub use engine::{DeskEngine, EngineConfig, EngineEffect, EngineInput, PeerState};
 pub use error::CoreError;
 pub use keymap::{KeyTranslator, KeymapConfig};
-pub use layout::{Alignment, CrossingMatch, PlacedDevice, SpaceLayout};
+pub use layout::{
+    Alignment, CrossingMatch, PlacedDevice, SpaceLayout, default_alignment_for_edge,
+};
 pub use resistance::{EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker};

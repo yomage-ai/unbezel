@@ -61,6 +61,12 @@ class MainActivity : AppCompatActivity() {
         llPeerList = findViewById(R.id.llPeerList)
         tvLogs = findViewById(R.id.tvLogs)
 
+        val prefs = getSharedPreferences("unbezel_prefs", MODE_PRIVATE)
+        val savedTarget = prefs.getString("last_target", "") ?: ""
+        if (savedTarget.isNotEmpty()) {
+            etTargetAddr.setText(savedTarget)
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -81,6 +87,10 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnConnect).setOnClickListener {
             val target = etTargetAddr.text.toString().trim()
             if (target.isNotEmpty()) {
+                getSharedPreferences("unbezel_prefs", MODE_PRIVATE)
+                    .edit()
+                    .putString("last_target", target)
+                    .apply()
                 sendServiceAction(UnbezelService.ACTION_CONNECT) {
                     putExtra(UnbezelService.EXTRA_TARGET, target)
                 }
@@ -187,6 +197,10 @@ class MainActivity : AppCompatActivity() {
                 text = "连接"
                 setOnClickListener {
                     etTargetAddr.setText(p.addr)
+                    getSharedPreferences("unbezel_prefs", MODE_PRIVATE)
+                        .edit()
+                        .putString("last_target", p.addr)
+                        .apply()
                     sendServiceAction(UnbezelService.ACTION_CONNECT) {
                         putExtra(UnbezelService.EXTRA_TARGET, p.addr)
                     }

@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 
 use unbezel_proto::{
-    ButtonState, ControlMessage, DatagramFrame, DeviceId, Edge, FileEntry, FocusReason, FocusState,
-    KeyCode, KeyState, MouseButton, PayloadId, PayloadOffer, StreamRoute,
+    ButtonState, ControlMessage, DatagramFrame, DeviceId, DeviceInfo, Edge, FileEntry, FocusReason,
+    FocusState, KeyCode, KeyState, MouseButton, PayloadId, PayloadOffer, StreamRoute,
 };
 
 use crate::{
     clipboard::{ClipboardCoordinator, SpatialShelf},
     error::CoreError,
     keymap::{KeyTranslator, KeymapConfig},
-    layout::SpaceLayout,
+    layout::{Alignment, PlacedDevice, SpaceLayout},
     resistance::{EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker},
 };
 
@@ -312,6 +312,65 @@ impl DeskEngine {
 
     pub fn streams(&self) -> impl Iterator<Item = &StreamRoute> {
         self.streams.values()
+    }
+
+    /// Dynamically adds or updates a peer device at exact physical millimeter coordinates.
+    pub fn upsert_peer_device(
+        &mut self,
+        placed: PlacedDevice,
+        now_ms: u64,
+    ) -> Result<(), CoreError> {
+        let id = placed.info.id.clone();
+        self.layout.upsert_device(placed)?;
+        let entry = self.peers.entry(id).or_default();
+        entry.connected = true;
+        entry.last_heartbeat_ms = now_ms;
+        Ok(())
+    }
+
+    /// Dynamically places or moves a peer flush against the local display's `edge`.
+    pub fn place_or_move_peer_relative(
+        &mut self,
+        device: DeviceInfo,
+        edge: Edge,
+        alignment: Alignment,
+        now_ms: u64,
+    ) -> Result<PlacedDevice, CoreError> {
+        let id = device.id.clone();
+        let placed =
+            self.layout
+                .place_or_move_relative(device, &self.local_device, edge, alignment)?;
+        let entry = self.peers.entry(id).or_default();
+        entry.connected = true;
+        entry.last_heartbeat_ms = now_ms;
+        Ok(placed)
+    }
+
+    /// Live-updates a device's physical millimeter origin in the Desk Space topology.
+    pub fn update_device_position(
+        &mut self,
+        id: &DeviceId,
+        origin_x_mm: f32,
+        origin_y_mm: f32,
+    ) -> Result<(), CoreError> {
+        self.layout.set_device_position(id, origin_x_mm, origin_y_mm)
+    }
+
+    /// Removes a peer from the Desk Space topology, safely reclaiming local focus if needed.
+    pub fn remove_peer_device(&mut self, id: &DeviceId, now_ms: u64) -> Vec<EngineEffect> {
+        let mut effects = Vec::new();
+        if *id == self.local_device {
+            return effects;
+        }
+        self.handle_peer_lost(id, FocusReason::PeerDisconnected, now_ms, &mut effects);
+        self.peers.remove(id);
+        self.layout.remove_device(id);
+        effects
+    }
+
+    /// Updates local display geometry metadata if needed (e.g., device ID rename while idle).
+    pub fn layout_devices(&self) -> Vec<PlacedDevice> {
+        self.layout.devices().cloned().collect()
     }
 
     /// Processes a single event and returns all deterministic side effects to execute.

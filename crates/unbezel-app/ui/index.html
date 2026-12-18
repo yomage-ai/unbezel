@@ -150,9 +150,9 @@ code, .mono { font-family: var(--font-mono); font-size: 12px; user-select: text;
 /* Desk Space Canvas */
 .stage {
   background: radial-gradient(circle at 20% 0%, #1d2336, #14161c 70%);
-  border-radius: 14px; padding: 20px; color: var(--white);
-  position: relative; overflow: hidden; min-height: 256px;
-  display: flex; flex-direction: column; gap: 14px;
+  border-radius: 14px; padding: 16px 20px; color: var(--white);
+  position: relative; overflow: hidden; min-height: 310px;
+  display: flex; flex-direction: column; gap: 10px;
 }
 .stage::before {
   content: ""; position: absolute; inset: 0; pointer-events: none;
@@ -160,27 +160,39 @@ code, .mono { font-family: var(--font-mono); font-size: 12px; user-select: text;
   background-size: 20px 20px;
 }
 .stage-top {
-  position: relative; z-index: 1;
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  position: relative; z-index: 2;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
 }
 .stage-canvas {
-  position: relative; z-index: 1; flex: 1; min-height: 170px;
-  display: flex; align-items: center; justify-content: center;
+  position: relative; z-index: 1; flex: 1; min-height: 235px; width: 100%;
+  border-radius: 10px; background: rgba(0,0,0,.16);
+  border: 1px solid rgba(255,255,255,.06);
+  overflow: hidden;
 }
-.desk-group {
-  display: flex; align-items: flex-end; justify-content: center; gap: 10px;
+.snap-hint {
+  position: absolute; bottom: 8px; left: 12px; z-index: 3;
+  font: 11px var(--font-mono); color: #98a2b3; pointer-events: none;
 }
-.desk-group.vertical { flex-direction: column; align-items: center; }
+.snap-hint.snapped { color: #7aa2ff; font-weight: 600; }
 
 .monitor {
+  position: absolute;
   background: linear-gradient(160deg, #22283a, #191d29);
-  border: 2px solid rgba(255,255,255,.16);
-  border-radius: 10px; padding: 10px 12px;
+  border: 2px solid rgba(255,255,255,.18);
+  border-radius: 10px; padding: 8px 10px;
   display: flex; flex-direction: column; justify-content: space-between;
-  cursor: pointer; transition: all .18s; position: relative;
-  min-width: 150px; min-height: 94px;
+  cursor: pointer; transition: border-color .14s, box-shadow .14s;
+  overflow: hidden; user-select: none;
 }
-.monitor:hover { border-color: rgba(255,255,255,.35); transform: translateY(-1px); }
+.monitor.draggable { cursor: grab; }
+.monitor.dragging {
+  cursor: grabbing; z-index: 20;
+  border-color: #60a5fa;
+  box-shadow: 0 14px 32px rgba(40,78,245,.45);
+  transition: none;
+}
+.monitor:hover { border-color: rgba(255,255,255,.38); }
+.monitor.selected { border-color: #7aa2ff; }
 .monitor.focused {
   border-color: var(--blue);
   box-shadow: 0 0 0 3px rgba(40,78,245,.32), 0 12px 28px rgba(40,78,245,.25);
@@ -189,13 +201,20 @@ code, .mono { font-family: var(--font-mono); font-size: 12px; user-select: text;
   border-style: dashed; border-color: rgba(255,255,255,.22);
   background: rgba(255,255,255,.04); cursor: default;
 }
-.monitor-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.monitor-name { font-weight: 650; font-size: 13px; }
-.focus-tag {
-  font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
-  background: var(--blue); color: var(--white);
+.monitor-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.monitor-name { font-weight: 650; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.monitor-tools { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.mon-mini-btn {
+  border: 0; background: rgba(255,255,255,.1); color: #cbd5e1;
+  border-radius: 5px; padding: 1px 5px; font-size: 10px; cursor: pointer; line-height: 1.4;
 }
-.monitor-spec { font: 11px/1.4 var(--font-mono); color: #98a2b3; }
+.mon-mini-btn:hover { background: rgba(255,255,255,.22); color: #fff; }
+.mon-mini-btn.danger:hover { background: rgba(240,68,56,.65); color: #fff; }
+.focus-tag {
+  font-size: 9.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+  background: var(--blue); color: var(--white); flex-shrink: 0;
+}
+.monitor-spec { font: 10.5px/1.35 var(--font-mono); color: #98a2b3; }
 
 .side-picker {
   display: inline-flex; background: rgba(255,255,255,.08);
@@ -324,8 +343,8 @@ code, .mono { font-family: var(--font-mono); font-size: 12px; user-select: text;
       </div>
       <div class="topbar-actions">
         <span id="rtt-badge" class="badge badge-blue" style="display:none">RTT -- ms</span>
-        <button id="btn-top-stop" class="btn btn-danger btn-sm" style="display:none" onclick="send({cmd:'stop_session'})">停止会话</button>
-        <button id="btn-top-listen" class="btn btn-primary btn-sm" onclick="startListen()">启动常驻监听</button>
+        <button id="btn-top-stop" class="btn btn-danger btn-sm" style="display:none" onclick="send({cmd:'stop_session'})">断开全部</button>
+        <button id="btn-top-listen" class="btn btn-primary btn-sm" onclick="startListen()">启动多机监听</button>
       </div>
     </header>
 
@@ -345,18 +364,18 @@ code, .mono { font-family: var(--font-mono); font-size: 12px; user-select: text;
         <div class="stage">
           <div class="stage-top">
             <div>
-              <strong style="font-size:13.5px">实时桌面布局（按物理毫米缩放）</strong>
-              <span id="stage-focus-info" style="margin-left:10px;font-size:12px;color:#98a2b3">点击屏幕可主动切换焦点</span>
+              <strong style="font-size:13.5px">多机实时桌面布局（支持拖拽自由拼接）</strong>
+              <span id="stage-focus-info" style="margin-left:10px;font-size:11.5px;color:#98a2b3">拖动远端屏幕可实时调整物理位置与磁吸贴边 · 双击切换焦点</span>
             </div>
             <div class="side-picker">
-              <button class="side-btn" data-side="left" onclick="setSide('left')">对端在左</button>
-              <button class="side-btn" data-side="right" onclick="setSide('right')">对端在右</button>
-              <button class="side-btn" data-side="top" onclick="setSide('top')">对端在上</button>
-              <button class="side-btn" data-side="bottom" onclick="setSide('bottom')">对端在下</button>
+              <button class="side-btn" data-side="left" onclick="setSide('left')">吸附在左</button>
+              <button class="side-btn" data-side="right" onclick="setSide('right')">吸附在右</button>
+              <button class="side-btn" data-side="top" onclick="setSide('top')">吸附在上</button>
+              <button class="side-btn" data-side="bottom" onclick="setSide('bottom')">吸附在下</button>
             </div>
           </div>
-          <div class="stage-canvas">
-            <div id="desk-group" class="desk-group"></div>
+          <div id="stage-canvas" class="stage-canvas">
+            <div id="snap-hint" class="snap-hint">拖动远端屏幕实时生效，无需断开重连</div>
           </div>
         </div>
 
@@ -396,11 +415,11 @@ code, .mono { font-family: var(--font-mono); font-size: 12px; user-select: text;
           <!-- Discovered Peers -->
           <div class="card">
             <div class="card-head">
-              <h2 class="card-title">附近局域网设备（mDNS 自动发现）</h2>
+              <h2 class="card-title">附近局域网设备（mDNS + UDP 广播）</h2>
               <span class="badge badge-blue">实时扫描中</span>
             </div>
             <div id="peer-list" class="peer-list">
-              <div class="empty-hint">暂未发现其他 Unbezel 设备，请在另一台电脑启动 Unbezel 监听模式</div>
+              <div class="empty-hint">暂未发现其他 Unbezel 设备，请在 Mac / Windows / Android 启动监听</div>
             </div>
           </div>
         </div>
@@ -542,6 +561,8 @@ code, .mono { font-family: var(--font-mono); font-size: 12px; user-select: text;
 const state = {
   data: null,
   lastShot: null,
+  selectedPeerId: null,
+  dragging: null,
 };
 
 function send(obj) {
@@ -551,7 +572,7 @@ function send(obj) {
 }
 
 const TAB_TITLES = {
-  desk: ['桌面空间', '物理毫米拼接 · QUIC 三信道隔离 · Win ↔ Mac 无缝跨屏'],
+  desk: ['桌面空间', '物理毫米多机拼接 · QUIC 三信道隔离 · Mac / Win / Android 自由互联'],
   perms: ['权限与网络', '一键引导授权 macOS 无障碍 / 屏幕录制与局域网自检'],
   agent: ['远程预览 & AI 控制', '通过 QUIC Bulk 实时看屏、点击输入与 MCP 自动联调'],
   logs: ['中转架与日志', 'BLAKE3 文件原子落盘记录与实时会话事件流'],
@@ -563,10 +584,13 @@ function switchTab(tab) {
   const meta = TAB_TITLES[tab] || ['Unbezel', ''];
   document.getElementById('page-title').textContent = meta[0];
   document.getElementById('page-sub').textContent = meta[1];
+  if (tab === 'desk' && state.data) renderDeskCanvas(state.data);
 }
 
 function setSide(side) {
-  send({ cmd: 'set_config', peer_side: side });
+  const peers = (state.data && state.data.connected_peers) || [];
+  const targetId = state.selectedPeerId || (peers[0] ? peers[0].device.id : null);
+  send({ cmd: 'set_config', peer_side: side, target_device_id: targetId });
 }
 
 function saveDeviceId() {
@@ -590,6 +614,16 @@ function connectManual() {
 function connectPeerAddr(addr) {
   document.getElementById('inp-target').value = addr;
   send({ cmd: 'connect_peer', target: addr });
+}
+
+function disconnectPeer(id, ev) {
+  if (ev) ev.stopPropagation();
+  send({ cmd: 'disconnect_peer', device_id: id });
+}
+
+function focusDevice(id, ev) {
+  if (ev) ev.stopPropagation();
+  send({ cmd: 'focus_device', device_id: id });
 }
 
 function capturePreview() {
@@ -618,6 +652,11 @@ function clearLogs() {
   document.getElementById('log-box').innerHTML = '';
 }
 
+function formatLocalTime(tsMs) {
+  const dt = tsMs ? new Date(tsMs) : new Date();
+  return dt.toLocaleTimeString('zh-CN', { hour12: false });
+}
+
 function renderPermissions(perms) {
   if (!perms) return;
   const ax = document.getElementById('p-ax-badge');
@@ -633,99 +672,318 @@ function renderPermissions(perms) {
   document.getElementById('nav-perm-dot').classList.toggle('show', needAx || !perms.screen_recording);
 }
 
-function renderDeskCanvas(d) {
-  const group = document.getElementById('desk-group');
-  const side = d.peer_side || 'right';
-  const vertical = side === 'top' || side === 'bottom';
-  group.className = 'desk-group' + (vertical ? ' vertical' : '');
+function snapCandidatePosition(cx, cy, pw, ph, anchors, forceNearest) {
+  const SNAP = 75;
+  const ALIGN = 40;
+  let best = null;
 
+  const consider = (dist, x, y, label) => {
+    if (!best || dist < best.dist) best = { dist, x, y, label };
+  };
+
+  for (const a of anchors) {
+    // Right of anchor
+    const dRight = Math.abs(cx - (a.x + a.w));
+    if (dRight <= SNAP || forceNearest) {
+      let sy = cy;
+      const minY = a.y - ph + 10;
+      const maxY = a.y + a.h - 10;
+      sy = Math.max(minY, Math.min(maxY, sy));
+      if (Math.abs(sy - (a.y + a.h - ph)) < ALIGN) sy = a.y + a.h - ph;
+      else if (Math.abs(sy - (a.y + (a.h - ph) * 0.5)) < ALIGN) sy = a.y + (a.h - ph) * 0.5;
+      else if (Math.abs(sy - a.y) < ALIGN) sy = a.y;
+      const pen = (cy + ph < a.y - SNAP || cy > a.y + a.h + SNAP) ? 200 : 0;
+      consider(dRight + pen, a.x + a.w, sy, `吸附：${a.id} 右侧`);
+    }
+    // Left of anchor
+    const dLeft = Math.abs((cx + pw) - a.x);
+    if (dLeft <= SNAP || forceNearest) {
+      let sy = cy;
+      const minY = a.y - ph + 10;
+      const maxY = a.y + a.h - 10;
+      sy = Math.max(minY, Math.min(maxY, sy));
+      if (Math.abs(sy - (a.y + a.h - ph)) < ALIGN) sy = a.y + a.h - ph;
+      else if (Math.abs(sy - (a.y + (a.h - ph) * 0.5)) < ALIGN) sy = a.y + (a.h - ph) * 0.5;
+      else if (Math.abs(sy - a.y) < ALIGN) sy = a.y;
+      const pen = (cy + ph < a.y - SNAP || cy > a.y + a.h + SNAP) ? 200 : 0;
+      consider(dLeft + pen, a.x - pw, sy, `吸附：${a.id} 左侧`);
+    }
+    // Bottom of anchor
+    const dBottom = Math.abs(cy - (a.y + a.h));
+    if (dBottom <= SNAP || forceNearest) {
+      let sx = cx;
+      const minX = a.x - pw + 10;
+      const maxX = a.x + a.w - 10;
+      sx = Math.max(minX, Math.min(maxX, sx));
+      if (Math.abs(sx - (a.x + (a.w - pw) * 0.5)) < ALIGN) sx = a.x + (a.w - pw) * 0.5;
+      else if (Math.abs(sx - a.x) < ALIGN) sx = a.x;
+      else if (Math.abs(sx - (a.x + a.w - pw)) < ALIGN) sx = a.x + a.w - pw;
+      const pen = (cx + pw < a.x - SNAP || cx > a.x + a.w + SNAP) ? 200 : 0;
+      consider(dBottom + pen, sx, a.y + a.h, `吸附：${a.id} 下侧`);
+    }
+    // Top of anchor
+    const dTop = Math.abs((cy + ph) - a.y);
+    if (dTop <= SNAP || forceNearest) {
+      let sx = cx;
+      const minX = a.x - pw + 10;
+      const maxX = a.x + a.w - 10;
+      sx = Math.max(minX, Math.min(maxX, sx));
+      if (Math.abs(sx - (a.x + (a.w - pw) * 0.5)) < ALIGN) sx = a.x + (a.w - pw) * 0.5;
+      else if (Math.abs(sx - a.x) < ALIGN) sx = a.x;
+      else if (Math.abs(sx - (a.x + a.w - pw)) < ALIGN) sx = a.x + a.w - pw;
+      const pen = (cx + pw < a.x - SNAP || cx > a.x + a.w + SNAP) ? 200 : 0;
+      consider(dTop + pen, sx, a.y - ph, `吸附：${a.id} 上侧`);
+    }
+  }
+
+  if (best && (best.dist <= SNAP || forceNearest)) {
+    return { x: best.x, y: best.y, snapped: true, label: best.label };
+  }
+  return { x: cx, y: cy, snapped: false, label: `坐标 (${Math.round(cx)}, ${Math.round(cy)}) mm` };
+}
+
+function renderDeskCanvas(d) {
+  if (state.dragging) return;
+  const canvas = document.getElementById('stage-canvas');
+  const side = d.peer_side || 'right';
   document.querySelectorAll('.side-btn').forEach(b => b.classList.toggle('active', b.dataset.side === side));
 
   const local = d.local_device;
-  const peer = d.connected_peer;
-
-  // Scale monitors proportionally by physical millimeters
-  const maxMm = Math.max(
-    local.display.physical_width_mm || 344,
-    peer ? (peer.display.physical_width_mm || 600) : 600,
-    400
-  );
-  const pxPerMm = Math.min(0.42, 310 / maxMm);
-
-  const mkMon = (dev, isLocal) => {
-    const w = Math.max(155, Math.round((dev.display.physical_width_mm || 350) * pxPerMm));
-    const h = Math.max(98, Math.round((dev.display.physical_height_mm || 220) * pxPerMm));
-    const focused = d.active_focus === dev.id;
-    const el = document.createElement('div');
-    el.className = 'monitor' + (focused ? ' focused' : '');
-    el.style.width = w + 'px';
-    el.style.height = h + 'px';
-    el.onclick = () => send({ cmd: isLocal ? 'focus_local' : 'focus_peer' });
-    el.innerHTML = `
-      <div class="monitor-head">
-        <span class="monitor-name">${isLocal ? '本机 · ' : '对端 · '}${escapeHtml(dev.id)}</span>
-        ${focused ? '<span class="focus-tag">焦点</span>' : ''}
-      </div>
-      <div class="monitor-spec">
-        <div>${dev.platform} · ${dev.display.pixel_width}×${dev.display.pixel_height}px</div>
-        <div>${Math.round(dev.display.physical_width_mm)}×${Math.round(dev.display.physical_height_mm)} mm</div>
-      </div>
-    `;
-    return el;
-  };
-
-  const mkGhost = () => {
-    const el = document.createElement('div');
-    el.className = 'monitor ghost';
-    el.style.width = '180px';
-    el.style.height = '106px';
-    el.innerHTML = `
-      <div class="monitor-head"><span class="monitor-name" style="color:#98a2b3">等待对端加入</span></div>
-      <div class="monitor-spec">在下方选择发现的设备点击「连接」，或点击右上角启动监听</div>
-    `;
-    return el;
-  };
-
-  group.innerHTML = '';
-  const localEl = mkMon(local, true);
-  const peerEl = peer ? mkMon(peer, false) : mkGhost();
-
-  if (side === 'left' || side === 'top') {
-    group.appendChild(peerEl);
-    group.appendChild(localEl);
-  } else {
-    group.appendChild(localEl);
-    group.appendChild(peerEl);
+  const peers = d.connected_peers || [];
+  if (state.selectedPeerId && !peers.some(p => p.device.id === state.selectedPeerId)) {
+    state.selectedPeerId = peers[0] ? peers[0].device.id : null;
+  } else if (!state.selectedPeerId && peers.length > 0) {
+    state.selectedPeerId = peers[0].device.id;
   }
+
+  const lw = local.display.physical_width_mm || 350;
+  const lh = local.display.physical_height_mm || 220;
+
+  const rects = [
+    { id: local.id, x: 0, y: 0, w: lw, h: lh, dev: local, isLocal: true, rtt: null }
+  ];
+  for (const p of peers) {
+    rects.push({
+      id: p.device.id,
+      x: p.origin_x_mm,
+      y: p.origin_y_mm,
+      w: p.device.display.physical_width_mm || 150,
+      h: p.device.display.physical_height_mm || 150,
+      dev: p.device,
+      isLocal: false,
+      rtt: p.rtt_ms,
+    });
+  }
+
+  // Compute bounding box with generous drag margins around local display.
+  let minX = -Math.max(220, lw * 0.35);
+  let minY = -Math.max(180, lh * 0.55);
+  let maxX = lw + Math.max(220, lw * 0.35);
+  let maxY = lh + Math.max(200, lh * 0.65);
+  for (const r of rects) {
+    minX = Math.min(minX, r.x - 90);
+    minY = Math.min(minY, r.y - 90);
+    maxX = Math.max(maxX, r.x + r.w + 90);
+    maxY = Math.max(maxY, r.y + r.h + 90);
+  }
+
+  const cw = canvas.clientWidth || 720;
+  const ch = canvas.clientHeight || 235;
+  const scale = Math.max(0.11, Math.min(0.36, (cw - 32) / (maxX - minX), (ch - 32) / (maxY - minY)));
+  const offX = (cw - (maxX - minX) * scale) * 0.5 - minX * scale;
+  const offY = (ch - (maxY - minY) * scale) * 0.5 - minY * scale;
+
+  canvas.innerHTML = '';
+  const hintEl = document.createElement('div');
+  hintEl.id = 'snap-hint';
+  hintEl.className = 'snap-hint';
+  hintEl.textContent = peers.length > 0
+    ? `已连接 ${peers.length} 台设备 · 拖动任意远端屏幕实时调整位置与磁吸贴边（选中：${state.selectedPeerId || '无'}）`
+    : '启动多机监听或连接附近设备后，可在此直接拖拽拼接多台屏幕（支持左 / 右 / 上 / 下）';
+  canvas.appendChild(hintEl);
+
+  const toVisualBox = (r) => {
+    const rawW = r.w * scale;
+    const rawH = r.h * scale;
+    const isPortrait = r.h > r.w;
+    const visW = Math.max(isPortrait ? 84 : 118, Math.round(rawW));
+    const visH = Math.max(isPortrait ? 92 : 70, Math.round(rawH));
+    // Anchor visual center near true physical center, shifted outward if tiny mobile next to ultrawide.
+    let vx = offX + r.x * scale - (visW - rawW) * 0.5;
+    let vy = offY + r.y * scale - (visH - rawH) * 0.5;
+    if (!r.isLocal) {
+      if (Math.abs((r.x + r.w) - 0) < 4) vx = offX - visW;
+      else if (Math.abs(r.x - lw) < 4) vx = offX + lw * scale;
+      if (Math.abs((r.y + r.h) - 0) < 4) vy = offY - visH;
+      else if (Math.abs(r.y - lh) < 4) vy = offY + lh * scale;
+    }
+    return { vx, vy, visW, visH, rawW, rawH };
+  };
+
+  for (const r of rects) {
+    const box = toVisualBox(r);
+    const focused = d.active_focus === r.id;
+    const selected = !r.isLocal && state.selectedPeerId === r.id;
+
+    const el = document.createElement('div');
+    el.className = 'monitor' +
+      (focused ? ' focused' : '') +
+      (selected ? ' selected' : '') +
+      (!r.isLocal ? ' draggable' : '');
+    el.style.left = Math.round(box.vx) + 'px';
+    el.style.top = Math.round(box.vy) + 'px';
+    el.style.width = box.visW + 'px';
+    el.style.height = box.visH + 'px';
+
+    if (r.isLocal) {
+      el.ondblclick = () => focusDevice(r.id);
+      el.innerHTML = `
+        <div class="monitor-head">
+          <span class="monitor-name">本机 · ${escapeHtml(r.id)}</span>
+          ${focused ? '<span class="focus-tag">焦点</span>' : ''}
+        </div>
+        <div class="monitor-spec">
+          <div>${escapeHtml(r.dev.platform)} · ${r.dev.display.pixel_width}×${r.dev.display.pixel_height}</div>
+          <div>${Math.round(r.w)}×${Math.round(r.h)} mm</div>
+        </div>
+      `;
+    } else {
+      el.innerHTML = `
+        <div class="monitor-head">
+          <span class="monitor-name">${escapeHtml(r.id)}</span>
+          <div class="monitor-tools">
+            ${focused ? '<span class="focus-tag">焦点</span>' : `<button class="mon-mini-btn" title="切换焦点到此设备" onclick="focusDevice('${escapeAttr(r.id)}', event)">焦点</button>`}
+            <button class="mon-mini-btn danger" title="断开此设备" onclick="disconnectPeer('${escapeAttr(r.id)}', event)">×</button>
+          </div>
+        </div>
+        <div class="monitor-spec">
+          <div>${escapeHtml(r.dev.platform)}${r.rtt != null ? ' · ' + r.rtt.toFixed(1) + 'ms' : ''}</div>
+          <div>${Math.round(r.w)}×${Math.round(r.h)}mm (${Math.round(r.x)},${Math.round(r.y)})</div>
+        </div>
+      `;
+
+      el.onmousedown = (ev) => {
+        if (ev.target && ev.target.closest('button')) return;
+        ev.preventDefault();
+        state.selectedPeerId = r.id;
+        const startClientX = ev.clientX;
+        const startClientY = ev.clientY;
+        const startLeft = parseFloat(el.style.left) || box.vx;
+        const startTop = parseFloat(el.style.top) || box.vy;
+        const anchors = rects.filter(other => other.id !== r.id);
+        let moved = false;
+        let finalMm = { x: r.x, y: r.y };
+
+        state.dragging = { id: r.id };
+        el.classList.add('dragging');
+
+        const onMove = (me) => {
+          const dxPx = me.clientX - startClientX;
+          const dyPx = me.clientY - startClientY;
+          if (!moved && Math.hypot(dxPx, dyPx) < 4) return;
+          moved = true;
+          const candX = r.x + dxPx / scale;
+          const candY = r.y + dyPx / scale;
+          const snapped = snapCandidatePosition(candX, candY, r.w, r.h, anchors, false);
+          finalMm = { x: snapped.x, y: snapped.y };
+          const curBox = toVisualBox({ ...r, x: snapped.x, y: snapped.y });
+          el.style.left = Math.round(curBox.vx) + 'px';
+          el.style.top = Math.round(curBox.vy) + 'px';
+          hintEl.className = 'snap-hint' + (snapped.snapped ? ' snapped' : '');
+          hintEl.textContent = `${r.id} → ${snapped.label} (${Math.round(snapped.x)}, ${Math.round(snapped.y)} mm)`;
+        };
+
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          el.classList.remove('dragging');
+          state.dragging = null;
+          if (moved) {
+            // Ensure final position snaps cleanly to an adjacent seam so mouse can always cross.
+            const snapped = snapCandidatePosition(finalMm.x, finalMm.y, r.w, r.h, anchors, true);
+            send({
+              cmd: 'update_device_position',
+              device_id: r.id,
+              origin_x_mm: snapped.x,
+              origin_y_mm: snapped.y,
+            });
+          } else {
+            renderDeskCanvas(state.data);
+          }
+        };
+
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      };
+      el.ondblclick = () => focusDevice(r.id);
+    }
+
+    canvas.appendChild(el);
+  }
+
+  if (peers.length === 0) {
+    const ghost = document.createElement('div');
+    ghost.className = 'monitor ghost';
+    const gx = side === 'left' ? offX - 155 : side === 'right' ? offX + lw * scale + 6 : offX + (lw * scale - 150) * 0.5;
+    const gy = side === 'top' ? offY - 82 : side === 'bottom' ? offY + lh * scale + 6 : offY + lh * scale - 82;
+    ghost.style.left = Math.max(8, Math.min(cw - 160, Math.round(gx))) + 'px';
+    ghost.style.top = Math.max(8, Math.min(ch - 92, Math.round(gy))) + 'px';
+    ghost.style.width = '150px';
+    ghost.style.height = '76px';
+    ghost.innerHTML = `
+      <div class="monitor-head"><span class="monitor-name" style="color:#98a2b3">等待设备接入</span></div>
+      <div class="monitor-spec">支持同时连 Mac / Win / Android</div>
+    `;
+    canvas.appendChild(ghost);
+  }
+}
+
+function renderTargetSelector(d) {
+  const sel = document.getElementById('sel-target');
+  const prev = sel.value;
+  const peers = d.connected_peers || [];
+  const opts = [];
+  for (const p of peers) {
+    opts.push({ val: p.device.id, label: `${p.device.id} (${p.device.platform})` });
+  }
+  if (peers.length === 0) {
+    opts.push({ val: 'peer', label: '对端设备 (未连接)' });
+  }
+  opts.push({ val: 'local', label: `本机 (${d.local_device.id})` });
+
+  sel.innerHTML = opts.map(o => `<option value="${escapeAttr(o.val)}">${escapeHtml(o.label)}</option>`).join('');
+  if (opts.some(o => o.val === prev)) sel.value = prev;
 }
 
 function renderState(d) {
   state.data = d;
+  const peers = d.connected_peers || [];
   document.getElementById('sb-device').textContent = `${d.local_device.id} (${d.local_device.platform})`;
   document.getElementById('sb-meta').textContent =
-    `IP: ${d.lan_ip}\nFP: ${d.fingerprint}\n屏幕: ${d.local_device.display.pixel_width}×${d.local_device.display.pixel_height}`;
+    `IP: ${d.lan_ip}\nFP: ${d.fingerprint}\n桌面: ${d.local_device.display.pixel_width}×${d.local_device.display.pixel_height}`;
 
   const pill = document.getElementById('sb-status');
   const statusMap = {
     idle: ['未连接', ''],
-    listening: ['等待接入', 'listening'],
+    listening: ['监听中', 'listening'],
     connecting: ['连接中...', 'connecting'],
-    connected: ['已连接', 'connected'],
+    connected: [`已连 ${peers.length} 台`, 'connected'],
   };
   const [label, cls] = statusMap[d.mode] || ['未连接', ''];
   pill.className = 'status-pill ' + cls;
   pill.innerHTML = `<span class="dot"></span>${label}`;
 
   const rttBadge = document.getElementById('rtt-badge');
-  if (d.connected_rtt_ms != null) {
+  if (peers.length > 0) {
     rttBadge.style.display = 'inline-flex';
-    rttBadge.textContent = `QUIC RTT ${d.connected_rtt_ms.toFixed(2)} ms`;
+    const summary = peers.map(p => `${p.device.id} ${p.rtt_ms.toFixed(1)}ms`).join(' · ');
+    rttBadge.textContent = `QUIC ${summary}`;
   } else {
     rttBadge.style.display = 'none';
   }
 
-  document.getElementById('btn-top-stop').style.display = d.mode !== 'idle' ? 'inline-flex' : 'none';
-  document.getElementById('btn-top-listen').style.display = d.mode === 'idle' ? 'inline-flex' : 'none';
+  document.getElementById('btn-top-stop').style.display = (d.listening || peers.length > 0) ? 'inline-flex' : 'none';
+  document.getElementById('btn-top-listen').style.display = !d.listening ? 'inline-flex' : 'none';
   document.getElementById('listen-tag').textContent = d.listen_addr ? `监听中: ${d.listen_addr}` : '';
 
   const idInp = document.getElementById('inp-device-id');
@@ -737,22 +995,30 @@ function renderState(d) {
   document.getElementById('inbox-path').textContent = `收件箱目录：${d.inbox_dir}`;
 
   renderPermissions(d.permissions);
+  renderTargetSelector(d);
   renderDeskCanvas(d);
 
   // Discovered peers
   const list = document.getElementById('peer-list');
+  const connectedIds = new Set(peers.map(p => p.device.id));
   if (!d.discovered_peers || d.discovered_peers.length === 0) {
-    list.innerHTML = '<div class="empty-hint">暂未发现其他 Unbezel 设备，请在另一台电脑启动监听模式</div>';
+    list.innerHTML = '<div class="empty-hint">暂未发现其他 Unbezel 设备，请在 Mac / Windows / Android 启动监听模式</div>';
   } else {
-    list.innerHTML = d.discovered_peers.map(p => `
-      <div class="peer-item">
-        <div class="peer-info">
-          <div class="peer-name">${escapeHtml(p.id)} <span class="badge badge-blue">${escapeHtml(p.platform)}</span></div>
-          <div class="peer-meta">${escapeHtml(p.addr)} · FP ${escapeHtml(p.fingerprint)}</div>
+    list.innerHTML = d.discovered_peers.map(p => {
+      const isConn = connectedIds.has(p.id);
+      return `
+        <div class="peer-item">
+          <div class="peer-info">
+            <div class="peer-name">${escapeHtml(p.id)} <span class="badge badge-blue">${escapeHtml(p.platform)}</span></div>
+            <div class="peer-meta">${escapeHtml(p.addr)} · FP ${escapeHtml(p.fingerprint)}</div>
+          </div>
+          ${isConn
+            ? `<button class="btn btn-danger btn-sm" onclick="disconnectPeer('${escapeAttr(p.id)}', event)">已连接 · 断开</button>`
+            : `<button class="btn btn-primary btn-sm" onclick="connectPeerAddr('${escapeAttr(p.addr)}')">加入桌面</button>`
+          }
         </div>
-        <button class="btn btn-primary btn-sm" onclick="connectPeerAddr('${escapeAttr(p.addr)}')">连接</button>
-      </div>
-    `).join('');
+      `;
+    }).join('');
   }
 
   // Shelf files
@@ -764,7 +1030,7 @@ function renderState(d) {
       <div class="peer-item">
         <div class="peer-info">
           <div class="peer-name">${escapeHtml(f.relative_path)}</div>
-          <div class="peer-meta">${f.bytes} B · BLAKE3 ${escapeHtml(f.blake3)} · ${escapeHtml(f.time)}</div>
+          <div class="peer-meta">${f.bytes} B · BLAKE3 ${escapeHtml(f.blake3)} · ${formatLocalTime(f.ts_ms)}</div>
         </div>
       </div>
     `).join('');
@@ -795,10 +1061,15 @@ function appendLog(log) {
   const box = document.getElementById('log-box');
   const line = document.createElement('div');
   line.className = 'log-line';
-  line.innerHTML = `<span class="log-time">${escapeHtml(log.time)}</span><span class="log-${escapeAttr(log.level)}">${escapeHtml(log.message)}</span>`;
+  const timeStr = log.ts_ms ? formatLocalTime(log.ts_ms) : (log.time || formatLocalTime());
+  line.innerHTML = `<span class="log-time">${escapeHtml(timeStr)}</span><span class="log-${escapeAttr(log.level)}">${escapeHtml(log.message)}</span>`;
   box.appendChild(line);
   box.scrollTop = box.scrollHeight;
 }
+
+window.addEventListener('resize', () => {
+  if (state.data) renderDeskCanvas(state.data);
+});
 
 function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

@@ -21,7 +21,7 @@ pub use bulk::{
 };
 
 pub use discovery::{
-    DiscoveredPeer, DiscoveryEvent, DiscoveryService, NetworkDiagnostic,
+    DiscoveredPeer, DiscoveryEvent, DiscoveryService, NetworkDiagnostic, UNBEZEL_BEACON_PORT,
     UNBEZEL_MDNS_SERVICE_TYPE, run_network_doctor,
 };
 pub use error::TransportError;

@@ -1,14 +1,11 @@
-//! Async Tokio backend orchestrating permissions, mDNS discovery, QUIC live sessions,
-//! local Control IPC, and remote AI test-bench operations for `unbezel-app`.
+//! Async Tokio backend orchestrating permissions, mDNS+UDP LAN discovery, persistent multi-peer
+//! `DeskHubRuntime`, local Control IPC, and remote AI test-bench operations for `unbezel-app`.
 
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::Ordering,
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -18,24 +15,25 @@ use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
 use tokio::{
     sync::{mpsc, watch},
+    task::JoinHandle,
     time::{self, MissedTickBehavior, timeout},
 };
 use unbezel_platform::{
-    PermissionKind, PlatformEvent, check_os_permissions, open_permission_settings,
-    query_primary_display, request_os_permission, start_native_platform,
+    PermissionKind, check_os_permissions, open_permission_settings, query_primary_display,
+    request_os_permission, start_native_platform,
 };
 use unbezel_proto::{
     AgentAction, AgentKeyboardAction, AgentPointerAction, DeviceCapabilities, DeviceId, DeviceInfo,
     DeviceRole, Edge, ImageFormat, MouseButton, Platform, ScreenCaptureRequest,
 };
 use unbezel_runtime::{
-    DaemonControlState, IpcServerGuard, LivePeerRuntime, PlatformServices, RuntimeCommand,
-    RuntimeConfig, RuntimeNotification, default_control_path, execute_agent_action,
-    split_platform_bundle, start_ipc_server,
+    DaemonControlState, DeskHubClient, DeskHubRuntime, HubCommand, HubConfig, HubNotification,
+    HubPeerSnapshot, IpcServerGuard, default_alignment_for_edge, default_control_path,
+    execute_agent_action, split_platform_bundle, start_ipc_server,
 };
 use unbezel_transport::{
-    DiscoveredPeer, DiscoveryEvent, DiscoveryService, NodeIdentity, QuicConfig, QuicNode,
-    TrustStore, run_network_doctor,
+    DiscoveredPeer, DiscoveryEvent, DiscoveryService, NodeIdentity, PeerSession, QuicConfig,
+    QuicNode, TrustStore, run_network_doctor,
 };
 
 /// Custom event pushed from the Tokio backend into the `tao` UI event loop.
@@ -61,16 +59,33 @@ pub(crate) enum UiCommand {
         device_id: Option<String>,
         peer_side: Option<String>,
         allow_agent: Option<bool>,
+        target_device_id: Option<String>,
+    },
+    UpdateDevicePosition {
+        device_id: String,
+        origin_x_mm: f32,
+        origin_y_mm: f32,
+    },
+    PlacePeerRelative {
+        device_id: String,
+        edge: String,
     },
     StartListen {
         port: Option<u16>,
     },
+    StopListen,
     ConnectPeer {
         target: String,
+    },
+    DisconnectPeer {
+        device_id: String,
     },
     StopSession,
     FocusLocal,
     FocusPeer,
+    FocusDevice {
+        device_id: String,
+    },
     EmergencyEscape,
     CaptureScreen {
         target: String,
@@ -113,7 +128,7 @@ struct ShelfLandingDto {
     saved_path: String,
     bytes: u64,
     blake3: String,
-    time: String,
+    ts_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,9 +139,26 @@ struct ClipboardOfferDto {
     mime_types: Vec<String>,
 }
 
-struct ActiveSessionRunner {
+struct ListenerHandle {
     stop_tx: watch::Sender<bool>,
-    join: tokio::task::JoinHandle<mpsc::UnboundedReceiver<PlatformEvent>>,
+    join: JoinHandle<()>,
+}
+
+enum InternalEvent {
+    ListenerReady {
+        listen_addr: String,
+        bound_port: u16,
+    },
+    ListenerStopped(Option<String>),
+    SessionAccepted(PeerSession),
+    OutboundConnected {
+        session: PeerSession,
+    },
+    OutboundFailed {
+        target: SocketAddr,
+        error: String,
+    },
+    Hub(HubNotification),
 }
 
 struct BackendState {
@@ -140,19 +172,22 @@ struct BackendState {
     ctl_port: u16,
     daemon_state: Arc<DaemonControlState>,
     _ipc_guard: Option<IpcServerGuard>,
+    discovery: Option<DiscoveryService>,
     platform_ready: bool,
     platform_error: Option<String>,
-    plat_rx: Option<mpsc::UnboundedReceiver<PlatformEvent>>,
-    mode: String, // "idle" | "listening" | "connecting" | "connected"
+    hub_client: Option<DeskHubClient>,
+    hub_task: Option<JoinHandle<()>>,
+    listener: Option<ListenerHandle>,
+    listening: bool,
     listen_addr: Option<String>,
-    connected_peer: Option<DeviceInfo>,
-    connected_rtt_ms: Option<f64>,
+    connecting_count: usize,
+    connected_peers: Vec<HubPeerSnapshot>,
     active_focus: String,
     focus_reason: String,
     discovered: HashMap<String, PeerCardDto>,
     last_offer: Option<ClipboardOfferDto>,
     shelf_files: Vec<ShelfLandingDto>,
-    session_runner: Option<ActiveSessionRunner>,
+    internal_tx: mpsc::UnboundedSender<InternalEvent>,
 }
 
 /// Spawns the dedicated Tokio backend thread and returns the command sender for the `WebView` IPC handler.
@@ -193,7 +228,7 @@ async fn run_backend(
 
     let daemon_state = Arc::new(DaemonControlState::new(
         local_device.clone(),
-        true, // GUI enables local/remote agent control by default; user can toggle in UI
+        true,
         None,
     ));
 
@@ -201,6 +236,11 @@ async fn run_backend(
         .await
         .ok();
     let ctl_port = ipc_guard.as_ref().map_or(0, |g| g.info.port);
+
+    let (disc_tx, mut disc_rx) = mpsc::unbounded_channel();
+    let discovery = start_lan_discovery(&default_id, disc_tx);
+
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
 
     let mut st = BackendState {
         proxy,
@@ -217,30 +257,25 @@ async fn run_backend(
         ctl_port,
         daemon_state,
         _ipc_guard: ipc_guard,
+        discovery,
         platform_ready: false,
         platform_error: None,
-        plat_rx: None,
-        mode: "idle".to_owned(),
+        hub_client: None,
+        hub_task: None,
+        listener: None,
+        listening: false,
         listen_addr: None,
-        connected_peer: None,
-        connected_rtt_ms: None,
+        connecting_count: 0,
+        connected_peers: Vec::new(),
         active_focus: default_id.clone(),
         focus_reason: "Initial".to_owned(),
         discovered: HashMap::new(),
         last_offer: None,
         shelf_files: Vec::new(),
-        session_runner: None,
+        internal_tx,
     };
 
-    // Attempt initial native platform startup (succeeds immediately on Windows or authorized macOS).
     st.try_init_platform().await;
-
-    // Start continuous LAN mDNS browser.
-    let (disc_tx, mut disc_rx) = mpsc::unbounded_channel();
-    let _discovery_keepalive = start_mdns_browser(&default_id, disc_tx);
-
-    // Channel for session runner status updates back to main backend loop.
-    let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<SessionUiEvent>();
 
     let mut perm_tick = time::interval(Duration::from_secs(2));
     perm_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -249,21 +284,25 @@ async fn run_backend(
     st.push_log(
         "info",
         &format!(
-            "Unbezel 就绪 | 本机={} ({:?}) | 控制 IPC 127.0.0.1:{}",
-            st.local_device.id, st.local_device.platform, st.ctl_port
+            "Unbezel 多机桌面空间就绪 | 本机={} ({:?}) {}x{}px | 控制 IPC 127.0.0.1:{}",
+            st.local_device.id,
+            st.local_device.platform,
+            st.local_device.display.pixel_width,
+            st.local_device.display.pixel_height,
+            st.ctl_port
         ),
     );
 
     loop {
         tokio::select! {
             Some(cmd) = ui_rx.recv() => {
-                handle_ui_command(&mut st, cmd, &evt_tx).await;
+                handle_ui_command(&mut st, cmd).await;
             }
             Some(dev) = disc_rx.recv() => {
                 handle_discovery_event(&mut st, dev);
             }
-            Some(se) = evt_rx.recv() => {
-                handle_session_ui_event(&mut st, se).await;
+            Some(ev) = internal_rx.recv() => {
+                handle_internal_event(&mut st, ev);
             }
             _ = perm_tick.tick() => {
                 let perms = check_os_permissions();
@@ -276,33 +315,6 @@ async fn run_backend(
     }
 }
 
-#[derive(Debug)]
-enum SessionUiEvent {
-    Listening(String),
-    Connected {
-        peer: DeviceInfo,
-        rtt_ms: f64,
-    },
-    FocusChanged {
-        active: String,
-        reason: String,
-    },
-    ClipboardOffer(ClipboardOfferDto),
-    ClipboardMaterialized {
-        bytes: usize,
-        mime: String,
-        ms: f64,
-    },
-    ShelfParked {
-        source: String,
-        bytes: u64,
-    },
-    ShelfReceived(ShelfLandingDto),
-    Warning(String),
-    Disconnected(String),
-    Stopped(Option<String>),
-}
-
 impl BackendState {
     async fn try_init_platform(&mut self) {
         if self.platform_ready {
@@ -311,12 +323,32 @@ impl BackendState {
         match start_native_platform() {
             Ok(bundle) => match split_platform_bundle(bundle) {
                 Ok((services, rx)) => {
-                    *self.daemon_state.services.write().await = Some(services);
-                    self.plat_rx = Some(rx);
-                    self.platform_ready = true;
-                    self.platform_error = None;
-                    self.push_log("ok", "原生输入捕获与截屏引擎初始化成功");
-                    self.push_state();
+                    *self.daemon_state.services.write().await = Some(services.clone());
+                    let mut cfg = HubConfig::new(self.peer_side, self.inbox_dir.clone());
+                    cfg.allow_agent = self.allow_agent;
+                    match DeskHubRuntime::spawn(self.local_device.clone(), services, rx, cfg) {
+                        Ok(mut handle) => {
+                            let client = handle.client();
+                            *self.daemon_state.active_hub.write().await = Some(client.clone());
+                            let tx = self.internal_tx.clone();
+                            let forward = tokio::spawn(async move {
+                                while let Some(note) = handle.notifications.recv().await {
+                                    if tx.send(InternalEvent::Hub(note)).is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            self.hub_client = Some(client);
+                            self.hub_task = Some(forward);
+                            self.platform_ready = true;
+                            self.platform_error = None;
+                            self.push_log("ok", "原生输入捕获与多机跨屏引擎初始化成功");
+                            self.push_state();
+                        }
+                        Err(e) => {
+                            self.platform_error = Some(e);
+                        }
+                    }
                 }
                 Err(e) => {
                     self.platform_error = Some(e);
@@ -325,6 +357,18 @@ impl BackendState {
             Err(e) => {
                 self.platform_error = Some(e.to_string());
             }
+        }
+    }
+
+    fn derived_mode(&self) -> &'static str {
+        if !self.connected_peers.is_empty() {
+            "connected"
+        } else if self.connecting_count > 0 {
+            "connecting"
+        } else if self.listening {
+            "listening"
+        } else {
+            "idle"
         }
     }
 
@@ -340,7 +384,7 @@ impl BackendState {
         self.push_event(
             "log",
             &json!({
-                "time": now_hms(),
+                "ts_ms": now_epoch_ms(),
                 "level": level,
                 "message": message,
             }),
@@ -369,6 +413,7 @@ impl BackendState {
         let lan_ip = unbezel_transport::discovery::detect_local_lan_ipv4()
             .map_or_else(|| "127.0.0.1".to_owned(), |ip| ip.to_string());
 
+        let first_peer = self.connected_peers.first();
         self.push_event(
             "state",
             &json!({
@@ -381,10 +426,12 @@ impl BackendState {
                 "ctl_port": self.ctl_port,
                 "control_file": default_control_path().display().to_string(),
                 "inbox_dir": self.inbox_dir.display().to_string(),
-                "mode": self.mode,
+                "mode": self.derived_mode(),
+                "listening": self.listening,
                 "listen_addr": self.listen_addr,
-                "connected_peer": self.connected_peer,
-                "connected_rtt_ms": self.connected_rtt_ms,
+                "connected_peers": self.connected_peers,
+                "connected_peer": first_peer.map(|p| &p.device),
+                "connected_rtt_ms": first_peer.map(|p| p.rtt_ms),
                 "active_focus": self.active_focus,
                 "focus_reason": self.focus_reason,
                 "discovered_peers": peers,
@@ -402,30 +449,37 @@ impl BackendState {
         );
     }
 
-    async fn stop_active_session(&mut self) {
-        if let Some(runner) = self.session_runner.take() {
-            let _ = runner.stop_tx.send(true);
-            if let Ok(rx) = runner.join.await {
-                self.plat_rx = Some(rx);
+    async fn stop_listener(&mut self) {
+        if let Some(ref mut disc) = self.discovery {
+            disc.unadvertise();
+        }
+        if let Some(handle) = self.listener.take() {
+            let _ = handle.stop_tx.send(true);
+            let _ = handle.join.await;
+        }
+        self.listening = false;
+        self.listen_addr = None;
+    }
+
+    fn disconnect_all_peers(&mut self) {
+        if let Some(ref hub) = self.hub_client {
+            let ids: Vec<DeviceId> = self
+                .connected_peers
+                .iter()
+                .map(|p| p.device.id.clone())
+                .collect();
+            for device_id in ids {
+                let _ = hub.send(HubCommand::RemovePeer { device_id });
             }
         }
-        *self.daemon_state.active_peer.write().await = None;
-        "idle".clone_into(&mut self.mode);
-        self.listen_addr = None;
-        self.connected_peer = None;
-        self.connected_rtt_ms = None;
+        self.connected_peers.clear();
         self.local_device.id.as_str().clone_into(&mut self.active_focus);
         "Initial".clone_into(&mut self.focus_reason);
-        self.push_state();
     }
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_ui_command(
-    st: &mut BackendState,
-    cmd: UiCommand,
-    evt_tx: &mpsc::UnboundedSender<SessionUiEvent>,
-) {
+async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
     match cmd {
         UiCommand::Init => {
             st.push_state();
@@ -483,6 +537,7 @@ async fn handle_ui_command(
             device_id,
             peer_side,
             allow_agent,
+            target_device_id,
         } => {
             if let Some(id) = device_id
                 && !id.trim().is_empty()
@@ -496,15 +551,60 @@ async fn handle_ui_command(
                     st.identity = ident;
                 }
                 *st.daemon_state.local_device.write().await = st.local_device.clone();
+                st.push_log("info", &format!("本机设备 ID 已更新为 `{trimmed}`"));
             }
             if let Some(side) = peer_side {
-                st.peer_side = parse_edge(&side);
+                let edge = parse_edge(&side);
+                st.peer_side = edge;
+                if let Some(ref hub) = st.hub_client {
+                    let _ = hub.send(HubCommand::SetDefaultEdge { edge });
+                    // Hot-relayout the selected (or first) connected peer immediately!
+                    let target_id = target_device_id
+                        .filter(|s| !s.is_empty())
+                        .map(|s| DeviceId::new(s.as_str()))
+                        .or_else(|| st.connected_peers.first().map(|p| p.device.id.clone()));
+                    if let Some(dev_id) = target_id {
+                        let _ = hub.send(HubCommand::PlacePeerRelative {
+                            device_id: dev_id.clone(),
+                            edge,
+                            alignment: default_alignment_for_edge(edge),
+                        });
+                        st.push_log("ok", &format!("已实时将 `{dev_id}` 调整至本机 {edge:?} 侧"));
+                    }
+                }
             }
             if let Some(allow) = allow_agent {
                 st.allow_agent = allow;
                 st.daemon_state.allow_agent.store(allow, Ordering::Relaxed);
+                if let Some(ref hub) = st.hub_client {
+                    let _ = hub.send(HubCommand::SetAllowAgent { allow });
+                }
             }
             st.push_state();
+        }
+        UiCommand::UpdateDevicePosition {
+            device_id,
+            origin_x_mm,
+            origin_y_mm,
+        } => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::UpdateDevicePosition {
+                    device_id: DeviceId::new(device_id.as_str()),
+                    origin_x_mm,
+                    origin_y_mm,
+                });
+            }
+        }
+        UiCommand::PlacePeerRelative { device_id, edge } => {
+            let parsed = parse_edge(&edge);
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::PlacePeerRelative {
+                    device_id: DeviceId::new(device_id.as_str()),
+                    edge: parsed,
+                    alignment: default_alignment_for_edge(parsed),
+                });
+                st.push_log("ok", &format!("已将 `{device_id}` 吸附至本机 {parsed:?} 侧"));
+            }
         }
         UiCommand::StartListen { port } => {
             if !st.platform_ready {
@@ -519,44 +619,29 @@ async fn handle_ui_command(
                 st.push_state();
                 return;
             }
-            st.stop_active_session().await;
-            let Some(plat_rx) = st.plat_rx.take() else {
-                st.push_log("error", "平台事件通道忙，请重试");
+            if st.listening {
+                st.push_log("info", "常驻监听已在运行中，可直接接入多台设备");
                 return;
-            };
-            let Some(services) = st.daemon_state.services.read().await.clone() else {
-                st.plat_rx = Some(plat_rx);
-                st.push_log("error", "平台服务未就绪");
-                return;
-            };
+            }
 
             let (stop_tx, stop_rx) = watch::channel(false);
             let local_dev = st.local_device.clone();
             let identity = st.identity.clone();
-            let side = st.peer_side;
-            let inbox = st.inbox_dir.clone();
-            let allow_agent = st.allow_agent;
-            let daemon_state = Arc::clone(&st.daemon_state);
-            let tx = evt_tx.clone();
+            let tx = st.internal_tx.clone();
             let bind_port = port.unwrap_or(0);
 
-            "listening".clone_into(&mut st.mode);
+            st.listening = true;
             st.push_state();
 
-            let join = tokio::spawn(run_listen_session(
-                local_dev,
-                identity,
-                bind_port,
-                side,
-                inbox,
-                allow_agent,
-                services,
-                plat_rx,
-                daemon_state,
-                stop_rx,
-                tx,
+            let join = tokio::spawn(run_multi_peer_listener(
+                local_dev, identity, bind_port, stop_rx, tx,
             ));
-            st.session_runner = Some(ActiveSessionRunner { stop_tx, join });
+            st.listener = Some(ListenerHandle { stop_tx, join });
+        }
+        UiCommand::StopListen => {
+            st.stop_listener().await;
+            st.push_log("info", "已停止监听（已连接设备保持在线）");
+            st.push_state();
         }
         UiCommand::ConnectPeer { target } => {
             if !st.platform_ready {
@@ -578,62 +663,95 @@ async fn handle_ui_command(
                     return;
                 }
             };
-            st.stop_active_session().await;
-            let Some(plat_rx) = st.plat_rx.take() else {
-                st.push_log("error", "平台事件通道忙，请重试");
-                return;
-            };
-            let Some(services) = st.daemon_state.services.read().await.clone() else {
-                st.plat_rx = Some(plat_rx);
-                st.push_log("error", "平台服务未就绪");
-                return;
-            };
 
-            let (stop_tx, stop_rx) = watch::channel(false);
             let local_dev = st.local_device.clone();
             let identity = st.identity.clone();
-            let side = st.peer_side;
-            let inbox = st.inbox_dir.clone();
-            let allow_agent = st.allow_agent;
-            let daemon_state = Arc::clone(&st.daemon_state);
-            let tx = evt_tx.clone();
+            let tx = st.internal_tx.clone();
 
-            "connecting".clone_into(&mut st.mode);
-            st.push_log("info", &format!("正在连接对端 {addr}..."));
+            st.connecting_count = st.connecting_count.saturating_add(1);
+            st.push_log("info", &format!("正在连接新设备 {addr}..."));
             st.push_state();
 
-            let join = tokio::spawn(run_connect_session(
-                local_dev,
-                identity,
-                addr,
-                side,
-                inbox,
-                allow_agent,
-                services,
-                plat_rx,
-                daemon_state,
-                stop_rx,
-                tx,
-            ));
-            st.session_runner = Some(ActiveSessionRunner { stop_tx, join });
+            tokio::spawn(async move {
+                let node = match QuicNode::bind(
+                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                    local_dev,
+                    identity,
+                    TrustStore::allow_pairing_tofu(),
+                    QuicConfig::default(),
+                ) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = tx.send(InternalEvent::OutboundFailed {
+                            target: addr,
+                            error: format!("创建本地 QUIC 端点失败: {e}"),
+                        });
+                        return;
+                    }
+                };
+                match timeout(Duration::from_secs(6), node.connect(addr)).await {
+                    Ok(Ok(session)) => {
+                        let _ = tx.send(InternalEvent::OutboundConnected { session });
+                    }
+                    Ok(Err(e)) => {
+                        node.close("connect error");
+                        let _ = tx.send(InternalEvent::OutboundFailed {
+                            target: addr,
+                            error: format!("连接失败: {e}"),
+                        });
+                    }
+                    Err(_) => {
+                        node.close("connect timeout");
+                        let _ = tx.send(InternalEvent::OutboundFailed {
+                            target: addr,
+                            error: "连接超时（6s），请检查对端防火墙与地址".to_owned(),
+                        });
+                    }
+                }
+            });
+        }
+        UiCommand::DisconnectPeer { device_id } => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::RemovePeer {
+                    device_id: DeviceId::new(device_id.as_str()),
+                });
+                st.push_log("info", &format!("正在断开 `{device_id}`..."));
+            }
         }
         UiCommand::StopSession => {
-            st.stop_active_session().await;
-            st.push_log("info", "已停止当前跨屏会话");
+            st.stop_listener().await;
+            st.disconnect_all_peers();
+            st.push_log("info", "已停止监听并断开所有跨屏会话");
+            st.push_state();
         }
         UiCommand::FocusLocal => {
-            if let Some(peer) = st.daemon_state.active_peer.read().await.clone() {
-                let _ = peer.send(RuntimeCommand::FocusLocal);
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::FocusLocal);
             }
         }
         UiCommand::FocusPeer => {
-            if let Some(peer) = st.daemon_state.active_peer.read().await.clone() {
-                let _ = peer.send(RuntimeCommand::FocusPeer);
+            if let Some(ref hub) = st.hub_client
+                && let Some(first) = st.connected_peers.first()
+            {
+                let _ = hub.send(HubCommand::FocusDevice {
+                    target: first.device.id.clone(),
+                });
+            }
+        }
+        UiCommand::FocusDevice { device_id } => {
+            if let Some(ref hub) = st.hub_client {
+                if device_id == st.local_device.id.as_str() {
+                    let _ = hub.send(HubCommand::FocusLocal);
+                } else {
+                    let _ = hub.send(HubCommand::FocusDevice {
+                        target: DeviceId::new(device_id.as_str()),
+                    });
+                }
             }
         }
         UiCommand::EmergencyEscape => {
-            if let Some(peer) = st.daemon_state.active_peer.read().await.clone() {
-                let _ = peer.send(RuntimeCommand::EmergencyEscape);
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::EmergencyEscape);
             } else if let Some(services) = st.daemon_state.services.read().await.clone() {
                 let _ = services.injector.release_all();
                 let _ = services.capture.set_capture_locked(false);
@@ -673,8 +791,7 @@ async fn handle_ui_command(
             let action = AgentAction::ClipboardRead {
                 mime_type: "text/plain".to_owned(),
             };
-            let res = run_action_for_target(st, &target, action).await;
-            match res {
+            match run_action_for_target(st, &target, action).await {
                 Ok(resp) if resp.ok => {
                     let text = resp
                         .clipboard_bytes
@@ -686,7 +803,10 @@ async fn handle_ui_command(
                         "clipboard_read",
                         &json!({ "target": target, "text": text }),
                     );
-                    st.push_log("ok", &format!("读取 {target} 剪贴板成功（{} 字符）", text.chars().count()));
+                    st.push_log(
+                        "ok",
+                        &format!("读取 {target} 剪贴板成功（{} 字符）", text.chars().count()),
+                    );
                 }
                 Ok(resp) => {
                     st.push_log(
@@ -708,19 +828,261 @@ async fn handle_ui_command(
             exec_ui_agent_action(st, &target, action, "写入剪贴板").await;
         }
         UiCommand::PasteRemoteClipboard => {
-            if let Some(peer) = st.daemon_state.active_peer.read().await.clone() {
-                let _ = peer.send(RuntimeCommand::RequestRemoteClipboardPaste {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::RequestRemoteClipboardPaste {
                     mime_type: "text/plain".to_owned(),
                 });
                 st.push_log("info", "已请求拉取远端惰性剪贴板正文...");
             } else {
-                st.push_log("warn", "当前未连接远端设备");
+                st.push_log("warn", "桌面引擎尚未就绪");
             }
         }
         UiCommand::OpenInbox => {
             let _ = open_folder(&st.inbox_dir);
         }
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
+    match ev {
+        InternalEvent::ListenerReady {
+            listen_addr,
+            bound_port,
+        } => {
+            st.listening = true;
+            st.listen_addr = Some(listen_addr.clone());
+            if let Some(ref mut disc) = st.discovery
+                && let Err(e) =
+                    disc.advertise(&st.local_device, st.identity.fingerprint(), bound_port)
+            {
+                st.push_log("warn", &format!("mDNS/UDP 广播注册失败（仍支持 IP 直连）: {e}"));
+            }
+            st.push_log(
+                "info",
+                &format!("正在监听 {listen_addr}（mDNS + UDP 广播中），可同时接入多台设备..."),
+            );
+            st.push_state();
+        }
+        InternalEvent::ListenerStopped(err) => {
+            if let Some(ref mut disc) = st.discovery {
+                disc.unadvertise();
+            }
+            st.listener = None;
+            st.listening = false;
+            st.listen_addr = None;
+            if let Some(e) = err {
+                st.push_log("error", &e);
+            }
+            st.push_state();
+        }
+        InternalEvent::SessionAccepted(session) => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::AddPeer {
+                    session,
+                    preferred_edge: Some(st.peer_side),
+                    origin_mm: None,
+                });
+            }
+        }
+        InternalEvent::OutboundConnected { session } => {
+            st.connecting_count = st.connecting_count.saturating_sub(1);
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::AddPeer {
+                    session,
+                    preferred_edge: Some(st.peer_side),
+                    origin_mm: None,
+                });
+            }
+            st.push_state();
+        }
+        InternalEvent::OutboundFailed { target, error } => {
+            st.connecting_count = st.connecting_count.saturating_sub(1);
+            st.push_log("error", &format!("连接 {target} 失败：{error}"));
+            st.push_state();
+        }
+        InternalEvent::Hub(note) => match note {
+            HubNotification::PeerConnected(snap) => {
+                st.push_log(
+                    "ok",
+                    &format!(
+                        "设备已加入：{} ({:?}) | 物理 {:.0}x{:.0}mm | RTT {:.2}ms",
+                        snap.device.id,
+                        snap.device.platform,
+                        snap.device.display.physical_width_mm,
+                        snap.device.display.physical_height_mm,
+                        snap.rtt_ms
+                    ),
+                );
+            }
+            HubNotification::PeerDisconnected { device_id, reason } => {
+                st.push_log("warn", &format!("设备 `{device_id}` 已断开：{reason}"));
+            }
+            HubNotification::LayoutChanged(peers) => {
+                st.connected_peers = peers;
+                if !st
+                    .connected_peers
+                    .iter()
+                    .any(|p| p.device.id.as_str() == st.active_focus)
+                {
+                    st.local_device.id.as_str().clone_into(&mut st.active_focus);
+                }
+                st.push_state();
+            }
+            HubNotification::FocusChanged(f) => {
+                f.active_device.as_str().clone_into(&mut st.active_focus);
+                st.focus_reason = format!("{:?}", f.reason);
+                st.push_log(
+                    "info",
+                    &format!("焦点切换 -> {}（{}）", st.active_focus, st.focus_reason),
+                );
+                st.push_state();
+            }
+            HubNotification::ClipboardOfferReceived(offer) => {
+                let mime_types = match offer.kind {
+                    unbezel_proto::PayloadKind::Clipboard { mime_types } => mime_types,
+                    unbezel_proto::PayloadKind::TextSnippet { .. } => {
+                        vec!["text/plain".to_owned()]
+                    }
+                    unbezel_proto::PayloadKind::Files { .. } => Vec::new(),
+                };
+                let dto = ClipboardOfferDto {
+                    id: offer.id.0,
+                    source: offer.source.as_str().to_owned(),
+                    total_bytes: offer.total_bytes,
+                    mime_types,
+                };
+                st.push_log(
+                    "info",
+                    &format!(
+                        "收到惰性剪贴板 Offer #{}（来自 {}，{} B，按需拉取）",
+                        dto.id, dto.source, dto.total_bytes
+                    ),
+                );
+                st.last_offer = Some(dto);
+                st.push_state();
+            }
+            HubNotification::ClipboardMaterialized {
+                mime_type,
+                bytes_len,
+                elapsed,
+                ..
+            } => {
+                st.push_log(
+                    "ok",
+                    &format!(
+                        "惰性剪贴板已落盘写入（{mime_type}，{bytes_len} B，耗时 {:.1}ms）",
+                        elapsed.as_secs_f64() * 1000.0
+                    ),
+                );
+            }
+            HubNotification::ShelfParked(item) => {
+                st.push_log(
+                    "info",
+                    &format!(
+                        "中转架暂存来自 {} 的文件（{} B）",
+                        item.offer.source, item.offer.total_bytes
+                    ),
+                );
+            }
+            HubNotification::ShelfFileReceived {
+                relative_path,
+                saved_path,
+                bytes_transferred,
+                blake3_hex,
+                ..
+            } => {
+                let dto = ShelfLandingDto {
+                    relative_path: relative_path.clone(),
+                    saved_path: saved_path.display().to_string(),
+                    bytes: bytes_transferred,
+                    blake3: blake3_hex[..12.min(blake3_hex.len())].to_owned(),
+                    ts_ms: now_epoch_ms(),
+                };
+                st.push_log(
+                    "ok",
+                    &format!(
+                        "中转架文件已原子落盘：{relative_path}（{bytes_transferred} B，BLAKE3 校验通过）"
+                    ),
+                );
+                st.shelf_files.insert(0, dto);
+                st.shelf_files.truncate(20);
+                st.push_state();
+            }
+            HubNotification::Warning(w) => st.push_log("warn", &w),
+        },
+    }
+}
+
+async fn run_multi_peer_listener(
+    local_device: DeviceInfo,
+    identity: NodeIdentity,
+    port: u16,
+    mut stop_rx: watch::Receiver<bool>,
+    tx: mpsc::UnboundedSender<InternalEvent>,
+) {
+    let node = match QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+        local_device,
+        identity,
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = tx.send(InternalEvent::ListenerStopped(Some(format!(
+                "绑定 QUIC 端口失败: {e}"
+            ))));
+            return;
+        }
+    };
+
+    let bound_port = node.local_addr().map_or(port, |a| a.port());
+    let lan_ip = unbezel_transport::discovery::detect_local_lan_ipv4()
+        .unwrap_or(Ipv4Addr::LOCALHOST);
+    let listen_addr = format!("{lan_ip}:{bound_port}");
+    let _ = tx.send(InternalEvent::ListenerReady {
+        listen_addr,
+        bound_port,
+    });
+
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => break,
+            accepted = node.accept() => match accepted {
+                Ok(Some(session)) => {
+                    let _ = tx.send(InternalEvent::SessionAccepted(session));
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.send(InternalEvent::Hub(HubNotification::Warning(format!(
+                        "接受连接失败: {e}"
+                    ))));
+                }
+            }
+        }
+    }
+
+    node.close("listener stopped");
+    let _ = tx.send(InternalEvent::ListenerStopped(None));
+}
+
+fn resolve_ui_target(st: &BackendState, target: &str) -> Result<Option<DeviceId>, String> {
+    let t = target.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("local") || t == st.local_device.id.as_str() {
+        return Ok(None);
+    }
+    if t.eq_ignore_ascii_case("peer") || t.eq_ignore_ascii_case("remote") {
+        return st
+            .connected_peers
+            .first()
+            .map(|p| Some(p.device.id.clone()))
+            .ok_or_else(|| "当前未连接任何远端设备".to_owned());
+    }
+    if let Some(found) = st.connected_peers.iter().find(|p| p.device.id.as_str() == t) {
+        return Ok(Some(found.device.id.clone()));
+    }
+    Err(format!("目标设备 `{target}` 当前未连接"))
 }
 
 async fn handle_capture_screen(st: &BackendState, target: &str, max_width: Option<u32>) {
@@ -730,23 +1092,29 @@ async fn handle_capture_screen(st: &BackendState, target: &str, max_width: Optio
         max_width: max_width.or(Some(1280)),
         format: ImageFormat::Png,
     };
-    let is_remote = target.eq_ignore_ascii_case("peer") || target.eq_ignore_ascii_case("remote");
-    let res = if is_remote {
-        if let Some(peer) = st.daemon_state.active_peer.read().await.clone() {
-            peer.capture_remote_screen(req).await
-        } else {
-            Err("当前未连接远端设备".to_owned())
+    let resolved = match resolve_ui_target(st, target) {
+        Ok(r) => r,
+        Err(e) => {
+            st.push_log("error", &format!("抓取 {target} 屏幕失败: {e}"));
+            return;
         }
-    } else if let Some(peer) = st.daemon_state.active_peer.read().await.clone() {
-        peer.capture_local_screen(req).await
-    } else if let Some(services) = st.daemon_state.services.read().await.clone() {
-        let cap = Arc::clone(&services.screen_capture);
-        tokio::task::spawn_blocking(move || cap.capture_screen(&req))
-            .await
-            .map_err(|e| format!("capture panicked: {e}"))
-            .and_then(|r| r.map_err(|e| e.to_string()))
-    } else {
-        Err("本机平台尚未初始化（请先授权无障碍与屏幕录制）".to_owned())
+    };
+
+    let res = match (resolved, st.hub_client.as_ref()) {
+        (Some(dev_id), Some(hub)) => hub.capture_remote_screen(dev_id, req).await,
+        (Some(_), None) => Err("桌面引擎尚未就绪".to_owned()),
+        (None, Some(hub)) => hub.capture_local_screen(req).await,
+        (None, None) => {
+            if let Some(services) = st.daemon_state.services.read().await.clone() {
+                let cap = Arc::clone(&services.screen_capture);
+                tokio::task::spawn_blocking(move || cap.capture_screen(&req))
+                    .await
+                    .map_err(|e| format!("capture panicked: {e}"))
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+            } else {
+                Err("本机平台尚未初始化（请先授权无障碍与屏幕录制）".to_owned())
+            }
+        }
     };
 
     match res {
@@ -788,22 +1156,18 @@ async fn run_action_for_target(
     target: &str,
     action: AgentAction,
 ) -> Result<unbezel_proto::AgentActionResponse, String> {
-    let is_remote = target.eq_ignore_ascii_case("peer") || target.eq_ignore_ascii_case("remote");
-    if is_remote {
-        let peer = st
-            .daemon_state
-            .active_peer
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| "当前未连接远端设备".to_owned())?;
-        peer.exec_remote_action(action).await
-    } else if let Some(peer) = st.daemon_state.active_peer.read().await.clone() {
-        peer.exec_local_action(action).await
-    } else if let Some(services) = st.daemon_state.services.read().await.clone() {
-        Ok(execute_agent_action(0, action, services.injector, services.clipboard).await)
-    } else {
-        Err("本机平台尚未初始化".to_owned())
+    let resolved = resolve_ui_target(st, target)?;
+    match (resolved, st.hub_client.as_ref()) {
+        (Some(dev_id), Some(hub)) => hub.exec_remote_action(dev_id, action).await,
+        (Some(_), None) => Err("桌面引擎尚未就绪".to_owned()),
+        (None, Some(hub)) => hub.exec_local_action(action).await,
+        (None, None) => {
+            if let Some(services) = st.daemon_state.services.read().await.clone() {
+                Ok(execute_agent_action(0, action, services.injector, services.clipboard).await)
+            } else {
+                Err("本机平台尚未初始化".to_owned())
+            }
+        }
     }
 }
 
@@ -856,433 +1220,7 @@ fn handle_discovery_event(st: &mut BackendState, ev: DiscoveryEvent) {
     }
 }
 
-async fn handle_session_ui_event(st: &mut BackendState, ev: SessionUiEvent) {
-    match ev {
-        SessionUiEvent::Listening(addr) => {
-            "listening".clone_into(&mut st.mode);
-            st.listen_addr = Some(addr.clone());
-            st.connected_peer = None;
-            st.connected_rtt_ms = None;
-            st.push_log("info", &format!("正在监听 {addr}（mDNS 广播中），等待对端加入..."));
-            st.push_state();
-        }
-        SessionUiEvent::Connected { peer, rtt_ms } => {
-            "connected".clone_into(&mut st.mode);
-            st.push_log(
-                "ok",
-                &format!(
-                    "已连接 {} ({:?}) | 物理 {:.0}x{:.0}mm | RTT {:.2}ms",
-                    peer.id,
-                    peer.platform,
-                    peer.display.physical_width_mm,
-                    peer.display.physical_height_mm,
-                    rtt_ms
-                ),
-            );
-            st.connected_peer = Some(peer);
-            st.connected_rtt_ms = Some(rtt_ms);
-            st.push_state();
-        }
-        SessionUiEvent::FocusChanged { active, reason } => {
-            st.active_focus.clone_from(&active);
-            st.focus_reason.clone_from(&reason);
-            st.push_log("info", &format!("焦点切换 -> {active}（{reason}）"));
-            st.push_state();
-        }
-        SessionUiEvent::ClipboardOffer(offer) => {
-            st.push_log(
-                "info",
-                &format!(
-                    "收到惰性剪贴板 Offer #{}（来自 {}，{} B，按需拉取）",
-                    offer.id, offer.source, offer.total_bytes
-                ),
-            );
-            st.last_offer = Some(offer);
-            st.push_state();
-        }
-        SessionUiEvent::ClipboardMaterialized { bytes, mime, ms } => {
-            st.push_log(
-                "ok",
-                &format!("惰性剪贴板已落盘写入（{mime}，{bytes} B，耗时 {ms:.1}ms）"),
-            );
-        }
-        SessionUiEvent::ShelfParked { source, bytes } => {
-            st.push_log("info", &format!("中转架暂存来自 {source} 的文件（{bytes} B）"));
-        }
-        SessionUiEvent::ShelfReceived(file) => {
-            st.push_log(
-                "ok",
-                &format!(
-                    "中转架文件已原子落盘：{}（{} B，BLAKE3 校验通过）",
-                    file.relative_path, file.bytes
-                ),
-            );
-            st.shelf_files.insert(0, file);
-            st.shelf_files.truncate(20);
-            st.push_state();
-        }
-        SessionUiEvent::Warning(w) => st.push_log("warn", &w),
-        SessionUiEvent::Disconnected(reason) => {
-            st.connected_peer = None;
-            st.connected_rtt_ms = None;
-            st.local_device.id.as_str().clone_into(&mut st.active_focus);
-            st.push_log("warn", &format!("对端已断开：{reason}"));
-            st.push_state();
-        }
-        SessionUiEvent::Stopped(err) => {
-            if let Some(runner) = st.session_runner.take()
-                && let Ok(rx) = runner.join.await
-            {
-                st.plat_rx = Some(rx);
-            }
-            *st.daemon_state.active_peer.write().await = None;
-            "idle".clone_into(&mut st.mode);
-            st.listen_addr = None;
-            st.connected_peer = None;
-            st.connected_rtt_ms = None;
-            if let Some(e) = err {
-                st.push_log("error", &e);
-            }
-            st.push_state();
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn run_listen_session(
-    local_device: DeviceInfo,
-    identity: NodeIdentity,
-    port: u16,
-    side: Edge,
-    inbox: PathBuf,
-    allow_agent: bool,
-    services: PlatformServices,
-    mut plat_rx: mpsc::UnboundedReceiver<PlatformEvent>,
-    daemon_state: Arc<DaemonControlState>,
-    mut stop_rx: watch::Receiver<bool>,
-    evt_tx: mpsc::UnboundedSender<SessionUiEvent>,
-) -> mpsc::UnboundedReceiver<PlatformEvent> {
-    let fp = identity.fingerprint();
-    let node = match QuicNode::bind(
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-        local_device.clone(),
-        identity,
-        TrustStore::allow_pairing_tofu(),
-        QuicConfig::default(),
-    ) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
-                "绑定 QUIC 端口失败: {e}"
-            ))));
-            return plat_rx;
-        }
-    };
-
-    let bound_port = node.local_addr().map_or(port, |a| a.port());
-    let lan_ip = unbezel_transport::discovery::detect_local_lan_ipv4()
-        .unwrap_or(Ipv4Addr::LOCALHOST);
-    let listen_addr = format!("{lan_ip}:{bound_port}");
-
-    let mut discovery = DiscoveryService::new().ok();
-    if let Some(ref mut d) = discovery
-        && let Err(e) = d.advertise(&local_device, fp, bound_port)
-    {
-        let _ = evt_tx.send(SessionUiEvent::Warning(format!(
-            "mDNS 广播失败（仍支持 IP 直连）: {e}"
-        )));
-    }
-
-    loop {
-        let _ = evt_tx.send(SessionUiEvent::Listening(listen_addr.clone()));
-        let session = tokio::select! {
-            _ = stop_rx.changed() => break,
-            accepted = node.accept() => match accepted {
-                Ok(Some(s)) => s,
-                Ok(None) => break,
-                Err(e) => {
-                    let _ = evt_tx.send(SessionUiEvent::Warning(format!("接受连接失败: {e}")));
-                    continue;
-                }
-            }
-        };
-
-        while plat_rx.try_recv().is_ok() {}
-        let peer_info = session.remote_device().clone();
-        let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
-        let _ = evt_tx.send(SessionUiEvent::Connected {
-            peer: peer_info,
-            rtt_ms,
-        });
-
-        let mut cfg = RuntimeConfig::new(side, inbox.clone());
-        cfg.allow_agent = daemon_state.allow_agent.load(Ordering::Relaxed) || allow_agent;
-        let mut handle = match LivePeerRuntime::spawn_reusable(
-            local_device.clone(),
-            session,
-            services.clone(),
-            plat_rx,
-            cfg,
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
-                    "启动会话运行时失败: {e}"
-                ))));
-                // We cannot recover plat_rx on spawn error; exit loop.
-                return mpsc::unbounded_channel().1;
-            }
-        };
-        *daemon_state.active_peer.write().await = Some(handle.control());
-
-        let mut stopped = false;
-        loop {
-            tokio::select! {
-                _ = stop_rx.changed() => {
-                    stopped = true;
-                    break;
-                }
-                Some(note) = handle.notifications.recv() => {
-                    let disconnected = forward_notification(&evt_tx, note);
-                    if disconnected {
-                        break;
-                    }
-                }
-            }
-        }
-
-        *daemon_state.active_peer.write().await = None;
-        plat_rx = match handle.shutdown_reusable().await {
-            Ok(rx) => rx,
-            Err(_) => mpsc::unbounded_channel().1,
-        };
-        if stopped {
-            break;
-        }
-    }
-
-    node.close("stopped");
-    if let Some(d) = discovery {
-        d.shutdown();
-    }
-    plat_rx
-}
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn run_connect_session(
-    local_device: DeviceInfo,
-    identity: NodeIdentity,
-    target: SocketAddr,
-    side: Edge,
-    inbox: PathBuf,
-    allow_agent: bool,
-    services: PlatformServices,
-    mut plat_rx: mpsc::UnboundedReceiver<PlatformEvent>,
-    daemon_state: Arc<DaemonControlState>,
-    mut stop_rx: watch::Receiver<bool>,
-    evt_tx: mpsc::UnboundedSender<SessionUiEvent>,
-) -> mpsc::UnboundedReceiver<PlatformEvent> {
-    let node = match QuicNode::bind(
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        local_device.clone(),
-        identity,
-        TrustStore::allow_pairing_tofu(),
-        QuicConfig::default(),
-    ) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
-                "创建本地 QUIC 端点失败: {e}"
-            ))));
-            return plat_rx;
-        }
-    };
-
-    let mut attempt: u32 = 0;
-    loop {
-        if *stop_rx.borrow() {
-            break;
-        }
-        attempt = attempt.saturating_add(1);
-        let connect_fut = timeout(Duration::from_secs(6), node.connect(target));
-        let session = tokio::select! {
-            _ = stop_rx.changed() => break,
-            res = connect_fut => match res {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    if attempt == 1 {
-                        let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
-                            "连接 {target} 失败: {e}"
-                        ))));
-                        node.close("connect error");
-                        return plat_rx;
-                    }
-                    let _ = evt_tx.send(SessionUiEvent::Warning(format!(
-                        "自动重连 {target} 失败 ({e})，1 秒后重试..."
-                    )));
-                    tokio::select! {
-                        _ = stop_rx.changed() => break,
-                        () = time::sleep(Duration::from_secs(1)) => continue,
-                    }
-                }
-                Err(_) => {
-                    if attempt == 1 {
-                        let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
-                            "连接 {target} 超时（6s），请检查对端防火墙与地址"
-                        ))));
-                        node.close("connect timeout");
-                        return plat_rx;
-                    }
-                    let _ = evt_tx.send(SessionUiEvent::Warning(format!(
-                        "自动重连 {target} 超时，1 秒后重试..."
-                    )));
-                    tokio::select! {
-                        _ = stop_rx.changed() => break,
-                        () = time::sleep(Duration::from_secs(1)) => continue,
-                    }
-                }
-            }
-        };
-
-        while plat_rx.try_recv().is_ok() {}
-        let peer_info = session.remote_device().clone();
-        let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
-        let _ = evt_tx.send(SessionUiEvent::Connected {
-            peer: peer_info,
-            rtt_ms,
-        });
-
-        let mut cfg = RuntimeConfig::new(side, inbox.clone());
-        cfg.allow_agent = daemon_state.allow_agent.load(Ordering::Relaxed) || allow_agent;
-        let mut handle = match LivePeerRuntime::spawn_reusable(
-            local_device.clone(),
-            session,
-            services.clone(),
-            plat_rx,
-            cfg,
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                node.close("runtime error");
-                let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
-                    "启动运行时失败: {e}"
-                ))));
-                return mpsc::unbounded_channel().1;
-            }
-        };
-        *daemon_state.active_peer.write().await = Some(handle.control());
-
-        let mut user_stopped = false;
-        loop {
-            tokio::select! {
-                _ = stop_rx.changed() => {
-                    user_stopped = true;
-                    break;
-                }
-                Some(note) = handle.notifications.recv() => {
-                    if forward_notification(&evt_tx, note) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        *daemon_state.active_peer.write().await = None;
-        plat_rx = handle
-            .shutdown_reusable()
-            .await
-            .unwrap_or_else(|_| mpsc::unbounded_channel().1);
-        if user_stopped {
-            break;
-        }
-        let _ = evt_tx.send(SessionUiEvent::Warning(format!(
-            "连接意外中断，1 秒后自动重连 {target}..."
-        )));
-        tokio::select! {
-            _ = stop_rx.changed() => break,
-            () = time::sleep(Duration::from_secs(1)) => {}
-        }
-    }
-
-    node.close("done");
-    let _ = evt_tx.send(SessionUiEvent::Stopped(None));
-    plat_rx
-}
-
-fn forward_notification(
-    evt_tx: &mpsc::UnboundedSender<SessionUiEvent>,
-    note: RuntimeNotification,
-) -> bool {
-    match note {
-        RuntimeNotification::FocusChanged(s) => {
-            let _ = evt_tx.send(SessionUiEvent::FocusChanged {
-                active: s.active_device.as_str().to_owned(),
-                reason: format!("{:?}", s.reason),
-            });
-            false
-        }
-        RuntimeNotification::ClipboardOfferReceived(offer) => {
-            let mime_types = match offer.kind {
-                unbezel_proto::PayloadKind::Clipboard { mime_types } => mime_types,
-                unbezel_proto::PayloadKind::TextSnippet { .. } => vec!["text/plain".to_owned()],
-                unbezel_proto::PayloadKind::Files { .. } => Vec::new(),
-            };
-            let _ = evt_tx.send(SessionUiEvent::ClipboardOffer(ClipboardOfferDto {
-                id: offer.id.0,
-                source: offer.source.as_str().to_owned(),
-                total_bytes: offer.total_bytes,
-                mime_types,
-            }));
-            false
-        }
-        RuntimeNotification::ClipboardMaterialized {
-            mime_type,
-            bytes_len,
-            elapsed,
-            ..
-        } => {
-            let _ = evt_tx.send(SessionUiEvent::ClipboardMaterialized {
-                bytes: bytes_len,
-                mime: mime_type,
-                ms: elapsed.as_secs_f64() * 1000.0,
-            });
-            false
-        }
-        RuntimeNotification::ShelfParked(item) => {
-            let _ = evt_tx.send(SessionUiEvent::ShelfParked {
-                source: item.offer.source.as_str().to_owned(),
-                bytes: item.offer.total_bytes,
-            });
-            false
-        }
-        RuntimeNotification::ShelfFileReceived {
-            relative_path,
-            saved_path,
-            bytes_transferred,
-            blake3_hex,
-            ..
-        } => {
-            let _ = evt_tx.send(SessionUiEvent::ShelfReceived(ShelfLandingDto {
-                relative_path,
-                saved_path: saved_path.display().to_string(),
-                bytes: bytes_transferred,
-                blake3: blake3_hex[..12.min(blake3_hex.len())].to_owned(),
-                time: now_hms(),
-            }));
-            false
-        }
-        RuntimeNotification::Warning(w) => {
-            let _ = evt_tx.send(SessionUiEvent::Warning(w));
-            false
-        }
-        RuntimeNotification::Disconnected(r) => {
-            let _ = evt_tx.send(SessionUiEvent::Disconnected(r));
-            true
-        }
-    }
-}
-
-fn start_mdns_browser(
+fn start_lan_discovery(
     local_id: &str,
     tx: mpsc::UnboundedSender<DiscoveryEvent>,
 ) -> Option<DiscoveryService> {
@@ -1351,12 +1289,8 @@ fn open_folder(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn now_hms() -> String {
-    let secs = SystemTime::now()
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+        .map_or(0, |d| d.as_millis() as u64)
 }

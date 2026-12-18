@@ -23,6 +23,14 @@ pub enum Alignment {
     OffsetMm(f32),
 }
 
+/// Recommended default edge alignment: bottom-aligned on desk for Left/Right, centered for Top/Bottom.
+pub const fn default_alignment_for_edge(edge: Edge) -> Alignment {
+    match edge {
+        Edge::Left | Edge::Right => Alignment::End,
+        Edge::Top | Edge::Bottom => Alignment::Center,
+    }
+}
+
 /// Device positioned in the unified 2D millimeter Desk Space coordinate system.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlacedDevice {
@@ -162,6 +170,79 @@ impl SpaceLayout {
             PlacedDevice::new(device, origin_x_mm, origin_y_mm),
         );
         Ok(())
+    }
+
+    pub fn upsert_device(&mut self, placed: PlacedDevice) -> Result<(), CoreError> {
+        let id = placed.info.id.clone();
+        if !placed.info.display.is_valid() {
+            return Err(CoreError::InvalidDisplay(id));
+        }
+        self.devices.insert(id, placed);
+        Ok(())
+    }
+
+    pub fn set_device_position(
+        &mut self,
+        id: &DeviceId,
+        origin_x_mm: f32,
+        origin_y_mm: f32,
+    ) -> Result<(), CoreError> {
+        let dev = self
+            .devices
+            .get_mut(id)
+            .ok_or_else(|| CoreError::DeviceNotFound(id.clone()))?;
+        dev.origin_x_mm = origin_x_mm;
+        dev.origin_y_mm = origin_y_mm;
+        Ok(())
+    }
+
+    pub fn remove_device(&mut self, id: &DeviceId) -> Option<PlacedDevice> {
+        self.devices.remove(id)
+    }
+
+    /// Places or repositions `device` flush against `anchor_id`'s `edge` using physical millimeters.
+    pub fn place_or_move_relative(
+        &mut self,
+        device: DeviceInfo,
+        anchor_id: &DeviceId,
+        edge: Edge,
+        alignment: Alignment,
+    ) -> Result<PlacedDevice, CoreError> {
+        if !device.display.is_valid() {
+            return Err(CoreError::InvalidDisplay(device.id));
+        }
+        let anchor = self
+            .devices
+            .get(anchor_id)
+            .ok_or_else(|| CoreError::DeviceNotFound(anchor_id.clone()))?;
+
+        let anchor_w = anchor.info.display.physical_width_mm;
+        let anchor_h = anchor.info.display.physical_height_mm;
+        let dev_w = device.display.physical_width_mm;
+        let dev_h = device.display.physical_height_mm;
+
+        let (origin_x_mm, origin_y_mm) = match edge {
+            Edge::Right => {
+                let y = align_axis(anchor.top_mm(), anchor_h, dev_h, alignment);
+                (anchor.right_mm(), y)
+            }
+            Edge::Left => {
+                let y = align_axis(anchor.top_mm(), anchor_h, dev_h, alignment);
+                (anchor.left_mm() - dev_w, y)
+            }
+            Edge::Bottom => {
+                let x = align_axis(anchor.left_mm(), anchor_w, dev_w, alignment);
+                (x, anchor.bottom_mm())
+            }
+            Edge::Top => {
+                let x = align_axis(anchor.left_mm(), anchor_w, dev_w, alignment);
+                (x, anchor.top_mm() - dev_h)
+            }
+        };
+
+        let placed = PlacedDevice::new(device.clone(), origin_x_mm, origin_y_mm);
+        self.devices.insert(device.id, placed.clone());
+        Ok(placed)
     }
 
     pub fn get(&self, id: &DeviceId) -> Option<&PlacedDevice> {

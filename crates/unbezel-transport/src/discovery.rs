@@ -1,9 +1,15 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use unbezel_proto::{DeviceId, DeviceInfo, PROTOCOL_VERSION};
 
@@ -11,6 +17,29 @@ use crate::{error::TransportError, identity::PeerFingerprint};
 
 /// mDNS service type advertised by all `unbezel` nodes on the local network.
 pub const UNBEZEL_MDNS_SERVICE_TYPE: &str = "_unbezel._udp.local.";
+
+/// Lightweight UDP LAN broadcast discovery beacon port (fallback when Wi-Fi/enterprise routers
+/// drop mDNS 224.0.0.251 multicast or Android `NsdManager` misses announcements).
+pub const UNBEZEL_BEACON_PORT: u16 = 45_321;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UdpBeaconPacket {
+    v: u8,
+    #[serde(default)]
+    probe: bool,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    fp: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    ip: String,
+}
 
 /// Peer discovered via zero-config LAN mDNS.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,10 +68,13 @@ pub struct NetworkDiagnostic {
     pub notes: Vec<String>,
 }
 
-/// Zero-config mDNS advertiser and browser for LAN discovery.
+/// Zero-config mDNS + UDP LAN broadcast advertiser and browser for LAN discovery.
 pub struct DiscoveryService {
     daemon: ServiceDaemon,
     registered_fullname: Option<String>,
+    stop_flag: Arc<AtomicBool>,
+    advertised_beacon: Arc<Mutex<Option<Vec<u8>>>>,
+    beacon_tx_started: bool,
 }
 
 impl std::fmt::Debug for DiscoveryService {
@@ -53,22 +85,34 @@ impl std::fmt::Debug for DiscoveryService {
     }
 }
 
+impl Drop for DiscoveryService {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+    }
+}
+
 impl DiscoveryService {
     pub fn new() -> Result<Self, TransportError> {
         let daemon = ServiceDaemon::new().map_err(|e| TransportError::Discovery(e.to_string()))?;
         Ok(Self {
             daemon,
             registered_fullname: None,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            advertised_beacon: Arc::new(Mutex::new(None)),
+            beacon_tx_started: false,
         })
     }
 
-    /// Advertises this node's QUIC port and identity metadata on the LAN.
+    /// Advertises this node's QUIC port and identity metadata on the LAN via mDNS AND UDP broadcast.
     pub fn advertise(
         &mut self,
         device: &DeviceInfo,
         fingerprint: PeerFingerprint,
         port: u16,
     ) -> Result<(), TransportError> {
+        if let Some(prev) = self.registered_fullname.take() {
+            let _ = self.daemon.unregister(&prev);
+        }
         let instance = sanitize_instance_name(device.id.as_str());
         let host = format!("{instance}.local.");
         let mut props = HashMap::new();
@@ -97,10 +141,48 @@ impl DiscoveryService {
             .register(info)
             .map_err(|e| TransportError::Discovery(e.to_string()))?;
         self.registered_fullname = Some(fullname);
+
+        // Update UDP LAN broadcast beacon payload so peers on mDNS-blocked Wi-Fi still discover us.
+        let pkt = UdpBeaconPacket {
+            v: 1,
+            probe: false,
+            id: device.id.as_str().to_owned(),
+            name: device.name.clone(),
+            platform: format!("{:?}", device.platform),
+            fp: fingerprint.short_code(),
+            port,
+            ip: ip.to_string(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&pkt)
+            && let Ok(mut guard) = self.advertised_beacon.lock()
+        {
+            *guard = Some(bytes);
+        }
+
+        if !self.beacon_tx_started {
+            self.beacon_tx_started = true;
+            let stop = Arc::clone(&self.stop_flag);
+            let payload = Arc::clone(&self.advertised_beacon);
+            std::thread::Builder::new()
+                .name("unbezel-beacon-tx".to_owned())
+                .spawn(move || run_udp_beacon_broadcaster(&stop, &payload))
+                .ok();
+        }
         Ok(())
     }
 
+    /// Stops advertising this node while keeping the browser alive.
+    pub fn unadvertise(&mut self) {
+        if let Some(prev) = self.registered_fullname.take() {
+            let _ = self.daemon.unregister(&prev);
+        }
+        if let Ok(mut guard) = self.advertised_beacon.lock() {
+            *guard = None;
+        }
+    }
+
     /// Starts browsing for remote `unbezel` nodes on the LAN (skipping `local_device_id`).
+    /// Combines mDNS (`_unbezel._udp.local.`) with UDP LAN broadcast beacons on port 45321.
     pub fn browse(
         &self,
         local_device_id: DeviceId,
@@ -111,6 +193,19 @@ impl DiscoveryService {
             .map_err(|e| TransportError::Discovery(e.to_string()))?;
 
         let (tx, rx) = mpsc::unbounded_channel();
+
+        // Spawn UDP broadcast beacon listener & probe responder alongside mDNS.
+        let udp_tx = tx.clone();
+        let udp_local_id = local_device_id.clone();
+        let udp_stop = Arc::clone(&self.stop_flag);
+        let udp_beacon = Arc::clone(&self.advertised_beacon);
+        std::thread::Builder::new()
+            .name("unbezel-beacon-rx".to_owned())
+            .spawn(move || {
+                run_udp_beacon_listener(&udp_stop, &udp_local_id, &udp_beacon, &udp_tx);
+            })
+            .ok();
+
         std::thread::spawn(move || {
             let mut known_fullnames: HashMap<String, DeviceId> = HashMap::new();
             while let Ok(event) = receiver.recv() {
@@ -187,10 +282,170 @@ impl DiscoveryService {
     }
 
     pub fn shutdown(self) {
-        if let Some(fullname) = self.registered_fullname {
-            let _ = self.daemon.unregister(&fullname);
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(fullname) = &self.registered_fullname {
+            let _ = self.daemon.unregister(fullname);
         }
         let _ = self.daemon.shutdown();
+    }
+}
+
+fn collect_lan_broadcast_targets() -> Vec<SocketAddr> {
+    let mut targets = vec![SocketAddr::from((Ipv4Addr::BROADCAST, UNBEZEL_BEACON_PORT))];
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if let if_addrs::IfAddr::V4(v4_if) = iface.addr {
+                let ip = v4_if.ip;
+                if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || is_tun_fake_ip(ip)
+                {
+                    continue;
+                }
+                let bcast = v4_if.broadcast.unwrap_or_else(|| {
+                    let ip_u = u32::from(ip);
+                    let mask_u = u32::from(v4_if.netmask);
+                    Ipv4Addr::from(ip_u | !mask_u)
+                });
+                let sock_addr = SocketAddr::from((bcast, UNBEZEL_BEACON_PORT));
+                if !targets.contains(&sock_addr) {
+                    targets.push(sock_addr);
+                }
+            }
+        }
+    }
+    targets
+}
+
+fn send_to_lan_broadcast(sock: &UdpSocket, bytes: &[u8]) {
+    for target in collect_lan_broadcast_targets() {
+        let _ = sock.send_to(bytes, target);
+    }
+}
+
+fn run_udp_beacon_broadcaster(stop: &AtomicBool, advertised: &Mutex<Option<Vec<u8>>>) {
+    let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+        return;
+    };
+    let _ = sock.set_broadcast(true);
+
+    while !stop.load(Ordering::Acquire) {
+        let payload = advertised.lock().ok().and_then(|g| g.clone());
+        if let Some(bytes) = payload {
+            send_to_lan_broadcast(&sock, &bytes);
+        }
+        // Sleep in 250ms slices so shutdown exits promptly.
+        for _ in 0..6 {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+fn run_udp_beacon_listener(
+    stop: &AtomicBool,
+    local_device_id: &DeviceId,
+    advertised: &Mutex<Option<Vec<u8>>>,
+    tx: &mpsc::UnboundedSender<DiscoveryEvent>,
+) {
+    let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, UNBEZEL_BEACON_PORT)) else {
+        return;
+    };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+
+    let probe_bytes = serde_json::to_vec(&UdpBeaconPacket {
+        v: 1,
+        probe: true,
+        id: local_device_id.as_str().to_owned(),
+        name: String::new(),
+        platform: String::new(),
+        fp: String::new(),
+        port: 0,
+        ip: String::new(),
+    })
+    .unwrap_or_default();
+
+    let mut ticks_since_probe: u32 = 10;
+    let mut buf = [0u8; 2048];
+    while !stop.load(Ordering::Acquire) {
+        if ticks_since_probe >= 10 && !probe_bytes.is_empty() {
+            send_to_lan_broadcast(&sock, &probe_bytes);
+            ticks_since_probe = 0;
+        }
+        match sock.recv_from(&mut buf) {
+            Ok((len, src)) => {
+                let Ok(pkt) = serde_json::from_slice::<UdpBeaconPacket>(&buf[..len]) else {
+                    continue;
+                };
+                if pkt.v != 1 {
+                    continue;
+                }
+                if pkt.probe {
+                    if let Ok(guard) = advertised.lock()
+                        && let Some(ref bytes) = *guard
+                    {
+                        let _ = sock.send_to(bytes, src);
+                    }
+                    continue;
+                }
+                if pkt.id.is_empty() || pkt.port == 0 || pkt.id == local_device_id.as_str() {
+                    continue;
+                }
+                let mut addrs = Vec::new();
+                if let IpAddr::V4(v4) = src.ip()
+                    && !v4.is_loopback()
+                    && !v4.is_unspecified()
+                {
+                    addrs.push(SocketAddr::new(IpAddr::V4(v4), pkt.port));
+                }
+                if let Ok(ip) = pkt.ip.parse::<Ipv4Addr>()
+                    && !ip.is_loopback()
+                    && !ip.is_unspecified()
+                {
+                    let sa = SocketAddr::new(IpAddr::V4(ip), pkt.port);
+                    if !addrs.contains(&sa) {
+                        addrs.push(sa);
+                    }
+                }
+                if addrs.is_empty() {
+                    continue;
+                }
+                let peer = DiscoveredPeer {
+                    device_id: DeviceId::new(pkt.id.as_str()),
+                    name: if pkt.name.is_empty() {
+                        pkt.id
+                    } else {
+                        pkt.name
+                    },
+                    platform: if pkt.platform.is_empty() {
+                        "Unknown".to_owned()
+                    } else {
+                        pkt.platform
+                    },
+                    fingerprint: if pkt.fp.is_empty() {
+                        "unknown".to_owned()
+                    } else {
+                        pkt.fp
+                    },
+                    addrs,
+                };
+                if tx.send(DiscoveryEvent::PeerFound(peer)).is_err() {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                ticks_since_probe = ticks_since_probe.saturating_add(1);
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
     }
 }
 

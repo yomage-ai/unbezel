@@ -6,10 +6,16 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_exec;
+pub mod hub;
 pub mod ipc;
 pub mod session;
 
 pub use agent_exec::execute_agent_action;
+pub use hub::{
+    DeskHubClient, DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig, HubNotification,
+    HubPeerSnapshot,
+};
+pub use unbezel_core::{Alignment, default_alignment_for_edge};
 pub use ipc::{
     ControlEndpointInfo, DaemonControlState, IpcCommand, IpcServerGuard, call_daemon,
     default_control_path, start_ipc_server,
