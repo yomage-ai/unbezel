@@ -15,7 +15,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Instant,
@@ -85,6 +85,8 @@ const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
 const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
@@ -252,6 +254,7 @@ struct MacHookGlobals {
     origin: Instant,
     locked: AtomicBool,
     last_flags: AtomicU64,
+    tap_raw: AtomicUsize,
 }
 
 static MAC_GLOBALS: OnceLock<Arc<MacHookGlobals>> = OnceLock::new();
@@ -295,6 +298,7 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
         origin: Instant::now(),
         locked: AtomicBool::new(false),
         last_flags: AtomicU64::new(0),
+        tap_raw: AtomicUsize::new(0),
     });
 
     if MAC_GLOBALS.set(Arc::clone(&globals)).is_err() {
@@ -360,9 +364,15 @@ fn run_mac_event_tap(ready_tx: &mpsc::SyncSender<Result<usize, String>>) {
         let source = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
         let rl = CFRunLoopGetCurrent();
         CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+        if let Some(g) = MAC_GLOBALS.get() {
+            g.tap_raw.store(tap as usize, Ordering::Release);
+        }
         CGEventTapEnable(tap, true);
         let _ = ready_tx.send(Ok(rl as usize));
         CFRunLoopRun();
+        if let Some(g) = MAC_GLOBALS.get() {
+            g.tap_raw.store(0, Ordering::Release);
+        }
         CFRelease(source);
         CFRelease(tap);
     }
@@ -376,6 +386,18 @@ unsafe extern "C" fn mac_event_tap_callback(
     _user_info: *mut c_void,
 ) -> CGEventRef {
     if let Some(g) = MAC_GLOBALS.get() {
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            let tap = g.tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+            if !tap.is_null() {
+                // SAFETY: Re-enables our own live CGEventTap immediately after macOS timeout disable.
+                unsafe {
+                    CGEventTapEnable(tap, true);
+                }
+            }
+            return event;
+        }
         let now_ms = g.origin.elapsed().as_millis() as u64;
         let locked = g.locked.load(Ordering::Acquire);
         // SAFETY: `event` is a valid CoreGraphics event pointer during the callback.
@@ -533,8 +555,12 @@ impl Drop for MacInputCapture {
 impl InputCapture for MacInputCapture {
     fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError> {
         self.globals.locked.store(locked, Ordering::Release);
-        // SAFETY: Disassociates physical mouse from macOS cursor while controlling a remote peer.
+        let tap = self.globals.tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+        // SAFETY: Ensures event tap is active and disassociates physical mouse while controlling peer.
         unsafe {
+            if !tap.is_null() {
+                CGEventTapEnable(tap, true);
+            }
             CGAssociateMouseAndMouseCursorPosition(!locked);
         }
         Ok(())
@@ -542,8 +568,12 @@ impl InputCapture for MacInputCapture {
 
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         self.globals.locked.store(false, Ordering::Release);
-        // SAFETY: Restores local cursor association and warps to crossing entry point.
+        let tap = self.globals.tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+        // SAFETY: Restores local cursor association, ensures tap enabled, and warps to crossing point.
         unsafe {
+            if !tap.is_null() {
+                CGEventTapEnable(tap, true);
+            }
             CGAssociateMouseAndMouseCursorPosition(true);
             CGWarpMouseCursorPosition(CGPoint {
                 x: f64::from(x_px),

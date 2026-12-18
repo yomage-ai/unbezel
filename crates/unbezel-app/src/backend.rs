@@ -1068,7 +1068,7 @@ async fn run_listen_session(
     plat_rx
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_connect_session(
     local_device: DeviceInfo,
     identity: NodeIdentity,
@@ -1098,71 +1098,115 @@ async fn run_connect_session(
         }
     };
 
-    let session = match timeout(Duration::from_secs(6), node.connect(target)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            node.close("connect error");
-            let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
-                "连接 {target} 失败: {e}"
-            ))));
-            return plat_rx;
-        }
-        Err(_) => {
-            node.close("connect timeout");
-            let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
-                "连接 {target} 超时（6s），请检查对端防火墙与地址"
-            ))));
-            return plat_rx;
-        }
-    };
-
-    while plat_rx.try_recv().is_ok() {}
-    let peer_info = session.remote_device().clone();
-    let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
-    let _ = evt_tx.send(SessionUiEvent::Connected {
-        peer: peer_info,
-        rtt_ms,
-    });
-
-    let mut cfg = RuntimeConfig::new(side, inbox);
-    cfg.allow_agent = daemon_state.allow_agent.load(Ordering::Relaxed) || allow_agent;
-    let mut handle = match LivePeerRuntime::spawn_reusable(
-        local_device,
-        session,
-        services,
-        plat_rx,
-        cfg,
-    ) {
-        Ok(h) => h,
-        Err(e) => {
-            node.close("runtime error");
-            let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
-                "启动运行时失败: {e}"
-            ))));
-            return mpsc::unbounded_channel().1;
-        }
-    };
-    *daemon_state.active_peer.write().await = Some(handle.control());
-
+    let mut attempt: u32 = 0;
     loop {
-        tokio::select! {
+        if *stop_rx.borrow() {
+            break;
+        }
+        attempt = attempt.saturating_add(1);
+        let connect_fut = timeout(Duration::from_secs(6), node.connect(target));
+        let session = tokio::select! {
             _ = stop_rx.changed() => break,
-            Some(note) = handle.notifications.recv() => {
-                if forward_notification(&evt_tx, note) {
+            res = connect_fut => match res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    if attempt == 1 {
+                        let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
+                            "连接 {target} 失败: {e}"
+                        ))));
+                        node.close("connect error");
+                        return plat_rx;
+                    }
+                    let _ = evt_tx.send(SessionUiEvent::Warning(format!(
+                        "自动重连 {target} 失败 ({e})，1 秒后重试..."
+                    )));
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        () = time::sleep(Duration::from_secs(1)) => continue,
+                    }
+                }
+                Err(_) => {
+                    if attempt == 1 {
+                        let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
+                            "连接 {target} 超时（6s），请检查对端防火墙与地址"
+                        ))));
+                        node.close("connect timeout");
+                        return plat_rx;
+                    }
+                    let _ = evt_tx.send(SessionUiEvent::Warning(format!(
+                        "自动重连 {target} 超时，1 秒后重试..."
+                    )));
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        () = time::sleep(Duration::from_secs(1)) => continue,
+                    }
+                }
+            }
+        };
+
+        while plat_rx.try_recv().is_ok() {}
+        let peer_info = session.remote_device().clone();
+        let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
+        let _ = evt_tx.send(SessionUiEvent::Connected {
+            peer: peer_info,
+            rtt_ms,
+        });
+
+        let mut cfg = RuntimeConfig::new(side, inbox.clone());
+        cfg.allow_agent = daemon_state.allow_agent.load(Ordering::Relaxed) || allow_agent;
+        let mut handle = match LivePeerRuntime::spawn_reusable(
+            local_device.clone(),
+            session,
+            services.clone(),
+            plat_rx,
+            cfg,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                node.close("runtime error");
+                let _ = evt_tx.send(SessionUiEvent::Stopped(Some(format!(
+                    "启动运行时失败: {e}"
+                ))));
+                return mpsc::unbounded_channel().1;
+            }
+        };
+        *daemon_state.active_peer.write().await = Some(handle.control());
+
+        let mut user_stopped = false;
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    user_stopped = true;
                     break;
+                }
+                Some(note) = handle.notifications.recv() => {
+                    if forward_notification(&evt_tx, note) {
+                        break;
+                    }
                 }
             }
         }
+
+        *daemon_state.active_peer.write().await = None;
+        plat_rx = handle
+            .shutdown_reusable()
+            .await
+            .unwrap_or_else(|_| mpsc::unbounded_channel().1);
+        if user_stopped {
+            break;
+        }
+        let _ = evt_tx.send(SessionUiEvent::Warning(format!(
+            "连接意外中断，1 秒后自动重连 {target}..."
+        )));
+        tokio::select! {
+            _ = stop_rx.changed() => break,
+            () = time::sleep(Duration::from_secs(1)) => {}
+        }
     }
 
-    *daemon_state.active_peer.write().await = None;
-    let rx = handle
-        .shutdown_reusable()
-        .await
-        .unwrap_or_else(|_| mpsc::unbounded_channel().1);
     node.close("done");
     let _ = evt_tx.send(SessionUiEvent::Stopped(None));
-    rx
+    plat_rx
 }
 
 fn forward_notification(

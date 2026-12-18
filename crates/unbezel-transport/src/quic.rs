@@ -40,8 +40,8 @@ pub struct QuicConfig {
 impl Default for QuicConfig {
     fn default() -> Self {
         Self {
-            heartbeat_interval: Duration::from_millis(100),
-            idle_timeout: Duration::from_millis(1_500),
+            heartbeat_interval: Duration::from_millis(250),
+            idle_timeout: Duration::from_millis(6_000),
             datagram_buffer_bytes: 64 * 1024,
             control_stream_priority: 100,
             bulk_stream_priority: -100,

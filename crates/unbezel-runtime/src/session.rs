@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -96,6 +96,12 @@ pub struct RuntimeConfig {
 
 impl RuntimeConfig {
     pub fn new(remote_side: Edge, inbox_dir: PathBuf) -> Self {
+        // Live LAN/Wi-Fi sessions need headroom against brief wireless jitter while keeping
+        // stuck-key failsafe fast (< 1.5s). Deterministic M0 unit tests still use EngineConfig::default() (300ms).
+        let engine_config = EngineConfig {
+            heartbeat_timeout_ms: 1_500,
+            ..EngineConfig::default()
+        };
         Self {
             remote_side,
             alignment: Alignment::End,
@@ -103,7 +109,7 @@ impl RuntimeConfig {
             poll_local_clipboard: true,
             allow_agent: false,
             heartbeat_interval: Duration::from_millis(100),
-            engine_config: EngineConfig::default(),
+            engine_config,
         }
     }
 }
@@ -470,6 +476,12 @@ impl LivePeerRuntime {
         let mut hb_tick = time::interval(self.config.heartbeat_interval);
         hb_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        let mut cb_tick = time::interval(Duration::from_millis(500));
+        cb_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let (cb_tx, mut cb_rx) =
+            mpsc::unbounded_channel::<unbezel_platform::LocalClipboardMeta>();
+        let cb_inflight = Arc::new(AtomicBool::new(false));
+
         let (bulk_tx, mut bulk_rx) = mpsc::unbounded_channel();
         let bulk_task = spawn_bulk_receiver(
             self.session.clone(),
@@ -502,6 +514,34 @@ impl LivePeerRuntime {
                 }
                 Some(bulk) = bulk_rx.recv() => {
                     self.handle_received_bulk(bulk);
+                }
+                Some(meta) = cb_rx.recv() => {
+                    if meta.sequence != self.last_clipboard_seq {
+                        self.last_clipboard_seq = meta.sequence;
+                        self.dispatch_engine(EngineInput::LocalClipboardChanged {
+                            mime_types: meta.mime_types,
+                            total_bytes: meta.total_bytes,
+                        })
+                        .await;
+                    }
+                }
+                _ = cb_tick.tick(), if self.config.poll_local_clipboard => {
+                    // Never block the main heartbeat/input select loop on OS clipboard IPC (e.g. macOS pbpaste).
+                    if cb_inflight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let clipboard = Arc::clone(&self.clipboard);
+                        let tx = cb_tx.clone();
+                        let inflight = Arc::clone(&cb_inflight);
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || clipboard.read_local_meta()).await;
+                            inflight.store(false, Ordering::Release);
+                            if let Ok(Ok(Some(meta))) = res {
+                                let _ = tx.send(meta);
+                            }
+                        });
+                    }
                 }
                 _ = hb_tick.tick() => {
                     if let Err(reason) = self.handle_heartbeat_tick().await {
@@ -1037,10 +1077,6 @@ impl LivePeerRuntime {
             .map_err(|e| format!("heartbeat send failed: {e}"))?;
 
         self.dispatch_engine(EngineInput::Tick { now_ms }).await;
-
-        if self.config.poll_local_clipboard {
-            self.poll_and_publish_clipboard(false).await;
-        }
         Ok(())
     }
 
