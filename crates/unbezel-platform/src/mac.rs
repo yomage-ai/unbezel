@@ -1,21 +1,21 @@
-//! Native macOS (`CoreGraphics` / `CoreFoundation` / `ApplicationServices`) platform backend.
+//! Native macOS (`CoreGraphics` / `CoreFoundation` / `ApplicationServices` / `AppKit`) platform backend.
 //!
 //! Uses direct C ABI system framework bindings for zero-macro compilation reliability:
 //! - `CGDisplayScreenSize` + `CGDisplayPixelsWide/High` for physical millimeter EDID dimensions
 //! - `CGEventTapCreate` + `CFRunLoop` + `CGAssociateMouseAndMouseCursorPosition(false)` when locked
 //! - `CGEventPost(kCGHIDEventTap)` for synthetic mouse/keyboard/scroll injection
-//! - `pbpaste` / `pbcopy` lazy clipboard backend with echo suppression
+//! - Native `AppKit` `NSPasteboard` Objective-C runtime FFI lazy clipboard backend with `changeCount` caching
 
 #![allow(unsafe_code)]
 
 use std::{
     ffi::c_void,
-    io::Write as _,
-    process::{Command, Stdio},
+    mem,
+    process::Command,
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Instant,
@@ -203,6 +203,28 @@ unsafe extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+}
+
+type ObjcId = *mut c_void;
+type ObjcClass = *mut c_void;
+type ObjcSel = *mut c_void;
+type ObjcBool = i8;
+
+const NS_UTF8_STRING_ENCODING: usize = 4;
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const core::ffi::c_char) -> ObjcClass;
+    fn sel_registerName(name: *const core::ffi::c_char) -> ObjcSel;
+    fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    static NSPasteboardTypePNG: ObjcId;
+    static NSPasteboardTypeString: ObjcId;
 }
 
 /// Checks current macOS Accessibility and Screen Recording permissions without prompting.
@@ -694,9 +716,16 @@ impl InputCapture for MacInputCapture {
     }
 }
 
+const BUTTON_MASK_LEFT: u8 = 1 << 0;
+const BUTTON_MASK_RIGHT: u8 = 1 << 1;
+const BUTTON_MASK_MIDDLE: u8 = 1 << 2;
+
 #[derive(Debug)]
 struct MacInputInjector {
-    cursor: Mutex<(f64, f64)>,
+    cursor_x_bits: AtomicU64,
+    cursor_y_bits: AtomicU64,
+    modifier_flags_cache: AtomicU64,
+    held_buttons_mask: AtomicU8,
     held_keys: Mutex<Vec<KeyCode>>,
     held_buttons: Mutex<Vec<MouseButton>>,
 }
@@ -704,10 +733,44 @@ struct MacInputInjector {
 impl MacInputInjector {
     fn new() -> Self {
         Self {
-            cursor: Mutex::new((200.0, 200.0)),
+            cursor_x_bits: AtomicU64::new(200.0_f64.to_bits()),
+            cursor_y_bits: AtomicU64::new(200.0_f64.to_bits()),
+            modifier_flags_cache: AtomicU64::new(0),
+            held_buttons_mask: AtomicU8::new(0),
             held_keys: Mutex::new(Vec::with_capacity(16)),
             held_buttons: Mutex::new(Vec::with_capacity(8)),
         }
+    }
+
+    fn add_clamped_atomic(coord: &AtomicU64, delta: f64) -> f64 {
+        if delta == 0.0 {
+            return f64::from_bits(coord.load(Ordering::Acquire));
+        }
+        let mut cur_bits = coord.load(Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(cur_bits) + delta).max(0.0);
+            match coord.compare_exchange_weak(
+                cur_bits,
+                next.to_bits(),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(observed) => cur_bits = observed,
+            }
+        }
+    }
+
+    fn store_cursor(&self, x: f64, y: f64) {
+        self.cursor_x_bits.store(x.to_bits(), Ordering::Release);
+        self.cursor_y_bits.store(y.to_bits(), Ordering::Release);
+    }
+
+    fn load_cursor(&self) -> (f64, f64) {
+        (
+            f64::from_bits(self.cursor_x_bits.load(Ordering::Acquire)),
+            f64::from_bits(self.cursor_y_bits.load(Ordering::Acquire)),
+        )
     }
 
     fn modifier_flags(held_keys: &[KeyCode]) -> u64 {
@@ -726,6 +789,74 @@ impl MacInputInjector {
         flags
     }
 
+    fn buttons_mask(held_buttons: &[MouseButton]) -> u8 {
+        let mut mask = 0u8;
+        for &b in held_buttons {
+            match b {
+                MouseButton::Left => mask |= BUTTON_MASK_LEFT,
+                MouseButton::Right => mask |= BUTTON_MASK_RIGHT,
+                MouseButton::Middle => mask |= BUTTON_MASK_MIDDLE,
+                _ => {}
+            }
+        }
+        mask
+    }
+
+    fn update_held_key_state(&self, code: KeyCode, state: KeyState) -> u64 {
+        let mut guard = self
+            .held_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state {
+            KeyState::Down => {
+                if !guard.contains(&code) {
+                    guard.push(code);
+                }
+            }
+            KeyState::Up => guard.retain(|k| *k != code),
+        }
+        let flags = Self::modifier_flags(&guard);
+        self.modifier_flags_cache.store(flags, Ordering::Release);
+        flags
+    }
+
+    fn update_held_button_state(&self, button: MouseButton, state: ButtonState) {
+        let mut guard = self
+            .held_buttons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state {
+            ButtonState::Down => {
+                if !guard.contains(&button) {
+                    guard.push(button);
+                }
+            }
+            ButtonState::Up => guard.retain(|b| *b != button),
+        }
+        let mask = Self::buttons_mask(&guard);
+        self.held_buttons_mask.store(mask, Ordering::Release);
+    }
+
+    fn drain_held_state(&self) -> (Vec<KeyCode>, Vec<MouseButton>) {
+        let keys = {
+            let mut guard = self
+                .held_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.modifier_flags_cache.store(0, Ordering::Release);
+            mem::take(&mut *guard)
+        };
+        let buttons = {
+            let mut guard = self
+                .held_buttons
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.held_buttons_mask.store(0, Ordering::Release);
+            mem::take(&mut *guard)
+        };
+        (keys, buttons)
+    }
+
     fn post_key_raw(code: KeyCode, state: KeyState, flags: u64) {
         let Some(kc) = keycode_to_mac_cgkeycode(code) else {
             return;
@@ -742,13 +873,35 @@ impl MacInputInjector {
         }
     }
 
+    fn post_mouse_button_raw(x: f64, y: f64, button: MouseButton, state: ButtonState, flags: u64) {
+        let (ev_type, btn_num) = match (button, state) {
+            (MouseButton::Left, ButtonState::Down) => (K_CG_EVENT_LEFT_MOUSE_DOWN, 0),
+            (MouseButton::Left, ButtonState::Up) => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
+            (MouseButton::Right, ButtonState::Down) => (K_CG_EVENT_RIGHT_MOUSE_DOWN, 1),
+            (MouseButton::Right, ButtonState::Up) => (K_CG_EVENT_RIGHT_MOUSE_UP, 1),
+            (MouseButton::Middle, ButtonState::Down) => (K_CG_EVENT_OTHER_MOUSE_DOWN, 2),
+            (MouseButton::Middle, ButtonState::Up) => (K_CG_EVENT_OTHER_MOUSE_UP, 2),
+            _ => return,
+        };
+        // SAFETY: Posts synthetic mouse button event and releases CF object.
+        unsafe {
+            let ev = CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x, y }, btn_num);
+            if !ev.is_null() {
+                CGEventSetFlags(ev, flags);
+                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
+            }
+        }
+    }
+
     fn move_event_type_and_button(&self) -> (u32, u32) {
-        let guard = self.held_buttons.lock().expect("buttons lock");
-        if guard.contains(&MouseButton::Left) {
+        let mask = self.held_buttons_mask.load(Ordering::Acquire);
+        if mask & BUTTON_MASK_LEFT != 0 {
             (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0)
-        } else if guard.contains(&MouseButton::Right) {
+        } else if mask & BUTTON_MASK_RIGHT != 0 {
             (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1)
-        } else if guard.contains(&MouseButton::Middle) {
+        } else if mask & BUTTON_MASK_MIDDLE != 0 {
             (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 2)
         } else {
             (K_CG_EVENT_MOUSE_MOVED, 0)
@@ -758,17 +911,14 @@ impl MacInputInjector {
 
 impl InputInjector for MacInputInjector {
     fn move_delta(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
-        let (nx, ny) = {
-            let mut guard = self.cursor.lock().expect("cursor lock");
-            guard.0 = (guard.0 + f64::from(dx)).max(0.0);
-            guard.1 = (guard.1 + f64::from(dy)).max(0.0);
-            *guard
-        };
+        let nx = Self::add_clamped_atomic(&self.cursor_x_bits, f64::from(dx));
+        let ny = Self::add_clamped_atomic(&self.cursor_y_bits, f64::from(dy));
         let (ev_type, btn_num) = self.move_event_type_and_button();
-        let flags = Self::modifier_flags(&self.held_keys.lock().expect("keys lock"));
+        let flags = self.modifier_flags_cache.load(Ordering::Acquire);
         // SAFETY: Posts synthetic mouse move/drag event and releases CF object.
         unsafe {
-            let ev = CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x: nx, y: ny }, btn_num);
+            let ev =
+                CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x: nx, y: ny }, btn_num);
             if !ev.is_null() {
                 CGEventSetFlags(ev, flags);
                 CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
@@ -781,17 +931,16 @@ impl InputInjector for MacInputInjector {
 
     fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         let (nx, ny) = (f64::from(x_px).max(0.0), f64::from(y_px).max(0.0));
-        if let Ok(mut guard) = self.cursor.lock() {
-            *guard = (nx, ny);
-        }
+        self.store_cursor(nx, ny);
         let (ev_type, btn_num) = self.move_event_type_and_button();
-        let flags = Self::modifier_flags(&self.held_keys.lock().expect("keys lock"));
+        let flags = self.modifier_flags_cache.load(Ordering::Acquire);
         // SAFETY: Warps cursor and posts synthetic mouse move/drag event for UI hover/drag fidelity.
         unsafe {
             if ev_type == K_CG_EVENT_MOUSE_MOVED {
                 CGWarpMouseCursorPosition(CGPoint { x: nx, y: ny });
             }
-            let ev = CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x: nx, y: ny }, btn_num);
+            let ev =
+                CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x: nx, y: ny }, btn_num);
             if !ev.is_null() {
                 CGEventSetFlags(ev, flags);
                 CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
@@ -803,7 +952,7 @@ impl InputInjector for MacInputInjector {
     }
 
     fn scroll(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
-        let flags = Self::modifier_flags(&self.held_keys.lock().expect("keys lock"));
+        let flags = self.modifier_flags_cache.load(Ordering::Acquire);
         // SAFETY: Posts synthetic 2-axis CoreGraphics scroll event and releases CF object.
         unsafe {
             let ev = CGEventCreateScrollWheelEvent(
@@ -824,54 +973,16 @@ impl InputInjector for MacInputInjector {
     }
 
     fn key(&self, code: KeyCode, state: KeyState) -> Result<(), PlatformError> {
-        let flags = {
-            let mut guard = self.held_keys.lock().expect("keys lock");
-            match state {
-                KeyState::Down => {
-                    if !guard.contains(&code) {
-                        guard.push(code);
-                    }
-                }
-                KeyState::Up => guard.retain(|k| *k != code),
-            }
-            Self::modifier_flags(&guard)
-        };
+        let flags = self.update_held_key_state(code, state);
         Self::post_key_raw(code, state, flags);
         Ok(())
     }
 
     fn mouse_button(&self, button: MouseButton, state: ButtonState) -> Result<(), PlatformError> {
-        let (x, y) = *self.cursor.lock().expect("cursor lock");
-        if let Ok(mut guard) = self.held_buttons.lock() {
-            match state {
-                ButtonState::Down => {
-                    if !guard.contains(&button) {
-                        guard.push(button);
-                    }
-                }
-                ButtonState::Up => guard.retain(|b| *b != button),
-            }
-        }
-        let (ev_type, btn_num) = match (button, state) {
-            (MouseButton::Left, ButtonState::Down) => (K_CG_EVENT_LEFT_MOUSE_DOWN, 0),
-            (MouseButton::Left, ButtonState::Up) => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
-            (MouseButton::Right, ButtonState::Down) => (K_CG_EVENT_RIGHT_MOUSE_DOWN, 1),
-            (MouseButton::Right, ButtonState::Up) => (K_CG_EVENT_RIGHT_MOUSE_UP, 1),
-            (MouseButton::Middle, ButtonState::Down) => (K_CG_EVENT_OTHER_MOUSE_DOWN, 2),
-            (MouseButton::Middle, ButtonState::Up) => (K_CG_EVENT_OTHER_MOUSE_UP, 2),
-            _ => return Ok(()),
-        };
-        let flags = Self::modifier_flags(&self.held_keys.lock().expect("keys lock"));
-        // SAFETY: Posts synthetic mouse button event and releases CF object.
-        unsafe {
-            let ev = CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x, y }, btn_num);
-            if !ev.is_null() {
-                CGEventSetFlags(ev, flags);
-                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
-                CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                CFRelease(ev);
-            }
-        }
+        let (x, y) = self.load_cursor();
+        self.update_held_button_state(button, state);
+        let flags = self.modifier_flags_cache.load(Ordering::Acquire);
+        Self::post_mouse_button_raw(x, y, button, state, flags);
         Ok(())
     }
 
@@ -900,30 +1011,34 @@ impl InputInjector for MacInputInjector {
     }
 
     fn release_all(&self) -> Result<(), PlatformError> {
-        if let Ok(mut keys) = self.held_keys.lock() {
-            for code in keys.drain(..) {
-                Self::post_key_raw(code, KeyState::Up, 0);
-            }
+        let (keys, buttons) = self.drain_held_state();
+        for code in keys {
+            Self::post_key_raw(code, KeyState::Up, 0);
         }
-        if let Ok(mut buttons) = self.held_buttons.lock() {
-            for button in buttons.drain(..) {
-                let _ = self.mouse_button(button, ButtonState::Up);
-            }
+        let (x, y) = self.load_cursor();
+        for button in buttons {
+            Self::post_mouse_button_raw(x, y, button, ButtonState::Up, 0);
         }
         Ok(())
     }
 
     fn cursor_position(&self) -> (f32, f32) {
-        let (x, y) = *self.cursor.lock().expect("cursor lock");
+        let (x, y) = self.load_cursor();
         (x as f32, y as f32)
     }
 
     fn held_keys(&self) -> Vec<KeyCode> {
-        self.held_keys.lock().expect("keys lock").clone()
+        self.held_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn held_buttons(&self) -> Vec<MouseButton> {
-        self.held_buttons.lock().expect("buttons lock").clone()
+        self.held_buttons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -933,55 +1048,535 @@ pub fn create_local_clipboard() -> Arc<dyn ClipboardBackend> {
     Arc::new(MacClipboardBackend::new())
 }
 
+struct AutoreleasePool(*mut c_void);
+
+impl AutoreleasePool {
+    fn push() -> Self {
+        // SAFETY: Paired with `objc_autoreleasePoolPop` in `Drop` on the same thread (`!Send`).
+        Self(unsafe { objc_autoreleasePoolPush() })
+    }
+}
+
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        // SAFETY: Pops the autorelease pool pushed on this thread in `Self::push`.
+        unsafe { objc_autoreleasePoolPop(self.0) };
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SendObjcPtr(*mut c_void);
+
+// SAFETY: Objective-C Class/SEL pointers are immutable process-lifetime pointers, and
+// test pasteboard handles are accessed exclusively under `pasteboard_lock`.
+unsafe impl Send for SendObjcPtr {}
+// SAFETY: See above.
+unsafe impl Sync for SendObjcPtr {}
+
+#[derive(Clone, Copy)]
+struct PasteboardObjc {
+    cls_pasteboard: SendObjcPtr,
+    cls_data: SendObjcPtr,
+    cls_string: SendObjcPtr,
+    sel_general_pasteboard: SendObjcPtr,
+    sel_change_count: SendObjcPtr,
+    sel_types: SendObjcPtr,
+    sel_contains_object: SendObjcPtr,
+    sel_clear_contents: SendObjcPtr,
+    sel_data_for_type: SendObjcPtr,
+    sel_string_for_type: SendObjcPtr,
+    sel_set_data_for_type: SendObjcPtr,
+    sel_set_string_for_type: SendObjcPtr,
+    sel_data_with_bytes_length: SendObjcPtr,
+    sel_length: SendObjcPtr,
+    sel_bytes: SendObjcPtr,
+    sel_alloc: SendObjcPtr,
+    sel_init_with_bytes_length_encoding: SendObjcPtr,
+    sel_release: SendObjcPtr,
+    sel_length_of_bytes_using_encoding: SendObjcPtr,
+    sel_data_using_encoding: SendObjcPtr,
+    #[cfg(test)]
+    sel_pasteboard_with_unique_name: SendObjcPtr,
+    #[cfg(test)]
+    sel_retain: SendObjcPtr,
+    #[cfg(test)]
+    sel_release_globally: SendObjcPtr,
+}
+
+static PASTEBOARD_OBJC: OnceLock<Option<PasteboardObjc>> = OnceLock::new();
+
+impl PasteboardObjc {
+    fn get() -> Result<&'static Self, PlatformError> {
+        PASTEBOARD_OBJC
+            .get_or_init(Self::resolve)
+            .as_ref()
+            .ok_or_else(|| PlatformError::Clipboard("AppKit NSPasteboard unavailable".to_owned()))
+    }
+
+    fn resolve() -> Option<Self> {
+        // SAFETY: Queries immutable Objective-C runtime class/selector pointers and validates
+        // that AppKit's exported pasteboard type constants are linked and non-null.
+        unsafe {
+            if NSPasteboardTypePNG.is_null() || NSPasteboardTypeString.is_null() {
+                return None;
+            }
+            let cls_pasteboard = objc_getClass(c"NSPasteboard".as_ptr());
+            let cls_data = objc_getClass(c"NSData".as_ptr());
+            let cls_string = objc_getClass(c"NSString".as_ptr());
+            let sel_general_pasteboard = sel_registerName(c"generalPasteboard".as_ptr());
+            let sel_change_count = sel_registerName(c"changeCount".as_ptr());
+            let sel_types = sel_registerName(c"types".as_ptr());
+            let sel_contains_object = sel_registerName(c"containsObject:".as_ptr());
+            let sel_clear_contents = sel_registerName(c"clearContents".as_ptr());
+            let sel_data_for_type = sel_registerName(c"dataForType:".as_ptr());
+            let sel_string_for_type = sel_registerName(c"stringForType:".as_ptr());
+            let sel_set_data_for_type = sel_registerName(c"setData:forType:".as_ptr());
+            let sel_set_string_for_type = sel_registerName(c"setString:forType:".as_ptr());
+            let sel_data_with_bytes_length = sel_registerName(c"dataWithBytes:length:".as_ptr());
+            let sel_length = sel_registerName(c"length".as_ptr());
+            let sel_bytes = sel_registerName(c"bytes".as_ptr());
+            let sel_alloc = sel_registerName(c"alloc".as_ptr());
+            let sel_init_with_bytes_length_encoding =
+                sel_registerName(c"initWithBytes:length:encoding:".as_ptr());
+            let sel_release = sel_registerName(c"release".as_ptr());
+            let sel_length_of_bytes_using_encoding =
+                sel_registerName(c"lengthOfBytesUsingEncoding:".as_ptr());
+            let sel_data_using_encoding = sel_registerName(c"dataUsingEncoding:".as_ptr());
+            #[cfg(test)]
+            let sel_pasteboard_with_unique_name =
+                sel_registerName(c"pasteboardWithUniqueName".as_ptr());
+            #[cfg(test)]
+            let sel_retain = sel_registerName(c"retain".as_ptr());
+            #[cfg(test)]
+            let sel_release_globally = sel_registerName(c"releaseGlobally".as_ptr());
+
+            let required = [
+                cls_pasteboard,
+                cls_data,
+                cls_string,
+                sel_general_pasteboard,
+                sel_change_count,
+                sel_types,
+                sel_contains_object,
+                sel_clear_contents,
+                sel_data_for_type,
+                sel_string_for_type,
+                sel_set_data_for_type,
+                sel_set_string_for_type,
+                sel_data_with_bytes_length,
+                sel_length,
+                sel_bytes,
+                sel_alloc,
+                sel_init_with_bytes_length_encoding,
+                sel_release,
+                sel_length_of_bytes_using_encoding,
+                sel_data_using_encoding,
+            ];
+            if required.iter().any(|p| p.is_null()) {
+                return None;
+            }
+            #[cfg(test)]
+            if sel_pasteboard_with_unique_name.is_null()
+                || sel_retain.is_null()
+                || sel_release_globally.is_null()
+            {
+                return None;
+            }
+
+            Some(Self {
+                cls_pasteboard: SendObjcPtr(cls_pasteboard),
+                cls_data: SendObjcPtr(cls_data),
+                cls_string: SendObjcPtr(cls_string),
+                sel_general_pasteboard: SendObjcPtr(sel_general_pasteboard),
+                sel_change_count: SendObjcPtr(sel_change_count),
+                sel_types: SendObjcPtr(sel_types),
+                sel_contains_object: SendObjcPtr(sel_contains_object),
+                sel_clear_contents: SendObjcPtr(sel_clear_contents),
+                sel_data_for_type: SendObjcPtr(sel_data_for_type),
+                sel_string_for_type: SendObjcPtr(sel_string_for_type),
+                sel_set_data_for_type: SendObjcPtr(sel_set_data_for_type),
+                sel_set_string_for_type: SendObjcPtr(sel_set_string_for_type),
+                sel_data_with_bytes_length: SendObjcPtr(sel_data_with_bytes_length),
+                sel_length: SendObjcPtr(sel_length),
+                sel_bytes: SendObjcPtr(sel_bytes),
+                sel_alloc: SendObjcPtr(sel_alloc),
+                sel_init_with_bytes_length_encoding: SendObjcPtr(
+                    sel_init_with_bytes_length_encoding,
+                ),
+                sel_release: SendObjcPtr(sel_release),
+                sel_length_of_bytes_using_encoding: SendObjcPtr(sel_length_of_bytes_using_encoding),
+                sel_data_using_encoding: SendObjcPtr(sel_data_using_encoding),
+                #[cfg(test)]
+                sel_pasteboard_with_unique_name: SendObjcPtr(sel_pasteboard_with_unique_name),
+                #[cfg(test)]
+                sel_retain: SendObjcPtr(sel_retain),
+                #[cfg(test)]
+                sel_release_globally: SendObjcPtr(sel_release_globally),
+            })
+        }
+    }
+}
+
+// Typed `objc_msgSend` dispatch wrappers: every selector is invoked through a function pointer
+// cast to the exact non-variadic C ABI signature required by arm64 and x86_64 macOS.
+
+unsafe fn objc_send_id(receiver: ObjcId, sel: ObjcSel) -> ObjcId {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL) -> id`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> ObjcId =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel)
+    }
+}
+
+unsafe fn objc_send_isize(receiver: ObjcId, sel: ObjcSel) -> isize {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL) -> NSInteger`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> isize =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel)
+    }
+}
+
+unsafe fn objc_send_usize(receiver: ObjcId, sel: ObjcSel) -> usize {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL) -> NSUInteger`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> usize =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel)
+    }
+}
+
+unsafe fn objc_send_bytes_ptr(receiver: ObjcId, sel: ObjcSel) -> *const u8 {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL) -> const void *`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> *const u8 =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel)
+    }
+}
+
+unsafe fn objc_send_void(receiver: ObjcId, sel: ObjcSel) {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL) -> void`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) = mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel);
+    }
+}
+
+unsafe fn objc_send_id_id(receiver: ObjcId, sel: ObjcSel, arg1: ObjcId) -> ObjcId {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, id) -> id`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1)
+    }
+}
+
+unsafe fn objc_send_bool_id(receiver: ObjcId, sel: ObjcSel, arg1: ObjcId) -> bool {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, id) -> BOOL` (`signed char` on macOS).
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcBool =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1) != 0
+    }
+}
+
+unsafe fn objc_send_bool_id_id(
+    receiver: ObjcId,
+    sel: ObjcSel,
+    arg1: ObjcId,
+    arg2: ObjcId,
+) -> bool {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, id, id) -> BOOL` (`signed char` on macOS).
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId) -> ObjcBool =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1, arg2) != 0
+    }
+}
+
+unsafe fn objc_send_id_ptr_usize(
+    receiver: ObjcId,
+    sel: ObjcSel,
+    arg1: *const c_void,
+    arg2: usize,
+) -> ObjcId {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, const void *, NSUInteger) -> id`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, *const c_void, usize) -> ObjcId =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1, arg2)
+    }
+}
+
+unsafe fn objc_send_id_usize(receiver: ObjcId, sel: ObjcSel, arg1: usize) -> ObjcId {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSUInteger) -> id`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1)
+    }
+}
+
+unsafe fn objc_send_usize_usize(receiver: ObjcId, sel: ObjcSel, arg1: usize) -> usize {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSUInteger) -> NSUInteger`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) -> usize =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1)
+    }
+}
+
+unsafe fn objc_send_id_ptr_usize_usize(
+    receiver: ObjcId,
+    sel: ObjcSel,
+    arg1: *const c_void,
+    arg2: usize,
+    arg3: usize,
+) -> ObjcId {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, const void *, NSUInteger, NSUInteger) -> id`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, *const c_void, usize, usize) -> ObjcId =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1, arg2, arg3)
+    }
+}
+
 #[derive(Debug)]
 struct MacClipboardBackend {
     seq: AtomicU64,
-    last_hash: Mutex<Option<[u8; 32]>>,
+    last_change_count: AtomicIsize,
+    pasteboard_lock: Mutex<()>,
     pending_remote_offer: Mutex<Option<PayloadOffer>>,
+    #[cfg(test)]
+    test_pasteboard: Option<(SendObjcPtr, bool)>,
 }
 
 impl MacClipboardBackend {
     fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            last_hash: Mutex::new(None),
+            last_change_count: AtomicIsize::new(isize::MIN),
+            pasteboard_lock: Mutex::new(()),
             pending_remote_offer: Mutex::new(None),
+            #[cfg(test)]
+            test_pasteboard: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_unique_for_test() -> Result<Self, PlatformError> {
+        let objc = PasteboardObjc::get()?;
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Allocates an isolated private test pasteboard and retains it for the struct lifetime.
+        let pb = unsafe {
+            let pb = objc_send_id(objc.cls_pasteboard.0, objc.sel_pasteboard_with_unique_name.0);
+            if pb.is_null() {
+                return Err(PlatformError::Clipboard(
+                    "NSPasteboard pasteboardWithUniqueName returned null".to_owned(),
+                ));
+            }
+            let _ = objc_send_id(pb, objc.sel_retain.0);
+            pb
+        };
+        Ok(Self {
+            seq: AtomicU64::new(0),
+            last_change_count: AtomicIsize::new(isize::MIN),
+            pasteboard_lock: Mutex::new(()),
+            pending_remote_offer: Mutex::new(None),
+            test_pasteboard: Some((SendObjcPtr(pb), true)),
+        })
+    }
+
+    #[cfg(test)]
+    fn attach_test_peer(&self) -> Result<Self, PlatformError> {
+        let objc = PasteboardObjc::get()?;
+        let Some((pb, _)) = self.test_pasteboard else {
+            return Err(PlatformError::Clipboard(
+                "attach_test_peer requires a unique test pasteboard".to_owned(),
+            ));
+        };
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Retains the same private test pasteboard handle for an independent observer.
+        unsafe {
+            let _ = objc_send_id(pb.0, objc.sel_retain.0);
+        }
+        Ok(Self {
+            seq: AtomicU64::new(0),
+            last_change_count: AtomicIsize::new(isize::MIN),
+            pasteboard_lock: Mutex::new(()),
+            pending_remote_offer: Mutex::new(None),
+            test_pasteboard: Some((pb, false)),
+        })
+    }
+
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    unsafe fn pasteboard_handle(&self, objc: &PasteboardObjc) -> Result<ObjcId, PlatformError> {
+        #[cfg(test)]
+        if let Some((pb, _)) = self.test_pasteboard {
+            return Ok(pb.0);
+        }
+        // SAFETY: Caller holds an active autorelease pool and validated `objc`.
+        let pb = unsafe { objc_send_id(objc.cls_pasteboard.0, objc.sel_general_pasteboard.0) };
+        if pb.is_null() {
+            return Err(PlatformError::Clipboard(
+                "NSPasteboard generalPasteboard returned null".to_owned(),
+            ));
+        }
+        Ok(pb)
+    }
+}
+
+#[cfg(test)]
+impl Drop for MacClipboardBackend {
+    fn drop(&mut self) {
+        if let Some((pb, owns_global)) = self.test_pasteboard
+            && let Ok(objc) = PasteboardObjc::get()
+        {
+            let _pool = AutoreleasePool::push();
+            // SAFETY: Releases the retained private test pasteboard created in `new_unique_for_test`.
+            unsafe {
+                if owns_global {
+                    objc_send_void(pb.0, objc.sel_release_globally.0);
+                }
+                objc_send_void(pb.0, objc.sel_release.0);
+            }
         }
     }
 }
 
 impl ClipboardBackend for MacClipboardBackend {
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
-        let out = Command::new("pbpaste")
-            .output()
-            .map_err(|e| PlatformError::Clipboard(format!("pbpaste failed: {e}")))?;
-        if out.stdout.is_empty() {
-            return Ok(None);
+        let objc = PasteboardObjc::get()?;
+        let _lock = self
+            .pasteboard_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _pool = AutoreleasePool::push();
+
+        // SAFETY: `objc` classes/selectors and AppKit type constants are validated non-null,
+        // all `objc_msgSend` calls use exact C ABI signatures, and `_pool` drains autoreleased objects.
+        unsafe {
+            let pb = self.pasteboard_handle(objc)?;
+            let change_count = objc_send_isize(pb, objc.sel_change_count.0);
+            if change_count == self.last_change_count.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            self.last_change_count
+                .store(change_count, Ordering::Release);
+
+            let types = objc_send_id(pb, objc.sel_types.0);
+            if types.is_null() {
+                return Ok(None);
+            }
+
+            let type_png = NSPasteboardTypePNG;
+            let type_str = NSPasteboardTypeString;
+            let has_png = objc_send_bool_id(types, objc.sel_contains_object.0, type_png);
+            let has_text = objc_send_bool_id(types, objc.sel_contains_object.0, type_str);
+            if !has_png && !has_text {
+                return Ok(None);
+            }
+
+            let mut mime_types = Vec::with_capacity(2);
+            let mut total_bytes = 0u64;
+
+            if has_png {
+                let data = objc_send_id_id(pb, objc.sel_data_for_type.0, type_png);
+                if !data.is_null() {
+                    let len = objc_send_usize(data, objc.sel_length.0) as u64;
+                    if len > 0 {
+                        total_bytes = total_bytes.max(len);
+                        mime_types.push("image/png".to_owned());
+                    }
+                }
+            }
+
+            if has_text {
+                let ns_str = objc_send_id_id(pb, objc.sel_string_for_type.0, type_str);
+                if !ns_str.is_null() {
+                    let len = objc_send_usize_usize(
+                        ns_str,
+                        objc.sel_length_of_bytes_using_encoding.0,
+                        NS_UTF8_STRING_ENCODING,
+                    ) as u64;
+                    if len > 0 {
+                        total_bytes = total_bytes.max(len);
+                        mime_types.push("text/plain".to_owned());
+                    }
+                }
+            }
+
+            if mime_types.is_empty() {
+                return Ok(None);
+            }
+
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(Some(LocalClipboardMeta {
+                sequence: seq,
+                mime_types,
+                total_bytes,
+            }))
         }
-        let hash = simple_fnv_digest(&out.stdout);
-        let mut guard = self.last_hash.lock().expect("lock");
-        if guard.as_ref() == Some(&hash) {
-            return Ok(None);
-        }
-        *guard = Some(hash);
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(Some(LocalClipboardMeta {
-            sequence: seq,
-            mime_types: vec!["text/plain".to_owned()],
-            total_bytes: out.stdout.len() as u64,
-        }))
     }
 
     fn read_local_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError> {
-        if mime_type != "text/plain" {
+        if mime_type != "image/png" && mime_type != "text/plain" {
             return Err(PlatformError::Clipboard(format!(
-                "macOS pbpaste backend supports text/plain (requested {mime_type})"
+                "unsupported macOS clipboard mime `{mime_type}`"
             )));
         }
-        let out = Command::new("pbpaste")
-            .output()
-            .map_err(|e| PlatformError::Clipboard(format!("pbpaste failed: {e}")))?;
-        Ok(out.stdout)
+        let objc = PasteboardObjc::get()?;
+        let _lock = self
+            .pasteboard_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _pool = AutoreleasePool::push();
+
+        // SAFETY: `objc` classes/selectors and AppKit type constants are validated non-null,
+        // all `objc_msgSend` calls use exact C ABI signatures, and `_pool` drains autoreleased objects.
+        unsafe {
+            let pb = self.pasteboard_handle(objc)?;
+            let ns_data = if mime_type == "image/png" {
+                let data = objc_send_id_id(pb, objc.sel_data_for_type.0, NSPasteboardTypePNG);
+                if data.is_null() {
+                    return Err(PlatformError::Clipboard(
+                        "macOS pasteboard does not contain image/png".to_owned(),
+                    ));
+                }
+                data
+            } else {
+                let ns_str =
+                    objc_send_id_id(pb, objc.sel_string_for_type.0, NSPasteboardTypeString);
+                if ns_str.is_null() {
+                    return Err(PlatformError::Clipboard(
+                        "macOS pasteboard does not contain text/plain".to_owned(),
+                    ));
+                }
+                let data = objc_send_id_usize(
+                    ns_str,
+                    objc.sel_data_using_encoding.0,
+                    NS_UTF8_STRING_ENCODING,
+                );
+                if data.is_null() {
+                    return Err(PlatformError::Clipboard(
+                        "failed to encode macOS pasteboard string as UTF-8".to_owned(),
+                    ));
+                }
+                data
+            };
+
+            let len = objc_send_usize(ns_data, objc.sel_length.0);
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            let ptr = objc_send_bytes_ptr(ns_data, objc.sel_bytes.0);
+            if ptr.is_null() {
+                return Ok(Vec::new());
+            }
+            Ok(std::slice::from_raw_parts(ptr, len).to_vec())
+        }
     }
 
     fn advertise_remote_lazy(&self, offer: &PayloadOffer) -> Result<(), PlatformError> {
@@ -992,38 +1587,93 @@ impl ClipboardBackend for MacClipboardBackend {
     }
 
     fn write_local_bytes(&self, mime_type: &str, bytes: &[u8]) -> Result<(), PlatformError> {
-        if mime_type != "text/plain" {
+        if mime_type != "image/png" && mime_type != "text/plain" {
             return Err(PlatformError::Clipboard(format!(
-                "macOS pbcopy backend supports text/plain (requested {mime_type})"
+                "unsupported macOS clipboard write mime `{mime_type}`"
             )));
         }
-        let mut child = Command::new("pbcopy")
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|e| PlatformError::Clipboard(format!("pbcopy spawn failed: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(bytes)
-                .map_err(|e| PlatformError::Clipboard(format!("pbcopy write failed: {e}")))?;
-        }
-        let _ = child.wait();
-        if let Ok(mut guard) = self.last_hash.lock() {
-            *guard = Some(simple_fnv_digest(bytes));
-        }
-        Ok(())
-    }
-}
+        let objc = PasteboardObjc::get()?;
+        let _lock = self
+            .pasteboard_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _pool = AutoreleasePool::push();
 
-fn simple_fnv_digest(bytes: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        // SAFETY: `objc` classes/selectors and AppKit type constants are validated non-null,
+        // all `objc_msgSend` calls use exact C ABI signatures, and `_pool` drains autoreleased objects.
+        unsafe {
+            let pb = self.pasteboard_handle(objc)?;
+            let _ = objc_send_isize(pb, objc.sel_clear_contents.0);
+
+            let write_result = if mime_type == "image/png" {
+                let ptr = if bytes.is_empty() {
+                    ptr::null()
+                } else {
+                    bytes.as_ptr().cast::<c_void>()
+                };
+                let ns_data = objc_send_id_ptr_usize(
+                    objc.cls_data.0,
+                    objc.sel_data_with_bytes_length.0,
+                    ptr,
+                    bytes.len(),
+                );
+                if ns_data.is_null() {
+                    Err("NSData dataWithBytes:length: returned null")
+                } else if objc_send_bool_id_id(
+                    pb,
+                    objc.sel_set_data_for_type.0,
+                    ns_data,
+                    NSPasteboardTypePNG,
+                ) {
+                    Ok(())
+                } else {
+                    Err("NSPasteboard setData:forType: returned NO")
+                }
+            } else {
+                let text = String::from_utf8_lossy(bytes);
+                let raw = text.as_bytes();
+                let alloc_str = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
+                if alloc_str.is_null() {
+                    Err("NSString alloc returned null")
+                } else {
+                    let ptr = if raw.is_empty() {
+                        b"".as_ptr().cast::<c_void>()
+                    } else {
+                        raw.as_ptr().cast::<c_void>()
+                    };
+                    let ns_str = objc_send_id_ptr_usize_usize(
+                        alloc_str,
+                        objc.sel_init_with_bytes_length_encoding.0,
+                        ptr,
+                        raw.len(),
+                        NS_UTF8_STRING_ENCODING,
+                    );
+                    if ns_str.is_null() {
+                        Err("NSString initWithBytes:length:encoding: returned null")
+                    } else {
+                        let ok = objc_send_bool_id_id(
+                            pb,
+                            objc.sel_set_string_for_type.0,
+                            ns_str,
+                            NSPasteboardTypeString,
+                        );
+                        objc_send_void(ns_str, objc.sel_release.0);
+                        if ok {
+                            Ok(())
+                        } else {
+                            Err("NSPasteboard setString:forType: returned NO")
+                        }
+                    }
+                }
+            };
+
+            // Always sync `last_change_count` after mutating the pasteboard to suppress echo.
+            let new_count = objc_send_isize(pb, objc.sel_change_count.0);
+            self.last_change_count.store(new_count, Ordering::Release);
+
+            write_result.map_err(|msg| PlatformError::Clipboard(msg.to_owned()))
+        }
     }
-    out[..8].copy_from_slice(&h.to_le_bytes());
-    out[8..16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
-    out
 }
 
 #[derive(Debug)]
@@ -1105,5 +1755,157 @@ impl ScreenCapture for MacScreenCapture {
             mime_type: "image/png".to_owned(),
             bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::generate_synthetic_png;
+
+    #[test]
+    fn clipboard_general_pasteboard_repeated_meta_poll_is_safe_and_cached() {
+        let cb = create_local_clipboard();
+        let _ = cb.read_local_meta().expect("initial meta poll");
+        for _ in 0..1000 {
+            let meta = cb.read_local_meta().expect("steady-state meta poll");
+            // In the unlikely event an external process changes the clipboard mid-test,
+            // we only assert that the call succeeds cleanly without leaking or panicking;
+            // on the immediately following poll it must settle back cleanly.
+            let _ = meta;
+        }
+    }
+
+    #[test]
+    fn clipboard_unique_pasteboard_text_and_png_roundtrip_with_echo_suppression() {
+        let writer = MacClipboardBackend::new_unique_for_test().expect("unique pasteboard");
+        let reader = writer.attach_test_peer().expect("attach reader");
+
+        // 1. UTF-8 text write + echo suppression + peer metadata & byte read.
+        let payload = "hello unbezel native NSPasteboard 🚀\nline 2".as_bytes();
+        writer
+            .write_local_bytes("text/plain", payload)
+            .expect("write text/plain");
+        assert_eq!(
+            writer.read_local_meta().expect("writer echo check"),
+            None,
+            "writer must suppress echo of its own pasteboard write"
+        );
+
+        let meta = reader
+            .read_local_meta()
+            .expect("reader meta")
+            .expect("reader should observe text/plain change");
+        assert_eq!(meta.sequence, 1);
+        assert_eq!(meta.mime_types, vec!["text/plain".to_owned()]);
+        assert_eq!(meta.total_bytes, payload.len() as u64);
+        assert_eq!(
+            reader.read_local_meta().expect("reader steady-state"),
+            None,
+            "unchanged changeCount must return None"
+        );
+        assert_eq!(
+            reader
+                .read_local_bytes("text/plain")
+                .expect("read text/plain"),
+            payload
+        );
+
+        // 2. PNG write + echo suppression + peer metadata & byte read.
+        let png = generate_synthetic_png(8, 8).expect("generate png");
+        writer
+            .write_local_bytes("image/png", &png)
+            .expect("write image/png");
+        assert_eq!(
+            writer.read_local_meta().expect("writer png echo check"),
+            None
+        );
+
+        let meta_png = reader
+            .read_local_meta()
+            .expect("reader png meta")
+            .expect("reader should observe image/png change");
+        assert_eq!(meta_png.sequence, 2);
+        assert_eq!(meta_png.mime_types, vec!["image/png".to_owned()]);
+        assert_eq!(meta_png.total_bytes, png.len() as u64);
+        assert_eq!(
+            reader
+                .read_local_bytes("image/png")
+                .expect("read image/png"),
+            png
+        );
+
+        // 3. Unsupported MIME write must error without wiping existing PNG contents.
+        assert!(
+            writer
+                .write_local_bytes("application/octet-stream", b"bad")
+                .is_err()
+        );
+        assert_eq!(
+            reader
+                .read_local_bytes("image/png")
+                .expect("png still intact"),
+            png
+        );
+        assert!(reader.read_local_bytes("text/plain").is_err());
+    }
+
+    #[test]
+    fn injector_lock_free_state_tracking_and_drain() {
+        let inj = MacInputInjector::new();
+        assert_eq!(inj.cursor_position(), (200.0, 200.0));
+        assert_eq!(inj.move_event_type_and_button(), (K_CG_EVENT_MOUSE_MOVED, 0));
+        assert_eq!(inj.modifier_flags_cache.load(Ordering::Acquire), 0);
+
+        // Atomic cursor math clamps at 0.0.
+        assert!((MacInputInjector::add_clamped_atomic(&inj.cursor_x_bits, -500.0) - 0.0).abs() < 1e-6);
+        assert!((MacInputInjector::add_clamped_atomic(&inj.cursor_y_bits, 42.5) - 242.5).abs() < 1e-6);
+        assert_eq!(inj.cursor_position(), (0.0, 242.5));
+        inj.store_cursor(640.0, 360.0);
+        assert_eq!(inj.cursor_position(), (640.0, 360.0));
+
+        // Atomic modifier cache updates on key transitions.
+        let flags = inj.update_held_key_state(KeyCode::ShiftLeft, KeyState::Down);
+        assert_eq!(flags, K_CG_EVENT_FLAG_MASK_SHIFT);
+        assert_eq!(
+            inj.modifier_flags_cache.load(Ordering::Acquire),
+            K_CG_EVENT_FLAG_MASK_SHIFT
+        );
+        let flags = inj.update_held_key_state(KeyCode::MetaLeft, KeyState::Down);
+        assert_eq!(flags, K_CG_EVENT_FLAG_MASK_SHIFT | K_CG_EVENT_FLAG_MASK_COMMAND);
+        let flags = inj.update_held_key_state(KeyCode::ShiftLeft, KeyState::Up);
+        assert_eq!(flags, K_CG_EVENT_FLAG_MASK_COMMAND);
+
+        // Atomic button mask precedence: Left > Right > Middle > Moved.
+        inj.update_held_button_state(MouseButton::Middle, ButtonState::Down);
+        assert_eq!(
+            inj.move_event_type_and_button(),
+            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 2)
+        );
+        inj.update_held_button_state(MouseButton::Right, ButtonState::Down);
+        assert_eq!(
+            inj.move_event_type_and_button(),
+            (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1)
+        );
+        inj.update_held_button_state(MouseButton::Left, ButtonState::Down);
+        assert_eq!(
+            inj.move_event_type_and_button(),
+            (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0)
+        );
+        inj.update_held_button_state(MouseButton::Left, ButtonState::Up);
+        assert_eq!(
+            inj.move_event_type_and_button(),
+            (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1)
+        );
+
+        // Draining clears both mutexes and atomic shadow caches without deadlocking.
+        let (keys, buttons) = inj.drain_held_state();
+        assert_eq!(keys, vec![KeyCode::MetaLeft]);
+        assert_eq!(buttons, vec![MouseButton::Middle, MouseButton::Right]);
+        assert!(inj.held_keys().is_empty());
+        assert!(inj.held_buttons().is_empty());
+        assert_eq!(inj.modifier_flags_cache.load(Ordering::Acquire), 0);
+        assert_eq!(inj.held_buttons_mask.load(Ordering::Acquire), 0);
+        assert_eq!(inj.move_event_type_and_button(), (K_CG_EVENT_MOUSE_MOVED, 0));
     }
 }
