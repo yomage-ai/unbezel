@@ -99,10 +99,11 @@ impl RuntimeConfig {
     pub fn new(remote_side: Edge, inbox_dir: PathBuf) -> Self {
         // Live LAN/Wi-Fi sessions need headroom against brief wireless jitter while keeping
         // stuck-key failsafe fast (< 1.5s). Deterministic M0 unit tests still use EngineConfig::default() (300ms).
-        let engine_config = EngineConfig {
+        let mut engine_config = EngineConfig {
             heartbeat_timeout_ms: 1_500,
             ..EngineConfig::default()
         };
+        engine_config.resistance.dwell_ms = 0;
         Self {
             remote_side,
             alignment: default_alignment_for_edge(remote_side),

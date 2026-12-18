@@ -57,10 +57,13 @@ pub struct HubConfig {
 
 impl HubConfig {
     pub fn new(default_edge: Edge, inbox_dir: PathBuf) -> Self {
-        let engine_config = EngineConfig {
+        let mut engine_config = EngineConfig {
             heartbeat_timeout_ms: 1_500,
             ..EngineConfig::default()
         };
+        // Default live desktop crossing to seamless (0ms dwell), matching native multi-monitor feel
+        // while keeping reentry cooldown (180ms) and fullscreen edge lock active.
+        engine_config.resistance.dwell_ms = 0;
         Self {
             default_edge,
             inbox_dir,
@@ -98,6 +101,9 @@ pub enum HubCommand {
     },
     SetAllowAgent {
         allow: bool,
+    },
+    SetEdgeDwellMs {
+        dwell_ms: u64,
     },
     FocusDevice {
         target: DeviceId,
@@ -915,6 +921,10 @@ impl DeskHubRuntime {
             }
             HubCommand::SetAllowAgent { allow } => {
                 self.config.allow_agent = allow;
+            }
+            HubCommand::SetEdgeDwellMs { dwell_ms } => {
+                self.config.engine_config.resistance.dwell_ms = dwell_ms;
+                self.engine.set_edge_dwell_ms(dwell_ms);
             }
             HubCommand::FocusDevice { target } => {
                 self.dispatch_engine(EngineInput::FocusDevice { target, now_ms })

@@ -64,6 +64,11 @@ impl EdgeResistanceTracker {
         &self.config
     }
 
+    pub fn set_dwell_ms(&mut self, dwell_ms: u64) {
+        self.config.dwell_ms = dwell_ms;
+        self.pushing = None;
+    }
+
     pub fn reset_push(&mut self) {
         self.pushing = None;
     }

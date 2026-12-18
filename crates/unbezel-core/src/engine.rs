@@ -368,6 +368,12 @@ impl DeskEngine {
         effects
     }
 
+    /// Live-updates edge crossing dwell resistance (`0` = instant seamless crossing).
+    pub fn set_edge_dwell_ms(&mut self, dwell_ms: u64) {
+        self.config.resistance.dwell_ms = dwell_ms;
+        self.resistance.set_dwell_ms(dwell_ms);
+    }
+
     /// Updates local display geometry metadata if needed (e.g., device ID rename while idle).
     pub fn layout_devices(&self) -> Vec<PlacedDevice> {
         self.layout.devices().cloned().collect()
@@ -1016,16 +1022,112 @@ fn detect_edge_push(
     px_per_mm_y: f32,
 ) -> Option<(Edge, f32)> {
     const EDGE_BAND_PX: f32 = 1.0;
+    // Windows WH_MOUSE_LL clamps `pt` to the display boundary once the cursor hits an edge,
+    // causing continued slow outward pushes to report `dx == 0` (or `dy == 0`) while `WM_MOUSEMOVE`
+    // keeps firing. Treat active edge-pinned motion with negligible perpendicular movement as a
+    // gentle outward push instead of resetting the dwell timer.
+    const CLAMPED_ORTHO_TOLERANCE_PX: f32 = 2.0;
 
-    if x_px >= max_x - EDGE_BAND_PX && dx_px > 0.0 {
-        Some((Edge::Right, dx_px / px_per_mm_x))
-    } else if x_px <= EDGE_BAND_PX && dx_px < 0.0 {
-        Some((Edge::Left, (-dx_px) / px_per_mm_x))
-    } else if y_px >= max_y - EDGE_BAND_PX && dy_px > 0.0 {
-        Some((Edge::Bottom, dy_px / px_per_mm_y))
-    } else if y_px <= EDGE_BAND_PX && dy_px < 0.0 {
-        Some((Edge::Top, (-dy_px) / px_per_mm_y))
+    if x_px >= max_x - EDGE_BAND_PX && (dx_px > 0.0 || (dx_px == 0.0 && dy_px.abs() <= CLAMPED_ORTHO_TOLERANCE_PX)) {
+        let push_px = if dx_px > 0.0 { dx_px } else { 1.0 };
+        Some((Edge::Right, push_px / px_per_mm_x))
+    } else if x_px <= EDGE_BAND_PX && (dx_px < 0.0 || (dx_px == 0.0 && dy_px.abs() <= CLAMPED_ORTHO_TOLERANCE_PX)) {
+        let push_px = if dx_px < 0.0 { -dx_px } else { 1.0 };
+        Some((Edge::Left, push_px / px_per_mm_x))
+    } else if y_px >= max_y - EDGE_BAND_PX && (dy_px > 0.0 || (dy_px == 0.0 && dx_px.abs() <= CLAMPED_ORTHO_TOLERANCE_PX)) {
+        let push_px = if dy_px > 0.0 { dy_px } else { 1.0 };
+        Some((Edge::Bottom, push_px / px_per_mm_y))
+    } else if y_px <= EDGE_BAND_PX && (dy_px < 0.0 || (dy_px == 0.0 && dx_px.abs() <= CLAMPED_ORTHO_TOLERANCE_PX)) {
+        let push_px = if dy_px < 0.0 { -dy_px } else { 1.0 };
+        Some((Edge::Top, push_px / px_per_mm_y))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod clamped_edge_tests {
+    use unbezel_proto::{DeviceCapabilities, DeviceRole, DisplaySpec, Platform};
+
+    use super::*;
+
+    #[test]
+    fn slow_clamped_edge_push_and_zero_dwell_crossing_work() {
+        let win = DeviceInfo::new(
+            DeviceId::new("win"),
+            "Win",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(3440, 1440, 34.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let mac = DeviceInfo::new(
+            DeviceId::new("mac"),
+            "Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1728, 1117, 14.2, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(win, 0.0, 0.0)).unwrap();
+        layout
+            .place_relative(mac, &DeviceId::new("win"), Edge::Right, Alignment::End)
+            .unwrap();
+
+        // 1. With 80ms dwell, Windows-style clamped dx==0.0 packets still accumulate dwell and cross.
+        let mut cfg = EngineConfig::default();
+        cfg.resistance.dwell_ms = 80;
+        let mut engine = DeskEngine::new(DeviceId::new("win"), layout.clone(), cfg).unwrap();
+        engine.handle(EngineInput::PeerConnected {
+            device: DeviceId::new("mac"),
+            now_ms: 0,
+        });
+
+        engine.handle(EngineInput::LocalPointerMove {
+            x_px: 3439.0,
+            y_px: 1200.0,
+            dx_px: 1.0,
+            dy_px: 0.0,
+            now_ms: 100,
+        });
+        assert_eq!(engine.focus().active_device, DeviceId::new("win"));
+
+        // Clamped subsequent packet (dx == 0.0) at t=140ms must NOT reset dwell!
+        engine.handle(EngineInput::LocalPointerMove {
+            x_px: 3439.0,
+            y_px: 1200.0,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            now_ms: 140,
+        });
+        assert_eq!(engine.focus().active_device, DeviceId::new("win"));
+
+        // Clamped packet at t=185ms crosses cleanly!
+        engine.handle(EngineInput::LocalPointerMove {
+            x_px: 3439.0,
+            y_px: 1200.0,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            now_ms: 185,
+        });
+        assert_eq!(engine.focus().active_device, DeviceId::new("mac"));
+
+        // 2. With 0ms dwell (seamless mode), a slow 1px touch crosses immediately!
+        let mut seamless_cfg = EngineConfig::default();
+        seamless_cfg.resistance.dwell_ms = 0;
+        let mut seamless = DeskEngine::new(DeviceId::new("win"), layout, seamless_cfg).unwrap();
+        seamless.handle(EngineInput::PeerConnected {
+            device: DeviceId::new("mac"),
+            now_ms: 0,
+        });
+        seamless.handle(EngineInput::LocalPointerMove {
+            x_px: 3439.0,
+            y_px: 1200.0,
+            dx_px: 1.0,
+            dy_px: 0.0,
+            now_ms: 100,
+        });
+        assert_eq!(seamless.focus().active_device, DeviceId::new("mac"));
     }
 }

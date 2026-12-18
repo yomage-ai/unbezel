@@ -59,6 +59,7 @@ pub(crate) enum UiCommand {
         device_id: Option<String>,
         peer_side: Option<String>,
         allow_agent: Option<bool>,
+        edge_dwell_ms: Option<u64>,
         target_device_id: Option<String>,
     },
     UpdateDevicePosition {
@@ -168,6 +169,7 @@ struct BackendState {
     fingerprint: String,
     peer_side: Edge,
     allow_agent: bool,
+    edge_dwell_ms: u64,
     inbox_dir: PathBuf,
     ctl_port: u16,
     daemon_state: Arc<DaemonControlState>,
@@ -253,6 +255,7 @@ async fn run_backend(
             Edge::Right
         },
         allow_agent: true,
+        edge_dwell_ms: 0,
         inbox_dir,
         ctl_port,
         daemon_state,
@@ -326,6 +329,7 @@ impl BackendState {
                     *self.daemon_state.services.write().await = Some(services.clone());
                     let mut cfg = HubConfig::new(self.peer_side, self.inbox_dir.clone());
                     cfg.allow_agent = self.allow_agent;
+                    cfg.engine_config.resistance.dwell_ms = self.edge_dwell_ms;
                     match DeskHubRuntime::spawn(self.local_device.clone(), services, rx, cfg) {
                         Ok(mut handle) => {
                             let client = handle.client();
@@ -423,6 +427,7 @@ impl BackendState {
                 "lan_ip": lan_ip,
                 "peer_side": format!("{:?}", self.peer_side).to_ascii_lowercase(),
                 "allow_agent": self.allow_agent,
+                "edge_dwell_ms": self.edge_dwell_ms,
                 "ctl_port": self.ctl_port,
                 "control_file": default_control_path().display().to_string(),
                 "inbox_dir": self.inbox_dir.display().to_string(),
@@ -537,6 +542,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             device_id,
             peer_side,
             allow_agent,
+            edge_dwell_ms,
             target_device_id,
         } => {
             if let Some(id) = device_id
@@ -579,6 +585,18 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 if let Some(ref hub) = st.hub_client {
                     let _ = hub.send(HubCommand::SetAllowAgent { allow });
                 }
+            }
+            if let Some(dwell_ms) = edge_dwell_ms {
+                st.edge_dwell_ms = dwell_ms;
+                if let Some(ref hub) = st.hub_client {
+                    let _ = hub.send(HubCommand::SetEdgeDwellMs { dwell_ms });
+                }
+                let label = if dwell_ms == 0 {
+                    "丝滑直跨（0ms 阻力）".to_owned()
+                } else {
+                    format!("轻度防误触阻尼（{dwell_ms}ms）")
+                };
+                st.push_log("info", &format!("边界跨屏手感已切换为：{label}"));
             }
             st.push_state();
         }
