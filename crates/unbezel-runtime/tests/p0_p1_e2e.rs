@@ -167,13 +167,18 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
+    let shell_cmd = if cfg!(windows) {
+        "Write-Output build-ok; [Console]::Error.WriteLine('warn-line')"
+    } else {
+        "echo build-ok && echo warn-line >&2"
+    };
     let ok_cmd = mac_hub
         .client()
         .exec_remote_command(
             DeviceId::new("win-worker"),
             RemoteCommandRequest {
                 request_id: 0,
-                command: "echo build-ok && echo warn-line >&2".to_owned(),
+                command: shell_cmd.to_owned(),
                 args: Vec::new(),
                 cwd: Some(win_allowed.display().to_string()),
                 timeout_ms: 5_000,

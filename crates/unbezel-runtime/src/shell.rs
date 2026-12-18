@@ -924,9 +924,14 @@ mod tests {
     #[tokio::test]
     async fn local_command_separates_stdout_stderr_and_exit_code() {
         let (_tx, rx) = watch::channel(false);
+        let command = if cfg!(windows) {
+            "Write-Output hello-out; [Console]::Error.WriteLine('hello-err'); exit 3"
+        } else {
+            "echo hello-out && echo hello-err >&2 && exit 3"
+        };
         let req = RemoteCommandRequest {
             request_id: 7,
-            command: "echo hello-out && echo hello-err >&2 && exit 3".to_owned(),
+            command: command.to_owned(),
             args: Vec::new(),
             cwd: None,
             timeout_ms: 5_000,
