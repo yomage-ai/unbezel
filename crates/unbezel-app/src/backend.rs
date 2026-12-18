@@ -1345,6 +1345,14 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 if saved {
                     st.push_toast("ok", "已记住信任设备", &format!("{device_id}（{clean_fp}）"), None);
                 }
+                while let Some(pos) = st
+                    .pending_inbound
+                    .iter()
+                    .position(|p| p.fingerprint.eq_ignore_ascii_case(&clean_fp))
+                {
+                    let pending = st.pending_inbound.remove(pos);
+                    st.activate_peer_session(pending.session);
+                }
                 st.push_state();
             }
         }
