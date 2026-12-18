@@ -27,7 +27,7 @@ use unbezel_proto::{
     KeyState, OverwritePolicy, PayloadId, PayloadOffer, PermissionPolicy, RemoteCommandRequest,
     RemoteCommandResult, ScreenCaptureRequest, ShelfItem,
 };
-use unbezel_transport::{PeerSession, ReceivedBulkPayload, TransportError};
+use unbezel_transport::{PeerSession, ReceivedBulkPayload};
 
 use crate::{
     agent_exec::execute_agent_action,
@@ -1957,18 +1957,45 @@ fn spawn_bulk_receiver(
     notify_tx: mpsc::UnboundedSender<RuntimeNotification>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        const MAX_CONCURRENT_BULK_STREAMS: usize = 8;
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BULK_STREAMS));
+        let mut in_flight = tokio::task::JoinSet::new();
         loop {
-            match session.accept_typed_bulk(&inbox_dir).await {
-                Ok(payload) => {
-                    if tx.send(payload).is_err() {
+            while in_flight.try_join_next().is_some() {}
+            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                break;
+            };
+            match session.accept_bulk_stream_handle().await {
+                Ok(stream) => {
+                    let dir = inbox_dir.clone();
+                    let payload_tx = tx.clone();
+                    let warn_tx = notify_tx.clone();
+                    in_flight.spawn(async move {
+                        let _permit = permit;
+                        match stream.receive(&dir).await {
+                            Ok(payload) => {
+                                let _ = payload_tx.send(payload);
+                            }
+                            Err(e) if e.is_connection_closed() => {}
+                            Err(e) => {
+                                let _ = warn_tx.send(RuntimeNotification::Warning(format!(
+                                    "bulk receive failed: {e}"
+                                )));
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.is_connection_closed() => break,
+                Err(e) => {
+                    drop(permit);
+                    if notify_tx
+                        .send(RuntimeNotification::Warning(format!(
+                            "bulk receive failed: {e}"
+                        )))
+                        .is_err()
+                    {
                         break;
                     }
-                }
-                Err(TransportError::Connection(_) | TransportError::Disconnected) => break,
-                Err(e) => {
-                    let _ = notify_tx.send(RuntimeNotification::Warning(format!(
-                        "bulk receive failed: {e}"
-                    )));
                 }
             }
         }

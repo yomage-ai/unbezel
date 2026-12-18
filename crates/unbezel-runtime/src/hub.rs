@@ -31,7 +31,7 @@ use unbezel_proto::{
     FocusState, KeyCode, KeyState, OverwritePolicy, PayloadId, PayloadOffer, PermissionPolicy,
     RemoteCommandRequest, RemoteCommandResult, ScreenCaptureRequest, ShelfItem,
 };
-use unbezel_transport::{PeerSession, ReceivedBulkPayload, TransportError};
+use unbezel_transport::{PeerSession, ReceivedBulkPayload};
 
 use crate::{
     agent_exec::execute_agent_action,
@@ -2630,23 +2630,56 @@ fn spawn_peer_readers(
         }
     });
 
-    let bulk_task = tokio::spawn(async move {
+    let bulk_task = spawn_peer_bulk_reader(peer_id, conn_gen, session, inbox_dir, wire_tx);
+
+    [dg_task, ctrl_task, bulk_task]
+}
+
+fn spawn_peer_bulk_reader(
+    peer_id: DeviceId,
+    conn_gen: u64,
+    session: PeerSession,
+    inbox_dir: PathBuf,
+    wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        const MAX_CONCURRENT_BULK_STREAMS: usize = 8;
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BULK_STREAMS));
+        let mut in_flight = tokio::task::JoinSet::new();
         loop {
-            match session.accept_typed_bulk(&inbox_dir).await {
-                Ok(payload) => {
-                    if wire_tx
-                        .send(PeerWireEvent::Bulk {
-                            peer_id: peer_id.clone(),
-                            conn_gen,
-                            payload,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
+            while in_flight.try_join_next().is_some() {}
+            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                break;
+            };
+            match session.accept_bulk_stream_handle().await {
+                Ok(stream) => {
+                    let dir = inbox_dir.clone();
+                    let tx = wire_tx.clone();
+                    let pid = peer_id.clone();
+                    in_flight.spawn(async move {
+                        let _permit = permit;
+                        match stream.receive(&dir).await {
+                            Ok(payload) => {
+                                let _ = tx.send(PeerWireEvent::Bulk {
+                                    peer_id: pid,
+                                    conn_gen,
+                                    payload,
+                                });
+                            }
+                            Err(e) if e.is_connection_closed() => {}
+                            Err(e) => {
+                                let _ = tx.send(PeerWireEvent::BulkError {
+                                    peer_id: pid,
+                                    conn_gen,
+                                    error: e.to_string(),
+                                });
+                            }
+                        }
+                    });
                 }
-                Err(TransportError::Connection(_) | TransportError::Disconnected) => break,
+                Err(e) if e.is_connection_closed() => break,
                 Err(e) => {
+                    drop(permit);
                     if wire_tx
                         .send(PeerWireEvent::BulkError {
                             peer_id: peer_id.clone(),
@@ -2660,9 +2693,7 @@ fn spawn_peer_readers(
                 }
             }
         }
-    });
-
-    [dg_task, ctrl_task, bulk_task]
+    })
 }
 
 #[cfg(test)]

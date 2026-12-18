@@ -73,7 +73,7 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
         display,
         DeviceCapabilities::desktop_full(),
     );
-    let identity = NodeIdentity::load_or_create(&default_identity_path(), &id)
+    let identity = NodeIdentity::load_or_generate(&default_identity_path(), &id)
         .or_else(|_| NodeIdentity::generate(&id))
         .map_err(|e| e.to_string())?;
     let fp = identity.fingerprint();

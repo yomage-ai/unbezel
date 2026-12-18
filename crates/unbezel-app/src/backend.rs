@@ -446,7 +446,7 @@ async fn run_backend(
         display,
         DeviceCapabilities::desktop_full(),
     );
-    let identity = NodeIdentity::load_or_create(&default_identity_path(), &default_id)
+    let identity = NodeIdentity::load_or_generate(&default_identity_path(), &default_id)
         .or_else(|_| NodeIdentity::generate(&default_id))
         .expect("load or generate node identity");
     let fingerprint = identity.fingerprint().to_string();
