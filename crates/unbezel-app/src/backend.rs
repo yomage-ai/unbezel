@@ -2555,10 +2555,11 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             let peer_id = peer_info.id.as_str().to_owned();
             // Respect explicit user DisconnectPeer / RevokeTrustedPeer that occurred while reconnect was in flight.
             if is_reconnect {
-                let target_key = reconnect_device_id.as_deref().unwrap_or(peer_id.as_str());
-                if !st.reconnect_targets.contains_key(target_key)
-                    && !st.reconnect_targets.contains_key(&peer_id)
-                {
+                let still_wanted = match reconnect_device_id.as_deref() {
+                    Some(dev_id) => st.reconnect_targets.contains_key(dev_id),
+                    None => st.reconnect_targets.contains_key(&peer_id),
+                };
+                if !still_wanted {
                     session.close("auto-reconnect cancelled by user");
                     return;
                 }
@@ -2570,13 +2571,32 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 && !expected.trim().eq_ignore_ascii_case(&actual_fp)
             {
                 session.close("fingerprint mismatch");
-                st.reconnect_targets.remove(&peer_id);
+                if is_reconnect {
+                    if let Some(ref dev_id) = reconnect_device_id {
+                        if peer_id == *dev_id {
+                            // Same device ID presented a different cryptographic identity: stop auto-reconnect.
+                            st.reconnect_targets.remove(dev_id);
+                        } else if let Some(entry) = st.reconnect_targets.get_mut(dev_id) {
+                            // Different device at the old IP (e.g. DHCP reassignment): clear in_flight and
+                            // back off so mDNS/UDP rediscovery can recover the real peer's new address.
+                            entry.in_flight = false;
+                            entry.next_retry_at =
+                                tokio::time::Instant::now() + entry.next_backoff();
+                        }
+                    } else {
+                        st.reconnect_targets.remove(&peer_id);
+                    }
+                } else {
+                    st.reconnect_targets.remove(&peer_id);
+                }
                 let err = format!(
                     "配对码校验失败：远端实际为 {actual_fp}，与预期 {} 不一致，已自动断开",
                     expected.trim()
                 );
                 st.push_log("error", &err);
-                st.push_toast("error", "设备身份校验失败", &err, None);
+                if !is_reconnect {
+                    st.push_toast("error", "设备身份校验失败", &err, None);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(Err(err));
                 }
@@ -2593,6 +2613,13 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     .retain(|f| !f.eq_ignore_ascii_case(&actual_fp));
                 st.trust_store.trust_code(&actual_fp);
                 let _ = st.persist_config();
+            }
+
+            // Migrate key cleanly if the verified peer reconnected under a renamed device_id.
+            if let Some(ref old_id) = reconnect_device_id
+                && old_id != &peer_id
+            {
+                st.reconnect_targets.remove(old_id);
             }
 
             // Register/refresh supervised auto-reconnect target pinned to verified fingerprint.
