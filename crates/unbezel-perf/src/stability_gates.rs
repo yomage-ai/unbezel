@@ -213,10 +213,18 @@ fn format_concurrent_screenshot_outcome<E: std::fmt::Display>(
     file_landed: bool,
 ) -> (u64, String) {
     match shot_res {
-        Ok(Ok(cap)) if !cap.bytes.is_empty() => (
+        Ok(Ok(cap)) if !cap.bytes.is_empty() && file_send_ok && file_landed => (
             shot_elapsed.as_millis() as u64,
             format!(
                 "shot={:.1}ms ({} B) during 32MiB file (overlapped={overlapped}, file_ms={file_ms}, send_ok={file_send_ok}, landed={file_landed})",
+                shot_elapsed.as_secs_f64() * 1000.0,
+                cap.bytes.len()
+            ),
+        ),
+        Ok(Ok(cap)) if !cap.bytes.is_empty() => (
+            5_000,
+            format!(
+                "32MiB concurrent bulk file failed to complete (send_ok={file_send_ok}, landed={file_landed}, overlapped={overlapped}, file_ms={file_ms}, shot={:.1}ms/{} B)",
                 shot_elapsed.as_secs_f64() * 1000.0,
                 cap.bytes.len()
             ),
