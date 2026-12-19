@@ -56,7 +56,9 @@ def main() -> None:
             raise SystemExit(f"artifact file not found: {path}")
         filename = path.name
         lower_name = filename.lower()
-        if lower_name.endswith(".zip"):
+        if lower_name.endswith(".dmg"):
+            archive = "dmg"
+        elif lower_name.endswith(".zip"):
             archive = "zip"
         elif lower_name.endswith(".apk"):
             archive = "apk"

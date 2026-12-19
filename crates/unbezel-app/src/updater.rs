@@ -398,6 +398,7 @@ where
     let archive_ext = match archive_kind {
         ArchiveKind::TarGz => "tar.gz",
         ArchiveKind::Zip => "zip",
+        ArchiveKind::Dmg => "dmg",
     };
     let archive_path = version_dir.join(format!("unbezel-{}.{archive_ext}", release.version));
 
@@ -463,6 +464,7 @@ where
     tokio::task::spawn_blocking(move || match archive_kind {
         ArchiveKind::TarGz => extract_tar_gz(&archive_for_extract, &extract_for_blocking),
         ArchiveKind::Zip => extract_zip(&archive_for_extract, &extract_for_blocking),
+        ArchiveKind::Dmg => extract_dmg(&archive_for_extract, &extract_for_blocking),
     })
     .await
     .map_err(|e| format!("解压任务异常退出: {e}"))??;
@@ -545,11 +547,15 @@ fn hex_lower(bytes: &[u8]) -> String {
 enum ArchiveKind {
     TarGz,
     Zip,
+    Dmg,
 }
 
 fn infer_archive_kind(artifact: &PlatformArtifact) -> ArchiveKind {
     if let Some(ref explicit) = artifact.archive {
         let lower = explicit.trim().to_ascii_lowercase();
+        if lower == "dmg" {
+            return ArchiveKind::Dmg;
+        }
         if lower == "zip" {
             return ArchiveKind::Zip;
         }
@@ -557,14 +563,15 @@ fn infer_archive_kind(artifact: &PlatformArtifact) -> ArchiveKind {
             return ArchiveKind::TarGz;
         }
     }
-    if Path::new(&artifact.url)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-    {
-        ArchiveKind::Zip
-    } else {
-        ArchiveKind::TarGz
+    if let Some(ext) = Path::new(&artifact.url).extension().and_then(|s| s.to_str()) {
+        if ext.eq_ignore_ascii_case("dmg") {
+            return ArchiveKind::Dmg;
+        }
+        if ext.eq_ignore_ascii_case("zip") {
+            return ArchiveKind::Zip;
+        }
     }
+    ArchiveKind::TarGz
 }
 
 fn is_safe_relative_path(path: &Path) -> bool {
@@ -652,6 +659,73 @@ pub(crate) fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// Mounts a macOS `.dmg` disk image read-only with `hdiutil`, copies out the `.app` bundle
+/// via `ditto` (preserving code signatures, symlinks, and notarization tickets), and detaches.
+pub(crate) fn extract_dmg(dmg_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dmg_path, dest_dir);
+        Err("仅 macOS 支持挂载 .dmg 更新镜像".to_owned())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mount_point = dest_dir.join(".dmg-mount");
+        let _ = fs::remove_dir_all(&mount_point);
+        fs::create_dir_all(&mount_point).map_err(|e| format!("创建 DMG 挂载点失败: {e}"))?;
+
+        let attach_out = Command::new("hdiutil")
+            .arg("attach")
+            .arg(dmg_path)
+            .args([
+                "-nobrowse",
+                "-readonly",
+                "-noverify",
+                "-noautoopen",
+                "-mountpoint",
+            ])
+            .arg(&mount_point)
+            .output()
+            .map_err(|e| format!("调用 hdiutil 挂载 DMG 失败: {e}"))?;
+
+        if !attach_out.status.success() {
+            let _ = fs::remove_dir_all(&mount_point);
+            let stderr = String::from_utf8_lossy(&attach_out.stderr);
+            return Err(format!("挂载 DMG 更新镜像失败: {}", stderr.trim()));
+        }
+
+        let copy_res = (|| -> Result<(), String> {
+            let app_in_dmg = find_mac_app_bundle(&mount_point, 2)
+                .ok_or_else(|| "DMG 镜像中未找到 Unbezel.app 应用包".to_owned())?;
+            let app_name = app_in_dmg
+                .file_name()
+                .ok_or_else(|| "无法解析 DMG 中 .app 名称".to_owned())?;
+            let out_app = dest_dir.join(app_name);
+            let _ = fs::remove_dir_all(&out_app);
+
+            // Use `ditto` on macOS so symlinks, xattrs, and notarization tickets stay intact.
+            let ditto_out = Command::new("ditto")
+                .arg(&app_in_dmg)
+                .arg(&out_app)
+                .output()
+                .map_err(|e| format!("调用 ditto 复制应用包失败: {e}"))?;
+            if !ditto_out.status.success() {
+                let stderr = String::from_utf8_lossy(&ditto_out.stderr);
+                return Err(format!("从 DMG 复制 Unbezel.app 失败: {}", stderr.trim()));
+            }
+            Ok(())
+        })();
+
+        let _ = Command::new("hdiutil")
+            .arg("detach")
+            .arg(&mount_point)
+            .arg("-force")
+            .output();
+        let _ = fs::remove_dir_all(&mount_point);
+
+        copy_res
+    }
 }
 
 /// Detects whether the current executable lives inside a macOS `.app` bundle or as a standalone binary.
@@ -1557,6 +1631,43 @@ mod tests {
         }
         let content = fs::read_to_string(&marker).expect("marker written by relaunched new binary");
         assert!(content.contains("--cleanup-old"), "unexpected marker: {content}");
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_dmg_extraction_mounts_copies_app_and_detaches_cleanly() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "unbezel-macos-dmg-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_root);
+        let stage = temp_root.join("stage");
+        let app = stage.join("Unbezel.app/Contents/MacOS");
+        fs::create_dir_all(&app).expect("create fake app");
+        fs::write(app.join("Unbezel"), b"fake-macho").expect("write fake bin");
+
+        let dmg_path = temp_root.join("test.dmg");
+        let create = Command::new("hdiutil")
+            .args(["create", "-volname", "UnbezelTest", "-srcfolder"])
+            .arg(&stage)
+            .args(["-ov", "-format", "UDZO"])
+            .arg(&dmg_path)
+            .output()
+            .expect("run hdiutil create");
+        assert!(
+            create.status.success(),
+            "hdiutil create failed: {}",
+            String::from_utf8_lossy(&create.stderr)
+        );
+
+        let extract_dir = temp_root.join("out");
+        fs::create_dir_all(&extract_dir).expect("create out");
+        extract_dmg(&dmg_path, &extract_dir).expect("extract dmg");
+
+        assert!(extract_dir.join("Unbezel.app/Contents/MacOS/Unbezel").is_file());
+        assert!(!extract_dir.join(".dmg-mount").exists());
 
         let _ = fs::remove_dir_all(&temp_root);
     }
