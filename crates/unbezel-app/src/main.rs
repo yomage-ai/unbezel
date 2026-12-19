@@ -1361,7 +1361,9 @@ impl UnbezelApp {
                                 .text_color(brand_ink(&theme));
                             ui.text(format!("收到共享圈邀请：「{}」", inv.circle_name))
                                 .text_sm()
-                                .font_bold();
+                                .font_bold()
+                                .truncate()
+                                .tooltip(&inv.circle_name);
                             ui.badge(circle_preset_label(inv.preset)).primary();
                         });
                         ui.text(format!(
@@ -1872,30 +1874,22 @@ impl UnbezelApp {
                 .justify_between()
                 .children(|ui| {
                     ui.column().gap(2).w(Sizing::FILL).children(|ui| {
-                        ui.row().gap(6).items_center().children(|ui| {
-                            ui.text(&peer.id).font_semibold().truncate();
-                            ui.badge(platform_label(&peer.platform));
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            discovered_device_label(ui, peer);
                             if version_incompatible {
                                 if peer_proto < local_proto {
                                     ui.badge("对方版本过旧").danger();
                                 } else {
                                     ui.badge("需升级本机").danger();
                                 }
-                            } else {
-                                if peer.device_mode == DeviceMode::Shared {
-                                    ui.badge("共享设备").warning();
-                                } else if !peer.owner_label.trim().is_empty() {
-                                    ui.badge(&peer.owner_label);
-                                }
-                                if let Some(prof) = self
-                                    .snap
-                                    .peer_profiles
-                                    .get(&peer.fingerprint.to_ascii_uppercase())
-                                {
-                                    ui.badge(relation_label(prof.relation)).success();
-                                } else if is_trusted {
-                                    ui.badge("已配对").success();
-                                }
+                            } else if let Some(prof) = self
+                                .snap
+                                .peer_profiles
+                                .get(&peer.fingerprint.to_ascii_uppercase())
+                            {
+                                ui.badge(relation_label(prof.relation)).success();
+                            } else if is_trusted {
+                                ui.badge("已配对").success();
                             }
                         });
                         if version_incompatible {
@@ -1924,11 +1918,8 @@ impl UnbezelApp {
                         let circles = self.snap.circles.clone();
                         ui.row().gap(6).items_center().children(|ui| {
                             if !circles.is_empty() {
-                                let pending_any = self
-                                    .snap
-                                    .pending_outbound_circle_invites
-                                    .iter()
-                                    .any(|inv| {
+                                let pending_any =
+                                    self.snap.pending_outbound_circle_invites.iter().any(|inv| {
                                         inv.target_device_id == peer.id
                                             || (!peer.fingerprint.is_empty()
                                                 && inv
@@ -1937,13 +1928,20 @@ impl UnbezelApp {
                                     });
                                 if circles.len() == 1 {
                                     let only = &circles[0];
-                                    let btn_label = if pending_any { "等待确认…" } else { "邀入圈" };
+                                    let btn_label = if pending_any {
+                                        "等待确认…"
+                                    } else {
+                                        "邀入圈"
+                                    };
                                     if ui
                                         .button(btn_label)
                                         .ghost()
                                         .small()
                                         .disabled(pending_any)
-                                        .tooltip(format!("直接邀请「{}」加入共享圈「{}」", peer.id, only.name))
+                                        .tooltip(format!(
+                                            "直接邀请「{}」加入共享圈「{}」",
+                                            peer.id, only.name
+                                        ))
                                         .clicked()
                                     {
                                         self.send(UiCommand::InvitePeerToCircle {
@@ -1956,7 +1954,11 @@ impl UnbezelApp {
                                     }
                                 } else {
                                     let inv_trigger = ui
-                                        .button(if pending_any { "等待确认…" } else { "邀入圈" })
+                                        .button(if pending_any {
+                                            "等待确认…"
+                                        } else {
+                                            "邀入圈"
+                                        })
                                         .ghost()
                                         .small()
                                         .tooltip("直接向该设备发送共享圈邀请")
@@ -3715,7 +3717,7 @@ impl UnbezelApp {
         ui.dialog(DIALOG_ADD_DEVICE)
             .title("添加设备")
             .children(|ui| {
-                ui.column().w(440).gap(12).children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
                     // Section 1: Local direct LAN address & pairing code
                     ui.text("本机局域网直连信息").font_semibold();
                     ui.text("同一局域网设备通常会自动出现在「附近设备」中；若跨网段或未自动发现，可在另一台设备输入下方地址直连。")
@@ -3731,7 +3733,7 @@ impl UnbezelApp {
                                 .items_center()
                                 .justify_between()
                                 .children(|ui| {
-                                    ui.text(addr).text_sm().mono().truncate();
+                                    ui.text(addr).w_fill().text_sm().mono().truncate().tooltip(addr);
                                     if ui.button("复制地址").outline().small().clicked() {
                                         ui.copy_text(addr);
                                         ui.toast("已复制本机直连地址").success();
@@ -3745,7 +3747,12 @@ impl UnbezelApp {
                                 .items_center()
                                 .justify_between()
                                 .children(|ui| {
-                                    ui.text(format!("配对码 {fp}")).text_sm().mono();
+                                    ui.text(format!("配对码 {fp}"))
+                                        .w_fill()
+                                        .text_sm()
+                                        .mono()
+                                        .truncate()
+                                        .tooltip(&fp);
                                     if ui
                                         .button("复制配对码")
                                         .ghost()
@@ -3900,7 +3907,7 @@ impl UnbezelApp {
             .title("核对设备配对码")
             .children(|ui| {
                 if let Some(ref mut pair) = self.pending_pair {
-                    ui.column().w(400).gap(12).children(|ui| {
+                    ui.column().w_fill().gap(12).children(|ui| {
                         ui.text(format!(
                             "即将连接 {}（{} · {}），请确认对方左下角显示的配对码一致：",
                             pair.peer_id, pair.platform, pair.addr
@@ -3915,6 +3922,8 @@ impl UnbezelApp {
                             .justify_center()
                             .children(|ui| {
                                 ui.text(&pair.fingerprint)
+                                    .w_fill()
+                                    .text_align(cpui::Align::Center)
                                     .text_size(18)
                                     .font_bold()
                                     .mono()
@@ -3964,7 +3973,7 @@ impl UnbezelApp {
         ui.dialog(DIALOG_CREATE_CIRCLE)
             .title(dialog_title)
             .children(|ui| {
-                ui.column().w(480).gap(12).children(|ui| match step {
+                ui.column().w_fill().gap(12).children(|ui| match step {
                     CircleDialogStep::Create => {
                         ui.text("选择共享场景，圈内成员可共用共享茶几传文件与文字，各自剪贴板默认完全隔离。")
                             .text_sm()
@@ -4035,8 +4044,8 @@ impl UnbezelApp {
                             .cloned();
 
                         if let Some(c) = circle {
-                            ui.row().gap(8).items_center().children(|ui| {
-                                ui.text(&c.name).font_bold();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text(&c.name).font_bold().truncate().tooltip(&c.name);
                                 ui.badge(circle_preset_label(c.preset)).primary();
                             });
                             ui.text("直接选择下方局域网设备发送邀请，对方点击顶部横幅确认后即可共享茶几。")
@@ -4086,9 +4095,7 @@ impl UnbezelApp {
                                         }
                                     });
                             } else {
-                                let total_rows = connected.len() + nearby.len();
-                                let list_h = ((total_rows as f32) * 58.0).clamp(72.0, 270.0);
-                                ui.scroll().w_fill().h(list_h).children(|ui| {
+                                ui.scroll().w_fill().max_h(270).children(|ui| {
                                     ui.column().w_fill().gap(8).children(|ui| {
                                         for peer in &connected {
                                             let dev_id = peer.device.id.as_str();
@@ -4135,12 +4142,14 @@ impl UnbezelApp {
                                                             .w(Sizing::FILL)
                                                             .children(|ui| {
                                                                 ui.row()
+                                                                    .w_fill()
                                                                     .gap(6)
                                                                     .items_center()
                                                                     .children(|ui| {
                                                                         ui.text(dev_id)
                                                                             .font_semibold()
-                                                                            .truncate();
+                                                                            .truncate()
+                                                                            .tooltip(dev_id);
                                                                         ui.badge("已连接").success();
                                                                         ui.badge(relation_label(
                                                                             relation,
@@ -4230,29 +4239,11 @@ impl UnbezelApp {
                                                             .w(Sizing::FILL)
                                                             .children(|ui| {
                                                                 ui.row()
+                                                                    .w_fill()
                                                                     .gap(6)
                                                                     .items_center()
                                                                     .children(|ui| {
-                                                                        ui.text(&peer.id)
-                                                                            .font_semibold()
-                                                                            .truncate();
-                                                                        ui.badge(platform_label(
-                                                                            &peer.platform,
-                                                                        ));
-                                                                        if peer.device_mode
-                                                                            == DeviceMode::Shared
-                                                                        {
-                                                                            ui.badge("共享设备")
-                                                                                .warning();
-                                                                        } else if !peer
-                                                                            .owner_label
-                                                                            .trim()
-                                                                            .is_empty()
-                                                                        {
-                                                                            ui.badge(
-                                                                                &peer.owner_label,
-                                                                            );
-                                                                        }
+                                                                        discovered_device_label(ui, peer);
                                                                     });
                                                                 ui.text(if peer
                                                                     .fingerprint
@@ -4349,35 +4340,45 @@ impl UnbezelApp {
         let latest_ver = self.snap.latest_available_version();
         let upgradable = self.snap.upgradable_device_count();
         let busy = self.snap.any_update_busy();
+        let installing = self.snap.any_update_installing();
+        let local_only = upgradable == 1 && self.snap.local_update.available_version.is_some();
         let notes = self
             .snap
             .local_update
             .release_notes
-            .clone()
+            .as_deref()
             .or_else(|| {
                 self.snap
                     .peer_updates
                     .values()
-                    .find_map(|u| u.release_notes.clone())
+                    .find_map(|u| u.release_notes.as_deref())
             })
-            .unwrap_or_default();
-        let dialog_title = if let Some(ref ver) = latest_ver {
-            format!("版本更新 · v{ver}")
-        } else {
-            format!("应用更新与多设备同步（当前 v{}）", self.snap.app_version)
-        };
+            .unwrap_or_default()
+            .trim();
+        let dialog_title = latest_ver
+            .as_deref()
+            .filter(|v| v.len() <= 28)
+            .map_or_else(|| "版本更新".to_owned(), |ver| format!("版本更新 · v{ver}"));
+        let has_peers = self
+            .snap
+            .connected_peers
+            .iter()
+            .any(|peer| self.snap.is_peer_personal(peer.device.id.as_str()));
 
         ui.dialog(DIALOG_UPDATE)
             .title(&dialog_title)
             .children(|ui| {
-                ui.column().w(520).gap(12).children(|ui| {
-                    ui.text(
-                        "可一键升级「我的设备」中全部在线机器；各设备会独立校验下载，重启后自动重连。",
-                    )
-                    .text_sm()
-                    .muted();
+                ui.column().w_fill().gap(12).children(|ui| {
+                    if upgradable > 0 || installing {
+                        let hint = if has_peers {
+                            "在线的个人设备会分别下载并校验更新，重启后自动重连。"
+                        } else {
+                            "更新完成后 Unbezel 将自动重启，并重新连接设备。"
+                        };
+                        ui.text(hint).w_fill().text_sm().muted();
+                    }
 
-                    if !notes.trim().is_empty() {
+                    if !notes.is_empty() {
                         ui.column()
                             .w_fill()
                             .p(10)
@@ -4386,13 +4387,17 @@ impl UnbezelApp {
                             .rounded(8)
                             .children(|ui| {
                                 ui.text("更新说明").text_sm().font_semibold();
-                                ui.scroll().w_fill().h(96).children(|ui| {
-                                    ui.text(&notes).text_sm().selectable();
+                                ui.scroll().w_fill().max_h(90).children(|ui| {
+                                    ui.text(notes).w_fill().text_sm().selectable();
                                 });
                             });
                     }
 
-                    self.render_space_update_device_rows(ui);
+                    // Let only the list grow until the footer would leave the minimum window.
+                    ui.scroll().w_fill().max_h(240).children(|ui| {
+                        self.render_space_update_device_rows(ui, upgradable > 1);
+                    });
+                    ui.separator();
 
                     ui.row()
                         .w_fill()
@@ -4434,35 +4439,28 @@ impl UnbezelApp {
                                 if ui.button("关闭").outline().small().clicked() {
                                     close_update = true;
                                 }
-                                if self.snap.local_update.available_version.is_some()
-                                    && upgradable > 1
-                                    && ui
-                                        .button("仅更新本机")
-                                        .outline()
-                                        .small()
-                                        .disabled(self.snap.local_update.stage.is_busy())
-                                        .clicked()
-                                {
-                                    self.send(UiCommand::StartLocalUpdate);
-                                }
-                                if upgradable > 0 || self.snap.any_update_installing() {
-                                    let all_label = if self.snap.any_update_installing() {
+                                if upgradable > 0 || installing {
+                                    let action_label = if installing {
                                         "正在更新…".to_owned()
                                     } else if upgradable > 1 {
-                                        format!("一键更新全部 ({upgradable} 台)")
-                                    } else if self.snap.local_update.available_version.is_some() {
+                                        format!("更新全部 ({upgradable} 台)")
+                                    } else if local_only {
                                         "立即更新并重启".to_owned()
                                     } else {
                                         "更新在线设备".to_owned()
                                     };
                                     if ui
-                                        .button(&all_label)
+                                        .button(&action_label)
                                         .primary()
                                         .small()
                                         .disabled(busy)
                                         .clicked()
                                     {
-                                        self.send(UiCommand::StartSpaceUpdateAll);
+                                        self.send(if local_only {
+                                            UiCommand::StartLocalUpdate
+                                        } else {
+                                            UiCommand::StartSpaceUpdateAll
+                                        });
                                     }
                                 }
                             });
@@ -4510,15 +4508,25 @@ impl UnbezelApp {
                     }
                 } else if has_unskipped && let Some(ref ver) = latest_ver {
                     let label = if upgradable > 1 {
-                        format!("升级 v{ver}（{upgradable} 台）")
-                    } else {
+                        format!("更新 {upgradable} 台设备")
+                    } else if ver.len() <= 12 {
                         format!("更新至 v{ver}")
+                    } else {
+                        "查看版本更新".to_owned()
                     };
-                    if ui.button(&label).primary().small().w_fill().clicked() {
+                    if ui
+                        .button(&label)
+                        .primary()
+                        .small()
+                        .w_fill()
+                        .tooltip(format!("可更新至 v{ver}"))
+                        .clicked()
+                    {
                         self.open_update_dialog = true;
                     }
                 } else {
                     ui.text(format!("v{}", self.snap.app_version))
+                        .truncate()
                         .text_sm()
                         .mono()
                         .muted()
@@ -4574,20 +4582,21 @@ impl UnbezelApp {
                     .gap(10)
                     .children(|ui| {
                         ui.column().gap(2).w(Sizing::FILL).children(|ui| {
-                            ui.row().gap(8).items_center().children(|ui| {
-                                ui.text("版本与多设备更新").font_semibold();
-                                ui.badge(format!("v{}", self.snap.app_version));
-                                if let Some(ref ver) = latest_ver {
-                                    ui.badge(format!("可升级 v{ver}")).primary();
-                                } else if self.snap.local_update.stage == UpdateStage::UpToDate {
-                                    ui.badge("已是最新").success();
-                                } else if self.snap.local_update.stage == UpdateStage::Checking {
-                                    ui.badge("检查中…");
-                                }
-                            });
-                            ui.text("可检查本机及同归属在线设备的新版本，并一键同步升级。")
+                            ui.text("版本与多设备更新").font_semibold();
+                            let versions = if let Some(ver) = &latest_ver {
+                                format!("当前 v{} · 可升级至 v{ver}", self.snap.app_version)
+                            } else {
+                                format!(
+                                    "当前 v{} · {}",
+                                    self.snap.app_version,
+                                    self.snap.local_update.stage.label()
+                                )
+                            };
+                            ui.text(&versions)
                                 .text_sm()
-                                .muted();
+                                .muted()
+                                .truncate()
+                                .tooltip(&versions);
                         });
                         ui.row().gap(6).children(|ui| {
                             if ui
@@ -4632,7 +4641,7 @@ impl UnbezelApp {
                     });
 
                 if has_personal_peers || upgradable > 0 || self.snap.any_update_installing() {
-                    self.render_space_update_device_rows(ui);
+                    self.render_space_update_device_rows(ui, upgradable > 1);
                 }
 
                 ui.collapsible("高级更新偏好").children(|ui| {
@@ -4689,129 +4698,72 @@ impl UnbezelApp {
             });
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn render_space_update_device_rows(&mut self, ui: &mut Ui<'_>) {
-        let theme = ui.theme();
-        let latest_ver = self.snap.latest_available_version();
-        let local_id = self.snap.local_id().to_owned();
-        let local_status = self.snap.local_update.clone();
-
-        let mut peer_rows: Vec<(String, String, Option<DeviceUpdateStatus>, bool)> = Vec::new();
-        for peer in &self.snap.connected_peers {
-            let id = peer.device.id.as_str().to_owned();
-            if !self.snap.is_peer_personal(&id) {
-                continue;
-            }
-            let plat = platform_enum_label(Some(peer.device.platform)).to_owned();
-            let st = self.snap.peer_updates.get(&id).cloned();
-            peer_rows.push((id, plat, st, true));
-        }
-        for (id, st) in &self.snap.peer_updates {
-            if st.stage == UpdateStage::Restarting
-                && !peer_rows.iter().any(|(existing, _, _, _)| existing == id)
-            {
-                let plat = platform_enum_label(Some(st.platform)).to_owned();
-                peer_rows.push((id.clone(), plat, Some(st.clone()), false));
-            }
-        }
-
+    fn render_space_update_device_rows(&self, ui: &mut Ui<'_>, show_local_action: bool) {
+        let latest = self.snap.latest_available_version();
+        let local = &self.snap.local_update;
+        let can_update_local = show_local_action
+            && local.self_update_supported
+            && !local.stage.is_busy()
+            && local.available_version.is_some();
         ui.column().w_fill().gap(6).children(|ui| {
-            // Local device row
-            ui.row()
-                .w_fill()
-                .p(8)
-                .gap(8)
-                .bg(theme.muted)
-                .rounded(8)
-                .items_center()
-                .justify_between()
-                .children(|ui| {
-                    ui.column().gap(2).w(Sizing::FILL).children(|ui| {
-                        ui.row().gap(6).items_center().children(|ui| {
-                            ui.text(format!("{local_id}（本机）")).font_semibold();
-                            ui.badge(platform_label(&self.snap.os));
-                            ui.badge(format!("v{}", local_status.current_version));
-                            render_update_stage_badge(ui, &local_status);
+            if update_device_row(
+                ui,
+                self.snap.local_id(),
+                platform_label(&self.snap.os),
+                Some(local),
+                true,
+                can_update_local.then_some("仅更新本机"),
+            ) {
+                self.send(UiCommand::StartLocalUpdate);
+            }
+            for peer in &self.snap.connected_peers {
+                let id = peer.device.id.as_str();
+                if !self.snap.is_peer_personal(id) {
+                    continue;
+                }
+                let status = self.snap.peer_updates.get(id);
+                let can_update = status.is_some_and(|st| {
+                    st.self_update_supported
+                        && !st.stage.is_busy()
+                        && (st.available_version.is_some()
+                            || latest
+                                .as_deref()
+                                .is_some_and(|v| updater::is_newer_version(&st.current_version, v)))
+                });
+                ui.key(id, |ui| {
+                    if update_device_row(
+                        ui,
+                        id,
+                        platform_enum_label(Some(peer.device.platform)),
+                        status,
+                        false,
+                        can_update.then_some("更新此设备"),
+                    ) {
+                        self.send(UiCommand::TriggerPeerUpdate {
+                            device_id: id.to_owned(),
                         });
-                        if let Some(ref msg) = local_status.message {
-                            ui.text(msg).text_sm().muted();
-                        } else if local_status.stage == UpdateStage::Downloading {
-                            ui.text(format_download_detail(&local_status))
-                                .text_sm()
-                                .muted();
-                        }
-                    });
-                    if local_status.self_update_supported
-                        && !local_status.stage.is_busy()
-                        && let Some(ref v) = local_status.available_version
-                        && ui
-                            .button(format!("更新至 v{v}"))
-                            .primary()
-                            .small()
-                            .clicked()
-                    {
-                        self.send(UiCommand::StartLocalUpdate);
                     }
                 });
-
-            // Remote personal devices
-            for (peer_id, plat_label, maybe_status, online) in peer_rows {
-                ui.key(&peer_id, |ui| {
-                    ui.row()
-                        .w_fill()
-                        .p(8)
-                        .gap(8)
-                        .bg(theme.muted)
-                        .rounded(8)
-                        .items_center()
-                        .justify_between()
-                        .children(|ui| {
-                            ui.column().gap(2).w(Sizing::FILL).children(|ui| {
-                                ui.row().gap(6).items_center().children(|ui| {
-                                    ui.text(&peer_id).font_semibold();
-                                    ui.badge(&plat_label);
-                                    if let Some(ref st) = maybe_status {
-                                        ui.badge(format!("v{}", st.current_version));
-                                        render_update_stage_badge(ui, st);
-                                    } else {
-                                        ui.badge("版本未知");
-                                    }
-                                    if !online {
-                                        ui.badge("重启重连中").warning();
-                                    }
-                                });
-                                if let Some(ref st) = maybe_status {
-                                    if st.stage == UpdateStage::Downloading {
-                                        ui.text(format_download_detail(st)).text_sm().muted();
-                                    } else if let Some(ref msg) = st.message {
-                                        ui.text(msg).text_sm().muted();
-                                    }
-                                } else {
-                                    ui.text("已连接，可点击「检查更新」获取版本状态")
-                                        .text_sm()
-                                        .muted();
-                                }
-                            });
-                            let can_trigger = online
-                                && maybe_status.as_ref().is_none_or(|st| {
-                                    !st.stage.is_busy() && st.self_update_supported
-                                });
-                            let needs_upgrade = maybe_status.as_ref().is_some_and(|st| {
-                                st.available_version.is_some()
-                                    || latest_ver.as_deref().is_some_and(|lv| {
-                                        updater::is_newer_version(&st.current_version, lv)
-                                    })
-                            });
-                            if can_trigger
-                                && needs_upgrade
-                                && ui.button("更新此设备").primary().small().clicked()
-                            {
-                                self.send(UiCommand::TriggerPeerUpdate {
-                                    device_id: peer_id.clone(),
-                                });
-                            }
-                        });
-                });
+            }
+            for (id, st) in &self.snap.peer_updates {
+                if st.stage == UpdateStage::Restarting
+                    && !self
+                        .snap
+                        .connected_peers
+                        .iter()
+                        .any(|p| p.device.id.as_str() == id)
+                {
+                    ui.key(id, |ui| {
+                        update_device_row(
+                            ui,
+                            id,
+                            platform_enum_label(Some(st.platform)),
+                            Some(st),
+                            false,
+                            None,
+                        );
+                    });
+                }
             }
         });
     }
@@ -5133,6 +5085,21 @@ fn device_icon(platform: Platform) -> IconName {
         _ => IconName::Monitor,
     }
 }
+
+fn discovered_device_label(ui: &mut Ui<'_>, peer: &DiscoveredPeerInfo) {
+    let owner = peer.owner_label.trim();
+    let name = if peer.device_mode == DeviceMode::Shared || owner.is_empty() {
+        peer.id.clone()
+    } else {
+        format!("{} · {owner}", peer.id)
+    };
+    ui.text(&name).font_semibold().truncate().tooltip(&name);
+    ui.badge(platform_label(&peer.platform));
+    if peer.device_mode == DeviceMode::Shared {
+        ui.badge("共享设备").warning();
+    }
+}
+
 fn device_label(ui: &mut Ui<'_>, device: &unbezel_proto::DeviceInfo, detail: &str, focus: bool) {
     let theme = ui.theme();
     ui.row()
@@ -5146,12 +5113,18 @@ fn device_label(ui: &mut Ui<'_>, device: &unbezel_proto::DeviceInfo, detail: &st
         });
     ui.column().w(Sizing::FILL).gap(4).children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(device.id.as_str()).font_semibold().truncate();
+            ui.text(device.id.as_str())
+                .font_semibold()
+                .truncate()
+                .tooltip(device.id.as_str());
             if focus {
                 ui.icon(IconName::Keyboard)
                     .size(16)
                     .text_color(brand_ink(&theme));
-                ui.text("键鼠在此").text_sm().text_color(brand_ink(&theme));
+                ui.text("键鼠在此")
+                    .w(50)
+                    .text_sm()
+                    .text_color(brand_ink(&theme));
             }
         });
         ui.text(format!(
@@ -5211,6 +5184,76 @@ fn main_window_options() -> Options {
         .themes(light, dark)
 }
 
+// Keep variable-width names and versions in the flexible column. Badges and actions
+// have short, fixed labels so they remain reachable even inside a narrow dialog.
+fn update_device_row(
+    ui: &mut Ui<'_>,
+    name: &str,
+    platform: &str,
+    status: Option<&DeviceUpdateStatus>,
+    local: bool,
+    action: Option<&str>,
+) -> bool {
+    let theme = ui.theme();
+    let mut clicked = false;
+    ui.row()
+        .w_fill()
+        .p(10)
+        .gap(10)
+        .rounded(9)
+        .bg(theme.muted)
+        .items_center()
+        .children(|ui| {
+            ui.column().w(Sizing::FILL).gap(3).children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text(name).font_semibold().truncate().tooltip(name);
+                    if local {
+                        ui.badge("本机");
+                    }
+                });
+                if let Some(st) = status {
+                    let mut versions = format!("{platform} · v{}", st.current_version);
+                    if let Some(next) = &st.available_version {
+                        versions.push_str(" → v");
+                        versions.push_str(next);
+                    }
+                    ui.text(&versions)
+                        .text_sm()
+                        .muted()
+                        .truncate()
+                        .tooltip(&versions);
+                    if st.stage == UpdateStage::Downloading {
+                        ui.text(format_download_detail(st))
+                            .text_sm()
+                            .muted()
+                            .w_fill();
+                    } else if let Some(msg) = &st.message
+                        && st
+                            .available_version
+                            .as_deref()
+                            .is_none_or(|v| msg.strip_prefix("可更新至 v") != Some(v))
+                    {
+                        ui.text(msg).text_sm().muted().w_fill().selectable();
+                    }
+                } else {
+                    ui.text(format!("{platform} · 检查更新以获取版本信息"))
+                        .text_sm()
+                        .muted()
+                        .w_fill();
+                }
+            });
+            if let Some(st) = status {
+                render_update_stage_badge(ui, st);
+            } else {
+                ui.badge("版本未知");
+            }
+            if let Some(label) = action {
+                clicked = ui.button(label).outline().small().clicked();
+            }
+        });
+    clicked
+}
+
 fn render_update_stage_badge(ui: &mut Ui<'_>, status: &DeviceUpdateStatus) {
     match status.stage {
         UpdateStage::Idle => {
@@ -5223,11 +5266,7 @@ fn render_update_stage_badge(ui: &mut Ui<'_>, status: &DeviceUpdateStatus) {
             ui.badge("已是最新").success();
         }
         UpdateStage::Available => {
-            if let Some(ref v) = status.available_version {
-                ui.badge(format!("可升级 v{v}")).primary();
-            } else {
-                ui.badge("有新版本").primary();
-            }
+            ui.badge("可升级").primary();
         }
         UpdateStage::Downloading => {
             let label = status
@@ -5325,6 +5364,96 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Use the rendered bounds so the test also accounts for CPUI's own dialog padding.
+    fn check_dialog_layout(app: &mut UnbezelApp, actions: &[&str]) -> f64 {
+        use cpui::accesskit::Role;
+        let mut theme = unbezel_themes().0;
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(920., 620., 1.).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut surface, app);
+        }
+        let nodes = ctx.accessibility().nodes;
+        let panel = nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Dialog)
+            .and_then(|(_, n)| n.bounds())
+            .expect("dialog bounds");
+        assert!(panel.y0 >= 0.0 && panel.y1 <= 620.0);
+        for &label in actions {
+            let button = nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            assert!(
+                button.x0 >= panel.x0 + 12.
+                    && button.x1 <= panel.x1 - 12.
+                    && button.y0 >= panel.y0
+                    && button.y1 <= panel.y1 - 12.,
+                "{label} {button:?} clipped in {panel:?}"
+            );
+        }
+        panel.y1 - panel.y0
+    }
+
+    #[test]
+    fn update_dialog_fits_actions_and_sizes_notes_to_content() {
+        let (sink, rx) = UiEventSink::new();
+        let (tx, _commands) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink);
+        app.snap.local_update = DeviceUpdateStatus {
+            current_version: "0.2.0".into(),
+            available_version: Some("0.2.1".into()),
+            release_notes: Some("修复窗口布局。".into()),
+            stage: UpdateStage::Available,
+            self_update_supported: true,
+            ..Default::default()
+        };
+        let actions = ["重新检查", "跳过此版本", "关闭", "立即更新并重启"];
+        app.open_update_dialog = true;
+        let short = check_dialog_layout(&mut app, &actions);
+        app.snap.local_update.release_notes = Some("修复窗口布局。\n".repeat(24));
+        app.open_update_dialog = true;
+        let long = check_dialog_layout(&mut app, &actions);
+        assert!(short + 40. < long, "short {short}, long {long}");
+
+        // A long list of reconnecting devices must not push the footer out of view.
+        for i in 0..8 {
+            app.snap.peer_updates.insert(
+                format!("设备 {i}"),
+                DeviceUpdateStatus {
+                    stage: UpdateStage::Restarting,
+                    ..Default::default()
+                },
+            );
+        }
+        app.open_update_dialog = true;
+        check_dialog_layout(&mut app, &["关闭"]);
+    }
+
+    #[test]
+    fn invite_dialog_keeps_actions_visible_with_long_names() {
+        let (sink, rx) = UiEventSink::new();
+        let (tx, _commands) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink);
+        app.snap.circles.push(state::CircleInfo {
+            circle_id: "test".into(),
+            name: "长名称".repeat(30),
+            ..Default::default()
+        });
+        app.snap.discovered_peers.push(DiscoveredPeerInfo {
+            id: "设备".repeat(30),
+            owner_label: "归属人".repeat(30),
+            platform: "Windows".into(),
+            protocol_version: app.snap.protocol_version,
+            ..Default::default()
+        });
+        app.open_invite_circle_modal("test".into());
+        check_dialog_layout(&mut app, &["发送邀请", "完成"]);
+    }
 
     #[test]
     fn session_history_keeps_only_the_six_latest_offers() {
