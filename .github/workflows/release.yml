@@ -81,12 +81,13 @@ jobs:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
       - name: Decode Android Release Keystore (if configured)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/unbezel-release.jks"
-          echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/unbezel-release.jks" >> "$GITHUB_ENV"
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/unbezel-release.jks"
+            echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/unbezel-release.jks" >> "$GITHUB_ENV"
+          fi
       - name: Build & Package Android APK
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
