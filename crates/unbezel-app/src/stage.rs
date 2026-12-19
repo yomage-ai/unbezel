@@ -4,9 +4,13 @@
 //! millimeters, highlights active shared crossing seams in glowing Unbezel cobalt, supports
 //! click-to-select, double-click-to-focus, and smooth drag-to-reposition with edge snapping.
 
-use cpui::{Color, ColorStop, CursorIcon, Font, GradientShape, Rect, Sizing, Ui};
+use cpui::{
+    Color, ColorStop, CursorIcon, FillRule, Font, GradientShape, IconName, Path, Rect, Sizing, Ui,
+};
+use unbezel_proto::PeerRelation;
+use unbezel_runtime::{SEAM_EPSILON_MM, screens_can_cross};
 
-use crate::state::{AppSnapshot, platform_enum_label};
+use crate::{brand_ink, device_icon, state::AppSnapshot, truncate_to_width};
 
 #[derive(Debug, Default)]
 pub(crate) struct StageDragState {
@@ -33,10 +37,12 @@ pub(crate) enum StageAction {
 struct ScreenBox {
     id: String,
     title: String,
-    subtitle: String,
+    icon: IconName,
     is_local: bool,
     is_focused: bool,
     is_selected: bool,
+    accepts_crossing: bool,
+    no_cross_label: &'static str,
     origin_mm: (f32, f32),
     size_mm: (f32, f32),
 }
@@ -61,24 +67,25 @@ pub(crate) fn render_spatial_stage(
     drag: &mut StageDragState,
 ) -> Option<StageAction> {
     let local_spec = snap.local_device.as_ref().map(|d| d.display);
-    let local_w_mm = local_spec.map_or(310.0, |d| d.physical_width_mm.max(120.0));
-    let local_h_mm = local_spec.map_or(195.0, |d| d.physical_height_mm.max(80.0));
-    let local_res = local_spec.map_or_else(
-        || "--".to_owned(),
-        |d| format!("{}×{}", d.pixel_width, d.pixel_height),
-    );
-
+    let local_w_mm = local_spec
+        .filter(|d| d.physical_width_mm > 1.0)
+        .map_or(310.0, |d| d.physical_width_mm);
+    let local_h_mm = local_spec
+        .filter(|d| d.physical_height_mm > 1.0)
+        .map_or(195.0, |d| d.physical_height_mm);
     let mut boxes = Vec::with_capacity(1 + snap.connected_peers.len());
     boxes.push(ScreenBox {
         id: snap.local_id().to_owned(),
-        title: format!("{}（本机）", snap.local_id()),
-        subtitle: format!(
-            "{} · {local_res}",
-            platform_enum_label(snap.local_device.as_ref().map(|d| d.platform))
-        ),
+        title: snap.local_id().to_owned(),
+        icon: snap
+            .local_device
+            .as_ref()
+            .map_or(IconName::Laptop, |d| device_icon(d.platform)),
         is_local: true,
         is_focused: snap.active_focus == snap.local_id() || snap.connected_peers.is_empty(),
         is_selected: false,
+        accepts_crossing: true,
+        no_cross_label: "",
         origin_mm: (0.0, 0.0),
         size_mm: (local_w_mm, local_h_mm),
     });
@@ -90,20 +97,30 @@ pub(crate) fn render_spatial_stage(
         } else {
             (peer.origin_x_mm, peer.origin_y_mm)
         };
-        let w_mm = peer.device.display.physical_width_mm.max(72.0);
-        let h_mm = peer.device.display.physical_height_mm.max(54.0);
+        let w_mm = if peer.device.display.physical_width_mm > 1.0 {
+            peer.device.display.physical_width_mm
+        } else {
+            72.0
+        };
+        let h_mm = if peer.device.display.physical_height_mm > 1.0 {
+            peer.device.display.physical_height_mm
+        } else {
+            54.0
+        };
+        let accepts_crossing = peer.device.role.accepts_edge_crossing();
+        let no_cross_label = if snap.peer_relation(&id) == PeerRelation::CircleMember {
+            "仅共享茶几"
+        } else {
+            "不支持跨屏"
+        };
         boxes.push(ScreenBox {
             title: id.clone(),
-            subtitle: format!(
-                "{} · {}×{} · {:.1}ms",
-                platform_enum_label(Some(peer.device.platform)),
-                peer.device.display.pixel_width,
-                peer.device.display.pixel_height,
-                peer.rtt_ms,
-            ),
+            icon: device_icon(peer.device.platform),
             is_local: false,
             is_focused: snap.active_focus == id,
             is_selected: selected_peer_id == Some(id.as_str()),
+            accepts_crossing,
+            no_cross_label,
             id,
             origin_mm,
             size_mm: (w_mm, h_mm),
@@ -121,7 +138,7 @@ pub(crate) fn render_spatial_stage(
     let world_w = (max_x - min_x).max(local_w_mm * 2.0);
     let world_h = (max_y - min_y).max(local_h_mm * 1.4);
 
-    let stage_h = 264.0_f32;
+    let stage_h = (ui.window_size().1 * 0.42).clamp(252.0, 430.0);
     let pointer_abs = ui.pointer();
     let is_dragging = drag.dragging_peer_id.is_some();
     let fixed_scale = drag.last_scale;
@@ -141,20 +158,9 @@ pub(crate) fn render_spatial_stage(
             }
             p.opaque();
 
-            // Deep spatial desk backdrop gradient
-            let bg_stops = [
-                ColorStop::new(Color::hex(0x1C2235), 0.0),
-                ColorStop::new(Color::hex(0x10141F), 1.0),
-            ];
-            p.fill_gradient(
-                Rect::new(0.0, 0.0, w, h),
-                12.0,
-                GradientShape::Linear(180.0),
-                &bg_stops,
-            );
-
-            // Subtle alignment dot grid
-            let dot_color = Color::hex(0xFFFFFF).alpha(0.08);
+            let theme = *p.theme();
+            p.rounded(Rect::new(0.0, 0.0, w, h), 16.0, theme.background);
+            let dot_color = theme.muted_foreground.alpha(0.20);
             let step = 24.0;
             let mut gy = 18.0;
             while gy < h - 8.0 {
@@ -166,13 +172,13 @@ pub(crate) fn render_spatial_stage(
                 gy += step;
             }
 
-            let pad = 34.0;
+            let pad = 42.0;
             let (scale, origin_px) = if is_dragging && fixed_scale > 0.01 {
                 (fixed_scale, fixed_origin)
             } else {
                 let sx = ((w - pad * 2.0) / world_w).max(0.05);
                 let sy = ((h - pad * 2.0) / world_h).max(0.05);
-                let s = sx.min(sy).min(0.68);
+                let s = sx.min(sy).min(0.92);
                 let cx = (w - (max_x - min_x) * s) * 0.5 - min_x * s;
                 let cy = (h - (max_y - min_y) * s) * 0.5 - min_y * s;
                 (s, (cx, cy))
@@ -180,85 +186,56 @@ pub(crate) fn render_spatial_stage(
             computed_scale = scale;
             computed_origin = origin_px;
 
+            // Precompute rects and physical-mm reachability from local screen (matching engine SEAM_EPSILON_MM)
+            let rects: Vec<Rect> = boxes.iter().map(|b| b.rect_px(scale, origin_px)).collect();
+            let reachable = compute_reachable_screens(&boxes);
+            let has_detached_peer = boxes
+                .iter()
+                .enumerate()
+                .any(|(i, b)| !b.is_local && b.accepts_crossing && !reachable[i]);
+
             // Draw each screen box
-            let local_rect = boxes[0].rect_px(scale, origin_px);
-            for b in &boxes {
-                let r = b.rect_px(scale, origin_px);
-                let fill = if b.is_local {
-                    Color::hex(0x1E2942)
-                } else if b.is_selected {
-                    Color::hex(0x233460)
-                } else {
-                    Color::hex(0x1A2133)
-                };
-                let border_color = if b.is_focused {
-                    Color::hex(0x4F73FF)
-                } else if b.is_selected {
-                    Color::hex(0x93C5FD)
-                } else {
-                    Color::hex(0x475569).alpha(0.65)
-                };
+            for (i, b) in boxes.iter().enumerate() {
+                let r = rects[i];
+                let is_detached = !b.is_local && b.accepts_crossing && !reachable[i];
+                paint_screen(p, b, r, is_detached);
+            }
 
-                // Outer frame / border
-                p.rounded(
-                    Rect::new(r.x - 1.5, r.y - 1.5, r.w + 3.0, r.h + 3.0),
-                    10.0,
-                    border_color,
-                );
-                p.rounded(r, 8.5, fill);
-
-                // Focus badge dot
-                if b.is_focused {
-                    p.rounded(
-                        Rect::new(r.x + 10.0, r.y + 10.0, 7.0, 7.0),
-                        3.5,
-                        Color::hex(0x32D583),
-                    );
+            // Glowing blue crossing seams between physically touching interactive screens
+            for i in 0..boxes.len() {
+                if !boxes[i].accepts_crossing {
+                    continue;
                 }
-
-                // Title & metadata
-                let title_font = Font::ui(12.5).bold();
-                let sub_font = Font::ui(10.5);
-                let tx = r.x + if b.is_focused { 22.0 } else { 10.0 };
-                p.text(title_font, (tx, r.y + 8.0), &b.title, Color::hex(0xF8FAFC));
-                if r.h >= 54.0 {
-                    p.text(
-                        sub_font,
-                        (r.x + 10.0, r.y + 27.0),
-                        &b.subtitle,
-                        Color::hex(0x94A3B8),
-                    );
-                }
-                if b.is_focused && r.h >= 72.0 {
-                    p.text(
-                        Font::ui(10.0).bold(),
-                        (r.x + 10.0, r.y + r.h - 20.0),
-                        "● 当前焦点",
-                        Color::hex(0x6CE9A6),
-                    );
-                }
-
-                // Glowing blue crossing seam when touching the local screen
-                if !b.is_local {
-                    draw_touching_seam(p, local_rect, r);
+                for j in (i + 1)..boxes.len() {
+                    if !boxes[j].accepts_crossing {
+                        continue;
+                    }
+                    if boxes_touch_mm(&boxes[i], &boxes[j]) {
+                        draw_touching_seam(p, &boxes[i], &boxes[j], rects[i], rects[j]);
+                    }
                 }
             }
 
-            // Hint footer inside stage
-            let hint = if snap.connected_peers.is_empty() {
-                "连接另一台设备后，此处将按真实物理尺寸显示屏幕并支持自由拖拽对齐"
-            } else if is_dragging {
-                "松开鼠标即可实时生效（自动吸附临近边缘，无需断开重连）"
+            let (hint, ink) = if is_dragging {
+                ("靠近屏幕边缘自动吸附，松开生效", brand_ink(&theme))
+            } else if has_detached_peer {
+                (
+                    "屏幕未贴合，拖至边缘出现蓝线即可跨屏",
+                    if theme.is_dark() {
+                        Color::hex(0xFFC96F)
+                    } else {
+                        Color::hex(0x995700)
+                    },
+                )
             } else {
-                "拖动远端屏幕调整跨屏位置 · 双击任意屏幕切换键鼠焦点"
+                ("拖动屏幕调整位置 · 双击切换键鼠", theme.muted_foreground)
             };
-            let hint_font = Font::ui(11.0);
-            let hw = p.measure(hint_font, hint);
+            let font = Font::ui(12.0);
             p.text(
-                hint_font,
-                (((w - hw) * 0.5).max(12.0), h - 22.0),
+                font,
+                (w - p.measure(font, hint) - 18.0, h - 29.0),
                 hint,
-                Color::hex(0x94A3B8).alpha(0.9),
+                ink,
             );
         });
 
@@ -319,7 +296,12 @@ pub(crate) fn render_spatial_stage(
             .iter()
             .find(|b| b.id == *peer_id)
             .map_or((240.0, 150.0), |b| b.size_mm);
-        let snapped = snap_to_local_edges(raw_x, raw_y, peer_size, (local_w_mm, local_h_mm));
+        let anchors: Vec<((f32, f32), (f32, f32))> = boxes
+            .iter()
+            .filter(|b| b.id != *peer_id && b.accepts_crossing)
+            .map(|b| (b.origin_mm, b.size_mm))
+            .collect();
+        let snapped = snap_to_other_edges(raw_x, raw_y, peer_size, &anchors);
         if (snapped.0 - drag.live_origin_mm.0).abs() > 0.5
             || (snapped.1 - drag.live_origin_mm.1).abs() > 0.5
         {
@@ -341,6 +323,125 @@ pub(crate) fn render_spatial_stage(
     action
 }
 
+fn paint_selected_wallpaper(p: &mut cpui::Painter<'_>, r: Rect) {
+    p.fill_gradient(
+        r,
+        11.5,
+        GradientShape::Linear(135.0),
+        &[
+            ColorStop::new(Color::hex(0x547BFF), 0.0),
+            ColorStop::new(Color::hex(0x284EF5), 0.64),
+            ColorStop::new(Color::hex(0x203AC5), 1.0),
+        ],
+    );
+    // Two translucent curves echo the brand artwork, inside the screen silhouette.
+    for offset in [0.0, 0.11] {
+        let mut wave = Path::new();
+        wave.move_to(r.x, r.y + r.h * (0.61 + offset))
+            .cubic_to(
+                r.x + r.w * 0.38,
+                r.y + r.h * (1.23 + offset),
+                r.x + r.w * 0.54,
+                r.y + r.h * (0.1 + offset),
+                r.x + r.w,
+                r.y + r.h * (0.38 + offset),
+            )
+            .line_to(r.x + r.w, r.y + r.h * (0.52 + offset))
+            .cubic_to(
+                r.x + r.w * 0.51,
+                r.y + r.h * (0.19 + offset),
+                r.x + r.w * 0.38,
+                r.y + r.h * (1.39 + offset),
+                r.x,
+                r.y + r.h * (0.72 + offset),
+            )
+            .close();
+        p.fill_path(&wave, FillRule::NonZero, Color::hex(0xFFFFFF).alpha(0.065));
+    }
+}
+
+fn paint_screen(p: &mut cpui::Painter<'_>, b: &ScreenBox, r: Rect, detached: bool) {
+    let theme = *p.theme();
+    let border = if detached {
+        theme.warning
+    } else if b.is_selected {
+        theme.accent
+    } else {
+        theme.border_strong
+    };
+    let white = Color::hex(0xFFFFFF);
+    let ink = if b.is_selected {
+        white
+    } else {
+        theme.foreground
+    };
+    for (spread, opacity) in [(5.0, 0.025), (2.5, 0.045)] {
+        p.rounded(
+            Rect::new(
+                r.x - spread,
+                r.y + 4.0 - spread,
+                r.w + spread * 2.0,
+                r.h + spread * 2.0,
+            ),
+            12.0 + spread,
+            Color::hex(0x152B67).alpha(opacity),
+        );
+    }
+    p.rounded(
+        Rect::new(r.x - 1.5, r.y - 1.5, r.w + 3.0, r.h + 3.0),
+        13.0,
+        border,
+    );
+    if b.is_selected {
+        paint_selected_wallpaper(p, r);
+    } else {
+        p.rounded(r, 11.5, theme.surface);
+    }
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let large = r.w >= 104.0 && r.h >= 84.0;
+    if large {
+        p.icon(
+            b.icon,
+            Rect::new(cx - 15.0, cy - 27.0, 30.0, 30.0),
+            if b.is_selected {
+                white
+            } else {
+                brand_ink(&theme)
+            },
+        );
+    }
+    let font = Font::ui(if large { 14.0 } else { 11.0 }).bold();
+    let title = truncate_to_width(p, font, &b.title, r.w - 14.0);
+    p.text(
+        font,
+        (
+            cx - p.measure(font, &title) / 2.0,
+            cy + if large { 8.0 } else { -7.0 },
+        ),
+        title,
+        ink,
+    );
+    if b.is_focused {
+        p.rounded(
+            Rect::new(r.x + 9.0, r.y + 9.0, 7.0, 7.0),
+            3.5,
+            Color::hex(0x1BB581),
+        );
+    }
+    if !b.accepts_crossing && r.h >= 104.0 && r.w >= 90.0 {
+        let font = Font::ui(11.0);
+        p.text(
+            font,
+            (
+                cx - p.measure(font, b.no_cross_label) / 2.0,
+                r.y + r.h - 20.0,
+            ),
+            b.no_cross_label,
+            ink,
+        );
+    }
+}
+
 fn hit_box(
     boxes: &[ScreenBox],
     scale: f32,
@@ -357,82 +458,174 @@ fn hit_box(
     })
 }
 
-fn snap_to_local_edges(
+type ScreenAnchor = ((f32, f32), (f32, f32));
+
+fn snap_to_other_edges(
     mut x: f32,
     mut y: f32,
     peer_size: (f32, f32),
-    local_size: (f32, f32),
+    anchors: &[ScreenAnchor],
 ) -> (f32, f32) {
     let snap_thresh = 24.0;
     let (pw, ph) = peer_size;
-    let (lw, lh) = local_size;
 
-    // Snap horizontal edges against local screen
-    if (x - lw).abs() < snap_thresh {
-        x = lw;
-    } else if (x + pw).abs() < snap_thresh {
-        x = -pw;
-    } else if x.abs() < snap_thresh {
-        x = 0.0;
-    }
+    let mut best_dx = snap_thresh;
+    let mut best_x = x;
+    let mut best_dy = snap_thresh;
+    let mut best_y = y;
 
-    // Snap vertical edges against local screen
-    if (y - lh).abs() < snap_thresh {
-        y = lh;
-    } else if (y + ph).abs() < snap_thresh {
-        y = -ph;
-    } else if y.abs() < snap_thresh {
-        y = 0.0;
-    } else if ((y + ph * 0.5) - lh * 0.5).abs() < snap_thresh {
-        y = (lh - ph) * 0.5;
+    for &((ax, ay), (aw, ah)) in anchors {
+        for cand_x in [ax + aw, ax - pw, ax, ax + aw - pw] {
+            let d = (x - cand_x).abs();
+            if d < best_dx {
+                best_dx = d;
+                best_x = cand_x;
+            }
+        }
+        for cand_y in [ay + ah, ay - ph, ay, ay + ah - ph, ay + (ah - ph) * 0.5] {
+            let d = (y - cand_y).abs();
+            if d < best_dy {
+                best_dy = d;
+                best_y = cand_y;
+            }
+        }
     }
+    x = best_x;
+    y = best_y;
 
     (x.round(), y.round())
 }
 
-fn draw_touching_seam(p: &mut cpui::Painter<'_>, a: Rect, b: Rect) {
-    let tol = 6.0;
-    let glow = Color::hex(0x4F73FF);
-    let halo = Color::hex(0x60A5FA).alpha(0.35);
+fn boxes_touch_mm(a: &ScreenBox, b: &ScreenBox) -> bool {
+    screens_can_cross(a.origin_mm, a.size_mm, b.origin_mm, b.size_mm)
+}
 
-    // Peer on right of local
-    if (b.x - (a.x + a.w)).abs() <= tol {
+fn compute_reachable_screens(boxes: &[ScreenBox]) -> Vec<bool> {
+    let mut visited = vec![false; boxes.len()];
+    if boxes.is_empty() {
+        return visited;
+    }
+    visited[0] = true;
+    let mut queue = vec![0usize];
+    while let Some(cur) = queue.pop() {
+        for next in 0..boxes.len() {
+            if visited[next] || !boxes[next].accepts_crossing {
+                continue;
+            }
+            if boxes_touch_mm(&boxes[cur], &boxes[next]) {
+                visited[next] = true;
+                queue.push(next);
+            }
+        }
+    }
+    visited
+}
+
+fn draw_touching_seam(p: &mut cpui::Painter<'_>, ba: &ScreenBox, bb: &ScreenBox, a: Rect, b: Rect) {
+    let glow = Color::hex(0x284EF5);
+    let halo = Color::hex(0x74C2FF).alpha(0.48);
+    let mut seam = |from: (f32, f32), to: (f32, f32)| {
+        p.line(from, to, 7.0, halo);
+        p.line(from, to, 3.0, glow);
+        let (mx, my) = (from.0.midpoint(to.0), from.1.midpoint(to.1));
+        if (from.0 - to.0).abs() + (from.1 - to.1).abs() > 40.0 {
+            p.rounded(Rect::new(mx - 10.0, my - 10.0, 20.0, 20.0), 10.0, glow);
+            let vertical = (from.0 - to.0).abs() < 1.0;
+            let point = |a: f32, b: f32| {
+                if vertical {
+                    (mx + a, my + b)
+                } else {
+                    (mx + b, my + a)
+                }
+            };
+            let white = Color::hex(0xFFFFFF);
+            p.line(point(-5.0, 0.0), point(5.0, 0.0), 1.5, white);
+            for sign in [-1.0, 1.0] {
+                for offset in [-3.0, 3.0] {
+                    p.line(
+                        point(sign * 5.0, 0.0),
+                        point(sign * 2.0, offset),
+                        1.5,
+                        white,
+                    );
+                }
+            }
+        }
+    };
+
+    let (ax0, ay0) = ba.origin_mm;
+    let (ax1, ay1) = (ax0 + ba.size_mm.0, ay0 + ba.size_mm.1);
+    let (bx0, by0) = bb.origin_mm;
+    let (bx1, by1) = (bx0 + bb.size_mm.0, by0 + bb.size_mm.1);
+
+    // Peer on right of A
+    if (bx0 - ax1).abs() <= SEAM_EPSILON_MM {
         let y0 = a.y.max(b.y) + 4.0;
         let y1 = (a.y + a.h).min(b.y + b.h) - 4.0;
         if y1 > y0 {
             let x = a.x + a.w;
-            p.line((x, y0), (x, y1), 6.0, halo);
-            p.line((x, y0), (x, y1), 2.5, glow);
+            seam((x, y0), (x, y1));
         }
     }
-    // Peer on left of local
-    if ((b.x + b.w) - a.x).abs() <= tol {
+    // Peer on left of A
+    if (bx1 - ax0).abs() <= SEAM_EPSILON_MM {
         let y0 = a.y.max(b.y) + 4.0;
         let y1 = (a.y + a.h).min(b.y + b.h) - 4.0;
         if y1 > y0 {
             let x = a.x;
-            p.line((x, y0), (x, y1), 6.0, halo);
-            p.line((x, y0), (x, y1), 2.5, glow);
+            seam((x, y0), (x, y1));
         }
     }
-    // Peer below local
-    if (b.y - (a.y + a.h)).abs() <= tol {
+    // Peer below A
+    if (by0 - ay1).abs() <= SEAM_EPSILON_MM {
         let x0 = a.x.max(b.x) + 4.0;
         let x1 = (a.x + a.w).min(b.x + b.w) - 4.0;
         if x1 > x0 {
             let y = a.y + a.h;
-            p.line((x0, y), (x1, y), 6.0, halo);
-            p.line((x0, y), (x1, y), 2.5, glow);
+            seam((x0, y), (x1, y));
         }
     }
-    // Peer above local
-    if ((b.y + b.h) - a.y).abs() <= tol {
+    // Peer above A
+    if (by1 - ay0).abs() <= SEAM_EPSILON_MM {
         let x0 = a.x.max(b.x) + 4.0;
         let x1 = (a.x + a.w).min(b.x + b.w) - 4.0;
         if x1 > x0 {
             let y = a.y;
-            p.line((x0, y), (x1, y), 6.0, halo);
-            p.line((x0, y), (x1, y), 2.5, glow);
+            seam((x0, y), (x1, y));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_box(id: &str, origin: (f32, f32), size: (f32, f32), accepts_crossing: bool) -> ScreenBox {
+        ScreenBox {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            icon: IconName::Monitor,
+            is_local: id == "local",
+            is_focused: false,
+            is_selected: false,
+            accepts_crossing,
+            no_cross_label: "",
+            origin_mm: origin,
+            size_mm: size,
+        }
+    }
+
+    #[test]
+    fn physical_mm_reachability_matches_engine_seam_epsilon() {
+        let local = mk_box("local", (0.0, 0.0), (310.0, 195.0), true);
+        let touching = mk_box("win", (311.5, 0.0), (600.0, 340.0), true);
+        let detached = mk_box("gap", (315.0, 0.0), (200.0, 150.0), true);
+        // Unclamped narrow phone (68mm wide) and near-corner crossing within SEAM_EPSILON_MM (1.5mm).
+        let corner_phone = mk_box("phone", (911.5, 341.5), (68.0, 145.0), true);
+        let pocket = mk_box("iphone", (-68.0, 0.0), (68.0, 145.0), false);
+
+        let boxes = vec![local, touching, detached, corner_phone, pocket];
+        let reach = compute_reachable_screens(&boxes);
+        assert_eq!(reach, vec![true, true, false, true, false]);
     }
 }

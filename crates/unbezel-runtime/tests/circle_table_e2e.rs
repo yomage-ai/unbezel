@@ -10,8 +10,9 @@ use std::{
 use tokio::time::timeout;
 use unbezel_platform::{MockPlatform, PlatformEvent, mock::InjectedAction};
 use unbezel_proto::{
-    DeviceCapabilities, DeviceId, DeviceInfo, DeviceMode, DeviceRole, DisplaySpec, Edge, KeyCode,
-    KeyState, PeerAccessPolicy, PeerRelation, Platform, SharedTableKind,
+    CircleInviteOffer, CircleInviteReply, CirclePreset, DeviceCapabilities, DeviceId, DeviceInfo,
+    DeviceMode, DeviceRole, DisplaySpec, Edge, KeyCode, KeyState, PeerAccessPolicy, PeerRelation,
+    Platform, SharedTableKind,
 };
 use unbezel_runtime::{
     DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig, HubNotification, split_platform_bundle,
@@ -780,5 +781,131 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
     let _ = fam_hub.shutdown().await;
     let _ = shr_hub.shutdown().await;
     let _ = out_hub.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn live_hub_direct_circle_invite_offer_and_reply_roundtrip() {
+    let base = std::env::temp_dir().join(format!(
+        "unbezel-circle-invite-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    ));
+    let _ = std::fs::create_dir_all(&base);
+
+    let inviter_dev = make_dev("inviter-mac", Platform::MacOs);
+    let invitee_dev = make_dev("invitee-win", Platform::Windows);
+    let inviter_node = bind_node(&inviter_dev);
+    let invitee_node = bind_node(&invitee_dev);
+
+    let (_inviter_mock, inviter_bundle) = MockPlatform::create();
+    let (_invitee_mock, invitee_bundle) = MockPlatform::create();
+    let (inviter_services, inviter_rx) = split_platform_bundle(inviter_bundle).unwrap();
+    let (invitee_services, invitee_rx) = split_platform_bundle(invitee_bundle).unwrap();
+
+    let mut inviter_hub = DeskHubRuntime::spawn(
+        inviter_dev.clone(),
+        inviter_services,
+        inviter_rx,
+        HubConfig::new(Edge::Right, base.join("inviter")),
+    )
+    .expect("spawn inviter hub");
+    let mut invitee_hub = DeskHubRuntime::spawn(
+        invitee_dev.clone(),
+        invitee_services,
+        invitee_rx,
+        HubConfig::new(Edge::Left, base.join("invitee")),
+    )
+    .expect("spawn invitee hub");
+
+    let (c_sess, s_sess) = connect_pair(&inviter_node, &invitee_node).await;
+    inviter_hub
+        .client()
+        .send(HubCommand::AddPeer {
+            session: c_sess,
+            preferred_edge: None,
+            origin_mm: None,
+        })
+        .unwrap();
+    invitee_hub
+        .client()
+        .send(HubCommand::AddPeer {
+            session: s_sess,
+            preferred_edge: None,
+            origin_mm: None,
+        })
+        .unwrap();
+
+    assert!(
+        recv_until(&mut inviter_hub, Duration::from_secs(2), |n| {
+            matches!(n, HubNotification::PeerConnected(_))
+        })
+        .await
+        .is_some()
+    );
+    assert!(
+        recv_until(&mut invitee_hub, Duration::from_secs(2), |n| {
+            matches!(n, HubNotification::PeerConnected(_))
+        })
+        .await
+        .is_some()
+    );
+
+    let offer = CircleInviteOffer {
+        invite_id: 77,
+        circle_id: "CR-TEAM-7777".to_owned(),
+        name: "开发团队".to_owned(),
+        preset: CirclePreset::Team,
+        inviter_owner: "Alice".to_owned(),
+        expires_at_ms: None,
+    };
+    inviter_hub
+        .client()
+        .send_circle_invite(DeviceId::new("invitee-win"), offer.clone())
+        .expect("send circle invite");
+
+    let received = recv_until(&mut invitee_hub, Duration::from_secs(2), |n| {
+        matches!(n, HubNotification::CircleInviteReceived { .. })
+    })
+    .await
+    .expect("invitee should receive circle invite");
+    match received {
+        HubNotification::CircleInviteReceived { from, offer: got } => {
+            assert_eq!(from, DeviceId::new("inviter-mac"));
+            assert_eq!(got, offer);
+        }
+        other => panic!("unexpected notification: {other:?}"),
+    }
+
+    let reply = CircleInviteReply {
+        invite_id: 77,
+        circle_id: "CR-TEAM-7777".to_owned(),
+        accepted: true,
+        as_shared_device: false,
+    };
+    invitee_hub
+        .client()
+        .send_circle_invite_reply(DeviceId::new("inviter-mac"), reply.clone())
+        .expect("send circle invite reply");
+
+    let replied = recv_until(&mut inviter_hub, Duration::from_secs(2), |n| {
+        matches!(n, HubNotification::CircleInviteReplied { .. })
+    })
+    .await
+    .expect("inviter should receive circle invite reply");
+    match replied {
+        HubNotification::CircleInviteReplied { from, reply: got } => {
+            assert_eq!(from, DeviceId::new("invitee-win"));
+            assert_eq!(got, reply);
+        }
+        other => panic!("unexpected notification: {other:?}"),
+    }
+
+    let _ = inviter_hub.shutdown().await;
+    let _ = invitee_hub.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -1,7 +1,53 @@
-//! Typed UI state snapshots, event payloads, offline ISO/IEC 18004 QR generator,
-//! and formatting utilities for the pure-Rust CPUI desktop frontend.
+//! Typed UI state snapshots, event payloads, and formatting utilities for the
+//! pure-Rust CPUI desktop frontend.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::atomic::{AtomicI64, Ordering},
+};
+
+static LOCAL_TZ_OFFSET_SECS: AtomicI64 = AtomicI64::new(0);
+
+/// Detects the machine's current local UTC offset once (called from background startup thread).
+pub(crate) fn init_local_tz_offset() {
+    if let Some(secs) = detect_local_tz_offset_secs() {
+        LOCAL_TZ_OFFSET_SECS.store(secs, Ordering::Relaxed);
+    }
+}
+
+fn detect_local_tz_offset_secs() -> Option<i64> {
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("date").arg("+%z").output().ok()?;
+        let s = String::from_utf8_lossy(&out.stdout);
+        let trimmed = s.trim();
+        if trimmed.len() == 5 && (trimmed.starts_with('+') || trimmed.starts_with('-')) {
+            let sign: i64 = if trimmed.starts_with('-') { -1 } else { 1 };
+            let hh: i64 = trimmed[1..3].parse().ok()?;
+            let mm: i64 = trimmed[3..5].parse().ok()?;
+            return Some(sign * (hh * 3600 + mm * 60));
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[int][TimeZoneInfo]::Local.GetUtcOffset([DateTime]::Now).TotalSeconds",
+            ])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse::<i64>().ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
 
 use serde::Deserialize;
 use unbezel_proto::{
@@ -60,6 +106,34 @@ pub(crate) struct PendingInboundInfo {
     pub(crate) received_at_ms: u64,
     pub(crate) owner_label: String,
     pub(crate) suggested_relation: PeerRelation,
+    pub(crate) suggested_circles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct PendingCircleInviteInfo {
+    pub(crate) pending_invite_id: String,
+    pub(crate) invite_id: u64,
+    pub(crate) circle_id: String,
+    pub(crate) circle_name: String,
+    pub(crate) preset: CirclePreset,
+    pub(crate) inviter_device_id: String,
+    pub(crate) inviter_owner: String,
+    pub(crate) inviter_fingerprint: String,
+    pub(crate) remote_addr: String,
+    pub(crate) expires_at_ms: Option<u64>,
+    pub(crate) received_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct PendingOutboundCircleInviteInfo {
+    pub(crate) invite_id: u64,
+    pub(crate) circle_id: String,
+    pub(crate) circle_name: String,
+    pub(crate) target_device_id: String,
+    pub(crate) target_fingerprint: String,
+    pub(crate) sent_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -70,7 +144,6 @@ pub(crate) struct CircleInfo {
     pub(crate) preset: CirclePreset,
     pub(crate) created_at_ms: u64,
     pub(crate) expires_at_ms: Option<u64>,
-    pub(crate) invite_code: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -80,6 +153,7 @@ pub(crate) struct PeerProfileInfo {
     pub(crate) relation: PeerRelation,
     pub(crate) owner_label: String,
     pub(crate) space_fp: String,
+    pub(crate) granted_circles: Vec<String>,
     pub(crate) policy: PeerAccessPolicy,
 }
 
@@ -96,6 +170,7 @@ pub(crate) struct SharedTableItemInfo {
     pub(crate) text: String,
     pub(crate) preview: String,
     pub(crate) files: Vec<String>,
+    pub(crate) local_paths: Vec<String>,
     pub(crate) total_bytes: u64,
     pub(crate) created_at_ms: u64,
     pub(crate) expires_at_ms: Option<u64>,
@@ -132,6 +207,7 @@ pub(crate) struct ShelfFileInfo {
     pub(crate) relative_path: String,
     pub(crate) saved_path: String,
     pub(crate) bytes: u64,
+    pub(crate) elapsed_ms: u64,
     pub(crate) blake3: String,
     pub(crate) ts_ms: u64,
 }
@@ -189,12 +265,14 @@ pub(crate) struct AppSnapshot {
     pub(crate) fingerprint: String,
     pub(crate) owner_label: String,
     pub(crate) space_fp: String,
-    pub(crate) space_invite_code: String,
     pub(crate) device_mode: DeviceMode,
     pub(crate) circles: Vec<CircleInfo>,
     pub(crate) peer_profiles: HashMap<String, PeerProfileInfo>,
     pub(crate) control_lease: ControlLeaseInfo,
     pub(crate) shared_table_items: Vec<SharedTableItemInfo>,
+    pub(crate) table_drawer_edge: String,
+    pub(crate) table_drawer_mode: crate::config::DrawerMode,
+    pub(crate) table_item_positions: HashMap<String, [f32; 2]>,
     pub(crate) lan_ip: String,
     pub(crate) peer_side: String,
     pub(crate) allow_agent: bool,
@@ -210,6 +288,7 @@ pub(crate) struct AppSnapshot {
     pub(crate) mode: String,
     pub(crate) listening: bool,
     pub(crate) listen_addr: Option<String>,
+    pub(crate) listen_error: Option<String>,
     pub(crate) connecting_count: usize,
     pub(crate) connected_peers: Vec<HubPeerSnapshot>,
     pub(crate) connected_rtt_ms: Option<f64>,
@@ -217,11 +296,14 @@ pub(crate) struct AppSnapshot {
     pub(crate) trusted_fingerprints: HashMap<String, String>,
     pub(crate) revoked_fingerprints: Vec<String>,
     pub(crate) require_trusted_pairing: bool,
+    pub(crate) temp_pairing_remaining_secs: u64,
     pub(crate) permission_policy: PermissionPolicy,
     pub(crate) ssh_hosts: Vec<SshHostEntry>,
     pub(crate) callers: Vec<CallerRecord>,
     pub(crate) activity_records: Vec<ActivityRecord>,
     pub(crate) pending_inbound: Vec<PendingInboundInfo>,
+    pub(crate) pending_circle_invites: Vec<PendingCircleInviteInfo>,
+    pub(crate) pending_outbound_circle_invites: Vec<PendingOutboundCircleInviteInfo>,
     pub(crate) active_focus: String,
     pub(crate) focus_reason: String,
     pub(crate) discovered_peers: Vec<DiscoveredPeerInfo>,
@@ -249,12 +331,14 @@ impl Default for AppSnapshot {
             fingerprint: String::new(),
             owner_label: "我".to_owned(),
             space_fp: String::new(),
-            space_invite_code: String::new(),
             device_mode: DeviceMode::Personal,
             circles: Vec::new(),
             peer_profiles: HashMap::new(),
             control_lease: ControlLeaseInfo::default(),
             shared_table_items: Vec::new(),
+            table_drawer_edge: "top".to_owned(),
+            table_drawer_mode: crate::config::DrawerMode::default(),
+            table_item_positions: HashMap::new(),
             lan_ip: "127.0.0.1".to_owned(),
             peer_side: if cfg!(target_os = "macos") {
                 "left".to_owned()
@@ -274,6 +358,7 @@ impl Default for AppSnapshot {
             mode: "idle".to_owned(),
             listening: false,
             listen_addr: None,
+            listen_error: None,
             connecting_count: 0,
             connected_peers: Vec::new(),
             connected_rtt_ms: None,
@@ -281,11 +366,14 @@ impl Default for AppSnapshot {
             trusted_fingerprints: HashMap::new(),
             revoked_fingerprints: Vec::new(),
             require_trusted_pairing: false,
+            temp_pairing_remaining_secs: 0,
             permission_policy: PermissionPolicy::default(),
             ssh_hosts: Vec::new(),
             callers: Vec::new(),
             activity_records: Vec::new(),
             pending_inbound: Vec::new(),
+            pending_circle_invites: Vec::new(),
+            pending_outbound_circle_invites: Vec::new(),
             active_focus: String::new(),
             focus_reason: String::new(),
             discovered_peers: Vec::new(),
@@ -305,10 +393,18 @@ impl Default for AppSnapshot {
 }
 
 impl AppSnapshot {
+    pub(crate) fn automatic_drawer_edge(&self) -> Option<unbezel_proto::Edge> {
+        if self.local_device.is_none()
+            || self.circles.is_empty()
+            || self.table_drawer_mode == crate::config::DrawerMode::Off
+        {
+            return None;
+        }
+        crate::table_drawer::parse_drawer_edge(&self.table_drawer_edge)
+    }
+
     pub(crate) fn local_id(&self) -> &str {
-        self.local_device
-            .as_ref()
-            .map_or("本机", |d| d.id.as_str())
+        self.local_device.as_ref().map_or("本机", |d| d.id.as_str())
     }
 
     pub(crate) fn mcp_config_json(&self) -> String {
@@ -318,9 +414,16 @@ impl AppSnapshot {
         )
     }
 
-    pub(crate) fn qr_uri(&self) -> Option<String> {
-        let addr = self.listen_addr.as_deref()?;
-        Some(build_qr_uri(addr, self.local_id(), &self.fingerprint))
+    /// Returns true only when listening on a non-loopback, non-unspecified LAN address.
+    pub(crate) fn has_usable_listen_addr(&self) -> bool {
+        if !self.listening {
+            return false;
+        }
+        let Some(raw) = self.listen_addr.as_deref() else {
+            return false;
+        };
+        raw.parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| !addr.ip().is_loopback() && !addr.ip().is_unspecified())
     }
 
     pub(crate) fn peer_relation(&self, device_id: &str) -> PeerRelation {
@@ -419,23 +522,57 @@ impl AppSnapshot {
             .any(|st| st.stage.is_busy())
     }
 
-    /// Returns `true` when the global update banner should be displayed.
-    pub(crate) fn should_show_update_banner(&self) -> bool {
-        if self.any_update_busy()
-            || matches!(
-                self.local_update.stage,
-                UpdateStage::Installing | UpdateStage::Restarting
+    /// Returns `true` if any active update work beyond silent checking (download/verify/install/restart) is running.
+    pub(crate) fn any_update_installing(&self) -> bool {
+        let is_active_install = |stage: UpdateStage| {
+            matches!(
+                stage,
+                UpdateStage::Downloading
+                    | UpdateStage::Verifying
+                    | UpdateStage::Installing
+                    | UpdateStage::Restarting
             )
-        {
+        };
+        if is_active_install(self.local_update.stage) {
             return true;
         }
+        self.peer_updates
+            .values()
+            .any(|st| is_active_install(st.stage))
+    }
+
+    /// Returns `true` when an unskipped newer release is available for local or any personal peer.
+    pub(crate) fn has_unskipped_update(&self) -> bool {
         let Some(ver) = self.latest_available_version() else {
             return false;
         };
-        if self.upgradable_device_count() == 0 {
-            return false;
+        self.upgradable_device_count() > 0
+            && self.skipped_update_version.as_deref() != Some(ver.as_str())
+    }
+
+    /// Unified AirDrop-style visibility mode combining listener state & strict pairing.
+    pub(crate) fn visibility_mode(&self) -> &'static str {
+        if !self.listening {
+            "hidden"
+        } else if self.require_trusted_pairing {
+            "trusted_only"
+        } else {
+            "discoverable"
         }
-        self.skipped_update_version.as_deref() != Some(ver.as_str())
+    }
+
+    /// Best-effort check for whether `cli_path` points to an existing executable on disk.
+    pub(crate) fn cli_available(&self) -> bool {
+        let p = Path::new(&self.cli_path);
+        if p.is_absolute() || self.cli_path.contains(std::path::MAIN_SEPARATOR) {
+            return p.is_file();
+        }
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                let candidate = dir.join(&self.cli_path);
+                candidate.is_file() || dir.join(format!("{}.exe", self.cli_path)).is_file()
+            })
+        })
     }
 }
 
@@ -456,11 +593,58 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
 }
 
 pub(crate) fn format_time_hms(ts_ms: u64) -> String {
-    let secs = (ts_ms / 1000) % 86_400;
-    let h = (secs / 3600) % 24;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
+    let offset = LOCAL_TZ_OFFSET_SECS.load(Ordering::Relaxed);
+    let unix_secs = i64::try_from(ts_ms / 1000).unwrap_or(0);
+    let local_day_secs = (unix_secs.saturating_add(offset)).rem_euclid(86_400);
+    let h = local_day_secs / 3600;
+    let m = (local_day_secs % 3600) / 60;
+    let s = local_day_secs % 60;
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+pub(crate) fn parked_status_label(status: &str) -> &'static str {
+    match status {
+        "parked" => "等待接收",
+        "receiving" => "正在接收",
+        "completed" => "已完成",
+        "failed" => "接收失败",
+        _ => "待处理",
+    }
+}
+
+pub(crate) fn mime_types_label(mimes: &[String]) -> String {
+    if mimes.is_empty() {
+        return "未知内容".to_owned();
+    }
+    let mut labels: Vec<&str> = Vec::new();
+    for m in mimes {
+        let lower = m.to_ascii_lowercase();
+        let label = if lower.starts_with("image/") {
+            "图片"
+        } else if lower == "text/html" {
+            "富文本"
+        } else if lower.starts_with("text/") {
+            "纯文本"
+        } else {
+            "文件/数据"
+        };
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels.join(" / ")
+}
+
+pub(crate) fn command_outcome_label(outcome: &str) -> &'static str {
+    match outcome {
+        "completed" => "已执行",
+        "timed_out" => "执行超时",
+        "cancelled" => "已取消",
+        "denied" => "权限被拒",
+        "failed_to_start" => "启动失败",
+        "disconnected_unknown" => "连接中断（结果未知）",
+        _ => "状态未知",
+    }
 }
 
 pub(crate) fn platform_label(platform: &str) -> &'static str {
@@ -489,14 +673,15 @@ pub(crate) const fn relation_label(rel: PeerRelation) -> &'static str {
     match rel {
         PeerRelation::Personal => "我的设备",
         PeerRelation::SharedDevice => "共享设备",
-        PeerRelation::CircleMember => "共享圈成员（仅茶几）",
+        PeerRelation::CircleMember => "仅共享茶几",
     }
 }
 
-pub(crate) const fn device_mode_label(mode: DeviceMode) -> &'static str {
-    match mode {
-        DeviceMode::Personal => "个人设备",
-        DeviceMode::Shared => "共享设备",
+pub(crate) const fn relation_short_desc(rel: PeerRelation) -> &'static str {
+    match rel {
+        PeerRelation::Personal => "跨屏键鼠 + 自动剪贴板 + 文件直传",
+        PeerRelation::SharedDevice => "允许跨屏操控，剪贴板完全隔离",
+        PeerRelation::CircleMember => "仅共享茶几互传，不跨屏不互通剪贴板",
     }
 }
 
@@ -504,322 +689,16 @@ pub(crate) const fn circle_preset_label(preset: CirclePreset) -> &'static str {
     match preset {
         CirclePreset::Home => "家庭",
         CirclePreset::Team => "团队",
-        CirclePreset::Guest => "临时桌",
+        CirclePreset::Guest => "临时桌 (24h)",
     }
 }
 
-fn percent_encode_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(out, "%{b:02X}");
-        }
+pub(crate) const fn circle_preset_desc(preset: CirclePreset) -> &'static str {
+    match preset {
+        CirclePreset::Home => "家人长期共用共享茶几传照片与链接，客厅主机可作为公共设备加入",
+        CirclePreset::Team => "同事间互传构建产物与文件，共享测试机，各自剪贴板严格隔离",
+        CirclePreset::Guest => "会议或访客临时互传文件，24 小时后自动失效解散",
     }
-    out
-}
-
-fn trim_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-pub(crate) fn build_qr_uri(listen_addr: &str, device_id: &str, fp: &str) -> String {
-    let base = format!("unbezel://{listen_addr}");
-    let fp_part = if fp.is_empty() {
-        String::new()
-    } else {
-        format!("fp={}", percent_encode_component(fp))
-    };
-    let short_id = trim_utf8_bytes(device_id, 18);
-    let full = if fp_part.is_empty() {
-        format!("{base}?id={}", percent_encode_component(short_id))
-    } else {
-        format!(
-            "{base}?id={}&{fp_part}",
-            percent_encode_component(short_id)
-        )
-    };
-    if full.len() <= 132 {
-        full
-    } else if fp_part.is_empty() {
-        base
-    } else {
-        format!("{base}?{fp_part}")
-    }
-}
-
-/// Pure-Rust offline ISO/IEC 18004 QR Code matrix (Byte mode, ECC-L, Version 1..6).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct QrMatrix {
-    pub(crate) size: usize,
-    pub(crate) modules: Vec<bool>,
-}
-
-impl QrMatrix {
-    #[allow(clippy::too_many_lines, clippy::cast_possible_wrap)]
-    pub(crate) fn encode(text: &str) -> Option<Self> {
-        struct QrSpec {
-            size: usize,
-            data_cw: usize,
-            ec_cw: usize,
-            blocks: usize,
-            align: &'static [usize],
-        }
-        const SPECS: [QrSpec; 6] = [
-            QrSpec { size: 21, data_cw: 19, ec_cw: 7, blocks: 1, align: &[] },
-            QrSpec { size: 25, data_cw: 34, ec_cw: 10, blocks: 1, align: &[6, 18] },
-            QrSpec { size: 29, data_cw: 55, ec_cw: 15, blocks: 1, align: &[6, 22] },
-            QrSpec { size: 33, data_cw: 80, ec_cw: 20, blocks: 1, align: &[6, 26] },
-            QrSpec { size: 37, data_cw: 108, ec_cw: 26, blocks: 1, align: &[6, 30] },
-            QrSpec { size: 41, data_cw: 136, ec_cw: 18, blocks: 2, align: &[6, 34] },
-        ];
-
-        let bytes = text.as_bytes();
-        let spec = SPECS.iter().find(|s| bytes.len() + 2 <= s.data_cw)?;
-
-        let mut bits: Vec<u8> = Vec::with_capacity(spec.data_cw * 8);
-        let push_bits = |bits: &mut Vec<u8>, val: usize, len: usize| {
-            for i in (0..len).rev() {
-                bits.push(((val >> i) & 1) as u8);
-            }
-        };
-        push_bits(&mut bits, 0b0100, 4);
-        push_bits(&mut bits, bytes.len(), 8);
-        for &b in bytes {
-            push_bits(&mut bits, usize::from(b), 8);
-        }
-        let rem = (spec.data_cw * 8).saturating_sub(bits.len()).min(4);
-        push_bits(&mut bits, 0, rem);
-        while !bits.len().is_multiple_of(8) {
-            bits.push(0);
-        }
-
-        let mut cw: Vec<u8> = Vec::with_capacity(spec.data_cw);
-        for chunk in bits.as_chunks::<8>().0 {
-            let mut v = 0u8;
-            for &bit in chunk {
-                v = (v << 1) | bit;
-            }
-            cw.push(v);
-        }
-        let mut pad_idx = 0usize;
-        while cw.len() < spec.data_cw {
-            cw.push(if pad_idx.is_multiple_of(2) { 0xEC } else { 0x11 });
-            pad_idx += 1;
-        }
-
-        let block_len = spec.data_cw / spec.blocks;
-        let mut data_blocks = Vec::with_capacity(spec.blocks);
-        let mut ec_blocks = Vec::with_capacity(spec.blocks);
-        for b in 0..spec.blocks {
-            let slice = &cw[b * block_len..(b + 1) * block_len];
-            data_blocks.push(slice.to_vec());
-            ec_blocks.push(rs_remainder(slice, spec.ec_cw));
-        }
-        let mut stream = Vec::with_capacity(spec.data_cw + spec.blocks * spec.ec_cw);
-        for i in 0..block_len {
-            for blk in &data_blocks {
-                stream.push(blk[i]);
-            }
-        }
-        for i in 0..spec.ec_cw {
-            for blk in &ec_blocks {
-                stream.push(blk[i]);
-            }
-        }
-
-        let n = spec.size;
-        let mut mat = vec![0i8; n * n];
-        let mut func = vec![false; n * n];
-        let set_fn = |mat: &mut [i8], func: &mut [bool], r: isize, c: isize, dark: bool| {
-            if r >= 0 && r < n as isize && c >= 0 && c < n as isize {
-                let idx = (r as usize) * n + (c as usize);
-                mat[idx] = if dark { 1 } else { -1 };
-                func[idx] = true;
-            }
-        };
-        let draw_finder = |mat: &mut [i8], func: &mut [bool], r0: isize, c0: isize| {
-            for r in -1..=7 {
-                for c in -1..=7 {
-                    let dark = (0..=6).contains(&r)
-                        && (0..=6).contains(&c)
-                        && (r == 0
-                            || r == 6
-                            || c == 0
-                            || c == 6
-                            || ((2..=4).contains(&r) && (2..=4).contains(&c)));
-                    set_fn(mat, func, r0 + r, c0 + c, dark);
-                }
-            }
-        };
-        draw_finder(&mut mat, &mut func, 0, 0);
-        draw_finder(&mut mat, &mut func, 0, (n - 7) as isize);
-        draw_finder(&mut mat, &mut func, (n - 7) as isize, 0);
-        for i in 8..(n - 8) {
-            let dark = i.is_multiple_of(2);
-            set_fn(&mut mat, &mut func, 6, i as isize, dark);
-            set_fn(&mut mat, &mut func, i as isize, 6, dark);
-        }
-        set_fn(&mut mat, &mut func, (n - 8) as isize, 8, true);
-        for &r in spec.align {
-            for &c in spec.align {
-                if (r < 9 && (c < 9 || c > n - 10)) || (r > n - 10 && c < 9) {
-                    continue;
-                }
-                for dr in -2..=2_isize {
-                    for dc in -2..=2_isize {
-                        let dark = dr.abs().max(dc.abs()) != 1;
-                        set_fn(&mut mat, &mut func, r as isize + dr, c as isize + dc, dark);
-                    }
-                }
-            }
-        }
-        for i in 0..9 {
-            func[8 * n + i] = true;
-            func[i * n + 8] = true;
-        }
-        for i in 0..8 {
-            func[8 * n + (n - 1 - i)] = true;
-            func[(n - 1 - i) * n + 8] = true;
-        }
-
-        let mut data_bits = Vec::with_capacity(stream.len() * 8);
-        for b in stream {
-            for i in (0..8).rev() {
-                data_bits.push((b >> i) & 1);
-            }
-        }
-        let mut bi = 0usize;
-        let mut up = true;
-        let mut col = (n - 1) as isize;
-        while col > 0 {
-            if col == 6 {
-                col -= 1;
-            }
-            for i in 0..n {
-                let row = if up { n - 1 - i } else { i };
-                for dc in 0..2_isize {
-                    let c = (col - dc) as usize;
-                    let idx = row * n + c;
-                    if !func[idx] {
-                        let bit = data_bits.get(bi).copied().unwrap_or(0);
-                        bi += 1;
-                        let mask = u8::from((row + c).is_multiple_of(2));
-                        mat[idx] = if (bit ^ mask) != 0 { 1 } else { -1 };
-                    }
-                }
-            }
-            up = !up;
-            col -= 2;
-        }
-
-        let fmt: u16 = 0x77C4;
-        let coords1 = [
-            (8, 0),
-            (8, 1),
-            (8, 2),
-            (8, 3),
-            (8, 4),
-            (8, 5),
-            (8, 7),
-            (8, 8),
-            (7, 8),
-            (5, 8),
-            (4, 8),
-            (3, 8),
-            (2, 8),
-            (1, 8),
-            (0, 8),
-        ];
-        let coords2 = [
-            (n - 1, 8),
-            (n - 2, 8),
-            (n - 3, 8),
-            (n - 4, 8),
-            (n - 5, 8),
-            (n - 6, 8),
-            (n - 7, 8),
-            (8, n - 8),
-            (8, n - 7),
-            (8, n - 6),
-            (8, n - 5),
-            (8, n - 4),
-            (8, n - 3),
-            (8, n - 2),
-            (8, n - 1),
-        ];
-        for i in 0..15 {
-            let dark = if ((fmt >> (14 - i)) & 1) != 0 { 1 } else { -1 };
-            mat[coords1[i].0 * n + coords1[i].1] = dark;
-            mat[coords2[i].0 * n + coords2[i].1] = dark;
-        }
-
-        Some(Self {
-            size: n,
-            modules: mat.into_iter().map(|v| v == 1).collect(),
-        })
-    }
-
-    pub(crate) fn get(&self, row: usize, col: usize) -> bool {
-        self.modules
-            .get(row * self.size + col)
-            .copied()
-            .unwrap_or(false)
-    }
-}
-
-fn rs_remainder(data: &[u8], ec_len: usize) -> Vec<u8> {
-    let mut gf_exp = [0u8; 512];
-    let mut gf_log = [0u8; 256];
-    let mut x = 1u16;
-    for (i, slot) in gf_exp.iter_mut().enumerate().take(255) {
-        *slot = x as u8;
-        gf_log[x as usize] = i as u8;
-        x <<= 1;
-        if (x & 0x100) != 0 {
-            x ^= 0x11D;
-        }
-    }
-    for i in 255..512 {
-        gf_exp[i] = gf_exp[i - 255];
-    }
-    let gf_mul = |a: u8, b: u8| -> u8 {
-        if a == 0 || b == 0 {
-            0
-        } else {
-            gf_exp[usize::from(gf_log[usize::from(a)]) + usize::from(gf_log[usize::from(b)])]
-        }
-    };
-
-    let mut poly = vec![1u8];
-    for &f in gf_exp.iter().take(ec_len) {
-        let mut next = vec![0u8; poly.len() + 1];
-        for (j, &g) in poly.iter().enumerate() {
-            next[j] ^= g;
-            next[j + 1] ^= gf_mul(g, f);
-        }
-        poly = next;
-    }
-
-    let mut res = vec![0u8; ec_len];
-    for &b in data {
-        let factor = b ^ res[0];
-        res.rotate_left(1);
-        res[ec_len - 1] = 0;
-        for i in 0..ec_len {
-            res[i] ^= gf_mul(poly[i + 1], factor);
-        }
-    }
-    res
 }
 
 #[cfg(test)]
@@ -827,22 +706,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qr_matrix_encodes_unbezel_uri() {
-        let uri = build_qr_uri("192.168.1.42:54466", "macbook-pro", "AB12-CD34-EF56");
-        assert!(uri.starts_with("unbezel://192.168.1.42:54466?"));
-        let qr = QrMatrix::encode(&uri).expect("QR should encode valid URI");
-        assert!(qr.size >= 21 && qr.size <= 41);
-        // Top-left finder pattern corner is always dark
-        assert!(qr.get(0, 0));
-        assert!(qr.get(0, 6));
-        assert!(qr.get(6, 0));
-    }
-
-    #[test]
     fn format_bytes_human_readable() {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
+    }
+
+    #[test]
+    fn command_outcome_and_visibility_labels_cover_all_states() {
+        assert_eq!(command_outcome_label("completed"), "已执行");
+        assert_eq!(command_outcome_label("timed_out"), "执行超时");
+        assert_eq!(command_outcome_label("cancelled"), "已取消");
+        assert_eq!(command_outcome_label("denied"), "权限被拒");
+        assert_eq!(command_outcome_label("failed_to_start"), "启动失败");
+        assert_eq!(
+            command_outcome_label("disconnected_unknown"),
+            "连接中断（结果未知）"
+        );
+        assert_eq!(command_outcome_label("unexpected_value"), "状态未知");
+
+        let mut snap = AppSnapshot {
+            listening: false,
+            require_trusted_pairing: false,
+            ..AppSnapshot::default()
+        };
+        assert_eq!(snap.visibility_mode(), "hidden");
+        snap.listening = true;
+        assert_eq!(snap.visibility_mode(), "discoverable");
+        snap.require_trusted_pairing = true;
+        assert_eq!(snap.visibility_mode(), "trusted_only");
+
+        snap.listen_addr = Some("127.0.0.1:54466".to_owned());
+        assert!(!snap.has_usable_listen_addr());
+
+        snap.listen_addr = Some("0.0.0.0:54466".to_owned());
+        assert!(!snap.has_usable_listen_addr());
+
+        snap.listen_addr = Some("192.168.1.42:54466".to_owned());
+        assert!(snap.has_usable_listen_addr());
     }
 }
 

@@ -252,6 +252,11 @@ impl CircleInvite {
         }
         Ok(invite)
     }
+
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms
+            .is_some_and(|exp| exp > 0 && now_ms >= exp)
+    }
 }
 
 /// Shareable invite payload allowing another device of the SAME person to join their personal space.
@@ -334,7 +339,8 @@ mod tests {
     #[test]
     fn space_identity_persists_and_invites_roundtrip() {
         let dir = std::env::temp_dir().join(format!(
-            "unbezel-space-test-{}",
+            "unbezel-space-test-{}-{}",
+            std::process::id(),
             now_epoch_ms()
         ));
         let path = dir.join("space.json");
@@ -380,6 +386,20 @@ mod tests {
             SpaceInvite::decode_code(&sp_code).expect("decode space invite"),
             sp_invite
         );
+
+        let expired_invite = CircleInvite {
+            circle_id: guest.circle_id.clone(),
+            name: guest.name.clone(),
+            preset: CirclePreset::Guest,
+            inviter_device_id: "mac-dev".to_owned(),
+            inviter_fingerprint: "AA11-BB22-CC33".to_owned(),
+            inviter_owner: "小熊".to_owned(),
+            inviter_addr: Some("192.168.1.10:54466".to_owned()),
+            expires_at_ms: Some(1_000),
+        };
+        assert!(expired_invite.is_expired(1_000));
+        assert!(expired_invite.is_expired(5_000));
+        assert!(!expired_invite.is_expired(999));
 
         let _ = fs::remove_dir_all(&dir);
     }

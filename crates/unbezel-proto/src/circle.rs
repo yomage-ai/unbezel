@@ -262,3 +262,29 @@ impl SharedTableItem {
         }
     }
 }
+
+/// Direct LAN point-to-point invitation asking a peer to join a Shared Circle (zero invite codes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CircleInviteOffer {
+    pub invite_id: u64,
+    pub circle_id: String,
+    pub name: String,
+    pub preset: CirclePreset,
+    pub inviter_owner: String,
+    pub expires_at_ms: Option<u64>,
+}
+
+impl CircleInviteOffer {
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms.is_some_and(|exp| exp > 0 && now_ms >= exp)
+    }
+}
+
+/// Peer's response to a [`CircleInviteOffer`], including whether they joined as a Shared Device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CircleInviteReply {
+    pub invite_id: u64,
+    pub circle_id: String,
+    pub accepted: bool,
+    pub as_shared_device: bool,
+}

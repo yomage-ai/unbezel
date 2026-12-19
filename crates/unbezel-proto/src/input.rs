@@ -4,7 +4,7 @@ use crate::{
     agent::{
         AgentAction, AgentActionResponse, AgentStateSnapshot, ScreenCaptureRequest,
     },
-    circle::{ControlLeaseInfo, SharedTableItem},
+    circle::{CircleInviteOffer, CircleInviteReply, ControlLeaseInfo, SharedTableItem},
     device::{DeviceId, DeviceInfo, DisplaySpec},
     ops::{
         DeviceCapabilityReport, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
@@ -367,4 +367,8 @@ pub enum ControlMessage {
     AppUpdateQuery,
     /// Ask a peer in the same personal space to check or execute an in-app self-update.
     AppUpdateTrigger(Box<UpdateTriggerRequest>),
+    /// Direct LAN invitation asking a peer to join one of the sender's Shared Circles.
+    CircleInviteOffer(Box<CircleInviteOffer>),
+    /// Invitee's acceptance/rejection response to a [`ControlMessage::CircleInviteOffer`].
+    CircleInviteReply(CircleInviteReply),
 }

@@ -20,6 +20,14 @@ use unbezel_transport::{
 };
 
 pub(crate) fn run_live_command(args: &[String]) {
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
+    {
+        print_run_help();
+        return;
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -29,6 +37,25 @@ pub(crate) fn run_live_command(args: &[String]) {
         eprintln!("live session error: {err}");
         std::process::exit(1);
     }
+}
+
+fn print_run_help() {
+    println!(
+        "Usage: unbezel-cli run [options]\n\n\
+         Options:\n\
+         \x20 --mode <listen|connect>   运行模式（默认 listen）\n\
+         \x20 --target <auto|ip:port>   connect 模式的目标设备（默认 auto 局域网发现）\n\
+         \x20 --id <name>               本机设备名称（默认按系统自动生成）\n\
+         \x20 --side <left|right|top|bottom>  对端屏幕相对本机的默认方向（默认 right）\n\
+         \x20 --port <n>                监听端口（默认 0 自动分配）\n\
+         \x20 --inbox <dir>             接收文件保存目录（默认 ~/Downloads/Unbezel）\n\
+         \x20 --allow-agent             允许远端截屏、输入与授权目录读文件（默认关闭）\n\
+         \x20 --allow-command-exec      允许远端执行原生 Shell 命令（默认关闭）\n\
+         \x20 --allow-file-write        允许远端写入授权目录文件（默认关闭）\n\
+         \x20 --allow-file-root <dir>   授权读写目录白名单\n\
+         \x20 --headless                跳过本机原生键鼠捕获（适合纯控制端 / CI）\n\
+         \x20 --once                    单次会话结束后退出，不自动等待重连"
+    );
 }
 
 #[allow(clippy::too_many_lines)]
@@ -48,10 +75,7 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
     let allowed_file_root = parse_flag(args, "--allow-file-root");
     let headless = has_flag(args, "--headless");
     let once = has_flag(args, "--once");
-    let inbox = parse_flag(args, "--inbox").map_or_else(
-        || std::env::temp_dir().join("unbezel-shelf-inbox"),
-        PathBuf::from,
-    );
+    let inbox = parse_flag(args, "--inbox").map_or_else(default_cli_inbox_dir, PathBuf::from);
 
     // Pre-flight native platform initialization BEFORE connecting/listening so permission errors
     // fail fast and OS hooks persist seamlessly across peer reconnects.
@@ -399,6 +423,13 @@ fn parse_edge(raw: &str) -> Edge {
         "bottom" => Edge::Bottom,
         _ => Edge::Right,
     }
+}
+
+fn default_cli_inbox_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return PathBuf::from(home).join("Downloads").join("Unbezel");
+    }
+    std::env::temp_dir().join("unbezel-shelf-inbox")
 }
 
 fn default_id() -> String {

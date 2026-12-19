@@ -9,6 +9,7 @@ base64.workspace = true
 cpui.workspace = true
 cpui-desktop.workspace = true
 flate2.workspace = true
+png.workspace = true
 reqwest.workspace = true
 rfd.workspace = true
 ring.workspace = true

@@ -7,6 +7,33 @@ use crate::error::CoreError;
 /// Maximum millimeter gap tolerated between two adjacent screen seams.
 pub const SEAM_EPSILON_MM: f32 = 2.0;
 
+/// Returns whether two physical millimeter screen boxes share a crossable seam according to
+/// [`SpaceLayout::find_crossing`] (`seam_gap <= SEAM_EPSILON_MM` and perpendicular span overlap
+/// within `SEAM_EPSILON_MM`, including near-corner crossings).
+pub fn screens_can_cross(
+    a_origin_mm: (f32, f32),
+    a_size_mm: (f32, f32),
+    b_origin_mm: (f32, f32),
+    b_size_mm: (f32, f32),
+) -> bool {
+    let (ax0, ay0) = a_origin_mm;
+    let (ax1, ay1) = (ax0 + a_size_mm.0, ay0 + a_size_mm.1);
+    let (bx0, by0) = b_origin_mm;
+    let (bx1, by1) = (bx0 + b_size_mm.0, by0 + b_size_mm.1);
+
+    let horiz_touch =
+        (bx0 - ax1).abs() <= SEAM_EPSILON_MM || (ax0 - bx1).abs() <= SEAM_EPSILON_MM;
+    let vert_span_ok = ay1.min(by1) - ay0.max(by0) >= -SEAM_EPSILON_MM;
+    if horiz_touch && vert_span_ok {
+        return true;
+    }
+
+    let vert_touch =
+        (by0 - ay1).abs() <= SEAM_EPSILON_MM || (ay0 - by1).abs() <= SEAM_EPSILON_MM;
+    let horiz_span_ok = ax1.min(bx1) - ax0.max(bx0) >= -SEAM_EPSILON_MM;
+    vert_touch && horiz_span_ok
+}
+
 /// Entry inset in pixels so crossing into a neighbor does not immediately bounce back.
 pub const ENTRY_INSET_PX: f32 = 10.0;
 

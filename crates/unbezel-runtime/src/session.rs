@@ -1384,7 +1384,9 @@ impl LivePeerRuntime {
             | ControlMessage::TableItemTake { .. }
             | ControlMessage::AppUpdateStatus(_)
             | ControlMessage::AppUpdateQuery
-            | ControlMessage::AppUpdateTrigger(_) => {}
+            | ControlMessage::AppUpdateTrigger(_)
+            | ControlMessage::CircleInviteOffer(_)
+            | ControlMessage::CircleInviteReply(_) => {}
         }
     }
 

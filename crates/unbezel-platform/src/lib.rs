@@ -95,6 +95,70 @@ pub fn open_permission_settings(kind: PermissionKind) -> Result<(), PlatformErro
     }
 }
 
+/// Returns an opaque monotonic token for the OS drag-and-drop pasteboard when supported
+/// (macOS `NSPasteboardNameDrag.changeCount`), enabling zero-false-positive detection of
+/// active OS file/content drag sessions without polling during normal pointer movement.
+pub fn os_drag_pasteboard_token() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::drag_pasteboard_token()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Returns `true` when the OS drag-and-drop pasteboard currently contains file URLs or promised
+/// files (macOS `NSPasteboardNameDrag`), preventing non-file drags (text/tabs) from opening the
+/// Shared Coffee Table drawer.
+pub fn os_drag_has_files() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::drag_pasteboard_has_files()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Starts a native OS drag-and-drop session carrying local files/folders out of Unbezel's UI
+/// (e.g., dragging from the Shared Coffee Table onto Desktop, Finder, or another app).
+pub fn start_os_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::start_file_drag(paths)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = paths;
+        Err(PlatformError::UnsupportedPlatform(
+            "native outbound file drag is currently implemented on macOS",
+        ))
+    }
+}
+
+/// Returns `true` while Unbezel itself owns an active native OS outbound file drag session.
+pub fn os_outbound_drag_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::is_outbound_drag_active()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Clears the outbound file-drag active guard (called on global mouse-up).
+pub fn clear_os_outbound_drag() {
+    #[cfg(target_os = "macos")]
+    {
+        mac::clear_outbound_drag();
+    }
+}
+
 /// Queries the primary display's pixel resolution and physical millimeter dimensions.
 pub fn query_primary_display() -> DisplaySpec {
     #[cfg(target_os = "windows")]

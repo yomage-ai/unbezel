@@ -365,6 +365,40 @@ impl TrustStore {
         }
     }
 
+    /// Removes a provisional or rejected peer fingerprint from trusted memory without permanently banning it.
+    pub fn unapprove_code(&self, code: &str) {
+        let norm = normalize_fp_code(code);
+        if norm.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.write() {
+            guard.trusted.retain(|fp| {
+                normalize_fp_code(&fp.short_code()) != norm
+                    && normalize_fp_code(&fp.full_hex()) != norm
+            });
+            guard.trusted_codes.remove(&norm);
+        }
+    }
+
+    /// Replaces all in-memory trusted pins (including any provisional TOFU entries) with the
+    /// exact set of user-approved pairing codes.
+    pub fn sync_approved_codes<I, S>(&self, codes: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.trusted.clear();
+            guard.trusted_codes.clear();
+            for raw in codes {
+                let norm = normalize_fp_code(raw.as_ref());
+                if !norm.is_empty() && !guard.revoked_codes.contains(&norm) {
+                    guard.trusted_codes.insert(norm);
+                }
+            }
+        }
+    }
+
     pub fn is_trusted(&self, fp: PeerFingerprint) -> bool {
         self.inner.read().is_ok_and(|guard| {
             let short = normalize_fp_code(&fp.short_code());
@@ -387,7 +421,7 @@ impl TrustStore {
     }
 
     pub fn verify_or_record(&self, fp: PeerFingerprint) -> bool {
-        let Ok(mut guard) = self.inner.write() else {
+        let Ok(guard) = self.inner.read() else {
             return false;
         };
         let short = normalize_fp_code(&fp.short_code());
@@ -404,7 +438,8 @@ impl TrustStore {
         match guard.mode {
             TrustMode::PinnedOnly => false,
             TrustMode::AllowPairingTofu => {
-                guard.trusted.insert(fp);
+                // Allow the handshake to complete for interactive app-level pairing approval
+                // without promoting an unapproved peer into the pinned trust set.
                 true
             }
         }
@@ -553,5 +588,23 @@ mod tests {
         assert!(trust.verify_or_record(id1.fingerprint()));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_only_rejects_unapproved_tofu_peer() {
+        let approved = NodeIdentity::generate("approved").expect("approved");
+        let rejected = NodeIdentity::generate("rejected").expect("rejected");
+        let trust = TrustStore::allow_pairing_tofu();
+
+        // Unapproved peer can finish initial handshake under TOFU for app-level review
+        assert!(trust.verify_or_record(rejected.fingerprint()));
+        // Explicit approval only adds the approved peer
+        trust.trust_code(&approved.fingerprint().short_code());
+        // Switching to PinnedOnly must reject the unapproved/rejected peer immediately
+        trust.sync_approved_codes([approved.fingerprint().short_code()]);
+        trust.set_mode(TrustMode::PinnedOnly);
+
+        assert!(trust.verify_or_record(approved.fingerprint()));
+        assert!(!trust.verify_or_record(rejected.fingerprint()));
     }
 }

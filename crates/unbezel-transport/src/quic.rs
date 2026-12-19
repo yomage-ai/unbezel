@@ -26,8 +26,8 @@ use tokio::{
     time::timeout,
 };
 use unbezel_proto::{
-    CapturedScreen, ControlMessage, DatagramFrame, DeviceInfo, PROTOCOL_VERSION, PayloadId,
-    encode_frame,
+    CapturedScreen, CircleInviteOffer, ControlMessage, DatagramFrame, DeviceInfo, PROTOCOL_VERSION,
+    PayloadId, encode_frame,
 };
 
 use crate::{
@@ -53,6 +53,12 @@ pub const UNBEZEL_BULK_ALPN: &[u8] = b"unbezel-bulk/1";
 
 /// Control stream tag sent by dual-connection peers: followed by 16-byte pairing token then `Hello`.
 const STREAM_TAG_CONTROL_DUAL: u8 = 0x11;
+
+/// Control stream tag for single-connection handshake immediately carrying a `CircleInviteOffer`.
+const STREAM_TAG_CONTROL_INVITE: u8 = 0x13;
+
+/// Control stream tag for dual-connection handshake immediately carrying a `CircleInviteOffer`.
+const STREAM_TAG_CONTROL_DUAL_INVITE: u8 = 0x14;
 
 /// Initial 17-byte uni-stream header on `unbezel-bulk/1` carrying `[0x10, token[0..16]]`.
 const STREAM_TAG_BULK_BIND: u8 = 0x10;
@@ -348,6 +354,11 @@ impl Drop for QuicNodeInner {
     fn drop(&mut self) {
         // Stop accepting new incoming connections when the last `QuicNode` handle is dropped,
         // without tearing down existing `PeerSession`s that may outlive the `QuicNode`.
+        self.endpoint.set_server_config(None);
+        self.bulk_endpoint.set_server_config(None);
+        for ep in &self.stripe_endpoints {
+            ep.set_server_config(None);
+        }
         self.pairing.clear();
         self.acceptor_task.abort();
         for task in &self.stripe_acceptor_tasks {
@@ -524,7 +535,7 @@ impl QuicNode {
                     .await?
             }
             Err(primary_connecting) => {
-                self.connect_full_1rtt(primary_connecting, bulk_connecting)
+                self.connect_full_1rtt(primary_connecting, bulk_connecting, None)
                     .await?
             }
         };
@@ -538,6 +549,122 @@ impl QuicNode {
             );
         }
         Ok(session)
+    }
+
+    /// Initiates a 1-RTT mutual-TLS QUIC session carrying an initial [`CircleInviteOffer`]
+    /// atomically as part of the control-stream handshake (zero race, zero invite codes).
+    pub async fn connect_with_circle_invite(
+        &self,
+        addr: SocketAddr,
+        offer: CircleInviteOffer,
+    ) -> Result<PeerSession, TransportError> {
+        let server_name = "unbezel.local";
+        let primary_connecting = self.inner.endpoint.connect(addr, server_name)?;
+        let bulk_connecting = self.inner.bulk_endpoint.connect(addr, server_name).ok();
+        let session = self
+            .connect_full_1rtt(primary_connecting, bulk_connecting, Some(&offer))
+            .await?;
+
+        if session.has_dedicated_bulk_connection() {
+            spawn_client_stripe_lane_connector(
+                session.clone(),
+                self.inner.stripe_endpoints.clone(),
+                self.inner.trust.clone(),
+                self.inner.config.control_stream_priority,
+            );
+        }
+        Ok(session)
+    }
+
+    /// Races multiple candidate peer addresses to deliver a direct LAN [`CircleInviteOffer`].
+    pub async fn connect_best_with_circle_invite(
+        &self,
+        addrs: &[SocketAddr],
+        offer: CircleInviteOffer,
+    ) -> Result<PeerSession, TransportError> {
+        let mut unique: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+        for &addr in addrs {
+            if !unique.contains(&addr) {
+                unique.push(addr);
+            }
+        }
+        if unique.is_empty() {
+            return Err(TransportError::Handshake(
+                "no candidate peer addresses provided".to_owned(),
+            ));
+        }
+        if unique.len() == 1 {
+            return self.connect_with_circle_invite(unique[0], offer).await;
+        }
+
+        let won = Arc::new(AtomicBool::new(false));
+        let mut in_flight: JoinSet<Result<PeerSession, TransportError>> = JoinSet::new();
+
+        let spawn_attempt =
+            |set: &mut JoinSet<Result<PeerSession, TransportError>>, addr: SocketAddr| {
+                let node = self.clone();
+                let won_flag = Arc::clone(&won);
+                let inv = offer.clone();
+                set.spawn(async move {
+                    let session = node.connect_with_circle_invite(addr, inv).await?;
+                    if won_flag.swap(true, Ordering::AcqRel) {
+                        session.close("happy eyeballs superseded");
+                        return Err(TransportError::Disconnected);
+                    }
+                    Ok(session)
+                });
+            };
+
+        spawn_attempt(&mut in_flight, unique[0]);
+        let mut next_idx = 1usize;
+        let mut last_err: Option<TransportError> = None;
+        let stagger = tokio::time::sleep(HAPPY_EYEBALLS_STAGGER);
+        tokio::pin!(stagger);
+
+        while next_idx < unique.len() || !in_flight.is_empty() {
+            if next_idx < unique.len() {
+                tokio::select! {
+                    biased;
+                    Some(join_res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                        match join_res {
+                            Ok(Ok(winner)) => {
+                                drain_and_abort_losers(&mut in_flight);
+                                return Ok(winner);
+                            }
+                            Ok(Err(err)) => {
+                                last_err = Some(err);
+                                spawn_attempt(&mut in_flight, unique[next_idx]);
+                                next_idx += 1;
+                                stagger
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    () = &mut stagger => {
+                        spawn_attempt(&mut in_flight, unique[next_idx]);
+                        next_idx += 1;
+                        stagger
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER);
+                    }
+                }
+            } else if let Some(join_res) = in_flight.join_next().await {
+                match join_res {
+                    Ok(Ok(winner)) => {
+                        drain_and_abort_losers(&mut in_flight);
+                        return Ok(winner);
+                    }
+                    Ok(Err(err)) => {
+                        last_err = Some(err);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or(TransportError::Disconnected))
     }
 
     /// Races multiple candidate peer addresses using staggered Happy Eyeballs (25 ms stagger,
@@ -777,13 +904,16 @@ impl QuicNode {
             self.inner.config.clone(),
             true,
             used_zero_rtt,
+            None,
         ))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn connect_full_1rtt(
         &self,
         primary_connecting: Connecting,
         bulk_connecting: Option<Connecting>,
+        initial_invite: Option<&CircleInviteOffer>,
     ) -> Result<PeerSession, TransportError> {
         let (connection, mut bulk_conn) = match bulk_connecting {
             Some(mut bulk_fut) => {
@@ -854,11 +984,27 @@ impl QuicNode {
 
         if let Some(token) = pair_token {
             let mut prefix = [0u8; 17];
-            prefix[0] = STREAM_TAG_CONTROL_DUAL;
+            prefix[0] = if initial_invite.is_some() {
+                STREAM_TAG_CONTROL_DUAL_INVITE
+            } else {
+                STREAM_TAG_CONTROL_DUAL
+            };
             prefix[1..17].copy_from_slice(&token);
             write_prefixed_control_frame(&mut ctrl_tx, &prefix, &hello).await?;
         } else {
-            write_prefixed_control_frame(&mut ctrl_tx, &[STREAM_TAG_CONTROL], &hello).await?;
+            let tag = if initial_invite.is_some() {
+                STREAM_TAG_CONTROL_INVITE
+            } else {
+                STREAM_TAG_CONTROL
+            };
+            write_prefixed_control_frame(&mut ctrl_tx, &[tag], &hello).await?;
+        }
+        if let Some(offer) = initial_invite {
+            write_control_frame(
+                &mut ctrl_tx,
+                &ControlMessage::CircleInviteOffer(Box::new(offer.clone())),
+            )
+            .await?;
         }
 
         let peer_hello = read_control_frame(&mut ctrl_rx)
@@ -876,7 +1022,28 @@ impl QuicNode {
             self.inner.config.clone(),
             true,
             false,
+            None,
         ))
+    }
+
+    /// Stops accepting any new inbound QUIC connections while keeping already-established
+    /// [`PeerSession`]s (including bulk and stripe lanes) alive and uninterrupted.
+    pub fn stop_accepting(&self) {
+        self.inner.endpoint.set_server_config(None);
+        self.inner.bulk_endpoint.set_server_config(None);
+        for ep in &self.inner.stripe_endpoints {
+            ep.set_server_config(None);
+        }
+        self.inner.pairing.clear();
+        self.inner.acceptor_task.abort();
+        for task in &self.inner.stripe_acceptor_tasks {
+            task.abort();
+        }
+        if let Ok(mut rx) = self.inner.accepted_rx.try_lock() {
+            while let Ok(session) = rx.try_recv() {
+                session.close("listener paused");
+            }
+        }
     }
 
     /// Closes primary, companion bulk, and stripe endpoints and notifies connected peers immediately.
@@ -1072,6 +1239,7 @@ async fn handle_incoming_bulk(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_incoming_primary(
     connection: Connection,
     primary_port: u16,
@@ -1093,16 +1261,22 @@ async fn handle_incoming_primary(
     let mut tag = [0u8; 1];
     ctrl_rx.read_exact(&mut tag).await?;
 
-    let pair_token = match tag[0] {
-        STREAM_TAG_CONTROL => None,
+    let (pair_token, has_initial_invite) = match tag[0] {
+        STREAM_TAG_CONTROL => (None, false),
+        STREAM_TAG_CONTROL_INVITE => (None, true),
         STREAM_TAG_CONTROL_DUAL => {
             let mut token = [0u8; 16];
             ctrl_rx.read_exact(&mut token).await?;
-            Some(token)
+            (Some(token), false)
+        }
+        STREAM_TAG_CONTROL_DUAL_INVITE => {
+            let mut token = [0u8; 16];
+            ctrl_rx.read_exact(&mut token).await?;
+            (Some(token), true)
         }
         other => {
             return Err(TransportError::Handshake(format!(
-                "expected control stream tag {STREAM_TAG_CONTROL:#x} or {STREAM_TAG_CONTROL_DUAL:#x}, got {other:#x}"
+                "expected control stream tag, got {other:#x}"
             )));
         }
     };
@@ -1128,6 +1302,25 @@ async fn handle_incoming_primary(
             return Err(err);
         }
         Err(err) => return Err(err),
+    };
+
+    let initial_invite = if has_initial_invite {
+        match timeout(BULK_BIND_READ_TIMEOUT, read_control_frame(&mut ctrl_rx)).await {
+            Ok(Ok(Some(ControlMessage::CircleInviteOffer(offer)))) => Some(*offer),
+            Ok(Ok(_)) => {
+                return Err(TransportError::Handshake(
+                    "expected CircleInviteOffer frame after invite Hello".to_owned(),
+                ));
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(TransportError::Handshake(
+                    "timed out reading CircleInviteOffer frame".to_owned(),
+                ));
+            }
+        }
+    } else {
+        None
     };
 
     // Wait for companion bulk pairing BEFORE replying `Hello`, so both ends have their bulk
@@ -1159,6 +1352,7 @@ async fn handle_incoming_primary(
         config.clone(),
         false,
         false,
+        initial_invite,
     );
 
     if session.has_dedicated_bulk_connection() {
@@ -1444,6 +1638,7 @@ pub struct PeerSession {
     used_zero_rtt: bool,
     stripe_coordinator: Arc<StripeCoordinator>,
     pending_bulk_handles: Arc<Mutex<VecDeque<IncomingBulkStream>>>,
+    initial_circle_invite: Arc<StdMutex<Option<CircleInviteOffer>>>,
 }
 
 impl PeerSession {
@@ -1458,6 +1653,7 @@ impl PeerSession {
         config: QuicConfig,
         is_outbound: bool,
         used_zero_rtt: bool,
+        initial_circle_invite: Option<CircleInviteOffer>,
     ) -> Self {
         let mut lanes = Vec::with_capacity(1 + EXTRA_STRIPE_LANES);
         let has_bulk = bulk_connection.is_some();
@@ -1479,7 +1675,16 @@ impl PeerSession {
             used_zero_rtt,
             stripe_coordinator: Arc::new(StripeCoordinator::default()),
             pending_bulk_handles: Arc::new(Mutex::new(VecDeque::new())),
+            initial_circle_invite: Arc::new(StdMutex::new(initial_circle_invite)),
         }
+    }
+
+    /// Takes the initial [`CircleInviteOffer`] delivered atomically in the handshake, if any.
+    pub fn take_initial_circle_invite(&self) -> Option<CircleInviteOffer> {
+        self.initial_circle_invite
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 
     pub fn remote_device(&self) -> &DeviceInfo {
@@ -2194,5 +2399,145 @@ mod tests {
         .expect_err("newer peer must be rejected");
         let new_msg = new_err.to_string();
         assert!(new_msg.contains("更新版本") && new_msg.contains("升级本机"));
+    }
+
+    #[tokio::test]
+    async fn stop_accepting_keeps_established_session_alive_while_refusing_new_peers() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use crate::identity::{NodeIdentity, TrustMode, TrustStore};
+
+        let server_id = NodeIdentity::generate("server").expect("server id");
+        let client1_id = NodeIdentity::generate("client1").expect("client1 id");
+        let client2_id = NodeIdentity::generate("client2").expect("client2 id");
+
+        let server = QuicNode::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            sample_dev("server"),
+            server_id,
+            TrustStore::new(TrustMode::AllowPairingTofu),
+            QuicConfig::default(),
+        )
+        .expect("bind server");
+        let server_addr = server.local_addr().expect("server addr");
+
+        let client1 = QuicNode::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            sample_dev("client1"),
+            client1_id,
+            TrustStore::new(TrustMode::AllowPairingTofu),
+            QuicConfig::default(),
+        )
+        .expect("bind client1");
+
+        let (accepted_res, connected_res) =
+            tokio::join!(server.accept(), client1.connect(server_addr));
+        let server_sess = accepted_res
+            .expect("accept ok")
+            .expect("accepted session");
+        let client_sess = connected_res.expect("client1 connected");
+
+        // Switch server into hidden/paused mode: must NOT drop client1, MUST refuse client2.
+        server.stop_accepting();
+
+        client_sess
+            .send_control(&ControlMessage::ReleaseAllInputs)
+            .await
+            .expect("existing session can still send");
+        let msg = timeout(Duration::from_secs(2), server_sess.recv_control())
+            .await
+            .expect("recv before timeout")
+            .expect("recv ok")
+            .expect("control message");
+        assert!(matches!(msg, ControlMessage::ReleaseAllInputs));
+
+        let client2 = QuicNode::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            sample_dev("client2"),
+            client2_id,
+            TrustStore::new(TrustMode::AllowPairingTofu),
+            QuicConfig::default(),
+        )
+        .expect("bind client2");
+        let dial_res = timeout(Duration::from_millis(600), client2.connect(server_addr)).await;
+        assert!(
+            matches!(dial_res, Err(_) | Ok(Err(_))),
+            "new peer must not connect after stop_accepting()"
+        );
+
+        client_sess.close("done");
+        server_sess.close("done");
+        client1.close("done");
+        client2.close("done");
+        server.close("done");
+    }
+
+    #[tokio::test]
+    async fn connect_with_circle_invite_delivers_offer_and_exchanges_reply() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use unbezel_proto::{CircleInviteReply, CirclePreset};
+        use crate::identity::{NodeIdentity, TrustMode, TrustStore};
+
+        let server_id = NodeIdentity::generate("invitee").expect("invitee id");
+        let client_id = NodeIdentity::generate("inviter").expect("inviter id");
+
+        let server = QuicNode::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            sample_dev("invitee"),
+            server_id,
+            TrustStore::new(TrustMode::AllowPairingTofu),
+            QuicConfig::default(),
+        )
+        .expect("bind server");
+        let server_addr = server.local_addr().expect("server addr");
+
+        let client = QuicNode::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            sample_dev("inviter"),
+            client_id,
+            TrustStore::new(TrustMode::AllowPairingTofu),
+            QuicConfig::default(),
+        )
+        .expect("bind client");
+
+        let offer = CircleInviteOffer {
+            invite_id: 77,
+            circle_id: "CR-HOME-7777".to_owned(),
+            name: "我家".to_owned(),
+            preset: CirclePreset::Home,
+            inviter_owner: "小熊".to_owned(),
+            expires_at_ms: None,
+        };
+
+        let (accepted_res, connected_res) = tokio::join!(
+            server.accept(),
+            client.connect_with_circle_invite(server_addr, offer.clone())
+        );
+        let server_sess = accepted_res.expect("accept ok").expect("accepted session");
+        let client_sess = connected_res.expect("client connected");
+
+        assert_eq!(server_sess.take_initial_circle_invite(), Some(offer));
+        assert!(server_sess.take_initial_circle_invite().is_none());
+
+        let reply = CircleInviteReply {
+            invite_id: 77,
+            circle_id: "CR-HOME-7777".to_owned(),
+            accepted: true,
+            as_shared_device: false,
+        };
+        server_sess
+            .send_control(&ControlMessage::CircleInviteReply(reply.clone()))
+            .await
+            .expect("send reply");
+        let got = timeout(Duration::from_secs(2), client_sess.recv_control())
+            .await
+            .expect("reply before timeout")
+            .expect("recv ok")
+            .expect("reply message");
+        assert_eq!(got, ControlMessage::CircleInviteReply(reply));
+
+        client_sess.close("done");
+        server_sess.close("done");
+        client.close("done");
+        server.close("done");
     }
 }

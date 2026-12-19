@@ -9,6 +9,7 @@
 pub mod agent_exec;
 pub mod audit;
 mod control_writer;
+mod drawer_gesture;
 pub mod hub;
 pub mod ipc;
 pub mod session;
@@ -42,4 +43,6 @@ pub use telemetry::{
     DEFAULT_FLIGHT_RING_CAPACITY, DiagnosticsSnapshot, FlightEvent, FlightEventKind,
     FlightRecorder, PeerRttStats, TelemetryCounters,
 };
-pub use unbezel_core::{Alignment, default_alignment_for_edge};
+pub use unbezel_core::{
+    Alignment, SEAM_EPSILON_MM, default_alignment_for_edge, screens_can_cross,
+};

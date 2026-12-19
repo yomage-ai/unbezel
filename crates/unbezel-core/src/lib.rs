@@ -18,6 +18,7 @@ pub use engine::{DeskEngine, EngineConfig, EngineEffect, EngineInput, PeerState}
 pub use error::CoreError;
 pub use keymap::{KeyTranslator, KeymapConfig};
 pub use layout::{
-    Alignment, CrossingMatch, PlacedDevice, SpaceLayout, default_alignment_for_edge,
+    Alignment, CrossingMatch, PlacedDevice, SEAM_EPSILON_MM, SpaceLayout,
+    default_alignment_for_edge, screens_can_cross,
 };
 pub use resistance::{EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker};

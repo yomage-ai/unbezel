@@ -11,7 +11,7 @@ use std::{
 };
 
 use cpui::Waker;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -24,11 +24,11 @@ use unbezel_platform::{
 };
 use unbezel_proto::{
     APP_VERSION, AgentAction, AgentKeyboardAction, AgentPointerAction, CallerIdentity, CallerKind,
-    CirclePreset, CommandOutcome, ControlLeaseInfo, DeviceCapabilities, DeviceId, DeviceInfo,
-    DeviceMode, DeviceRole, DeviceUpdateStatus, Edge, ImageFormat, MouseButton, PROTOCOL_VERSION,
-    PayloadId, PayloadKind, PeerAccessPolicy, PeerRelation, PermissionPolicy, Platform,
-    RemoteCommandRequest, ScreenCaptureRequest, SharedTableItem, SharedTableKind, UpdateStage,
-    UpdateTriggerRequest,
+    CircleInviteOffer, CircleInviteReply, CirclePreset, CommandOutcome, ControlLeaseInfo,
+    ControlMessage, DeviceCapabilities, DeviceId, DeviceInfo, DeviceMode, DeviceRole,
+    DeviceUpdateStatus, Edge, FocusReason, ImageFormat, MouseButton, PROTOCOL_VERSION, PayloadId,
+    PayloadKind, PeerAccessPolicy, PeerRelation, PermissionPolicy, Platform, RemoteCommandRequest,
+    ScreenCaptureRequest, SharedTableItem, SharedTableKind, UpdateStage, UpdateTriggerRequest,
 };
 use unbezel_runtime::{
     AppIpcRequest, DaemonControlState, DeskHubClient, DeskHubRuntime, DiagnosticsSnapshot,
@@ -37,14 +37,17 @@ use unbezel_runtime::{
     run_ssh_command, split_platform_bundle, start_ipc_server, strip_ssh_prefix,
 };
 use unbezel_transport::{
-    CircleInvite, CircleMembership, DiscoveredPeer, DiscoveryEvent, DiscoveryProfile,
-    DiscoveryService, NodeIdentity, PeerSession, QuicConfig, QuicNode, SpaceIdentity, SpaceInvite,
-    TransportError, TrustMode, TrustStore, default_identity_path, default_space_path,
-    run_network_doctor,
+    CircleMembership, DiscoveredPeer, DiscoveryEvent, DiscoveryProfile, DiscoveryService,
+    NodeIdentity, PeerSession, QuicConfig, QuicNode, SpaceIdentity, TransportError, TrustMode,
+    TrustStore, default_identity_path, default_space_path, run_network_doctor,
 };
 
 use crate::{
-    config::{AppConfig, PersistedTableItem},
+    config::{
+        AppConfig, DrawerMode, PersistedTableItem, ReconcileCirclesResult, default_inbox_dir,
+    },
+    state::init_local_tz_offset,
+    table_drawer::{drawer_edge_label, drawer_edge_to_str, parse_drawer_edge},
     updater::{
         self, AvailableRelease, CheckOutcome, StagedPayload, current_platform_enum,
         current_platform_key, is_newer_version, resolve_manifest_url, self_update_supported,
@@ -98,10 +101,29 @@ pub(crate) struct TraySnapshot {
     pub(crate) update_in_progress: bool,
 }
 
+/// Typed UI action target distinguishing the local device from an exact connected remote peer ID,
+/// so a peer literally named `"local"`, `"peer"`, or `"remote"` can never be misrouted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "device_id", rename_all = "snake_case")]
+pub(crate) enum UiTarget {
+    Local,
+    Peer(String),
+}
+
+impl UiTarget {
+    pub(crate) fn display_label<'a>(&'a self, local_id: &'a str) -> &'a str {
+        match self {
+            Self::Local => local_id,
+            Self::Peer(id) => id.as_str(),
+        }
+    }
+}
+
 /// Decoded-ready PNG frame delivered directly from the backend to CPUI without base64 overhead.
 #[derive(Debug, Clone)]
 pub(crate) struct ScreenshotFrame {
-    pub(crate) target: String,
+    pub(crate) request_id: u64,
+    pub(crate) target: UiTarget,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) logical_width: u32,
@@ -152,6 +174,32 @@ pub(crate) enum UiPushEvent {
     Screenshot(ScreenshotFrame),
     TraySync(TraySnapshot),
     AttentionPendingInbound,
+    TableDrawer {
+        active: bool,
+        edge: Edge,
+    },
+    TableDrawerApproach {
+        edge: Edge,
+        inside: bool,
+    },
+    TableDrawerAtPointer {
+        edge: Edge,
+        point: (f32, f32),
+    },
+    TableDrawerToggle {
+        edge: Edge,
+    },
+    TableDrawerPeek {
+        circle_id: String,
+        summary: String,
+    },
+    TableThumbnail {
+        key: String,
+        index: usize,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
     QuitForUpdate,
 }
 
@@ -194,6 +242,13 @@ pub(crate) enum UiCommand {
         port: Option<u16>,
     },
     StopListen,
+    SetVisibility {
+        mode: String,
+    },
+    EnableTemporaryPairing {
+        duration_secs: u64,
+    },
+    CancelTemporaryPairing,
     ConnectPeer {
         target: String,
         expected_fingerprint: Option<String>,
@@ -206,6 +261,7 @@ pub(crate) enum UiCommand {
         pending_id: String,
         remember: bool,
         relation: PeerRelation,
+        circle_ids: Vec<String>,
     },
     RejectPendingInbound {
         pending_id: String,
@@ -219,19 +275,27 @@ pub(crate) enum UiCommand {
         device_id: String,
         relation: PeerRelation,
     },
+    SetPeerCircles {
+        fingerprint: String,
+        circle_ids: Vec<String>,
+    },
     SetLocalProfile {
         owner_label: Option<String>,
         device_mode: Option<DeviceMode>,
-    },
-    JoinSpaceByCode {
-        code: String,
     },
     CreateCircle {
         name: String,
         preset: CirclePreset,
     },
-    JoinCircleByCode {
-        code: String,
+    InvitePeerToCircle {
+        circle_id: String,
+        device_id: String,
+        addr: Option<String>,
+        fingerprint: Option<String>,
+    },
+    RespondCircleInvite {
+        pending_invite_id: String,
+        accept: bool,
         as_shared_device: bool,
     },
     LeaveCircle {
@@ -242,6 +306,7 @@ pub(crate) enum UiCommand {
         circle_id: String,
         paths: Vec<String>,
         note: Option<String>,
+        drop_pos: Option<[f32; 2]>,
     },
     PickTableFiles {
         circle_id: String,
@@ -252,6 +317,7 @@ pub(crate) enum UiCommand {
         circle_id: String,
         text: String,
         note: Option<String>,
+        drop_pos: Option<[f32; 2]>,
     },
     TakeTableItem {
         circle_id: String,
@@ -261,6 +327,16 @@ pub(crate) enum UiCommand {
     RemoveTableItem {
         circle_id: String,
         payload_id: u64,
+    },
+    SetTableItemPosition {
+        key: String,
+        x: f32,
+        y: f32,
+    },
+    ClearTableItemPositions,
+    SetTableDrawer {
+        edge: Edge,
+        mode: DrawerMode,
     },
     DismissVersionMismatch {
         peer_id: String,
@@ -293,26 +369,26 @@ pub(crate) enum UiCommand {
     },
     EmergencyEscape,
     CaptureScreen {
-        target: String,
+        target: UiTarget,
         max_width: Option<u32>,
         request_id: u64,
     },
     RemoteClick {
-        target: String,
+        target: UiTarget,
         x_px: f32,
         y_px: f32,
         button: Option<String>,
         count: Option<u8>,
     },
     RemoteType {
-        target: String,
+        target: UiTarget,
         text: String,
     },
     ClipboardRead {
-        target: String,
+        target: UiTarget,
     },
     ClipboardWrite {
-        target: String,
+        target: UiTarget,
         text: String,
     },
     PublishLocalClipboard,
@@ -334,6 +410,8 @@ pub(crate) enum UiCommand {
         payload_id: u64,
     },
     OpenInbox,
+    PickInboxDir,
+    ResetInboxDir,
     RevealFile {
         id: u64,
     },
@@ -390,6 +468,7 @@ struct ShelfLandingDto {
     relative_path: String,
     saved_path: String,
     bytes: u64,
+    elapsed_ms: u64,
     blake3: String,
     ts_ms: u64,
 }
@@ -419,10 +498,12 @@ struct PendingInboundDto {
     received_at_ms: u64,
     owner_label: String,
     suggested_relation: PeerRelation,
+    suggested_circles: Vec<String>,
 }
 
 struct PendingInboundSession {
     pending_id: String,
+    listener_gen: u64,
     device_id: String,
     platform: Platform,
     fingerprint: String,
@@ -431,7 +512,67 @@ struct PendingInboundSession {
     owner_label: String,
     space_fp: String,
     suggested_relation: PeerRelation,
+    suggested_circles: Vec<String>,
     session: PeerSession,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PendingCircleInviteDto {
+    pending_invite_id: String,
+    invite_id: u64,
+    circle_id: String,
+    circle_name: String,
+    preset: CirclePreset,
+    inviter_device_id: String,
+    inviter_owner: String,
+    inviter_fingerprint: String,
+    remote_addr: String,
+    expires_at_ms: Option<u64>,
+    received_at_ms: u64,
+}
+
+enum PendingCircleInviteSource {
+    ConnectedPeer(DeviceId),
+    InboundSession {
+        session: Box<PeerSession>,
+        listener_gen: u64,
+    },
+}
+
+struct PendingInboundCircleInvite {
+    pending_invite_id: String,
+    offer: CircleInviteOffer,
+    inviter_device_id: String,
+    inviter_fingerprint: String,
+    remote_addr: String,
+    received_at_ms: u64,
+    source: PendingCircleInviteSource,
+}
+
+impl PendingInboundCircleInvite {
+    fn close_if_inbound(self, reason: &str) {
+        if let PendingCircleInviteSource::InboundSession { session, .. } = self.source {
+            session.close(reason);
+        }
+    }
+
+    fn is_inbound_session(&self) -> bool {
+        matches!(self.source, PendingCircleInviteSource::InboundSession { .. })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PendingOutboundCircleInvite {
+    invite_id: u64,
+    circle_id: String,
+    circle_name: String,
+    #[serde(skip)]
+    expires_at_ms: Option<u64>,
+    target_device_id: String,
+    target_fingerprint: String,
+    sent_at_ms: u64,
+    #[serde(skip)]
+    via_hub: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -450,27 +591,41 @@ struct LogEntryDto {
     message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerStopMode {
+    Running,
+    /// Stop accepting new inbound sessions while keeping QUIC endpoints alive for existing peers.
+    PauseKeepSessions,
+    /// Close the listener endpoints and terminate all sessions served by them.
+    CloseAll,
+}
+
 struct ListenerHandle {
-    stop_tx: watch::Sender<bool>,
-    join: JoinHandle<()>,
+    listener_gen: u64,
+    stop_tx: watch::Sender<ListenerStopMode>,
+    join: JoinHandle<Option<QuicNode>>,
 }
 
 enum InternalEvent {
     ListenerReady {
         session_gen: u64,
-        listen_addr: String,
+        listener_gen: u64,
+        listen_addr: Option<String>,
         bound_port: u16,
     },
     ListenerStopped {
         session_gen: u64,
+        listener_gen: u64,
         error: Option<String>,
     },
     SessionAccepted {
         session_gen: u64,
+        listener_gen: u64,
         session: PeerSession,
     },
     InboundVersionMismatch {
         session_gen: u64,
+        listener_gen: u64,
         peer_id: String,
         local_version: u16,
         remote_version: u16,
@@ -494,6 +649,19 @@ enum InternalEvent {
         reconnect_device_id: Option<String>,
         reply: Option<oneshot::Sender<Result<Value, String>>>,
     },
+    OutboundCircleInviteConnected {
+        session_gen: u64,
+        invite_id: u64,
+        session: PeerSession,
+        reply: CircleInviteReply,
+    },
+    OutboundCircleInviteFailed {
+        session_gen: u64,
+        invite_id: u64,
+        target_device_id: String,
+        error: String,
+        version_mismatch: Option<(String, u16, u16)>,
+    },
     FilesPicked {
         pinned_target: Option<(String, String)>,
         edge: Option<String>,
@@ -511,7 +679,11 @@ enum InternalEvent {
     },
     TablePublishFinished {
         paths: Vec<PathBuf>,
+        drop_pos: Option<[f32; 2]>,
         result: Result<SharedTableItem, String>,
+    },
+    InboxDirPicked {
+        path: PathBuf,
     },
     StartupAutoCheckUpdates,
     UpdateCheckFinished {
@@ -555,15 +727,25 @@ struct BackendState {
     client_node: Option<QuicNode>,
     reconnect_targets: HashMap<String, ReconnectTarget>,
     listener: Option<ListenerHandle>,
+    retired_listener_nodes: Vec<(u64, QuicNode)>,
+    peer_listener_gen: HashMap<String, u64>,
     listening: bool,
     listen_port: u16,
     listen_addr: Option<String>,
+    listen_error: Option<String>,
+    listener_gen: u64,
+    temp_pairing_until_ms: Option<u64>,
+    launch_auto_listen: bool,
+    launch_port: u16,
     pending_listen_replies: Vec<oneshot::Sender<Result<Value, String>>>,
     connecting_count: usize,
     connected_peers: Vec<HubPeerSnapshot>,
     peer_fingerprints: HashMap<String, String>,
     pending_inbound: Vec<PendingInboundSession>,
+    pending_circle_invites: Vec<PendingInboundCircleInvite>,
+    pending_outbound_circle_invites: Vec<PendingOutboundCircleInvite>,
     next_pending_id: u64,
+    next_circle_invite_id: u64,
     session_gen: u64,
     file_target_device_id: Option<String>,
     active_focus: String,
@@ -574,6 +756,7 @@ struct BackendState {
     parked_shelf: Vec<ParkedShelfDto>,
     shelf_files: Vec<ShelfLandingDto>,
     shared_table_items: Vec<SharedTableItem>,
+    table_saved_paths: HashMap<String, Vec<PathBuf>>,
     version_mismatches: Vec<VersionMismatchDto>,
     last_mismatch_toast_ms: HashMap<(String, u16), u64>,
     next_shelf_file_id: u64,
@@ -623,10 +806,10 @@ async fn run_backend(
     space_identity.device_mode = config.device_mode;
     let _ = space_identity.save_to_file(&default_space_path());
     let now_init = now_epoch_ms();
-    config.circles.retain(|c| !c.is_expired(now_init));
-    config
-        .local_table_items
-        .retain(|t| !t.item.is_expired(now_init));
+    let startup_reconcile = config.reconcile_circle_memberships(now_init);
+    if startup_reconcile.policy_changed {
+        let _ = config.save();
+    }
     let initial_table_items: Vec<SharedTableItem> = config
         .local_table_items
         .iter()
@@ -647,9 +830,12 @@ async fn run_backend(
         .expect("load or generate node identity");
     let fingerprint = identity.fingerprint().to_string();
     let trust_store = build_trust_store_from_config(&config);
-    let inbox_dir = std::env::temp_dir().join("unbezel-shelf-inbox");
+    let inbox_dir = config.resolved_inbox_dir();
+    let agent_fallback_inbox = default_inbox_dir();
     let _ = std::fs::create_dir_all(&inbox_dir);
+    let _ = std::fs::create_dir_all(&agent_fallback_inbox);
     let cli_path = detect_cli_executable_path();
+    tokio::task::spawn_blocking(init_local_tz_offset);
 
     let daemon_state = Arc::new(DaemonControlState::new(
         local_device.clone(),
@@ -657,14 +843,11 @@ async fn run_backend(
         None,
     ));
     *daemon_state.local_fingerprint.write().await = fingerprint.clone();
-    *daemon_state.inbox_dir.write().await = inbox_dir.clone();
-    let mut effective_policy = config.permission_policy.clone();
-    if config.allow_agent {
-        effective_policy.screenshot = true;
-        effective_policy.input = true;
-        effective_policy.file_read = true;
-    }
-    *daemon_state.permission_policy.write().await = effective_policy;
+    // Keep remote agent file-access fallback pinned to the dedicated Unbezel default folder,
+    // decoupled from any user-selected Shelf receive directory (e.g. ~/Documents).
+    *daemon_state.inbox_dir.write().await = agent_fallback_inbox;
+    // Granular permission_policy is authoritative (legacy migration already ran once in AppConfig::load).
+    *daemon_state.permission_policy.write().await = config.permission_policy.clone();
     daemon_state
         .audit
         .load_revoked_callers(config.revoked_callers.iter().cloned());
@@ -681,7 +864,6 @@ async fn run_backend(
     let discovery = start_lan_discovery(&default_id, disc_tx);
 
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
-    let should_auto_listen = launch_opts.auto_listen || config.auto_listen;
     let peer_side = parse_edge(&config.peer_side);
     let allow_agent = config.allow_agent;
     let edge_dwell_ms = config.edge_dwell_ms;
@@ -710,25 +892,36 @@ async fn run_backend(
         client_node: None,
         reconnect_targets: HashMap::new(),
         listener: None,
+        retired_listener_nodes: Vec::new(),
+        peer_listener_gen: HashMap::new(),
         listening: false,
         listen_port: 0,
         listen_addr: None,
+        listen_error: None,
+        listener_gen: 0,
+        temp_pairing_until_ms: None,
+        launch_auto_listen: launch_opts.auto_listen,
+        launch_port: launch_opts.port,
         pending_listen_replies: Vec::new(),
         connecting_count: 0,
         connected_peers: Vec::new(),
         peer_fingerprints: HashMap::new(),
         pending_inbound: Vec::new(),
+        pending_circle_invites: Vec::new(),
+        pending_outbound_circle_invites: Vec::new(),
         next_pending_id: 1,
+        next_circle_invite_id: 1,
         session_gen: 1,
         file_target_device_id: None,
         active_focus: default_id.clone(),
-        focus_reason: "Initial".to_owned(),
+        focus_reason: "初始状态".to_owned(),
         control_lease: ControlLeaseInfo::default(),
         discovered: HashMap::new(),
         last_offer: None,
         parked_shelf: Vec::new(),
         shelf_files: Vec::new(),
         shared_table_items: initial_table_items,
+        table_saved_paths: HashMap::new(),
         version_mismatches: Vec::new(),
         last_mismatch_toast_ms: HashMap::new(),
         next_shelf_file_id: 1,
@@ -759,15 +952,7 @@ async fn run_backend(
     };
 
     st.try_init_platform().await;
-    if should_auto_listen && st.platform_ready {
-        handle_ui_command(
-            &mut st,
-            UiCommand::StartListen {
-                port: Some(launch_opts.port),
-            },
-        )
-        .await;
-    }
+    maybe_auto_start_listener(&mut st).await;
 
     let mut perm_tick = time::interval(Duration::from_secs(2));
     perm_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -817,18 +1002,7 @@ async fn run_backend(
                 let perms = check_os_permissions();
                 if perms.accessibility && !st.platform_ready {
                     st.try_init_platform().await;
-                    if (launch_opts.auto_listen || st.config.auto_listen)
-                        && st.platform_ready
-                        && !st.listening
-                    {
-                        handle_ui_command(
-                            &mut st,
-                            UiCommand::StartListen {
-                                port: Some(launch_opts.port),
-                            },
-                        )
-                        .await;
-                    }
+                    maybe_auto_start_listener(&mut st).await;
                 }
                 let latest_display = query_primary_display();
                 if latest_display.is_valid() && latest_display != st.local_device.display {
@@ -850,6 +1024,7 @@ async fn run_backend(
                     );
                     st.push_state();
                 }
+                st.refresh_listen_addr_if_changed();
                 st.expire_pending_timers();
                 st.push_permissions();
             }
@@ -866,28 +1041,46 @@ impl BackendState {
             Ok(bundle) => match split_platform_bundle(bundle) {
                 Ok((services, rx)) => {
                     *self.daemon_state.services.write().await = Some(services.clone());
-                    let mut cfg = HubConfig::new(self.peer_side, self.inbox_dir.clone());
+                    let default_inbox = default_inbox_dir();
+                    let mut cfg = HubConfig::new(self.peer_side, default_inbox.clone());
                     cfg.allow_agent = self.allow_agent;
-                    let mut pol = self.config.permission_policy.clone();
-                    if self.allow_agent {
-                        pol.screenshot = true;
-                        pol.input = true;
-                        pol.file_read = true;
-                    }
-                    cfg.permission_policy = pol;
+                    cfg.permission_policy = self.config.permission_policy.clone();
                     cfg.local_fingerprint.clone_from(&self.fingerprint);
                     cfg.device_mode = self.config.device_mode;
                     cfg.owner_label.clone_from(&self.config.owner_label);
                     cfg.circle_ids = self.config.circle_ids();
+                    cfg.table_drawer_edge = match self.config.table_drawer_mode {
+                        DrawerMode::Off => None,
+                        _ => parse_drawer_edge(&self.config.table_drawer_edge),
+                    };
                     cfg.engine_config.resistance.dwell_ms = self.edge_dwell_ms;
                     match DeskHubRuntime::spawn(self.local_device.clone(), services, rx, cfg) {
                         Ok(mut handle) => {
                             let client = handle.client();
+                            if self.inbox_dir != default_inbox {
+                                let _ = client.send(HubCommand::SetInboxDir {
+                                    path: self.inbox_dir.clone(),
+                                });
+                            }
                             for persisted in &self.config.local_table_items {
                                 let _ = client.send(HubCommand::RestoreLocalTableItem {
                                     item: persisted.item.clone(),
                                     files: persisted.files.clone(),
                                 });
+                                let paths: Vec<PathBuf> =
+                                    persisted.files.iter().map(|(_, p)| p.clone()).collect();
+                                if !paths.is_empty() {
+                                    let key = format!(
+                                        "{}:{}",
+                                        persisted.item.source.as_str(),
+                                        persisted.item.id.0
+                                    );
+                                    spawn_table_thumbnails_for_paths(
+                                        key,
+                                        paths,
+                                        self.proxy.clone(),
+                                    );
+                                }
                             }
                             *self.daemon_state.active_hub.write().await = Some(client.clone());
                             let tx = self.internal_tx.clone();
@@ -920,6 +1113,7 @@ impl BackendState {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn expire_pending_timers(&mut self) {
         let now = now_epoch_ms();
         let mut changed = false;
@@ -941,6 +1135,50 @@ impl BackendState {
                 &format!(
                     "未确认接入请求已超时关闭：{}（配对码 {}）",
                     item.device_id, item.fingerprint
+                ),
+            );
+            changed = true;
+        }
+
+        let mut kept_invites = Vec::with_capacity(self.pending_circle_invites.len());
+        let mut expired_invites = Vec::new();
+        for item in self.pending_circle_invites.drain(..) {
+            if now.saturating_sub(item.received_at_ms) >= PENDING_INBOUND_TTL_MS
+                || item.offer.is_expired(now)
+            {
+                expired_invites.push(item);
+            } else {
+                kept_invites.push(item);
+            }
+        }
+        self.pending_circle_invites = kept_invites;
+        for item in expired_invites {
+            let circle_name = item.offer.name.clone();
+            let inviter = item.inviter_device_id.clone();
+            item.close_if_inbound("circle invite timed out");
+            self.push_log(
+                "warn",
+                &format!("来自 `{inviter}` 的共享圈「{circle_name}」邀请已超时关闭"),
+            );
+            changed = true;
+        }
+
+        let mut kept_outbound = Vec::with_capacity(self.pending_outbound_circle_invites.len());
+        let mut timed_out_outbound = Vec::new();
+        for item in self.pending_outbound_circle_invites.drain(..) {
+            if now.saturating_sub(item.sent_at_ms) >= PENDING_INBOUND_TTL_MS + 5_000 {
+                timed_out_outbound.push(item);
+            } else {
+                kept_outbound.push(item);
+            }
+        }
+        self.pending_outbound_circle_invites = kept_outbound;
+        for item in timed_out_outbound {
+            self.push_log(
+                "warn",
+                &format!(
+                    "发往 `{}` 的共享圈「{}」邀请已超时（对方未在 60 秒内确认）",
+                    item.target_device_id, item.circle_name
                 ),
             );
             changed = true;
@@ -974,9 +1212,125 @@ impl BackendState {
             );
         }
 
+        // Expire temporary pairing window (M3) and auto-restore strict trusted-only mode.
+        if let Some(until) = self.temp_pairing_until_ms {
+            if now >= until {
+                self.temp_pairing_until_ms = None;
+                if self.config.require_trusted_pairing {
+                    self.trust_store
+                        .sync_approved_codes(self.config.trusted_fingerprints.keys());
+                    self.trust_store.set_mode(TrustMode::PinnedOnly);
+                    for pending in self.pending_inbound.drain(..) {
+                        pending.session.close("temporary pairing window expired");
+                    }
+                    self.close_untrusted_inbound_circle_invites("temporary pairing window expired");
+                    self.push_log(
+                        "info",
+                        "临时配对窗口已到期，已自动恢复「仅允许已配对设备」模式",
+                    );
+                    self.push_toast(
+                        "info",
+                        "已恢复仅允许已配对设备",
+                        "临时邀请窗口已结束，未配对设备接入将重新拦截。",
+                        None,
+                    );
+                }
+                changed = true;
+            } else {
+                // Keep UI countdown fresh every tick while temporary window is open.
+                changed = true;
+            }
+        }
+
+        // Sweep expired Guest circles, temporary grants, and table items at runtime so 24h TTL
+        // revokes SharedDevice input_control & temporary trust cleanly.
+        let reconcile = self.config.reconcile_circle_memberships(now);
+        if !reconcile.expired_circle_ids.is_empty()
+            || !reconcile.revoked_fingerprints.is_empty()
+            || reconcile.policy_changed
+        {
+            let expired_count = reconcile.expired_circle_ids.len();
+            let revoked_count = reconcile.revoked_fingerprints.len();
+            let _ = self.persist_config();
+            self.apply_circle_reconcile(&reconcile);
+            if expired_count > 0 || revoked_count > 0 {
+                self.push_log(
+                    "info",
+                    &format!(
+                        "已自动清理 {expired_count} 个到期临时共享圈，回收 {revoked_count} 个临时设备授权"
+                    ),
+                );
+            }
+            changed = true;
+        } else {
+            let before_shared = self.shared_table_items.len();
+            self.shared_table_items.retain(|t| !t.is_expired(now));
+            if self.shared_table_items.len() != before_shared {
+                changed = true;
+            }
+        }
+
         if changed {
             self.push_state();
         }
+    }
+
+    fn effective_require_trusted_pairing(&self) -> bool {
+        self.config.require_trusted_pairing && self.temp_pairing_until_ms.is_none()
+    }
+
+    fn temp_pairing_remaining_secs(&self, now_ms: u64) -> u64 {
+        self.temp_pairing_until_ms
+            .map_or(0, |until| until.saturating_sub(now_ms).div_ceil(1000))
+    }
+
+    fn refresh_listen_addr_if_changed(&mut self) {
+        if !self.listening || self.listen_port == 0 {
+            return;
+        }
+        let fresh = unbezel_transport::discovery::detect_local_lan_ipv4()
+            .map(|ip| format!("{ip}:{}", self.listen_port));
+        if fresh != self.listen_addr {
+            self.listen_addr = fresh;
+            if self.listen_addr.is_some() {
+                self.refresh_discovery_advertisement();
+            }
+            self.push_state();
+        }
+    }
+
+    fn apply_circle_reconcile(&mut self, res: &ReconcileCirclesResult) {
+        let now = now_epoch_ms();
+        let active_cids = self.config.circle_ids();
+        self.shared_table_items
+            .retain(|t| active_cids.contains(&t.circle_id) && !t.is_expired(now));
+
+        for fp in &res.revoked_fingerprints {
+            self.trust_store.unapprove_code(fp);
+            let victims: Vec<String> = self
+                .peer_fingerprints
+                .iter()
+                .filter(|(_, pfp)| pfp.eq_ignore_ascii_case(fp))
+                .map(|(id, _)| id.clone())
+                .collect();
+            self.reconnect_targets.retain(|id, t| {
+                !victims.contains(id)
+                    && !t
+                        .expected_fingerprint
+                        .as_deref()
+                        .is_some_and(|rfp| rfp.eq_ignore_ascii_case(fp))
+            });
+            if let Some(ref hub) = self.hub_client {
+                for dev_id in &victims {
+                    let _ = hub.send(HubCommand::RemovePeer {
+                        device_id: DeviceId::new(dev_id.as_str()),
+                    });
+                }
+            }
+        }
+
+        self.sync_hub_profile_and_policies();
+        self.refresh_discovery_advertisement();
     }
 
     fn sync_file_target(&mut self) {
@@ -1061,26 +1415,28 @@ impl BackendState {
 
     fn push_tray_sync(&self) {
         let count = self.connected_peers.len();
-        let pending = self.pending_inbound.len();
+        let pending = self.pending_inbound.len() + self.pending_circle_invites.len();
         let status_text = if pending > 0 {
-            format!("Unbezel · 有 {pending} 个新设备待确认接入")
+            format!("Unbezel · 有 {pending} 条待确认请求")
         } else if count > 0 {
             format!("Unbezel · 已连接 {count} 台设备")
+        } else if self.listening && self.config.require_trusted_pairing {
+            "Unbezel · 仅允许已配对设备".to_owned()
         } else if let Some(ref addr) = self.listen_addr {
-            format!("Unbezel · 监听中 ({addr})")
+            format!("Unbezel · 可被发现 ({addr})")
         } else if self.listening {
-            "Unbezel · 正在启动监听...".to_owned()
+            "Unbezel · 正在准备局域网发现…".to_owned()
         } else {
-            "Unbezel · 未连接".to_owned()
+            "Unbezel · 已暂停接收新连接".to_owned()
         };
         let tooltip = if pending > 0 {
             format!("Unbezel — 有 {pending} 台新设备请求接入，请点击核对")
         } else if count > 0 {
             format!("Unbezel — 已连接 {count} 台设备（焦点：{}）", self.active_focus)
         } else if let Some(ref addr) = self.listen_addr {
-            format!("Unbezel — 正在监听 {addr}")
+            format!("Unbezel — 局域网可被发现 ({addr})")
         } else {
-            "Unbezel — 点击打开桌面空间".to_owned()
+            "Unbezel — 点击打开主窗口".to_owned()
         };
         let (update_available_version, update_fleet_count, update_in_progress) =
             self.tray_update_summary();
@@ -1165,43 +1521,39 @@ impl BackendState {
                 received_at_ms: item.received_at_ms,
                 owner_label: item.owner_label.clone(),
                 suggested_relation: item.suggested_relation,
+                suggested_circles: item.suggested_circles.clone(),
             })
             .collect();
 
-        let space_invite_code = SpaceInvite {
-            space_fp: self.space_identity.space_fp.clone(),
-            owner_label: self.config.owner_label.clone(),
-            inviter_device_id: self.local_device.id.as_str().to_owned(),
-            inviter_fingerprint: self.fingerprint.clone(),
-            inviter_addr: self.listen_addr.clone(),
-        }
-        .encode_code()
-        .unwrap_or_default();
+        let pending_circle_invites: Vec<PendingCircleInviteDto> = self
+            .pending_circle_invites
+            .iter()
+            .map(|item| PendingCircleInviteDto {
+                pending_invite_id: item.pending_invite_id.clone(),
+                invite_id: item.offer.invite_id,
+                circle_id: item.offer.circle_id.clone(),
+                circle_name: item.offer.name.clone(),
+                preset: item.offer.preset,
+                inviter_device_id: item.inviter_device_id.clone(),
+                inviter_owner: item.offer.inviter_owner.clone(),
+                inviter_fingerprint: item.inviter_fingerprint.clone(),
+                remote_addr: item.remote_addr.clone(),
+                expires_at_ms: item.offer.expires_at_ms,
+                received_at_ms: item.received_at_ms,
+            })
+            .collect();
 
         let circles_json: Vec<Value> = self
             .config
             .circles
             .iter()
             .map(|c| {
-                let invite_code = CircleInvite {
-                    circle_id: c.circle_id.clone(),
-                    name: c.name.clone(),
-                    preset: c.preset,
-                    inviter_device_id: self.local_device.id.as_str().to_owned(),
-                    inviter_fingerprint: self.fingerprint.clone(),
-                    inviter_owner: self.config.owner_label.clone(),
-                    inviter_addr: self.listen_addr.clone(),
-                    expires_at_ms: c.expires_at_ms,
-                }
-                .encode_code()
-                .unwrap_or_default();
                 json!({
                     "circle_id": c.circle_id,
                     "name": c.name,
                     "preset": c.preset,
                     "created_at_ms": c.created_at_ms,
                     "expires_at_ms": c.expires_at_ms,
-                    "invite_code": invite_code,
                 })
             })
             .collect();
@@ -1233,6 +1585,29 @@ impl BackendState {
                         (false, String::new(), summary, names)
                     }
                 };
+                let item_key = format!("{}:{}", item.source.as_str(), item.id.0);
+                let local_paths: Vec<String> = if is_text {
+                    Vec::new()
+                } else if is_local {
+                    self.config
+                        .local_table_items
+                        .iter()
+                        .find(|p| p.item.id == item.id)
+                        .map_or_default(|p| collapse_drag_paths(&p.files))
+                        .into_iter()
+                        .filter(|p| p.exists())
+                        .map(|p| p.display().to_string())
+                        .collect()
+                } else {
+                    self.table_saved_paths
+                        .get(&item_key)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|p| p.exists())
+                        .map(|p| p.display().to_string())
+                        .collect()
+                };
                 json!({
                     "id": item.id.0,
                     "circle_id": item.circle_id,
@@ -1244,6 +1619,7 @@ impl BackendState {
                     "text": text,
                     "preview": preview,
                     "files": files,
+                    "local_paths": local_paths,
                     "total_bytes": item.total_bytes,
                     "created_at_ms": item.created_at_ms,
                     "expires_at_ms": item.expires_at_ms,
@@ -1261,12 +1637,14 @@ impl BackendState {
             "fingerprint": self.fingerprint,
             "owner_label": self.config.owner_label,
             "space_fp": self.space_identity.space_fp,
-            "space_invite_code": space_invite_code,
             "device_mode": self.config.device_mode,
             "circles": circles_json,
             "peer_profiles": self.config.peer_profiles,
             "control_lease": self.control_lease,
             "shared_table_items": table_items_json,
+            "table_drawer_edge": self.config.table_drawer_edge,
+            "table_drawer_mode": self.config.table_drawer_mode,
+            "table_item_positions": self.config.table_item_positions,
             "lan_ip": lan_ip,
             "peer_side": format!("{:?}", self.peer_side).to_ascii_lowercase(),
             "allow_agent": self.allow_agent,
@@ -1282,6 +1660,7 @@ impl BackendState {
             "mode": self.derived_mode(),
             "listening": self.listening,
             "listen_addr": self.listen_addr,
+            "listen_error": self.listen_error,
             "connecting_count": self.connecting_count,
             "connected_peers": self.connected_peers,
             "connected_peer": first_peer.map(|p| &p.device),
@@ -1290,11 +1669,14 @@ impl BackendState {
             "trusted_fingerprints": self.config.trusted_fingerprints,
             "revoked_fingerprints": self.config.revoked_fingerprints,
             "require_trusted_pairing": self.config.require_trusted_pairing,
+            "temp_pairing_remaining_secs": self.temp_pairing_remaining_secs(now_epoch_ms()),
             "permission_policy": self.config.permission_policy,
             "ssh_hosts": list_ssh_hosts(),
             "callers": self.daemon_state.audit.list_callers(),
             "activity_records": self.daemon_state.audit.recent_activity(40),
             "pending_inbound": pending_inbound,
+            "pending_circle_invites": pending_circle_invites,
+            "pending_outbound_circle_invites": self.pending_outbound_circle_invites,
             "active_focus": self.active_focus,
             "focus_reason": self.focus_reason,
             "discovered_peers": peers,
@@ -1340,16 +1722,67 @@ impl BackendState {
         }
     }
 
-    async fn stop_listener(&mut self) {
+    async fn stop_listener(&mut self, close_endpoints: bool) {
+        self.listener_gen = self.listener_gen.saturating_add(1);
         if let Some(ref mut disc) = self.discovery {
             disc.unadvertise();
         }
+        // Close any unapproved pending inbound handshakes immediately so hidden mode accepts no newcomers.
+        for pending in self.pending_inbound.drain(..) {
+            pending.session.close("listener paused");
+        }
+        let mut kept_connected_invites = Vec::with_capacity(self.pending_circle_invites.len());
+        for inv in self.pending_circle_invites.drain(..) {
+            if inv.is_inbound_session() {
+                inv.close_if_inbound("listener paused");
+            } else {
+                kept_connected_invites.push(inv);
+            }
+        }
+        self.pending_circle_invites = kept_connected_invites;
         if let Some(handle) = self.listener.take() {
-            let _ = handle.stop_tx.send(true);
-            let _ = handle.join.await;
+            let stopped_gen = handle.listener_gen;
+            let stop_mode = if close_endpoints {
+                ListenerStopMode::CloseAll
+            } else {
+                ListenerStopMode::PauseKeepSessions
+            };
+            let _ = handle.stop_tx.send(stop_mode);
+            if let Ok(Some(retained)) = handle.join.await {
+                let owns_live_peer = self.peer_listener_gen.values().any(|&g| g == stopped_gen);
+                if owns_live_peer {
+                    self.retired_listener_nodes.push((stopped_gen, retained));
+                } else {
+                    retained.close("listener paused");
+                }
+            }
+        }
+        if close_endpoints {
+            self.close_retired_listener_nodes();
+        } else {
+            self.prune_retired_listener_nodes();
         }
         self.listening = false;
         self.listen_addr = None;
+        self.listen_error = None;
+    }
+
+    fn close_retired_listener_nodes(&mut self) {
+        for (_, node) in self.retired_listener_nodes.drain(..) {
+            node.close("session stopped");
+        }
+    }
+
+    fn prune_retired_listener_nodes(&mut self) {
+        let mut kept = Vec::with_capacity(self.retired_listener_nodes.len());
+        for (lgen, node) in self.retired_listener_nodes.drain(..) {
+            if self.peer_listener_gen.values().any(|&g| g == lgen) {
+                kept.push((lgen, node));
+            } else {
+                node.close("no live sessions");
+            }
+        }
+        self.retired_listener_nodes = kept;
     }
 
     fn ensure_client_node(&mut self) -> Result<QuicNode, String> {
@@ -1368,6 +1801,22 @@ impl BackendState {
         Ok(node)
     }
 
+    fn close_untrusted_inbound_circle_invites(&mut self, reason: &str) {
+        let mut kept = Vec::with_capacity(self.pending_circle_invites.len());
+        for inv in self.pending_circle_invites.drain(..) {
+            let trusted = self
+                .config
+                .trusted_fingerprints
+                .contains_key(&inv.inviter_fingerprint);
+            if inv.is_inbound_session() && !trusted {
+                inv.close_if_inbound(reason);
+            } else {
+                kept.push(inv);
+            }
+        }
+        self.pending_circle_invites = kept;
+    }
+
     fn disconnect_all_peers(&mut self) {
         self.session_gen = self.session_gen.saturating_add(1);
         self.connecting_count = 0;
@@ -1375,6 +1824,11 @@ impl BackendState {
         for pending in self.pending_inbound.drain(..) {
             pending.session.close("session stopped");
         }
+        for inv in self.pending_circle_invites.drain(..) {
+            inv.close_if_inbound("session stopped");
+        }
+        self.pending_outbound_circle_invites.clear();
+        self.close_retired_listener_nodes();
         if let Some(ref hub) = self.hub_client {
             let ids: Vec<DeviceId> = self
                 .connected_peers
@@ -1387,13 +1841,14 @@ impl BackendState {
         }
         self.connected_peers.clear();
         self.peer_fingerprints.clear();
+        self.peer_listener_gen.clear();
         self.file_target_device_id = None;
         self.parked_shelf.clear();
         self.local_device
             .id
             .as_str()
             .clone_into(&mut self.active_focus);
-        "Initial".clone_into(&mut self.focus_reason);
+        "初始状态".clone_into(&mut self.focus_reason);
     }
 
     fn discovery_profile(&self) -> DiscoveryProfile {
@@ -1421,7 +1876,7 @@ impl BackendState {
         }
     }
 
-    fn infer_relation_for_peer(&self, peer_id: &str, fp: &str) -> (PeerRelation, String, String) {
+    fn infer_relation_for_peer(&self, fp: &str) -> (PeerRelation, String, String) {
         let norm_fp = fp.trim().to_ascii_uppercase();
         if let Some(existing) = self.config.peer_profiles.get(&norm_fp) {
             return (
@@ -1430,10 +1885,11 @@ impl BackendState {
                 existing.space_fp.clone(),
             );
         }
+        // Match discovery cards strictly by verified Ed25519 fingerprint (never by spoofable device ID).
         let disc = self
             .discovered
             .values()
-            .find(|d| d.fingerprint.eq_ignore_ascii_case(&norm_fp) || d.id == peer_id);
+            .find(|d| d.fingerprint.eq_ignore_ascii_case(&norm_fp));
         if let Some(d) = disc {
             let relation = if d.device_mode == DeviceMode::Shared {
                 PeerRelation::SharedDevice
@@ -1452,6 +1908,34 @@ impl BackendState {
         (PeerRelation::Personal, String::new(), String::new())
     }
 
+    fn discovered_overlapping_circles(&self, fp: &str) -> Vec<String> {
+        let local_circles = self.config.circle_ids();
+        let norm_fp = fp.trim().to_ascii_uppercase();
+        self.discovered
+            .values()
+            .find(|d| d.fingerprint.eq_ignore_ascii_case(&norm_fp))
+            .map_or_default(|d| {
+                d.circle_ids
+                    .iter()
+                    .filter(|cid| local_circles.contains(*cid))
+                    .cloned()
+                    .collect()
+            })
+    }
+
+    fn suggest_circles_for_inbound(&self, fp: &str) -> Vec<String> {
+        let discovered = self.discovered_overlapping_circles(fp);
+        if !discovered.is_empty() {
+            return discovered;
+        }
+        // If discovery hasn't caught up yet (or peer is hidden) and local device has exactly one
+        // circle, pre-select it as a convenience default for explicit user confirmation.
+        if self.config.circles.len() == 1 {
+            return vec![self.config.circles[0].circle_id.clone()];
+        }
+        Vec::new()
+    }
+
     fn effective_policy_for_fp(&self, fp: &str) -> PeerAccessPolicy {
         let norm = fp.trim().to_ascii_uppercase();
         let mut policy = self
@@ -1463,10 +1947,11 @@ impl BackendState {
                 |p| p.policy.clone(),
             );
         let local_circles = self.config.circle_ids();
-        for c in local_circles {
-            if !policy.circle_ids.iter().any(|x| x == &c) {
-                policy.circle_ids.push(c);
-            }
+        if policy.relation == PeerRelation::Personal {
+            policy.circle_ids = local_circles;
+        } else {
+            // Strictly enforce per-peer circle membership intersection with active local circles.
+            policy.circle_ids.retain(|c| local_circles.contains(c));
         }
         policy
     }
@@ -1486,18 +1971,28 @@ impl BackendState {
         }
     }
 
-    fn activate_peer_session(&mut self, session: PeerSession) {
+    fn activate_peer_session(
+        &mut self,
+        session: PeerSession,
+        inbound_listener_gen: Option<u64>,
+        policy_override: Option<PeerAccessPolicy>,
+    ) {
         let peer_id = session.remote_device().id.as_str().to_owned();
         let fp = session.remote_fingerprint().short_code();
         self.version_mismatches.retain(|m| m.peer_id != peer_id);
         self.peer_fingerprints.insert(peer_id.clone(), fp.clone());
+        if let Some(lgen) = inbound_listener_gen {
+            self.peer_listener_gen.insert(peer_id.clone(), lgen);
+        } else {
+            self.peer_listener_gen.remove(&peer_id);
+        }
         let saved_origin = self
             .config
             .saved_layouts
             .get(&peer_id)
             .map(|xy| (xy[0], xy[1]));
 
-        let policy = self.effective_policy_for_fp(&fp);
+        let policy = policy_override.unwrap_or_else(|| self.effective_policy_for_fp(&fp));
         if let Some(ref hub) = self.hub_client {
             // Apply per-peer isolation/role policy BEFORE AddPeer so Pocket role and
             // clipboard isolation are active from the very first frame.
@@ -1521,6 +2016,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             let p = check_os_permissions();
             if p.accessibility && !st.platform_ready {
                 st.try_init_platform().await;
+                maybe_auto_start_listener(st).await;
             }
             st.push_state();
             st.push_log("info", "已刷新系统权限状态");
@@ -1531,6 +2027,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             let granted = request_os_permission(pk);
             if granted && !st.platform_ready {
                 st.try_init_platform().await;
+                maybe_auto_start_listener(st).await;
             }
             st.push_state();
             let msg = format!(
@@ -1608,7 +2105,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 st.local_device.name = format!("Unbezel ({trimmed})");
                 st.local_update.device = st.local_device.id.clone();
                 // Keep TLS identity & fingerprint stable across display-name renames so an active
-                // listener and its QR pairing code never diverge.
+                // listener and its pairing fingerprint never diverge.
                 // Drop cached client handle (without closing existing connections) so future
                 // outbound connects advertise the updated local DeviceInfo.
                 st.client_node = None;
@@ -1642,33 +2139,38 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 }
             }
             if let Some(allow) = allow_agent {
-                st.allow_agent = allow;
-                st.config.allow_agent = allow;
-                st.config.permission_policy.screenshot = allow;
-                st.config.permission_policy.input = allow;
-                st.config.permission_policy.file_read = allow;
+                st.config.apply_master_automation_toggle(allow);
+                st.allow_agent = st.config.allow_agent;
                 config_dirty = true;
-                st.daemon_state.allow_agent.store(allow, Ordering::Relaxed);
+                st.daemon_state
+                    .allow_agent
+                    .store(st.allow_agent, Ordering::Relaxed);
                 *st.daemon_state.permission_policy.write().await =
                     st.config.permission_policy.clone();
                 if let Some(ref hub) = st.hub_client {
-                    let _ = hub.send(HubCommand::SetAllowAgent { allow });
+                    let _ = hub.send(HubCommand::SetPermissionPolicy {
+                        policy: st.config.permission_policy.clone(),
+                    });
                 }
                 st.push_log(
                     if allow { "warn" } else { "info" },
                     if allow {
-                        "已开启远端 AI 截屏与操控权限"
+                        "已开启远端查看画面与自动化操控权限"
                     } else {
-                        "已关闭远端 AI 截屏与操控权限"
+                        "已关闭本机全部远端自动化权限"
                     },
                 );
                 st.push_toast(
                     if allow { "warn" } else { "info" },
-                    if allow { "已允许远端自动化操控" } else { "已关闭远端自动化操控" },
                     if allow {
-                        "已连接的设备及本机 MCP / CLI 现可请求截屏与输入，双击 Esc 可随时收回焦点。"
+                        "已允许远端画面与自动化操控"
                     } else {
-                        "远端截屏与键鼠自动化请求将被拒绝，普通键鼠跨屏不受影响。"
+                        "已关闭远端自动化操控"
+                    },
+                    if allow {
+                        "独立画面窗口及授权的 MCP / CLI 现可截屏、输入和读受限文件，双击 Esc 随时收回焦点。"
+                    } else {
+                        "已关闭截屏、输入、远程文件与命令权限，普通键鼠跨屏不受影响。"
                     },
                     None,
                 );
@@ -1779,6 +2281,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     .platform_error
                     .clone()
                     .unwrap_or_else(|| "请先完成辅助功能 / 无障碍权限授权".to_owned());
+                st.listen_error = Some(err.clone());
                 st.push_log("error", &format!("无法启动监听：{err}"));
                 st.push_toast("error", "无法启动监听", &err, Some("perms"));
                 st.push_state();
@@ -1789,18 +2292,22 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 return;
             }
 
-            let (stop_tx, stop_rx) = watch::channel(false);
+            let (stop_tx, stop_rx) = watch::channel(ListenerStopMode::Running);
             let local_dev = st.local_device.clone();
             let identity = st.identity.clone();
             let tx = st.internal_tx.clone();
             let bind_port = port.unwrap_or(0);
             let session_gen = st.session_gen;
+            st.listener_gen = st.listener_gen.saturating_add(1);
+            let listener_gen = st.listener_gen;
 
             st.listening = true;
+            st.listen_error = None;
             st.push_state();
 
             let join = tokio::spawn(run_multi_peer_listener(
                 session_gen,
+                listener_gen,
                 local_dev,
                 identity,
                 st.trust_store.clone(),
@@ -1808,13 +2315,118 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 stop_rx,
                 tx,
             ));
-            st.listener = Some(ListenerHandle { stop_tx, join });
+            st.listener = Some(ListenerHandle {
+                listener_gen,
+                stop_tx,
+                join,
+            });
         }
         UiCommand::StopListen => {
-            st.stop_listener().await;
-            st.push_log("info", "已停止监听（已连接设备保持在线）");
-            st.push_toast("info", "已停止对外监听", "当前已连接的设备不受影响，仍可继续使用。", None);
+            st.stop_listener(false).await;
+            st.push_log("info", "已暂停接收新连接（已连接设备保持在线）");
+            st.push_toast(
+                "info",
+                "已切换为暂不接收",
+                "当前已连接的设备不受影响，仍可继续跨屏使用。",
+                None,
+            );
             st.push_state();
+        }
+        UiCommand::SetVisibility { mode } => {
+            st.temp_pairing_until_ms = None;
+            match mode.as_str() {
+                "hidden" => {
+                    st.config.auto_listen = false;
+                    let _ = st.persist_config();
+                    st.stop_listener(false).await;
+                    st.push_log("info", "可见性已切换为：暂不接收新连接");
+                    st.push_toast(
+                        "info",
+                        "已切换为暂不接收",
+                        "本机不再对外广播，已有连接保持在线。",
+                        None,
+                    );
+                    st.push_state();
+                }
+                "trusted_only" => {
+                    st.config.auto_listen = true;
+                    st.config.require_trusted_pairing = true;
+                    // Flush any provisional TOFU certs so previously rejected/unapproved peers are blocked at TLS.
+                    st.trust_store
+                        .sync_approved_codes(st.config.trusted_fingerprints.keys());
+                    st.trust_store.set_mode(TrustMode::PinnedOnly);
+                    for pending in st.pending_inbound.drain(..) {
+                        pending.session.close("strict trusted-only mode");
+                    }
+                    st.close_untrusted_inbound_circle_invites("strict trusted-only mode");
+                    let _ = st.persist_config();
+                    st.push_log("info", "可见性已切换为：仅允许已配对设备");
+                    if st.listening {
+                        st.push_state();
+                    } else {
+                        Box::pin(handle_ui_command(st, UiCommand::StartListen { port: Some(0) }))
+                            .await;
+                    }
+                    st.push_toast(
+                        "ok",
+                        "已切换为仅已配对设备",
+                        "老设备可自动重连，陌生设备请求将被直接拦截。",
+                        None,
+                    );
+                }
+                _ => {
+                    st.config.auto_listen = true;
+                    st.config.require_trusted_pairing = false;
+                    st.trust_store.set_mode(TrustMode::AllowPairingTofu);
+                    let _ = st.persist_config();
+                    st.push_log("info", "可见性已切换为：可被发现");
+                    if st.listening {
+                        st.push_state();
+                    } else {
+                        Box::pin(handle_ui_command(st, UiCommand::StartListen { port: Some(0) }))
+                            .await;
+                    }
+                }
+            }
+        }
+        UiCommand::EnableTemporaryPairing { duration_secs } => {
+            if st.config.require_trusted_pairing {
+                let secs = duration_secs.clamp(30, 1800);
+                st.temp_pairing_until_ms = Some(now_epoch_ms().saturating_add(secs * 1000));
+                // Keep `require_trusted_pairing = true` persisted on disk so restarts or expiry
+                // always return to strict trusted-only mode.
+                st.trust_store.set_mode(TrustMode::AllowPairingTofu);
+                if !st.listening {
+                    Box::pin(handle_ui_command(st, UiCommand::StartListen { port: Some(0) })).await;
+                }
+                st.push_log(
+                    "info",
+                    &format!("已临时开放新设备接入窗口（{secs} 秒后自动恢复「仅已配对」模式）"),
+                );
+                st.push_toast(
+                    "ok",
+                    "已临时开放新设备配对",
+                    &format!(
+                        "{} 分钟内新设备可直接发起连接或共享圈邀请（仍需人工确认），到期自动恢复「仅已配对」。",
+                        secs.div_ceil(60)
+                    ),
+                    None,
+                );
+                st.push_state();
+            }
+        }
+        UiCommand::CancelTemporaryPairing => {
+            if st.temp_pairing_until_ms.take().is_some() && st.config.require_trusted_pairing {
+                st.trust_store
+                    .sync_approved_codes(st.config.trusted_fingerprints.keys());
+                st.trust_store.set_mode(TrustMode::PinnedOnly);
+                for pending in st.pending_inbound.drain(..) {
+                    pending.session.close("strict trusted-only mode restored");
+                }
+                st.close_untrusted_inbound_circle_invites("strict trusted-only mode restored");
+                st.push_log("info", "已手动结束临时配对窗口，恢复「仅允许已配对设备」模式");
+                st.push_state();
+            }
         }
         UiCommand::ConnectPeer {
             target,
@@ -1836,6 +2448,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             pending_id,
             remember,
             relation,
+            circle_ids,
         } => {
             if let Some(pos) = st
                 .pending_inbound
@@ -1843,15 +2456,25 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 .position(|p| p.pending_id == pending_id)
             {
                 let pending = st.pending_inbound.remove(pos);
-                let circles = st.config.circle_ids();
-                if remember {
+                let active_cids = st.config.circle_ids();
+                // Explicitly bind approval to the user-selected circles (never depending on discovery
+                // timing or spoofable device names).
+                let explicit_circles: Vec<String> = if relation == PeerRelation::Personal {
+                    Vec::new()
+                } else {
+                    circle_ids
+                        .into_iter()
+                        .filter(|c| active_cids.contains(c))
+                        .collect()
+                };
+                let policy_override = if remember {
                     st.config.upsert_peer_profile(
                         &pending.fingerprint,
                         &pending.device_id,
                         relation,
                         Some(pending.owner_label.clone()),
                         Some(pending.space_fp.clone()),
-                        &circles,
+                        &explicit_circles,
                     );
                     st.trust_store.trust_code(&pending.fingerprint);
                     let saved = st.persist_config();
@@ -1866,16 +2489,15 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                             ),
                         );
                     }
+                    None
                 } else {
-                    // Apply requested relation for this session even without persisting trust.
+                    // Apply requested relation & circles for this session without persisting trust.
                     let mut policy = PeerAccessPolicy::for_relation(relation);
-                    policy.circle_ids = circles;
-                    if let Some(ref hub) = st.hub_client {
-                        let _ = hub.set_peer_policy(
-                            DeviceId::new(pending.device_id.as_str()),
-                            policy,
-                        );
-                    }
+                    policy.circle_ids = if relation == PeerRelation::Personal {
+                        active_cids
+                    } else {
+                        explicit_circles
+                    };
                     st.push_log(
                         "ok",
                         &format!(
@@ -1885,8 +2507,13 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                             relation.as_str()
                         ),
                     );
-                }
-                st.activate_peer_session(pending.session);
+                    Some(policy)
+                };
+                st.activate_peer_session(
+                    pending.session,
+                    Some(pending.listener_gen),
+                    policy_override,
+                );
                 st.push_state();
             }
         }
@@ -1897,6 +2524,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 .position(|p| p.pending_id == pending_id)
             {
                 let pending = st.pending_inbound.remove(pos);
+                st.trust_store.unapprove_code(&pending.fingerprint);
                 pending.session.close("rejected by local user");
                 st.push_log(
                     "warn",
@@ -1920,9 +2548,12 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         } => {
             let clean_fp = fingerprint.trim().to_ascii_uppercase();
             if !clean_fp.is_empty() {
-                let (inferred_rel, owner, space_fp) =
-                    st.infer_relation_for_peer(&device_id, &clean_fp);
-                let circles = st.config.circle_ids();
+                let (inferred_rel, owner, space_fp) = st.infer_relation_for_peer(&clean_fp);
+                let circles = if inferred_rel == PeerRelation::Personal {
+                    Vec::new()
+                } else {
+                    st.discovered_overlapping_circles(&clean_fp)
+                };
                 st.config.upsert_peer_profile(
                     &clean_fp,
                     &device_id,
@@ -1943,7 +2574,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     .position(|p| p.fingerprint.eq_ignore_ascii_case(&clean_fp))
                 {
                     let pending = st.pending_inbound.remove(pos);
-                    st.activate_peer_session(pending.session);
+                    st.activate_peer_session(pending.session, Some(pending.listener_gen), None);
                 }
                 st.sync_hub_profile_and_policies();
                 st.push_state();
@@ -1956,14 +2587,15 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         } => {
             let clean_fp = fingerprint.trim().to_ascii_uppercase();
             if !clean_fp.is_empty() {
-                let circles = st.config.circle_ids();
+                // Pass no extra circles so changing relation preserves explicit grants ONLY and
+                // downgrading Personal -> CircleMember/SharedDevice drops inherited circles.
                 let profile = st.config.upsert_peer_profile(
                     &clean_fp,
                     &device_id,
                     relation,
                     None,
                     None,
-                    &circles,
+                    &[],
                 );
                 st.trust_store.trust_code(&clean_fp);
                 let _ = st.persist_config();
@@ -1975,7 +2607,8 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                         .map(|(id, _)| id.clone())
                         .collect();
                     for id in matched_ids {
-                        let _ = hub.set_peer_policy(DeviceId::new(id.as_str()), profile.policy.clone());
+                        let _ =
+                            hub.set_peer_policy(DeviceId::new(id.as_str()), profile.policy.clone());
                     }
                 }
                 st.push_log(
@@ -1987,6 +2620,36 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     "设备关系已更新",
                     &format!("{device_id} 已即时应用新的隔离与跨屏规则。"),
                     None,
+                );
+                st.push_state();
+            }
+        }
+        UiCommand::SetPeerCircles {
+            fingerprint,
+            circle_ids,
+        } => {
+            let clean_fp = fingerprint.trim().to_ascii_uppercase();
+            if let Some(profile) = st.config.set_peer_circles(&clean_fp, &circle_ids) {
+                let _ = st.persist_config();
+                if let Some(ref hub) = st.hub_client {
+                    let matched_ids: Vec<String> = st
+                        .peer_fingerprints
+                        .iter()
+                        .filter(|(_, fp)| fp.eq_ignore_ascii_case(&clean_fp))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for id in matched_ids {
+                        let _ =
+                            hub.set_peer_policy(DeviceId::new(id.as_str()), profile.policy.clone());
+                    }
+                }
+                st.push_log(
+                    "ok",
+                    &format!(
+                        "已更新设备 `{}` 的共享圈授权（共 {} 个）",
+                        profile.device_id,
+                        profile.granted_circles.len()
+                    ),
                 );
                 st.push_state();
             }
@@ -2034,85 +2697,30 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             );
             st.push_state();
         }
-        UiCommand::JoinSpaceByCode { code } => match SpaceInvite::decode_code(&code) {
-            Ok(invite) => {
-                st.space_identity.space_fp.clone_from(&invite.space_fp);
-                if !invite.owner_label.trim().is_empty() {
-                    st.space_identity.owner_label.clone_from(&invite.owner_label);
-                    st.config.owner_label.clone_from(&invite.owner_label);
-                }
-                st.space_identity.device_mode = DeviceMode::Personal;
-                st.config.device_mode = DeviceMode::Personal;
-                let _ = st.space_identity.save_to_file(&default_space_path());
-
-                let circles = st.config.circle_ids();
-                if !invite.inviter_fingerprint.trim().is_empty() {
-                    st.config.upsert_peer_profile(
-                        &invite.inviter_fingerprint,
-                        &invite.inviter_device_id,
-                        PeerRelation::Personal,
-                        Some(invite.owner_label.clone()),
-                        Some(invite.space_fp.clone()),
-                        &circles,
-                    );
-                    st.trust_store.trust_code(&invite.inviter_fingerprint);
-                }
-                let _ = st.persist_config();
-                st.sync_hub_profile_and_policies();
-                st.refresh_discovery_advertisement();
-                st.push_log(
-                    "ok",
-                    &format!(
-                        "已加入个人空间「{}」（{}）",
-                        st.config.owner_label, st.space_identity.space_fp
-                    ),
-                );
-                st.push_toast(
-                    "ok",
-                    "已加入我的空间",
-                    &format!(
-                        "本机已与「{}」同属一个个人空间，跨屏和剪贴板自动互通。",
-                        st.config.owner_label
-                    ),
-                    None,
-                );
-                if let Some(addr) = invite.inviter_addr.filter(|a| !a.trim().is_empty()) {
-                    spawn_outbound_connect(
-                        st,
-                        &addr,
-                        Some(invite.inviter_fingerprint),
-                        true,
-                        None,
-                    )
-                    .await;
-                }
-                st.push_state();
-            }
-            Err(e) => {
-                st.push_toast("error", "空间加入码无效", &e.to_string(), None);
-            }
-        },
         UiCommand::CreateCircle { name, preset } => {
+            // Preserve the user's explicit visibility mode (do NOT override hidden mode silently).
             match CircleMembership::create(name, preset, None) {
                 Ok(circle) => {
                     let label = circle.name.clone();
                     let cid = circle.circle_id.clone();
                     st.config.circles.push(circle);
-                    let all_cids = st.config.circle_ids();
+                    // Only Personal devices automatically share newly created circles.
                     for profile in st.config.peer_profiles.values_mut() {
-                        if !profile.policy.circle_ids.iter().any(|c| c == &cid) {
+                        if profile.relation == PeerRelation::Personal
+                            && !profile.policy.circle_ids.iter().any(|c| c == &cid)
+                        {
                             profile.policy.circle_ids.push(cid.clone());
                         }
                     }
-                    let _ = all_cids;
                     let _ = st.persist_config();
                     st.sync_hub_profile_and_policies();
                     st.refresh_discovery_advertisement();
                     st.push_log("ok", &format!("已创建共享圈「{label}」（{cid}）"));
+                    st.push_event("circle_created", &json!({ "circle_id": cid }));
                     st.push_toast(
                         "ok",
                         "共享圈已创建",
-                        &format!("「{label}」已就绪，复制邀请码发给家人或团队成员即可加入。"),
+                        &format!("「{label}」已就绪，选择附近或已连接设备即可直接发送邀请。"),
                         None,
                     );
                     st.push_state();
@@ -2122,108 +2730,27 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 }
             }
         }
-        UiCommand::JoinCircleByCode {
-            code,
+        UiCommand::InvitePeerToCircle {
+            circle_id,
+            device_id,
+            addr,
+            fingerprint,
+        } => {
+            handle_invite_peer_to_circle(st, circle_id, device_id, addr, fingerprint).await;
+        }
+        UiCommand::RespondCircleInvite {
+            pending_invite_id,
+            accept,
             as_shared_device,
-        } => match CircleInvite::decode_code(&code) {
-            Ok(invite) => {
-                if !st
-                    .config
-                    .circles
-                    .iter()
-                    .any(|c| c.circle_id == invite.circle_id)
-                {
-                    st.config.circles.push(CircleMembership {
-                        circle_id: invite.circle_id.clone(),
-                        name: invite.name.clone(),
-                        preset: invite.preset,
-                        created_at_ms: now_epoch_ms(),
-                        expires_at_ms: invite.expires_at_ms,
-                    });
-                }
-                if as_shared_device {
-                    st.config.device_mode = DeviceMode::Shared;
-                    st.space_identity.device_mode = DeviceMode::Shared;
-                    let _ = st.space_identity.save_to_file(&default_space_path());
-                }
-                if !invite.inviter_fingerprint.trim().is_empty() {
-                    // When joining as a Shared Device, the inviter is allowed to cross in (SharedDevice policy);
-                    // when joining as a person's own device, the inviter is a CircleMember (Pocket + Table only).
-                    let inviter_rel = if as_shared_device {
-                        PeerRelation::SharedDevice
-                    } else {
-                        PeerRelation::CircleMember
-                    };
-                    st.config.upsert_peer_profile(
-                        &invite.inviter_fingerprint,
-                        &invite.inviter_device_id,
-                        inviter_rel,
-                        Some(invite.inviter_owner.clone()),
-                        None,
-                        std::slice::from_ref(&invite.circle_id),
-                    );
-                    st.trust_store.trust_code(&invite.inviter_fingerprint);
-                }
-                for profile in st.config.peer_profiles.values_mut() {
-                    if !profile
-                        .policy
-                        .circle_ids
-                        .iter()
-                        .any(|c| c == &invite.circle_id)
-                    {
-                        profile.policy.circle_ids.push(invite.circle_id.clone());
-                    }
-                }
-                let _ = st.persist_config();
-                st.sync_hub_profile_and_policies();
-                st.refresh_discovery_advertisement();
-                st.push_log(
-                    "ok",
-                    &format!(
-                        "已加入共享圈「{}」（{}，模式={}）",
-                        invite.name,
-                        invite.circle_id,
-                        if as_shared_device { "共享设备" } else { "成员设备" }
-                    ),
-                );
-                st.push_toast(
-                    "ok",
-                    "已加入共享圈",
-                    &format!(
-                        "已加入「{}」，剪贴板默认完全隔离，共享茶几已连通。",
-                        invite.name
-                    ),
-                    Some("share"),
-                );
-                if let Some(addr) = invite.inviter_addr.filter(|a| !a.trim().is_empty()) {
-                    spawn_outbound_connect(
-                        st,
-                        &addr,
-                        Some(invite.inviter_fingerprint),
-                        true,
-                        None,
-                    )
-                    .await;
-                }
-                st.push_state();
-            }
-            Err(e) => {
-                st.push_toast("error", "共享圈邀请码无效", &e.to_string(), None);
-            }
-        },
+        } => {
+            handle_respond_circle_invite(st, pending_invite_id, accept, as_shared_device).await;
+        }
         UiCommand::LeaveCircle { circle_id } => {
-            st.config.circles.retain(|c| c.circle_id != circle_id);
-            st.config
-                .local_table_items
-                .retain(|t| t.item.circle_id != circle_id);
-            st.shared_table_items
-                .retain(|t| t.circle_id != circle_id);
-            for profile in st.config.peer_profiles.values_mut() {
-                profile.policy.circle_ids.retain(|c| c != &circle_id);
-            }
+            let reconcile = st.config.leave_circle(&circle_id, now_epoch_ms());
+            st.pending_outbound_circle_invites
+                .retain(|inv| inv.circle_id != circle_id);
             let _ = st.persist_config();
-            st.sync_hub_profile_and_policies();
-            st.refresh_discovery_advertisement();
+            st.apply_circle_reconcile(&reconcile);
             st.push_log("info", &format!("已退出共享圈 {circle_id}"));
             st.push_state();
         }
@@ -2237,19 +2764,22 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             circle_id,
             paths,
             note,
+            drop_pos,
         } => {
+            let resolved_cid = ensure_circle_for_table(st, &circle_id);
             let path_bufs: Vec<PathBuf> = paths
                 .into_iter()
                 .map(|p| PathBuf::from(p.trim()))
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
-            publish_table_paths_async(st, circle_id, path_bufs, note);
+            publish_table_paths_async(st, resolved_cid, path_bufs, note, drop_pos);
         }
         UiCommand::PickTableFiles {
             circle_id,
             note,
             pick_folder,
         } => {
+            let resolved_cid = ensure_circle_for_table(st, &circle_id);
             let tx = st.internal_tx.clone();
             tokio::task::spawn_blocking(move || {
                 let picked = if pick_folder {
@@ -2265,7 +2795,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     && !paths.is_empty()
                 {
                     let _ = tx.send(InternalEvent::TableFilesPicked {
-                        circle_id,
+                        circle_id: resolved_cid,
                         note,
                         paths,
                     });
@@ -2276,7 +2806,9 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             circle_id,
             text,
             note,
+            drop_pos,
         } => {
+            let resolved_cid = ensure_circle_for_table(st, &circle_id);
             let Some(ref hub) = st.hub_client else {
                 st.push_toast("warn", "引擎尚未就绪", "请先完成系统权限授权。", Some("perms"));
                 return;
@@ -2285,10 +2817,11 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             let tx = st.internal_tx.clone();
             tokio::spawn(async move {
                 let result = hub
-                    .publish_table_text(circle_id, text, note, Some(24 * 60 * 60 * 1000))
+                    .publish_table_text(resolved_cid, text, note, Some(24 * 60 * 60 * 1000))
                     .await;
                 let _ = tx.send(InternalEvent::TablePublishFinished {
                     paths: Vec::new(),
+                    drop_pos,
                     result,
                 });
             });
@@ -2315,11 +2848,57 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 .retain(|t| t.item.id != PayloadId(payload_id));
             st.shared_table_items
                 .retain(|t| !(t.circle_id == circle_id && t.id == PayloadId(payload_id)));
+            let suffix = format!(":{payload_id}");
+            st.config
+                .table_item_positions
+                .retain(|k, _| !k.ends_with(&suffix));
             let _ = st.persist_config();
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.remove_table_item(circle_id, PayloadId(payload_id));
             }
             st.push_log("info", &format!("已从共享茶几撤回项目 #{payload_id}"));
+            st.push_state();
+        }
+        UiCommand::SetTableItemPosition { key, x, y } => {
+            if !key.trim().is_empty() && x.is_finite() && y.is_finite() {
+                st.config
+                    .table_item_positions
+                    .insert(key, [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
+                if st.config.table_item_positions.len() > 128 {
+                    let active: std::collections::HashSet<String> = st
+                        .shared_table_items
+                        .iter()
+                        .map(|it| format!("{}:{}", it.source.as_str(), it.id.0))
+                        .collect();
+                    st.config
+                        .table_item_positions
+                        .retain(|k, _| active.contains(k));
+                }
+                let _ = st.persist_config();
+                st.push_state();
+            }
+        }
+        UiCommand::ClearTableItemPositions => {
+            st.config.table_item_positions.clear();
+            let _ = st.persist_config();
+            st.push_state();
+        }
+        UiCommand::SetTableDrawer { edge, mode } => {
+            let placement = drawer_edge_to_str(Some(edge));
+            placement.clone_into(&mut st.config.table_drawer_edge);
+            st.config.table_drawer_mode = mode;
+            let _ = st.persist_config();
+            let active = (mode != DrawerMode::Off).then_some(edge);
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.set_table_drawer_edge(active);
+            }
+            st.push_log(
+                "info",
+                &format!(
+                    "共享茶几抽屉 · {}",
+                    drawer_edge_label(drawer_edge_to_str(active))
+                ),
+            );
             st.push_state();
         }
         UiCommand::DismissVersionMismatch { peer_id } => {
@@ -2360,6 +2939,19 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                             .as_deref()
                             .is_some_and(|fp| fp.eq_ignore_ascii_case(&clean_fp))
                 });
+                let mut kept_in_invites = Vec::with_capacity(st.pending_circle_invites.len());
+                for inv in st.pending_circle_invites.drain(..) {
+                    if inv.inviter_fingerprint.eq_ignore_ascii_case(&clean_fp) {
+                        inv.close_if_inbound("peer revoked");
+                    } else {
+                        kept_in_invites.push(inv);
+                    }
+                }
+                st.pending_circle_invites = kept_in_invites;
+                st.pending_outbound_circle_invites.retain(|inv| {
+                    !inv.target_fingerprint.eq_ignore_ascii_case(&clean_fp)
+                        && !victims.contains(&inv.target_device_id)
+                });
                 if let Some(ref hub) = st.hub_client {
                     for dev_id in &victims {
                         let _ = hub.send(HubCommand::RemovePeer {
@@ -2387,15 +2979,12 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             }
         }
         UiCommand::SetPermissionPolicy { policy } => {
-            let any_agent = policy.screenshot
-                || policy.input
-                || policy.file_read
-                || policy.file_write
-                || policy.command_exec;
-            st.allow_agent = any_agent;
-            st.config.allow_agent = any_agent;
             st.config.permission_policy = policy.clone();
-            st.daemon_state.allow_agent.store(any_agent, Ordering::Relaxed);
+            st.config.sync_allow_agent_from_policy();
+            st.allow_agent = st.config.allow_agent;
+            st.daemon_state
+                .allow_agent
+                .store(st.allow_agent, Ordering::Relaxed);
             *st.daemon_state.permission_policy.write().await = policy.clone();
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.send(HubCommand::SetPermissionPolicy { policy });
@@ -2405,7 +2994,16 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             st.push_state();
         }
         UiCommand::SetRequireTrustedPairing { require } => {
+            st.temp_pairing_until_ms = None;
             st.config.require_trusted_pairing = require;
+            if require {
+                st.trust_store
+                    .sync_approved_codes(st.config.trusted_fingerprints.keys());
+                for pending in st.pending_inbound.drain(..) {
+                    pending.session.close("strict trusted-only mode");
+                }
+                st.close_untrusted_inbound_circle_invites("strict trusted-only mode");
+            }
             st.trust_store.set_mode(if require {
                 TrustMode::PinnedOnly
             } else {
@@ -2525,10 +3123,10 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             });
         }
         UiCommand::StopSession => {
-            st.stop_listener().await;
+            st.stop_listener(true).await;
             st.disconnect_all_peers();
-            st.push_log("info", "已停止监听并断开所有跨屏会话");
-            st.push_toast("info", "已断开全部连接", "所有设备会话和监听均已停止。", None);
+            st.push_log("info", "已断开所有跨屏会话并暂停对外接入");
+            st.push_toast("info", "已断开全部连接", "所有设备会话均已安全断开。", None);
             st.push_state();
         }
         UiCommand::FocusLocal => {
@@ -2605,6 +3203,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             exec_ui_agent_action(st, &target, action, &format!("输入文本 `{preview}`")).await;
         }
         UiCommand::ClipboardRead { target } => {
+            let target_label = target.display_label(st.local_device.id.as_str()).to_owned();
             let action = AgentAction::ClipboardRead {
                 mime_type: "text/plain".to_owned(),
             };
@@ -2622,22 +3221,25 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     );
                     st.push_log(
                         "ok",
-                        &format!("读取 {target} 剪贴板成功（{} 字符）", text.chars().count()),
+                        &format!(
+                            "读取 {target_label} 剪贴板成功（{} 字符）",
+                            text.chars().count()
+                        ),
                     );
                     st.push_toast(
                         "ok",
                         "已读取远端剪贴板",
-                        &format!("来自 {target}（{} 字符）", text.chars().count()),
+                        &format!("来自 {target_label}（{} 字符）", text.chars().count()),
                         None,
                     );
                 }
                 Ok(resp) => {
                     let err = resp.error.unwrap_or_else(|| "对端未授权或无文本内容".to_owned());
-                    st.push_log("error", &format!("读取 {target} 剪贴板失败: {err}"));
+                    st.push_log("error", &format!("读取 {target_label} 剪贴板失败: {err}"));
                     st.push_toast("error", "读取剪贴板失败", &err, None);
                 }
                 Err(e) => {
-                    st.push_log("error", &format!("读取 {target} 剪贴板失败: {e}"));
+                    st.push_log("error", &format!("读取 {target_label} 剪贴板失败: {e}"));
                     st.push_toast("error", "读取剪贴板失败", &e, None);
                 }
             }
@@ -2765,9 +3367,41 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             st.push_state();
         }
         UiCommand::OpenInbox => {
+            let _ = std::fs::create_dir_all(&st.inbox_dir);
             if let Err(e) = open_folder(&st.inbox_dir) {
                 st.push_toast("error", "无法打开文件夹", &e.to_string(), None);
             }
+        }
+        UiCommand::PickInboxDir => {
+            let tx = st.internal_tx.clone();
+            let current = st.inbox_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut dialog = rfd::FileDialog::new().set_title("选择接收文件保存目录");
+                if current.is_dir() {
+                    dialog = dialog.set_directory(&current);
+                }
+                if let Some(path) = dialog.pick_folder() {
+                    let _ = tx.send(InternalEvent::InboxDirPicked { path });
+                }
+            });
+        }
+        UiCommand::ResetInboxDir => {
+            let path = default_inbox_dir();
+            let _ = std::fs::create_dir_all(&path);
+            st.config.inbox_dir = None;
+            st.inbox_dir.clone_from(&path);
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::SetInboxDir { path: path.clone() });
+            }
+            let _ = st.persist_config();
+            st.push_log("info", &format!("接收文件保存目录已恢复默认：{}", path.display()));
+            st.push_toast(
+                "ok",
+                "已恢复默认保存位置",
+                &path.display().to_string(),
+                None,
+            );
+            st.push_state();
         }
         UiCommand::RevealFile { id } => {
             let Some(entry) = st.shelf_files.iter().find(|f| f.id == id) else {
@@ -2966,11 +3600,271 @@ fn send_files_to_pinned_peer(
     });
 }
 
+fn ensure_circle_for_table(st: &mut BackendState, requested: &str) -> String {
+    let trimmed = requested.trim();
+    if !trimmed.is_empty() && st.config.circles.iter().any(|c| c.circle_id == trimmed) {
+        return trimmed.to_owned();
+    }
+    if let Some(first) = st.config.circles.first() {
+        return first.circle_id.clone();
+    }
+    if let Ok(circle) = CircleMembership::create("我家", CirclePreset::Home, None) {
+        let cid = circle.circle_id.clone();
+        st.config.circles.push(circle);
+        for profile in st.config.peer_profiles.values_mut() {
+            if profile.relation == PeerRelation::Personal
+                && !profile.policy.circle_ids.iter().any(|c| c == &cid)
+            {
+                profile.policy.circle_ids.push(cid.clone());
+            }
+        }
+        let _ = st.persist_config();
+        st.sync_hub_profile_and_policies();
+        st.refresh_discovery_advertisement();
+        st.push_log("ok", &format!("已自动创建默认家庭共享圈「我家」（{cid}）"));
+        st.push_state();
+        return cid;
+    }
+    trimmed.to_owned()
+}
+
+fn is_supported_image_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "heic" | "heif" | "gif" | "bmp" | "tif" | "tiff"
+    )
+}
+
+fn decode_png_to_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.width == 0 || info.height == 0 || info.width > 12_000 || info.height > 12_000 {
+        return None;
+    }
+    let mut buf = vec![0_u8; reader.output_buffer_size()];
+    let out = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..out.buffer_size()];
+    let pixel_count = (out.width as usize).checked_mul(out.height as usize)?;
+    let rgba = match out.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => {
+            let mut dst = Vec::with_capacity(pixel_count * 4);
+            for chunk in data.as_chunks::<3>().0 {
+                dst.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            dst
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut dst = Vec::with_capacity(pixel_count * 4);
+            for chunk in data.as_chunks::<2>().0 {
+                dst.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            dst
+        }
+        png::ColorType::Grayscale => {
+            let mut dst = Vec::with_capacity(pixel_count * 4);
+            for &g in data {
+                dst.extend_from_slice(&[g, g, g, 255]);
+            }
+            dst
+        }
+        png::ColorType::Indexed => return None,
+    };
+    Some((out.width, out.height, rgba))
+}
+
+fn resize_preserve_aspect_rgba(
+    src_w: u32,
+    src_h: u32,
+    src: &[u8],
+    max_edge: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if src_w == 0 || src_h == 0 || max_edge == 0 {
+        return None;
+    }
+    let scale = (max_edge as f32 / src_w.max(src_h) as f32).min(1.0);
+    let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
+    let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
+    if dst_w == src_w && dst_h == src_h {
+        return Some((dst_w, dst_h, src.to_vec()));
+    }
+
+    let sw = src_w as f32;
+    let sh = src_h as f32;
+    let dw = dst_w as f32;
+    let dh = dst_h as f32;
+    let mut out = vec![0_u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let max_sx = (src_w - 1) as usize;
+    let max_sy = (src_h - 1) as usize;
+
+    for y in 0..dst_h {
+        let fy = ((y as f32 + 0.5) / dh) * sh - 0.5;
+        let sy0 = fy.floor().max(0.0) as usize;
+        let sy1 = (sy0 + 1).min(max_sy);
+        let ty = (fy - sy0 as f32).clamp(0.0, 1.0);
+        let sy0 = sy0.min(max_sy);
+
+        for x in 0..dst_w {
+            let fx = ((x as f32 + 0.5) / dw) * sw - 0.5;
+            let sx0 = fx.floor().max(0.0) as usize;
+            let sx1 = (sx0 + 1).min(max_sx);
+            let tx = (fx - sx0 as f32).clamp(0.0, 1.0);
+            let sx0 = sx0.min(max_sx);
+
+            let i00 = (sy0 * src_w as usize + sx0) * 4;
+            let i10 = (sy0 * src_w as usize + sx1) * 4;
+            let i01 = (sy1 * src_w as usize + sx0) * 4;
+            let i11 = (sy1 * src_w as usize + sx1) * 4;
+            let dst_i = ((y * dst_w + x) as usize) * 4;
+
+            for c in 0..4 {
+                let top = f32::from(src[i00 + c]) * (1.0 - tx) + f32::from(src[i10 + c]) * tx;
+                let bot = f32::from(src[i01 + c]) * (1.0 - tx) + f32::from(src[i11 + c]) * tx;
+                out[dst_i + c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Some((dst_w, dst_h, out))
+}
+
+fn load_thumbnail_rgba(path: &Path, max_edge: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if !is_supported_image_path(path) || !path.is_file() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > 48 * 1024 * 1024 {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map_or_default(str::to_ascii_lowercase);
+
+    let (src_w, src_h, src_rgba) = if ext == "png" {
+        let bytes = std::fs::read(path).ok()?;
+        decode_png_to_rgba(&bytes)?
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            static THUMB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = THUMB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = std::env::temp_dir().join(format!(
+                "unbezel-thumb-{}-{seq}.png",
+                std::process::id(),
+            ));
+            let max_arg = max_edge.to_string();
+            let status = std::process::Command::new("/usr/bin/sips")
+                .args(["-s", "format", "png", "-Z", &max_arg])
+                .arg(path)
+                .arg("--out")
+                .arg(&tmp)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .ok()?;
+            let decoded = if status.success() {
+                std::fs::read(&tmp).ok().and_then(|b| decode_png_to_rgba(&b))
+            } else {
+                None
+            };
+            let _ = std::fs::remove_file(&tmp);
+            decoded?
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return None;
+        }
+    };
+
+    resize_preserve_aspect_rgba(src_w, src_h, &src_rgba, max_edge)
+}
+
+fn collect_preview_image_paths(paths: &[PathBuf], limit: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in paths {
+        if out.len() >= limit {
+            break;
+        }
+        if p.is_file() && is_supported_image_path(p) {
+            out.push(p.clone());
+        } else if p.is_dir()
+            && let Ok(entries) = std::fs::read_dir(p)
+        {
+            for entry in entries.flatten() {
+                if out.len() >= limit {
+                    break;
+                }
+                let child = entry.path();
+                if child.is_file() && is_supported_image_path(&child) {
+                    out.push(child);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collapses expanded `(relative_path, local_path)` entries back into top-level draggable files
+/// or folders so dragging a folder card off the Coffee Table drags the whole directory cleanly.
+fn collapse_drag_paths(files: &[(String, PathBuf)]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (rel, local) in files {
+        let candidate = if let Some((top_dir, rest)) = rel.split_once('/') {
+            let depth = rest.split('/').count();
+            let mut cur = local.as_path();
+            for _ in 0..depth {
+                if let Some(parent) = cur.parent() {
+                    cur = parent;
+                }
+            }
+            if cur
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == top_dir)
+                && cur.is_dir()
+            {
+                cur.to_path_buf()
+            } else {
+                local.clone()
+            }
+        } else {
+            local.clone()
+        };
+        if !out.iter().any(|p| p == &candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn spawn_table_thumbnails_for_paths(key: String, paths: Vec<PathBuf>, proxy: UiEventSink) {
+    tokio::task::spawn_blocking(move || {
+        let images = collect_preview_image_paths(&paths, 3);
+        for (index, img_path) in images.into_iter().enumerate() {
+            if let Some((width, height, rgba)) = load_thumbnail_rgba(&img_path, 360) {
+                let _ = proxy.send_event(UiPushEvent::TableThumbnail {
+                    key: key.clone(),
+                    index,
+                    width,
+                    height,
+                    rgba,
+                });
+            }
+        }
+    });
+}
+
 fn publish_table_paths_async(
     st: &mut BackendState,
     circle_id: String,
     paths: Vec<PathBuf>,
     note: Option<String>,
+    drop_pos: Option<[f32; 2]>,
 ) {
     if paths.is_empty() {
         st.push_toast("warn", "未选择文件", "请选择至少一个文件或文件夹放到共享茶几。", None);
@@ -2982,6 +3876,8 @@ fn publish_table_paths_async(
     };
     let hub = hub.clone();
     let tx = st.internal_tx.clone();
+    // Publish a multi-file drop as one cohesive macOS-style stack so it displays as a fanned pile
+    // and family members download the entire batch together in one click.
     let paths_for_persist = paths.clone();
     tokio::spawn(async move {
         let result = hub
@@ -2989,6 +3885,7 @@ fn publish_table_paths_async(
             .await;
         let _ = tx.send(InternalEvent::TablePublishFinished {
             paths: paths_for_persist,
+            drop_pos,
             result,
         });
     });
@@ -3026,7 +3923,7 @@ async fn spawn_outbound_connect(
         .or(uri_fp);
 
     if is_pairing_uri && effective_expected_fp.is_none() {
-        let msg = "配对链接缺少有效的配对码（fp），已拒绝未校验连接；请重新扫描或手动输入 IP:端口".to_owned();
+        let msg = "连接地址缺少有效的配对码（fp），已拒绝未校验连接；请手动输入 IP:端口".to_owned();
         st.push_log("error", &msg);
         st.push_toast("error", "配对链接缺少配对码", &msg, None);
         if let Some(tx) = reply {
@@ -3481,15 +4378,17 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
     match ev {
         InternalEvent::ListenerReady {
             session_gen,
+            listener_gen,
             listen_addr,
             bound_port,
         } => {
-            if session_gen != st.session_gen {
+            if session_gen != st.session_gen || listener_gen != st.listener_gen || !st.listening {
                 return;
             }
             st.listening = true;
             st.listen_port = bound_port;
-            st.listen_addr = Some(listen_addr.clone());
+            st.listen_addr.clone_from(&listen_addr);
+            st.listen_error = None;
             let disc_profile = st.discovery_profile();
             if let Some(ref mut disc) = st.discovery
                 && let Err(e) = disc.advertise_with_profile(
@@ -3508,20 +4407,22 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     "port": bound_port,
                 })));
             }
-            st.push_log(
-                "info",
-                &format!("正在监听 {listen_addr}，附近设备现可发现并接入本机"),
-            );
-            st.push_toast(
-                "ok",
-                "监听已启动",
-                &format!("地址 {listen_addr} · 附近设备可直接发现或扫码连接"),
-                None,
-            );
+            if let Some(ref addr) = listen_addr {
+                st.push_log("info", &format!("本机已进入局域网可被发现状态（{addr}）"));
+            } else {
+                st.push_log(
+                    "warn",
+                    &format!("已监听端口 {bound_port}，但尚未检测到可用局域网 IP（联网后自动刷新）"),
+                );
+            }
             st.push_state();
         }
-        InternalEvent::ListenerStopped { session_gen, error } => {
-            if session_gen != st.session_gen {
+        InternalEvent::ListenerStopped {
+            session_gen,
+            listener_gen,
+            error,
+        } => {
+            if session_gen != st.session_gen || listener_gen != st.listener_gen {
                 return;
             }
             if let Some(ref mut disc) = st.discovery {
@@ -3530,6 +4431,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             st.listener = None;
             st.listening = false;
             st.listen_addr = None;
+            st.listen_error.clone_from(&error);
             let err_msg = error
                 .clone()
                 .unwrap_or_else(|| "listener stopped before ready".to_owned());
@@ -3538,15 +4440,16 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             }
             if let Some(e) = error {
                 st.push_log("error", &e);
-                st.push_toast("error", "监听异常停止", &e, Some("perms"));
+                st.push_toast("error", "局域网接入服务异常停止", &e, Some("settings"));
             }
             st.push_state();
         }
         InternalEvent::SessionAccepted {
             session_gen,
+            listener_gen,
             session,
         } => {
-            if session_gen != st.session_gen || !st.listening {
+            if session_gen != st.session_gen || listener_gen != st.listener_gen || !st.listening {
                 session.close("listener stopped");
                 return;
             }
@@ -3556,6 +4459,31 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             let remote_addr = session.remote_addr().to_string();
 
             let is_trusted_fp = st.config.trusted_fingerprints.contains_key(&fp);
+            if st.effective_require_trusted_pairing() && !is_trusted_fp {
+                session.close("strict trusted-only mode");
+                st.push_log(
+                    "warn",
+                    &format!("已拦截未配对设备 `{peer_id}`（配对码 {fp}）：当前为仅允许已配对设备模式"),
+                );
+                return;
+            }
+            // If this inbound QUIC session carries an atomic direct LAN circle invitation,
+            // hold it OUTSIDE DeskHubRuntime until the local user accepts/declines so the
+            // user explicitly chooses their device role and CircleInviteReply is sent first.
+            if let Some(offer) = session.take_initial_circle_invite() {
+                queue_inbound_circle_invite(
+                    st,
+                    offer,
+                    &peer_id,
+                    &fp,
+                    remote_addr,
+                    PendingCircleInviteSource::InboundSession {
+                        session: Box::new(session),
+                        listener_gen,
+                    },
+                );
+                return;
+            }
             let prior_fp_for_same_id = st
                 .config
                 .trusted_fingerprints
@@ -3566,7 +4494,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 .map(|(known_fp, _)| known_fp.clone());
 
             if is_trusted_fp {
-                st.activate_peer_session(session);
+                st.activate_peer_session(session, Some(listener_gen), None);
                 st.push_state();
             } else {
                 // Hold untrusted inbound sessions OUTSIDE DeskHubRuntime until user explicitly approves.
@@ -3576,10 +4504,11 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     let evicted = st.pending_inbound.remove(0);
                     evicted.session.close("too many pending inbound peers");
                 }
-                let (suggested_relation, owner_label, space_fp) =
-                    st.infer_relation_for_peer(&peer_id, &fp);
+                let (suggested_relation, owner_label, space_fp) = st.infer_relation_for_peer(&fp);
+                let suggested_circles = st.suggest_circles_for_inbound(&fp);
                 st.pending_inbound.push(PendingInboundSession {
                     pending_id,
+                    listener_gen,
                     device_id: peer_id.clone(),
                     platform,
                     fingerprint: fp.clone(),
@@ -3588,6 +4517,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     owner_label,
                     space_fp,
                     suggested_relation,
+                    suggested_circles,
                     session,
                 });
                 let _ = st.proxy.send_event(UiPushEvent::AttentionPendingInbound);
@@ -3735,7 +4665,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             );
 
             let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
-            st.activate_peer_session(session);
+            st.activate_peer_session(session, None, None);
             if let Some(tx) = reply {
                 let _ = tx.send(Ok(json!({
                     "ok": true,
@@ -3747,12 +4677,13 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
         }
         InternalEvent::InboundVersionMismatch {
             session_gen,
+            listener_gen,
             peer_id,
             local_version,
             remote_version,
             message,
         } => {
-            if session_gen != st.session_gen {
+            if session_gen != st.session_gen || listener_gen != st.listener_gen {
                 return;
             }
             record_version_mismatch(st, peer_id, local_version, remote_version, &message);
@@ -3815,6 +4746,55 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             }
             st.push_state();
         }
+        InternalEvent::OutboundCircleInviteConnected {
+            session_gen,
+            invite_id,
+            session,
+            reply,
+        } => {
+            if session_gen != st.session_gen {
+                session.close("session stopped");
+                return;
+            }
+            let peer_id = session.remote_device().id.as_str().to_owned();
+            let peer_fp = session.remote_fingerprint().short_code();
+            complete_outbound_circle_invite_reply(
+                st,
+                invite_id,
+                &peer_id,
+                &peer_fp,
+                &reply,
+                Some(session),
+            );
+        }
+        InternalEvent::OutboundCircleInviteFailed {
+            session_gen,
+            invite_id,
+            target_device_id,
+            error,
+            version_mismatch,
+        } => {
+            if session_gen != st.session_gen {
+                return;
+            }
+            st.pending_outbound_circle_invites
+                .retain(|inv| inv.invite_id != invite_id);
+            if let Some((peer_id, local_v, remote_v)) = version_mismatch {
+                record_version_mismatch(st, peer_id, local_v, remote_v, &error);
+                return;
+            }
+            st.push_log(
+                "warn",
+                &format!("向 `{target_device_id}` 发送共享圈邀请失败：{error}"),
+            );
+            st.push_toast(
+                "warn",
+                &format!("邀请 {target_device_id} 未成功"),
+                &error,
+                None,
+            );
+            st.push_state();
+        }
         InternalEvent::FilesPicked {
             pinned_target,
             edge,
@@ -3827,9 +4807,13 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             note,
             paths,
         } => {
-            publish_table_paths_async(st, circle_id, paths, note);
+            publish_table_paths_async(st, circle_id, paths, note, None);
         }
-        InternalEvent::TablePublishFinished { paths, result } => match result {
+        InternalEvent::TablePublishFinished {
+            paths,
+            drop_pos,
+            result,
+        } => match result {
             Ok(item) => {
                 // Persist locally staged file paths (for single/multi files) so items survive restart.
                 let mut persisted_files = Vec::new();
@@ -3840,6 +4824,13 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     for (entry, path) in entries.iter().zip(paths.iter()) {
                         persisted_files.push((entry.relative_path.clone(), path.clone()));
                     }
+                }
+                let item_key = format!("{}:{}", item.source.as_str(), item.id.0);
+                if let Some(pos) = drop_pos {
+                    st.config.table_item_positions.insert(item_key.clone(), pos);
+                }
+                if !paths.is_empty() {
+                    spawn_table_thumbnails_for_paths(item_key, paths, st.proxy.clone());
                 }
                 st.config
                     .local_table_items
@@ -3863,7 +4854,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     "ok",
                     "已放到共享茶几",
                     "同一共享圈内的在线成员现已可见，可自行拿取副本。",
-                    Some("share"),
+                    Some("share_table"),
                 );
                 st.push_state();
             }
@@ -3878,6 +4869,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             result,
         } => match result {
             Ok(count) => {
+                st.push_event("files_offered", &json!({
+                    "target": target_id, "name": first_name, "count": count, "ts_ms": now_epoch_ms(),
+                }));
                 let summary = if count == 1 {
                     format!("已发送「{first_name}」到「{target_id}」，对端点击接收即可下载。")
                 } else {
@@ -3891,6 +4885,26 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 st.push_toast("error", "文件发送失败", &err, Some("share"));
             }
         },
+        InternalEvent::InboxDirPicked { path } => {
+            if let Err(e) = std::fs::create_dir_all(&path) {
+                st.push_toast("error", "无法使用所选目录", &e.to_string(), None);
+                return;
+            }
+            st.config.inbox_dir = Some(path.display().to_string());
+            st.inbox_dir.clone_from(&path);
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::SetInboxDir { path: path.clone() });
+            }
+            let _ = st.persist_config();
+            st.push_log("ok", &format!("接收文件保存目录已更改为：{}", path.display()));
+            st.push_toast(
+                "ok",
+                "已更新接收文件保存位置",
+                &format!("{}（仅影响接收文件保存，不会扩大远程文件访问授权）", path.display()),
+                None,
+            );
+            st.push_state();
+        }
         InternalEvent::StartupAutoCheckUpdates => {
             if st.config.auto_check_updates && !st.update_in_flight {
                 start_local_update_check(st, false, false, None, None);
@@ -3975,7 +4989,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         st.push_toast(
                             "info",
                             &format!("发现新版本 v{version}"),
-                            "可点击顶部横幅一键更新本机或空间内全部设备。",
+                            "点击左下角升级按钮，可一键更新本机或空间内全部设备。",
                             None,
                         );
                     }
@@ -4030,7 +5044,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                             st.push_state();
                             // Let control frames (including remote triggers & Restarting status) flush.
                             time::sleep(Duration::from_millis(450)).await;
-                            st.stop_listener().await;
+                            st.stop_listener(true).await;
                             st.disconnect_all_peers();
                             let _ = st.proxy.send_event(UiPushEvent::QuitForUpdate);
                         }
@@ -4088,7 +5102,20 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 }
             }
             HubNotification::PeerDisconnected { device_id, reason } => {
-                st.peer_fingerprints.remove(device_id.as_str());
+                let disconnected_fp = st.peer_fingerprints.remove(device_id.as_str());
+                st.peer_listener_gen.remove(device_id.as_str());
+                st.prune_retired_listener_nodes();
+                st.pending_circle_invites.retain(|inv| {
+                    !matches!(&inv.source, PendingCircleInviteSource::ConnectedPeer(id) if id == &device_id)
+                });
+                st.pending_outbound_circle_invites.retain(|inv| {
+                    !(inv.via_hub
+                        && (inv.target_device_id == device_id.as_str()
+                            || disconnected_fp.as_deref().is_some_and(|fp| {
+                                !inv.target_fingerprint.is_empty()
+                                    && inv.target_fingerprint.eq_ignore_ascii_case(fp)
+                            })))
+                });
                 if let Some(upd) = st.peer_updates.get_mut(device_id.as_str()) {
                     if upd.stage == UpdateStage::Restarting || upd.stage == UpdateStage::Installing
                     {
@@ -4147,6 +5174,12 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     let _ = st.persist_config();
                 }
                 st.connected_peers = peers;
+                st.peer_listener_gen.retain(|id, _| {
+                    st.connected_peers
+                        .iter()
+                        .any(|p| p.device.id.as_str() == id)
+                });
+                st.prune_retired_listener_nodes();
                 st.sync_file_target();
                 if !st
                     .connected_peers
@@ -4162,7 +5195,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             }
             HubNotification::FocusChanged(f) => {
                 f.active_device.as_str().clone_into(&mut st.active_focus);
-                st.focus_reason = format!("{:?}", f.reason);
+                focus_reason_label(f.reason).clone_into(&mut st.focus_reason);
                 st.push_log(
                     "info",
                     &format!("焦点切换 -> {}（{}）", st.active_focus, st.focus_reason),
@@ -4257,7 +5290,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 saved_path,
                 bytes_transferred,
                 blake3_hex,
-                ..
+                elapsed,
             } => {
                 let file_id = st.next_shelf_file_id;
                 st.next_shelf_file_id = st.next_shelf_file_id.saturating_add(1);
@@ -4266,6 +5299,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     relative_path: relative_path.clone(),
                     saved_path: saved_path.display().to_string(),
                     bytes: bytes_transferred,
+                    elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                     blake3: blake3_hex[..12.min(blake3_hex.len())].to_owned(),
                     ts_ms: now_epoch_ms(),
                 };
@@ -4305,6 +5339,18 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 );
                 st.shelf_files.insert(0, dto);
                 st.shelf_files.truncate(30);
+                if let Some(item) = st.shared_table_items.iter().find(|it| it.id == payload_id) {
+                    let key = format!("{}:{}", item.source.as_str(), item.id.0);
+                    let saved_slot = st.table_saved_paths.entry(key.clone()).or_default();
+                    if !saved_slot.iter().any(|p| p == &saved_path) {
+                        saved_slot.push(saved_path.clone());
+                    }
+                    spawn_table_thumbnails_for_paths(
+                        key,
+                        vec![saved_path.clone()],
+                        st.proxy.clone(),
+                    );
+                }
                 st.push_state();
             }
             HubNotification::ControlLeaseChanged(info) => {
@@ -4348,7 +5394,23 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         ),
                     };
                     st.push_log("info", &summary);
-                    st.push_toast("info", "共享茶几有新内容", &summary, Some("share"));
+                    if st.config.table_drawer_mode == DrawerMode::Off {
+                        st.push_toast("info", "共享茶几有新内容", &summary, Some("share_table"));
+                    } else {
+                        // Keep private note contents out of the always-on-top notification.
+                        let summary = match &item.kind {
+                            SharedTableKind::TextSnippet { .. } => {
+                                format!("{} 放入了一条便签", item.owner_label)
+                            }
+                            SharedTableKind::Files { entries } => {
+                                format!("{} 放入了 {} 个文件", item.owner_label, entries.len())
+                            }
+                        };
+                        let _ = st.proxy.send_event(UiPushEvent::TableDrawerPeek {
+                            circle_id: item.circle_id.clone(),
+                            summary,
+                        });
+                    }
                 }
                 st.push_state();
             }
@@ -4376,6 +5438,26 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     .sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
                 st.shared_table_items.truncate(64);
                 st.push_state();
+            }
+            HubNotification::TableDrawerApproach { edge, inside } => {
+                let _ = st
+                    .proxy
+                    .send_event(UiPushEvent::TableDrawerApproach { edge, inside });
+            }
+            HubNotification::TableDrawerRequested { active, edge } => {
+                let _ = st
+                    .proxy
+                    .send_event(UiPushEvent::TableDrawer { active, edge });
+            }
+            HubNotification::TableDrawerAtPointer { edge, point } => {
+                let _ = st
+                    .proxy
+                    .send_event(UiPushEvent::TableDrawerAtPointer { edge, point });
+            }
+            HubNotification::TableDrawerToggleRequested { edge } => {
+                let _ = st
+                    .proxy
+                    .send_event(UiPushEvent::TableDrawerToggle { edge });
             }
             HubNotification::PeerUpdateStatus(status) => {
                 let peer_key = status.device.as_str().to_owned();
@@ -4410,6 +5492,38 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             HubNotification::RemoteUpdateRequested { from, request } => {
                 handle_remote_update_request(st, from, request);
             }
+            HubNotification::CircleInviteReceived { from, offer } => {
+                let Some(fp) = st.peer_fingerprints.get(from.as_str()).cloned() else {
+                    return;
+                };
+                let remote_addr = st
+                    .connected_peers
+                    .iter()
+                    .find(|p| p.device.id == from)
+                    .map_or_else(String::new, |p| p.remote_addr.clone());
+                let inviter_id = from.as_str().to_owned();
+                queue_inbound_circle_invite(
+                    st,
+                    offer,
+                    &inviter_id,
+                    &fp,
+                    remote_addr,
+                    PendingCircleInviteSource::ConnectedPeer(from),
+                );
+            }
+            HubNotification::CircleInviteReplied { from, reply } => {
+                let Some(fp) = st.peer_fingerprints.get(from.as_str()).cloned() else {
+                    return;
+                };
+                complete_outbound_circle_invite_reply(
+                    st,
+                    reply.invite_id,
+                    from.as_str(),
+                    &fp,
+                    &reply,
+                    None,
+                );
+            }
             HubNotification::Warning(w) => {
                 if w.contains("bulk") || w.contains("shelf") {
                     for item in &mut st.parked_shelf {
@@ -4426,6 +5540,904 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             }
         },
     }
+}
+
+fn find_matching_outbound_invite_index(
+    pending: &[PendingOutboundCircleInvite],
+    invite_id: u64,
+    circle_id: &str,
+    peer_fp: &str,
+) -> Option<usize> {
+    pending.iter().position(|inv| {
+        inv.invite_id == invite_id
+            && inv.circle_id == circle_id
+            && (inv.target_fingerprint.is_empty()
+                || inv.target_fingerprint.eq_ignore_ascii_case(peer_fp))
+    })
+}
+
+fn queue_inbound_circle_invite(
+    st: &mut BackendState,
+    offer: CircleInviteOffer,
+    inviter_device_id: &str,
+    inviter_fingerprint: &str,
+    remote_addr: String,
+    source: PendingCircleInviteSource,
+) {
+    let now = now_epoch_ms();
+    if offer.circle_id.trim().is_empty() || offer.name.trim().is_empty() {
+        if let PendingCircleInviteSource::InboundSession { session, .. } = source {
+            session.close("invalid circle invite offer");
+        }
+        return;
+    }
+    if offer.is_expired(now) {
+        if let PendingCircleInviteSource::InboundSession { session, .. } = source {
+            session.close("circle invite expired");
+        }
+        st.push_log(
+            "warn",
+            &format!(
+                "已忽略来自 `{inviter_device_id}` 的过期共享圈邀请「{}」",
+                offer.name
+            ),
+        );
+        return;
+    }
+
+    // Deduplicate concurrent invites from the same verified peer for the same circle.
+    let mut kept = Vec::with_capacity(st.pending_circle_invites.len() + 1);
+    for existing in st.pending_circle_invites.drain(..) {
+        if existing
+            .inviter_fingerprint
+            .eq_ignore_ascii_case(inviter_fingerprint)
+            && existing.offer.circle_id == offer.circle_id
+        {
+            existing.close_if_inbound("superseded by newer circle invite");
+        } else {
+            kept.push(existing);
+        }
+    }
+    st.pending_circle_invites = kept;
+    if st.pending_circle_invites.len() >= 8 {
+        let evicted = st.pending_circle_invites.remove(0);
+        evicted.close_if_inbound("too many pending circle invites");
+    }
+
+    let pending_invite_id = format!("ci{}", st.next_pending_id);
+    st.next_pending_id = st.next_pending_id.saturating_add(1);
+    let owner_label = if offer.inviter_owner.trim().is_empty() {
+        inviter_device_id.to_owned()
+    } else {
+        offer.inviter_owner.clone()
+    };
+    let circle_name = offer.name.clone();
+
+    st.pending_circle_invites.push(PendingInboundCircleInvite {
+        pending_invite_id,
+        offer,
+        inviter_device_id: inviter_device_id.to_owned(),
+        inviter_fingerprint: inviter_fingerprint.to_owned(),
+        remote_addr,
+        received_at_ms: now,
+        source,
+    });
+    let _ = st.proxy.send_event(UiPushEvent::AttentionPendingInbound);
+    st.push_log(
+        "info",
+        &format!(
+            "收到来自「{owner_label}」({inviter_device_id} · {inviter_fingerprint}) 的共享圈邀请「{circle_name}」"
+        ),
+    );
+    st.push_toast(
+        "info",
+        &format!("收到共享圈邀请「{circle_name}」"),
+        &format!("「{owner_label}」({inviter_device_id}) 邀请你加入，请在顶部横幅核对配对码并选择本机角色。"),
+        Some("security"),
+    );
+    st.push_state();
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_invite_peer_to_circle(
+    st: &mut BackendState,
+    circle_id: String,
+    device_id: String,
+    addr: Option<String>,
+    fingerprint: Option<String>,
+) {
+    let now = now_epoch_ms();
+    let Some(circle) = st
+        .config
+        .circles
+        .iter()
+        .find(|c| c.circle_id == circle_id)
+        .cloned()
+    else {
+        st.push_toast("error", "共享圈不存在", "请先创建共享圈后再邀请设备。", None);
+        return;
+    };
+    if circle.is_expired(now) {
+        st.push_toast(
+            "error",
+            "共享圈已过期",
+            "该临时共享桌已到期，请重新创建后再邀请设备。",
+            None,
+        );
+        return;
+    }
+
+    let norm_fp = fingerprint
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+
+    // Check if target is already connected (prefer matching verified fingerprint, then exact ID).
+    let connected_peer_id = norm_fp
+        .as_deref()
+        .and_then(|fp| {
+            st.peer_fingerprints
+                .iter()
+                .find(|(_, pfp)| pfp.eq_ignore_ascii_case(fp))
+                .map(|(id, _)| id.clone())
+        })
+        .or_else(|| {
+            st.connected_peers
+                .iter()
+                .find(|p| p.device.id.as_str() == device_id.trim())
+                .map(|p| p.device.id.as_str().to_owned())
+        });
+
+    let target_fp = connected_peer_id
+        .as_deref()
+        .and_then(|id| st.peer_fingerprints.get(id).cloned())
+        .or_else(|| norm_fp.clone())
+        .or_else(|| {
+            st.discovered
+                .get(device_id.trim())
+                .map(|d| d.fingerprint.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+
+    if !target_fp.is_empty()
+        && st
+            .config
+            .revoked_fingerprints
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&target_fp))
+    {
+        st.push_toast(
+            "error",
+            "无法邀请已撤销信任的设备",
+            &format!("设备 {device_id}（{target_fp}）处于已撤销状态，请先重新信任或配对后再邀请。"),
+            Some("security"),
+        );
+        return;
+    }
+
+    let already_pending = st.pending_outbound_circle_invites.iter().any(|inv| {
+        inv.circle_id == circle.circle_id
+            && (inv.target_device_id == device_id.trim()
+                || (!target_fp.is_empty() && inv.target_fingerprint.eq_ignore_ascii_case(&target_fp)))
+    });
+    if already_pending {
+        st.push_toast(
+            "info",
+            "邀请已发送",
+            &format!("正在等待 {device_id} 确认加入「{}」。", circle.name),
+            None,
+        );
+        return;
+    }
+
+    let invite_id = st.next_circle_invite_id;
+    st.next_circle_invite_id = st.next_circle_invite_id.saturating_add(1);
+    let offer = CircleInviteOffer {
+        invite_id,
+        circle_id: circle.circle_id.clone(),
+        name: circle.name.clone(),
+        preset: circle.preset,
+        inviter_owner: st.config.owner_label.clone(),
+        expires_at_ms: circle.expires_at_ms,
+    };
+
+    if let Some(peer_id) = connected_peer_id {
+        let Some(ref hub) = st.hub_client else {
+            st.push_toast("warn", "引擎尚未就绪", "请先完成系统权限授权。", Some("perms"));
+            return;
+        };
+        if let Err(e) = hub.send_circle_invite(DeviceId::new(peer_id.as_str()), offer) {
+            st.push_toast("error", "发送共享圈邀请失败", &e, None);
+            return;
+        }
+        st.pending_outbound_circle_invites
+            .push(PendingOutboundCircleInvite {
+                invite_id,
+                circle_id: circle.circle_id,
+                circle_name: circle.name.clone(),
+                expires_at_ms: circle.expires_at_ms,
+                target_device_id: peer_id.clone(),
+                target_fingerprint: target_fp,
+                sent_at_ms: now,
+                via_hub: true,
+            });
+        st.push_log(
+            "info",
+            &format!("已向已连接设备 `{peer_id}` 发送共享圈「{}」邀请", circle.name),
+        );
+        st.push_toast(
+            "ok",
+            "已发送共享圈邀请",
+            &format!("等待 {peer_id} 在顶部横幅点击接受即可同步茶几。"),
+            None,
+        );
+        st.push_state();
+        return;
+    }
+
+    // Target is a nearby LAN device that is not yet connected: dial directly with atomic offer.
+    if !st.platform_ready {
+        st.try_init_platform().await;
+    }
+    if !st.platform_ready {
+        let err = st
+            .platform_error
+            .clone()
+            .unwrap_or_else(|| "请先完成辅助功能 / 无障碍权限授权".to_owned());
+        st.push_toast("error", "无法发送共享圈邀请", &err, Some("perms"));
+        return;
+    }
+
+    let mut candidate_addrs: Vec<SocketAddr> = Vec::new();
+    if let Some(raw_addr) = addr.as_deref()
+        && let Ok(parsed) = raw_addr.trim().parse::<SocketAddr>()
+    {
+        candidate_addrs.push(parsed);
+    }
+    let matched_card = if target_fp.is_empty() {
+        st.discovered.get(device_id.trim())
+    } else {
+        st.discovered
+            .values()
+            .find(|c| c.fingerprint.eq_ignore_ascii_case(&target_fp))
+    };
+    if let Some(card) = matched_card {
+        if let Ok(primary) = card.addr.parse::<SocketAddr>()
+            && !candidate_addrs.contains(&primary)
+        {
+            candidate_addrs.push(primary);
+        }
+        for raw in &card.addrs {
+            if let Ok(parsed) = raw.parse::<SocketAddr>()
+                && !candidate_addrs.contains(&parsed)
+            {
+                candidate_addrs.push(parsed);
+            }
+        }
+    }
+    if candidate_addrs.is_empty() {
+        st.push_toast(
+            "error",
+            "无法定位目标设备",
+            &format!("未找到 `{device_id}` 的局域网直连地址，请确认对方已打开 Unbezel 且处于同一局域网。"),
+            None,
+        );
+        return;
+    }
+
+    let is_already_trusted =
+        !target_fp.is_empty() && st.config.trusted_fingerprints.contains_key(&target_fp);
+    let (node, ephemeral_node) = if !st.effective_require_trusted_pairing() || is_already_trusted {
+        match st.ensure_client_node() {
+            Ok(n) => (n, false),
+            Err(err) => {
+                st.push_toast("error", "无法发送共享圈邀请", &err, Some("perms"));
+                return;
+            }
+        }
+    } else if !target_fp.is_empty() {
+        // Strict trusted-only mode: keep inbound listener strictly PinnedOnly while allowing
+        // this explicit user-initiated outbound invite pinned ONLY to the target's fingerprint.
+        let single_store = TrustStore::pinned_only();
+        for rev in &st.config.revoked_fingerprints {
+            single_store.revoke_code(rev);
+        }
+        single_store.trust_code(&target_fp);
+        match QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            st.local_device.clone(),
+            st.identity.clone(),
+            single_store,
+            QuicConfig::default(),
+        ) {
+            Ok(n) => (n, true),
+            Err(e) => {
+                st.push_toast(
+                    "error",
+                    "无法发送共享圈邀请",
+                    &format!("创建临时网络端点失败: {e}"),
+                    Some("perms"),
+                );
+                return;
+            }
+        }
+    } else {
+        st.push_toast(
+            "error",
+            "无法验证目标设备身份",
+            "当前为「仅允许已配对设备」模式且目标设备缺少配对码，无法发起未校验邀请。",
+            None,
+        );
+        return;
+    };
+
+    let target_label = if device_id.trim().is_empty() {
+        candidate_addrs[0].to_string()
+    } else {
+        device_id.trim().to_owned()
+    };
+    st.pending_outbound_circle_invites
+        .push(PendingOutboundCircleInvite {
+            invite_id,
+            circle_id: circle.circle_id,
+            circle_name: circle.name.clone(),
+            expires_at_ms: circle.expires_at_ms,
+            target_device_id: target_label.clone(),
+            target_fingerprint: target_fp.clone(),
+            sent_at_ms: now,
+            via_hub: false,
+        });
+    st.push_log(
+        "info",
+        &format!(
+            "正在向附近设备 `{target_label}` 发送共享圈「{}」邀请…",
+            circle.name
+        ),
+    );
+    st.push_toast(
+        "info",
+        "已发送共享圈邀请",
+        &format!("正在等待 {target_label} 在顶部横幅确认加入「{}」。", circle.name),
+        None,
+    );
+    st.push_state();
+
+    let tx = st.internal_tx.clone();
+    let session_gen = st.session_gen;
+    let expected_fp = (!target_fp.is_empty()).then_some(target_fp);
+    let revoked_fps = st.config.revoked_fingerprints.clone();
+
+    tokio::spawn(async move {
+        let session = match timeout(
+            Duration::from_secs(6),
+            node.connect_best_with_circle_invite(&candidate_addrs, offer),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                if ephemeral_node {
+                    node.close("circle invite dial failed");
+                }
+                let version_mismatch = match &e {
+                    TransportError::VersionMismatch {
+                        peer_id,
+                        local_version,
+                        remote_version,
+                    } => Some((peer_id.clone(), *local_version, *remote_version)),
+                    _ => None,
+                };
+                let error = if version_mismatch.is_some() {
+                    e.to_string()
+                } else {
+                    format!("对方未处于可接收状态或拒绝连接：{e}")
+                };
+                let _ = tx.send(InternalEvent::OutboundCircleInviteFailed {
+                    session_gen,
+                    invite_id,
+                    target_device_id: target_label,
+                    error,
+                    version_mismatch,
+                });
+                return;
+            }
+            Err(_) => {
+                if ephemeral_node {
+                    node.close("circle invite dial timed out");
+                }
+                let _ = tx.send(InternalEvent::OutboundCircleInviteFailed {
+                    session_gen,
+                    invite_id,
+                    target_device_id: target_label,
+                    error: "连接超时（6 秒），请确认对方已打开 Unbezel 且处于同一局域网".to_owned(),
+                    version_mismatch: None,
+                });
+                return;
+            }
+        };
+
+        let actual_fp = session.remote_fingerprint().short_code();
+        if let Some(ref exp) = expected_fp
+            && !exp.eq_ignore_ascii_case(&actual_fp)
+        {
+            session.close("fingerprint mismatch");
+            if ephemeral_node {
+                node.close("fingerprint mismatch");
+            }
+            let _ = tx.send(InternalEvent::OutboundCircleInviteFailed {
+                session_gen,
+                invite_id,
+                target_device_id: target_label,
+                error: format!(
+                    "配对码校验失败：远端实际为 {actual_fp}，与发现信息 {exp} 不一致，已中止邀请"
+                ),
+                version_mismatch: None,
+            });
+            return;
+        }
+        if revoked_fps
+            .iter()
+            .any(|rev| rev.eq_ignore_ascii_case(&actual_fp))
+        {
+            session.close("peer revoked");
+            if ephemeral_node {
+                node.close("peer revoked");
+            }
+            let _ = tx.send(InternalEvent::OutboundCircleInviteFailed {
+                session_gen,
+                invite_id,
+                target_device_id: target_label,
+                error: "目标设备已被撤销信任，已中止邀请".to_owned(),
+                version_mismatch: None,
+            });
+            return;
+        }
+
+        // Hold the live QUIC session until the remote user clicks Accept or Reject (up to 60s).
+        match timeout(
+            Duration::from_millis(PENDING_INBOUND_TTL_MS),
+            session.recv_control(),
+        )
+        .await
+        {
+            Ok(Ok(Some(ControlMessage::CircleInviteReply(reply)))) => {
+                // Drop `node` WITHOUT calling `node.close(...)` so `session` stays alive if accepted.
+                let _ = tx.send(InternalEvent::OutboundCircleInviteConnected {
+                    session_gen,
+                    invite_id,
+                    session,
+                    reply,
+                });
+            }
+            Ok(Ok(Some(_unexpected))) => {
+                session.close("unexpected control frame before invite reply");
+                if ephemeral_node {
+                    node.close("unexpected frame");
+                }
+                let _ = tx.send(InternalEvent::OutboundCircleInviteFailed {
+                    session_gen,
+                    invite_id,
+                    target_device_id: target_label,
+                    error: "对端返回了意外协议帧，请确认双方已升级到相同版本的 Unbezel".to_owned(),
+                    version_mismatch: None,
+                });
+            }
+            Ok(Ok(None) | Err(_)) => {
+                if ephemeral_node {
+                    node.close("invite closed by peer");
+                }
+                let _ = tx.send(InternalEvent::OutboundCircleInviteFailed {
+                    session_gen,
+                    invite_id,
+                    target_device_id: target_label,
+                    error: "对方已拒绝邀请、当前设为「仅允许已配对设备」，或连接已中断".to_owned(),
+                    version_mismatch: None,
+                });
+            }
+            Err(_) => {
+                session.close("circle invite timed out");
+                if ephemeral_node {
+                    node.close("circle invite timed out");
+                }
+                let _ = tx.send(InternalEvent::OutboundCircleInviteFailed {
+                    session_gen,
+                    invite_id,
+                    target_device_id: target_label,
+                    error: "对方 60 秒内未回应共享圈邀请，已自动取消".to_owned(),
+                    version_mismatch: None,
+                });
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_respond_circle_invite(
+    st: &mut BackendState,
+    pending_invite_id: String,
+    accept: bool,
+    as_shared_device: bool,
+) {
+    let Some(pos) = st
+        .pending_circle_invites
+        .iter()
+        .position(|p| p.pending_invite_id == pending_invite_id)
+    else {
+        return;
+    };
+    let pending = st.pending_circle_invites.remove(pos);
+    let now = now_epoch_ms();
+
+    let send_reject_and_close = |source: PendingCircleInviteSource,
+                                 hub_client: Option<DeskHubClient>,
+                                 invite_id: u64,
+                                 circle_id: String| {
+        let reject_reply = CircleInviteReply {
+            invite_id,
+            circle_id,
+            accepted: false,
+            as_shared_device: false,
+        };
+        match source {
+            PendingCircleInviteSource::ConnectedPeer(dev_id) => {
+                if let Some(hub) = hub_client {
+                    let _ = hub.send_circle_invite_reply(dev_id, reject_reply);
+                }
+            }
+            PendingCircleInviteSource::InboundSession { session, .. } => {
+                tokio::spawn(async move {
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        session.send_control(&ControlMessage::CircleInviteReply(reject_reply)),
+                    )
+                    .await;
+                    time::sleep(Duration::from_millis(120)).await;
+                    session.close("circle invite rejected");
+                });
+            }
+        }
+    };
+
+    if !accept {
+        if pending.is_inbound_session()
+            && !st
+                .config
+                .trusted_fingerprints
+                .contains_key(&pending.inviter_fingerprint)
+        {
+            st.trust_store.unapprove_code(&pending.inviter_fingerprint);
+        }
+        send_reject_and_close(
+            pending.source,
+            st.hub_client.clone(),
+            pending.offer.invite_id,
+            pending.offer.circle_id.clone(),
+        );
+        st.push_log(
+            "info",
+            &format!(
+                "已拒绝来自 `{}` 的共享圈「{}」邀请",
+                pending.inviter_device_id, pending.offer.name
+            ),
+        );
+        st.push_toast(
+            "info",
+            "已拒绝共享圈邀请",
+            &format!("未加入「{}」。", pending.offer.name),
+            None,
+        );
+        st.push_state();
+        return;
+    }
+
+    if pending.offer.is_expired(now) {
+        send_reject_and_close(
+            pending.source,
+            st.hub_client.clone(),
+            pending.offer.invite_id,
+            pending.offer.circle_id.clone(),
+        );
+        st.push_toast(
+            "error",
+            "共享圈邀请已过期",
+            "该临时共享桌已超过有效期，请让对方重新创建后再邀请。",
+            None,
+        );
+        st.push_state();
+        return;
+    }
+
+    let accept_reply = CircleInviteReply {
+        invite_id: pending.offer.invite_id,
+        circle_id: pending.offer.circle_id.clone(),
+        accepted: true,
+        as_shared_device,
+    };
+
+    // For a fresh inbound QUIC session, write CircleInviteReply FIRST before mutating local trust
+    // or handing the session to DeskHubRuntime so a dropped link fails cleanly and reply arrives first.
+    let inbound_to_activate = match pending.source {
+        PendingCircleInviteSource::ConnectedPeer(dev_id) => {
+            if let Some(ref hub) = st.hub_client
+                && let Err(e) = hub.send_circle_invite_reply(dev_id, accept_reply)
+            {
+                st.push_toast(
+                    "error",
+                    "回复邀请失败",
+                    &format!("与对方的连接已中断（{e}），请重试。"),
+                    None,
+                );
+                st.push_state();
+                return;
+            }
+            None
+        }
+        PendingCircleInviteSource::InboundSession {
+            session,
+            listener_gen,
+        } => {
+            if let Ok(Ok(())) = timeout(
+                Duration::from_secs(2),
+                session.send_control(&ControlMessage::CircleInviteReply(accept_reply)),
+            )
+            .await
+            {
+                Some((*session, listener_gen))
+            } else {
+                session.close("failed to deliver circle invite reply");
+                st.push_toast(
+                    "error",
+                    "邀请连接已断开",
+                    "未能把确认消息发回对方，请让对方重新点击发送邀请。",
+                    None,
+                );
+                st.push_state();
+                return;
+            }
+        }
+    };
+
+    if !st
+        .config
+        .circles
+        .iter()
+        .any(|c| c.circle_id == pending.offer.circle_id)
+    {
+        st.config.circles.push(CircleMembership {
+            circle_id: pending.offer.circle_id.clone(),
+            name: pending.offer.name.clone(),
+            preset: pending.offer.preset,
+            created_at_ms: now,
+            expires_at_ms: pending.offer.expires_at_ms,
+        });
+    }
+    if as_shared_device {
+        st.config.device_mode = DeviceMode::Shared;
+        st.space_identity.device_mode = DeviceMode::Shared;
+        let _ = st.space_identity.save_to_file(&default_space_path());
+    }
+
+    let inviter_rel = if as_shared_device {
+        PeerRelation::SharedDevice
+    } else {
+        PeerRelation::CircleMember
+    };
+    st.config.bind_circle_invite_peer(
+        &pending.inviter_fingerprint,
+        &pending.inviter_device_id,
+        inviter_rel,
+        Some(pending.offer.inviter_owner.clone()),
+        &pending.offer.circle_id,
+        pending.offer.expires_at_ms,
+    );
+    st.trust_store.trust_code(&pending.inviter_fingerprint);
+
+    // Propagate the newly joined circle to Personal peers only (never unrelated circle members).
+    for profile in st.config.peer_profiles.values_mut() {
+        if profile.relation == PeerRelation::Personal
+            && !profile
+                .policy
+                .circle_ids
+                .iter()
+                .any(|c| c == &pending.offer.circle_id)
+        {
+            profile
+                .policy
+                .circle_ids
+                .push(pending.offer.circle_id.clone());
+        }
+    }
+
+    let _ = st.persist_config();
+
+    if let Some((session, listener_gen)) = inbound_to_activate {
+        let already_connected = st
+            .connected_peers
+            .iter()
+            .any(|p| p.device.id.as_str() == pending.inviter_device_id)
+            || st
+                .peer_fingerprints
+                .values()
+                .any(|fp| fp.eq_ignore_ascii_case(&pending.inviter_fingerprint));
+        if already_connected {
+            tokio::spawn(async move {
+                time::sleep(Duration::from_millis(120)).await;
+                session.close("duplicate session after circle invite glare");
+            });
+        } else {
+            st.activate_peer_session(session, Some(listener_gen), None);
+        }
+    }
+
+    st.sync_hub_profile_and_policies();
+    st.refresh_discovery_advertisement();
+    st.push_log(
+        "ok",
+        &format!(
+            "已加入共享圈「{}」（{}，模式={}）",
+            pending.offer.name,
+            pending.offer.circle_id,
+            if as_shared_device {
+                "共享设备"
+            } else {
+                "个人成员"
+            }
+        ),
+    );
+    st.push_toast(
+        "ok",
+        "已加入共享圈",
+        &format!(
+            "已加入「{}」，共享茶几已连通，剪贴板默认保持隔离。",
+            pending.offer.name
+        ),
+        Some("share_table"),
+    );
+    st.push_state();
+}
+
+#[allow(clippy::too_many_lines)]
+fn complete_outbound_circle_invite_reply(
+    st: &mut BackendState,
+    invite_id: u64,
+    peer_id: &str,
+    peer_fp: &str,
+    reply: &CircleInviteReply,
+    outbound_session: Option<PeerSession>,
+) {
+    let Some(pos) = find_matching_outbound_invite_index(
+        &st.pending_outbound_circle_invites,
+        invite_id,
+        &reply.circle_id,
+        peer_fp,
+    ) else {
+        if let Some(session) = outbound_session {
+            session.close("unsolicited circle invite reply");
+        }
+        st.push_log(
+            "warn",
+            &format!("已忽略未匹配的共享圈邀请回复（from={peer_id}, invite_id={invite_id}）"),
+        );
+        return;
+    };
+    let pending = st.pending_outbound_circle_invites.remove(pos);
+
+    let now = now_epoch_ms();
+    let circle_active = st
+        .config
+        .circles
+        .iter()
+        .find(|c| c.circle_id == pending.circle_id)
+        .is_some_and(|c| !c.is_expired(now));
+    if !circle_active {
+        if let Some(session) = outbound_session {
+            session.close("circle no longer active");
+        }
+        st.push_toast(
+            "warn",
+            "共享圈已失效",
+            &format!("「{}」已退出或过期，未添加成员 {peer_id}。", pending.circle_name),
+            None,
+        );
+        st.push_state();
+        return;
+    }
+
+    if !reply.accepted {
+        if let Some(session) = outbound_session {
+            session.close("circle invite rejected");
+        }
+        st.push_log(
+            "info",
+            &format!("`{peer_id}` 拒绝了共享圈「{}」的邀请", pending.circle_name),
+        );
+        st.push_toast(
+            "info",
+            "对方拒绝了共享圈邀请",
+            &format!("{peer_id} 未加入「{}」。", pending.circle_name),
+            None,
+        );
+        st.push_state();
+        return;
+    }
+
+    // Security invariant: never let a remote CircleInviteReply unilaterally escalate local
+    // `input_control` to SharedDevice. Bind as CircleMember (preserving any existing Personal
+    // or SharedDevice permanent relation already granted by the local user).
+    let profile = st.config.bind_circle_invite_peer(
+        peer_fp,
+        peer_id,
+        PeerRelation::CircleMember,
+        None,
+        &pending.circle_id,
+        pending.expires_at_ms,
+    );
+    st.trust_store.trust_code(peer_fp);
+    let _ = st.persist_config();
+
+    if let Some(session) = outbound_session {
+        let already_connected = st
+            .connected_peers
+            .iter()
+            .any(|p| p.device.id.as_str() == peer_id)
+            || st
+                .peer_fingerprints
+                .values()
+                .any(|fp| fp.eq_ignore_ascii_case(peer_fp));
+        if already_connected {
+            session.close("duplicate session after circle invite glare");
+        } else {
+            let remote_addr = session.remote_addr();
+            let mut candidate_addrs = vec![remote_addr];
+            if let Some(card) = st.discovered.get(peer_id) {
+                for raw in &card.addrs {
+                    if let Ok(parsed) = raw.parse::<SocketAddr>()
+                        && !candidate_addrs.contains(&parsed)
+                    {
+                        candidate_addrs.push(parsed);
+                    }
+                }
+            }
+            st.reconnect_targets.insert(
+                peer_id.to_owned(),
+                ReconnectTarget {
+                    device_id: peer_id.to_owned(),
+                    addr: remote_addr,
+                    candidate_addrs,
+                    expected_fingerprint: Some(peer_fp.to_owned()),
+                    remember_trust: true,
+                    attempt: 0,
+                    next_retry_at: tokio::time::Instant::now(),
+                    in_flight: false,
+                },
+            );
+            st.activate_peer_session(session, None, None);
+        }
+    }
+
+    st.sync_hub_profile_and_policies();
+    st.refresh_discovery_advertisement();
+    st.push_log(
+        "ok",
+        &format!(
+            "设备 `{peer_id}`（{peer_fp}）已加入共享圈「{}」",
+            pending.circle_name
+        ),
+    );
+    let toast_body = if reply.as_shared_device && profile.relation == PeerRelation::CircleMember {
+        format!(
+            "{peer_id} 已作为共享设备加入「{}」，茶几已连通；如需跨屏操控对方，请在「共享圈与安全」将其设为「共享设备」。",
+            pending.circle_name
+        )
+    } else {
+        format!(
+            "{peer_id} 已加入「{}」，共享茶几内容已自动同步。",
+            pending.circle_name
+        )
+    };
+    st.push_toast("ok", "成员已加入共享圈", &toast_body, Some("share_table"));
+    st.push_state();
 }
 
 fn record_version_mismatch(
@@ -4479,15 +6491,28 @@ fn build_trust_store_from_config(config: &AppConfig) -> TrustStore {
     store
 }
 
+async fn maybe_auto_start_listener(st: &mut BackendState) {
+    if (st.launch_auto_listen || st.config.auto_listen) && st.platform_ready && !st.listening {
+        let port = st.launch_port;
+        Box::pin(handle_ui_command(
+            st,
+            UiCommand::StartListen { port: Some(port) },
+        ))
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_multi_peer_listener(
     session_gen: u64,
+    listener_gen: u64,
     local_device: DeviceInfo,
     identity: NodeIdentity,
     trust_store: TrustStore,
     port: u16,
-    mut stop_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<ListenerStopMode>,
     tx: mpsc::UnboundedSender<InternalEvent>,
-) {
+) -> Option<QuicNode> {
     let node = match QuicNode::bind(
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
         local_device,
@@ -4499,18 +6524,20 @@ async fn run_multi_peer_listener(
         Err(e) => {
             let _ = tx.send(InternalEvent::ListenerStopped {
                 session_gen,
-                error: Some(format!("绑定监听端口失败: {e}")),
+                listener_gen,
+                error: Some(format!("绑定本地网络端口失败: {e}")),
             });
-            return;
+            return None;
         }
     };
 
     let bound_port = node.local_addr().map_or(port, |a| a.port());
-    let lan_ip = unbezel_transport::discovery::detect_local_lan_ipv4()
-        .unwrap_or(Ipv4Addr::LOCALHOST);
-    let listen_addr = format!("{lan_ip}:{bound_port}");
+    // Never advertise a loopback fallback as a usable LAN invite address.
+    let listen_addr = unbezel_transport::discovery::detect_local_lan_ipv4()
+        .map(|ip| format!("{ip}:{bound_port}"));
     let _ = tx.send(InternalEvent::ListenerReady {
         session_gen,
+        listener_gen,
         listen_addr,
         bound_port,
     });
@@ -4520,7 +6547,7 @@ async fn run_multi_peer_listener(
             _ = stop_rx.changed() => break,
             accepted = node.accept() => match accepted {
                 Ok(Some(session)) => {
-                    let _ = tx.send(InternalEvent::SessionAccepted { session_gen, session });
+                    let _ = tx.send(InternalEvent::SessionAccepted { session_gen, listener_gen, session });
                 }
                 Ok(None) => break,
                 Err(TransportError::VersionMismatch {
@@ -4536,6 +6563,7 @@ async fn run_multi_peer_listener(
                     .to_string();
                     let _ = tx.send(InternalEvent::InboundVersionMismatch {
                         session_gen,
+                        listener_gen,
                         peer_id,
                         local_version,
                         remote_version,
@@ -4551,47 +6579,58 @@ async fn run_multi_peer_listener(
         }
     }
 
+    let stop_mode = *stop_rx.borrow();
+    if stop_mode == ListenerStopMode::PauseKeepSessions {
+        // Refuse new inbound handshakes immediately while keeping established inbound peers online.
+        node.stop_accepting();
+        return Some(node);
+    }
+
     node.close("listener stopped");
     let _ = tx.send(InternalEvent::ListenerStopped {
         session_gen,
+        listener_gen,
         error: None,
     });
+    None
 }
 
-fn resolve_ui_target(st: &BackendState, target: &str) -> Result<Option<DeviceId>, String> {
-    let t = target.trim();
-    if t.is_empty() || t.eq_ignore_ascii_case("local") || t == st.local_device.id.as_str() {
-        return Ok(None);
+fn resolve_ui_target(
+    connected_peers: &[HubPeerSnapshot],
+    target: &UiTarget,
+) -> Result<Option<DeviceId>, String> {
+    match target {
+        UiTarget::Local => Ok(None),
+        UiTarget::Peer(raw) => {
+            let id = raw.trim();
+            if id.is_empty() {
+                return Err("未选择目标设备".to_owned());
+            }
+            if let Some(found) = connected_peers.iter().find(|p| p.device.id.as_str() == id) {
+                return Ok(Some(found.device.id.clone()));
+            }
+            Err(format!("目标设备 `{id}` 当前未连接"))
+        }
     }
-    if t.eq_ignore_ascii_case("peer") || t.eq_ignore_ascii_case("remote") {
-        return st
-            .connected_peers
-            .first()
-            .map(|p| Some(p.device.id.clone()))
-            .ok_or_else(|| "当前未连接任何远端设备".to_owned());
-    }
-    if let Some(found) = st.connected_peers.iter().find(|p| p.device.id.as_str() == t) {
-        return Ok(Some(found.device.id.clone()));
-    }
-    Err(format!("目标设备 `{target}` 当前未连接"))
 }
 
 async fn handle_capture_screen(
     st: &mut BackendState,
-    target: &str,
+    target: &UiTarget,
     max_width: Option<u32>,
     request_id: u64,
 ) {
+    let target_label = target.display_label(st.local_device.id.as_str()).to_owned();
     let req = ScreenCaptureRequest {
         request_id: 0,
         region: None,
         max_width: max_width.or(Some(1280)),
         format: ImageFormat::Png,
     };
-    let resolved = match resolve_ui_target(st, target) {
+    let resolved = match resolve_ui_target(&st.connected_peers, target) {
         Ok(r) => r,
         Err(e) => {
-            st.push_log("error", &format!("抓取 {target} 画面失败: {e}"));
+            st.push_log("error", &format!("抓取 {target_label} 画面失败: {e}"));
             st.push_event(
                 "screenshot_error",
                 &json!({ "target": target, "request_id": request_id, "error": e }),
@@ -4623,7 +6662,8 @@ async fn handle_capture_screen(
             let width = cap.width;
             let height = cap.height;
             let _ = st.proxy.send_event(UiPushEvent::Screenshot(ScreenshotFrame {
-                target: target.to_owned(),
+                request_id,
+                target: target.clone(),
                 width,
                 height,
                 logical_width: cap.logical_width,
@@ -4633,7 +6673,7 @@ async fn handle_capture_screen(
             st.push_log(
                 "ok",
                 &format!(
-                    "已抓取 {target} 画面：{}×{}px（{}）",
+                    "已抓取 {target_label} 画面：{}×{}px（{}）",
                     width,
                     height,
                     format_bytes(bytes_len as u64)
@@ -4641,7 +6681,7 @@ async fn handle_capture_screen(
             );
         }
         Err(e) => {
-            st.push_log("error", &format!("抓取 {target} 画面失败: {e}"));
+            st.push_log("error", &format!("抓取 {target_label} 画面失败: {e}"));
             st.push_event(
                 "screenshot_error",
                 &json!({
@@ -4656,10 +6696,10 @@ async fn handle_capture_screen(
 
 async fn run_action_for_target(
     st: &BackendState,
-    target: &str,
+    target: &UiTarget,
     action: AgentAction,
 ) -> Result<unbezel_proto::AgentActionResponse, String> {
-    let resolved = resolve_ui_target(st, target)?;
+    let resolved = resolve_ui_target(&st.connected_peers, target)?;
     match (resolved, st.hub_client.as_ref()) {
         (Some(dev_id), Some(hub)) => hub.exec_remote_action(dev_id, action).await,
         (Some(_), None) => Err("桌面引擎尚未就绪".to_owned()),
@@ -4676,13 +6716,14 @@ async fn run_action_for_target(
 
 async fn exec_ui_agent_action(
     st: &mut BackendState,
-    target: &str,
+    target: &UiTarget,
     action: AgentAction,
     label: &str,
 ) {
+    let target_label = target.display_label(st.local_device.id.as_str()).to_owned();
     match run_action_for_target(st, target, action).await {
         Ok(resp) if resp.ok => {
-            st.push_log("ok", &format!("[{target}] {label} 成功"));
+            st.push_log("ok", &format!("[{target_label}] {label} 成功"));
             st.push_event(
                 "agent_action_result",
                 &json!({ "ok": true, "target": target, "label": label }),
@@ -4692,7 +6733,7 @@ async fn exec_ui_agent_action(
             let err = resp
                 .error
                 .unwrap_or_else(|| "对端未开启「允许远端 AI 截屏与操控」".to_owned());
-            st.push_log("error", &format!("[{target}] {label} 被拒绝: {err}"));
+            st.push_log("error", &format!("[{target_label}] {label} 被拒绝: {err}"));
             st.push_toast("error", &format!("{label} 被拒绝"), &err, None);
             st.push_event(
                 "agent_action_result",
@@ -4700,7 +6741,7 @@ async fn exec_ui_agent_action(
             );
         }
         Err(e) => {
-            st.push_log("error", &format!("[{target}] {label} 失败: {e}"));
+            st.push_log("error", &format!("[{target_label}] {label} 失败: {e}"));
             st.push_toast("error", &format!("{label} 失败"), &e, None);
             st.push_event(
                 "agent_action_result",
@@ -5177,8 +7218,108 @@ fn handle_remote_update_request(
     );
 }
 
+const fn focus_reason_label(reason: FocusReason) -> &'static str {
+    match reason {
+        FocusReason::Initial => "初始状态",
+        FocusReason::EdgeCross(Edge::Left) => "从左侧边缘跨入",
+        FocusReason::EdgeCross(Edge::Right) => "从右侧边缘跨入",
+        FocusReason::EdgeCross(Edge::Top) => "从上方边缘跨入",
+        FocusReason::EdgeCross(Edge::Bottom) => "从下方边缘跨入",
+        FocusReason::ExplicitCommand => "手动切换",
+        FocusReason::EmergencyEscape => "紧急收回",
+        FocusReason::PeerDisconnected => "对端断开自动收回",
+        FocusReason::HeartbeatTimeout => "连接超时自动收回",
+    }
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unbezel_proto::DisplaySpec;
+
+    fn mock_peer(id: &str) -> HubPeerSnapshot {
+        HubPeerSnapshot {
+            device: DeviceInfo::new(
+                DeviceId::new(id),
+                id,
+                Platform::Windows,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            fingerprint: "AA11-BB22-CC33".to_owned(),
+            remote_addr: "192.168.1.20:54466".to_owned(),
+            origin_x_mm: 310.0,
+            origin_y_mm: 0.0,
+            rtt_ms: 1.5,
+            connected: true,
+        }
+    }
+
+    #[test]
+    fn resolve_ui_target_never_confuses_peers_named_local_or_peer_with_aliases() {
+        let peers = vec![mock_peer("first-win"), mock_peer("local"), mock_peer("peer")];
+
+        // Typed Local resolves to None (local machine).
+        assert_eq!(resolve_ui_target(&peers, &UiTarget::Local), Ok(None));
+
+        // Peer literally named "local" MUST resolve to that exact remote peer, NOT local!
+        assert_eq!(
+            resolve_ui_target(&peers, &UiTarget::Peer("local".to_owned())),
+            Ok(Some(DeviceId::new("local")))
+        );
+
+        // Peer literally named "peer" MUST resolve to "peer", NOT "first-win"!
+        assert_eq!(
+            resolve_ui_target(&peers, &UiTarget::Peer("peer".to_owned())),
+            Ok(Some(DeviceId::new("peer")))
+        );
+
+        // Empty peer target is strictly rejected (never falls back to local).
+        assert!(resolve_ui_target(&peers, &UiTarget::Peer(String::new())).is_err());
+
+        // Disconnected peer is rejected (even if named "remote").
+        assert!(resolve_ui_target(&peers, &UiTarget::Peer("remote".to_owned())).is_err());
+    }
+
+    #[test]
+    fn outbound_circle_invite_reply_matching_rejects_unsolicited_or_spoofed_replies() {
+        let pending = vec![PendingOutboundCircleInvite {
+            invite_id: 42,
+            circle_id: "CR-HOME-1234".to_owned(),
+            circle_name: "我家".to_owned(),
+            expires_at_ms: None,
+            target_device_id: "family-mac".to_owned(),
+            target_fingerprint: "AA11-BB22-CC33".to_owned(),
+            sent_at_ms: 1_000,
+            via_hub: true,
+        }];
+
+        // Exact match (case-insensitive fingerprint) succeeds.
+        assert_eq!(
+            find_matching_outbound_invite_index(&pending, 42, "CR-HOME-1234", "aa11-bb22-cc33"),
+            Some(0)
+        );
+        // Wrong invite_id rejected.
+        assert_eq!(
+            find_matching_outbound_invite_index(&pending, 99, "CR-HOME-1234", "AA11-BB22-CC33"),
+            None
+        );
+        // Wrong circle_id rejected (cannot redirect reply into another circle).
+        assert_eq!(
+            find_matching_outbound_invite_index(&pending, 42, "CR-TEAM-9999", "AA11-BB22-CC33"),
+            None
+        );
+        // Wrong peer fingerprint rejected (another peer cannot spoof acceptance).
+        assert_eq!(
+            find_matching_outbound_invite_index(&pending, 42, "CR-HOME-1234", "DD44-EE55-FF66"),
+            None
+        );
+    }
 }

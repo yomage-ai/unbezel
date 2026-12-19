@@ -52,6 +52,13 @@ struct CGSize {
     height: f64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
 type CGDirectDisplayID = u32;
 type CGEventRef = *mut c_void;
 type CGEventTapProxy = *mut c_void;
@@ -70,6 +77,7 @@ type CGEventTapCallBack = unsafe extern "C" fn(
 const K_CG_SESSION_EVENT_TAP: u32 = 1;
 const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
@@ -134,6 +142,7 @@ unsafe extern "C" {
         user_info: *mut c_void,
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventCreate(source: *mut c_void) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
@@ -220,12 +229,442 @@ unsafe extern "C" {
     fn objc_msgSend();
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
+    fn objc_allocateClassPair(
+        superclass: ObjcClass,
+        name: *const core::ffi::c_char,
+        extra_bytes: usize,
+    ) -> ObjcClass;
+    fn class_addMethod(
+        cls: ObjcClass,
+        name: ObjcSel,
+        imp: *const c_void,
+        types: *const core::ffi::c_char,
+    ) -> ObjcBool;
+    fn objc_registerClassPair(cls: ObjcClass);
 }
 
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
     static NSPasteboardTypePNG: ObjcId;
     static NSPasteboardTypeString: ObjcId;
+    static NSPasteboardTypeFileURL: ObjcId;
+    static NSPasteboardNameDrag: ObjcId;
+}
+
+/// Returns the current macOS `NSPasteboardNameDrag` changeCount as an opaque token.
+///
+/// Only increments when an actual OS drag-and-drop session starts (files, folders, images,
+/// or dragged text), avoiding false triggers during window moves or text selection.
+pub fn drag_pasteboard_token() -> Option<u64> {
+    let objc = PasteboardObjc::get().ok()?;
+    let _pool = AutoreleasePool::push();
+    // SAFETY: Standard read-only NSPasteboard lookup and NSInteger changeCount query.
+    unsafe {
+        let sel_with_name = sel_registerName(c"pasteboardWithName:".as_ptr());
+        if sel_with_name.is_null() || NSPasteboardNameDrag.is_null() {
+            return None;
+        }
+        let pb = objc_send_id_id(objc.cls_pasteboard.0, sel_with_name, NSPasteboardNameDrag);
+        if pb.is_null() {
+            return None;
+        }
+        let count = objc_send_isize(pb, objc.sel_change_count.0);
+        Some(count.cast_unsigned() as u64)
+    }
+}
+
+/// Returns `true` if macOS `NSPasteboardNameDrag` currently carries file URLs or promised files.
+///
+/// Used right after `drag_pasteboard_token()` changes so dragging files/folders/images anywhere
+/// on screen opens the Coffee Table drawer while dragging plain text or browser tabs does not.
+pub fn drag_pasteboard_has_files() -> bool {
+    let Ok(objc) = PasteboardObjc::get() else {
+        return false;
+    };
+    let _pool = AutoreleasePool::push();
+    // SAFETY: Standard read-only NSPasteboard lookup and NSArray containsObject: checks.
+    unsafe {
+        let sel_with_name = sel_registerName(c"pasteboardWithName:".as_ptr());
+        if sel_with_name.is_null() || NSPasteboardNameDrag.is_null() {
+            return false;
+        }
+        let pb = objc_send_id_id(objc.cls_pasteboard.0, sel_with_name, NSPasteboardNameDrag);
+        if pb.is_null() {
+            return false;
+        }
+        let types = objc_send_id(pb, objc.sel_types.0);
+        if types.is_null() {
+            return false;
+        }
+        if !NSPasteboardTypeFileURL.is_null()
+            && objc_send_bool_id(types, objc.sel_contains_object.0, NSPasteboardTypeFileURL)
+        {
+            return true;
+        }
+        for uti in [
+            "NSFilenamesPboardType",
+            "com.apple.pasteboard.promised-file-url",
+        ] {
+            let alloc_str = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
+            if alloc_str.is_null() {
+                continue;
+            }
+            let ns_str = objc_send_id_ptr_usize_usize(
+                alloc_str,
+                objc.sel_init_with_bytes_length_encoding.0,
+                uti.as_ptr().cast::<c_void>(),
+                uti.len(),
+                NS_UTF8_STRING_ENCODING,
+            );
+            if ns_str.is_null() {
+                continue;
+            }
+            let matched = objc_send_bool_id(types, objc.sel_contains_object.0, ns_str);
+            objc_send_void(ns_str, objc.sel_release.0);
+            if matched {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+static SELF_OUTBOUND_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DRAG_SOURCE_INSTANCE: OnceLock<usize> = OnceLock::new();
+
+/// Returns `true` while Unbezel itself owns an active native macOS outbound file drag session.
+pub fn is_outbound_drag_active() -> bool {
+    SELF_OUTBOUND_DRAG_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Clears the outbound drag-active guard (called on global mouse-up or drag-session completion).
+pub fn clear_outbound_drag() {
+    SELF_OUTBOUND_DRAG_ACTIVE.store(false, Ordering::Release);
+}
+
+unsafe extern "C" fn unbezel_drag_source_op_mask(
+    _this: ObjcId,
+    _cmd: ObjcSel,
+    _session: ObjcId,
+    _context: isize,
+) -> usize {
+    // NSDragOperationCopy = 1: always copy onto Desktop/Finder without moving/deleting the source!
+    1
+}
+
+unsafe extern "C" fn unbezel_drag_source_ended(
+    _this: ObjcId,
+    _cmd: ObjcSel,
+    _session: ObjcId,
+    _screen_pt: CGPoint,
+    _operation: usize,
+) {
+    SELF_OUTBOUND_DRAG_ACTIVE.store(false, Ordering::Release);
+}
+
+unsafe fn get_or_create_drag_source() -> ObjcId {
+    let raw = *DRAG_SOURCE_INSTANCE.get_or_init(|| {
+        // SAFETY: Registers a lightweight NSObject subclass conforming to NSDraggingSource once
+        // per process and retains a single eternal instance so AppKit never hits a dangling pointer.
+        unsafe {
+            let mut cls = objc_getClass(c"UnbezelFileDragSource".as_ptr());
+            if cls.is_null() {
+                let ns_object = objc_getClass(c"NSObject".as_ptr());
+                if ns_object.is_null() {
+                    return 0;
+                }
+                cls = objc_allocateClassPair(ns_object, c"UnbezelFileDragSource".as_ptr(), 0);
+                if cls.is_null() {
+                    return 0;
+                }
+                let sel_mask =
+                    sel_registerName(c"draggingSession:sourceOperationMaskForDraggingContext:".as_ptr());
+                let sel_ended =
+                    sel_registerName(c"draggingSession:endedAtPoint:operation:".as_ptr());
+                let _ = class_addMethod(
+                    cls,
+                    sel_mask,
+                    unbezel_drag_source_op_mask as *const c_void,
+                    c"Q@:@q".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    cls,
+                    sel_ended,
+                    unbezel_drag_source_ended as *const c_void,
+                    c"v@:@{CGPoint=dd}Q".as_ptr(),
+                );
+                objc_registerClassPair(cls);
+            }
+            let sel_alloc = sel_registerName(c"alloc".as_ptr());
+            let sel_init = sel_registerName(c"init".as_ptr());
+            let inst = objc_send_id(objc_send_id(cls, sel_alloc), sel_init);
+            inst as usize
+        }
+    });
+    raw as ObjcId
+}
+
+/// Starts a native macOS `NSDraggingSession` carrying one or more local files/folders out of the
+/// Shared Coffee Table so the user can drop copies directly onto Desktop, Finder, or any app.
+#[allow(clippy::too_many_lines)]
+pub fn start_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
+    let existing: Vec<&std::path::Path> = paths
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .filter(|p| p.exists())
+        .collect();
+    if existing.is_empty() {
+        return Err(PlatformError::Os(
+            "no existing local files available to drag".to_owned(),
+        ));
+    }
+    let objc = PasteboardObjc::get()?;
+    let _pool = AutoreleasePool::push();
+
+    // SAFETY: Standard main-thread AppKit NSDraggingSession construction using validated selectors.
+    unsafe {
+        let cls_thread = objc_getClass(c"NSThread".as_ptr());
+        let sel_is_main = sel_registerName(c"isMainThread".as_ptr());
+        if !cls_thread.is_null() && !objc_send_bool(cls_thread, sel_is_main) {
+            return Err(PlatformError::Os(
+                "start_file_drag must run on the macOS main thread".to_owned(),
+            ));
+        }
+
+        let cls_app = objc_getClass(c"NSApplication".as_ptr());
+        let cls_event = objc_getClass(c"NSEvent".as_ptr());
+        let cls_window = objc_getClass(c"NSWindow".as_ptr());
+        let cls_url = objc_getClass(c"NSURL".as_ptr());
+        let cls_drag_item = objc_getClass(c"NSDraggingItem".as_ptr());
+        let cls_workspace = objc_getClass(c"NSWorkspace".as_ptr());
+        let cls_marray = objc_getClass(c"NSMutableArray".as_ptr());
+        let cls_proc_info = objc_getClass(c"NSProcessInfo".as_ptr());
+        if cls_app.is_null()
+            || cls_event.is_null()
+            || cls_window.is_null()
+            || cls_url.is_null()
+            || cls_drag_item.is_null()
+            || cls_workspace.is_null()
+            || cls_marray.is_null()
+            || cls_proc_info.is_null()
+        {
+            return Err(PlatformError::Os("AppKit dragging classes unavailable".to_owned()));
+        }
+
+        let app = objc_send_id(cls_app, sel_registerName(c"sharedApplication".as_ptr()));
+        if app.is_null() {
+            return Err(PlatformError::Os("NSApplication sharedApplication is null".to_owned()));
+        }
+
+        let screen_pt = objc_send_point(cls_event, sel_registerName(c"mouseLocation".as_ptr()));
+        let cur_event = objc_send_id(app, sel_registerName(c"currentEvent".as_ptr()));
+
+        let mut win: ObjcId = ptr::null_mut();
+        if !cur_event.is_null() {
+            win = objc_send_id(cur_event, sel_registerName(c"window".as_ptr()));
+        }
+        if win.is_null() {
+            let win_num = objc_send_isize_point_isize(
+                cls_window,
+                sel_registerName(c"windowNumberAtPoint:belowWindowWithWindowNumber:".as_ptr()),
+                screen_pt,
+                0,
+            );
+            if win_num > 0 {
+                win = objc_send_id_isize(
+                    app,
+                    sel_registerName(c"windowWithWindowNumber:".as_ptr()),
+                    win_num,
+                );
+            }
+        }
+        if win.is_null() {
+            let windows = objc_send_id(app, sel_registerName(c"windows".as_ptr()));
+            if !windows.is_null() {
+                let count = objc_send_usize(windows, sel_registerName(c"count".as_ptr()));
+                let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
+                let sel_visible = sel_registerName(c"isVisible".as_ptr());
+                for i in 0..count {
+                    let cand = objc_send_id_usize(windows, sel_obj_at, i);
+                    if !cand.is_null() && objc_send_bool(cand, sel_visible) {
+                        win = cand;
+                        break;
+                    }
+                }
+            }
+        }
+        if win.is_null() {
+            return Err(PlatformError::Os(
+                "could not locate active Unbezel NSWindow for drag session".to_owned(),
+            ));
+        }
+
+        let view = objc_send_id(win, sel_registerName(c"contentView".as_ptr()));
+        if view.is_null() {
+            return Err(PlatformError::Os("NSWindow contentView is null".to_owned()));
+        }
+
+        let win_pt = objc_send_point_point(
+            win,
+            sel_registerName(c"convertPointFromScreen:".as_ptr()),
+            screen_pt,
+        );
+        let view_pt = objc_send_point_point_id(
+            view,
+            sel_registerName(c"convertPoint:fromView:".as_ptr()),
+            win_pt,
+            ptr::null_mut(),
+        );
+
+        let use_cur_event = if cur_event.is_null() {
+            false
+        } else {
+            let ev_type = objc_send_usize(cur_event, sel_registerName(c"type".as_ptr()));
+            let ev_win = objc_send_id(cur_event, sel_registerName(c"window".as_ptr()));
+            // NSEventTypeLeftMouseDown = 1, NSEventTypeLeftMouseDragged = 6
+            ev_win == win && (ev_type == 1 || ev_type == 6)
+        };
+        let drag_event = if use_cur_event {
+            cur_event
+        } else {
+            let proc_info = objc_send_id(cls_proc_info, sel_registerName(c"processInfo".as_ptr()));
+            let uptime = if proc_info.is_null() {
+                0.0
+            } else {
+                objc_send_f64(proc_info, sel_registerName(c"systemUptime".as_ptr()))
+            };
+            let win_num = objc_send_isize(win, sel_registerName(c"windowNumber".as_ptr()));
+            objc_send_mouse_event(
+                cls_event,
+                sel_registerName(
+                    c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:".as_ptr(),
+                ),
+                6, // NSEventTypeLeftMouseDragged
+                win_pt,
+                0,
+                uptime,
+                win_num,
+                ptr::null_mut(),
+                0,
+                1,
+                1.0,
+            )
+        };
+        if drag_event.is_null() {
+            return Err(PlatformError::Os("failed to prepare NSEvent for drag".to_owned()));
+        }
+
+        let workspace = objc_send_id(cls_workspace, sel_registerName(c"sharedWorkspace".as_ptr()));
+        let drag_items = objc_send_id_usize(
+            cls_marray,
+            sel_registerName(c"arrayWithCapacity:".as_ptr()),
+            existing.len(),
+        );
+        if drag_items.is_null() {
+            return Err(PlatformError::Os("NSMutableArray allocation failed".to_owned()));
+        }
+
+        let sel_file_url = sel_registerName(c"fileURLWithPath:".as_ptr());
+        let sel_init_writer = sel_registerName(c"initWithPasteboardWriter:".as_ptr());
+        let sel_icon_for_file = sel_registerName(c"iconForFile:".as_ptr());
+        let sel_set_size = sel_registerName(c"setSize:".as_ptr());
+        let sel_set_frame_contents = sel_registerName(c"setDraggingFrame:contents:".as_ptr());
+        let sel_add_object = sel_registerName(c"addObject:".as_ptr());
+        let sel_autorelease = sel_registerName(c"autorelease".as_ptr());
+
+        for (idx, path) in existing.iter().enumerate() {
+            let path_str = path.to_string_lossy();
+            let alloc_str = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
+            if alloc_str.is_null() {
+                continue;
+            }
+            let ns_path = objc_send_id_ptr_usize_usize(
+                alloc_str,
+                objc.sel_init_with_bytes_length_encoding.0,
+                path_str.as_ptr().cast::<c_void>(),
+                path_str.len(),
+                NS_UTF8_STRING_ENCODING,
+            );
+            if ns_path.is_null() {
+                continue;
+            }
+            let ns_url = objc_send_id_id(cls_url, sel_file_url, ns_path);
+            let icon = if workspace.is_null() {
+                ptr::null_mut()
+            } else {
+                objc_send_id_id(workspace, sel_icon_for_file, ns_path)
+            };
+            objc_send_void(ns_path, objc.sel_release.0);
+            if ns_url.is_null() {
+                continue;
+            }
+            let alloc_item = objc_send_id(cls_drag_item, objc.sel_alloc.0);
+            if alloc_item.is_null() {
+                continue;
+            }
+            let drag_item = objc_send_id_id(alloc_item, sel_init_writer, ns_url);
+            if drag_item.is_null() {
+                continue;
+            }
+            let icon_side = 56.0;
+            if !icon.is_null() {
+                objc_send_void_size(
+                    icon,
+                    sel_set_size,
+                    CGSize {
+                        width: icon_side,
+                        height: icon_side,
+                    },
+                );
+            }
+            let fan = (idx.min(4) as f64) * 4.0;
+            let frame = CGRect {
+                origin: CGPoint {
+                    x: view_pt.x - icon_side * 0.5 + fan,
+                    y: view_pt.y - icon_side * 0.5 - fan,
+                },
+                size: CGSize {
+                    width: icon_side,
+                    height: icon_side,
+                },
+            };
+            objc_send_void_rect_id(drag_item, sel_set_frame_contents, frame, icon);
+            objc_send_void_id(drag_items, sel_add_object, drag_item);
+            let _ = objc_send_id(drag_item, sel_autorelease);
+        }
+
+        let item_count = objc_send_usize(drag_items, sel_registerName(c"count".as_ptr()));
+        if item_count == 0 {
+            return Err(PlatformError::Os("no valid NSDraggingItem constructed".to_owned()));
+        }
+
+        let drag_source = get_or_create_drag_source();
+        if drag_source.is_null() {
+            return Err(PlatformError::Os("UnbezelFileDragSource creation failed".to_owned()));
+        }
+
+        SELF_OUTBOUND_DRAG_ACTIVE.store(true, Ordering::Release);
+        let session = objc_send_id_id_id_id(
+            view,
+            sel_registerName(c"beginDraggingSessionWithItems:event:source:".as_ptr()),
+            drag_items,
+            drag_event,
+            drag_source,
+        );
+        if session.is_null() {
+            SELF_OUTBOUND_DRAG_ACTIVE.store(false, Ordering::Release);
+            return Err(PlatformError::Os(
+                "beginDraggingSessionWithItems returned null".to_owned(),
+            ));
+        }
+        // NSDraggingFormationPile = 2 (native macOS fanned pile badge when dragging multiple files).
+        objc_send_void_isize(
+            session,
+            sel_registerName(c"setDraggingFormation:".as_ptr()),
+            2,
+        );
+        Ok(())
+    }
 }
 
 /// Checks current macOS Accessibility and Screen Recording permissions without prompting.
@@ -302,7 +741,8 @@ struct MacHookGlobals {
     anchor_x: f64,
     anchor_y: f64,
     last_flags: AtomicU64,
-    tap_raw: AtomicUsize,
+    passive_tap_raw: AtomicUsize,
+    active_tap_raw: AtomicUsize,
 }
 
 static MAC_GLOBALS: OnceLock<Arc<MacHookGlobals>> = OnceLock::new();
@@ -323,6 +763,21 @@ fn enable_background_cursor_control() {
             let _ = CGSSetConnectionProperty(cid, cid, key, kCFBooleanTrue);
             CFRelease(key);
         }
+    }
+}
+
+/// Current cursor in global desktop points, including negative display origins.
+pub fn global_pointer_position() -> Option<(f32, f32)> {
+    // SAFETY: A null source reads the current system state. We own the event
+    // and release it after copying its location, without posting it.
+    unsafe {
+        let event = CGEventCreate(ptr::null_mut());
+        if event.is_null() {
+            return None;
+        }
+        let point = CGEventGetLocation(event);
+        CFRelease(event);
+        Some((point.x as f32, point.y as f32))
     }
 }
 
@@ -370,7 +825,8 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
         anchor_x: f64::from(display.pixel_width) * 0.5,
         anchor_y: f64::from(display.pixel_height) * 0.5,
         last_flags: AtomicU64::new(0),
-        tap_raw: AtomicUsize::new(0),
+        passive_tap_raw: AtomicUsize::new(0),
+        active_tap_raw: AtomicUsize::new(0),
     });
 
     if MAC_GLOBALS.set(Arc::clone(&globals)).is_err() {
@@ -404,69 +860,114 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
 }
 
 fn run_mac_event_tap(ready_tx: &mpsc::SyncSender<Result<usize, String>>) {
-    let mask: u64 = (1 << K_CG_EVENT_MOUSE_MOVED)
+    // Passive tap (used while focus is local): LISTEN_ONLY session tap with standard mouse/key
+    // events ONLY — never intercepts Force Touch pressure/gestures and can NEVER block or swallow
+    // Finder clicks or drags in macOS WindowServer.
+    let passive_mask: u64 = (1 << K_CG_EVENT_MOUSE_MOVED)
         | (1 << K_CG_EVENT_LEFT_MOUSE_DOWN)
         | (1 << K_CG_EVENT_LEFT_MOUSE_UP)
-        | (1 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
-        | (1 << K_CG_EVENT_RIGHT_MOUSE_UP)
         | (1 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
         | (1 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
-        | (1 << K_CG_EVENT_OTHER_MOUSE_DOWN)
-        | (1 << K_CG_EVENT_OTHER_MOUSE_UP)
         | (1 << K_CG_EVENT_OTHER_MOUSE_DRAGGED)
         | (1 << K_CG_EVENT_KEY_DOWN)
         | (1 << K_CG_EVENT_KEY_UP)
-        | (1 << K_CG_EVENT_FLAGS_CHANGED)
+        | (1 << K_CG_EVENT_FLAGS_CHANGED);
+
+    // Active tap (ONLY enabled while controlling a remote peer, `locked == true`):
+    // suppresses local clicks, gestures, and keys while redirecting hardware input remotely.
+    let active_mask: u64 = passive_mask
+        | (1 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
+        | (1 << K_CG_EVENT_RIGHT_MOUSE_UP)
+        | (1 << K_CG_EVENT_OTHER_MOUSE_DOWN)
+        | (1 << K_CG_EVENT_OTHER_MOUSE_UP)
         | (1 << K_CG_EVENT_SCROLL_WHEEL)
         | (1 << K_CG_EVENT_GESTURE)
         | (1 << K_CG_EVENT_MAGNIFY)
         | (1 << K_CG_EVENT_SWIPE)
         | (1 << K_CG_EVENT_PRESSURE);
 
-    // SAFETY: Installs a CoreGraphics active event tap (preferring HID tap so clicks, hover,
-    // Dock, and Force Touch are intercepted before WindowServer; falling back to Session tap).
+    // SAFETY: Installs a passive LISTEN_ONLY session tap for unlocked local observation and an
+    // active HID/session tap that starts DISABLED until `set_capture_locked(true)` is called.
     unsafe {
-        let mut tap = CGEventTapCreate(
+        let passive_tap = CGEventTapCreate(
+            K_CG_SESSION_EVENT_TAP,
+            K_CG_HEAD_INSERT_EVENT_TAP,
+            K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+            passive_mask,
+            mac_passive_tap_callback,
+            ptr::null_mut(),
+        );
+        let mut active_tap = CGEventTapCreate(
             K_CG_HID_EVENT_TAP,
             K_CG_HEAD_INSERT_EVENT_TAP,
             K_CG_EVENT_TAP_OPTION_DEFAULT,
-            mask,
-            mac_event_tap_callback,
+            active_mask,
+            mac_active_tap_callback,
             ptr::null_mut(),
         );
-        if tap.is_null() {
-            tap = CGEventTapCreate(
+        if active_tap.is_null() {
+            active_tap = CGEventTapCreate(
                 K_CG_SESSION_EVENT_TAP,
                 K_CG_HEAD_INSERT_EVENT_TAP,
                 K_CG_EVENT_TAP_OPTION_DEFAULT,
-                mask,
-                mac_event_tap_callback,
+                active_mask,
+                mac_active_tap_callback,
                 ptr::null_mut(),
             );
         }
-        if tap.is_null() {
+        if active_tap.is_null() {
+            if !passive_tap.is_null() {
+                CFRelease(passive_tap);
+            }
             let _ = ready_tx.send(Err("CGEventTapCreate returned null".to_owned()));
             return;
         }
-        let source = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
         let rl = CFRunLoopGetCurrent();
-        CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+        let active_source = CFMachPortCreateRunLoopSource(ptr::null(), active_tap, 0);
+        CFRunLoopAddSource(rl, active_source, kCFRunLoopCommonModes);
+        let passive_source = if passive_tap.is_null() {
+            ptr::null_mut()
+        } else {
+            let src = CFMachPortCreateRunLoopSource(ptr::null(), passive_tap, 0);
+            CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
+            src
+        };
+
         if let Some(g) = MAC_GLOBALS.get() {
-            g.tap_raw.store(tap as usize, Ordering::Release);
+            g.passive_tap_raw
+                .store(passive_tap as usize, Ordering::Release);
+            g.active_tap_raw
+                .store(active_tap as usize, Ordering::Release);
         }
-        CGEventTapEnable(tap, true);
+
+        if passive_tap.is_null() {
+            // Fallback if session passive tap couldn't be created: keep active tap enabled.
+            CGEventTapEnable(active_tap, true);
+        } else {
+            // Normal mode: passive LISTEN_ONLY tap enabled, active HID tap completely disabled!
+            CGEventTapEnable(passive_tap, true);
+            CGEventTapEnable(active_tap, false);
+        }
+
         let _ = ready_tx.send(Ok(rl as usize));
         CFRunLoopRun();
+
         if let Some(g) = MAC_GLOBALS.get() {
-            g.tap_raw.store(0, Ordering::Release);
+            g.passive_tap_raw.store(0, Ordering::Release);
+            g.active_tap_raw.store(0, Ordering::Release);
         }
-        CFRelease(source);
-        CFRelease(tap);
+        if !passive_source.is_null() {
+            CFRelease(passive_source);
+        }
+        if !passive_tap.is_null() {
+            CFRelease(passive_tap);
+        }
+        CFRelease(active_source);
+        CFRelease(active_tap);
     }
 }
 
-#[allow(clippy::too_many_lines)]
-unsafe extern "C" fn mac_event_tap_callback(
+unsafe extern "C" fn mac_passive_tap_callback(
     _proxy: CGEventTapProxy,
     event_type: u32,
     event: CGEventRef,
@@ -476,11 +977,113 @@ unsafe extern "C" fn mac_event_tap_callback(
         if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
             || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
         {
-            let tap = g.tap_raw.load(Ordering::Acquire) as CFMachPortRef;
-            if !tap.is_null() {
-                // SAFETY: Re-enables our own live CGEventTap immediately after macOS timeout disable.
-                unsafe {
-                    CGEventTapEnable(tap, true);
+            if !g.locked.load(Ordering::Acquire) {
+                let tap = g.passive_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+                if !tap.is_null() {
+                    // SAFETY: Re-enables our own passive LISTEN_ONLY tap while unlocked.
+                    unsafe {
+                        CGEventTapEnable(tap, true);
+                    }
+                }
+            }
+            return event;
+        }
+        if g.locked.load(Ordering::Acquire) {
+            return event;
+        }
+        let now_ms = g.origin.elapsed().as_millis() as u64;
+        // SAFETY: `event` is a valid CoreGraphics event pointer during the callback.
+        unsafe {
+            if CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) == UNBEZEL_EVENT_TAG {
+                return event;
+            }
+            match event_type {
+                K_CG_EVENT_MOUSE_MOVED
+                | K_CG_EVENT_LEFT_MOUSE_DRAGGED
+                | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
+                | K_CG_EVENT_OTHER_MOUSE_DRAGGED => {
+                    let dx = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as f32;
+                    let dy = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as f32;
+                    let loc = CGEventGetLocation(event);
+                    g.dispatcher.dispatch(PlatformEvent::PointerMove {
+                        x_px: loc.x as f32,
+                        y_px: loc.y as f32,
+                        dx_px: dx,
+                        dy_px: dy,
+                        now_ms,
+                    });
+                }
+                K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_LEFT_MOUSE_UP => {
+                    let state = if event_type == K_CG_EVENT_LEFT_MOUSE_DOWN {
+                        ButtonState::Down
+                    } else {
+                        ButtonState::Up
+                    };
+                    g.dispatcher.dispatch(PlatformEvent::MouseButton {
+                        button: MouseButton::Left,
+                        state,
+                    });
+                }
+                K_CG_EVENT_KEY_DOWN | K_CG_EVENT_KEY_UP => {
+                    let kc = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
+                    let code = mac_cgkeycode_to_keycode(kc);
+                    let state = if event_type == K_CG_EVENT_KEY_DOWN {
+                        KeyState::Down
+                    } else {
+                        KeyState::Up
+                    };
+                    g.dispatcher
+                        .dispatch(PlatformEvent::Key { code, state, now_ms });
+                }
+                K_CG_EVENT_FLAGS_CHANGED => {
+                    let flags = CGEventGetFlags(event);
+                    let prev = g.last_flags.swap(flags, Ordering::AcqRel);
+                    let diff = flags ^ prev;
+                    for (mask, code) in [
+                        (K_CG_EVENT_FLAG_MASK_SHIFT, KeyCode::ShiftLeft),
+                        (K_CG_EVENT_FLAG_MASK_CONTROL, KeyCode::ControlLeft),
+                        (K_CG_EVENT_FLAG_MASK_ALTERNATE, KeyCode::AltLeft),
+                        (K_CG_EVENT_FLAG_MASK_COMMAND, KeyCode::MetaLeft),
+                    ] {
+                        if diff & mask != 0 {
+                            let state = if flags & mask != 0 {
+                                KeyState::Down
+                            } else {
+                                KeyState::Up
+                            };
+                            g.dispatcher.dispatch(PlatformEvent::Key {
+                                code,
+                                state,
+                                now_ms,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    event
+}
+
+#[allow(clippy::too_many_lines)]
+unsafe extern "C" fn mac_active_tap_callback(
+    _proxy: CGEventTapProxy,
+    event_type: u32,
+    event: CGEventRef,
+    _user_info: *mut c_void,
+) -> CGEventRef {
+    if let Some(g) = MAC_GLOBALS.get() {
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            if g.locked.load(Ordering::Acquire) || g.passive_tap_raw.load(Ordering::Acquire) == 0 {
+                let tap = g.active_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+                if !tap.is_null() {
+                    // SAFETY: Re-enables active tap only when actively locked or no passive tap exists.
+                    unsafe {
+                        CGEventTapEnable(tap, true);
+                    }
                 }
             }
             return event;
@@ -646,8 +1249,16 @@ struct MacInputCapture {
 
 impl Drop for MacInputCapture {
     fn drop(&mut self) {
-        // SAFETY: Restores cursor visibility/association and stops the dedicated CFRunLoop thread.
+        // SAFETY: Disables taps, restores cursor visibility/association, and stops the CFRunLoop thread.
         unsafe {
+            let active = self.globals.active_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+            if !active.is_null() {
+                CGEventTapEnable(active, false);
+            }
+            let passive = self.globals.passive_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+            if !passive.is_null() {
+                CGEventTapEnable(passive, false);
+            }
             let _ = CGAssociateMouseAndMouseCursorPosition(1);
             if self.globals.cursor_hidden.swap(false, Ordering::AcqRel) {
                 let _ = CGDisplayShowCursor(CGMainDisplayID());
@@ -662,14 +1273,18 @@ impl Drop for MacInputCapture {
 impl InputCapture for MacInputCapture {
     fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError> {
         self.globals.locked.store(locked, Ordering::Release);
-        let tap = self.globals.tap_raw.load(Ordering::Acquire) as CFMachPortRef;
-        // SAFETY: Ensures event tap is active, hides & pins cursor while controlling a remote peer,
-        // and restores cursor visibility & association on unlock.
+        let active_tap = self.globals.active_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+        let passive_tap = self.globals.passive_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+        // SAFETY: Switches cleanly between active HID interception (locked) and passive LISTEN_ONLY
+        // observation (unlocked) so local macOS clicks/drags/Force Touch are never intercepted.
         unsafe {
-            if !tap.is_null() {
-                CGEventTapEnable(tap, true);
-            }
             if locked {
+                if !active_tap.is_null() {
+                    CGEventTapEnable(active_tap, true);
+                }
+                if !passive_tap.is_null() {
+                    CGEventTapEnable(passive_tap, false);
+                }
                 enable_background_cursor_control();
                 let _ = CGWarpMouseCursorPosition(CGPoint {
                     x: self.globals.anchor_x,
@@ -685,6 +1300,14 @@ impl InputCapture for MacInputCapture {
                     let _ = CGDisplayHideCursor(CGMainDisplayID());
                 }
             } else {
+                if !passive_tap.is_null() {
+                    if !active_tap.is_null() {
+                        CGEventTapEnable(active_tap, false);
+                    }
+                    CGEventTapEnable(passive_tap, true);
+                } else if !active_tap.is_null() {
+                    CGEventTapEnable(active_tap, true);
+                }
                 let _ = CGAssociateMouseAndMouseCursorPosition(1);
                 if self.globals.cursor_hidden.swap(false, Ordering::AcqRel) {
                     let _ = CGDisplayShowCursor(CGMainDisplayID());
@@ -696,11 +1319,17 @@ impl InputCapture for MacInputCapture {
 
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         self.globals.locked.store(false, Ordering::Release);
-        let tap = self.globals.tap_raw.load(Ordering::Acquire) as CFMachPortRef;
-        // SAFETY: Restores local cursor association/visibility, ensures tap enabled, and warps to crossing point.
+        let active_tap = self.globals.active_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+        let passive_tap = self.globals.passive_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+        // SAFETY: Disables active HID tap, re-enables passive LISTEN_ONLY tap, restores cursor, and warps.
         unsafe {
-            if !tap.is_null() {
-                CGEventTapEnable(tap, true);
+            if !passive_tap.is_null() {
+                if !active_tap.is_null() {
+                    CGEventTapEnable(active_tap, false);
+                }
+                CGEventTapEnable(passive_tap, true);
+            } else if !active_tap.is_null() {
+                CGEventTapEnable(active_tap, true);
             }
             let _ = CGAssociateMouseAndMouseCursorPosition(1);
             let _ = CGWarpMouseCursorPosition(CGPoint {
@@ -1343,6 +1972,175 @@ unsafe fn objc_send_id_ptr_usize_usize(
         let f: unsafe extern "C" fn(ObjcId, ObjcSel, *const c_void, usize, usize) -> ObjcId =
             mem::transmute(objc_msgSend as *const ());
         f(receiver, sel, arg1, arg2, arg3)
+    }
+}
+
+unsafe fn objc_send_bool(receiver: ObjcId, sel: ObjcSel) -> bool {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL) -> BOOL`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> ObjcBool =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel) != 0
+    }
+}
+
+unsafe fn objc_send_f64(receiver: ObjcId, sel: ObjcSel) -> f64 {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL) -> double`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> f64 =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel)
+    }
+}
+
+unsafe fn objc_send_point(receiver: ObjcId, sel: ObjcSel) -> CGPoint {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL) -> NSPoint` (16B register return).
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> CGPoint =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel)
+    }
+}
+
+unsafe fn objc_send_point_point(receiver: ObjcId, sel: ObjcSel, arg1: CGPoint) -> CGPoint {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSPoint) -> NSPoint`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, CGPoint) -> CGPoint =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1)
+    }
+}
+
+unsafe fn objc_send_point_point_id(
+    receiver: ObjcId,
+    sel: ObjcSel,
+    arg1: CGPoint,
+    arg2: ObjcId,
+) -> CGPoint {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSPoint, id) -> NSPoint`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, CGPoint, ObjcId) -> CGPoint =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1, arg2)
+    }
+}
+
+unsafe fn objc_send_isize_point_isize(
+    receiver: ObjcId,
+    sel: ObjcSel,
+    arg1: CGPoint,
+    arg2: isize,
+) -> isize {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSPoint, NSInteger) -> NSInteger`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, CGPoint, isize) -> isize =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1, arg2)
+    }
+}
+
+unsafe fn objc_send_id_isize(receiver: ObjcId, sel: ObjcSel, arg1: isize) -> ObjcId {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSInteger) -> id`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, isize) -> ObjcId =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1)
+    }
+}
+
+unsafe fn objc_send_void_id(receiver: ObjcId, sel: ObjcSel, arg1: ObjcId) {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, id) -> void`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId) =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1);
+    }
+}
+
+unsafe fn objc_send_void_isize(receiver: ObjcId, sel: ObjcSel, arg1: isize) {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSInteger) -> void`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, isize) =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1);
+    }
+}
+
+unsafe fn objc_send_void_size(receiver: ObjcId, sel: ObjcSel, arg1: CGSize) {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSSize) -> void`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, CGSize) =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1);
+    }
+}
+
+unsafe fn objc_send_void_rect_id(receiver: ObjcId, sel: ObjcSel, arg1: CGRect, arg2: ObjcId) {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSRect, id) -> void`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, CGRect, ObjcId) =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1, arg2);
+    }
+}
+
+unsafe fn objc_send_id_id_id_id(
+    receiver: ObjcId,
+    sel: ObjcSel,
+    arg1: ObjcId,
+    arg2: ObjcId,
+    arg3: ObjcId,
+) -> ObjcId {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, id, id, id) -> id`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId, ObjcId) -> ObjcId =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1, arg2, arg3)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn objc_send_mouse_event(
+    receiver: ObjcId,
+    sel: ObjcSel,
+    event_type: usize,
+    location: CGPoint,
+    flags: usize,
+    timestamp: f64,
+    window_number: isize,
+    context: ObjcId,
+    event_number: isize,
+    click_count: isize,
+    pressure: f32,
+) -> ObjcId {
+    // SAFETY: Matches `+[NSEvent mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:]`.
+    unsafe {
+        let f: unsafe extern "C" fn(
+            ObjcId,
+            ObjcSel,
+            usize,
+            CGPoint,
+            usize,
+            f64,
+            isize,
+            ObjcId,
+            isize,
+            isize,
+            f32,
+        ) -> ObjcId = mem::transmute(objc_msgSend as *const ());
+        f(
+            receiver,
+            sel,
+            event_type,
+            location,
+            flags,
+            timestamp,
+            window_number,
+            context,
+            event_number,
+            click_count,
+            pressure,
+        )
     }
 }
 

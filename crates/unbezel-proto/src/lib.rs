@@ -26,8 +26,9 @@ pub use agent::{
     AgentStateSnapshot, CapturedScreen, ImageFormat, ScreenCaptureRequest, ScreenRegion,
 };
 pub use circle::{
-    CirclePreset, ClipboardIsolation, ControlLeaseInfo, DEFAULT_CIRCLE_ID, DeviceMode,
-    PeerAccessPolicy, PeerRelation, SharedTableItem, SharedTableKind,
+    CircleInviteOffer, CircleInviteReply, CirclePreset, ClipboardIsolation, ControlLeaseInfo,
+    DEFAULT_CIRCLE_ID, DeviceMode, PeerAccessPolicy, PeerRelation, SharedTableItem,
+    SharedTableKind,
 };
 pub use device::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
 pub use focus::{Edge, FocusReason, FocusState};
@@ -51,7 +52,8 @@ pub use update::{DeviceUpdateStatus, UpdateStage, UpdateTriggerRequest};
 /// - v1: Initial single-space KVM / clipboard / spatial shelf protocol.
 /// - v2: Personal space + shared circles, per-peer clipboard isolation, shared-device control
 ///   leases, and multi-copy Shared Coffee Table (共享茶几).
-pub const PROTOCOL_VERSION: u16 = 2;
+/// - v3: Direct LAN point-to-point Shared Circle invitations (`CircleInviteOffer`/`CircleInviteReply`).
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Semantic application version shared across desktop, CLI, and protocol diagnostics.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -244,6 +246,31 @@ mod tests {
         for msg in msgs {
             let bytes = encode_frame(&msg).expect("encode circle msg");
             let decoded: ControlMessage = decode_frame(&bytes).expect("decode circle msg");
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn roundtrip_circle_invite_messages() {
+        let msgs = [
+            ControlMessage::CircleInviteOffer(Box::new(CircleInviteOffer {
+                invite_id: 42,
+                circle_id: "CR-HOME-1234".to_owned(),
+                name: "我家".to_owned(),
+                preset: CirclePreset::Home,
+                inviter_owner: "小熊".to_owned(),
+                expires_at_ms: None,
+            })),
+            ControlMessage::CircleInviteReply(CircleInviteReply {
+                invite_id: 42,
+                circle_id: "CR-HOME-1234".to_owned(),
+                accepted: true,
+                as_shared_device: false,
+            }),
+        ];
+        for msg in msgs {
+            let bytes = encode_frame(&msg).expect("encode circle invite msg");
+            let decoded: ControlMessage = decode_frame(&bytes).expect("decode circle invite msg");
             assert_eq!(decoded, msg);
         }
     }

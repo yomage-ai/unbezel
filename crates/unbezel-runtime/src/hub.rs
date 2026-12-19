@@ -26,12 +26,15 @@ use unbezel_platform::{
 };
 use unbezel_proto::{
     AgentAction, AgentActionResponse, AgentStateSnapshot, ButtonState, CapturedScreen,
-    CommandOutcome, ControlLeaseInfo, ControlMessage, DatagramFrame, DenialReason,
-    DeviceCapabilityReport, DeviceId, DeviceInfo, DeviceMode, DeviceRole, DeviceUpdateStatus,
-    DisplaySpec, Edge, FileEntry, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
-    FocusState, KeyCode, KeyState, OverwritePolicy, PayloadId, PayloadOffer, PeerAccessPolicy,
-    PermissionPolicy, RemoteCommandRequest, RemoteCommandResult, ScreenCaptureRequest,
-    SharedTableItem, SharedTableKind, ShelfItem, UpdateTriggerRequest, is_modifier_in_mask,
+    CircleInviteOffer, CircleInviteReply, CommandOutcome, ControlLeaseInfo, ControlMessage,
+    DatagramFrame, DenialReason, DeviceCapabilityReport, DeviceId, DeviceInfo, DeviceMode,
+    DeviceRole, DeviceUpdateStatus, DisplaySpec, Edge, FileEntry, FileOpResponse, FileReadRequest,
+    FileWritePrepareRequest, FocusState, KeyCode, KeyState, MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT,
+    MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT, MODIFIER_META_LEFT, MODIFIER_META_RIGHT,
+    MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT, MouseButton, OverwritePolicy, PayloadId,
+    PayloadOffer, PeerAccessPolicy, PermissionPolicy, RemoteCommandRequest, RemoteCommandResult,
+    ScreenCaptureRequest, SharedTableItem, SharedTableKind, ShelfItem, UpdateTriggerRequest,
+    is_modifier_in_mask,
 };
 use unbezel_transport::{PeerSession, ReceivedBulkPayload};
 
@@ -41,6 +44,7 @@ use crate::{
         PeerControlTx, accept_monotonic_seq, coalesce_platform_event_with_count,
         spawn_peer_control_writer,
     },
+    drawer_gesture::DrawerGesture,
     session::PlatformServices,
     shell::{
         build_local_capability_report, commit_staged_file, evaluate_file_write_prepare,
@@ -85,6 +89,7 @@ pub struct HubConfig {
     pub device_mode: DeviceMode,
     pub owner_label: String,
     pub circle_ids: Vec<String>,
+    pub table_drawer_edge: Option<Edge>,
     pub control_lease_idle_timeout: Duration,
     pub heartbeat_interval: Duration,
     pub engine_config: EngineConfig,
@@ -109,6 +114,7 @@ impl HubConfig {
             device_mode: DeviceMode::Personal,
             owner_label: "我".to_owned(),
             circle_ids: Vec::new(),
+            table_drawer_edge: Some(Edge::Top),
             control_lease_idle_timeout: Duration::from_secs(10),
             heartbeat_interval: Duration::from_millis(100),
             engine_config,
@@ -139,6 +145,9 @@ pub enum HubCommand {
     },
     SetDefaultEdge {
         edge: Edge,
+    },
+    SetInboxDir {
+        path: PathBuf,
     },
     SetAllowAgent {
         allow: bool,
@@ -186,8 +195,19 @@ pub enum HubCommand {
     RequestTableSync {
         circle_id: String,
     },
+    SendCircleInvite {
+        target: DeviceId,
+        offer: CircleInviteOffer,
+    },
+    SendCircleInviteReply {
+        target: DeviceId,
+        reply: CircleInviteReply,
+    },
     SetEdgeDwellMs {
         dwell_ms: u64,
+    },
+    SetTableDrawerEdge {
+        edge: Option<Edge>,
     },
     FocusDevice {
         target: DeviceId,
@@ -331,6 +351,22 @@ pub enum HubNotification {
         circle_id: String,
         items: Vec<SharedTableItem>,
     },
+    /// Only transitions across the activation zone are forwarded to the desktop UI.
+    TableDrawerApproach {
+        edge: Edge,
+        inside: bool,
+    },
+    TableDrawerRequested {
+        active: bool,
+        edge: Edge,
+    },
+    TableDrawerAtPointer {
+        edge: Edge,
+        point: (f32, f32),
+    },
+    TableDrawerToggleRequested {
+        edge: Edge,
+    },
     PeerUpdateStatus(DeviceUpdateStatus),
     RemoteUpdateQuery {
         from: DeviceId,
@@ -338,6 +374,14 @@ pub enum HubNotification {
     RemoteUpdateRequested {
         from: DeviceId,
         request: UpdateTriggerRequest,
+    },
+    CircleInviteReceived {
+        from: DeviceId,
+        offer: CircleInviteOffer,
+    },
+    CircleInviteReplied {
+        from: DeviceId,
+        reply: CircleInviteReply,
     },
     Warning(String),
 }
@@ -683,6 +727,26 @@ impl DeskHubClient {
         self.send(HubCommand::RequestTableSync { circle_id })
     }
 
+    pub fn send_circle_invite(
+        &self,
+        target: DeviceId,
+        offer: CircleInviteOffer,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SendCircleInvite { target, offer })
+    }
+
+    pub fn send_circle_invite_reply(
+        &self,
+        target: DeviceId,
+        reply: CircleInviteReply,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SendCircleInviteReply { target, reply })
+    }
+
+    pub fn set_table_drawer_edge(&self, edge: Option<Edge>) -> Result<(), String> {
+        self.send(HubCommand::SetTableDrawerEdge { edge })
+    }
+
     pub async fn diagnostics(&self) -> Result<DiagnosticsSnapshot, String> {
         let (tx, rx) = oneshot::channel();
         self.send(HubCommand::GetDiagnostics { reply: tx })?;
@@ -810,6 +874,7 @@ pub struct DeskHubRuntime {
     edge_catcher: Arc<dyn EdgeCatcher>,
     screen_capture: Arc<dyn ScreenCapture>,
     config: HubConfig,
+    shared_inbox_dir: Arc<Mutex<PathBuf>>,
     origin: Instant,
     datagram_seq: u32,
     last_clipboard_seq: u64,
@@ -822,6 +887,15 @@ pub struct DeskHubRuntime {
     local_table_items: HashMap<PayloadId, StagedTableEntry>,
     remote_table_items: HashMap<(DeviceId, PayloadId), SharedTableItem>,
     last_table_sweep_at: Instant,
+    local_left_down: bool,
+    drag_start_px: Option<(f32, f32)>,
+    drawer_gesture: DrawerGesture,
+    drag_baseline_token: Option<u64>,
+    drag_last_probe_at: Instant,
+    drag_confirmed_os_drag: bool,
+    table_drawer_open: bool,
+    drawer_inside: bool,
+    local_modifier_mask: u8,
     next_remote_req_id: u64,
     pending_captures: HashMap<u64, PendingPeerRpc<CapturedScreen>>,
     pending_actions: HashMap<u64, PendingPeerRpc<AgentActionResponse>>,
@@ -845,6 +919,44 @@ impl std::fmt::Debug for DeskHubRuntime {
             .field("focus", self.engine.focus())
             .finish_non_exhaustive()
     }
+}
+
+// Pointer coordinates on macOS are already in points, as are the display bounds.
+fn near_drawer(edge: Edge, display: DisplaySpec, x: f32, y: f32, dragging: bool) -> bool {
+    let w = display.pixel_width as f32;
+    let h = display.pixel_height as f32;
+    if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
+        return false;
+    }
+    let scale = if cfg!(target_os = "macos") {
+        1.0
+    } else {
+        display.scale_factor.max(1.0)
+    };
+    let (offset, depth) = match edge {
+        Edge::Top => (x - w / 2.0, y),
+        Edge::Bottom => (x - w / 2.0, h - y),
+        Edge::Left => (y - h / 2.0, x),
+        Edge::Right => (y - h / 2.0, w - x),
+    };
+    let inset = match edge {
+        Edge::Top if cfg!(target_os = "macos") => 28.0,
+        Edge::Bottom => 52.0,
+        _ => 0.0,
+    };
+    if !dragging {
+        return offset.abs() <= 48.0 * scale && depth <= (inset + 10.0) * scale;
+    }
+
+    // Aim for the future drop surface, leaving a margin inside its 680 × 408
+    // (side: 452 × 556) frame. Keep the corners clear on smaller displays.
+    let (span, perpendicular, half_span) = match edge {
+        Edge::Top | Edge::Bottom => (w, h, 300.0),
+        Edge::Left | Edge::Right => (h, w, 240.0),
+    };
+    let along = (half_span * scale).min(span * 0.30);
+    let reach = (200.0 * scale).min(perpendicular * 0.25);
+    offset.abs() <= along && depth <= inset * scale + reach
 }
 
 impl DeskHubRuntime {
@@ -895,6 +1007,7 @@ impl DeskHubRuntime {
             clipboard: services.clipboard,
             edge_catcher: services.edge_catcher,
             screen_capture: services.screen_capture,
+            shared_inbox_dir: Arc::new(Mutex::new(config.inbox_dir.clone())),
             config,
             origin: Instant::now(),
             datagram_seq: 0,
@@ -908,6 +1021,15 @@ impl DeskHubRuntime {
             local_table_items: HashMap::new(),
             remote_table_items: HashMap::new(),
             last_table_sweep_at: Instant::now(),
+            local_left_down: false,
+            drag_start_px: None,
+            drawer_gesture: DrawerGesture::default(),
+            drag_baseline_token: unbezel_platform::os_drag_pasteboard_token(),
+            drag_last_probe_at: Instant::now(),
+            drag_confirmed_os_drag: false,
+            table_drawer_open: false,
+            drawer_inside: false,
+            local_modifier_mask: 0,
             next_remote_req_id: 0,
             pending_captures: HashMap::new(),
             pending_actions: HashMap::new(),
@@ -1067,7 +1189,7 @@ impl DeskHubRuntime {
             peer_id.clone(),
             conn_gen,
             session.clone(),
-            self.config.inbox_dir.clone(),
+            Arc::clone(&self.shared_inbox_dir),
             self.wire_tx.clone(),
         );
         let (control, writer_task) = spawn_peer_control_writer(session.clone(), {
@@ -1459,6 +1581,23 @@ impl DeskHubRuntime {
                 dy_px,
                 now_ms,
             } => {
+                if self.local_left_down && !self.engine.focus().is_remote() {
+                    self.handle_drag_drawer_move(x_px, y_px, now_ms, false);
+                    // Never trigger cross-screen focus switch while dragging locally (e.g. Finder).
+                    return;
+                }
+                if !self.engine.focus().is_remote()
+                    && !self.config.circle_ids.is_empty()
+                    && let Some(edge) = self.config.table_drawer_edge
+                {
+                    self.set_drawer_inside(near_drawer(
+                        edge,
+                        self.local_device.display,
+                        x_px,
+                        y_px,
+                        false,
+                    ));
+                }
                 if self.peers.is_empty() {
                     return;
                 }
@@ -1505,7 +1644,46 @@ impl DeskHubRuntime {
                 state,
                 now_ms,
             } => {
+                if !self.engine.focus().is_remote() {
+                    if let Some(bit) = code.modifier_bit() {
+                        match state {
+                            KeyState::Down => self.local_modifier_mask |= bit,
+                            KeyState::Up => self.local_modifier_mask &= !bit,
+                        }
+                        // Shift can be pressed after the drag has stopped moving.
+                        if state == KeyState::Down
+                            && self.local_left_down
+                            && DrawerGesture::shift_only(self.local_modifier_mask)
+                            && let Some((x, y)) = self.drawer_gesture.pointer
+                        {
+                            self.handle_drag_drawer_move(x, y, now_ms, true);
+                        }
+                    } else if code == KeyCode::KeyT && state == KeyState::Down {
+                        let has_alt = (self.local_modifier_mask
+                            & (MODIFIER_ALT_LEFT | MODIFIER_ALT_RIGHT))
+                            != 0;
+                        let has_shift = (self.local_modifier_mask
+                            & (MODIFIER_SHIFT_LEFT | MODIFIER_SHIFT_RIGHT))
+                            != 0;
+                        let has_other = (self.local_modifier_mask
+                            & (MODIFIER_CONTROL_LEFT
+                                | MODIFIER_CONTROL_RIGHT
+                                | MODIFIER_META_LEFT
+                                | MODIFIER_META_RIGHT))
+                            != 0;
+                        if has_alt && has_shift && !has_other {
+                            let edge = self.config.table_drawer_edge.unwrap_or(Edge::Top);
+                            let _ = self
+                                .notify_tx
+                                .send(HubNotification::TableDrawerToggleRequested { edge });
+                        }
+                    }
+                }
                 if code == KeyCode::Escape && state == KeyState::Down {
+                    if self.local_left_down && self.table_drawer_open {
+                        self.drawer_gesture.cancelled = true;
+                        self.finish_drawer_drag();
+                    }
                     if self
                         .agent_lease_until
                         .is_some_and(|until| Instant::now() < until)
@@ -1532,6 +1710,8 @@ impl DeskHubRuntime {
             PlatformEvent::MouseButton { button, state } => {
                 if self.engine.focus().is_remote() {
                     self.dispatch_engine(EngineInput::LocalMouseButton { button, state });
+                } else {
+                    self.handle_drag_drawer_button(button, state);
                 }
             }
             PlatformEvent::ForegroundApp {
@@ -1643,6 +1823,14 @@ impl DeskHubRuntime {
             HubCommand::SetDefaultEdge { edge } => {
                 self.config.default_edge = edge;
             }
+            HubCommand::SetInboxDir { path } => {
+                // Only update the incoming Spatial Shelf / Shared Coffee Table receive directory;
+                // keep `self.config.inbox_dir` decoupled so changing receive folder never silently
+                // expands remote agent `file_read`/`file_write` authorization fallback roots.
+                if let Ok(mut guard) = self.shared_inbox_dir.lock() {
+                    *guard = path;
+                }
+            }
             HubCommand::SetAllowAgent { allow } => {
                 self.config.allow_agent = allow;
                 self.config.permission_policy.screenshot = allow;
@@ -1710,6 +1898,11 @@ impl DeskHubRuntime {
                 self.config.device_mode = mode;
                 if !owner_label.trim().is_empty() {
                     owner_label.trim().clone_into(&mut self.config.owner_label);
+                }
+                if circle_ids.is_empty() {
+                    self.set_drawer_inside(false);
+                    self.finish_drawer_drag();
+                    self.drawer_gesture = DrawerGesture::default();
                 }
                 self.config.circle_ids = circle_ids;
                 let peer_ids: Vec<DeviceId> = self.peers.keys().cloned().collect();
@@ -1792,6 +1985,15 @@ impl DeskHubRuntime {
                     },
                 );
             }
+            HubCommand::SendCircleInvite { target, offer } => {
+                let _ = self.enqueue_control(
+                    &target,
+                    ControlMessage::CircleInviteOffer(Box::new(offer)),
+                );
+            }
+            HubCommand::SendCircleInviteReply { target, reply } => {
+                let _ = self.enqueue_control(&target, ControlMessage::CircleInviteReply(reply));
+            }
             HubCommand::RequestTableSync { circle_id } => {
                 self.broadcast_table_control(
                     &circle_id,
@@ -1803,6 +2005,14 @@ impl DeskHubRuntime {
             HubCommand::SetEdgeDwellMs { dwell_ms } => {
                 self.config.engine_config.resistance.dwell_ms = dwell_ms;
                 self.engine.set_edge_dwell_ms(dwell_ms);
+            }
+            HubCommand::SetTableDrawerEdge { edge } => {
+                self.set_drawer_inside(false);
+                if self.config.table_drawer_edge != edge {
+                    self.finish_drawer_drag();
+                    self.drawer_gesture = DrawerGesture::default();
+                }
+                self.config.table_drawer_edge = edge;
             }
             HubCommand::FocusDevice { target } => {
                 self.dispatch_engine(EngineInput::FocusDevice { target, now_ms });
@@ -2552,7 +2762,7 @@ impl DeskHubRuntime {
                 let _ = self.notify_tx.send(HubNotification::ControlLeaseChanged(info));
             }
             ControlMessage::TableSyncRequest { circle_id } => {
-                if self.effective_peer_policy(peer_id).shares_circle(&circle_id) {
+                if self.peer_shares_active_circle(peer_id, &circle_id) {
                     let now = now_epoch_ms();
                     let items: Vec<SharedTableItem> = self
                         .local_table_items
@@ -2567,7 +2777,7 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::TableSyncSnapshot { circle_id, items } => {
-                if self.effective_peer_policy(peer_id).shares_circle(&circle_id) {
+                if self.peer_shares_active_circle(peer_id, &circle_id) {
                     let now = now_epoch_ms();
                     self.remote_table_items
                         .retain(|(src, _), it| !(src == peer_id && it.circle_id == circle_id));
@@ -2589,9 +2799,7 @@ impl DeskHubRuntime {
             }
             ControlMessage::TableItemPublished(item) => {
                 let item = *item;
-                if self
-                    .effective_peer_policy(peer_id)
-                    .shares_circle(&item.circle_id)
+                if self.peer_shares_active_circle(peer_id, &item.circle_id)
                     && !item.is_expired(now_epoch_ms())
                 {
                     self.remote_table_items
@@ -2603,7 +2811,7 @@ impl DeskHubRuntime {
                 circle_id,
                 payload_id,
             } => {
-                if self.effective_peer_policy(peer_id).shares_circle(&circle_id) {
+                if self.peer_shares_active_circle(peer_id, &circle_id) {
                     self.remote_table_items
                         .remove(&(peer_id.clone(), payload_id));
                     let _ = self.notify_tx.send(HubNotification::TableItemRemoved {
@@ -2634,6 +2842,18 @@ impl DeskHubRuntime {
                 let _ = self.notify_tx.send(HubNotification::RemoteUpdateRequested {
                     from: peer_id.clone(),
                     request: *request,
+                });
+            }
+            ControlMessage::CircleInviteOffer(offer) => {
+                let _ = self.notify_tx.send(HubNotification::CircleInviteReceived {
+                    from: peer_id.clone(),
+                    offer: *offer,
+                });
+            }
+            ControlMessage::CircleInviteReply(reply) => {
+                let _ = self.notify_tx.send(HubNotification::CircleInviteReplied {
+                    from: peer_id.clone(),
+                    reply,
                 });
             }
             ControlMessage::Hello { .. }
@@ -3400,11 +3620,165 @@ impl DeskHubRuntime {
         true
     }
 
+    fn peer_shares_active_circle(&self, peer_id: &DeviceId, circle_id: &str) -> bool {
+        self.config.circle_ids.iter().any(|c| c == circle_id)
+            && self.effective_peer_policy(peer_id).shares_circle(circle_id)
+    }
+
     fn broadcast_table_control(&self, circle_id: &str, msg: &ControlMessage) {
         for peer_id in self.peers.keys() {
-            if self.effective_peer_policy(peer_id).shares_circle(circle_id) {
+            if self.peer_shares_active_circle(peer_id, circle_id) {
                 let _ = self.enqueue_control(peer_id, msg.clone());
             }
+        }
+    }
+
+    fn set_drawer_inside(&mut self, inside: bool) {
+        if self.drawer_inside != inside
+            && let Some(edge) = self.config.table_drawer_edge
+        {
+            self.drawer_inside = inside;
+            let _ = self
+                .notify_tx
+                .send(HubNotification::TableDrawerApproach { edge, inside });
+        }
+    }
+
+    fn handle_drag_drawer_button(&mut self, button: MouseButton, state: ButtonState) {
+        if button != MouseButton::Left {
+            return;
+        }
+        self.drawer_gesture = DrawerGesture::default();
+        match state {
+            ButtonState::Down => {
+                // Keep MouseButton::Down completely zero-IPC so Finder's drag start is never disturbed.
+                self.set_drawer_inside(false);
+                self.local_left_down = true;
+                self.drag_start_px = None;
+                self.drag_confirmed_os_drag = false;
+                self.drag_last_probe_at = Instant::now();
+            }
+            ButtonState::Up => {
+                let was_open = self.table_drawer_open;
+                let had_drag_move = self.drag_start_px.is_some();
+                let was_outbound = unbezel_platform::os_outbound_drag_active();
+                if was_outbound {
+                    unbezel_platform::clear_os_outbound_drag();
+                }
+                self.local_left_down = false;
+                self.drag_start_px = None;
+                self.drag_confirmed_os_drag = false;
+                self.finish_drawer_drag();
+                if was_open || had_drag_move || was_outbound {
+                    // Refresh baseline AFTER drag completes (never on MouseButton::Down).
+                    self.drag_baseline_token = unbezel_platform::os_drag_pasteboard_token();
+                }
+            }
+        }
+    }
+
+    fn finish_drawer_drag(&mut self) {
+        if std::mem::take(&mut self.table_drawer_open) {
+            self.set_drawer_inside(false);
+            if let Some(edge) = self.config.table_drawer_edge {
+                let _ = self.notify_tx.send(HubNotification::TableDrawerRequested {
+                    active: false,
+                    edge,
+                });
+            }
+        }
+    }
+
+    fn handle_drag_drawer_move(&mut self, x_px: f32, y_px: f32, now_ms: u64, shift_pressed: bool) {
+        let Some(edge) = self.config.table_drawer_edge else {
+            return;
+        };
+        if self.config.circle_ids.is_empty()
+            || self.drawer_gesture.cancelled
+            || self.drawer_gesture.invoked
+        {
+            return;
+        }
+        if unbezel_platform::os_outbound_drag_active() {
+            // Unbezel itself initiated an outbound drag-out from the Coffee Table; never re-open
+            // or hold the drawer open while the user is dropping files onto Desktop/Finder.
+            if let Some(cur) = unbezel_platform::os_drag_pasteboard_token() {
+                self.drag_baseline_token = Some(cur);
+            }
+            return;
+        }
+        let scale = if cfg!(target_os = "macos") {
+            1.0
+        } else {
+            self.local_device.display.scale_factor.max(1.0)
+        };
+        // A key event reuses the last pointer sample. Probe immediately on that
+        // transition, but keep pasteboard IPC throttled when Shift stays down.
+        let shook = self.drawer_gesture.sample((x_px, y_px), scale, now_ms);
+        let summon = shook || DrawerGesture::shift_only(self.local_modifier_mask);
+        let (sx, sy) = *self.drag_start_px.get_or_insert((x_px, y_px));
+        if !self.drag_confirmed_os_drag && !shook && (x_px - sx).hypot(y_px - sy) < 18.0 * scale {
+            return;
+        }
+
+        let near_target = near_drawer(edge, self.local_device.display, x_px, y_px, true);
+        if !self.drag_confirmed_os_drag {
+            if let Some(base) = self.drag_baseline_token {
+                // On macOS, `NSPasteboardNameDrag` lets us detect real file drags anywhere on
+                // screen (zero false positives for window moves, text selection, or browser tabs).
+                let now = Instant::now();
+                if !shook
+                    && !shift_pressed
+                    && now.saturating_duration_since(self.drag_last_probe_at)
+                        < Duration::from_millis(50)
+                {
+                    return;
+                }
+                self.drag_last_probe_at = now;
+                let Some(cur) = unbezel_platform::os_drag_pasteboard_token() else {
+                    return;
+                };
+                if cur == base {
+                    return;
+                }
+                if unbezel_platform::os_drag_has_files() {
+                    self.drag_confirmed_os_drag = true;
+                } else {
+                    // Non-file OS drag (e.g. selected text or browser tab): advance baseline so we
+                    // do not re-check or open the Coffee Table for this drag session.
+                    self.drag_baseline_token = Some(cur);
+                    return;
+                }
+            } else {
+                // Without a pasteboard token require an explicit gesture or an edge approach.
+                let w = self.local_device.display.pixel_width.max(1) as f32;
+                let h = self.local_device.display.pixel_height.max(1) as f32;
+                let in_edge_zone = match edge {
+                    Edge::Top => y_px <= 115.0 && x_px >= w * 0.18 && x_px <= w * 0.82,
+                    Edge::Right => x_px >= w - 115.0 && y_px >= h * 0.15 && y_px <= h * 0.85,
+                    Edge::Left => x_px <= 115.0 && y_px >= h * 0.15 && y_px <= h * 0.85,
+                    Edge::Bottom => y_px >= h - 115.0 && x_px >= w * 0.18 && x_px <= w * 0.82,
+                };
+                if !in_edge_zone && !near_target && !summon {
+                    return;
+                }
+                self.drag_confirmed_os_drag = true;
+            }
+        }
+        if !self.table_drawer_open {
+            self.table_drawer_open = true;
+            let _ = self
+                .notify_tx
+                .send(HubNotification::TableDrawerRequested { active: true, edge });
+        }
+        if summon {
+            self.drawer_gesture.invoked = true;
+            let _ = self.notify_tx.send(HubNotification::TableDrawerAtPointer {
+                edge,
+                point: (x_px / scale, y_px / scale),
+            });
+        } else {
+            self.set_drawer_inside(near_target);
         }
     }
 
@@ -3415,9 +3789,7 @@ impl DeskHubRuntime {
         }
         let now = now_epoch_ms();
         for circle_id in &policy.circle_ids {
-            if !self.config.circle_ids.is_empty()
-                && !self.config.circle_ids.iter().any(|c| c == circle_id)
-            {
+            if !self.config.circle_ids.iter().any(|c| c == circle_id) {
                 continue;
             }
             let _ = self.enqueue_control(
@@ -3567,7 +3939,7 @@ impl DeskHubRuntime {
     }
 
     fn serve_table_take(&mut self, peer_id: &DeviceId, circle_id: &str, payload_id: PayloadId) {
-        if !self.effective_peer_policy(peer_id).shares_circle(circle_id) {
+        if !self.peer_shares_active_circle(peer_id, circle_id) {
             return;
         }
         let Some(peer) = self.peers.get(peer_id) else {
@@ -3665,6 +4037,7 @@ impl DeskHubRuntime {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_effect(&mut self, effect: EngineEffect) {
         match effect {
             EngineEffect::CaptureLocalInput { lock_cursor } => {
@@ -3717,6 +4090,17 @@ impl DeskHubRuntime {
                 }
             },
             EngineEffect::FocusChanged(state) => {
+                if state.is_remote() {
+                    self.set_drawer_inside(false);
+                    self.local_modifier_mask = 0;
+                }
+                if state.is_remote() && self.local_left_down {
+                    self.finish_drawer_drag();
+                    self.local_left_down = false;
+                    self.drag_start_px = None;
+                    self.drag_confirmed_os_drag = false;
+                    self.drawer_gesture = DrawerGesture::default();
+                }
                 self.flight.record_event(
                     self.now_ms(),
                     FlightEventKind::FocusChanged,
@@ -3917,7 +4301,7 @@ fn spawn_peer_readers(
     peer_id: DeviceId,
     conn_gen: u64,
     session: PeerSession,
-    inbox_dir: PathBuf,
+    inbox_dir: Arc<Mutex<PathBuf>>,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
 ) -> [JoinHandle<()>; 3] {
     let dg_session = session.clone();
@@ -3997,7 +4381,7 @@ fn spawn_peer_bulk_reader(
     peer_id: DeviceId,
     conn_gen: u64,
     session: PeerSession,
-    inbox_dir: PathBuf,
+    inbox_dir: Arc<Mutex<PathBuf>>,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -4011,7 +4395,9 @@ fn spawn_peer_bulk_reader(
             };
             match session.accept_bulk_stream_handle().await {
                 Ok(stream) => {
-                    let dir = inbox_dir.clone();
+                    let dir = inbox_dir
+                        .lock()
+                        .map_or_else(|e| e.into_inner().clone(), |g| g.clone());
                     let tx = wire_tx.clone();
                     let pid = peer_id.clone();
                     in_flight.spawn(async move {
@@ -4064,6 +4450,38 @@ mod tests {
 
     use super::*;
     use crate::split_platform_bundle;
+
+    #[test]
+    fn drawer_hover_is_narrower_than_the_file_drop_zone() {
+        let display = DisplaySpec::from_diagonal_inches(1440, 900, 14.0, 1.0);
+        assert!(near_drawer(Edge::Top, display, 720.0, 2.0, false));
+        assert!(!near_drawer(Edge::Top, display, 720.0, 55.0, false));
+        assert!(near_drawer(Edge::Top, display, 720.0, 55.0, true));
+        assert!(!near_drawer(Edge::Top, display, 600.0, 2.0, false));
+        assert!(!near_drawer(Edge::Left, display, -1.0, 450.0, false));
+        assert!(near_drawer(Edge::Right, display, 1438.0, 450.0, false));
+    }
+
+    #[test]
+    fn file_drag_can_approach_diagonally_before_reaching_the_handle() {
+        let display = DisplaySpec::from_diagonal_inches(1440, 900, 14.0, 1.0);
+        for (edge, x, y) in [
+            (Edge::Top, 440.0, 190.0),
+            (Edge::Top, 1000.0, 190.0),
+            (Edge::Bottom, 1000.0, 665.0),
+            (Edge::Left, 190.0, 230.0),
+            (Edge::Right, 1250.0, 670.0),
+        ] {
+            assert!(near_drawer(edge, display, x, y, true));
+            assert!(!near_drawer(edge, display, x, y, false));
+        }
+        assert!(!near_drawer(Edge::Top, display, 410.0, 10.0, true));
+        assert!(!near_drawer(Edge::Top, display, 720.0, 240.0, true));
+        assert!(!near_drawer(Edge::Right, display, 1430.0, 180.0, true));
+        let small = DisplaySpec::from_diagonal_inches(800, 600, 10.0, 1.0);
+        assert!(!near_drawer(Edge::Top, small, 120.0, 40.0, true));
+        assert!(!near_drawer(Edge::Top, small, 400.0, 190.0, true));
+    }
 
     fn make_device(id: &str, platform: Platform, w: u32, h: u32, diag_in: f32) -> DeviceInfo {
         DeviceInfo::new(

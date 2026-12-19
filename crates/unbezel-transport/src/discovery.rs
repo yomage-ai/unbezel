@@ -448,10 +448,11 @@ fn run_udp_beacon_listener(
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
 
+    // Anonymous UDP probe packet: never leaks local device ID/version when hidden on public Wi-Fi.
     let probe_bytes = serde_json::to_vec(&UdpBeaconPacket {
         v: 1,
         probe: true,
-        id: local_device_id.as_str().to_owned(),
+        id: String::new(),
         name: String::new(),
         platform: String::new(),
         fp: String::new(),
@@ -459,7 +460,7 @@ fn run_udp_beacon_listener(
         ip: String::new(),
         ips: Vec::new(),
         proto: PROTOCOL_VERSION,
-        app_ver: APP_VERSION.to_owned(),
+        app_ver: String::new(),
         owner: String::new(),
         space_fp: String::new(),
         mode: String::new(),
