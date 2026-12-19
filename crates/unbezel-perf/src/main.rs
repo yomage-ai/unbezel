@@ -7,6 +7,7 @@ use unbezel_perf::{
     m1_gates::run_m1_transport_gates,
     m2_m3_gates::run_m2_m3_gates,
     stability_gates::run_stability_and_platform_gates,
+    wave2_gates::run_wave2_gates,
 };
 
 #[global_allocator]
@@ -37,6 +38,7 @@ fn main() -> ExitCode {
     checks.extend(run_m1_transport_gates(&budget, allow_debug));
     checks.extend(run_m2_m3_gates(&budget, allow_debug));
     checks.extend(run_stability_and_platform_gates(&budget, allow_debug));
+    checks.extend(run_wave2_gates(&budget, allow_debug));
 
     let profile = if cfg!(debug_assertions) {
         "debug"

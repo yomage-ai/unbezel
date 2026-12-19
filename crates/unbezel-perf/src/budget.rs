@@ -66,6 +66,20 @@ pub struct M0Budget {
     pub max_capture_4k_resize_encode_ms: u64,
     pub target_clipboard_meta_poll_p99_us: u64,
     pub max_clipboard_meta_poll_p99_us: u64,
+
+    // Wave-2 performance & stability gates (synced with docs/perf-budget.md)
+    pub target_zero_rtt_reconnect_ms: u64,
+    pub max_zero_rtt_reconnect_ms: u64,
+    pub target_compressible_bulk_mib_s: u64,
+    pub min_compressible_bulk_mib_s: u64,
+    pub target_large_file_64mb_mib_s: u64,
+    pub min_large_file_64mb_mib_s: u64,
+    pub target_chaos_loss_reorder_anomalies: u64,
+    pub max_chaos_loss_reorder_anomalies: u64,
+    pub target_glare_reconnect_convergence_ms: u64,
+    pub max_glare_reconnect_convergence_ms: u64,
+    pub target_native_capture_ms: u64,
+    pub max_native_capture_ms: u64,
 }
 
 impl Default for M0Budget {
@@ -122,6 +136,19 @@ impl Default for M0Budget {
             max_capture_4k_resize_encode_ms: 60,
             target_clipboard_meta_poll_p99_us: 200,
             max_clipboard_meta_poll_p99_us: 1_000,
+
+            target_zero_rtt_reconnect_ms: 8,
+            max_zero_rtt_reconnect_ms: 20,
+            target_compressible_bulk_mib_s: 2_000,
+            min_compressible_bulk_mib_s: 1_200,
+            target_large_file_64mb_mib_s: 1_100,
+            min_large_file_64mb_mib_s: 950,
+            target_chaos_loss_reorder_anomalies: 0,
+            max_chaos_loss_reorder_anomalies: 0,
+            target_glare_reconnect_convergence_ms: 100,
+            max_glare_reconnect_convergence_ms: 500,
+            target_native_capture_ms: 50,
+            max_native_capture_ms: 120,
         }
     }
 }

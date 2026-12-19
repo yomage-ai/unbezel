@@ -1689,6 +1689,11 @@ impl EdgeCatcher for MacEdgeCatcher {
     }
 }
 
+/// Creates a standalone macOS screen capture backend without starting input hooks.
+pub fn create_local_screen_capture() -> Arc<dyn ScreenCapture> {
+    Arc::new(MacScreenCapture::new())
+}
+
 #[derive(Debug)]
 struct MacScreenCapture {
     seq: AtomicU64,

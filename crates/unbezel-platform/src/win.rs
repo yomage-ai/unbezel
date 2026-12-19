@@ -1130,6 +1130,11 @@ impl EdgeCatcher for WinEdgeCatcher {
     }
 }
 
+/// Creates a standalone Windows screen capture backend without starting input hooks.
+pub fn create_local_screen_capture() -> Arc<dyn ScreenCapture> {
+    Arc::new(WinScreenCapture)
+}
+
 #[derive(Debug)]
 struct WinScreenCapture;
 

@@ -147,6 +147,38 @@ pub fn create_local_clipboard() -> std::sync::Arc<dyn ClipboardBackend> {
     }
 }
 
+/// Creates a standalone local OS screen capture backend without starting input hooks.
+pub fn create_local_screen_capture() -> std::sync::Arc<dyn ScreenCapture> {
+    #[cfg(target_os = "windows")]
+    {
+        win::create_local_screen_capture()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac::create_local_screen_capture()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::sync::Arc::new(UnsupportedScreenCapture)
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[derive(Debug)]
+struct UnsupportedScreenCapture;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+impl ScreenCapture for UnsupportedScreenCapture {
+    fn capture_screen(
+        &self,
+        _req: &unbezel_proto::ScreenCaptureRequest,
+    ) -> Result<unbezel_proto::CapturedScreen, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "native local screen capture backend is not implemented on this OS".to_owned(),
+        ))
+    }
+}
+
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 #[derive(Debug)]
 struct UnsupportedClipboard;
