@@ -6,14 +6,13 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering, mpsc as std_mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use serde::{Deserialize, Serialize};
+use cpui::Waker;
+use serde::Serialize;
 use serde_json::{Value, json};
-use tao::event_loop::EventLoopProxy;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
@@ -86,20 +85,65 @@ pub(crate) struct TraySnapshot {
     pub(crate) minimize_to_tray: bool,
 }
 
-/// Custom event pushed into the `tao` UI event loop.
+/// Decoded-ready PNG frame delivered directly from the backend to CPUI without base64 overhead.
+#[derive(Debug, Clone)]
+pub(crate) struct ScreenshotFrame {
+    pub(crate) target: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) logical_width: u32,
+    pub(crate) logical_height: u32,
+    pub(crate) png_bytes: Vec<u8>,
+}
+
+/// Thread-safe event sink pushing backend updates to the CPUI event loop and waking it.
+#[derive(Debug, Clone)]
+pub(crate) struct UiEventSink {
+    tx: std_mpsc::Sender<UiPushEvent>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl UiEventSink {
+    pub(crate) fn new() -> (Self, std_mpsc::Receiver<UiPushEvent>) {
+        let (tx, rx) = std_mpsc::channel();
+        (
+            Self {
+                tx,
+                waker: Arc::new(Mutex::new(None)),
+            },
+            rx,
+        )
+    }
+
+    pub(crate) fn attach_waker(&self, waker: Waker) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = Some(waker);
+        }
+    }
+
+    pub(crate) fn send_event(&self, ev: UiPushEvent) -> Result<(), std_mpsc::SendError<UiPushEvent>> {
+        self.tx.send(ev)?;
+        if let Ok(guard) = self.waker.lock()
+            && let Some(ref waker) = *guard
+        {
+            waker.wake();
+        }
+        Ok(())
+    }
+}
+
+/// Custom event pushed from the Tokio backend into the CPUI app.
 #[derive(Debug, Clone)]
 pub(crate) enum UiPushEvent {
     Json(String),
+    Screenshot(ScreenshotFrame),
     TraySync(TraySnapshot),
-    TrayMenu(String),
-    TrayIconActivate,
     AttentionPendingInbound,
-    DragDropJson(String),
 }
 
-/// Commands posted from the `WebView` UI (`window.ipc.postMessage`) or native shell to the backend.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
+/// Commands posted from the CPUI interface or native tray to the Tokio backend.
+#[allow(dead_code)]
+#[derive(Debug)]
 pub(crate) enum UiCommand {
     Init,
     RefreshPermissions,
@@ -138,9 +182,7 @@ pub(crate) enum UiCommand {
     StopListen,
     ConnectPeer {
         target: String,
-        #[serde(default)]
         expected_fingerprint: Option<String>,
-        #[serde(default)]
         remember_trust: bool,
     },
     DisconnectPeer {
@@ -148,7 +190,6 @@ pub(crate) enum UiCommand {
     },
     ApprovePendingInbound {
         pending_id: String,
-        #[serde(default = "default_true")]
         remember: bool,
     },
     RejectPendingInbound {
@@ -188,7 +229,6 @@ pub(crate) enum UiCommand {
     CaptureScreen {
         target: String,
         max_width: Option<u32>,
-        #[serde(default)]
         request_id: u64,
     },
     RemoteClick {
@@ -212,20 +252,11 @@ pub(crate) enum UiCommand {
     PublishLocalClipboard,
     PasteRemoteClipboard,
     SendFiles {
-        #[serde(default)]
         target_device_id: Option<String>,
         edge: Option<String>,
         paths: Vec<String>,
     },
-    BeginFileDrag {
-        count: usize,
-    },
-    CancelFileDrag,
-    DropPinnedFiles {
-        paths: Vec<String>,
-    },
     PickAndSendFiles {
-        #[serde(default)]
         target_device_id: Option<String>,
         edge: Option<String>,
     },
@@ -241,10 +272,6 @@ pub(crate) enum UiCommand {
         id: u64,
     },
     NotifyMinimizedToTray,
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -369,7 +396,7 @@ enum InternalEvent {
 }
 
 struct BackendState {
-    proxy: EventLoopProxy<UiPushEvent>,
+    proxy: UiEventSink,
     config: AppConfig,
     local_device: DeviceInfo,
     identity: NodeIdentity,
@@ -401,7 +428,6 @@ struct BackendState {
     next_pending_id: u64,
     session_gen: u64,
     file_target_device_id: Option<String>,
-    drag_pin: Option<(String, String)>,
     active_focus: String,
     focus_reason: String,
     discovered: HashMap<String, PeerCardDto>,
@@ -413,9 +439,9 @@ struct BackendState {
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 }
 
-/// Spawns the dedicated Tokio backend thread and returns the command sender for the `WebView` IPC handler.
+/// Spawns the dedicated Tokio backend thread and returns the command sender for the CPUI frontend.
 pub(crate) fn spawn_backend(
-    proxy: EventLoopProxy<UiPushEvent>,
+    proxy: UiEventSink,
     launch_opts: LaunchOptions,
 ) -> mpsc::UnboundedSender<UiCommand> {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -434,7 +460,7 @@ pub(crate) fn spawn_backend(
 
 #[allow(clippy::too_many_lines)]
 async fn run_backend(
-    proxy: EventLoopProxy<UiPushEvent>,
+    proxy: UiEventSink,
     mut ui_rx: mpsc::UnboundedReceiver<UiCommand>,
     launch_opts: LaunchOptions,
 ) {
@@ -526,7 +552,6 @@ async fn run_backend(
         next_pending_id: 1,
         session_gen: 1,
         file_target_device_id: None,
-        drag_pin: None,
         active_focus: default_id.clone(),
         focus_reason: "Initial".to_owned(),
         discovered: HashMap::new(),
@@ -978,7 +1003,6 @@ impl BackendState {
         self.session_gen = self.session_gen.saturating_add(1);
         self.connecting_count = 0;
         self.reconnect_targets.clear();
-        self.drag_pin = None;
         for pending in self.pending_inbound.drain(..) {
             pending.session.close("session stopped");
         }
@@ -1791,33 +1815,6 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 .collect();
             let pinned = resolve_pinned_file_target(st, target_device_id.as_deref());
             send_files_to_pinned_peer(st, pinned, edge.as_deref(), path_bufs);
-        }
-        UiCommand::BeginFileDrag { count } => {
-            st.drag_pin = resolve_pinned_file_target(st, None);
-            let target_name = st.drag_pin.as_ref().map(|(id, _)| id.clone());
-            let msg = json!({
-                "state": "enter",
-                "count": count,
-                "target": target_name,
-            })
-            .to_string();
-            let _ = st.proxy.send_event(UiPushEvent::DragDropJson(msg));
-        }
-        UiCommand::CancelFileDrag => {
-            st.drag_pin = None;
-        }
-        UiCommand::DropPinnedFiles { paths } => {
-            let pinned = st.drag_pin.take();
-            let path_bufs: Vec<PathBuf> = paths
-                .into_iter()
-                .filter(|p| !p.trim().is_empty())
-                .map(PathBuf::from)
-                .collect();
-            if pinned.is_none() {
-                st.push_toast("warn", "未指定接收设备", "拖入文件时未连接有效设备，请先连接后再试。", Some("desk"));
-                return;
-            }
-            send_files_to_pinned_peer(st, pinned, None, path_bufs);
         }
         UiCommand::PickAndSendFiles {
             target_device_id,
@@ -3208,28 +3205,24 @@ async fn handle_capture_screen(
 
     match res {
         Ok(cap) => {
-            let b64 = BASE64.encode(&cap.bytes);
-            st.push_event(
-                "screenshot",
-                &json!({
-                    "target": target,
-                    "request_id": request_id,
-                    "width": cap.width,
-                    "height": cap.height,
-                    "logical_width": cap.logical_width,
-                    "logical_height": cap.logical_height,
-                    "scale_factor": cap.scale_factor,
-                    "bytes_len": cap.bytes.len(),
-                    "data_url": format!("data:{};base64,{b64}", cap.mime_type),
-                }),
-            );
+            let bytes_len = cap.bytes.len();
+            let width = cap.width;
+            let height = cap.height;
+            let _ = st.proxy.send_event(UiPushEvent::Screenshot(ScreenshotFrame {
+                target: target.to_owned(),
+                width,
+                height,
+                logical_width: cap.logical_width,
+                logical_height: cap.logical_height,
+                png_bytes: cap.bytes,
+            }));
             st.push_log(
                 "ok",
                 &format!(
                     "已抓取 {target} 画面：{}×{}px（{}）",
-                    cap.width,
-                    cap.height,
-                    format_bytes(cap.bytes.len() as u64)
+                    width,
+                    height,
+                    format_bytes(bytes_len as u64)
                 ),
             );
         }
