@@ -54,6 +54,20 @@ struct LogEntry: Identifiable, Equatable {
     let message: String
 }
 
+struct AppReleaseInfo: Equatable {
+    let version: String
+    let pubDate: String
+    let notes: String
+}
+
+enum AppUpdateState: Equatable {
+    case idle
+    case checking
+    case upToDate
+    case available(AppReleaseInfo)
+    case failed(String)
+}
+
 @MainActor
 final class UnbezelStore: ObservableObject {
     @Published var mode: ConnectionMode = .idle
@@ -87,13 +101,25 @@ final class UnbezelStore: ObservableObject {
     // Logs
     @Published var logs: [LogEntry] = []
 
+    // App Updates (check public GitHub Release manifest & guide to TestFlight)
+    @Published var updateState: AppUpdateState = .idle
+    @Published var showUpdateSheet: Bool = false
+
+    let currentAppVersion: String
+    let currentBuildNumber: String
+
     private let bridge = UnbezelCoreBridge.shared
     private let discovery = BonjourDiscovery()
     private let defaults = UserDefaults.standard
     private let lastTargetKey = "unbezel.ios.last_target"
     private let deviceIdKey = "unbezel.ios.device_id"
+    private let skippedUpdateVersionKey = "unbezel.ios.skipped_update_version"
+    private static let manifestURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest/download/latest.json")!
+    private static let releasePageURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest")!
+    private static let testFlightURL = URL(string: "itms-beta://")!
     private var inboxDirURL: URL
     private var isInitialized = false
+    private var hasAutoCheckedUpdate = false
 
     private static let timeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -102,6 +128,13 @@ final class UnbezelStore: ObservableObject {
     }()
 
     init() {
+        let info = Bundle.main.infoDictionary
+        self.currentAppVersion = (info?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression) ?? "0.0.0"
+        self.currentBuildNumber = (info?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "1"
+
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.inboxDirURL = docs.appendingPathComponent("UnbezelInbox", isDirectory: true)
@@ -126,6 +159,7 @@ final class UnbezelStore: ObservableObject {
         setupCallbacks()
         bootEngine()
         loadExistingInboxFiles()
+        scheduleInitialUpdateCheck()
     }
 
     var isBusyOrConnected: Bool {
@@ -344,6 +378,129 @@ final class UnbezelStore: ObservableObject {
 
     func exportLogsText() -> String {
         logs.map { "[\($0.timestamp)] [\($0.level.uppercased())] \($0.message)" }.joined(separator: "\n")
+    }
+
+    // MARK: - App Update Check & TestFlight Prompt
+
+    var availableRelease: AppReleaseInfo? {
+        if case .available(let release) = updateState {
+            return release
+        }
+        return nil
+    }
+
+    private func scheduleInitialUpdateCheck() {
+        guard !hasAutoCheckedUpdate else { return }
+        hasAutoCheckedUpdate = true
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            await self?.checkForUpdates(manual: false)
+        }
+    }
+
+    func checkForUpdates(manual: Bool) async {
+        if case .checking = updateState { return }
+        updateState = .checking
+
+        var request = URLRequest(url: Self.manifestURL)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 15
+        request.setValue("Unbezel-iOS-Updater", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw URLError(.badServerResponse)
+            }
+            guard (200...299).contains(http.statusCode) else {
+                throw NSError(
+                    domain: "UnbezelUpdater",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "服务器返回 HTTP \(http.statusCode)"]
+                )
+            }
+            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawVersion = obj["version"] as? String else {
+                throw NSError(
+                    domain: "UnbezelUpdater",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "更新清单格式无效"]
+                )
+            }
+
+            let latestVersion = Self.normalizeVersion(rawVersion)
+            let pubDate = (obj["pub_date"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let notes = (obj["notes"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+            if !latestVersion.isEmpty && Self.isNewerVersion(latestVersion, than: currentAppVersion) {
+                let release = AppReleaseInfo(version: latestVersion, pubDate: pubDate, notes: notes)
+                updateState = .available(release)
+                appendLog(level: "info", message: "发现新版本 v\(latestVersion)（当前 v\(currentAppVersion)）")
+
+                let skipped = defaults.string(forKey: skippedUpdateVersionKey).map(Self.normalizeVersion)
+                if manual || skipped != latestVersion {
+                    showUpdateSheet = true
+                }
+            } else {
+                updateState = .upToDate
+                if manual {
+                    appendLog(level: "info", message: "当前已是最新版本 v\(currentAppVersion)")
+                }
+            }
+        } catch {
+            let msg = error.localizedDescription.isEmpty ? "无法连接更新服务器" : error.localizedDescription
+            updateState = .failed(msg)
+            appendLog(level: "warn", message: "检查更新失败: \(msg)")
+        }
+    }
+
+    func skipUpdate(version: String) {
+        defaults.set(Self.normalizeVersion(version), forKey: skippedUpdateVersionKey)
+        showUpdateSheet = false
+    }
+
+    func openTestFlightForUpdate() {
+        UIApplication.shared.open(Self.testFlightURL, options: [:]) { success in
+            if !success {
+                UIApplication.shared.open(Self.releasePageURL, options: [:], completionHandler: nil)
+            }
+        }
+    }
+
+    func openGitHubReleases() {
+        UIApplication.shared.open(Self.releasePageURL, options: [:], completionHandler: nil)
+    }
+
+    private static func normalizeVersion(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            trimmed.removeFirst()
+        }
+        return trimmed
+    }
+
+    private static func isNewerVersion(_ latestRaw: String, than currentRaw: String) -> Bool {
+        func parse(_ raw: String) -> ([Int], String)? {
+            let clean = normalizeVersion(raw).split(separator: "+", maxSplits: 1).first.map(String.init) ?? ""
+            guard !clean.isEmpty else { return nil }
+            let dashParts = clean.split(separator: "-", maxSplits: 1)
+            let coreStr = String(dashParts[0])
+            let preStr = dashParts.count > 1 ? String(dashParts[1]) : ""
+            let nums = coreStr.split(separator: ".").compactMap { Int($0) }
+            guard !nums.isEmpty, nums.count == coreStr.split(separator: ".").count else { return nil }
+            return (nums, preStr)
+        }
+
+        guard let latest = parse(latestRaw), let current = parse(currentRaw) else { return false }
+        let count = max(latest.0.count, current.0.count)
+        for i in 0..<count {
+            let l = i < latest.0.count ? latest.0[i] : 0
+            let c = i < current.0.count ? current.0[i] : 0
+            if l != c { return l > c }
+        }
+        if latest.1.isEmpty && !current.1.isEmpty { return true }
+        if !latest.1.isEmpty && current.1.isEmpty { return false }
+        return latest.1 > current.1
     }
 
     // MARK: - Core JSON Event Handling

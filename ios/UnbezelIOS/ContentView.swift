@@ -66,6 +66,13 @@ struct ContentView: View {
             }
         }
         .tint(unbezelCobalt)
+        .sheet(isPresented: $store.showUpdateSheet) {
+            if let release = store.availableRelease {
+                UpdatePromptSheet(release: release)
+                    .environmentObject(store)
+                    .presentationDetents([.medium, .large])
+            }
+        }
     }
 
     @ViewBuilder
@@ -97,9 +104,19 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             } else {
-                Text("\(store.deviceFormFactor) · Pocket")
+                Text("\(store.deviceFormFactor) · v\(store.currentAppVersion)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+            }
+            if let release = store.availableRelease {
+                Button {
+                    store.showUpdateSheet = true
+                } label: {
+                    Text("发现新版本 v\(release.version)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(unbezelCobalt)
+                }
+                .buttonStyle(.plain)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -134,6 +151,7 @@ private struct ConnectTabView: View {
                 discoveredPeersCard
                 manualAndListenCard
                 capabilitiesCard
+                appVersionCard
             }
             .padding()
         }
@@ -371,6 +389,73 @@ private struct ConnectTabView: View {
         .padding()
         .background(Color(.systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var appVersionCard: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Unbezel v\(store.currentAppVersion)")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text(updateStatusLine)
+                    .font(.caption)
+                    .foregroundStyle(updateStatusColor)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            if let release = store.availableRelease {
+                Button("更新 v\(release.version)") {
+                    store.showUpdateSheet = true
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            } else {
+                Button {
+                    Task { await store.checkForUpdates(manual: true) }
+                } label: {
+                    if case .checking = store.updateState {
+                        Text("检查中...")
+                    } else {
+                        Text("检查更新")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.updateState == .checking)
+            }
+        }
+        .frame(minHeight: 36)
+        .padding()
+        .background(Color(.systemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var updateStatusLine: String {
+        switch store.updateState {
+        case .idle:
+            return "Build \(store.currentBuildNumber) · 通过 TestFlight 获取更新"
+        case .checking:
+            return "正在检查新版本..."
+        case .upToDate:
+            return "当前已是最新版本"
+        case .available(let release):
+            return "发现新版本 v\(release.version)，可前往 TestFlight 更新"
+        case .failed(let message):
+            return "检查失败：\(message)"
+        }
+    }
+
+    private var updateStatusColor: Color {
+        switch store.updateState {
+        case .upToDate:
+            return .green
+        case .available:
+            return unbezelCobalt
+        case .failed:
+            return .orange
+        case .idle, .checking:
+            return .secondary
+        }
     }
 
     private func iconForPlatform(_ platform: String) -> String {
@@ -752,6 +837,91 @@ private struct LogsTabView: View {
         case "warn": return .orange
         case "error": return .red
         default: return unbezelCobalt
+        }
+    }
+}
+
+// MARK: - iOS Update Prompt Sheet
+
+private struct UpdatePromptSheet: View {
+    @EnvironmentObject private var store: UnbezelStore
+    @Environment(\.dismiss) private var dismiss
+    let release: AppReleaseInfo
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 12) {
+                    Image(systemName: "arrow.down.app.fill")
+                        .font(.system(size: 32))
+                        .foregroundStyle(unbezelCobalt)
+                        .frame(width: 48, height: 48)
+                        .background(unbezelCobalt.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("发现新版本 v\(release.version)")
+                            .font(.headline)
+                        Text("当前版本 v\(store.currentAppVersion)（Build \(store.currentBuildNumber)）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("更新内容")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(release.notes.isEmpty ? "包含稳定性改进与功能更新。" : release.notes)
+                            .font(.subheadline)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+
+                Text("iOS 版本通过 Apple TestFlight 分发。点击下方按钮将打开 TestFlight，请在其中点击「更新」安装最新版本。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                VStack(spacing: 10) {
+                    Button {
+                        store.openTestFlightForUpdate()
+                    } label: {
+                        Label("前往 TestFlight 更新", systemImage: "arrow.up.forward.app.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+
+                    HStack(spacing: 12) {
+                        Button("跳过此版本") {
+                            store.skipUpdate(version: release.version)
+                        }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+
+                        Button("查看发布说明") {
+                            store.openGitHubReleases()
+                        }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.regular)
+                }
+            }
+            .padding()
+            .navigationTitle("应用更新")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("稍后") {
+                        dismiss()
+                    }
+                }
+            }
         }
     }
 }

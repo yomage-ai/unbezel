@@ -14,6 +14,7 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.webkit.MimeTypeMap
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -24,6 +25,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.textfield.TextInputEditText
 import java.io.File
@@ -68,6 +70,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var llReceivedFiles: LinearLayout
     private lateinit var tvLogsToggle: TextView
     private lateinit var tvLogs: TextView
+    private lateinit var tvAppVersion: TextView
+    private lateinit var tvUpdateStatus: TextView
+    private lateinit var btnUpdateAction: MaterialButton
 
     private var logsExpanded = false
     private var suppressSwitchCallbacks = false
@@ -78,8 +83,14 @@ class MainActivity : AppCompatActivity() {
     private var pendingPairAddr: String? = null
     private var pendingPairFp: String? = null
     private var pairDialog: AlertDialog? = null
+    private var updateDialog: AlertDialog? = null
+    private var updateDownloadProgressBar: LinearProgressIndicator? = null
+    private var updateDownloadProgressText: TextView? = null
+    private var pendingInstallApk: File? = null
+    private var autoUpdateCheckedThisProcess = false
 
     private val stateListener: () -> Unit = { render() }
+    private val updateListener: (AppUpdateState) -> Unit = { state -> renderUpdateState(state) }
     private val noticeListener: (UiNotice) -> Unit = { notice ->
         if (notice.seq > lastShownNoticeSeq) {
             lastShownNoticeSeq = notice.seq
@@ -89,6 +100,17 @@ class MainActivity : AppCompatActivity() {
 
     private val notifPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+
+    private val unknownSourcesLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            val pending = pendingInstallApk ?: return@registerForActivityResult
+            if (packageManager.canRequestPackageInstalls()) {
+                pendingInstallApk = null
+                launchApkInstaller(pending)
+            } else {
+                showFeedback("尚未授予「安装未知应用」权限，请开启后重试安装", true)
+            }
+        }
 
     private val filePickerLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -128,6 +150,13 @@ class MainActivity : AppCompatActivity() {
         llReceivedFiles = findViewById(R.id.llReceivedFiles)
         tvLogsToggle = findViewById(R.id.tvLogsToggle)
         tvLogs = findViewById(R.id.tvLogs)
+        tvAppVersion = findViewById(R.id.tvAppVersion)
+        tvUpdateStatus = findViewById(R.id.tvUpdateStatus)
+        btnUpdateAction = findViewById(R.id.btnUpdateAction)
+
+        tvAppVersion.text = "Unbezel v${AppUpdater.currentAppVersion(this)}"
+        btnUpdateAction.setOnClickListener { handleUpdateActionClick() }
+        AppUpdater.cleanupStaleApks(this)
 
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val savedTarget = prefs.getString(KEY_LAST_TARGET, "") ?: ""
@@ -238,6 +267,31 @@ class MainActivity : AppCompatActivity() {
             if (!pId.isNullOrEmpty() && !pAddr.isNullOrEmpty() && !pFp.isNullOrEmpty()) {
                 promptPairingAndConnect(pId, pPlatform ?: "桌面设备", pAddr, pFp)
             }
+        }
+
+        if (!autoUpdateCheckedThisProcess && AppUpdater.state is AppUpdateState.Idle) {
+            autoUpdateCheckedThisProcess = true
+            rootCoordinator.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    AppUpdater.checkForUpdates(this, manual = false) { result ->
+                        if (isFinishing || isDestroyed) return@checkForUpdates
+                        val release = when (result) {
+                            is AppUpdateState.Available -> result.release
+                            is AppUpdateState.ReadyToInstall -> result.release
+                            else -> null
+                        }
+                        if (release != null && !AppUpdater.isVersionSkipped(this, release.version)) {
+                            Snackbar.make(
+                                rootCoordinator,
+                                "发现新版本 v${release.version}",
+                                Snackbar.LENGTH_LONG
+                            ).setAction("查看更新") {
+                                showUpdateDialog(release)
+                            }.show()
+                        }
+                    }
+                }
+            }, 1500L)
         }
     }
 
@@ -421,6 +475,10 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         pairDialog?.dismiss()
         pairDialog = null
+        updateDialog?.dismiss()
+        updateDialog = null
+        updateDownloadProgressBar = null
+        updateDownloadProgressText = null
         super.onDestroy()
     }
 
@@ -428,12 +486,14 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         UnbezelState.addListener(stateListener)
         UnbezelState.addNoticeListener(noticeListener)
+        AppUpdater.addListener(updateListener)
         render()
     }
 
     override fun onStop() {
         UnbezelState.removeListener(stateListener)
         UnbezelState.removeNoticeListener(noticeListener)
+        AppUpdater.removeListener(updateListener)
         super.onStop()
     }
 
@@ -714,6 +774,268 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent.createChooser(viewIntent, "打开 ${item.name}"))
         } catch (t: Throwable) {
             showFeedback("无法打开文件：${t.message}", true)
+        }
+    }
+
+    private fun handleUpdateActionClick() {
+        when (val st = AppUpdater.state) {
+            is AppUpdateState.Checking -> return
+            is AppUpdateState.Available -> showUpdateDialog(st.release)
+            is AppUpdateState.Downloading -> showDownloadProgressDialog(st.release, st.downloadedBytes, st.totalBytes)
+            is AppUpdateState.ReadyToInstall -> requestInstallApk(st.apkFile)
+            is AppUpdateState.Failed -> {
+                if (st.release != null) {
+                    showUpdateDialog(st.release)
+                } else {
+                    triggerManualUpdateCheck()
+                }
+            }
+            is AppUpdateState.Idle,
+            is AppUpdateState.UpToDate -> triggerManualUpdateCheck()
+        }
+    }
+
+    private fun triggerManualUpdateCheck() {
+        AppUpdater.checkForUpdates(this, manual = true) { result ->
+            if (isFinishing || isDestroyed) return@checkForUpdates
+            when (result) {
+                is AppUpdateState.Available -> showUpdateDialog(result.release)
+                is AppUpdateState.ReadyToInstall -> showUpdateDialog(result.release)
+                is AppUpdateState.UpToDate -> showFeedback("当前已是最新版本 (v${result.currentVersion})", false)
+                is AppUpdateState.Failed -> showFeedback("检查更新失败：${result.message}", true)
+                else -> {}
+            }
+        }
+    }
+
+    private fun renderUpdateState(state: AppUpdateState) {
+        when (state) {
+            is AppUpdateState.Idle -> {
+                tvUpdateStatus.text = "应用内更新 · SHA-256 校验"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_muted))
+                btnUpdateAction.text = "检查更新"
+                btnUpdateAction.isEnabled = true
+            }
+            is AppUpdateState.Checking -> {
+                tvUpdateStatus.text = "正在检查新版本..."
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_muted))
+                btnUpdateAction.text = "检查中..."
+                btnUpdateAction.isEnabled = false
+            }
+            is AppUpdateState.UpToDate -> {
+                tvUpdateStatus.text = "已是最新版本"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_ok_text))
+                btnUpdateAction.text = "检查更新"
+                btnUpdateAction.isEnabled = true
+            }
+            is AppUpdateState.Available -> {
+                tvUpdateStatus.text = "发现新版本 v${state.release.version}"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_blue))
+                btnUpdateAction.text = "更新 v${state.release.version}"
+                btnUpdateAction.isEnabled = true
+            }
+            is AppUpdateState.Downloading -> {
+                val pct = if (state.totalBytes > 0L) {
+                    ((state.downloadedBytes * 100L) / state.totalBytes).coerceIn(0L, 100L).toInt()
+                } else {
+                    -1
+                }
+                val summary = if (pct >= 0) {
+                    "正在下载 v${state.release.version}（$pct%）"
+                } else {
+                    "正在下载 v${state.release.version}（${formatBytes(state.downloadedBytes)}）"
+                }
+                tvUpdateStatus.text = summary
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_blue))
+                btnUpdateAction.text = if (pct >= 0) "下载 $pct%" else "下载中"
+                btnUpdateAction.isEnabled = true
+
+                updateDownloadProgressBar?.let { bar ->
+                    if (pct >= 0) {
+                        bar.isIndeterminate = false
+                        bar.setProgressCompat(pct, true)
+                    } else {
+                        bar.isIndeterminate = true
+                    }
+                }
+                updateDownloadProgressText?.text = if (state.totalBytes > 0L) {
+                    "${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)}（$pct%）"
+                } else {
+                    "已下载 ${formatBytes(state.downloadedBytes)}..."
+                }
+            }
+            is AppUpdateState.ReadyToInstall -> {
+                tvUpdateStatus.text = "v${state.release.version} 已就绪（校验通过）"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_ok_text))
+                btnUpdateAction.text = "立即安装"
+                btnUpdateAction.isEnabled = true
+            }
+            is AppUpdateState.Failed -> {
+                tvUpdateStatus.text = state.message
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_err))
+                btnUpdateAction.text = if (state.release != null) "重试更新" else "重试"
+                btnUpdateAction.isEnabled = true
+                if (updateDownloadProgressBar != null) {
+                    updateDialog?.dismiss()
+                    updateDialog = null
+                    updateDownloadProgressBar = null
+                    updateDownloadProgressText = null
+                    showFeedback("下载更新失败：${state.message}", true)
+                }
+            }
+        }
+    }
+
+    private fun showUpdateDialog(release: AndroidReleaseInfo) {
+        if (isFinishing || isDestroyed) return
+        updateDialog?.dismiss()
+        updateDownloadProgressBar = null
+        updateDownloadProgressText = null
+
+        val currentState = AppUpdater.state
+        val readyApk = (currentState as? AppUpdateState.ReadyToInstall)
+            ?.takeIf { it.release.version == release.version && it.apkFile.isFile }
+            ?.apkFile
+
+        val currentVer = AppUpdater.currentAppVersion(this)
+        val sizeLine = if (release.size > 0L) "安装包大小：${formatBytes(release.size)}（下载后自动校验 SHA-256）" else "下载后将自动校验 SHA-256"
+        val notesText = release.notes.ifBlank { "包含稳定性改进与功能更新。" }
+        val message = "当前版本：v$currentVer → 最新版本：v${release.version}\n$sizeLine\n\n更新内容：\n$notesText"
+
+        val dp = resources.displayMetrics.density
+        val contentScroll = ScrollView(this).apply {
+            val tv = TextView(context).apply {
+                text = message
+                textSize = 13.5f
+                setTextColor(ContextCompat.getColor(context, R.color.unbezel_ink))
+                setPadding((22 * dp).toInt(), (12 * dp).toInt(), (22 * dp).toInt(), (4 * dp).toInt())
+                setLineSpacing(4 * dp, 1f)
+            }
+            addView(tv)
+        }
+
+        val builder = MaterialAlertDialogBuilder(this)
+            .setTitle("发现新版本 v${release.version}")
+            .setView(contentScroll)
+            .setNegativeButton("稍后", null)
+            .setNeutralButton("跳过此版本") { _, _ ->
+                AppUpdater.skipVersion(this, release.version)
+                showFeedback("已跳过 v${release.version}，可随时点击底部手动检查", false)
+            }
+
+        if (readyApk != null) {
+            builder.setPositiveButton("立即安装") { _, _ ->
+                requestInstallApk(readyApk)
+            }
+        } else {
+            builder.setPositiveButton("下载并安装") { _, _ ->
+                startUpdateDownload(release)
+            }
+        }
+        updateDialog = builder.show()
+    }
+
+    private fun startUpdateDownload(release: AndroidReleaseInfo) {
+        showDownloadProgressDialog(release, 0L, release.size)
+        AppUpdater.startDownload(this, release) { apkFile ->
+            if (isFinishing || isDestroyed) return@startDownload
+            updateDialog?.dismiss()
+            updateDialog = null
+            updateDownloadProgressBar = null
+            updateDownloadProgressText = null
+            requestInstallApk(apkFile)
+        }
+    }
+
+    private fun showDownloadProgressDialog(
+        release: AndroidReleaseInfo,
+        downloadedBytes: Long,
+        totalBytes: Long
+    ) {
+        if (isFinishing || isDestroyed) return
+        updateDialog?.dismiss()
+
+        val dp = resources.displayMetrics.density
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((22 * dp).toInt(), (16 * dp).toInt(), (22 * dp).toInt(), (8 * dp).toInt())
+        }
+        val progressBar = LinearProgressIndicator(this).apply {
+            max = 100
+            isIndeterminate = totalBytes <= 0L
+            if (totalBytes > 0L) {
+                val pct = ((downloadedBytes * 100L) / totalBytes).coerceIn(0L, 100L).toInt()
+                setProgressCompat(pct, false)
+            }
+        }
+        val statusText = TextView(this).apply {
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(context, R.color.unbezel_muted))
+            setPadding(0, (10 * dp).toInt(), 0, 0)
+            text = if (totalBytes > 0L) {
+                val pct = ((downloadedBytes * 100L) / totalBytes).coerceIn(0L, 100L).toInt()
+                "${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)}（$pct%）"
+            } else {
+                "正在连接下载服务器..."
+            }
+        }
+        container.addView(progressBar)
+        container.addView(statusText)
+
+        updateDownloadProgressBar = progressBar
+        updateDownloadProgressText = statusText
+
+        updateDialog = MaterialAlertDialogBuilder(this)
+            .setTitle("正在下载 v${release.version}")
+            .setView(container)
+            .setCancelable(true)
+            .setNegativeButton("取消下载") { _, _ ->
+                AppUpdater.cancelDownload()
+                updateDownloadProgressBar = null
+                updateDownloadProgressText = null
+            }
+            .setPositiveButton("后台下载") { _, _ ->
+                updateDownloadProgressBar = null
+                updateDownloadProgressText = null
+            }
+            .setOnDismissListener {
+                updateDownloadProgressBar = null
+                updateDownloadProgressText = null
+            }
+            .show()
+    }
+
+    private fun requestInstallApk(apkFile: File) {
+        if (!apkFile.isFile) {
+            showFeedback("安装包已被清理，请重新下载", true)
+            return
+        }
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = apkFile
+            updateDialog?.dismiss()
+            updateDialog = MaterialAlertDialogBuilder(this)
+                .setTitle("需要开启应用安装权限")
+                .setMessage("请在系统设置中允许 Unbezel「安装未知应用」，返回后将自动启动安装程序。")
+                .setNegativeButton("取消") { _, _ -> pendingInstallApk = null }
+                .setPositiveButton("前往开启") { _, _ ->
+                    val permIntent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                    unknownSourcesLauncher.launch(permIntent)
+                }
+                .show()
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            val installIntent = AppUpdater.buildInstallIntent(this, apkFile)
+            startActivity(installIntent)
+        } catch (t: Throwable) {
+            showFeedback("无法拉起系统安装程序：${t.message}", true)
         }
     }
 
