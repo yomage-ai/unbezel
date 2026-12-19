@@ -58,6 +58,8 @@ def main() -> None:
         lower_name = filename.lower()
         if lower_name.endswith(".dmg"):
             archive = "dmg"
+        elif lower_name.endswith(".exe"):
+            archive = "exe"
         elif lower_name.endswith(".zip"):
             archive = "zip"
         elif lower_name.endswith(".apk"):

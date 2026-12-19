@@ -61,9 +61,10 @@ jobs:
               echo "Imported Developer ID signing identity: ${IDENTITY}"
             fi
           fi
-      - name: Build & Package Notarized macOS DMG
+      - name: Build & Package Notarized macOS DMG + Legacy Tarball
         env:
           UNBEZEL_DMG: "1"
+          UNBEZEL_ARCHIVE: "1"
           APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
@@ -72,11 +73,13 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           chmod +x scripts/package-mac-app.sh
-          ./scripts/package-mac-app.sh --target "${{ matrix.target }}" --dmg
+          ./scripts/package-mac-app.sh --target "${{ matrix.target }}" --dmg --archive
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform_key }}
-          path: dist/Unbezel-*-darwin-*.dmg
+          path: |
+            dist/Unbezel-*-darwin-*.dmg
+            dist/Unbezel-*-darwin-*.tar.gz
 
   build-windows:
     runs-on: windows-latest
@@ -86,19 +89,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build Windows Desktop & CLI
         run: cargo build --release -p unbezel-app -p unbezel-cli
-      - name: Package Windows Zip
+      - name: Build Windows Per-User Installer (Inno Setup) + Legacy Zip
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          New-Item -ItemType Directory -Force -Path dist/win-stage | Out-Null
-          Copy-Item target/release/unbezel-app.exe dist/win-stage/unbezel-app.exe
-          Copy-Item target/release/unbezel-cli.exe dist/win-stage/unbezel-cli.exe
-          $zip = "dist/Unbezel-$version-windows-x86_64.zip"
-          Compress-Archive -Path dist/win-stage/* -DestinationPath $zip -Force
+          $stage = Join-Path (Get-Location) "dist\win-stage"
+          $outDir = Join-Path (Get-Location) "dist"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\release\unbezel-app.exe "$stage\unbezel-app.exe"
+          Copy-Item target\release\unbezel-cli.exe "$stage\unbezel-cli.exe"
+          $zip = Join-Path $outDir "Unbezel-$version-windows-x86_64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $iscc) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$version" "/DStageDir=$stage" "/DOutputDir=$outDir" scripts\windows\unbezel.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem "$outDir\Unbezel-*-windows-x86_64*"
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-x86_64
-          path: dist/Unbezel-*-windows-x86_64.zip
+          path: |
+            dist/Unbezel-*-windows-x86_64-setup.exe
+            dist/Unbezel-*-windows-x86_64.zip
 
   build-android:
     runs-on: ubuntu-latest
@@ -157,11 +171,13 @@ jobs:
           (cd release-artifacts && sha256sum Unbezel-* > SHA256SUMS.txt)
           cat release-artifacts/SHA256SUMS.txt
 
+          # Keep latest.json pointing to .tar.gz / .zip during the transition so v0.2.0~v0.2.3
+          # clients can seamlessly auto-update to v0.2.4 (which adds native .dmg & setup.exe support).
           ARGS=()
-          for f in release-artifacts/Unbezel-*-darwin-aarch64.dmg; do
+          for f in release-artifacts/Unbezel-*-darwin-aarch64.tar.gz; do
             [[ -f "$f" ]] && ARGS+=(--artifact "darwin-aarch64=$f")
           done
-          for f in release-artifacts/Unbezel-*-darwin-x86_64.dmg; do
+          for f in release-artifacts/Unbezel-*-darwin-x86_64.tar.gz; do
             [[ -f "$f" ]] && ARGS+=(--artifact "darwin-x86_64=$f")
           done
           for f in release-artifacts/Unbezel-*-windows-x86_64.zip; do
@@ -173,7 +189,7 @@ jobs:
           python3 scripts/generate-update-manifest.py \
             --version "${VERSION}" \
             --base-url "${BASE_URL}" \
-            --notes "Unbezel v${VERSION} 正式版，支持 macOS (.dmg 公证安装包) / Windows / Android 跨平台发布与空间设备一键更新。" \
+            --notes "Unbezel v${VERSION} 正式版，新增 Windows 安装程序（setup.exe）、合并 SHA256SUMS.txt 并支持 macOS .dmg / Windows setup.exe 原生自动更新。" \
             "${ARGS[@]}" \
             --out release-artifacts/latest.json
           cat release-artifacts/latest.json

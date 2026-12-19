@@ -102,6 +102,11 @@ pub(crate) enum InstallTarget {
         exe_path: PathBuf,
         cli_path: Option<PathBuf>,
     },
+    /// Windows Inno Setup per-user installer executed silently to upgrade in place.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    WindowsSetup {
+        install_dir: Option<PathBuf>,
+    },
 }
 
 /// Verified, extracted payload ready to be swapped in by the detached applier helper.
@@ -399,6 +404,7 @@ where
         ArchiveKind::TarGz => "tar.gz",
         ArchiveKind::Zip => "zip",
         ArchiveKind::Dmg => "dmg",
+        ArchiveKind::WindowsSetup => "exe",
     };
     let archive_path = version_dir.join(format!("unbezel-{}.{archive_ext}", release.version));
 
@@ -456,6 +462,19 @@ where
         )?;
     }
 
+    if archive_kind == ArchiveKind::WindowsSetup {
+        let install_dir = match &target {
+            InstallTarget::StandaloneBinary { exe_path, .. } => exe_path.parent().map(Path::to_path_buf),
+            InstallTarget::WindowsSetup { install_dir } => install_dir.clone(),
+            InstallTarget::MacAppBundle { .. } => None,
+        };
+        return Ok(StagedPayload {
+            target: InstallTarget::WindowsSetup { install_dir },
+            staged_primary: archive_path,
+            staged_cli: None,
+        });
+    }
+
     let extract_dir = version_dir.join("extracted");
     fs::create_dir_all(&extract_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
 
@@ -465,6 +484,7 @@ where
         ArchiveKind::TarGz => extract_tar_gz(&archive_for_extract, &extract_for_blocking),
         ArchiveKind::Zip => extract_zip(&archive_for_extract, &extract_for_blocking),
         ArchiveKind::Dmg => extract_dmg(&archive_for_extract, &extract_for_blocking),
+        ArchiveKind::WindowsSetup => Ok(()),
     })
     .await
     .map_err(|e| format!("解压任务异常退出: {e}"))??;
@@ -548,11 +568,15 @@ enum ArchiveKind {
     TarGz,
     Zip,
     Dmg,
+    WindowsSetup,
 }
 
 fn infer_archive_kind(artifact: &PlatformArtifact) -> ArchiveKind {
     if let Some(ref explicit) = artifact.archive {
         let lower = explicit.trim().to_ascii_lowercase();
+        if lower == "exe" || lower == "setup.exe" {
+            return ArchiveKind::WindowsSetup;
+        }
         if lower == "dmg" {
             return ArchiveKind::Dmg;
         }
@@ -564,6 +588,9 @@ fn infer_archive_kind(artifact: &PlatformArtifact) -> ArchiveKind {
         }
     }
     if let Some(ext) = Path::new(&artifact.url).extension().and_then(|s| s.to_str()) {
+        if ext.eq_ignore_ascii_case("exe") {
+            return ArchiveKind::WindowsSetup;
+        }
         if ext.eq_ignore_ascii_case("dmg") {
             return ArchiveKind::Dmg;
         }
@@ -823,6 +850,9 @@ fn prepare_staged_payload(
                 staged_cli,
             })
         }
+        InstallTarget::WindowsSetup { .. } => {
+            Err("Windows 安装程序无需解压暂存目录".to_owned())
+        }
     }
 }
 
@@ -989,6 +1019,9 @@ pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
             };
             ("binary", exe_path.as_os_str().to_os_string(), c_src, c_dst)
         }
+        InstallTarget::WindowsSetup { .. } => {
+            return Err("macOS 不支持执行 Windows .exe 安装程序".to_owned());
+        }
     };
 
     let mut cmd = Command::new("/bin/sh");
@@ -1015,6 +1048,28 @@ pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
 /// with `--apply-update` so the running app can exit cleanly while the swap proceeds.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
+    if let InstallTarget::WindowsSetup { ref install_dir } = staged.target {
+        let mut cmd = Command::new(&staged.staged_primary);
+        cmd.args([
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/SP-",
+            "/CLOSEAPPLICATIONS",
+        ]);
+        if let Some(dir) = install_dir {
+            let mut arg = std::ffi::OsString::from("/DIR=");
+            arg.push(dir.as_os_str());
+            cmd.arg(arg);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()
+            .map_err(|e| format!("启动 Windows 安装程序失败: {e}"))?;
+        return Ok(());
+    }
+
     use std::time::{SystemTime, UNIX_EPOCH};
     let current_exe =
         std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
@@ -1072,6 +1127,7 @@ pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
                 cmd.arg("--cli-src").arg(cli_src).arg("--cli-dst").arg(cli_dst);
             }
         }
+        InstallTarget::WindowsSetup { .. } => unreachable!("handled above"),
     }
 
     cmd.stdin(Stdio::null())
