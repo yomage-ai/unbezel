@@ -17,7 +17,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -92,6 +92,7 @@ const EDGE_STRIP_PX: i32 = 4;
 struct HookRuntimeGlobals {
     dispatcher: HookDispatcher,
     clipboard: Arc<WinClipboardBackend>,
+    clipboard_notify_tx: mpsc::SyncSender<()>,
     origin: Instant,
     locked: AtomicBool,
     shutdown: AtomicBool,
@@ -175,12 +176,14 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
     let dispatcher = HookDispatcher::new(tx, tracker);
 
     let clipboard = Arc::new(WinClipboardBackend::new());
+    let (clipboard_notify_tx, clipboard_notify_rx) = mpsc::sync_channel::<()>(1);
 
     // Pin hardware cursor anchor inside the primary monitor center `(prim_w/2, prim_h/2)` so it is
     // always on a real monitor even in asymmetric/L-shaped multi-monitor topologies.
     let globals = Arc::new(HookRuntimeGlobals {
         dispatcher,
         clipboard: Arc::clone(&clipboard),
+        clipboard_notify_tx,
         origin: Instant::now(),
         locked: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
@@ -216,6 +219,14 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
         .recv()
         .map_err(|_| PlatformError::Os("win hook thread exited before ready".to_owned()))?
         .map_err(PlatformError::Os)?;
+
+    // Background worker that inspects Win32 clipboard metadata off the low-level hook pump thread
+    // whenever `WM_CLIPBOARDUPDATE` fires, preventing any cross-process clipboard IPC stall.
+    let cb_globals = Arc::clone(&globals);
+    std::thread::Builder::new()
+        .name("unbezel-win-cb".to_owned())
+        .spawn(move || run_clipboard_notify_worker(&cb_globals, &clipboard_notify_rx))
+        .ok();
 
     // Background poller for foreground app name & fullscreen state (lightweight, every 200ms).
     let fg_globals = Arc::clone(&globals);
@@ -484,13 +495,10 @@ unsafe extern "system" fn edge_catcher_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
-        if let Some(g) = HOOK_GLOBALS.get()
-            && let Ok(Some(meta)) = g.clipboard.read_local_meta()
-        {
-            g.dispatcher.dispatch(PlatformEvent::ClipboardChanged {
-                mime_types: meta.mime_types,
-                total_bytes: meta.total_bytes,
-            });
+        // Strictly non-blocking wake on the low-level hook pump thread; clipboard metadata
+        // inspection runs on `unbezel-win-cb` so delayed-render IPC can never stall hooks.
+        if let Some(g) = HOOK_GLOBALS.get() {
+            let _ = g.clipboard_notify_tx.try_send(());
         }
         return 0;
     }
@@ -532,6 +540,33 @@ unsafe extern "system" fn edge_catcher_wnd_proc(
     }
     // SAFETY: Standard Win32 default window procedure.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn run_clipboard_notify_worker(
+    globals: &Arc<HookRuntimeGlobals>,
+    notify_rx: &mpsc::Receiver<()>,
+) {
+    let mut last_emitted_seq: Option<u64> = None;
+    while !globals.shutdown.load(Ordering::Acquire) {
+        match notify_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(()) => {
+                if globals.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(Some(meta)) = globals.clipboard.read_local_meta()
+                    && last_emitted_seq != Some(meta.sequence)
+                {
+                    last_emitted_seq = Some(meta.sequence);
+                    globals.dispatcher.dispatch(PlatformEvent::ClipboardChanged {
+                        mime_types: meta.mime_types,
+                        total_bytes: meta.total_bytes,
+                    });
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
 }
 
 fn poll_foreground_app(globals: &Arc<HookRuntimeGlobals>, screen_w: i32, screen_h: i32) {
@@ -586,6 +621,7 @@ struct WinInputCapture {
 impl Drop for WinInputCapture {
     fn drop(&mut self) {
         self.globals.shutdown.store(true, Ordering::Release);
+        let _ = self.globals.clipboard_notify_tx.try_send(());
         // SAFETY: Signals the dedicated Win32 message-pump thread to unhook and exit cleanly.
         unsafe {
             PostThreadMessageW(self.pump_thread_id, WM_QUIT, 0, 0);
@@ -908,11 +944,17 @@ pub fn create_local_clipboard() -> Arc<dyn ClipboardBackend> {
     Arc::new(WinClipboardBackend::new())
 }
 
+#[derive(Debug, Default)]
+struct WinClipboardCache {
+    last_written_seq: Option<u64>,
+    last_seen_seq: Option<u64>,
+    last_meta: Option<LocalClipboardMeta>,
+}
+
 #[derive(Debug)]
 struct WinClipboardBackend {
     png_format: u32,
-    last_seen_seq: AtomicU64,
-    clipboard_lock: Mutex<()>,
+    state: Mutex<WinClipboardCache>,
     pending_remote_offer: Mutex<Option<PayloadOffer>>,
 }
 
@@ -923,8 +965,7 @@ impl WinClipboardBackend {
         let png_format = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
         Self {
             png_format,
-            last_seen_seq: AtomicU64::new(u64::MAX),
-            clipboard_lock: Mutex::new(()),
+            state: Mutex::new(WinClipboardCache::default()),
             pending_remote_offer: Mutex::new(None),
         }
     }
@@ -932,20 +973,26 @@ impl WinClipboardBackend {
 
 impl ClipboardBackend for WinClipboardBackend {
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
-        let _lock = self
-            .clipboard_lock
+        let mut cache = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: Read-only Win32 clipboard sequence & format availability inspection.
         unsafe {
             let seq = u64::from(GetClipboardSequenceNumber());
-            if seq == self.last_seen_seq.load(Ordering::Acquire) {
+            if cache.last_written_seq == Some(seq) {
+                cache.last_seen_seq = Some(seq);
+                cache.last_meta = None;
                 return Ok(None);
+            }
+            if cache.last_seen_seq == Some(seq) {
+                return Ok(cache.last_meta.clone());
             }
             let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
             let has_png = self.png_format != 0 && IsClipboardFormatAvailable(self.png_format) != 0;
             if !has_text && !has_png {
-                self.last_seen_seq.store(seq, Ordering::Release);
+                cache.last_seen_seq = Some(seq);
+                cache.last_meta = None;
                 return Ok(None);
             }
             if OpenClipboard(ptr::null_mut()) == 0 {
@@ -968,22 +1015,24 @@ impl ClipboardBackend for WinClipboardBackend {
                 }
             }
             CloseClipboard();
-            self.last_seen_seq.store(seq, Ordering::Release);
-            if mimes.is_empty() {
-                Ok(None)
+            let meta = if mimes.is_empty() {
+                None
             } else {
-                Ok(Some(LocalClipboardMeta {
+                Some(LocalClipboardMeta {
                     sequence: seq,
                     mime_types: mimes,
                     total_bytes,
-                }))
-            }
+                })
+            };
+            cache.last_seen_seq = Some(seq);
+            cache.last_meta.clone_from(&meta);
+            Ok(meta)
         }
     }
 
     fn read_local_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError> {
         let _lock = self
-            .clipboard_lock
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: Opens Win32 clipboard, locks global handle, copies out owned bytes, and closes.
@@ -1029,8 +1078,8 @@ impl ClipboardBackend for WinClipboardBackend {
             )));
         };
 
-        let _lock = self
-            .clipboard_lock
+        let mut cache = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: Allocates moveable Win32 global memory, writes payload, transfers ownership to clipboard.
@@ -1053,8 +1102,10 @@ impl ClipboardBackend for WinClipboardBackend {
             GlobalUnlock(hmem);
             let set_ok = !SetClipboardData(fmt, hmem).is_null();
             CloseClipboard();
-            self.last_seen_seq
-                .store(u64::from(GetClipboardSequenceNumber()), Ordering::Release);
+            let new_seq = u64::from(GetClipboardSequenceNumber());
+            cache.last_written_seq = Some(new_seq);
+            cache.last_seen_seq = Some(new_seq);
+            cache.last_meta = None;
             if !set_ok {
                 return Err(PlatformError::Clipboard("SetClipboardData failed".to_owned()));
             }
