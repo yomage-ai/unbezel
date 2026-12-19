@@ -15,6 +15,7 @@ pub mod framing;
 pub mod identity;
 pub mod quic;
 pub mod reconnect;
+pub mod space;
 
 pub use bulk::{
     BulkPayloadKind, IncomingBulkStream, ReceivedBulkPayload, STREAM_TAG_STRIPED_BULK,
@@ -34,3 +35,7 @@ pub use identity::{
 };
 pub use quic::{PeerSession, QuicConfig, QuicNode, UNBEZEL_ALPN, UNBEZEL_BULK_ALPN};
 pub use reconnect::{LinkEvent, ManagedPeerLink, ReconnectPolicy};
+pub use space::{
+    CircleInvite, CircleMembership, DiscoveryProfile, SpaceIdentity, SpaceInvite,
+    default_circle_name, default_owner_label, default_space_path,
+};

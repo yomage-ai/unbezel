@@ -9,12 +9,14 @@
 #![forbid(unsafe_code)]
 
 pub mod agent;
+pub mod circle;
 pub mod device;
 pub mod focus;
 pub mod input;
 pub mod ops;
 pub mod payload;
 pub mod stream;
+pub mod update;
 
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -22,6 +24,10 @@ use thiserror::Error;
 pub use agent::{
     AgentAction, AgentActionResponse, AgentKeyboardAction, AgentPointerAction,
     AgentStateSnapshot, CapturedScreen, ImageFormat, ScreenCaptureRequest, ScreenRegion,
+};
+pub use circle::{
+    CirclePreset, ClipboardIsolation, ControlLeaseInfo, DEFAULT_CIRCLE_ID, DeviceMode,
+    PeerAccessPolicy, PeerRelation, SharedTableItem, SharedTableKind,
 };
 pub use device::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
 pub use focus::{Edge, FocusReason, FocusState};
@@ -38,9 +44,17 @@ pub use ops::{
 };
 pub use payload::{FileEntry, PayloadId, PayloadKind, PayloadOffer, ShelfItem};
 pub use stream::{ChannelClass, StreamKind, StreamRoute};
+pub use update::{DeviceUpdateStatus, UpdateStage, UpdateTriggerRequest};
 
-/// Wire protocol version negotiated during `Hello`.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Wire protocol version negotiated during `Hello` and advertised on LAN discovery.
+///
+/// - v1: Initial single-space KVM / clipboard / spatial shelf protocol.
+/// - v2: Personal space + shared circles, per-peer clipboard isolation, shared-device control
+///   leases, and multi-copy Shared Coffee Table (共享茶几).
+pub const PROTOCOL_VERSION: u16 = 2;
+
+/// Semantic application version shared across desktop, CLI, and protocol diagnostics.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Wire encoding/decoding errors.
 #[derive(Debug, Error)]
@@ -137,5 +151,100 @@ mod tests {
         assert!(is_modifier_in_mask(KeyCode::MetaLeft, mask));
         assert!(!is_modifier_in_mask(KeyCode::ControlLeft, mask));
         assert!(!is_modifier_in_mask(KeyCode::KeyA, mask));
+    }
+
+    #[test]
+    fn roundtrip_circle_lease_and_shared_table_messages() {
+        let personal = PeerAccessPolicy::for_relation(PeerRelation::Personal);
+        assert!(personal.allows_clipboard_auto_sync());
+        assert!(personal.input_control);
+
+        let shared = PeerAccessPolicy::for_relation(PeerRelation::SharedDevice);
+        assert!(!shared.allows_clipboard_auto_sync());
+        assert!(!shared.allows_clipboard_fetch());
+        assert!(shared.input_control);
+        assert!(shared.shared_table);
+
+        let member = PeerAccessPolicy::for_relation(PeerRelation::CircleMember);
+        assert!(!member.allows_clipboard_auto_sync());
+        assert!(!member.allows_clipboard_fetch());
+        assert!(!member.input_control);
+        assert!(member.shared_table);
+
+        let item = SharedTableItem {
+            id: PayloadId(77),
+            circle_id: "CR-1122-3344".to_owned(),
+            source: DeviceId::new("mac-dev"),
+            source_fingerprint: "AA11-BB22-CC33".to_owned(),
+            owner_label: "我".to_owned(),
+            note: Some("周末照片".to_owned()),
+            kind: SharedTableKind::Files {
+                entries: vec![FileEntry {
+                    relative_path: "photos/img1.jpg".to_owned(),
+                    size_bytes: 12345,
+                    is_dir: false,
+                }],
+            },
+            total_bytes: 12345,
+            created_at_ms: 1000,
+            expires_at_ms: Some(2000),
+        };
+        assert!(!item.is_expired(1500));
+        assert!(item.is_expired(2000));
+
+        let msgs = [
+            ControlMessage::ControlBusy {
+                holder: DeviceId::new("mac-dev"),
+                holder_label: "我".to_owned(),
+            },
+            ControlMessage::ControlLeaseChanged(ControlLeaseInfo {
+                holder: Some(DeviceId::new("mac-dev")),
+                holder_label: Some("我".to_owned()),
+                acquired_at_ms: 1000,
+            }),
+            ControlMessage::TableSyncRequest {
+                circle_id: "CR-1122-3344".to_owned(),
+            },
+            ControlMessage::TableSyncSnapshot {
+                circle_id: "CR-1122-3344".to_owned(),
+                items: vec![item.clone()],
+            },
+            ControlMessage::TableItemPublished(Box::new(item)),
+            ControlMessage::TableItemRemoved {
+                circle_id: "CR-1122-3344".to_owned(),
+                payload_id: PayloadId(77),
+            },
+            ControlMessage::TableItemTake {
+                circle_id: "CR-1122-3344".to_owned(),
+                payload_id: PayloadId(77),
+            },
+            ControlMessage::AppUpdateQuery,
+            ControlMessage::AppUpdateStatus(Box::new(DeviceUpdateStatus {
+                device: DeviceId::new("mac-dev"),
+                platform: Platform::MacOs,
+                target_arch: "darwin-aarch64".to_owned(),
+                current_version: "0.1.0".to_owned(),
+                available_version: Some("0.2.0".to_owned()),
+                release_notes: Some("Bug fixes".to_owned()),
+                stage: UpdateStage::Downloading,
+                downloaded_bytes: 1024,
+                total_bytes: 4096,
+                message: None,
+                self_update_supported: true,
+                updated_at_ms: 12345,
+            })),
+            ControlMessage::AppUpdateTrigger(Box::new(UpdateTriggerRequest {
+                request_id: 9,
+                target_version: Some("0.2.0".to_owned()),
+                channel: "stable".to_owned(),
+                manifest_url: Some("https://example.com/latest.json".to_owned()),
+                check_only: false,
+            })),
+        ];
+        for msg in msgs {
+            let bytes = encode_frame(&msg).expect("encode circle msg");
+            let decoded: ControlMessage = decode_frame(&bytes).expect("decode circle msg");
+            assert_eq!(decoded, msg);
+        }
     }
 }

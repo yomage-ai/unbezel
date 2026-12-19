@@ -160,7 +160,7 @@ class NsdDiscoveryManager(context: Context, private val localDeviceId: String) {
             setAttribute("name", "Android ($deviceId)")
             setAttribute("platform", "Android")
             setAttribute("fp", fingerprint)
-            setAttribute("proto", "1")
+            setAttribute("proto", "2")
         }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(nsdServiceInfo: NsdServiceInfo) {

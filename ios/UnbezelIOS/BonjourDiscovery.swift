@@ -67,7 +67,7 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
             "name": Data(deviceName.utf8),
             "platform": Data("Ios".utf8),
             "fp": Data(fingerprint.utf8),
-            "proto": Data("1".utf8),
+            "proto": Data("2".utf8),
         ]
         svc.setTXTRecord(NetService.data(fromTXTRecord: txtDict))
         svc.includesPeerToPeer = true

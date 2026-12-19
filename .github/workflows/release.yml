@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.2.0)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform_key: darwin-aarch64
+            target: aarch64-apple-darwin
+          - platform_key: darwin-x86_64
+            target: x86_64-apple-darwin
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build & Package macOS App Bundle
+        env:
+          UNBEZEL_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || '-' }}
+          UNBEZEL_ARCHIVE: "1"
+        run: |
+          chmod +x scripts/package-mac-app.sh
+          ./scripts/package-mac-app.sh --target "${{ matrix.target }}" --archive
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform_key }}
+          path: dist/Unbezel-*-darwin-*.tar.gz*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows Desktop & CLI
+        run: cargo build --release -p unbezel-app -p unbezel-cli
+      - name: Package Windows Zip
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist/win-stage | Out-Null
+          Copy-Item target/release/unbezel-app.exe dist/win-stage/unbezel-app.exe
+          Copy-Item target/release/unbezel-cli.exe dist/win-stage/unbezel-cli.exe
+          $zip = "dist/Unbezel-$version-windows-x86_64.zip"
+          Compress-Archive -Path dist/win-stage/* -DestinationPath $zip -Force
+          (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() | Out-File "$zip.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/Unbezel-*-windows-x86_64.zip*
+
+  publish:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate latest.json manifest
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          VERSION="${TAG#v}"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          ARGS=()
+          for f in release-artifacts/Unbezel-*-darwin-aarch64.tar.gz; do
+            [[ -f "$f" ]] && ARGS+=(--artifact "darwin-aarch64=$f")
+          done
+          for f in release-artifacts/Unbezel-*-darwin-x86_64.tar.gz; do
+            [[ -f "$f" ]] && ARGS+=(--artifact "darwin-x86_64=$f")
+          done
+          for f in release-artifacts/Unbezel-*-windows-x86_64.zip; do
+            [[ -f "$f" ]] && ARGS+=(--artifact "windows-x86_64=$f")
+          done
+          python3 scripts/generate-update-manifest.py \
+            --version "${VERSION}" \
+            --base-url "${BASE_URL}" \
+            --notes "Unbezel v${VERSION} 正式版，支持 App 内一键更新与个人空间全部设备同步更新。" \
+            "${ARGS[@]}" \
+            --out release-artifacts/latest.json
+          cat release-artifacts/latest.json
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref_name }}
+          name: Unbezel ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            release-artifacts/Unbezel-*
+            release-artifacts/latest.json

@@ -23,10 +23,12 @@ use unbezel_platform::{
     request_os_permission, start_native_platform,
 };
 use unbezel_proto::{
-    AgentAction, AgentKeyboardAction, AgentPointerAction, CallerIdentity, CallerKind,
-    CommandOutcome, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, Edge, ImageFormat,
-    MouseButton, PayloadId, PayloadKind, PermissionPolicy, Platform, RemoteCommandRequest,
-    ScreenCaptureRequest,
+    APP_VERSION, AgentAction, AgentKeyboardAction, AgentPointerAction, CallerIdentity, CallerKind,
+    CirclePreset, CommandOutcome, ControlLeaseInfo, DeviceCapabilities, DeviceId, DeviceInfo,
+    DeviceMode, DeviceRole, DeviceUpdateStatus, Edge, ImageFormat, MouseButton, PROTOCOL_VERSION,
+    PayloadId, PayloadKind, PeerAccessPolicy, PeerRelation, PermissionPolicy, Platform,
+    RemoteCommandRequest, ScreenCaptureRequest, SharedTableItem, SharedTableKind, UpdateStage,
+    UpdateTriggerRequest,
 };
 use unbezel_runtime::{
     AppIpcRequest, DaemonControlState, DeskHubClient, DeskHubRuntime, DiagnosticsSnapshot,
@@ -35,11 +37,19 @@ use unbezel_runtime::{
     run_ssh_command, split_platform_bundle, start_ipc_server, strip_ssh_prefix,
 };
 use unbezel_transport::{
-    DiscoveredPeer, DiscoveryEvent, DiscoveryService, NodeIdentity, PeerSession, QuicConfig,
-    QuicNode, TrustMode, TrustStore, default_identity_path, run_network_doctor,
+    CircleInvite, CircleMembership, DiscoveredPeer, DiscoveryEvent, DiscoveryProfile,
+    DiscoveryService, NodeIdentity, PeerSession, QuicConfig, QuicNode, SpaceIdentity, SpaceInvite,
+    TransportError, TrustMode, TrustStore, default_identity_path, default_space_path,
+    run_network_doctor,
 };
 
-use crate::config::AppConfig;
+use crate::{
+    config::{AppConfig, PersistedTableItem},
+    updater::{
+        self, AvailableRelease, CheckOutcome, StagedPayload, current_platform_enum,
+        current_platform_key, is_newer_version, resolve_manifest_url, self_update_supported,
+    },
+};
 
 const PENDING_INBOUND_TTL_MS: u64 = 60_000;
 const SHELF_RECEIVE_TIMEOUT_MS: u64 = 60_000;
@@ -83,6 +93,9 @@ pub(crate) struct TraySnapshot {
     pub(crate) listening: bool,
     pub(crate) connected_count: usize,
     pub(crate) minimize_to_tray: bool,
+    pub(crate) update_available_version: Option<String>,
+    pub(crate) update_fleet_count: usize,
+    pub(crate) update_in_progress: bool,
 }
 
 /// Decoded-ready PNG frame delivered directly from the backend to CPUI without base64 overhead.
@@ -139,6 +152,7 @@ pub(crate) enum UiPushEvent {
     Screenshot(ScreenshotFrame),
     TraySync(TraySnapshot),
     AttentionPendingInbound,
+    QuitForUpdate,
 }
 
 /// Commands posted from the CPUI interface or native tray to the Tokio backend.
@@ -191,6 +205,7 @@ pub(crate) enum UiCommand {
     ApprovePendingInbound {
         pending_id: String,
         remember: bool,
+        relation: PeerRelation,
     },
     RejectPendingInbound {
         pending_id: String,
@@ -198,6 +213,57 @@ pub(crate) enum UiCommand {
     TrustPeer {
         fingerprint: String,
         device_id: String,
+    },
+    SetPeerRelation {
+        fingerprint: String,
+        device_id: String,
+        relation: PeerRelation,
+    },
+    SetLocalProfile {
+        owner_label: Option<String>,
+        device_mode: Option<DeviceMode>,
+    },
+    JoinSpaceByCode {
+        code: String,
+    },
+    CreateCircle {
+        name: String,
+        preset: CirclePreset,
+    },
+    JoinCircleByCode {
+        code: String,
+        as_shared_device: bool,
+    },
+    LeaveCircle {
+        circle_id: String,
+    },
+    ReleaseControlLease,
+    PublishTableFiles {
+        circle_id: String,
+        paths: Vec<String>,
+        note: Option<String>,
+    },
+    PickTableFiles {
+        circle_id: String,
+        note: Option<String>,
+        pick_folder: bool,
+    },
+    PublishTableText {
+        circle_id: String,
+        text: String,
+        note: Option<String>,
+    },
+    TakeTableItem {
+        circle_id: String,
+        payload_id: u64,
+        from: String,
+    },
+    RemoveTableItem {
+        circle_id: String,
+        payload_id: u64,
+    },
+    DismissVersionMismatch {
+        peer_id: String,
     },
     RevokeTrustedPeer {
         fingerprint: String,
@@ -272,6 +338,23 @@ pub(crate) enum UiCommand {
         id: u64,
     },
     NotifyMinimizedToTray,
+    CheckForUpdates {
+        manual: bool,
+        include_peers: bool,
+    },
+    StartLocalUpdate,
+    TriggerPeerUpdate {
+        device_id: String,
+    },
+    StartSpaceUpdateAll,
+    SkipUpdateVersion {
+        version: String,
+    },
+    SetUpdatePrefs {
+        auto_check_updates: Option<bool>,
+        allow_remote_update: Option<bool>,
+        update_manifest_url: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -283,6 +366,22 @@ struct PeerCardDto {
     addr: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     addrs: Vec<String>,
+    protocol_version: u16,
+    app_version: String,
+    owner_label: String,
+    space_fp: String,
+    device_mode: DeviceMode,
+    #[serde(default)]
+    circle_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct VersionMismatchDto {
+    peer_id: String,
+    local_version: u16,
+    remote_version: u16,
+    message: String,
+    ts_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -318,6 +417,8 @@ struct PendingInboundDto {
     fingerprint: String,
     remote_addr: String,
     received_at_ms: u64,
+    owner_label: String,
+    suggested_relation: PeerRelation,
 }
 
 struct PendingInboundSession {
@@ -327,6 +428,9 @@ struct PendingInboundSession {
     fingerprint: String,
     remote_addr: String,
     received_at_ms: u64,
+    owner_label: String,
+    space_fp: String,
+    suggested_relation: PeerRelation,
     session: PeerSession,
 }
 
@@ -365,6 +469,13 @@ enum InternalEvent {
         session_gen: u64,
         session: PeerSession,
     },
+    InboundVersionMismatch {
+        session_gen: u64,
+        peer_id: String,
+        local_version: u16,
+        remote_version: u16,
+        message: String,
+    },
     OutboundConnected {
         session_gen: u64,
         session: PeerSession,
@@ -378,6 +489,7 @@ enum InternalEvent {
         session_gen: u64,
         target: SocketAddr,
         error: String,
+        version_mismatch: Option<(String, u16, u16)>,
         is_reconnect: bool,
         reconnect_device_id: Option<String>,
         reply: Option<oneshot::Sender<Result<Value, String>>>,
@@ -392,12 +504,37 @@ enum InternalEvent {
         first_name: String,
         result: Result<usize, String>,
     },
+    TableFilesPicked {
+        circle_id: String,
+        note: Option<String>,
+        paths: Vec<PathBuf>,
+    },
+    TablePublishFinished {
+        paths: Vec<PathBuf>,
+        result: Result<SharedTableItem, String>,
+    },
+    StartupAutoCheckUpdates,
+    UpdateCheckFinished {
+        manual: bool,
+        auto_install: bool,
+        result: Result<CheckOutcome, String>,
+    },
+    UpdateDownloadProgress {
+        version: String,
+        received: u64,
+        total: u64,
+    },
+    UpdateDownloadFinished {
+        version: String,
+        result: Result<StagedPayload, String>,
+    },
     Hub(HubNotification),
 }
 
 struct BackendState {
     proxy: UiEventSink,
     config: AppConfig,
+    space_identity: SpaceIdentity,
     local_device: DeviceInfo,
     identity: NodeIdentity,
     trust_store: TrustStore,
@@ -419,6 +556,7 @@ struct BackendState {
     reconnect_targets: HashMap<String, ReconnectTarget>,
     listener: Option<ListenerHandle>,
     listening: bool,
+    listen_port: u16,
     listen_addr: Option<String>,
     pending_listen_replies: Vec<oneshot::Sender<Result<Value, String>>>,
     connecting_count: usize,
@@ -430,12 +568,21 @@ struct BackendState {
     file_target_device_id: Option<String>,
     active_focus: String,
     focus_reason: String,
+    control_lease: ControlLeaseInfo,
     discovered: HashMap<String, PeerCardDto>,
     last_offer: Option<ClipboardOfferDto>,
     parked_shelf: Vec<ParkedShelfDto>,
     shelf_files: Vec<ShelfLandingDto>,
+    shared_table_items: Vec<SharedTableItem>,
+    version_mismatches: Vec<VersionMismatchDto>,
+    last_mismatch_toast_ms: HashMap<(String, u16), u64>,
     next_shelf_file_id: u64,
     recent_logs: VecDeque<LogEntryDto>,
+    local_update: DeviceUpdateStatus,
+    cached_release: Option<AvailableRelease>,
+    peer_updates: HashMap<String, DeviceUpdateStatus>,
+    update_in_flight: bool,
+    pending_space_update_after_check: bool,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 }
 
@@ -464,7 +611,27 @@ async fn run_backend(
     mut ui_rx: mpsc::UnboundedReceiver<UiCommand>,
     launch_opts: LaunchOptions,
 ) {
-    let config = AppConfig::load();
+    let mut config = AppConfig::load();
+    let mut space_identity = SpaceIdentity::load_or_create(&default_space_path())
+        .or_else(|_| SpaceIdentity::generate(config.owner_label.clone(), config.device_mode))
+        .expect("load or generate space identity");
+    if config.owner_label.trim().is_empty() {
+        config.owner_label.clone_from(&space_identity.owner_label);
+    } else {
+        space_identity.owner_label.clone_from(&config.owner_label);
+    }
+    space_identity.device_mode = config.device_mode;
+    let _ = space_identity.save_to_file(&default_space_path());
+    let now_init = now_epoch_ms();
+    config.circles.retain(|c| !c.is_expired(now_init));
+    config
+        .local_table_items
+        .retain(|t| !t.item.is_expired(now_init));
+    let initial_table_items: Vec<SharedTableItem> = config
+        .local_table_items
+        .iter()
+        .map(|t| t.item.clone())
+        .collect();
     let default_id = config.device_id.clone();
     let display = query_primary_display();
     let local_device = DeviceInfo::new(
@@ -522,6 +689,7 @@ async fn run_backend(
     let mut st = BackendState {
         proxy,
         config,
+        space_identity,
         local_device,
         identity,
         trust_store,
@@ -543,6 +711,7 @@ async fn run_backend(
         reconnect_targets: HashMap::new(),
         listener: None,
         listening: false,
+        listen_port: 0,
         listen_addr: None,
         pending_listen_replies: Vec::new(),
         connecting_count: 0,
@@ -554,12 +723,38 @@ async fn run_backend(
         file_target_device_id: None,
         active_focus: default_id.clone(),
         focus_reason: "Initial".to_owned(),
+        control_lease: ControlLeaseInfo::default(),
         discovered: HashMap::new(),
         last_offer: None,
         parked_shelf: Vec::new(),
         shelf_files: Vec::new(),
+        shared_table_items: initial_table_items,
+        version_mismatches: Vec::new(),
+        last_mismatch_toast_ms: HashMap::new(),
         next_shelf_file_id: 1,
         recent_logs: VecDeque::with_capacity(80),
+        local_update: DeviceUpdateStatus {
+            device: DeviceId::new(default_id.as_str()),
+            platform: current_platform_enum(),
+            target_arch: current_platform_key().to_owned(),
+            current_version: APP_VERSION.to_owned(),
+            available_version: None,
+            release_notes: None,
+            stage: if self_update_supported() {
+                UpdateStage::Idle
+            } else {
+                UpdateStage::Unsupported
+            },
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            message: None,
+            self_update_supported: self_update_supported(),
+            updated_at_ms: now_epoch_ms(),
+        },
+        cached_release: None,
+        peer_updates: HashMap::new(),
+        update_in_flight: false,
+        pending_space_update_after_check: false,
         internal_tx,
     };
 
@@ -579,6 +774,14 @@ async fn run_backend(
 
     let mut reconnect_tick = time::interval(Duration::from_millis(500));
     reconnect_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    if st.config.auto_check_updates {
+        let tx = st.internal_tx.clone();
+        tokio::spawn(async move {
+            time::sleep(Duration::from_secs(5)).await;
+            let _ = tx.send(InternalEvent::StartupAutoCheckUpdates);
+        });
+    }
 
     st.push_state();
     st.push_log(
@@ -605,7 +808,7 @@ async fn run_backend(
                 handle_discovery_event(&mut st, dev);
             }
             Some(ev) = internal_rx.recv() => {
-                handle_internal_event(&mut st, ev);
+                handle_internal_event(&mut st, ev).await;
             }
             _ = reconnect_tick.tick() => {
                 drive_auto_reconnect(&mut st);
@@ -673,10 +876,19 @@ impl BackendState {
                     }
                     cfg.permission_policy = pol;
                     cfg.local_fingerprint.clone_from(&self.fingerprint);
+                    cfg.device_mode = self.config.device_mode;
+                    cfg.owner_label.clone_from(&self.config.owner_label);
+                    cfg.circle_ids = self.config.circle_ids();
                     cfg.engine_config.resistance.dwell_ms = self.edge_dwell_ms;
                     match DeskHubRuntime::spawn(self.local_device.clone(), services, rx, cfg) {
                         Ok(mut handle) => {
                             let client = handle.client();
+                            for persisted in &self.config.local_table_items {
+                                let _ = client.send(HubCommand::RestoreLocalTableItem {
+                                    item: persisted.item.clone(),
+                                    files: persisted.files.clone(),
+                                });
+                            }
                             *self.daemon_state.active_hub.write().await = Some(client.clone());
                             let tx = self.internal_tx.clone();
                             let forward = tokio::spawn(async move {
@@ -870,15 +1082,69 @@ impl BackendState {
         } else {
             "Unbezel — 点击打开桌面空间".to_owned()
         };
+        let (update_available_version, update_fleet_count, update_in_progress) =
+            self.tray_update_summary();
         let _ = self.proxy.send_event(UiPushEvent::TraySync(TraySnapshot {
             status_text,
             tooltip,
             listening: self.listening,
             connected_count: count,
             minimize_to_tray: self.config.minimize_to_tray,
+            update_available_version,
+            update_fleet_count,
+            update_in_progress,
         }));
     }
 
+    fn peer_relation_for_device(&self, device_id: &str) -> PeerRelation {
+        self.peer_fingerprints
+            .get(device_id)
+            .and_then(|fp| self.config.peer_profiles.get(fp))
+            .map_or(PeerRelation::Personal, |p| p.relation)
+    }
+
+    fn tray_update_summary(&self) -> (Option<String>, usize, bool) {
+        let mut best: Option<String> = self.local_update.available_version.clone();
+        let mut count = usize::from(self.local_update.available_version.is_some());
+        let mut busy = self.local_update.stage.is_busy();
+        for peer in &self.connected_peers {
+            let id = peer.device.id.as_str();
+            if self.peer_relation_for_device(id) != PeerRelation::Personal {
+                continue;
+            }
+            if let Some(st) = self.peer_updates.get(id) {
+                if st.stage.is_busy() {
+                    busy = true;
+                }
+                if let Some(ref avail) = st.available_version {
+                    if best
+                        .as_deref()
+                        .is_none_or(|b| is_newer_version(b, avail))
+                    {
+                        best = Some(avail.clone());
+                    }
+                    if st.self_update_supported {
+                        count += 1;
+                    }
+                } else if best
+                    .as_deref()
+                    .is_some_and(|b| is_newer_version(&st.current_version, b))
+                    && st.self_update_supported
+                {
+                    count += 1;
+                }
+            }
+        }
+        (best, count, busy)
+    }
+
+    fn broadcast_local_update_status(&self) {
+        if let Some(ref hub) = self.hub_client {
+            let _ = hub.broadcast_update_status(self.local_update.clone());
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn state_snapshot_json(&self) -> Value {
         let p = check_os_permissions();
         let mut peers: Vec<&PeerCardDto> = self.discovered.values().collect();
@@ -897,13 +1163,110 @@ impl BackendState {
                 fingerprint: item.fingerprint.clone(),
                 remote_addr: item.remote_addr.clone(),
                 received_at_ms: item.received_at_ms,
+                owner_label: item.owner_label.clone(),
+                suggested_relation: item.suggested_relation,
+            })
+            .collect();
+
+        let space_invite_code = SpaceInvite {
+            space_fp: self.space_identity.space_fp.clone(),
+            owner_label: self.config.owner_label.clone(),
+            inviter_device_id: self.local_device.id.as_str().to_owned(),
+            inviter_fingerprint: self.fingerprint.clone(),
+            inviter_addr: self.listen_addr.clone(),
+        }
+        .encode_code()
+        .unwrap_or_default();
+
+        let circles_json: Vec<Value> = self
+            .config
+            .circles
+            .iter()
+            .map(|c| {
+                let invite_code = CircleInvite {
+                    circle_id: c.circle_id.clone(),
+                    name: c.name.clone(),
+                    preset: c.preset,
+                    inviter_device_id: self.local_device.id.as_str().to_owned(),
+                    inviter_fingerprint: self.fingerprint.clone(),
+                    inviter_owner: self.config.owner_label.clone(),
+                    inviter_addr: self.listen_addr.clone(),
+                    expires_at_ms: c.expires_at_ms,
+                }
+                .encode_code()
+                .unwrap_or_default();
+                json!({
+                    "circle_id": c.circle_id,
+                    "name": c.name,
+                    "preset": c.preset,
+                    "created_at_ms": c.created_at_ms,
+                    "expires_at_ms": c.expires_at_ms,
+                    "invite_code": invite_code,
+                })
+            })
+            .collect();
+
+        let table_items_json: Vec<Value> = self
+            .shared_table_items
+            .iter()
+            .map(|item| {
+                let is_local = item.source == self.local_device.id;
+                let source_online = is_local
+                    || self
+                        .connected_peers
+                        .iter()
+                        .any(|p| p.device.id == item.source);
+                let (is_text, text, preview, files) = match &item.kind {
+                    SharedTableKind::TextSnippet { text, preview } => {
+                        (true, text.clone(), preview.clone(), Vec::new())
+                    }
+                    SharedTableKind::Files { entries } => {
+                        let names: Vec<String> =
+                            entries.iter().map(|e| e.relative_path.clone()).collect();
+                        let summary = if names.is_empty() {
+                            format!("文件包 #{}", item.id.0)
+                        } else if names.len() == 1 {
+                            names[0].clone()
+                        } else {
+                            format!("{} 等 {} 个文件", names[0], names.len())
+                        };
+                        (false, String::new(), summary, names)
+                    }
+                };
+                json!({
+                    "id": item.id.0,
+                    "circle_id": item.circle_id,
+                    "source": item.source.as_str(),
+                    "owner_label": item.owner_label,
+                    "note": item.note,
+                    "is_local": is_local,
+                    "is_text": is_text,
+                    "text": text,
+                    "preview": preview,
+                    "files": files,
+                    "total_bytes": item.total_bytes,
+                    "created_at_ms": item.created_at_ms,
+                    "expires_at_ms": item.expires_at_ms,
+                    "source_online": source_online,
+                })
             })
             .collect();
 
         json!({
             "os": std::env::consts::OS,
+            "app_version": APP_VERSION,
+            "protocol_version": PROTOCOL_VERSION,
+            "version_mismatches": self.version_mismatches,
             "local_device": self.local_device,
             "fingerprint": self.fingerprint,
+            "owner_label": self.config.owner_label,
+            "space_fp": self.space_identity.space_fp,
+            "space_invite_code": space_invite_code,
+            "device_mode": self.config.device_mode,
+            "circles": circles_json,
+            "peer_profiles": self.config.peer_profiles,
+            "control_lease": self.control_lease,
+            "shared_table_items": table_items_json,
             "lan_ip": lan_ip,
             "peer_side": format!("{:?}", self.peer_side).to_ascii_lowercase(),
             "allow_agent": self.allow_agent,
@@ -939,6 +1302,12 @@ impl BackendState {
             "parked_shelf": self.parked_shelf,
             "shelf_files": self.shelf_files,
             "recent_logs": self.recent_logs,
+            "auto_check_updates": self.config.auto_check_updates,
+            "allow_remote_update": self.config.allow_remote_update,
+            "update_manifest_url": self.config.update_manifest_url,
+            "skipped_update_version": self.config.skipped_update_version,
+            "local_update": self.local_update,
+            "peer_updates": self.peer_updates,
             "permissions": {
                 "accessibility": p.accessibility,
                 "screen_recording": p.screen_recording,
@@ -1027,17 +1396,112 @@ impl BackendState {
         "Initial".clone_into(&mut self.focus_reason);
     }
 
+    fn discovery_profile(&self) -> DiscoveryProfile {
+        DiscoveryProfile {
+            owner_label: self.config.owner_label.clone(),
+            space_fp: if self.config.device_mode == DeviceMode::Shared {
+                String::new()
+            } else {
+                self.space_identity.space_fp.clone()
+            },
+            device_mode: self.config.device_mode,
+            circle_ids: self.config.circle_ids(),
+        }
+    }
+
+    fn refresh_discovery_advertisement(&mut self) {
+        if self.listening && self.listen_port > 0 {
+            let profile = self.discovery_profile();
+            let fp = self.identity.fingerprint();
+            let dev = self.local_device.clone();
+            let port = self.listen_port;
+            if let Some(ref mut disc) = self.discovery {
+                let _ = disc.advertise_with_profile(&dev, fp, port, &profile);
+            }
+        }
+    }
+
+    fn infer_relation_for_peer(&self, peer_id: &str, fp: &str) -> (PeerRelation, String, String) {
+        let norm_fp = fp.trim().to_ascii_uppercase();
+        if let Some(existing) = self.config.peer_profiles.get(&norm_fp) {
+            return (
+                existing.relation,
+                existing.owner_label.clone(),
+                existing.space_fp.clone(),
+            );
+        }
+        let disc = self
+            .discovered
+            .values()
+            .find(|d| d.fingerprint.eq_ignore_ascii_case(&norm_fp) || d.id == peer_id);
+        if let Some(d) = disc {
+            let relation = if d.device_mode == DeviceMode::Shared {
+                PeerRelation::SharedDevice
+            } else if !d.space_fp.is_empty()
+                && !self.space_identity.space_fp.is_empty()
+                && d.space_fp == self.space_identity.space_fp
+            {
+                PeerRelation::Personal
+            } else if !d.space_fp.is_empty() && !self.space_identity.space_fp.is_empty() {
+                PeerRelation::CircleMember
+            } else {
+                PeerRelation::Personal
+            };
+            return (relation, d.owner_label.clone(), d.space_fp.clone());
+        }
+        (PeerRelation::Personal, String::new(), String::new())
+    }
+
+    fn effective_policy_for_fp(&self, fp: &str) -> PeerAccessPolicy {
+        let norm = fp.trim().to_ascii_uppercase();
+        let mut policy = self
+            .config
+            .peer_profiles
+            .get(&norm)
+            .map_or_else(
+                || PeerAccessPolicy::for_relation(PeerRelation::Personal),
+                |p| p.policy.clone(),
+            );
+        let local_circles = self.config.circle_ids();
+        for c in local_circles {
+            if !policy.circle_ids.iter().any(|x| x == &c) {
+                policy.circle_ids.push(c);
+            }
+        }
+        policy
+    }
+
+    fn sync_hub_profile_and_policies(&self) {
+        let Some(ref hub) = self.hub_client else {
+            return;
+        };
+        let _ = hub.set_local_profile(
+            self.config.device_mode,
+            self.config.owner_label.clone(),
+            self.config.circle_ids(),
+        );
+        for (peer_id, fp) in &self.peer_fingerprints {
+            let policy = self.effective_policy_for_fp(fp);
+            let _ = hub.set_peer_policy(DeviceId::new(peer_id.as_str()), policy);
+        }
+    }
+
     fn activate_peer_session(&mut self, session: PeerSession) {
         let peer_id = session.remote_device().id.as_str().to_owned();
         let fp = session.remote_fingerprint().short_code();
-        self.peer_fingerprints.insert(peer_id.clone(), fp);
+        self.version_mismatches.retain(|m| m.peer_id != peer_id);
+        self.peer_fingerprints.insert(peer_id.clone(), fp.clone());
         let saved_origin = self
             .config
             .saved_layouts
             .get(&peer_id)
             .map(|xy| (xy[0], xy[1]));
 
+        let policy = self.effective_policy_for_fp(&fp);
         if let Some(ref hub) = self.hub_client {
+            // Apply per-peer isolation/role policy BEFORE AddPeer so Pocket role and
+            // clipboard isolation are active from the very first frame.
+            let _ = hub.set_peer_policy(DeviceId::new(peer_id.as_str()), policy);
             let _ = hub.send(HubCommand::AddPeer {
                 session,
                 preferred_edge: Some(self.peer_side),
@@ -1142,6 +1606,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 let trimmed = id.trim().to_owned();
                 st.local_device.id = DeviceId::new(trimmed.as_str());
                 st.local_device.name = format!("Unbezel ({trimmed})");
+                st.local_update.device = st.local_device.id.clone();
                 // Keep TLS identity & fingerprint stable across display-name renames so an active
                 // listener and its QR pairing code never diverge.
                 // Drop cached client handle (without closing existing connections) so future
@@ -1370,6 +1835,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         UiCommand::ApprovePendingInbound {
             pending_id,
             remember,
+            relation,
         } => {
             if let Some(pos) = st
                 .pending_inbound
@@ -1377,30 +1843,46 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 .position(|p| p.pending_id == pending_id)
             {
                 let pending = st.pending_inbound.remove(pos);
+                let circles = st.config.circle_ids();
                 if remember {
-                    st.config
-                        .trusted_fingerprints
-                        .insert(pending.fingerprint.clone(), pending.device_id.clone());
-                    st.config
-                        .revoked_fingerprints
-                        .retain(|f| !f.eq_ignore_ascii_case(&pending.fingerprint));
+                    st.config.upsert_peer_profile(
+                        &pending.fingerprint,
+                        &pending.device_id,
+                        relation,
+                        Some(pending.owner_label.clone()),
+                        Some(pending.space_fp.clone()),
+                        &circles,
+                    );
                     st.trust_store.trust_code(&pending.fingerprint);
                     let saved = st.persist_config();
                     if saved {
                         st.push_log(
                             "ok",
                             &format!(
-                                "已允许并信任设备 `{}`（配对码 {}）",
-                                pending.device_id, pending.fingerprint
+                                "已允许并信任设备 `{}`（配对码 {}，关系={}）",
+                                pending.device_id,
+                                pending.fingerprint,
+                                relation.as_str()
                             ),
                         );
                     }
                 } else {
+                    // Apply requested relation for this session even without persisting trust.
+                    let mut policy = PeerAccessPolicy::for_relation(relation);
+                    policy.circle_ids = circles;
+                    if let Some(ref hub) = st.hub_client {
+                        let _ = hub.set_peer_policy(
+                            DeviceId::new(pending.device_id.as_str()),
+                            policy,
+                        );
+                    }
                     st.push_log(
                         "ok",
                         &format!(
-                            "已允许设备 `{}` 本次接入（配对码 {}）",
-                            pending.device_id, pending.fingerprint
+                            "已允许设备 `{}` 本次接入（配对码 {}，关系={}）",
+                            pending.device_id,
+                            pending.fingerprint,
+                            relation.as_str()
                         ),
                     );
                 }
@@ -1438,12 +1920,17 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         } => {
             let clean_fp = fingerprint.trim().to_ascii_uppercase();
             if !clean_fp.is_empty() {
-                st.config
-                    .trusted_fingerprints
-                    .insert(clean_fp.clone(), device_id.clone());
-                st.config
-                    .revoked_fingerprints
-                    .retain(|f| !f.eq_ignore_ascii_case(&clean_fp));
+                let (inferred_rel, owner, space_fp) =
+                    st.infer_relation_for_peer(&device_id, &clean_fp);
+                let circles = st.config.circle_ids();
+                st.config.upsert_peer_profile(
+                    &clean_fp,
+                    &device_id,
+                    inferred_rel,
+                    Some(owner),
+                    Some(space_fp),
+                    &circles,
+                );
                 st.trust_store.trust_code(&clean_fp);
                 let saved = st.persist_config();
                 st.push_log("ok", &format!("已信任设备 `{device_id}`（配对码 {clean_fp}）"));
@@ -1458,8 +1945,386 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     let pending = st.pending_inbound.remove(pos);
                     st.activate_peer_session(pending.session);
                 }
+                st.sync_hub_profile_and_policies();
                 st.push_state();
             }
+        }
+        UiCommand::SetPeerRelation {
+            fingerprint,
+            device_id,
+            relation,
+        } => {
+            let clean_fp = fingerprint.trim().to_ascii_uppercase();
+            if !clean_fp.is_empty() {
+                let circles = st.config.circle_ids();
+                let profile = st.config.upsert_peer_profile(
+                    &clean_fp,
+                    &device_id,
+                    relation,
+                    None,
+                    None,
+                    &circles,
+                );
+                st.trust_store.trust_code(&clean_fp);
+                let _ = st.persist_config();
+                if let Some(ref hub) = st.hub_client {
+                    let matched_ids: Vec<String> = st
+                        .peer_fingerprints
+                        .iter()
+                        .filter(|(_, fp)| fp.eq_ignore_ascii_case(&clean_fp))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for id in matched_ids {
+                        let _ = hub.set_peer_policy(DeviceId::new(id.as_str()), profile.policy.clone());
+                    }
+                }
+                st.push_log(
+                    "ok",
+                    &format!("已将设备 `{device_id}` 设为「{}」", relation.as_str()),
+                );
+                st.push_toast(
+                    "ok",
+                    "设备关系已更新",
+                    &format!("{device_id} 已即时应用新的隔离与跨屏规则。"),
+                    None,
+                );
+                st.push_state();
+            }
+        }
+        UiCommand::SetLocalProfile {
+            owner_label,
+            device_mode,
+        } => {
+            if let Some(label) = owner_label {
+                let clean = label.trim().to_owned();
+                if !clean.is_empty() {
+                    st.config.owner_label.clone_from(&clean);
+                    st.space_identity.owner_label = clean;
+                }
+            }
+            if let Some(mode) = device_mode {
+                st.config.device_mode = mode;
+                st.space_identity.device_mode = mode;
+            }
+            let _ = st.space_identity.save_to_file(&default_space_path());
+            let _ = st.persist_config();
+            st.sync_hub_profile_and_policies();
+            st.refresh_discovery_advertisement();
+            st.push_log(
+                "ok",
+                &format!(
+                    "已更新本机空间档案：归属={}，模式={}",
+                    st.config.owner_label,
+                    st.config.device_mode.as_str()
+                ),
+            );
+            st.push_toast(
+                "ok",
+                "本机空间设置已生效",
+                &format!(
+                    "当前模式：{}（归属：{}）",
+                    if st.config.device_mode == DeviceMode::Shared {
+                        "共享设备（剪贴板已隔离，支持排队跨屏）"
+                    } else {
+                        "个人设备"
+                    },
+                    st.config.owner_label
+                ),
+                None,
+            );
+            st.push_state();
+        }
+        UiCommand::JoinSpaceByCode { code } => match SpaceInvite::decode_code(&code) {
+            Ok(invite) => {
+                st.space_identity.space_fp.clone_from(&invite.space_fp);
+                if !invite.owner_label.trim().is_empty() {
+                    st.space_identity.owner_label.clone_from(&invite.owner_label);
+                    st.config.owner_label.clone_from(&invite.owner_label);
+                }
+                st.space_identity.device_mode = DeviceMode::Personal;
+                st.config.device_mode = DeviceMode::Personal;
+                let _ = st.space_identity.save_to_file(&default_space_path());
+
+                let circles = st.config.circle_ids();
+                if !invite.inviter_fingerprint.trim().is_empty() {
+                    st.config.upsert_peer_profile(
+                        &invite.inviter_fingerprint,
+                        &invite.inviter_device_id,
+                        PeerRelation::Personal,
+                        Some(invite.owner_label.clone()),
+                        Some(invite.space_fp.clone()),
+                        &circles,
+                    );
+                    st.trust_store.trust_code(&invite.inviter_fingerprint);
+                }
+                let _ = st.persist_config();
+                st.sync_hub_profile_and_policies();
+                st.refresh_discovery_advertisement();
+                st.push_log(
+                    "ok",
+                    &format!(
+                        "已加入个人空间「{}」（{}）",
+                        st.config.owner_label, st.space_identity.space_fp
+                    ),
+                );
+                st.push_toast(
+                    "ok",
+                    "已加入我的空间",
+                    &format!(
+                        "本机已与「{}」同属一个个人空间，跨屏和剪贴板自动互通。",
+                        st.config.owner_label
+                    ),
+                    None,
+                );
+                if let Some(addr) = invite.inviter_addr.filter(|a| !a.trim().is_empty()) {
+                    spawn_outbound_connect(
+                        st,
+                        &addr,
+                        Some(invite.inviter_fingerprint),
+                        true,
+                        None,
+                    )
+                    .await;
+                }
+                st.push_state();
+            }
+            Err(e) => {
+                st.push_toast("error", "空间加入码无效", &e.to_string(), None);
+            }
+        },
+        UiCommand::CreateCircle { name, preset } => {
+            match CircleMembership::create(name, preset, None) {
+                Ok(circle) => {
+                    let label = circle.name.clone();
+                    let cid = circle.circle_id.clone();
+                    st.config.circles.push(circle);
+                    let all_cids = st.config.circle_ids();
+                    for profile in st.config.peer_profiles.values_mut() {
+                        if !profile.policy.circle_ids.iter().any(|c| c == &cid) {
+                            profile.policy.circle_ids.push(cid.clone());
+                        }
+                    }
+                    let _ = all_cids;
+                    let _ = st.persist_config();
+                    st.sync_hub_profile_and_policies();
+                    st.refresh_discovery_advertisement();
+                    st.push_log("ok", &format!("已创建共享圈「{label}」（{cid}）"));
+                    st.push_toast(
+                        "ok",
+                        "共享圈已创建",
+                        &format!("「{label}」已就绪，复制邀请码发给家人或团队成员即可加入。"),
+                        None,
+                    );
+                    st.push_state();
+                }
+                Err(e) => {
+                    st.push_toast("error", "创建共享圈失败", &e.to_string(), None);
+                }
+            }
+        }
+        UiCommand::JoinCircleByCode {
+            code,
+            as_shared_device,
+        } => match CircleInvite::decode_code(&code) {
+            Ok(invite) => {
+                if !st
+                    .config
+                    .circles
+                    .iter()
+                    .any(|c| c.circle_id == invite.circle_id)
+                {
+                    st.config.circles.push(CircleMembership {
+                        circle_id: invite.circle_id.clone(),
+                        name: invite.name.clone(),
+                        preset: invite.preset,
+                        created_at_ms: now_epoch_ms(),
+                        expires_at_ms: invite.expires_at_ms,
+                    });
+                }
+                if as_shared_device {
+                    st.config.device_mode = DeviceMode::Shared;
+                    st.space_identity.device_mode = DeviceMode::Shared;
+                    let _ = st.space_identity.save_to_file(&default_space_path());
+                }
+                if !invite.inviter_fingerprint.trim().is_empty() {
+                    // When joining as a Shared Device, the inviter is allowed to cross in (SharedDevice policy);
+                    // when joining as a person's own device, the inviter is a CircleMember (Pocket + Table only).
+                    let inviter_rel = if as_shared_device {
+                        PeerRelation::SharedDevice
+                    } else {
+                        PeerRelation::CircleMember
+                    };
+                    st.config.upsert_peer_profile(
+                        &invite.inviter_fingerprint,
+                        &invite.inviter_device_id,
+                        inviter_rel,
+                        Some(invite.inviter_owner.clone()),
+                        None,
+                        std::slice::from_ref(&invite.circle_id),
+                    );
+                    st.trust_store.trust_code(&invite.inviter_fingerprint);
+                }
+                for profile in st.config.peer_profiles.values_mut() {
+                    if !profile
+                        .policy
+                        .circle_ids
+                        .iter()
+                        .any(|c| c == &invite.circle_id)
+                    {
+                        profile.policy.circle_ids.push(invite.circle_id.clone());
+                    }
+                }
+                let _ = st.persist_config();
+                st.sync_hub_profile_and_policies();
+                st.refresh_discovery_advertisement();
+                st.push_log(
+                    "ok",
+                    &format!(
+                        "已加入共享圈「{}」（{}，模式={}）",
+                        invite.name,
+                        invite.circle_id,
+                        if as_shared_device { "共享设备" } else { "成员设备" }
+                    ),
+                );
+                st.push_toast(
+                    "ok",
+                    "已加入共享圈",
+                    &format!(
+                        "已加入「{}」，剪贴板默认完全隔离，共享茶几已连通。",
+                        invite.name
+                    ),
+                    Some("share"),
+                );
+                if let Some(addr) = invite.inviter_addr.filter(|a| !a.trim().is_empty()) {
+                    spawn_outbound_connect(
+                        st,
+                        &addr,
+                        Some(invite.inviter_fingerprint),
+                        true,
+                        None,
+                    )
+                    .await;
+                }
+                st.push_state();
+            }
+            Err(e) => {
+                st.push_toast("error", "共享圈邀请码无效", &e.to_string(), None);
+            }
+        },
+        UiCommand::LeaveCircle { circle_id } => {
+            st.config.circles.retain(|c| c.circle_id != circle_id);
+            st.config
+                .local_table_items
+                .retain(|t| t.item.circle_id != circle_id);
+            st.shared_table_items
+                .retain(|t| t.circle_id != circle_id);
+            for profile in st.config.peer_profiles.values_mut() {
+                profile.policy.circle_ids.retain(|c| c != &circle_id);
+            }
+            let _ = st.persist_config();
+            st.sync_hub_profile_and_policies();
+            st.refresh_discovery_advertisement();
+            st.push_log("info", &format!("已退出共享圈 {circle_id}"));
+            st.push_state();
+        }
+        UiCommand::ReleaseControlLease => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.release_control_lease();
+            }
+            st.push_log("info", "已释放当前远端键鼠占用租约");
+        }
+        UiCommand::PublishTableFiles {
+            circle_id,
+            paths,
+            note,
+        } => {
+            let path_bufs: Vec<PathBuf> = paths
+                .into_iter()
+                .map(|p| PathBuf::from(p.trim()))
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            publish_table_paths_async(st, circle_id, path_bufs, note);
+        }
+        UiCommand::PickTableFiles {
+            circle_id,
+            note,
+            pick_folder,
+        } => {
+            let tx = st.internal_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let picked = if pick_folder {
+                    rfd::FileDialog::new()
+                        .set_title("选择要放到共享茶几的文件夹")
+                        .pick_folders()
+                } else {
+                    rfd::FileDialog::new()
+                        .set_title("选择要放到共享茶几的文件")
+                        .pick_files()
+                };
+                if let Some(paths) = picked
+                    && !paths.is_empty()
+                {
+                    let _ = tx.send(InternalEvent::TableFilesPicked {
+                        circle_id,
+                        note,
+                        paths,
+                    });
+                }
+            });
+        }
+        UiCommand::PublishTableText {
+            circle_id,
+            text,
+            note,
+        } => {
+            let Some(ref hub) = st.hub_client else {
+                st.push_toast("warn", "引擎尚未就绪", "请先完成系统权限授权。", Some("perms"));
+                return;
+            };
+            let hub = hub.clone();
+            let tx = st.internal_tx.clone();
+            tokio::spawn(async move {
+                let result = hub
+                    .publish_table_text(circle_id, text, note, Some(24 * 60 * 60 * 1000))
+                    .await;
+                let _ = tx.send(InternalEvent::TablePublishFinished {
+                    paths: Vec::new(),
+                    result,
+                });
+            });
+        }
+        UiCommand::TakeTableItem {
+            circle_id,
+            payload_id,
+            from,
+        } => {
+            let Some(ref hub) = st.hub_client else {
+                st.push_toast("warn", "引擎尚未就绪", "请先完成系统权限授权。", Some("perms"));
+                return;
+            };
+            let _ = hub.take_table_item(circle_id, PayloadId(payload_id), DeviceId::new(from.as_str()));
+            st.push_log("info", &format!("正在从共享茶几取回文件副本 #{payload_id}（来源：{from}）..."));
+            st.push_toast("info", "正在从茶几拿取文件", "文件将经加密高速通道保存到本机收件箱，不影响其他成员拿取。", None);
+        }
+        UiCommand::RemoveTableItem {
+            circle_id,
+            payload_id,
+        } => {
+            st.config
+                .local_table_items
+                .retain(|t| t.item.id != PayloadId(payload_id));
+            st.shared_table_items
+                .retain(|t| !(t.circle_id == circle_id && t.id == PayloadId(payload_id)));
+            let _ = st.persist_config();
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.remove_table_item(circle_id, PayloadId(payload_id));
+            }
+            st.push_log("info", &format!("已从共享茶几撤回项目 #{payload_id}"));
+            st.push_state();
+        }
+        UiCommand::DismissVersionMismatch { peer_id } => {
+            st.version_mismatches.retain(|m| m.peer_id != peer_id);
+            st.push_state();
         }
         UiCommand::RevokeTrustedPeer { fingerprint } => {
             let clean_fp = fingerprint.trim().to_ascii_uppercase();
@@ -1469,6 +2334,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     .trusted_fingerprints
                     .remove(&clean_fp)
                     .or_else(|| st.config.trusted_fingerprints.remove(fingerprint.trim()));
+                st.config.peer_profiles.remove(&clean_fp);
                 if !st
                     .config
                     .revoked_fingerprints
@@ -1916,6 +2782,72 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         UiCommand::NotifyMinimizedToTray => {
             st.push_log("info", "Unbezel 已隐藏至菜单栏/系统托盘并在后台继续运行");
         }
+        UiCommand::CheckForUpdates {
+            manual,
+            include_peers,
+        } => {
+            start_local_update_check(st, manual, false, None, None);
+            if include_peers {
+                trigger_all_personal_peers_update(st, true);
+            }
+        }
+        UiCommand::StartLocalUpdate => {
+            if let Some(release) = st.cached_release.clone() {
+                start_local_download_and_install(st, release);
+            } else {
+                start_local_update_check(st, true, true, None, None);
+            }
+        }
+        UiCommand::TriggerPeerUpdate { device_id } => {
+            trigger_single_peer_update(st, &device_id, false);
+        }
+        UiCommand::StartSpaceUpdateAll => {
+            trigger_space_update_all(st);
+        }
+        UiCommand::SkipUpdateVersion { version } => {
+            let cleaned = version.trim().trim_start_matches(['v', 'V']).to_owned();
+            st.config.skipped_update_version = if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            };
+            let _ = st.persist_config();
+            st.push_state();
+        }
+        UiCommand::SetUpdatePrefs {
+            auto_check_updates,
+            allow_remote_update,
+            update_manifest_url,
+        } => {
+            let mut dirty = false;
+            if let Some(v) = auto_check_updates {
+                st.config.auto_check_updates = v;
+                dirty = true;
+            }
+            if let Some(v) = allow_remote_update {
+                st.config.allow_remote_update = v;
+                dirty = true;
+            }
+            if let Some(url) = update_manifest_url {
+                let trimmed = url.trim().to_owned();
+                if !trimmed.is_empty() && !updater::is_allowed_manifest_url(&trimmed) {
+                    st.push_toast(
+                        "error",
+                        "更新清单地址无效",
+                        "请填写有效的公网 https:// 更新清单地址，或留空使用默认 GitHub Releases。",
+                        None,
+                    );
+                    return;
+                }
+                st.config.update_manifest_url = trimmed;
+                dirty = true;
+            }
+            if dirty {
+                let _ = st.persist_config();
+                st.push_log("ok", "已保存自动更新偏好设置");
+                st.push_state();
+            }
+        }
     }
 }
 
@@ -2029,6 +2961,34 @@ fn send_files_to_pinned_peer(
         let _ = tx.send(InternalEvent::FilesSendFinished {
             target_id: target_clone,
             first_name,
+            result,
+        });
+    });
+}
+
+fn publish_table_paths_async(
+    st: &mut BackendState,
+    circle_id: String,
+    paths: Vec<PathBuf>,
+    note: Option<String>,
+) {
+    if paths.is_empty() {
+        st.push_toast("warn", "未选择文件", "请选择至少一个文件或文件夹放到共享茶几。", None);
+        return;
+    }
+    let Some(ref hub) = st.hub_client else {
+        st.push_toast("warn", "引擎尚未就绪", "请先完成系统权限授权。", Some("perms"));
+        return;
+    };
+    let hub = hub.clone();
+    let tx = st.internal_tx.clone();
+    let paths_for_persist = paths.clone();
+    tokio::spawn(async move {
+        let result = hub
+            .publish_table_files(circle_id, paths, note, Some(24 * 60 * 60 * 1000))
+            .await;
+        let _ = tx.send(InternalEvent::TablePublishFinished {
+            paths: paths_for_persist,
             result,
         });
     });
@@ -2157,10 +3117,24 @@ async fn spawn_outbound_connect(
                 });
             }
             Ok(Err(e)) => {
+                let version_mismatch = match &e {
+                    TransportError::VersionMismatch {
+                        peer_id,
+                        local_version,
+                        remote_version,
+                    } => Some((peer_id.clone(), *local_version, *remote_version)),
+                    _ => None,
+                };
+                let error = if version_mismatch.is_some() {
+                    e.to_string()
+                } else {
+                    format!("连接被拒绝或握手失败: {e}")
+                };
                 let _ = tx.send(InternalEvent::OutboundFailed {
                     session_gen,
                     target: addr,
-                    error: format!("连接被拒绝或握手失败: {e}"),
+                    error,
+                    version_mismatch,
                     is_reconnect: false,
                     reconnect_device_id: None,
                     reply,
@@ -2171,6 +3145,7 @@ async fn spawn_outbound_connect(
                     session_gen,
                     target: addr,
                     error: "连接超时（6秒），请确认对端已开启监听且局域网/防火墙放行 UDP".to_owned(),
+                    version_mismatch: None,
                     is_reconnect: false,
                     reconnect_device_id: None,
                     reply,
@@ -2180,6 +3155,7 @@ async fn spawn_outbound_connect(
     });
 }
 
+#[allow(clippy::too_many_lines)]
 fn drive_auto_reconnect(st: &mut BackendState) {
     if !st.platform_ready || st.reconnect_targets.is_empty() {
         return;
@@ -2254,10 +3230,24 @@ fn drive_auto_reconnect(st: &mut BackendState) {
                     });
                 }
                 Ok(Err(e)) => {
+                    let version_mismatch = match &e {
+                        TransportError::VersionMismatch {
+                            peer_id,
+                            local_version,
+                            remote_version,
+                        } => Some((peer_id.clone(), *local_version, *remote_version)),
+                        _ => None,
+                    };
+                    let error = if version_mismatch.is_some() {
+                        e.to_string()
+                    } else {
+                        format!("自动重连失败: {e}")
+                    };
                     let _ = tx.send(InternalEvent::OutboundFailed {
                         session_gen,
                         target: addr,
-                        error: format!("自动重连失败: {e}"),
+                        error,
+                        version_mismatch,
                         is_reconnect: true,
                         reconnect_device_id: Some(dev_id),
                         reply: None,
@@ -2268,6 +3258,7 @@ fn drive_auto_reconnect(st: &mut BackendState) {
                         session_gen,
                         target: addr,
                         error: "自动重连超时".to_owned(),
+                        version_mismatch: None,
                         is_reconnect: true,
                         reconnect_device_id: Some(dev_id),
                         reply: None,
@@ -2486,7 +3477,7 @@ async fn handle_app_ipc_request(st: &mut BackendState, req: AppIpcRequest) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
+async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
     match ev {
         InternalEvent::ListenerReady {
             session_gen,
@@ -2497,10 +3488,16 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 return;
             }
             st.listening = true;
+            st.listen_port = bound_port;
             st.listen_addr = Some(listen_addr.clone());
+            let disc_profile = st.discovery_profile();
             if let Some(ref mut disc) = st.discovery
-                && let Err(e) =
-                    disc.advertise(&st.local_device, st.identity.fingerprint(), bound_port)
+                && let Err(e) = disc.advertise_with_profile(
+                    &st.local_device,
+                    st.identity.fingerprint(),
+                    bound_port,
+                    &disc_profile,
+                )
             {
                 st.push_log("warn", &format!("局域网广播注册失败（仍可手动直连）: {e}"));
             }
@@ -2579,6 +3576,8 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     let evicted = st.pending_inbound.remove(0);
                     evicted.session.close("too many pending inbound peers");
                 }
+                let (suggested_relation, owner_label, space_fp) =
+                    st.infer_relation_for_peer(&peer_id, &fp);
                 st.pending_inbound.push(PendingInboundSession {
                     pending_id,
                     device_id: peer_id.clone(),
@@ -2586,6 +3585,9 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     fingerprint: fp.clone(),
                     remote_addr,
                     received_at_ms: now_epoch_ms(),
+                    owner_label,
+                    space_fp,
+                    suggested_relation,
                     session,
                 });
                 let _ = st.proxy.send_event(UiPushEvent::AttentionPendingInbound);
@@ -2743,10 +3745,23 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             }
             st.push_state();
         }
+        InternalEvent::InboundVersionMismatch {
+            session_gen,
+            peer_id,
+            local_version,
+            remote_version,
+            message,
+        } => {
+            if session_gen != st.session_gen {
+                return;
+            }
+            record_version_mismatch(st, peer_id, local_version, remote_version, &message);
+        }
         InternalEvent::OutboundFailed {
             session_gen,
             target,
             error,
+            version_mismatch,
             is_reconnect,
             reconnect_device_id,
             reply,
@@ -2754,6 +3769,19 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             if session_gen != st.session_gen {
                 if let Some(tx) = reply {
                     let _ = tx.send(Err("session stopped".to_owned()));
+                }
+                return;
+            }
+            if let Some((peer_id, local_v, remote_v)) = version_mismatch {
+                if let Some(ref dev_id) = reconnect_device_id {
+                    st.reconnect_targets.remove(dev_id);
+                }
+                if !is_reconnect {
+                    st.connecting_count = st.connecting_count.saturating_sub(1);
+                }
+                record_version_mismatch(st, peer_id, local_v, remote_v, &error);
+                if let Some(tx) = reply {
+                    let _ = tx.send(Err(error));
                 }
                 return;
             }
@@ -2794,6 +3822,56 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
         } => {
             send_files_to_pinned_peer(st, pinned_target, edge.as_deref(), paths);
         }
+        InternalEvent::TableFilesPicked {
+            circle_id,
+            note,
+            paths,
+        } => {
+            publish_table_paths_async(st, circle_id, paths, note);
+        }
+        InternalEvent::TablePublishFinished { paths, result } => match result {
+            Ok(item) => {
+                // Persist locally staged file paths (for single/multi files) so items survive restart.
+                let mut persisted_files = Vec::new();
+                if let SharedTableKind::Files { ref entries } = item.kind
+                    && paths.len() == entries.len()
+                    && paths.iter().all(|p| p.is_file())
+                {
+                    for (entry, path) in entries.iter().zip(paths.iter()) {
+                        persisted_files.push((entry.relative_path.clone(), path.clone()));
+                    }
+                }
+                st.config
+                    .local_table_items
+                    .retain(|t| t.item.id != item.id);
+                st.config.local_table_items.insert(
+                    0,
+                    PersistedTableItem {
+                        item: item.clone(),
+                        files: persisted_files,
+                    },
+                );
+                st.config.local_table_items.truncate(32);
+                let _ = st.persist_config();
+
+                st.shared_table_items
+                    .retain(|existing| !(existing.source == item.source && existing.id == item.id));
+                st.shared_table_items.insert(0, item.clone());
+                st.shared_table_items.truncate(64);
+                st.push_log("ok", &format!("已放到共享茶几（#{}）", item.id.0));
+                st.push_toast(
+                    "ok",
+                    "已放到共享茶几",
+                    "同一共享圈内的在线成员现已可见，可自行拿取副本。",
+                    Some("share"),
+                );
+                st.push_state();
+            }
+            Err(e) => {
+                st.push_log("error", &format!("放到共享茶几失败: {e}"));
+                st.push_toast("error", "放到共享茶几失败", &e, None);
+            }
+        },
         InternalEvent::FilesSendFinished {
             target_id,
             first_name,
@@ -2813,6 +3891,171 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 st.push_toast("error", "文件发送失败", &err, Some("share"));
             }
         },
+        InternalEvent::StartupAutoCheckUpdates => {
+            if st.config.auto_check_updates && !st.update_in_flight {
+                start_local_update_check(st, false, false, None, None);
+            }
+        }
+        InternalEvent::UpdateCheckFinished {
+            manual,
+            auto_install,
+            result,
+        } => {
+            st.update_in_flight = false;
+            st.local_update.updated_at_ms = now_epoch_ms();
+            let pending_space_all = std::mem::take(&mut st.pending_space_update_after_check);
+            match result {
+                Ok(CheckOutcome::UpToDate { latest_version }) => {
+                    st.cached_release = None;
+                    st.local_update.available_version = None;
+                    st.local_update.release_notes = None;
+                    st.local_update.downloaded_bytes = 0;
+                    st.local_update.total_bytes = 0;
+                    st.local_update.stage = UpdateStage::UpToDate;
+                    st.local_update.message = Some(format!("当前已是最新版本 v{latest_version}"));
+                    st.broadcast_local_update_status();
+                    st.push_state();
+                    if pending_space_all {
+                        let triggered = trigger_all_personal_peers_update(st, false);
+                        if triggered > 0 {
+                            st.push_toast(
+                                "info",
+                                &format!("本机已是最新，已触发 {triggered} 台空间设备更新"),
+                                "远端设备更新完成后将自动重连回当前空间。",
+                                None,
+                            );
+                        } else {
+                            st.push_toast(
+                                "ok",
+                                "空间内全部设备已是最新版本",
+                                &format!("当前版本 v{latest_version}"),
+                                None,
+                            );
+                        }
+                    } else if manual {
+                        st.push_toast(
+                            "ok",
+                            "当前已是最新版本",
+                            &format!("Unbezel v{latest_version} 无需更新。"),
+                            None,
+                        );
+                    }
+                }
+                Ok(CheckOutcome::Available(release)) => {
+                    let version = release.version.clone();
+                    st.local_update.available_version = Some(version.clone());
+                    st.local_update.release_notes = if release.notes.trim().is_empty() {
+                        None
+                    } else {
+                        Some(release.notes.clone())
+                    };
+                    st.local_update.downloaded_bytes = 0;
+                    st.local_update.total_bytes = release.artifact.size;
+                    st.local_update.stage = UpdateStage::Available;
+                    st.local_update.message = Some(format!("可更新至 v{version}"));
+                    st.cached_release = Some(release.clone());
+                    st.broadcast_local_update_status();
+                    st.push_log("ok", &format!("发现 Unbezel 新版本 v{version}"));
+                    st.push_state();
+
+                    if pending_space_all {
+                        let triggered = trigger_all_personal_peers_update(st, false);
+                        if triggered > 0 {
+                            st.push_log(
+                                "info",
+                                &format!("已向 {triggered} 台个人空间设备下发更新指令，同时开始更新本机"),
+                            );
+                        }
+                        start_local_download_and_install(st, release);
+                    } else if auto_install {
+                        start_local_download_and_install(st, release);
+                    } else if manual
+                        || st.config.skipped_update_version.as_deref() != Some(version.as_str())
+                    {
+                        st.push_toast(
+                            "info",
+                            &format!("发现新版本 v{version}"),
+                            "可点击顶部横幅一键更新本机或空间内全部设备。",
+                            None,
+                        );
+                    }
+                }
+                Err(err) => {
+                    st.local_update.stage = UpdateStage::Failed;
+                    st.local_update.message = Some(err.clone());
+                    st.broadcast_local_update_status();
+                    st.push_log("warn", &format!("检查更新失败：{err}"));
+                    st.push_state();
+                    if manual || auto_install || pending_space_all {
+                        st.push_toast("warn", "检查更新失败", &err, None);
+                    }
+                }
+            }
+        }
+        InternalEvent::UpdateDownloadProgress {
+            version,
+            received,
+            total,
+        } => {
+            st.local_update.stage = UpdateStage::Downloading;
+            st.local_update.available_version = Some(version);
+            st.local_update.downloaded_bytes = received;
+            st.local_update.total_bytes = total;
+            st.local_update.message = None;
+            st.local_update.updated_at_ms = now_epoch_ms();
+            st.broadcast_local_update_status();
+            st.push_state();
+        }
+        InternalEvent::UpdateDownloadFinished { version, result } => {
+            st.update_in_flight = false;
+            match result {
+                Ok(staged) => {
+                    st.local_update.stage = UpdateStage::Installing;
+                    st.local_update.message = Some(format!("正在安装 v{version}…"));
+                    st.local_update.updated_at_ms = now_epoch_ms();
+                    st.broadcast_local_update_status();
+                    st.push_state();
+
+                    match updater::spawn_apply_helper(&staged) {
+                        Ok(()) => {
+                            st.local_update.stage = UpdateStage::Restarting;
+                            st.local_update.message =
+                                Some(format!("正在重启以完成 v{version} 更新…"));
+                            st.local_update.updated_at_ms = now_epoch_ms();
+                            st.broadcast_local_update_status();
+                            st.push_log(
+                                "ok",
+                                &format!("v{version} 校验通过，正在切换版本并自动重启…"),
+                            );
+                            st.push_state();
+                            // Let control frames (including remote triggers & Restarting status) flush.
+                            time::sleep(Duration::from_millis(450)).await;
+                            st.stop_listener().await;
+                            st.disconnect_all_peers();
+                            let _ = st.proxy.send_event(UiPushEvent::QuitForUpdate);
+                        }
+                        Err(err) => {
+                            st.local_update.stage = UpdateStage::Failed;
+                            st.local_update.message = Some(err.clone());
+                            st.local_update.updated_at_ms = now_epoch_ms();
+                            st.broadcast_local_update_status();
+                            st.push_log("error", &format!("启动更新安装器失败：{err}"));
+                            st.push_toast("error", "安装更新失败", &err, None);
+                            st.push_state();
+                        }
+                    }
+                }
+                Err(err) => {
+                    st.local_update.stage = UpdateStage::Failed;
+                    st.local_update.message = Some(err.clone());
+                    st.local_update.updated_at_ms = now_epoch_ms();
+                    st.broadcast_local_update_status();
+                    st.push_log("error", &format!("下载或校验 v{version} 失败：{err}"));
+                    st.push_toast("error", "更新失败", &err, None);
+                    st.push_state();
+                }
+            }
+        }
         InternalEvent::Hub(note) => match note {
             HubNotification::PeerConnected(snap) => {
                 if let Some(entry) = st.reconnect_targets.get_mut(snap.device.id.as_str()) {
@@ -2839,9 +4082,23 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     &format!("延迟 {:.1}ms · 拖动屏幕可实时调整跨屏位置", snap.rtt_ms),
                     None,
                 );
+                if let Some(ref hub) = st.hub_client {
+                    let _ = hub.send_update_status(snap.device.id.clone(), st.local_update.clone());
+                    let _ = hub.query_peer_update_status(Some(snap.device.id.clone()));
+                }
             }
             HubNotification::PeerDisconnected { device_id, reason } => {
                 st.peer_fingerprints.remove(device_id.as_str());
+                if let Some(upd) = st.peer_updates.get_mut(device_id.as_str()) {
+                    if upd.stage == UpdateStage::Restarting || upd.stage == UpdateStage::Installing
+                    {
+                        upd.stage = UpdateStage::Restarting;
+                        upd.message = Some("设备正在重启安装新版，等待自动重连…".to_owned());
+                        upd.updated_at_ms = now_epoch_ms();
+                    } else {
+                        st.peer_updates.remove(device_id.as_str());
+                    }
+                }
                 for item in &mut st.parked_shelf {
                     if item.source == device_id.as_str() {
                         "expired".clone_into(&mut item.status);
@@ -3050,6 +4307,109 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 st.shelf_files.truncate(30);
                 st.push_state();
             }
+            HubNotification::ControlLeaseChanged(info) => {
+                st.control_lease = info.clone();
+                if let Some(ref holder) = info.holder {
+                    let label = info.holder_label.as_deref().unwrap_or(holder.as_str());
+                    st.push_log("info", &format!("共享设备控制权已由「{label}」持有"));
+                } else {
+                    st.push_log("info", "共享设备控制权已释放（当前空闲）");
+                }
+                st.push_state();
+            }
+            HubNotification::ControlBusy {
+                target,
+                holder,
+                holder_label,
+            } => {
+                let msg = format!(
+                    "共享设备「{target}」当前正由「{holder_label}」（{holder}）使用中，请稍候或等待其释放。"
+                );
+                st.push_log("warn", &msg);
+                st.push_toast("warn", "共享设备正在被使用", &msg, Some("desk"));
+                st.push_state();
+            }
+            HubNotification::TableItemAdded(item) => {
+                let is_remote = item.source != st.local_device.id;
+                st.shared_table_items
+                    .retain(|existing| !(existing.source == item.source && existing.id == item.id));
+                st.shared_table_items.insert(0, item.clone());
+                st.shared_table_items.truncate(64);
+                if is_remote {
+                    let summary = match &item.kind {
+                        SharedTableKind::TextSnippet { preview, .. } => {
+                            format!("{} 放了一段文字到茶几：{preview}", item.owner_label)
+                        }
+                        SharedTableKind::Files { entries } => format!(
+                            "{} 放了 {} 个文件到茶几（{}）",
+                            item.owner_label,
+                            entries.len(),
+                            format_bytes(item.total_bytes)
+                        ),
+                    };
+                    st.push_log("info", &summary);
+                    st.push_toast("info", "共享茶几有新内容", &summary, Some("share"));
+                }
+                st.push_state();
+            }
+            HubNotification::TableItemRemoved {
+                circle_id,
+                payload_id,
+            } => {
+                st.shared_table_items
+                    .retain(|t| !(t.circle_id == circle_id && t.id == payload_id));
+                st.config
+                    .local_table_items
+                    .retain(|t| !(t.item.circle_id == circle_id && t.item.id == payload_id));
+                st.push_state();
+            }
+            HubNotification::TableSnapshotUpdated { circle_id, items } => {
+                for item in items {
+                    if item.circle_id == circle_id {
+                        st.shared_table_items.retain(|existing| {
+                            !(existing.source == item.source && existing.id == item.id)
+                        });
+                        st.shared_table_items.push(item);
+                    }
+                }
+                st.shared_table_items
+                    .sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+                st.shared_table_items.truncate(64);
+                st.push_state();
+            }
+            HubNotification::PeerUpdateStatus(status) => {
+                let peer_key = status.device.as_str().to_owned();
+                let was_restarting = st
+                    .peer_updates
+                    .get(&peer_key)
+                    .is_some_and(|prev| {
+                        prev.stage == UpdateStage::Restarting
+                            && is_newer_version(&prev.current_version, &status.current_version)
+                    });
+                let reported_ver = status.current_version.clone();
+                st.peer_updates.insert(peer_key.clone(), status);
+                if was_restarting {
+                    st.push_log(
+                        "ok",
+                        &format!("空间设备 `{peer_key}` 已升级至 v{reported_ver} 并重新上线"),
+                    );
+                    st.push_toast(
+                        "ok",
+                        &format!("{peer_key} 更新完成"),
+                        &format!("已成功升级至 v{reported_ver} 并自动重连。"),
+                        None,
+                    );
+                }
+                st.push_state();
+            }
+            HubNotification::RemoteUpdateQuery { from } => {
+                if let Some(ref hub) = st.hub_client {
+                    let _ = hub.send_update_status(from, st.local_update.clone());
+                }
+            }
+            HubNotification::RemoteUpdateRequested { from, request } => {
+                handle_remote_update_request(st, from, request);
+            }
             HubNotification::Warning(w) => {
                 if w.contains("bulk") || w.contains("shelf") {
                     for item in &mut st.parked_shelf {
@@ -3066,6 +4426,41 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             }
         },
     }
+}
+
+fn record_version_mismatch(
+    st: &mut BackendState,
+    peer_id: String,
+    local_version: u16,
+    remote_version: u16,
+    message: &str,
+) {
+    let now = now_epoch_ms();
+    st.version_mismatches.retain(|m| m.peer_id != peer_id);
+    st.version_mismatches.insert(
+        0,
+        VersionMismatchDto {
+            peer_id: peer_id.clone(),
+            local_version,
+            remote_version,
+            message: message.to_owned(),
+            ts_ms: now,
+        },
+    );
+    st.version_mismatches.truncate(6);
+
+    // Throttle repeated toasts/logs when an older peer auto-reconnects in a loop.
+    let key = (peer_id, remote_version);
+    let should_notify = st
+        .last_mismatch_toast_ms
+        .get(&key)
+        .is_none_or(|last| now.saturating_sub(*last) >= 60_000);
+    if should_notify {
+        st.last_mismatch_toast_ms.insert(key, now);
+        st.push_log("warn", message);
+        st.push_toast("warn", "检测到不兼容的 Unbezel 版本", message, Some("desk"));
+    }
+    st.push_state();
 }
 
 fn build_trust_store_from_config(config: &AppConfig) -> TrustStore {
@@ -3128,6 +4523,25 @@ async fn run_multi_peer_listener(
                     let _ = tx.send(InternalEvent::SessionAccepted { session_gen, session });
                 }
                 Ok(None) => break,
+                Err(TransportError::VersionMismatch {
+                    peer_id,
+                    local_version,
+                    remote_version,
+                }) => {
+                    let message = TransportError::VersionMismatch {
+                        peer_id: peer_id.clone(),
+                        local_version,
+                        remote_version,
+                    }
+                    .to_string();
+                    let _ = tx.send(InternalEvent::InboundVersionMismatch {
+                        session_gen,
+                        peer_id,
+                        local_version,
+                        remote_version,
+                        message,
+                    });
+                }
                 Err(e) => {
                     let _ = tx.send(InternalEvent::Hub(HubNotification::Warning(format!(
                         "接受连接失败: {e}"
@@ -3304,6 +4718,12 @@ fn handle_discovery_event(st: &mut BackendState, ev: DiscoveryEvent) {
             platform,
             fingerprint,
             addrs,
+            protocol_version,
+            app_version,
+            owner_label,
+            space_fp,
+            device_mode,
+            circle_ids,
         }) => {
             if device_id == st.local_device.id {
                 return;
@@ -3347,6 +4767,12 @@ fn handle_discovery_event(st: &mut BackendState, ev: DiscoveryEvent) {
                         fingerprint,
                         addr: primary.to_string(),
                         addrs: addr_strings,
+                        protocol_version,
+                        app_version,
+                        owner_label,
+                        space_fp,
+                        device_mode,
+                        circle_ids,
                     },
                 );
                 st.push_state();
@@ -3482,6 +4908,273 @@ fn reveal_file_in_os(path: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn start_local_update_check(
+    st: &mut BackendState,
+    manual: bool,
+    auto_install: bool,
+    remote_manifest_override: Option<&str>,
+    target_version_hint: Option<String>,
+) {
+    if st.update_in_flight {
+        if manual {
+            st.push_toast("info", "更新任务进行中", "请等待当前检查或下载完成。", None);
+        }
+        return;
+    }
+    if !self_update_supported() {
+        st.local_update.stage = UpdateStage::Unsupported;
+        st.local_update.message = Some("当前运行环境不支持应用内自动更新".to_owned());
+        st.local_update.updated_at_ms = now_epoch_ms();
+        st.broadcast_local_update_status();
+        st.push_state();
+        return;
+    }
+
+    let manifest_url = resolve_manifest_url(
+        Some(st.config.update_manifest_url.as_str()),
+        remote_manifest_override,
+    );
+    st.update_in_flight = true;
+    st.local_update.stage = UpdateStage::Checking;
+    st.local_update.message = Some("正在检查更新…".to_owned());
+    st.local_update.updated_at_ms = now_epoch_ms();
+    st.broadcast_local_update_status();
+    st.push_state();
+
+    let tx = st.internal_tx.clone();
+    tokio::spawn(async move {
+        let result = updater::check_update(&manifest_url, target_version_hint.as_deref()).await;
+        let _ = tx.send(InternalEvent::UpdateCheckFinished {
+            manual,
+            auto_install,
+            result,
+        });
+    });
+}
+
+fn start_local_download_and_install(st: &mut BackendState, release: AvailableRelease) {
+    if st.update_in_flight {
+        st.push_toast("info", "更新任务进行中", "正在下载或安装更新，请稍候。", None);
+        return;
+    }
+    let version = release.version.clone();
+    st.update_in_flight = true;
+    st.local_update.stage = UpdateStage::Downloading;
+    st.local_update.available_version = Some(version.clone());
+    st.local_update.downloaded_bytes = 0;
+    st.local_update.total_bytes = release.artifact.size;
+    st.local_update.message = Some(format!("正在下载 v{version}…"));
+    st.local_update.updated_at_ms = now_epoch_ms();
+    st.broadcast_local_update_status();
+    st.push_log("info", &format!("开始下载 Unbezel v{version} 更新包…"));
+    st.push_state();
+
+    let tx = st.internal_tx.clone();
+    tokio::spawn(async move {
+        let ver_for_progress = version.clone();
+        let tx_progress = tx.clone();
+        let result = updater::download_verify_and_stage(&release, move |received, total| {
+            let _ = tx_progress.send(InternalEvent::UpdateDownloadProgress {
+                version: ver_for_progress.clone(),
+                received,
+                total,
+            });
+        })
+        .await;
+        let _ = tx.send(InternalEvent::UpdateDownloadFinished { version, result });
+    });
+}
+
+fn build_outbound_update_trigger(st: &BackendState, check_only: bool) -> UpdateTriggerRequest {
+    let manifest_override = {
+        let resolved = resolve_manifest_url(Some(st.config.update_manifest_url.as_str()), None);
+        if resolved == updater::DEFAULT_MANIFEST_URL {
+            None
+        } else {
+            Some(resolved)
+        }
+    };
+    UpdateTriggerRequest {
+        request_id: 0,
+        target_version: st.local_update.available_version.clone(),
+        channel: "stable".to_owned(),
+        manifest_url: manifest_override,
+        check_only,
+    }
+}
+
+fn trigger_single_peer_update(st: &mut BackendState, device_id: &str, check_only: bool) -> bool {
+    let Some(ref hub) = st.hub_client else {
+        st.push_toast("warn", "引擎尚未就绪", "当前未连接到任何空间设备。", None);
+        return false;
+    };
+    if !st
+        .connected_peers
+        .iter()
+        .any(|p| p.device.id.as_str() == device_id)
+    {
+        st.push_toast("warn", "设备未连接", &format!("设备 `{device_id}` 当前不在线。"), None);
+        return false;
+    }
+    if st.peer_relation_for_device(device_id) != PeerRelation::Personal {
+        st.push_toast(
+            "warn",
+            "仅支持更新个人空间设备",
+            &format!("`{device_id}` 不是个人空间设备，出于安全边界无法远程触发更新。"),
+            None,
+        );
+        return false;
+    }
+
+    let req = build_outbound_update_trigger(st, check_only);
+    match hub.trigger_remote_update(DeviceId::new(device_id), req) {
+        Ok(_) => {
+            let action = if check_only { "检查更新" } else { "立即更新" };
+            st.push_log("info", &format!("已向空间设备 `{device_id}` 发送{action}指令"));
+            if !check_only {
+                let entry = st
+                    .peer_updates
+                    .entry(device_id.to_owned())
+                    .or_insert_with(|| DeviceUpdateStatus {
+                        device: DeviceId::new(device_id),
+                        ..DeviceUpdateStatus::default()
+                    });
+                entry.stage = UpdateStage::Checking;
+                entry.message = Some("已下发更新指令，等待设备响应…".to_owned());
+                entry.updated_at_ms = now_epoch_ms();
+                st.push_state();
+            }
+            true
+        }
+        Err(err) => {
+            st.push_log("warn", &format!("向 `{device_id}` 发送更新指令失败：{err}"));
+            false
+        }
+    }
+}
+
+fn trigger_all_personal_peers_update(st: &mut BackendState, check_only: bool) -> usize {
+    let personal_ids: Vec<String> = st
+        .connected_peers
+        .iter()
+        .map(|p| p.device.id.as_str().to_owned())
+        .filter(|id| st.peer_relation_for_device(id) == PeerRelation::Personal)
+        .collect();
+
+    let mut triggered = 0usize;
+    for id in personal_ids {
+        if !check_only {
+            let peer_already_latest = st.peer_updates.get(&id).is_some_and(|pst| {
+                let local_target = st
+                    .local_update
+                    .available_version
+                    .as_deref()
+                    .unwrap_or(APP_VERSION);
+                pst.available_version.is_none()
+                    && !is_newer_version(&pst.current_version, local_target)
+                    && pst.stage == UpdateStage::UpToDate
+            });
+            if peer_already_latest {
+                continue;
+            }
+        }
+        if trigger_single_peer_update(st, &id, check_only) {
+            triggered += 1;
+        }
+    }
+    triggered
+}
+
+fn trigger_space_update_all(st: &mut BackendState) {
+    if st.update_in_flight {
+        st.push_toast("info", "更新任务进行中", "请等待当前更新流程完成。", None);
+        return;
+    }
+
+    if let Some(release) = st.cached_release.clone() {
+        // Trigger connected personal peers first so commands go out over QUIC before local restarts.
+        let remote_count = trigger_all_personal_peers_update(st, false);
+        if remote_count > 0 {
+            st.push_toast(
+                "info",
+                &format!("已启动空间一键更新（本机 + {remote_count} 台设备）"),
+                "所有个人空间设备将并发下载安装，完成后自动重连回当前空间。",
+                None,
+            );
+        }
+        start_local_download_and_install(st, release);
+        return;
+    }
+
+    // No cached local release yet: check local first; when finished, `pending_space_update_after_check`
+    // will trigger all peers (and local if local is also behind).
+    st.pending_space_update_after_check = true;
+    start_local_update_check(st, true, false, None, None);
+}
+
+fn handle_remote_update_request(
+    st: &mut BackendState,
+    from: DeviceId,
+    request: UpdateTriggerRequest,
+) {
+    let relation = st.peer_relation_for_device(from.as_str());
+    if relation != PeerRelation::Personal {
+        st.push_log(
+            "warn",
+            &format!("已拒绝来自非个人空间设备 `{from}` 的远程更新请求"),
+        );
+        if let Some(ref hub) = st.hub_client {
+            let mut denied = st.local_update.clone();
+            denied.stage = UpdateStage::Denied;
+            denied.message = Some("仅允许同个人空间内的设备触发远程更新".to_owned());
+            denied.updated_at_ms = now_epoch_ms();
+            let _ = hub.send_update_status(from, denied);
+        }
+        return;
+    }
+
+    if !request.check_only && !st.config.allow_remote_update {
+        st.push_log(
+            "warn",
+            &format!("已拒绝来自 `{from}` 的远程安装更新请求（本机已关闭「允许主控端远程更新」）"),
+        );
+        if let Some(ref hub) = st.hub_client {
+            let mut denied = st.local_update.clone();
+            denied.stage = UpdateStage::Denied;
+            denied.message = Some("目标设备已关闭「允许同空间主控端触发更新」".to_owned());
+            denied.updated_at_ms = now_epoch_ms();
+            let _ = hub.send_update_status(from, denied);
+        }
+        return;
+    }
+
+    let action = if request.check_only {
+        "检查更新"
+    } else {
+        "一键更新"
+    };
+    st.push_log(
+        "info",
+        &format!("收到同个人空间设备 `{from}` 发起的{action}指令"),
+    );
+    if !request.check_only {
+        st.push_toast(
+            "info",
+            &format!("主控端 `{from}` 已发起更新"),
+            "正在从受信任更新源下载校验新版本，完成后自动重启并重连。",
+            None,
+        );
+    }
+
+    start_local_update_check(
+        st,
+        false,
+        !request.check_only,
+        request.manifest_url.as_deref(),
+        request.target_version,
+    );
 }
 
 fn now_epoch_ms() -> u64 {

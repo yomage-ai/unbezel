@@ -1,0 +1,784 @@
+//! End-to-end tests for multi-person clipboard isolation, shared-device control leases,
+//! Pocket-role enforcement for circle members, and Shared Coffee Table (共享茶几) multi-copy
+//! file/folder/text exchange with late-join synchronization.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
+
+use tokio::time::timeout;
+use unbezel_platform::{MockPlatform, PlatformEvent, mock::InjectedAction};
+use unbezel_proto::{
+    DeviceCapabilities, DeviceId, DeviceInfo, DeviceMode, DeviceRole, DisplaySpec, Edge, KeyCode,
+    KeyState, PeerAccessPolicy, PeerRelation, Platform, SharedTableKind,
+};
+use unbezel_runtime::{
+    DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig, HubNotification, split_platform_bundle,
+};
+use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
+
+fn make_dev(id: &str, platform: Platform) -> DeviceInfo {
+    DeviceInfo::new(
+        DeviceId::new(id),
+        format!("Device {id}"),
+        platform,
+        DeviceRole::Control,
+        DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+        DeviceCapabilities::desktop_full(),
+    )
+}
+
+fn bind_node(dev: &DeviceInfo) -> QuicNode {
+    let id = NodeIdentity::generate(dev.id.as_str()).expect("generate node identity");
+    QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        dev.clone(),
+        id,
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .expect("bind quic node")
+}
+
+async fn connect_pair(
+    client_node: &QuicNode,
+    server_node: &QuicNode,
+) -> (unbezel_transport::PeerSession, unbezel_transport::PeerSession) {
+    let addr = server_node.local_addr().expect("server addr");
+    let (c, s) = tokio::join!(client_node.connect(addr), server_node.accept());
+    (
+        c.expect("client connect"),
+        s.expect("server accept").expect("accepted session"),
+    )
+}
+
+async fn recv_until<F>(
+    hub: &mut DeskHubHandle,
+    wait: Duration,
+    mut pred: F,
+) -> Option<HubNotification>
+where
+    F: FnMut(&HubNotification) -> bool,
+{
+    timeout(wait, async {
+        while let Some(note) = hub.notifications.recv().await {
+            if pred(&note) {
+                return Some(note);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn clipboard_isolation_between_personal_family_and_shared_devices() {
+    let base = std::env::temp_dir().join(format!(
+        "unbezel-clip-iso-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    for name in ["me-mac", "me-win", "family-pc", "shared-mini"] {
+        std::fs::create_dir_all(base.join(name)).unwrap();
+    }
+
+    let me_mac_dev = make_dev("me-mac", Platform::MacOs);
+    let me_win_dev = make_dev("me-win", Platform::Windows);
+    let family_dev = make_dev("family-pc", Platform::MacOs);
+    let shared_dev = make_dev("shared-mini", Platform::MacOs);
+
+    let me_mac_node = bind_node(&me_mac_dev);
+    let me_win_node = bind_node(&me_win_dev);
+    let family_node = bind_node(&family_dev);
+    let shared_node = bind_node(&shared_dev);
+
+    let (mac_mock, mac_bundle) = MockPlatform::create();
+    let (win_mock, win_bundle) = MockPlatform::create();
+    let (fam_mock, fam_bundle) = MockPlatform::create();
+    let (shr_mock, shr_bundle) = MockPlatform::create();
+
+    let (mac_svcs, mac_rx) = split_platform_bundle(mac_bundle).unwrap();
+    let (win_svcs, win_rx) = split_platform_bundle(win_bundle).unwrap();
+    let (fam_svcs, fam_rx) = split_platform_bundle(fam_bundle).unwrap();
+    let (shr_svcs, shr_rx) = split_platform_bundle(shr_bundle).unwrap();
+
+    let mut mac_cfg = HubConfig::new(Edge::Right, base.join("me-mac"));
+    mac_cfg.poll_local_clipboard = false;
+    let mut win_cfg = HubConfig::new(Edge::Left, base.join("me-win"));
+    win_cfg.poll_local_clipboard = false;
+    let mut fam_cfg = HubConfig::new(Edge::Left, base.join("family-pc"));
+    fam_cfg.poll_local_clipboard = false;
+    let mut shr_cfg = HubConfig::new(Edge::Left, base.join("shared-mini"));
+    shr_cfg.poll_local_clipboard = false;
+    shr_cfg.device_mode = DeviceMode::Shared;
+
+    let mut mac_hub = DeskHubRuntime::spawn(me_mac_dev.clone(), mac_svcs, mac_rx, mac_cfg).unwrap();
+    let mut win_hub = DeskHubRuntime::spawn(me_win_dev.clone(), win_svcs, win_rx, win_cfg).unwrap();
+    let mut fam_hub = DeskHubRuntime::spawn(family_dev.clone(), fam_svcs, fam_rx, fam_cfg).unwrap();
+    let mut shr_hub = DeskHubRuntime::spawn(shared_dev.clone(), shr_svcs, shr_rx, shr_cfg).unwrap();
+
+    // Configure per-peer policies BEFORE connecting:
+    // me-mac <-> me-win: Personal (clipboard AutoSync)
+    // me-mac <-> family-pc: CircleMember (clipboard Isolated)
+    // me-mac <-> shared-mini: SharedDevice (clipboard Isolated)
+    mac_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("me-win"),
+            PeerAccessPolicy::for_relation(PeerRelation::Personal),
+        )
+        .unwrap();
+    mac_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("family-pc"),
+            PeerAccessPolicy::for_relation(PeerRelation::CircleMember),
+        )
+        .unwrap();
+    mac_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("shared-mini"),
+            PeerAccessPolicy::for_relation(PeerRelation::SharedDevice),
+        )
+        .unwrap();
+
+    fam_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("me-mac"),
+            PeerAccessPolicy::for_relation(PeerRelation::CircleMember),
+        )
+        .unwrap();
+    shr_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("me-mac"),
+            PeerAccessPolicy::for_relation(PeerRelation::SharedDevice),
+        )
+        .unwrap();
+
+    let (mac_to_win, win_from_mac) = connect_pair(&me_mac_node, &me_win_node).await;
+    let (mac_to_fam, fam_from_mac) = connect_pair(&me_mac_node, &family_node).await;
+    let (mac_to_shr, shr_from_mac) = connect_pair(&me_mac_node, &shared_node).await;
+
+    for (hub, sess) in [
+        (&mac_hub, mac_to_win),
+        (&win_hub, win_from_mac),
+        (&mac_hub, mac_to_fam),
+        (&fam_hub, fam_from_mac),
+        (&mac_hub, mac_to_shr),
+        (&shr_hub, shr_from_mac),
+    ] {
+        hub.client()
+            .send(HubCommand::AddPeer {
+                session: sess,
+                preferred_edge: None,
+                origin_mm: None,
+            })
+            .unwrap();
+    }
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1) me-mac publishes a private secret clipboard item.
+    mac_mock.set_local_clipboard("text/plain", b"secret-dev-token-999".to_vec());
+    mac_hub
+        .client()
+        .send(HubCommand::PublishLocalClipboardNow)
+        .unwrap();
+
+    // me-win (Personal) MUST receive the offer and be able to materialize it.
+    let win_offer = recv_until(&mut win_hub, Duration::from_secs(2), |n| {
+        matches!(n, HubNotification::ClipboardOfferReceived(_))
+    })
+    .await;
+    assert!(win_offer.is_some(), "personal device me-win must receive clipboard offer");
+
+    win_hub
+        .client()
+        .send(HubCommand::RequestRemoteClipboardPaste {
+            mime_type: "text/plain".to_owned(),
+        })
+        .unwrap();
+    let win_mat = recv_until(&mut win_hub, Duration::from_secs(2), |n| {
+        matches!(n, HubNotification::ClipboardMaterialized { .. })
+    })
+    .await;
+    assert!(win_mat.is_some(), "me-win must materialize clipboard bytes");
+    assert_eq!(
+        win_mock.get_clipboard_bytes("text/plain").as_deref(),
+        Some(b"secret-dev-token-999".as_slice())
+    );
+
+    // family-pc & shared-mini MUST NOT receive any clipboard offer!
+    let fam_offer = recv_until(&mut fam_hub, Duration::from_millis(200), |n| {
+        matches!(n, HubNotification::ClipboardOfferReceived(_))
+    })
+    .await;
+    assert!(fam_offer.is_none(), "family-pc must NOT receive me-mac clipboard offers");
+    assert!(fam_mock.get_clipboard_bytes("text/plain").is_none());
+    assert!(fam_mock.remote_lazy_offers().is_empty());
+
+    let shr_offer = recv_until(&mut shr_hub, Duration::from_millis(200), |n| {
+        matches!(n, HubNotification::ClipboardOfferReceived(_))
+    })
+    .await;
+    assert!(shr_offer.is_none(), "shared-mini must NOT receive me-mac clipboard offers");
+    assert!(shr_mock.get_clipboard_bytes("text/plain").is_none());
+    assert!(shr_mock.remote_lazy_offers().is_empty());
+
+    // 2) Reverse direction: family-pc & shared-mini clipboard changes must NOT leak into me-mac.
+    fam_mock.set_local_clipboard("text/plain", b"family-private-text".to_vec());
+    fam_hub
+        .client()
+        .send(HubCommand::PublishLocalClipboardNow)
+        .unwrap();
+    shr_mock.set_local_clipboard("text/plain", b"shared-host-text".to_vec());
+    shr_hub
+        .client()
+        .send(HubCommand::PublishLocalClipboardNow)
+        .unwrap();
+
+    let mac_leaked = recv_until(&mut mac_hub, Duration::from_millis(250), |n| {
+        matches!(n, HubNotification::ClipboardOfferReceived(_))
+    })
+    .await;
+    assert!(
+        mac_leaked.is_none(),
+        "me-mac must remain isolated from family-pc and shared-mini clipboards"
+    );
+
+    let _ = mac_hub.shutdown().await;
+    let _ = win_hub.shutdown().await;
+    let _ = fam_hub.shutdown().await;
+    let _ = shr_hub.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
+    let base = std::env::temp_dir().join(format!(
+        "unbezel-lease-e2e-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    for name in ["me-mac", "family-pc", "shared-mini"] {
+        std::fs::create_dir_all(base.join(name)).unwrap();
+    }
+
+    let me_mac_dev = make_dev("me-mac", Platform::MacOs);
+    let family_dev = make_dev("family-pc", Platform::MacOs);
+    let shared_dev = make_dev("shared-mini", Platform::MacOs);
+
+    let me_mac_node = bind_node(&me_mac_dev);
+    let family_node = bind_node(&family_dev);
+    let shared_node = bind_node(&shared_dev);
+
+    let (mac_mock, mac_bundle) = MockPlatform::create();
+    let (fam_mock, fam_bundle) = MockPlatform::create();
+    let (shr_mock, shr_bundle) = MockPlatform::create();
+
+    let (mac_svcs, mac_rx) = split_platform_bundle(mac_bundle).unwrap();
+    let (fam_svcs, fam_rx) = split_platform_bundle(fam_bundle).unwrap();
+    let (shr_svcs, shr_rx) = split_platform_bundle(shr_bundle).unwrap();
+
+    let mut mac_cfg = HubConfig::new(Edge::Right, base.join("me-mac"));
+    mac_cfg.poll_local_clipboard = false;
+    let mut fam_cfg = HubConfig::new(Edge::Right, base.join("family-pc"));
+    fam_cfg.poll_local_clipboard = false;
+    let mut shr_cfg = HubConfig::new(Edge::Left, base.join("shared-mini"));
+    shr_cfg.poll_local_clipboard = false;
+    shr_cfg.device_mode = DeviceMode::Shared;
+    shr_cfg.control_lease_idle_timeout = Duration::from_secs(5);
+
+    let mac_hub = DeskHubRuntime::spawn(me_mac_dev.clone(), mac_svcs, mac_rx, mac_cfg).unwrap();
+    let mut fam_hub = DeskHubRuntime::spawn(family_dev.clone(), fam_svcs, fam_rx, fam_cfg).unwrap();
+    let mut shr_hub = DeskHubRuntime::spawn(shared_dev.clone(), shr_svcs, shr_rx, shr_cfg).unwrap();
+
+    // Configure policies:
+    // me-mac <-> family-pc: CircleMember (input_control = false -> Pocket role!)
+    // me-mac <-> shared-mini: SharedDevice (input_control = true)
+    // family-pc <-> shared-mini: SharedDevice (input_control = true)
+    mac_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("family-pc"),
+            PeerAccessPolicy::for_relation(PeerRelation::CircleMember),
+        )
+        .unwrap();
+    mac_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("shared-mini"),
+            PeerAccessPolicy::for_relation(PeerRelation::SharedDevice),
+        )
+        .unwrap();
+    fam_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("me-mac"),
+            PeerAccessPolicy::for_relation(PeerRelation::CircleMember),
+        )
+        .unwrap();
+    fam_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("shared-mini"),
+            PeerAccessPolicy::for_relation(PeerRelation::SharedDevice),
+        )
+        .unwrap();
+    shr_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("me-mac"),
+            PeerAccessPolicy::for_relation(PeerRelation::SharedDevice),
+        )
+        .unwrap();
+    shr_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("family-pc"),
+            PeerAccessPolicy::for_relation(PeerRelation::SharedDevice),
+        )
+        .unwrap();
+
+    let (mac_to_shr, shr_from_mac) = connect_pair(&me_mac_node, &shared_node).await;
+    let (fam_to_shr, shr_from_fam) = connect_pair(&family_node, &shared_node).await;
+    let (mac_to_fam, fam_from_mac) = connect_pair(&me_mac_node, &family_node).await;
+
+    for (hub, sess) in [
+        (&mac_hub, mac_to_shr),
+        (&shr_hub, shr_from_mac),
+        (&fam_hub, fam_to_shr),
+        (&shr_hub, shr_from_fam),
+        (&mac_hub, mac_to_fam),
+        (&fam_hub, fam_from_mac),
+    ] {
+        hub.client()
+            .send(HubCommand::AddPeer {
+                session: sess,
+                preferred_edge: None,
+                origin_mm: None,
+            })
+            .unwrap();
+    }
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1) Verify family-pc is registered as DeviceRole::Pocket on me-mac (cannot edge-cross).
+    let mac_peers = mac_hub.client().list_peers().await.unwrap();
+    let fam_snap = mac_peers
+        .iter()
+        .find(|p| p.device.id.as_str() == "family-pc")
+        .expect("family-pc connected");
+    assert_eq!(
+        fam_snap.device.role,
+        DeviceRole::Pocket,
+        "CircleMember peer must be enforced as DeviceRole::Pocket"
+    );
+
+    // 2) me-mac acquires control of shared-mini and injects KeyA.
+    mac_hub
+        .client()
+        .send(HubCommand::FocusDevice {
+            target: DeviceId::new("shared-mini"),
+        })
+        .unwrap();
+    let lease_acquired = recv_until(&mut shr_hub, Duration::from_secs(2), |n| {
+        matches!(
+            n,
+            HubNotification::ControlLeaseChanged(info)
+                if info.holder.as_ref().map(DeviceId::as_str) == Some("me-mac")
+        )
+    })
+    .await;
+    assert!(lease_acquired.is_some(), "shared-mini must grant lease to me-mac");
+
+    mac_mock.emit_event(PlatformEvent::Key {
+        code: KeyCode::KeyA,
+        state: KeyState::Down,
+        now_ms: 10,
+    });
+    mac_mock.emit_event(PlatformEvent::Key {
+        code: KeyCode::KeyA,
+        state: KeyState::Up,
+        now_ms: 20,
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let shr_events = shr_mock.injected_actions();
+    assert!(
+        shr_events
+            .iter()
+            .any(|e| matches!(e, InjectedAction::Key(KeyCode::KeyA, _))),
+        "shared-mini must receive KeyA from lease holder me-mac"
+    );
+
+    // 3) While me-mac holds the lease, family-pc tries to take focus & inject KeyB -> MUST be blocked with ControlBusy!
+    fam_hub
+        .client()
+        .send(HubCommand::FocusDevice {
+            target: DeviceId::new("shared-mini"),
+        })
+        .unwrap();
+    let busy = recv_until(&mut fam_hub, Duration::from_secs(2), |n| {
+        matches!(
+            n,
+            HubNotification::ControlBusy { target, holder, .. }
+                if target.as_str() == "shared-mini" && holder.as_str() == "me-mac"
+        )
+    })
+    .await;
+    assert!(
+        busy.is_some(),
+        "family-pc must receive ControlBusy while me-mac holds shared-mini"
+    );
+
+    fam_mock.emit_event(PlatformEvent::Key {
+        code: KeyCode::KeyB,
+        state: KeyState::Down,
+        now_ms: 30,
+    });
+    fam_mock.emit_event(PlatformEvent::Key {
+        code: KeyCode::KeyB,
+        state: KeyState::Up,
+        now_ms: 40,
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !shr_mock
+            .injected_actions()
+            .iter()
+            .any(|e| matches!(e, InjectedAction::Key(KeyCode::KeyB, _))),
+        "shared-mini must drop KeyB from blocked peer family-pc"
+    );
+
+    // 4) me-mac leaves shared-mini -> lease frees -> family-pc can now take control and type KeyB!
+    mac_hub.client().send(HubCommand::FocusLocal).unwrap();
+    let lease_freed = recv_until(&mut shr_hub, Duration::from_secs(2), |n| {
+        matches!(n, HubNotification::ControlLeaseChanged(info) if info.holder.is_none())
+    })
+    .await;
+    assert!(lease_freed.is_some(), "shared-mini lease must become free after FocusLeave");
+
+    fam_hub
+        .client()
+        .send(HubCommand::FocusDevice {
+            target: DeviceId::new("shared-mini"),
+        })
+        .unwrap();
+    let lease_fam = recv_until(&mut shr_hub, Duration::from_secs(2), |n| {
+        matches!(
+            n,
+            HubNotification::ControlLeaseChanged(info)
+                if info.holder.as_ref().map(DeviceId::as_str) == Some("family-pc")
+        )
+    })
+    .await;
+    assert!(lease_fam.is_some(), "family-pc must acquire lease once shared-mini is free");
+
+    fam_mock.emit_event(PlatformEvent::Key {
+        code: KeyCode::KeyB,
+        state: KeyState::Down,
+        now_ms: 50,
+    });
+    fam_mock.emit_event(PlatformEvent::Key {
+        code: KeyCode::KeyB,
+        state: KeyState::Up,
+        now_ms: 60,
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        shr_mock
+            .injected_actions()
+            .iter()
+            .any(|e| matches!(e, InjectedAction::Key(KeyCode::KeyB, _))),
+        "shared-mini must receive KeyB after family-pc acquires lease"
+    );
+
+    let _ = mac_hub.shutdown().await;
+    let _ = fam_hub.shutdown().await;
+    let _ = shr_hub.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
+    let base = std::env::temp_dir().join(format!(
+        "unbezel-table-e2e-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let mac_inbox = base.join("me-mac");
+    let fam_inbox = base.join("family-pc");
+    let shr_inbox = base.join("shared-mini");
+    let out_inbox = base.join("outsider-pc");
+    let album_dir = base.join("src-album").join("weekend");
+    std::fs::create_dir_all(&mac_inbox).unwrap();
+    std::fs::create_dir_all(&fam_inbox).unwrap();
+    std::fs::create_dir_all(&shr_inbox).unwrap();
+    std::fs::create_dir_all(&out_inbox).unwrap();
+    std::fs::create_dir_all(album_dir.join("day2")).unwrap();
+
+    std::fs::write(album_dir.join("photo1.txt"), b"hello-photo-1").unwrap();
+    std::fs::write(album_dir.join("day2").join("photo2.txt"), b"hello-photo-2-nested").unwrap();
+
+    let circle_id = "CR-HOME-0001".to_owned();
+
+    let me_mac_dev = make_dev("me-mac", Platform::MacOs);
+    let family_dev = make_dev("family-pc", Platform::MacOs);
+    let shared_dev = make_dev("shared-mini", Platform::MacOs);
+    let outsider_dev = make_dev("outsider-pc", Platform::Windows);
+
+    let me_mac_node = bind_node(&me_mac_dev);
+    let family_node = bind_node(&family_dev);
+    let shared_node = bind_node(&shared_dev);
+    let outsider_node = bind_node(&outsider_dev);
+
+    let (_m1, mac_bundle) = MockPlatform::create();
+    let (_m2, fam_bundle) = MockPlatform::create();
+    let (_m3, shr_bundle) = MockPlatform::create();
+    let (_m4, out_bundle) = MockPlatform::create();
+
+    let (mac_svcs, mac_rx) = split_platform_bundle(mac_bundle).unwrap();
+    let (fam_svcs, fam_rx) = split_platform_bundle(fam_bundle).unwrap();
+    let (shr_svcs, shr_rx) = split_platform_bundle(shr_bundle).unwrap();
+    let (out_svcs, out_rx) = split_platform_bundle(out_bundle).unwrap();
+
+    let mut mac_cfg = HubConfig::new(Edge::Right, mac_inbox);
+    mac_cfg.poll_local_clipboard = false;
+    mac_cfg.owner_label = "我".to_owned();
+    mac_cfg.circle_ids = vec![circle_id.clone()];
+
+    let mut fam_cfg = HubConfig::new(Edge::Left, fam_inbox.clone());
+    fam_cfg.poll_local_clipboard = false;
+    fam_cfg.owner_label = "家人".to_owned();
+    fam_cfg.circle_ids = vec![circle_id.clone()];
+
+    let mut shr_cfg = HubConfig::new(Edge::Left, shr_inbox.clone());
+    shr_cfg.poll_local_clipboard = false;
+    shr_cfg.device_mode = DeviceMode::Shared;
+    shr_cfg.circle_ids = vec![circle_id.clone()];
+
+    let mut out_cfg = HubConfig::new(Edge::Left, out_inbox);
+    out_cfg.poll_local_clipboard = false;
+    out_cfg.circle_ids = vec!["CR-OTHER-9999".to_owned()];
+
+    let mac_hub = DeskHubRuntime::spawn(me_mac_dev.clone(), mac_svcs, mac_rx, mac_cfg).unwrap();
+    let mut fam_hub = DeskHubRuntime::spawn(family_dev.clone(), fam_svcs, fam_rx, fam_cfg).unwrap();
+    let mut shr_hub = DeskHubRuntime::spawn(shared_dev.clone(), shr_svcs, shr_rx, shr_cfg).unwrap();
+    let mut out_hub = DeskHubRuntime::spawn(outsider_dev.clone(), out_svcs, out_rx, out_cfg).unwrap();
+
+    // Set circle-scoped policies
+    let mut fam_pol = PeerAccessPolicy::for_relation(PeerRelation::CircleMember);
+    fam_pol.circle_ids = vec![circle_id.clone()];
+    let mut shr_pol = PeerAccessPolicy::for_relation(PeerRelation::SharedDevice);
+    shr_pol.circle_ids = vec![circle_id.clone()];
+    let out_pol = PeerAccessPolicy::for_relation(PeerRelation::CircleMember); // no shared circle!
+
+    mac_hub
+        .client()
+        .set_peer_policy(DeviceId::new("family-pc"), fam_pol.clone())
+        .unwrap();
+    mac_hub
+        .client()
+        .set_peer_policy(DeviceId::new("shared-mini"), shr_pol.clone())
+        .unwrap();
+    mac_hub
+        .client()
+        .set_peer_policy(DeviceId::new("outsider-pc"), out_pol.clone())
+        .unwrap();
+    fam_hub
+        .client()
+        .set_peer_policy(DeviceId::new("me-mac"), fam_pol)
+        .unwrap();
+    shr_hub
+        .client()
+        .set_peer_policy(DeviceId::new("me-mac"), shr_pol)
+        .unwrap();
+    out_hub
+        .client()
+        .set_peer_policy(DeviceId::new("me-mac"), out_pol)
+        .unwrap();
+
+    // Connect family-pc and outsider-pc FIRST (shared-mini will join LATE!)
+    let (mac_to_fam, fam_from_mac) = connect_pair(&me_mac_node, &family_node).await;
+    let (mac_to_out, out_from_mac) = connect_pair(&me_mac_node, &outsider_node).await;
+    for (hub, sess) in [
+        (&mac_hub, mac_to_fam),
+        (&fam_hub, fam_from_mac),
+        (&mac_hub, mac_to_out),
+        (&out_hub, out_from_mac),
+    ] {
+        hub.client()
+            .send(HubCommand::AddPeer {
+                session: sess,
+                preferred_edge: None,
+                origin_mm: None,
+            })
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1) me-mac places a nested folder AND a text snippet onto the "CR-HOME-0001" coffee table.
+    let folder_item = mac_hub
+        .client()
+        .publish_table_files(
+            circle_id.clone(),
+            vec![album_dir.clone()],
+            Some("周末出游照片".to_owned()),
+            Some(3_600_000),
+        )
+        .await
+        .expect("publish folder to table");
+    assert_eq!(folder_item.file_count(), 2);
+
+    let text_item = mac_hub
+        .client()
+        .publish_table_text(
+            circle_id.clone(),
+            "快递取件码 8-2-19".to_owned(),
+            Some("菜鸟驿站".to_owned()),
+            Some(3_600_000),
+        )
+        .await
+        .expect("publish text to table");
+    assert!(matches!(text_item.kind, SharedTableKind::TextSnippet { .. }));
+
+    // family-pc immediately sees both items!
+    let mut fam_seen_folder = false;
+    let mut fam_seen_text = false;
+    for _ in 0..10 {
+        if fam_seen_folder && fam_seen_text {
+            break;
+        }
+        if let Some(HubNotification::TableItemAdded(it)) =
+            recv_until(&mut fam_hub, Duration::from_secs(2), |n| {
+                matches!(n, HubNotification::TableItemAdded(_))
+            })
+            .await
+        {
+            if it.id == folder_item.id {
+                fam_seen_folder = true;
+            }
+            if it.id == text_item.id {
+                fam_seen_text = true;
+            }
+        }
+    }
+    assert!(fam_seen_folder && fam_seen_text, "family-pc must receive both table items");
+
+    // outsider-pc (not in CR-HOME-0001) MUST NOT see anything!
+    let out_seen = recv_until(&mut out_hub, Duration::from_millis(200), |n| {
+        matches!(
+            n,
+            HubNotification::TableItemAdded(_) | HubNotification::TableSnapshotUpdated { .. }
+        )
+    })
+    .await;
+    assert!(out_seen.is_none(), "outsider-pc must NOT see CR-HOME-0001 table items");
+
+    // 2) shared-mini connects LATE -> automatically receives TableSyncSnapshot with both items!
+    let (mac_to_shr, shr_from_mac) = connect_pair(&me_mac_node, &shared_node).await;
+    mac_hub
+        .client()
+        .send(HubCommand::AddPeer {
+            session: mac_to_shr,
+            preferred_edge: None,
+            origin_mm: None,
+        })
+        .unwrap();
+    shr_hub
+        .client()
+        .send(HubCommand::AddPeer {
+            session: shr_from_mac,
+            preferred_edge: None,
+            origin_mm: None,
+        })
+        .unwrap();
+
+    let shr_sync = recv_until(&mut shr_hub, Duration::from_secs(2), |n| {
+        matches!(
+            n,
+            HubNotification::TableSnapshotUpdated { circle_id: cid, items }
+                if cid == &circle_id && items.len() == 2
+        )
+    })
+    .await;
+    assert!(
+        shr_sync.is_some(),
+        "late-joining shared-mini must receive full TableSyncSnapshot"
+    );
+
+    // 3) Multi-copy pull: FIRST family-pc pulls the folder, THEN shared-mini pulls the SAME folder!
+    fam_hub
+        .client()
+        .take_table_item(circle_id.clone(), folder_item.id, DeviceId::new("me-mac"))
+        .unwrap();
+    let mut fam_received = 0usize;
+    while fam_received < 2 {
+        let got = recv_until(&mut fam_hub, Duration::from_secs(3), |n| {
+            matches!(n, HubNotification::ShelfFileReceived { payload_id, .. } if *payload_id == folder_item.id)
+        })
+        .await;
+        assert!(got.is_some(), "family-pc must receive both nested files");
+        fam_received += 1;
+    }
+    assert_eq!(
+        std::fs::read(fam_inbox.join("weekend/photo1.txt")).unwrap(),
+        b"hello-photo-1"
+    );
+    assert_eq!(
+        std::fs::read(fam_inbox.join("weekend/day2/photo2.txt")).unwrap(),
+        b"hello-photo-2-nested"
+    );
+
+    // Now shared-mini pulls its own independent copy of the exact same item!
+    shr_hub
+        .client()
+        .take_table_item(circle_id.clone(), folder_item.id, DeviceId::new("me-mac"))
+        .unwrap();
+    let mut shr_received = 0usize;
+    while shr_received < 2 {
+        let got = recv_until(&mut shr_hub, Duration::from_secs(3), |n| {
+            matches!(n, HubNotification::ShelfFileReceived { payload_id, .. } if *payload_id == folder_item.id)
+        })
+        .await;
+        assert!(got.is_some(), "shared-mini must ALSO receive its own copy of both files");
+        shr_received += 1;
+    }
+    assert_eq!(
+        std::fs::read(shr_inbox.join("weekend/photo1.txt")).unwrap(),
+        b"hello-photo-1"
+    );
+    assert_eq!(
+        std::fs::read(shr_inbox.join("weekend/day2/photo2.txt")).unwrap(),
+        b"hello-photo-2-nested"
+    );
+
+    // 4) Removal propagates to circle members.
+    mac_hub
+        .client()
+        .remove_table_item(circle_id.clone(), folder_item.id)
+        .unwrap();
+    let fam_removed = recv_until(&mut fam_hub, Duration::from_secs(2), |n| {
+        matches!(n, HubNotification::TableItemRemoved { payload_id, .. } if *payload_id == folder_item.id)
+    })
+    .await;
+    assert!(fam_removed.is_some(), "family-pc must receive TableItemRemoved");
+
+    let _ = mac_hub.shutdown().await;
+    let _ = fam_hub.shutdown().await;
+    let _ = shr_hub.shutdown().await;
+    let _ = out_hub.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}

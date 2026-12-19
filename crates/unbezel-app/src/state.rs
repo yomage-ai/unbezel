@@ -4,7 +4,11 @@
 use std::collections::HashMap;
 
 use serde::Deserialize;
-use unbezel_proto::{ActivityRecord, DeviceInfo, PermissionPolicy, Platform};
+use unbezel_proto::{
+    APP_VERSION, ActivityRecord, CirclePreset, ControlLeaseInfo, DeviceInfo, DeviceMode,
+    DeviceUpdateStatus, PROTOCOL_VERSION, PeerAccessPolicy, PeerRelation, PermissionPolicy,
+    Platform, UpdateStage,
+};
 use unbezel_runtime::{CallerRecord, HubPeerSnapshot, SshHostEntry};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -27,6 +31,22 @@ pub(crate) struct DiscoveredPeerInfo {
     pub(crate) fingerprint: String,
     pub(crate) addr: String,
     pub(crate) addrs: Vec<String>,
+    pub(crate) protocol_version: u16,
+    pub(crate) app_version: String,
+    pub(crate) owner_label: String,
+    pub(crate) space_fp: String,
+    pub(crate) device_mode: DeviceMode,
+    pub(crate) circle_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct VersionMismatchNotice {
+    pub(crate) peer_id: String,
+    pub(crate) local_version: u16,
+    pub(crate) remote_version: u16,
+    pub(crate) message: String,
+    pub(crate) ts_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -38,6 +58,48 @@ pub(crate) struct PendingInboundInfo {
     pub(crate) fingerprint: String,
     pub(crate) remote_addr: String,
     pub(crate) received_at_ms: u64,
+    pub(crate) owner_label: String,
+    pub(crate) suggested_relation: PeerRelation,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct CircleInfo {
+    pub(crate) circle_id: String,
+    pub(crate) name: String,
+    pub(crate) preset: CirclePreset,
+    pub(crate) created_at_ms: u64,
+    pub(crate) expires_at_ms: Option<u64>,
+    pub(crate) invite_code: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct PeerProfileInfo {
+    pub(crate) device_id: String,
+    pub(crate) relation: PeerRelation,
+    pub(crate) owner_label: String,
+    pub(crate) space_fp: String,
+    pub(crate) policy: PeerAccessPolicy,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct SharedTableItemInfo {
+    pub(crate) id: u64,
+    pub(crate) circle_id: String,
+    pub(crate) source: String,
+    pub(crate) owner_label: String,
+    pub(crate) note: Option<String>,
+    pub(crate) is_local: bool,
+    pub(crate) is_text: bool,
+    pub(crate) text: String,
+    pub(crate) preview: String,
+    pub(crate) files: Vec<String>,
+    pub(crate) total_bytes: u64,
+    pub(crate) created_at_ms: u64,
+    pub(crate) expires_at_ms: Option<u64>,
+    pub(crate) source_online: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -120,8 +182,19 @@ pub(crate) struct ToastPayload {
 #[serde(default)]
 pub(crate) struct AppSnapshot {
     pub(crate) os: String,
+    pub(crate) app_version: String,
+    pub(crate) protocol_version: u16,
+    pub(crate) version_mismatches: Vec<VersionMismatchNotice>,
     pub(crate) local_device: Option<DeviceInfo>,
     pub(crate) fingerprint: String,
+    pub(crate) owner_label: String,
+    pub(crate) space_fp: String,
+    pub(crate) space_invite_code: String,
+    pub(crate) device_mode: DeviceMode,
+    pub(crate) circles: Vec<CircleInfo>,
+    pub(crate) peer_profiles: HashMap<String, PeerProfileInfo>,
+    pub(crate) control_lease: ControlLeaseInfo,
+    pub(crate) shared_table_items: Vec<SharedTableItemInfo>,
     pub(crate) lan_ip: String,
     pub(crate) peer_side: String,
     pub(crate) allow_agent: bool,
@@ -157,14 +230,31 @@ pub(crate) struct AppSnapshot {
     pub(crate) shelf_files: Vec<ShelfFileInfo>,
     pub(crate) recent_logs: Vec<LogEntryInfo>,
     pub(crate) permissions: PermissionsSnapshot,
+    pub(crate) auto_check_updates: bool,
+    pub(crate) allow_remote_update: bool,
+    pub(crate) update_manifest_url: String,
+    pub(crate) skipped_update_version: Option<String>,
+    pub(crate) local_update: DeviceUpdateStatus,
+    pub(crate) peer_updates: HashMap<String, DeviceUpdateStatus>,
 }
 
 impl Default for AppSnapshot {
     fn default() -> Self {
         Self {
             os: std::env::consts::OS.to_owned(),
+            app_version: APP_VERSION.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            version_mismatches: Vec::new(),
             local_device: None,
             fingerprint: String::new(),
+            owner_label: "我".to_owned(),
+            space_fp: String::new(),
+            space_invite_code: String::new(),
+            device_mode: DeviceMode::Personal,
+            circles: Vec::new(),
+            peer_profiles: HashMap::new(),
+            control_lease: ControlLeaseInfo::default(),
+            shared_table_items: Vec::new(),
             lan_ip: "127.0.0.1".to_owned(),
             peer_side: if cfg!(target_os = "macos") {
                 "left".to_owned()
@@ -204,6 +294,12 @@ impl Default for AppSnapshot {
             shelf_files: Vec::new(),
             recent_logs: Vec::new(),
             permissions: PermissionsSnapshot::default(),
+            auto_check_updates: true,
+            allow_remote_update: true,
+            update_manifest_url: String::new(),
+            skipped_update_version: None,
+            local_update: DeviceUpdateStatus::default(),
+            peer_updates: HashMap::new(),
         }
     }
 }
@@ -225,6 +321,121 @@ impl AppSnapshot {
     pub(crate) fn qr_uri(&self) -> Option<String> {
         let addr = self.listen_addr.as_deref()?;
         Some(build_qr_uri(addr, self.local_id(), &self.fingerprint))
+    }
+
+    pub(crate) fn peer_relation(&self, device_id: &str) -> PeerRelation {
+        self.peer_fingerprints
+            .get(device_id)
+            .and_then(|fp| self.peer_profiles.get(fp))
+            .map_or(PeerRelation::Personal, |p| p.relation)
+    }
+
+    pub(crate) fn is_peer_personal(&self, device_id: &str) -> bool {
+        self.peer_relation(device_id) == PeerRelation::Personal
+    }
+
+    /// Returns the highest known available release version across local and connected personal peers.
+    pub(crate) fn latest_available_version(&self) -> Option<String> {
+        let mut best: Option<semver::Version> = None;
+        let mut consider = |v: Option<&str>| {
+            if let Some(raw) = v
+                && let Ok(parsed) = semver::Version::parse(raw.trim().trim_start_matches(['v', 'V']))
+                && best.as_ref().is_none_or(|b| parsed > *b)
+            {
+                best = Some(parsed);
+            }
+        };
+        consider(self.local_update.available_version.as_deref());
+        for peer in &self.connected_peers {
+            let id = peer.device.id.as_str();
+            if self.is_peer_personal(id)
+                && let Some(st) = self.peer_updates.get(id)
+            {
+                consider(st.available_version.as_deref());
+                consider(Some(st.current_version.as_str()));
+            }
+        }
+        let local_cur = semver::Version::parse(
+            self.local_update
+                .current_version
+                .trim()
+                .trim_start_matches(['v', 'V']),
+        )
+        .ok();
+        match (best, local_cur) {
+            (Some(b), Some(cur)) if b > cur => Some(b.to_string()),
+            (Some(b), _) => {
+                // Even if local is already at `b`, check if any connected personal peer is behind `b`.
+                let any_peer_behind = self.connected_peers.iter().any(|p| {
+                    let id = p.device.id.as_str();
+                    self.is_peer_personal(id)
+                        && self.peer_updates.get(id).is_some_and(|st| {
+                            st.available_version.is_some()
+                                || semver::Version::parse(
+                                    st.current_version.trim().trim_start_matches(['v', 'V']),
+                                )
+                                .is_ok_and(|pv| pv < b)
+                        })
+                });
+                if any_peer_behind {
+                    Some(b.to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Counts how many personal-space devices (including local) currently have an update available.
+    pub(crate) fn upgradable_device_count(&self) -> usize {
+        let latest = self.latest_available_version();
+        let mut count = usize::from(self.local_update.available_version.is_some());
+        for peer in &self.connected_peers {
+            let id = peer.device.id.as_str();
+            if !self.is_peer_personal(id) {
+                continue;
+            }
+            if let Some(st) = self.peer_updates.get(id) {
+                let behind = st.available_version.is_some()
+                    || latest.as_deref().is_some_and(|lv| {
+                        crate::updater::is_newer_version(&st.current_version, lv)
+                    });
+                if behind && st.self_update_supported {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Returns `true` if local or any connected personal peer is actively checking/downloading/installing.
+    pub(crate) fn any_update_busy(&self) -> bool {
+        if self.local_update.stage.is_busy() {
+            return true;
+        }
+        self.peer_updates
+            .values()
+            .any(|st| st.stage.is_busy())
+    }
+
+    /// Returns `true` when the global update banner should be displayed.
+    pub(crate) fn should_show_update_banner(&self) -> bool {
+        if self.any_update_busy()
+            || matches!(
+                self.local_update.stage,
+                UpdateStage::Installing | UpdateStage::Restarting
+            )
+        {
+            return true;
+        }
+        let Some(ver) = self.latest_available_version() else {
+            return false;
+        };
+        if self.upgradable_device_count() == 0 {
+            return false;
+        }
+        self.skipped_update_version.as_deref() != Some(ver.as_str())
     }
 }
 
@@ -271,6 +482,29 @@ pub(crate) fn platform_enum_label(platform: Option<Platform>) -> &'static str {
         Some(Platform::Android) => "Android",
         Some(Platform::Ios) => "iOS",
         None => "设备",
+    }
+}
+
+pub(crate) const fn relation_label(rel: PeerRelation) -> &'static str {
+    match rel {
+        PeerRelation::Personal => "我的设备",
+        PeerRelation::SharedDevice => "共享设备",
+        PeerRelation::CircleMember => "共享圈成员（仅茶几）",
+    }
+}
+
+pub(crate) const fn device_mode_label(mode: DeviceMode) -> &'static str {
+    match mode {
+        DeviceMode::Personal => "个人设备",
+        DeviceMode::Shared => "共享设备",
+    }
+}
+
+pub(crate) const fn circle_preset_label(preset: CirclePreset) -> &'static str {
+    match preset {
+        CirclePreset::Home => "家庭",
+        CirclePreset::Team => "团队",
+        CirclePreset::Guest => "临时桌",
     }
 }
 

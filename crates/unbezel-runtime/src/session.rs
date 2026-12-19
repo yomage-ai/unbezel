@@ -1374,7 +1374,17 @@ impl LivePeerRuntime {
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
             | ControlMessage::StreamRouteUpdate(_)
-            | ControlMessage::RemoteCommandOutput { .. } => {}
+            | ControlMessage::RemoteCommandOutput { .. }
+            | ControlMessage::ControlBusy { .. }
+            | ControlMessage::ControlLeaseChanged(_)
+            | ControlMessage::TableSyncRequest { .. }
+            | ControlMessage::TableSyncSnapshot { .. }
+            | ControlMessage::TableItemPublished(_)
+            | ControlMessage::TableItemRemoved { .. }
+            | ControlMessage::TableItemTake { .. }
+            | ControlMessage::AppUpdateStatus(_)
+            | ControlMessage::AppUpdateQuery
+            | ControlMessage::AppUpdateTrigger(_) => {}
         }
     }
 

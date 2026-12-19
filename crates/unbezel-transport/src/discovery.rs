@@ -11,9 +11,9 @@ use std::{
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use unbezel_proto::{DeviceId, DeviceInfo, PROTOCOL_VERSION};
+use unbezel_proto::{APP_VERSION, DeviceId, DeviceInfo, DeviceMode, PROTOCOL_VERSION};
 
-use crate::{error::TransportError, identity::PeerFingerprint};
+use crate::{error::TransportError, identity::PeerFingerprint, space::DiscoveryProfile};
 
 /// mDNS service type advertised by all `unbezel` nodes on the local network.
 pub const UNBEZEL_MDNS_SERVICE_TYPE: &str = "_unbezel._udp.local.";
@@ -21,6 +21,10 @@ pub const UNBEZEL_MDNS_SERVICE_TYPE: &str = "_unbezel._udp.local.";
 /// Lightweight UDP LAN broadcast discovery beacon port (fallback when Wi-Fi/enterprise routers
 /// drop mDNS 224.0.0.251 multicast or Android `NsdManager` misses announcements).
 pub const UNBEZEL_BEACON_PORT: u16 = 45_321;
+
+const fn default_legacy_proto() -> u16 {
+    1
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UdpBeaconPacket {
@@ -41,6 +45,18 @@ struct UdpBeaconPacket {
     ip: String,
     #[serde(default)]
     ips: Vec<String>,
+    #[serde(default = "default_legacy_proto")]
+    proto: u16,
+    #[serde(default)]
+    app_ver: String,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    space_fp: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    circles: Vec<String>,
 }
 
 /// Peer discovered via zero-config LAN mDNS or UDP beacon.
@@ -51,6 +67,12 @@ pub struct DiscoveredPeer {
     pub platform: String,
     pub fingerprint: String,
     pub addrs: Vec<SocketAddr>,
+    pub protocol_version: u16,
+    pub app_version: String,
+    pub owner_label: String,
+    pub space_fp: String,
+    pub device_mode: DeviceMode,
+    pub circle_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +134,17 @@ impl DiscoveryService {
         fingerprint: PeerFingerprint,
         port: u16,
     ) -> Result<(), TransportError> {
+        self.advertise_with_profile(device, fingerprint, port, &DiscoveryProfile::default())
+    }
+
+    /// Advertises this node's QUIC port, identity, and Space/Circle profile metadata on the LAN.
+    pub fn advertise_with_profile(
+        &mut self,
+        device: &DeviceInfo,
+        fingerprint: PeerFingerprint,
+        port: u16,
+        profile: &DiscoveryProfile,
+    ) -> Result<(), TransportError> {
         if let Some(prev) = self.registered_fullname.take() {
             let _ = self.daemon.unregister(&prev);
         }
@@ -123,6 +156,17 @@ impl DiscoveryService {
         props.insert("platform".to_owned(), format!("{:?}", device.platform));
         props.insert("fp".to_owned(), fingerprint.short_code());
         props.insert("proto".to_owned(), PROTOCOL_VERSION.to_string());
+        props.insert("app_ver".to_owned(), APP_VERSION.to_owned());
+        if !profile.owner_label.trim().is_empty() {
+            props.insert("owner".to_owned(), profile.owner_label.trim().to_owned());
+        }
+        if !profile.space_fp.trim().is_empty() {
+            props.insert("space_fp".to_owned(), profile.space_fp.trim().to_owned());
+        }
+        props.insert("mode".to_owned(), profile.device_mode.as_str().to_owned());
+        if !profile.circle_ids.is_empty() {
+            props.insert("circles".to_owned(), profile.circle_ids.join(","));
+        }
 
         let ranked_ips = detect_all_candidate_ipv4s();
         let ip = ranked_ips
@@ -159,6 +203,12 @@ impl DiscoveryService {
             port,
             ip: ip.to_string(),
             ips: ranked_ips.into_iter().map(|v| v.to_string()).collect(),
+            proto: PROTOCOL_VERSION,
+            app_ver: APP_VERSION.to_owned(),
+            owner: profile.owner_label.clone(),
+            space_fp: profile.space_fp.clone(),
+            mode: profile.device_mode.as_str().to_owned(),
+            circles: profile.circle_ids.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec(&pkt)
             && let Ok(mut guard) = self.advertised_beacon.lock()
@@ -190,6 +240,7 @@ impl DiscoveryService {
 
     /// Starts browsing for remote `unbezel` nodes on the LAN (skipping `local_device_id`).
     /// Combines mDNS (`_unbezel._udp.local.`) with UDP LAN broadcast beacons on port 45321.
+    #[allow(clippy::too_many_lines)]
     pub fn browse(
         &self,
         local_device_id: DeviceId,
@@ -237,6 +288,34 @@ impl DiscoveryService {
                             .get_property_val_str("fp")
                             .unwrap_or("unknown")
                             .to_owned();
+                        let protocol_version = info
+                            .get_property_val_str("proto")
+                            .and_then(|s| s.trim().parse::<u16>().ok())
+                            .unwrap_or(1);
+                        let app_version = info
+                            .get_property_val_str("app_ver")
+                            .unwrap_or("")
+                            .to_owned();
+                        let owner_label = info
+                            .get_property_val_str("owner")
+                            .unwrap_or("")
+                            .to_owned();
+                        let space_fp = info
+                            .get_property_val_str("space_fp")
+                            .unwrap_or("")
+                            .to_owned();
+                        let device_mode = info
+                            .get_property_val_str("mode")
+                            .map_or(DeviceMode::Personal, DeviceMode::from_str_lossy);
+                        let circle_ids = info
+                            .get_property_val_str("circles")
+                            .map_or_default(|raw| {
+                                raw.split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .collect::<Vec<_>>()
+                            });
                         let port = info.get_port();
                         let mut addrs: Vec<SocketAddr> = info
                             .get_addresses()
@@ -258,6 +337,12 @@ impl DiscoveryService {
                                     platform,
                                     fingerprint,
                                     addrs,
+                                    protocol_version,
+                                    app_version,
+                                    owner_label,
+                                    space_fp,
+                                    device_mode,
+                                    circle_ids,
                                 }))
                                 .is_err()
                             {
@@ -350,6 +435,7 @@ fn run_udp_beacon_broadcaster(stop: &AtomicBool, advertised: &Mutex<Option<Vec<u
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_udp_beacon_listener(
     stop: &AtomicBool,
     local_device_id: &DeviceId,
@@ -372,6 +458,12 @@ fn run_udp_beacon_listener(
         port: 0,
         ip: String::new(),
         ips: Vec::new(),
+        proto: PROTOCOL_VERSION,
+        app_ver: APP_VERSION.to_owned(),
+        owner: String::new(),
+        space_fp: String::new(),
+        mode: String::new(),
+        circles: Vec::new(),
     })
     .unwrap_or_default();
 
@@ -439,6 +531,12 @@ fn run_udp_beacon_listener(
                         pkt.fp
                     },
                     addrs,
+                    protocol_version: pkt.proto,
+                    app_version: pkt.app_ver,
+                    owner_label: pkt.owner,
+                    space_fp: pkt.space_fp,
+                    device_mode: DeviceMode::from_str_lossy(&pkt.mode),
+                    circle_ids: pkt.circles,
                 };
                 if tx.send(DiscoveryEvent::PeerFound(peer)).is_err() {
                     break;

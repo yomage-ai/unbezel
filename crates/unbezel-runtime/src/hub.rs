@@ -3,12 +3,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -26,11 +26,12 @@ use unbezel_platform::{
 };
 use unbezel_proto::{
     AgentAction, AgentActionResponse, AgentStateSnapshot, ButtonState, CapturedScreen,
-    CommandOutcome, ControlMessage, DatagramFrame, DenialReason, DeviceCapabilityReport, DeviceId,
-    DeviceInfo, DisplaySpec, Edge, FileEntry, FileOpResponse, FileReadRequest,
-    FileWritePrepareRequest, FocusState, KeyCode, KeyState, OverwritePolicy, PayloadId,
-    PayloadOffer, PermissionPolicy, RemoteCommandRequest, RemoteCommandResult,
-    ScreenCaptureRequest, ShelfItem, is_modifier_in_mask,
+    CommandOutcome, ControlLeaseInfo, ControlMessage, DatagramFrame, DenialReason,
+    DeviceCapabilityReport, DeviceId, DeviceInfo, DeviceMode, DeviceRole, DeviceUpdateStatus,
+    DisplaySpec, Edge, FileEntry, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
+    FocusState, KeyCode, KeyState, OverwritePolicy, PayloadId, PayloadOffer, PeerAccessPolicy,
+    PermissionPolicy, RemoteCommandRequest, RemoteCommandResult, ScreenCaptureRequest,
+    SharedTableItem, SharedTableKind, ShelfItem, UpdateTriggerRequest, is_modifier_in_mask,
 };
 use unbezel_transport::{PeerSession, ReceivedBulkPayload};
 
@@ -52,6 +53,13 @@ const PENDING_RPC_TTL: Duration = Duration::from_secs(20);
 const PENDING_FILE_TTL: Duration = Duration::from_secs(120);
 /// Time window during which opposite-direction simultaneous connects are treated as glare.
 const GLARE_WINDOW: Duration = Duration::from_secs(3);
+/// Minimum interval between `ControlBusy` notices sent to a blocked peer.
+const CONTROL_BUSY_THROTTLE: Duration = Duration::from_millis(500);
+/// Periodic sweep interval for expiring Shared Coffee Table items.
+const TABLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// Safety bounds for recursive directory staging on the Shared Coffee Table.
+const MAX_TABLE_FILES: usize = 2_000;
+const MAX_TABLE_DEPTH: usize = 16;
 
 /// Serializable snapshot of a connected remote peer and its physical millimeter placement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +82,10 @@ pub struct HubConfig {
     pub allow_agent: bool,
     pub permission_policy: PermissionPolicy,
     pub local_fingerprint: String,
+    pub device_mode: DeviceMode,
+    pub owner_label: String,
+    pub circle_ids: Vec<String>,
+    pub control_lease_idle_timeout: Duration,
     pub heartbeat_interval: Duration,
     pub engine_config: EngineConfig,
 }
@@ -94,6 +106,10 @@ impl HubConfig {
             allow_agent: true,
             permission_policy: PermissionPolicy::from_allow_agent(true),
             local_fingerprint: String::new(),
+            device_mode: DeviceMode::Personal,
+            owner_label: "我".to_owned(),
+            circle_ids: Vec::new(),
+            control_lease_idle_timeout: Duration::from_secs(10),
             heartbeat_interval: Duration::from_millis(100),
             engine_config,
         }
@@ -129,6 +145,46 @@ pub enum HubCommand {
     },
     SetPermissionPolicy {
         policy: PermissionPolicy,
+    },
+    SetPeerPolicy {
+        device_id: DeviceId,
+        policy: PeerAccessPolicy,
+    },
+    SetLocalProfile {
+        mode: DeviceMode,
+        owner_label: String,
+        circle_ids: Vec<String>,
+    },
+    ReleaseControlLease,
+    PublishTableFiles {
+        circle_id: String,
+        paths: Vec<PathBuf>,
+        note: Option<String>,
+        ttl_ms: Option<u64>,
+        reply: oneshot::Sender<Result<SharedTableItem, String>>,
+    },
+    PublishTableText {
+        circle_id: String,
+        text: String,
+        note: Option<String>,
+        ttl_ms: Option<u64>,
+        reply: oneshot::Sender<Result<SharedTableItem, String>>,
+    },
+    RestoreLocalTableItem {
+        item: SharedTableItem,
+        files: Vec<(String, PathBuf)>,
+    },
+    RemoveTableItem {
+        circle_id: String,
+        payload_id: PayloadId,
+    },
+    TakeTableItem {
+        circle_id: String,
+        payload_id: PayloadId,
+        from: DeviceId,
+    },
+    RequestTableSync {
+        circle_id: String,
     },
     SetEdgeDwellMs {
         dwell_ms: u64,
@@ -215,6 +271,18 @@ pub enum HubCommand {
         reply: oneshot::Sender<Result<FileOpResponse, String>>,
     },
     UpdateLocalDisplay(DisplaySpec),
+    BroadcastUpdateStatus(DeviceUpdateStatus),
+    SendUpdateStatus {
+        target: DeviceId,
+        status: DeviceUpdateStatus,
+    },
+    QueryPeerUpdateStatus {
+        target: Option<DeviceId>,
+    },
+    TriggerRemoteUpdate {
+        target: DeviceId,
+        request: UpdateTriggerRequest,
+    },
     GetDiagnostics {
         reply: oneshot::Sender<DiagnosticsSnapshot>,
     },
@@ -247,6 +315,29 @@ pub enum HubNotification {
         bytes_transferred: u64,
         blake3_hex: String,
         elapsed: Duration,
+    },
+    ControlLeaseChanged(ControlLeaseInfo),
+    ControlBusy {
+        target: DeviceId,
+        holder: DeviceId,
+        holder_label: String,
+    },
+    TableItemAdded(SharedTableItem),
+    TableItemRemoved {
+        circle_id: String,
+        payload_id: PayloadId,
+    },
+    TableSnapshotUpdated {
+        circle_id: String,
+        items: Vec<SharedTableItem>,
+    },
+    PeerUpdateStatus(DeviceUpdateStatus),
+    RemoteUpdateQuery {
+        from: DeviceId,
+    },
+    RemoteUpdateRequested {
+        from: DeviceId,
+        request: UpdateTriggerRequest,
     },
     Warning(String),
 }
@@ -443,6 +534,35 @@ impl DeskHubClient {
             .map_err(|_| "hub closed before file push reply".to_owned())?
     }
 
+    pub fn broadcast_update_status(&self, status: DeviceUpdateStatus) -> Result<(), String> {
+        self.send(HubCommand::BroadcastUpdateStatus(status))
+    }
+
+    pub fn send_update_status(
+        &self,
+        target: DeviceId,
+        status: DeviceUpdateStatus,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SendUpdateStatus { target, status })
+    }
+
+    pub fn query_peer_update_status(&self, target: Option<DeviceId>) -> Result<(), String> {
+        self.send(HubCommand::QueryPeerUpdateStatus { target })
+    }
+
+    pub fn trigger_remote_update(
+        &self,
+        target: DeviceId,
+        mut request: UpdateTriggerRequest,
+    ) -> Result<u64, String> {
+        if request.request_id == 0 {
+            request.request_id = self.alloc_req_id();
+        }
+        let req_id = request.request_id;
+        self.send(HubCommand::TriggerRemoteUpdate { target, request })?;
+        Ok(req_id)
+    }
+
     pub async fn pull_file(
         &self,
         target: DeviceId,
@@ -466,6 +586,101 @@ impl DeskHubClient {
 
     pub fn update_local_display(&self, display: DisplaySpec) -> Result<(), String> {
         self.send(HubCommand::UpdateLocalDisplay(display))
+    }
+
+    pub fn set_peer_policy(
+        &self,
+        device_id: DeviceId,
+        policy: PeerAccessPolicy,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SetPeerPolicy { device_id, policy })
+    }
+
+    pub fn set_local_profile(
+        &self,
+        mode: DeviceMode,
+        owner_label: String,
+        circle_ids: Vec<String>,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SetLocalProfile {
+            mode,
+            owner_label,
+            circle_ids,
+        })
+    }
+
+    pub fn release_control_lease(&self) -> Result<(), String> {
+        self.send(HubCommand::ReleaseControlLease)
+    }
+
+    pub async fn publish_table_files(
+        &self,
+        circle_id: String,
+        paths: Vec<PathBuf>,
+        note: Option<String>,
+        ttl_ms: Option<u64>,
+    ) -> Result<SharedTableItem, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::PublishTableFiles {
+            circle_id,
+            paths,
+            note,
+            ttl_ms,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| "publishing shared table files timed out after 15s".to_owned())?
+            .map_err(|_| "hub closed before shared table publish reply".to_owned())?
+    }
+
+    pub async fn publish_table_text(
+        &self,
+        circle_id: String,
+        text: String,
+        note: Option<String>,
+        ttl_ms: Option<u64>,
+    ) -> Result<SharedTableItem, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::PublishTableText {
+            circle_id,
+            text,
+            note,
+            ttl_ms,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| "publishing shared table text timed out after 10s".to_owned())?
+            .map_err(|_| "hub closed before shared table text reply".to_owned())?
+    }
+
+    pub fn remove_table_item(
+        &self,
+        circle_id: String,
+        payload_id: PayloadId,
+    ) -> Result<(), String> {
+        self.send(HubCommand::RemoveTableItem {
+            circle_id,
+            payload_id,
+        })
+    }
+
+    pub fn take_table_item(
+        &self,
+        circle_id: String,
+        payload_id: PayloadId,
+        from: DeviceId,
+    ) -> Result<(), String> {
+        self.send(HubCommand::TakeTableItem {
+            circle_id,
+            payload_id,
+            from,
+        })
+    }
+
+    pub fn request_table_sync(&self, circle_id: String) -> Result<(), String> {
+        self.send(HubCommand::RequestTableSync { circle_id })
     }
 
     pub async fn diagnostics(&self) -> Result<DiagnosticsSnapshot, String> {
@@ -554,6 +769,12 @@ struct StagedOffer {
     files: Vec<(String, PathBuf)>,
 }
 
+#[derive(Clone)]
+struct StagedTableEntry {
+    item: SharedTableItem,
+    files: Vec<(String, PathBuf)>,
+}
+
 struct PendingPeerRpc<T> {
     peer_id: DeviceId,
     deadline: Instant,
@@ -574,7 +795,12 @@ pub struct DeskHubRuntime {
     engine: DeskEngine,
     effects_buf: Vec<EngineEffect>,
     peers: HashMap<DeviceId, ConnectedPeer>,
+    peer_policies: HashMap<DeviceId, PeerAccessPolicy>,
     controlling_peer: Option<DeviceId>,
+    controlling_peer_label: Option<String>,
+    controlling_lease_acquired_ms: u64,
+    controlling_last_input_at: Option<Instant>,
+    last_busy_sent_at: HashMap<DeviceId, Instant>,
     remembered_positions: HashMap<DeviceId, (f32, f32)>,
     next_conn_gen: u64,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
@@ -588,9 +814,14 @@ pub struct DeskHubRuntime {
     datagram_seq: u32,
     last_clipboard_seq: u64,
     last_clipboard_offer: Option<PayloadOffer>,
+    clipboard_offer_recipients: HashMap<PayloadId, HashSet<DeviceId>>,
     shelf_count: usize,
     staged_files: HashMap<PayloadId, StagedOffer>,
     active_shelf_sends: Arc<Mutex<HashSet<(DeviceId, PayloadId)>>>,
+    next_table_payload_id: u64,
+    local_table_items: HashMap<PayloadId, StagedTableEntry>,
+    remote_table_items: HashMap<(DeviceId, PayloadId), SharedTableItem>,
+    last_table_sweep_at: Instant,
     next_remote_req_id: u64,
     pending_captures: HashMap<u64, PendingPeerRpc<CapturedScreen>>,
     pending_actions: HashMap<u64, PendingPeerRpc<AgentActionResponse>>,
@@ -650,7 +881,12 @@ impl DeskHubRuntime {
             engine,
             effects_buf: Vec::with_capacity(32),
             peers: HashMap::new(),
+            peer_policies: HashMap::new(),
             controlling_peer: None,
+            controlling_peer_label: None,
+            controlling_lease_acquired_ms: 0,
+            controlling_last_input_at: None,
+            last_busy_sent_at: HashMap::new(),
             remembered_positions: HashMap::new(),
             next_conn_gen: 0,
             wire_tx,
@@ -664,9 +900,14 @@ impl DeskHubRuntime {
             datagram_seq: 0,
             last_clipboard_seq: 0,
             last_clipboard_offer: None,
+            clipboard_offer_recipients: HashMap::new(),
             shelf_count: 0,
             staged_files: HashMap::new(),
             active_shelf_sends: Arc::new(Mutex::new(HashSet::new())),
+            next_table_payload_id: 2_000_000,
+            local_table_items: HashMap::new(),
+            remote_table_items: HashMap::new(),
+            last_table_sweep_at: Instant::now(),
             next_remote_req_id: 0,
             pending_captures: HashMap::new(),
             pending_actions: HashMap::new(),
@@ -727,7 +968,10 @@ impl DeskHubRuntime {
                     self.handle_wire_event(wire).await;
                 }
                 Some(meta) = cb_rx.recv() => {
-                    if !self.peers.is_empty() && meta.sequence != self.last_clipboard_seq {
+                    if !self.peers.is_empty()
+                        && self.config.device_mode != DeviceMode::Shared
+                        && meta.sequence != self.last_clipboard_seq
+                    {
                         self.last_clipboard_seq = meta.sequence;
                         self.dispatch_engine(EngineInput::LocalClipboardChanged {
                             mime_types: meta.mime_types,
@@ -735,7 +979,7 @@ impl DeskHubRuntime {
                         });
                     }
                 }
-                _ = cb_tick.tick(), if self.config.poll_local_clipboard && !self.peers.is_empty() => {
+                _ = cb_tick.tick(), if self.config.poll_local_clipboard && self.config.device_mode != DeviceMode::Shared && !self.peers.is_empty() => {
                     if cb_inflight
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
@@ -762,17 +1006,24 @@ impl DeskHubRuntime {
         plat_rx
     }
 
+    #[allow(clippy::too_many_lines)]
     fn add_peer(
         &mut self,
         session: PeerSession,
         preferred_edge: Option<Edge>,
         origin_mm: Option<(f32, f32)>,
     ) {
-        let remote_device = session.remote_device().clone();
+        let mut remote_device = session.remote_device().clone();
         let peer_id = remote_device.id.clone();
         if peer_id == self.local_device.id {
             session.close("self connection ignored");
             return;
+        }
+        // Enforce Pocket role for peers without input_control (e.g. CircleMember / family devices)
+        // so accidental edge crossing into their screen is impossible at the DeskEngine level.
+        let policy = self.effective_peer_policy(&peer_id);
+        if !policy.input_control {
+            remote_device.role = DeviceRole::Pocket;
         }
 
         let now = Instant::now();
@@ -856,7 +1107,7 @@ impl DeskHubRuntime {
         );
 
         self.peers.insert(
-            peer_id,
+            peer_id.clone(),
             ConnectedPeer {
                 conn_gen,
                 connected_at: now,
@@ -873,6 +1124,15 @@ impl DeskHubRuntime {
         let _ = self
             .notify_tx
             .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+
+        // Synchronize Shared Coffee Table snapshots and current shared-device control lease.
+        self.sync_tables_with_peer(&peer_id);
+        if self.config.device_mode == DeviceMode::Shared && policy.input_control {
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::ControlLeaseChanged(self.current_lease_info()),
+            );
+        }
     }
 
     /// Resolves an existing entry for `peer_id` before inserting `incoming`.
@@ -1071,8 +1331,9 @@ impl DeskHubRuntime {
         // Always release all held local synthetic inputs on any peer disconnect so held keys/buttons
         // can never leak across churn cycles even while bystander peers remain connected.
         let _ = self.injector.release_all();
+        self.last_busy_sent_at.remove(peer_id);
         if self.controlling_peer.as_ref() == Some(peer_id) {
-            self.controlling_peer = None;
+            self.release_control_lease();
         }
 
         self.fail_pending_rpcs_for_peer(peer_id, reason);
@@ -1244,18 +1505,21 @@ impl DeskHubRuntime {
                 state,
                 now_ms,
             } => {
-                if code == KeyCode::Escape
-                    && state == KeyState::Down
-                    && self
+                if code == KeyCode::Escape && state == KeyState::Down {
+                    if self
                         .agent_lease_until
                         .is_some_and(|until| Instant::now() < until)
-                {
-                    self.agent_lease_until = None;
-                    let _ = self.injector.release_all();
-                    let _ = self.notify_tx.send(HubNotification::Warning(
-                        "Human override (Esc): cancelled active remote agent lease and released synthetic inputs"
-                            .to_owned(),
-                    ));
+                    {
+                        self.agent_lease_until = None;
+                        let _ = self.injector.release_all();
+                        let _ = self.notify_tx.send(HubNotification::Warning(
+                            "Human override (Esc): cancelled active remote agent lease and released synthetic inputs"
+                                .to_owned(),
+                        ));
+                    }
+                    if self.controlling_peer.is_some() {
+                        self.release_control_lease();
+                    }
                 }
                 if !self.peers.is_empty() || self.engine.focus().is_remote() {
                     self.dispatch_engine(EngineInput::LocalKey {
@@ -1293,7 +1557,7 @@ impl DeskHubRuntime {
                 mime_types,
                 total_bytes,
             } => {
-                if !self.peers.is_empty() {
+                if !self.peers.is_empty() && self.config.device_mode != DeviceMode::Shared {
                     self.dispatch_engine(EngineInput::LocalClipboardChanged {
                         mime_types,
                         total_bytes,
@@ -1392,6 +1656,149 @@ impl DeskHubRuntime {
                     || policy.file_write
                     || policy.command_exec;
                 self.config.permission_policy = policy;
+            }
+            HubCommand::SetPeerPolicy { device_id, policy } => {
+                let prev_input = self
+                    .peer_policies
+                    .get(&device_id)
+                    .is_none_or(|p| p.input_control);
+                let new_input = policy.input_control;
+                let shared_table = policy.shared_table;
+                self.peer_policies.insert(device_id.clone(), policy);
+
+                if !new_input && self.controlling_peer.as_ref() == Some(&device_id) {
+                    self.release_control_lease();
+                }
+
+                // Update the live DeskEngine DeviceRole (Control <-> Pocket) if already connected.
+                if prev_input != new_input
+                    && let Some(placed) = self.engine.layout().get(&device_id).cloned()
+                {
+                    let mut updated_dev = placed.info.clone();
+                    updated_dev.role = if new_input {
+                        DeviceRole::Control
+                    } else {
+                        DeviceRole::Pocket
+                    };
+                    if self
+                        .engine
+                        .upsert_peer_device(
+                            PlacedDevice::new(updated_dev, placed.origin_x_mm, placed.origin_y_mm),
+                            now_ms,
+                        )
+                        .is_ok()
+                    {
+                        let _ = self
+                            .notify_tx
+                            .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+                    }
+                    if !new_input && self.engine.focus().active_device == device_id {
+                        let target = self.local_device.id.clone();
+                        self.dispatch_engine(EngineInput::FocusDevice { target, now_ms });
+                    }
+                }
+
+                if shared_table && self.peers.contains_key(&device_id) {
+                    self.sync_tables_with_peer(&device_id);
+                }
+            }
+            HubCommand::SetLocalProfile {
+                mode,
+                owner_label,
+                circle_ids,
+            } => {
+                self.config.device_mode = mode;
+                if !owner_label.trim().is_empty() {
+                    owner_label.trim().clone_into(&mut self.config.owner_label);
+                }
+                self.config.circle_ids = circle_ids;
+                let peer_ids: Vec<DeviceId> = self.peers.keys().cloned().collect();
+                for peer_id in peer_ids {
+                    self.sync_tables_with_peer(&peer_id);
+                }
+            }
+            HubCommand::ReleaseControlLease => {
+                self.release_control_lease();
+            }
+            HubCommand::PublishTableFiles {
+                circle_id,
+                paths,
+                note,
+                ttl_ms,
+                reply,
+            } => {
+                let res = self
+                    .publish_table_files(circle_id, paths, note, ttl_ms)
+                    .await;
+                let _ = reply.send(res);
+            }
+            HubCommand::PublishTableText {
+                circle_id,
+                text,
+                note,
+                ttl_ms,
+                reply,
+            } => {
+                let res = self.publish_table_text(&circle_id, &text, note, ttl_ms);
+                let _ = reply.send(res);
+            }
+            HubCommand::RestoreLocalTableItem { item, files } => {
+                if !item.is_expired(now_epoch_ms()) {
+                    if item.id.0 >= self.next_table_payload_id {
+                        self.next_table_payload_id = item.id.0.saturating_add(1);
+                    }
+                    let circle_id = item.circle_id.clone();
+                    self.local_table_items.insert(
+                        item.id,
+                        StagedTableEntry {
+                            item: item.clone(),
+                            files,
+                        },
+                    );
+                    self.broadcast_table_control(
+                        &circle_id,
+                        &ControlMessage::TableItemPublished(Box::new(item)),
+                    );
+                }
+            }
+            HubCommand::RemoveTableItem {
+                circle_id,
+                payload_id,
+            } => {
+                if self.local_table_items.remove(&payload_id).is_some() {
+                    self.broadcast_table_control(
+                        &circle_id,
+                        &ControlMessage::TableItemRemoved {
+                            circle_id: circle_id.clone(),
+                            payload_id,
+                        },
+                    );
+                    let _ = self.notify_tx.send(HubNotification::TableItemRemoved {
+                        circle_id,
+                        payload_id,
+                    });
+                }
+            }
+            HubCommand::TakeTableItem {
+                circle_id,
+                payload_id,
+                from,
+            } => {
+                let _ = self.enqueue_control(
+                    &from,
+                    ControlMessage::TableItemTake {
+                        circle_id,
+                        payload_id,
+                    },
+                );
+            }
+            HubCommand::RequestTableSync { circle_id } => {
+                self.broadcast_table_control(
+                    &circle_id,
+                    &ControlMessage::TableSyncRequest {
+                        circle_id: circle_id.clone(),
+                    },
+                );
             }
             HubCommand::SetEdgeDwellMs { dwell_ms } => {
                 self.config.engine_config.resistance.dwell_ms = dwell_ms;
@@ -1813,6 +2220,33 @@ impl DeskHubRuntime {
                     }
                 }
             }
+            HubCommand::BroadcastUpdateStatus(status) => {
+                self.broadcast_control(&ControlMessage::AppUpdateStatus(Box::new(status)));
+            }
+            HubCommand::SendUpdateStatus { target, status } => {
+                let _ = self.enqueue_control(
+                    &target,
+                    ControlMessage::AppUpdateStatus(Box::new(status)),
+                );
+            }
+            HubCommand::QueryPeerUpdateStatus { target } => {
+                if let Some(id) = target {
+                    let _ = self.enqueue_control(&id, ControlMessage::AppUpdateQuery);
+                } else {
+                    self.broadcast_control(&ControlMessage::AppUpdateQuery);
+                }
+            }
+            HubCommand::TriggerRemoteUpdate { target, request } => {
+                if let Err(e) = self.enqueue_control(
+                    &target,
+                    ControlMessage::AppUpdateTrigger(Box::new(request)),
+                ) {
+                    let _ = self.notify_tx.send(HubNotification::Warning(format!(
+                        "向 {} 发送更新指令失败: {e}",
+                        target.as_str()
+                    )));
+                }
+            }
             HubCommand::GetDiagnostics { reply } => {
                 let _ = reply.send(self.build_diagnostics_snapshot());
             }
@@ -1824,9 +2258,15 @@ impl DeskHubRuntime {
     fn handle_incoming_datagram(&mut self, peer_id: &DeviceId, frame: DatagramFrame) {
         match frame {
             DatagramFrame::PointerDelta { dx, dy, .. } => {
+                if !self.authorize_remote_input(peer_id, true) {
+                    return;
+                }
                 let _ = self.injector.move_delta(dx, dy);
             }
             DatagramFrame::PointerWarp { seq, x_px, y_px } => {
+                if !self.authorize_remote_input(peer_id, true) {
+                    return;
+                }
                 let accepted = {
                     let Some(peer) = self.peers.get_mut(peer_id) else {
                         return;
@@ -1841,6 +2281,9 @@ impl DeskHubRuntime {
                 let _ = self.injector.warp_absolute(x_px, y_px);
             }
             DatagramFrame::Scroll { dx, dy, .. } => {
+                if !self.authorize_remote_input(peer_id, true) {
+                    return;
+                }
                 let _ = self.injector.scroll(dx, dy);
             }
             DatagramFrame::Ping { seq, sent_at_us } => {
@@ -1882,24 +2325,27 @@ impl DeskHubRuntime {
                 entry_y_px,
                 ..
             } => {
-                self.controlling_peer = Some(peer_id.clone());
+                if !self.authorize_remote_input(peer_id, true) {
+                    return;
+                }
                 let _ = self.injector.warp_absolute(entry_x_px, entry_y_px);
             }
             ControlMessage::FocusLeave { .. } | ControlMessage::ReleaseAllInputs => {
                 if self.controlling_peer.as_ref() == Some(peer_id) {
-                    self.controlling_peer = None;
+                    self.release_control_lease();
+                } else if self.effective_peer_policy(peer_id).input_control {
+                    let _ = self.injector.release_all();
                 }
-                let _ = self.injector.release_all();
             }
             ControlMessage::Key { code, state } => {
-                if state == KeyState::Down {
-                    self.controlling_peer = Some(peer_id.clone());
+                if !self.authorize_remote_input(peer_id, state == KeyState::Down) {
+                    return;
                 }
                 let _ = self.injector.key(code, state);
             }
             ControlMessage::MouseButton { button, state } => {
-                if state == ButtonState::Down {
-                    self.controlling_peer = Some(peer_id.clone());
+                if !self.authorize_remote_input(peer_id, state == ButtonState::Down) {
+                    return;
                 }
                 let _ = self.injector.mouse_button(button, state);
             }
@@ -1907,6 +2353,12 @@ impl DeskHubRuntime {
                 self.dispatch_engine(EngineInput::SetForegroundApp { device, app_name });
             }
             ControlMessage::ClipboardOffer(offer) => {
+                // Gate 2 (Receive): enforce per-peer clipboard isolation & shared-device boundary.
+                if self.config.device_mode == DeviceMode::Shared
+                    || !self.effective_peer_policy(peer_id).allows_clipboard_auto_sync()
+                {
+                    return;
+                }
                 self.last_clipboard_offer = Some(offer.clone());
                 let _ = self.clipboard.advertise_remote_lazy(&offer);
                 let _ = self
@@ -1965,10 +2417,11 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::CapabilitiesRequest { request_id } => {
+                let effective_policy = self.effective_agent_policy_for(peer_id);
                 let report = build_local_capability_report(
                     &self.local_device,
                     &self.config.local_fingerprint,
-                    &self.config.permission_policy,
+                    &effective_policy,
                 );
                 let _ = self.enqueue_control(
                     peer_id,
@@ -1984,11 +2437,12 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::RemoteCommandExec(req) => {
+                let effective_policy = self.effective_agent_policy_for(peer_id);
                 if let Some(peer) = self.peers.get(peer_id) {
                     spawn_serve_remote_command(
                         peer.session.clone(),
                         self.local_device.clone(),
-                        &self.config.permission_policy,
+                        &effective_policy,
                         *req,
                         Arc::clone(&self.active_cmd_cancels),
                     );
@@ -2007,8 +2461,9 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::FileWritePrepare(req) => {
+                let effective_policy = self.effective_agent_policy_for(peer_id);
                 let resp = evaluate_file_write_prepare(
-                    &self.config.permission_policy,
+                    &effective_policy,
                     &self.config.inbox_dir,
                     &req,
                 )
@@ -2016,10 +2471,11 @@ impl DeskHubRuntime {
                 let _ = self.enqueue_control(peer_id, ControlMessage::FileOpResp(Box::new(resp)));
             }
             ControlMessage::FileReadReq(req) => {
+                let effective_policy = self.effective_agent_policy_for(peer_id);
                 if let Some(peer) = self.peers.get(peer_id) {
                     spawn_serve_file_read(
                         peer.session.clone(),
-                        self.config.permission_policy.clone(),
+                        effective_policy,
                         self.config.inbox_dir.clone(),
                         *req,
                     );
@@ -2077,6 +2533,108 @@ impl DeskHubRuntime {
                         let _ = self.notify_tx.send(HubNotification::Warning(msg));
                     }
                 }
+            }
+            ControlMessage::ControlBusy {
+                holder,
+                holder_label,
+            } => {
+                if self.engine.focus().active_device == *peer_id {
+                    let target = self.local_device.id.clone();
+                    self.dispatch_engine(EngineInput::FocusDevice { target, now_ms });
+                }
+                let _ = self.notify_tx.send(HubNotification::ControlBusy {
+                    target: peer_id.clone(),
+                    holder,
+                    holder_label,
+                });
+            }
+            ControlMessage::ControlLeaseChanged(info) => {
+                let _ = self.notify_tx.send(HubNotification::ControlLeaseChanged(info));
+            }
+            ControlMessage::TableSyncRequest { circle_id } => {
+                if self.effective_peer_policy(peer_id).shares_circle(&circle_id) {
+                    let now = now_epoch_ms();
+                    let items: Vec<SharedTableItem> = self
+                        .local_table_items
+                        .values()
+                        .filter(|e| e.item.circle_id == circle_id && !e.item.is_expired(now))
+                        .map(|e| e.item.clone())
+                        .collect();
+                    let _ = self.enqueue_control(
+                        peer_id,
+                        ControlMessage::TableSyncSnapshot { circle_id, items },
+                    );
+                }
+            }
+            ControlMessage::TableSyncSnapshot { circle_id, items } => {
+                if self.effective_peer_policy(peer_id).shares_circle(&circle_id) {
+                    let now = now_epoch_ms();
+                    self.remote_table_items
+                        .retain(|(src, _), it| !(src == peer_id && it.circle_id == circle_id));
+                    let mut accepted = Vec::new();
+                    for item in items {
+                        if item.circle_id == circle_id && !item.is_expired(now) {
+                            self.remote_table_items
+                                .insert((peer_id.clone(), item.id), item.clone());
+                            accepted.push(item);
+                        }
+                    }
+                    let _ = self
+                        .notify_tx
+                        .send(HubNotification::TableSnapshotUpdated {
+                            circle_id,
+                            items: accepted,
+                        });
+                }
+            }
+            ControlMessage::TableItemPublished(item) => {
+                let item = *item;
+                if self
+                    .effective_peer_policy(peer_id)
+                    .shares_circle(&item.circle_id)
+                    && !item.is_expired(now_epoch_ms())
+                {
+                    self.remote_table_items
+                        .insert((peer_id.clone(), item.id), item.clone());
+                    let _ = self.notify_tx.send(HubNotification::TableItemAdded(item));
+                }
+            }
+            ControlMessage::TableItemRemoved {
+                circle_id,
+                payload_id,
+            } => {
+                if self.effective_peer_policy(peer_id).shares_circle(&circle_id) {
+                    self.remote_table_items
+                        .remove(&(peer_id.clone(), payload_id));
+                    let _ = self.notify_tx.send(HubNotification::TableItemRemoved {
+                        circle_id,
+                        payload_id,
+                    });
+                }
+            }
+            ControlMessage::TableItemTake {
+                circle_id,
+                payload_id,
+            } => {
+                self.serve_table_take(peer_id, &circle_id, payload_id);
+            }
+            ControlMessage::AppUpdateStatus(mut status) => {
+                // Bind reported device ID to the authenticated QUIC peer identity to prevent spoofing.
+                status.device = peer_id.clone();
+                let _ = self
+                    .notify_tx
+                    .send(HubNotification::PeerUpdateStatus(*status));
+            }
+            ControlMessage::AppUpdateQuery => {
+                let _ = self.notify_tx.send(HubNotification::RemoteUpdateQuery {
+                    from: peer_id.clone(),
+                });
+            }
+            ControlMessage::AppUpdateTrigger(request) => {
+                let _ = self.notify_tx.send(HubNotification::RemoteUpdateRequested {
+                    from: peer_id.clone(),
+                    request: *request,
+                });
             }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
@@ -2229,9 +2787,10 @@ impl DeskHubRuntime {
                         let _ = std::fs::remove_file(&staged_path);
                     }
                 } else if let Some(peer) = self.peers.get(peer_id) {
+                    let effective_policy = self.effective_agent_policy_for(peer_id);
                     spawn_commit_incoming_file_push(
                         peer.session.clone(),
-                        self.config.permission_policy.clone(),
+                        effective_policy,
                         self.config.inbox_dir.clone(),
                         request_id,
                         target_path,
@@ -2317,7 +2876,8 @@ impl DeskHubRuntime {
         let request_id = req.request_id;
         let session = peer.session.clone();
         let control = peer.control.clone();
-        if !self.config.allow_agent || !self.config.permission_policy.screenshot {
+        let effective_policy = self.effective_agent_policy_for(peer_id);
+        if !self.config.allow_agent || !effective_policy.screenshot {
             let _ = self.enqueue_control(
                 peer_id,
                 ControlMessage::AgentCaptureError {
@@ -2370,12 +2930,13 @@ impl DeskHubRuntime {
             return;
         };
         let control = peer.control.clone();
+        let effective_policy = self.effective_agent_policy_for(peer_id);
         let action_allowed = match &action {
             AgentAction::Pointer(_) | AgentAction::Keyboard(_) => {
-                self.config.allow_agent && self.config.permission_policy.input
+                self.config.allow_agent && effective_policy.input
             }
             AgentAction::ClipboardRead { .. } | AgentAction::ClipboardWrite { .. } => {
-                self.config.allow_agent && self.config.permission_policy.clipboard
+                self.config.allow_agent && effective_policy.clipboard
             }
         };
         if !action_allowed {
@@ -2445,6 +3006,23 @@ impl DeskHubRuntime {
                     )));
                 }
             }
+        }
+
+        // Shared-device control lease idle expiration: automatically free the device if the
+        // current holder stops sending input longer than `control_lease_idle_timeout`.
+        if self.config.device_mode == DeviceMode::Shared
+            && self.controlling_peer.is_some()
+            && self
+                .controlling_last_input_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.config.control_lease_idle_timeout)
+        {
+            self.release_control_lease();
+        }
+
+        // Periodically expire TTL-bound Shared Coffee Table items.
+        if now.saturating_duration_since(self.last_table_sweep_at) >= TABLE_SWEEP_INTERVAL {
+            self.last_table_sweep_at = now;
+            self.sweep_expired_table_items();
         }
 
         self.dispatch_engine(EngineInput::Tick { now_ms });
@@ -2601,6 +3179,15 @@ impl DeskHubRuntime {
     }
 
     fn serve_clipboard_fetch(&self, peer_id: &DeviceId, offer_id: PayloadId, mime_type: String) {
+        // Gate 3 (Fetch): strictly enforce per-peer clipboard isolation & offer recipient allowlist.
+        if !self.effective_peer_policy(peer_id).allows_clipboard_fetch() {
+            return;
+        }
+        if let Some(allowed) = self.clipboard_offer_recipients.get(&offer_id)
+            && !allowed.contains(peer_id)
+        {
+            return;
+        }
         let Some(peer) = self.peers.get(peer_id) else {
             return;
         };
@@ -2718,6 +3305,358 @@ impl DeskHubRuntime {
         }
     }
 
+    fn effective_peer_policy(&self, peer_id: &DeviceId) -> PeerAccessPolicy {
+        self.peer_policies
+            .get(peer_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn effective_agent_policy_for(&self, peer_id: &DeviceId) -> PermissionPolicy {
+        self.effective_peer_policy(peer_id)
+            .effective_agent_policy(&self.config.permission_policy)
+    }
+
+    fn current_lease_info(&self) -> ControlLeaseInfo {
+        ControlLeaseInfo {
+            holder: self.controlling_peer.clone(),
+            holder_label: self.controlling_peer_label.clone(),
+            acquired_at_ms: self.controlling_lease_acquired_ms,
+        }
+    }
+
+    fn broadcast_lease_state(&self) {
+        let info = self.current_lease_info();
+        let _ = self
+            .notify_tx
+            .send(HubNotification::ControlLeaseChanged(info.clone()));
+        let msg = ControlMessage::ControlLeaseChanged(info);
+        for peer_id in self.peers.keys() {
+            if self.effective_peer_policy(peer_id).input_control {
+                let _ = self.enqueue_control(peer_id, msg.clone());
+            }
+        }
+    }
+
+    fn release_control_lease(&mut self) {
+        let had_holder = self.controlling_peer.take().is_some();
+        self.controlling_peer_label = None;
+        self.controlling_lease_acquired_ms = 0;
+        self.controlling_last_input_at = None;
+        let _ = self.injector.release_all();
+        if had_holder {
+            self.broadcast_lease_state();
+        }
+    }
+
+    fn authorize_remote_input(&mut self, peer_id: &DeviceId, acquire: bool) -> bool {
+        if !self.effective_peer_policy(peer_id).input_control {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(holder) = self.controlling_peer.clone() {
+            if holder == *peer_id {
+                self.controlling_last_input_at = Some(now);
+                return true;
+            }
+            let lease_active = self.controlling_last_input_at.is_some_and(|t| {
+                now.saturating_duration_since(t) < self.config.control_lease_idle_timeout
+            });
+            if self.config.device_mode == DeviceMode::Shared && lease_active {
+                let should_notify = self.last_busy_sent_at.get(peer_id).is_none_or(|last| {
+                    now.saturating_duration_since(*last) >= CONTROL_BUSY_THROTTLE
+                });
+                if should_notify {
+                    self.last_busy_sent_at.insert(peer_id.clone(), now);
+                    let holder_label = self
+                        .controlling_peer_label
+                        .clone()
+                        .unwrap_or_else(|| holder.to_string());
+                    let _ = self.enqueue_control(
+                        peer_id,
+                        ControlMessage::ControlBusy {
+                            holder,
+                            holder_label,
+                        },
+                    );
+                }
+                return false;
+            }
+            // Previous lease expired or device is in Personal mode: release synthetic keys cleanly.
+            self.release_control_lease();
+        }
+
+        if acquire {
+            let label = self
+                .peers
+                .get(peer_id)
+                .map_or_else(|| peer_id.to_string(), |p| p.session.remote_device().name.clone());
+            self.controlling_peer = Some(peer_id.clone());
+            self.controlling_peer_label = Some(label);
+            self.controlling_lease_acquired_ms = now_epoch_ms();
+            self.controlling_last_input_at = Some(now);
+            self.broadcast_lease_state();
+        }
+        true
+    }
+
+    fn broadcast_table_control(&self, circle_id: &str, msg: &ControlMessage) {
+        for peer_id in self.peers.keys() {
+            if self.effective_peer_policy(peer_id).shares_circle(circle_id) {
+                let _ = self.enqueue_control(peer_id, msg.clone());
+            }
+        }
+    }
+
+    fn sync_tables_with_peer(&self, peer_id: &DeviceId) {
+        let policy = self.effective_peer_policy(peer_id);
+        if !policy.shared_table || policy.circle_ids.is_empty() {
+            return;
+        }
+        let now = now_epoch_ms();
+        for circle_id in &policy.circle_ids {
+            if !self.config.circle_ids.is_empty()
+                && !self.config.circle_ids.iter().any(|c| c == circle_id)
+            {
+                continue;
+            }
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: circle_id.clone(),
+                },
+            );
+            let items: Vec<SharedTableItem> = self
+                .local_table_items
+                .values()
+                .filter(|e| e.item.circle_id == *circle_id && !e.item.is_expired(now))
+                .map(|e| e.item.clone())
+                .collect();
+            if !items.is_empty() {
+                let _ = self.enqueue_control(
+                    peer_id,
+                    ControlMessage::TableSyncSnapshot {
+                        circle_id: circle_id.clone(),
+                        items,
+                    },
+                );
+            }
+        }
+    }
+
+    async fn publish_table_files(
+        &mut self,
+        circle_id: String,
+        paths: Vec<PathBuf>,
+        note: Option<String>,
+        ttl_ms: Option<u64>,
+    ) -> Result<SharedTableItem, String> {
+        if circle_id.trim().is_empty() {
+            return Err("未指定目标共享圈".to_owned());
+        }
+        let (entries, staged) = collect_table_files(&paths).await?;
+        if entries.is_empty() {
+            return Err("未找到可放到共享茶几的文件".to_owned());
+        }
+        let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+        let id = PayloadId(self.next_table_payload_id);
+        self.next_table_payload_id = self.next_table_payload_id.saturating_add(1);
+        let now = now_epoch_ms();
+        let expires_at_ms = ttl_ms.map(|ttl| now.saturating_add(ttl));
+        let clean_note = note
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty());
+
+        let item = SharedTableItem {
+            id,
+            circle_id: circle_id.clone(),
+            source: self.local_device.id.clone(),
+            source_fingerprint: self.config.local_fingerprint.clone(),
+            owner_label: self.config.owner_label.clone(),
+            note: clean_note,
+            kind: SharedTableKind::Files { entries },
+            total_bytes,
+            created_at_ms: now,
+            expires_at_ms,
+        };
+
+        if self.local_table_items.len() >= 64
+            && let Some(oldest) = self.local_table_items.keys().min().copied()
+        {
+            self.local_table_items.remove(&oldest);
+        }
+        self.local_table_items.insert(
+            id,
+            StagedTableEntry {
+                item: item.clone(),
+                files: staged,
+            },
+        );
+
+        self.broadcast_table_control(
+            &circle_id,
+            &ControlMessage::TableItemPublished(Box::new(item.clone())),
+        );
+        let _ = self
+            .notify_tx
+            .send(HubNotification::TableItemAdded(item.clone()));
+        Ok(item)
+    }
+
+    fn publish_table_text(
+        &mut self,
+        circle_id: &str,
+        text: &str,
+        note: Option<String>,
+        ttl_ms: Option<u64>,
+    ) -> Result<SharedTableItem, String> {
+        if circle_id.trim().is_empty() {
+            return Err("未指定目标共享圈".to_owned());
+        }
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err("文本内容不能为空".to_owned());
+        }
+        let total_bytes = trimmed.len() as u64;
+        let preview: String = trimmed.chars().take(120).collect();
+        let id = PayloadId(self.next_table_payload_id);
+        self.next_table_payload_id = self.next_table_payload_id.saturating_add(1);
+        let now = now_epoch_ms();
+        let expires_at_ms = ttl_ms.map(|ttl| now.saturating_add(ttl));
+        let clean_note = note
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty());
+
+        let item = SharedTableItem {
+            id,
+            circle_id: circle_id.to_owned(),
+            source: self.local_device.id.clone(),
+            source_fingerprint: self.config.local_fingerprint.clone(),
+            owner_label: self.config.owner_label.clone(),
+            note: clean_note,
+            kind: SharedTableKind::TextSnippet {
+                text: trimmed,
+                preview,
+            },
+            total_bytes,
+            created_at_ms: now,
+            expires_at_ms,
+        };
+
+        if self.local_table_items.len() >= 64
+            && let Some(oldest) = self.local_table_items.keys().min().copied()
+        {
+            self.local_table_items.remove(&oldest);
+        }
+        self.local_table_items.insert(
+            id,
+            StagedTableEntry {
+                item: item.clone(),
+                files: Vec::new(),
+            },
+        );
+
+        self.broadcast_table_control(
+            circle_id,
+            &ControlMessage::TableItemPublished(Box::new(item.clone())),
+        );
+        let _ = self
+            .notify_tx
+            .send(HubNotification::TableItemAdded(item.clone()));
+        Ok(item)
+    }
+
+    fn serve_table_take(&mut self, peer_id: &DeviceId, circle_id: &str, payload_id: PayloadId) {
+        if !self.effective_peer_policy(peer_id).shares_circle(circle_id) {
+            return;
+        }
+        let Some(peer) = self.peers.get(peer_id) else {
+            return;
+        };
+        let Some(entry) = self.local_table_items.get(&payload_id).cloned() else {
+            return;
+        };
+        if entry.item.circle_id != circle_id || entry.item.is_expired(now_epoch_ms()) {
+            return;
+        }
+        if entry.files.is_empty() {
+            return;
+        }
+        let key = (peer_id.clone(), payload_id);
+        {
+            let mut active = self.active_shelf_sends.lock().expect("active shelf lock");
+            if !active.insert(key.clone()) {
+                return;
+            }
+        }
+        let active_sends = Arc::clone(&self.active_shelf_sends);
+        let session = peer.session.clone();
+        let notify = self.notify_tx.clone();
+        let bulk_tx_counter = self.flight.bulk_bytes_tx_counter();
+        // Multi-copy semantics: do NOT remove `payload_id` from `local_table_items` so other
+        // circle members can independently pull their own copies until removed or expired.
+        tokio::spawn(async move {
+            for (rel_path, src_path) in entry.files {
+                let file_len = tokio::fs::metadata(&src_path).await.map_or(0, |m| m.len());
+                if let Err(e) = session
+                    .send_shelf_file_bulk(payload_id, rel_path, &src_path)
+                    .await
+                {
+                    let _ = notify.send(HubNotification::Warning(format!(
+                        "shared table file send failed: {e}"
+                    )));
+                } else {
+                    bulk_tx_counter.fetch_add(file_len, Ordering::Relaxed);
+                }
+            }
+            active_sends.lock().expect("active shelf lock").remove(&key);
+        });
+    }
+
+    fn sweep_expired_table_items(&mut self) {
+        let now = now_epoch_ms();
+        let expired_local: Vec<(String, PayloadId)> = self
+            .local_table_items
+            .iter()
+            .filter_map(|(id, entry)| {
+                entry
+                    .item
+                    .is_expired(now)
+                    .then_some((entry.item.circle_id.clone(), *id))
+            })
+            .collect();
+        for (circle_id, payload_id) in expired_local {
+            self.local_table_items.remove(&payload_id);
+            self.broadcast_table_control(
+                &circle_id,
+                &ControlMessage::TableItemRemoved {
+                    circle_id: circle_id.clone(),
+                    payload_id,
+                },
+            );
+            let _ = self.notify_tx.send(HubNotification::TableItemRemoved {
+                circle_id,
+                payload_id,
+            });
+        }
+
+        let expired_remote: Vec<(DeviceId, String, PayloadId)> = self
+            .remote_table_items
+            .iter()
+            .filter_map(|((src, id), item)| {
+                item.is_expired(now)
+                    .then_some((src.clone(), item.circle_id.clone(), *id))
+            })
+            .collect();
+        for (src, circle_id, payload_id) in expired_remote {
+            self.remote_table_items.remove(&(src, payload_id));
+            let _ = self.notify_tx.send(HubNotification::TableItemRemoved {
+                circle_id,
+                payload_id,
+            });
+        }
+    }
+
     fn dispatch_engine(&mut self, input: EngineInput) {
         self.engine.handle_into(input, &mut self.effects_buf);
         let emitted: Vec<EngineEffect> = std::mem::take(&mut self.effects_buf);
@@ -2747,9 +3686,36 @@ impl DeskHubRuntime {
             EngineEffect::SendControl { target, message } => {
                 let _ = self.enqueue_control(&target, message);
             }
-            EngineEffect::BroadcastControl { message } => {
-                self.broadcast_control(&message);
-            }
+            EngineEffect::BroadcastControl { message } => match message {
+                ControlMessage::ClipboardOffer(offer) => {
+                    // Gate 1 (Send): never broadcast local clipboard on a Shared device or to
+                    // isolated / manual-only peers; track exact recipient allowlist per offer_id.
+                    if self.config.device_mode == DeviceMode::Shared {
+                        return;
+                    }
+                    let eligible: Vec<DeviceId> = self
+                        .peers
+                        .keys()
+                        .filter(|id| self.effective_peer_policy(id).allows_clipboard_auto_sync())
+                        .cloned()
+                        .collect();
+                    if self.clipboard_offer_recipients.len() >= 32
+                        && let Some(oldest) = self.clipboard_offer_recipients.keys().min().copied()
+                    {
+                        self.clipboard_offer_recipients.remove(&oldest);
+                    }
+                    let recipient_set: HashSet<DeviceId> = eligible.iter().cloned().collect();
+                    self.clipboard_offer_recipients
+                        .insert(offer.id, recipient_set);
+                    let wire = ControlMessage::ClipboardOffer(offer);
+                    for peer_id in eligible {
+                        let _ = self.enqueue_control(&peer_id, wire.clone());
+                    }
+                }
+                other => {
+                    self.broadcast_control(&other);
+                }
+            },
             EngineEffect::FocusChanged(state) => {
                 self.flight.record_event(
                     self.now_ms(),
@@ -2865,6 +3831,86 @@ fn sweep_expired_rpc_map<T>(
                 .send(Err(format!("{label} request timed out (TTL expired)")));
         }
     }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn sanitize_table_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' => '_',
+            other => other,
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "file.bin".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+async fn collect_table_files(
+    paths: &[PathBuf],
+) -> Result<(Vec<FileEntry>, Vec<(String, PathBuf)>), String> {
+    let mut entries = Vec::new();
+    let mut staged = Vec::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = Vec::new();
+
+    for path in paths.iter().rev() {
+        let base_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map_or_else(|| "file.bin".to_owned(), sanitize_table_component);
+        stack.push((path.clone(), base_name, 0));
+    }
+
+    while let Some((curr_path, rel_path, depth)) = stack.pop() {
+        if entries.len() >= MAX_TABLE_FILES {
+            return Err(format!("单次放到共享茶几的文件数不能超过 {MAX_TABLE_FILES} 个"));
+        }
+        let Ok(meta) = tokio::fs::symlink_metadata(&curr_path).await else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            entries.push(FileEntry {
+                relative_path: rel_path.clone(),
+                size_bytes: meta.len(),
+                is_dir: false,
+            });
+            staged.push((rel_path, curr_path));
+        } else if meta.is_dir() {
+            if depth >= MAX_TABLE_DEPTH {
+                continue;
+            }
+            let Ok(mut rd) = tokio::fs::read_dir(&curr_path).await else {
+                continue;
+            };
+            let mut children = Vec::new();
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let child_path = entry.path();
+                let child_name = entry
+                    .file_name()
+                    .to_str()
+                    .map_or_else(|| "item".to_owned(), sanitize_table_component);
+                children.push((child_path, format!("{rel_path}/{child_name}")));
+            }
+            children.sort_by(|a, b| b.1.cmp(&a.1));
+            for (child_path, child_rel) in children {
+                stack.push((child_path, child_rel, depth + 1));
+            }
+        }
+    }
+
+    let _ = Path::new("");
+    Ok((entries, staged))
 }
 
 fn spawn_peer_readers(

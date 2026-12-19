@@ -4,6 +4,7 @@ use crate::{
     agent::{
         AgentAction, AgentActionResponse, AgentStateSnapshot, ScreenCaptureRequest,
     },
+    circle::{ControlLeaseInfo, SharedTableItem},
     device::{DeviceId, DeviceInfo, DisplaySpec},
     ops::{
         DeviceCapabilityReport, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
@@ -11,6 +12,7 @@ use crate::{
     },
     payload::{PayloadId, PayloadOffer, ShelfItem},
     stream::StreamRoute,
+    update::{DeviceUpdateStatus, UpdateTriggerRequest},
 };
 
 /// Platform-neutral canonical key code (modeled after USB HID / W3C KeyboardEvent.code).
@@ -331,4 +333,38 @@ pub enum ControlMessage {
     },
     /// Wave-2: Live display hot-plug / DPI / resolution update without dropping the session.
     DisplayMetricsUpdated(DisplaySpec),
+    /// Shared device rejected an input/focus attempt because another peer holds the control lease.
+    ControlBusy {
+        holder: DeviceId,
+        holder_label: String,
+    },
+    /// Broadcast by a device whenever its remote input control lease changes holder or becomes free.
+    ControlLeaseChanged(ControlLeaseInfo),
+    /// Request the current Shared Coffee Table item snapshot for a circle.
+    TableSyncRequest {
+        circle_id: String,
+    },
+    /// Snapshot of currently active Shared Coffee Table items published by this peer for a circle.
+    TableSyncSnapshot {
+        circle_id: String,
+        items: Vec<SharedTableItem>,
+    },
+    /// Incremental broadcast when a new item is placed onto a circle's Shared Coffee Table.
+    TableItemPublished(Box<SharedTableItem>),
+    /// Incremental broadcast when an item is removed or expired from a circle's Shared Coffee Table.
+    TableItemRemoved {
+        circle_id: String,
+        payload_id: PayloadId,
+    },
+    /// Request a copy of a Shared Coffee Table file item over Lane-3 Bulk without deleting it.
+    TableItemTake {
+        circle_id: String,
+        payload_id: PayloadId,
+    },
+    /// Broadcast this device's software version and live self-update progress to connected peers.
+    AppUpdateStatus(Box<DeviceUpdateStatus>),
+    /// Ask a peer to immediately reply with its current [`ControlMessage::AppUpdateStatus`].
+    AppUpdateQuery,
+    /// Ask a peer in the same personal space to check or execute an in-app self-update.
+    AppUpdateTrigger(Box<UpdateTriggerRequest>),
 }

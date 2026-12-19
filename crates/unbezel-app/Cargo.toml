@@ -5,16 +5,24 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 cpui.workspace = true
 cpui-desktop.workspace = true
+flate2.workspace = true
+reqwest.workspace = true
 rfd.workspace = true
+ring.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
 tokio.workspace = true
 unbezel-platform.workspace = true
 unbezel-proto.workspace = true
 unbezel-runtime.workspace = true
 unbezel-transport.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

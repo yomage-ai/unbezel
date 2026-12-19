@@ -232,11 +232,13 @@ unsafe extern "C" {
 pub fn check_permissions() -> crate::PermissionStatus {
     // SAFETY: Read-only TCC permission status queries on macOS.
     unsafe {
+        let accessibility = AXIsProcessTrusted();
+        let screen_recording = CGPreflightScreenCaptureAccess();
         crate::PermissionStatus {
-            accessibility: AXIsProcessTrusted(),
-            screen_recording: CGPreflightScreenCaptureAccess(),
-            needs_accessibility_prompt: true,
-            needs_screen_recording_prompt: true,
+            accessibility,
+            screen_recording,
+            needs_accessibility_prompt: !accessibility,
+            needs_screen_recording_prompt: !screen_recording,
         }
     }
 }

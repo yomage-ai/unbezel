@@ -1111,7 +1111,24 @@ async fn handle_incoming_primary(
     let peer_hello = read_control_frame(&mut ctrl_rx)
         .await?
         .ok_or_else(|| TransportError::Handshake("peer closed before Hello".to_owned()))?;
-    let remote_device = validate_hello(peer_hello)?;
+    let remote_device = match validate_hello(peer_hello) {
+        Ok(dev) => dev,
+        Err(err @ TransportError::VersionMismatch { .. }) => {
+            // Reply with our Hello before closing so the remote peer also sees the exact
+            // protocol version mismatch instead of a generic "server closed before Hello".
+            let _ = write_control_frame(
+                &mut ctrl_tx,
+                &ControlMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    device: local_device.clone(),
+                },
+            )
+            .await;
+            let _ = ctrl_tx.finish();
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
 
     // Wait for companion bulk pairing BEFORE replying `Hello`, so both ends have their bulk
     // connection ready immediately when `connect()` and `accept()` return.
@@ -1949,9 +1966,11 @@ fn validate_hello(msg: ControlMessage) -> Result<DeviceInfo, TransportError> {
             device,
         } => {
             if protocol_version != PROTOCOL_VERSION {
-                return Err(TransportError::Handshake(format!(
-                    "protocol version mismatch: local={PROTOCOL_VERSION}, remote={protocol_version}"
-                )));
+                return Err(TransportError::VersionMismatch {
+                    peer_id: device.id.as_str().to_owned(),
+                    local_version: PROTOCOL_VERSION,
+                    remote_version: protocol_version,
+                });
             }
             Ok(device)
         }
@@ -2124,4 +2143,56 @@ fn bind_tuned_udp_socket(addr: SocketAddr) -> Result<std::net::UdpSocket, Transp
         }
     }
     Ok(socket)
+}
+
+#[cfg(test)]
+mod tests {
+    use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceRole, DisplaySpec, Platform};
+
+    use super::*;
+
+    fn sample_dev(id: &str) -> DeviceInfo {
+        DeviceInfo::new(
+            DeviceId::new(id),
+            id,
+            Platform::Android,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1080, 2400, 6.5, 2.0),
+            DeviceCapabilities::mobile_pocket(),
+        )
+    }
+
+    #[test]
+    fn validate_hello_rejects_mismatched_versions_with_clear_guidance() {
+        let dev = sample_dev("android-old");
+        let ok = validate_hello(ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            device: dev.clone(),
+        });
+        assert!(ok.is_ok());
+
+        let old_err = validate_hello(ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION - 1,
+            device: dev.clone(),
+        })
+        .expect_err("older peer must be rejected");
+        assert!(matches!(
+            old_err,
+            TransportError::VersionMismatch {
+                local_version: PROTOCOL_VERSION,
+                remote_version,
+                ..
+            } if remote_version == PROTOCOL_VERSION - 1
+        ));
+        let old_msg = old_err.to_string();
+        assert!(old_msg.contains("android-old") && old_msg.contains("旧版本"));
+
+        let new_err = validate_hello(ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION + 1,
+            device: dev,
+        })
+        .expect_err("newer peer must be rejected");
+        let new_msg = new_err.to_string();
+        assert!(new_msg.contains("更新版本") && new_msg.contains("升级本机"));
+    }
 }
