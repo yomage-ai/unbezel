@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.2.2)"
+        description: "Release tag to publish (e.g. v0.2.3)"
         required: false
 
 permissions:
@@ -30,17 +30,56 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build & Package macOS App Bundle
+      - name: Import Developer ID Certificate (if configured)
         env:
-          UNBEZEL_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || '-' }}
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [[ -n "${MACOS_CERT_P12_BASE64:-}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/unbezel-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+            printf '%s' "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${CERT_PATH}"
+
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "${RUNNER_TEMP}/DeveloperIDG2CA.cer"
+            security import "${RUNNER_TEMP}/DeveloperIDG2CA.cer" -k "${KEYCHAIN_PATH}" || true
+            security import "${CERT_PATH}" \
+              -P "${MACOS_CERT_PASSWORD}" \
+              -A -t cert -f pkcs12 \
+              -k "${KEYCHAIN_PATH}"
+            security list-keychain -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            rm -f "${CERT_PATH}"
+
+            IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk '/Developer ID Application:/ {print $2; exit}')"
+            if [[ -n "${IDENTITY}" ]]; then
+              echo "UNBEZEL_SIGN_IDENTITY=${IDENTITY}" >> "$GITHUB_ENV"
+              echo "UNBEZEL_NOTARIZE=1" >> "$GITHUB_ENV"
+              echo "Imported Developer ID signing identity: ${IDENTITY}"
+            fi
+          fi
+      - name: Build & Package macOS DMG + Auto-Update Archive
+        env:
           UNBEZEL_ARCHIVE: "1"
+          UNBEZEL_DMG: "1"
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           chmod +x scripts/package-mac-app.sh
-          ./scripts/package-mac-app.sh --target "${{ matrix.target }}" --archive
+          ./scripts/package-mac-app.sh --target "${{ matrix.target }}" --dmg --archive
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform_key }}
-          path: dist/Unbezel-*-darwin-*.tar.gz*
+          path: |
+            dist/Unbezel-*-darwin-*.dmg*
+            dist/Unbezel-*-darwin-*.tar.gz*
 
   build-windows:
     runs-on: windows-latest
@@ -135,7 +174,7 @@ jobs:
           python3 scripts/generate-update-manifest.py \
             --version "${VERSION}" \
             --base-url "${BASE_URL}" \
-            --notes "Unbezel v${VERSION} 正式版，支持 macOS / Windows / Android 跨平台发布与空间设备一键更新。" \
+            --notes "Unbezel v${VERSION} 正式版，支持 macOS (.dmg 安装包) / Windows / Android 跨平台发布与空间设备一键更新。" \
             "${ARGS[@]}" \
             --out release-artifacts/latest.json
           cat release-artifacts/latest.json

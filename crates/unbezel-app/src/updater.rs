@@ -13,7 +13,7 @@ use std::{
     fs, io,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -798,9 +798,150 @@ fn find_named_file(dir: &Path, names: &[&str], max_depth: usize) -> Option<PathB
     None
 }
 
+#[cfg(target_os = "macos")]
+const MACOS_APPLIER_SCRIPT: &str = r#"
+trap '' HUP
+set -u
+OLD_PID="$1"
+KIND="$2"
+SRC="$3"
+DST="$4"
+CLI_SRC="$5"
+CLI_DST="$6"
+LOG_FILE="$7"
+
+exec >"$LOG_FILE" 2>&1
+echo "[unbezel-applier] start pid=$OLD_PID kind=$KIND src=$SRC dst=$DST"
+
+i=0
+while [ "$i" -lt 200 ]; do
+  if ! kill -0 "$OLD_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+  i=$((i + 1))
+done
+sleep 0.3
+
+if [ "$KIND" = "mac-app" ]; then
+  BAK="${DST}.unbezel-bak"
+  rm -rf "$BAK"
+  MOVED_OLD=0
+  if [ -e "$DST" ]; then
+    if ! mv "$DST" "$BAK"; then
+      echo "[unbezel-applier] failed to back up $DST"
+      exit 1
+    fi
+    MOVED_OLD=1
+  fi
+  if ! mv "$SRC" "$DST"; then
+    echo "[unbezel-applier] mv failed, falling back to cp -R"
+    if ! cp -R "$SRC" "$DST"; then
+      echo "[unbezel-applier] copy failed, rolling back"
+      rm -rf "$DST"
+      [ "$MOVED_OLD" = "1" ] && mv "$BAK" "$DST"
+      exit 1
+    fi
+    rm -rf "$SRC"
+  fi
+  rm -rf "$BAK"
+  xattr -dr com.apple.quarantine "$DST" 2>/dev/null || true
+  touch "$DST" 2>/dev/null || true
+  echo "[unbezel-applier] launching app bundle $DST"
+  if ! open -n "$DST" --args --cleanup-old; then
+    echo "[unbezel-applier] open -n failed, falling back to direct binary launch"
+    nohup "$DST/Contents/MacOS/Unbezel" --cleanup-old >/dev/null 2>&1 &
+  fi
+else
+  BAK="${DST}.unbezel-old"
+  rm -f "$BAK"
+  MOVED_OLD=0
+  if [ -e "$DST" ]; then
+    if ! mv "$DST" "$BAK"; then
+      echo "[unbezel-applier] failed to back up $DST"
+      exit 1
+    fi
+    MOVED_OLD=1
+  fi
+  if ! mv "$SRC" "$DST"; then
+    if ! cp "$SRC" "$DST"; then
+      echo "[unbezel-applier] copy failed, rolling back"
+      [ "$MOVED_OLD" = "1" ] && mv "$BAK" "$DST"
+      exit 1
+    fi
+    rm -f "$SRC"
+  fi
+  chmod +x "$DST" 2>/dev/null || true
+  rm -f "$BAK"
+  if [ -n "$CLI_SRC" ] && [ -n "$CLI_DST" ] && [ -f "$CLI_SRC" ]; then
+    mv "$CLI_SRC" "$CLI_DST" 2>/dev/null || cp "$CLI_SRC" "$CLI_DST" 2>/dev/null || true
+    chmod +x "$CLI_DST" 2>/dev/null || true
+  fi
+  echo "[unbezel-applier] launching standalone binary $DST"
+  nohup "$DST" --cleanup-old >/dev/null 2>&1 &
+fi
+echo "[unbezel-applier] done"
+"#;
+
+/// Spawns a detached update applier so the running app can exit cleanly while the swap proceeds.
+///
+/// On macOS, uses the system `/bin/sh` with positional arguments instead of copying our own
+/// Mach-O binary out of the `.app` bundle (copying a bundle-signed arm64 binary out of its
+/// bundle triggers AMFI `SIGKILL` / exit 137 on Apple Silicon).
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
+    let updates_dir = updates_root_dir();
+    fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+    let log_file = updates_dir.join("last-apply.log");
+    let pid = std::process::id().to_string();
+
+    let (kind, dst, cli_src, cli_dst) = match &staged.target {
+        InstallTarget::MacAppBundle { app_bundle } => (
+            "mac-app",
+            app_bundle.as_os_str().to_os_string(),
+            std::ffi::OsString::new(),
+            std::ffi::OsString::new(),
+        ),
+        InstallTarget::StandaloneBinary { exe_path, cli_path } => {
+            let (c_src, c_dst) = if let Some(ref src) = staged.staged_cli {
+                let dst = cli_path.clone().unwrap_or_else(|| {
+                    exe_path
+                        .parent()
+                        .map_or_else(|| PathBuf::from("unbezel-cli"), |d| d.join("unbezel-cli"))
+                });
+                (src.as_os_str().to_os_string(), dst.as_os_str().to_os_string())
+            } else {
+                (std::ffi::OsString::new(), std::ffi::OsString::new())
+            };
+            ("binary", exe_path.as_os_str().to_os_string(), c_src, c_dst)
+        }
+    };
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(MACOS_APPLIER_SCRIPT)
+        .arg("unbezel-applier")
+        .arg(&pid)
+        .arg(kind)
+        .arg(&staged.staged_primary)
+        .arg(&dst)
+        .arg(&cli_src)
+        .arg(&cli_dst)
+        .arg(&log_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    cmd.spawn()
+        .map_err(|e| format!("启动 macOS 更新安装进程失败: {e}"))?;
+    Ok(())
+}
+
 /// Copies the current executable to a temporary applier directory and spawns it detached
 /// with `--apply-update` so the running app can exit cleanly while the swap proceeds.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
     let current_exe =
         std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
     let applier_dir = updates_root_dir().join("applier");
@@ -917,6 +1058,19 @@ fn cleanup_old_artifacts() {
                 continue;
             }
             let _ = fs::remove_file(&path);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(updates_root_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with('v'))
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
         }
     }
 }
@@ -1342,6 +1496,68 @@ mod tests {
         assert!(staged.staged_primary.exists());
 
         server_task.abort();
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_shell_applier_replaces_and_relaunches_without_amfi_kill() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "unbezel-macos-applier-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&temp_root).expect("create temp root");
+
+        let marker = temp_root.join("relaunched.txt");
+        let old_bin = temp_root.join("Unbezel");
+        let new_bin = temp_root.join("staged-Unbezel");
+        let log_file = temp_root.join("apply.log");
+
+        fs::write(&old_bin, "#!/bin/sh\necho old\n").expect("write old");
+        fs::write(
+            &new_bin,
+            format!("#!/bin/sh\necho \"restarted:$*\" > \"{}\"\n", marker.display()),
+        )
+        .expect("write new");
+        fs::set_permissions(&old_bin, fs::Permissions::from_mode(0o755)).expect("chmod old");
+        fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755)).expect("chmod new");
+
+        // Spawn a short-lived dummy process whose exit the applier must wait for.
+        let mut dummy = Command::new("/bin/sleep")
+            .arg("0.2")
+            .spawn()
+            .expect("spawn dummy");
+        let dummy_pid = dummy.id().to_string();
+
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(MACOS_APPLIER_SCRIPT)
+            .arg("unbezel-applier")
+            .arg(&dummy_pid)
+            .arg("binary")
+            .arg(&new_bin)
+            .arg(&old_bin)
+            .arg("")
+            .arg("")
+            .arg(&log_file)
+            .status()
+            .expect("run macos applier");
+        let _ = dummy.wait();
+        assert!(status.success(), "applier failed: {:?}", fs::read_to_string(&log_file));
+
+        // Wait briefly for the detached relaunched process to write the marker file.
+        for _ in 0..30 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let content = fs::read_to_string(&marker).expect("marker written by relaunched new binary");
+        assert!(content.contains("--cleanup-old"), "unexpected marker: {content}");
+
         let _ = fs::remove_dir_all(&temp_root);
     }
 }

@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 
 RUST_TARGET=""
 MAKE_ARCHIVE="${UNBEZEL_ARCHIVE:-0}"
+MAKE_DMG="${UNBEZEL_DMG:-0}"
+DO_NOTARIZE="${UNBEZEL_NOTARIZE:-0}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -16,8 +18,16 @@ while [[ $# -gt 0 ]]; do
       MAKE_ARCHIVE="1"
       shift
       ;;
+    --dmg)
+      MAKE_DMG="1"
+      shift
+      ;;
+    --notarize)
+      DO_NOTARIZE="1"
+      shift
+      ;;
     *)
-      echo "Usage: $0 [--target <aarch64-apple-darwin|x86_64-apple-darwin>] [--archive]" >&2
+      echo "Usage: $0 [--target <aarch64-apple-darwin|x86_64-apple-darwin>] [--archive] [--dmg] [--notarize]" >&2
       exit 1
       ;;
   esac
@@ -100,36 +110,122 @@ PLIST
 
 echo "[3/3] Signing ${APP_DIR}..."
 SIGN_IDENTITY="${UNBEZEL_SIGN_IDENTITY:-}"
+IS_DEVELOPER_ID=0
+
 if [[ -z "${SIGN_IDENTITY}" ]]; then
-  # Prefer a valid trusted Apple Development identity so macOS TCC permanently preserves
-  # Accessibility & Screen Recording permissions across rebuilds without manual trust overrides.
+  DEV_ID_HASH="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application:/ {print $2; exit}')"
   APPLE_DEV_HASH="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/ {print $2; exit}')"
-  if [[ -n "${APPLE_DEV_HASH}" ]]; then
+  if [[ -n "${DEV_ID_HASH}" ]]; then
+    SIGN_IDENTITY="${DEV_ID_HASH}"
+    IS_DEVELOPER_ID=1
+  elif [[ -n "${APPLE_DEV_HASH}" ]]; then
     SIGN_IDENTITY="${APPLE_DEV_HASH}"
   elif security find-identity -v -p codesigning 2>/dev/null | grep -q '"Unbezel Local Dev"'; then
     SIGN_IDENTITY="Unbezel Local Dev"
   else
     SIGN_IDENTITY="-"
   fi
+elif [[ "${SIGN_IDENTITY}" != "-" ]]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -F "${SIGN_IDENTITY}" | grep -q "Developer ID Application:"; then
+    IS_DEVELOPER_ID=1
+  fi
 fi
 
-echo "Using signing identity: ${SIGN_IDENTITY}"
+echo "Using signing identity: ${SIGN_IDENTITY} (Developer ID=${IS_DEVELOPER_ID})"
 if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+  codesign --force --sign - --identifier "com.yomage.unbezel.cli" "${APP_DIR}/Contents/MacOS/unbezel-cli"
   codesign --force --deep --sign - --identifier "com.yomage.unbezel" "${APP_DIR}"
+elif [[ "${IS_DEVELOPER_ID}" == "1" ]]; then
+  # Apple notarization requires Hardened Runtime + secure timestamp on every Mach-O binary.
+  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" --identifier "com.yomage.unbezel.cli" "${APP_DIR}/Contents/MacOS/unbezel-cli"
+  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" --identifier "com.yomage.unbezel" "${APP_DIR}/Contents/MacOS/Unbezel"
+  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" --identifier "com.yomage.unbezel" "${APP_DIR}"
 else
+  codesign --force --sign "${SIGN_IDENTITY}" --identifier "com.yomage.unbezel.cli" "${APP_DIR}/Contents/MacOS/unbezel-cli"
   codesign --force --deep --sign "${SIGN_IDENTITY}" --identifier "com.yomage.unbezel" "${APP_DIR}"
 fi
-codesign --verify --deep --strict "${APP_DIR}"
+codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
 
 echo ""
 echo "Packaged successfully: $(pwd)/${APP_DIR} (v${APP_VERSION})"
 ls -lh "${APP_DIR}/Contents/MacOS"
 
+notarize_file() {
+  local target_file="$1"
+  if [[ "${IS_DEVELOPER_ID}" != "1" ]]; then
+    echo "Skipping notarization: requires a 'Developer ID Application' certificate."
+    return 0
+  fi
+
+  local tmp_key=""
+  local notary_args=()
+  if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+    notary_args=(--keychain-profile "${APPLE_NOTARY_PROFILE}")
+  elif [[ -n "${APPLE_API_KEY_P8_PATH:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
+    notary_args=(--key "${APPLE_API_KEY_P8_PATH}" --key-id "${APPLE_API_KEY_ID}" --issuer "${APPLE_API_ISSUER_ID}")
+  elif [[ -n "${APPLE_API_KEY_P8_BASE64:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
+    tmp_key="$(mktemp "${TMPDIR:-/tmp}/unbezel-notary-XXXXXX.p8")"
+    printf '%s' "${APPLE_API_KEY_P8_BASE64}" | base64 --decode > "${tmp_key}"
+    notary_args=(--key "${tmp_key}" --key-id "${APPLE_API_KEY_ID}" --issuer "${APPLE_API_ISSUER_ID}")
+  elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+    notary_args=(--apple-id "${APPLE_ID}" --password "${APPLE_APP_SPECIFIC_PASSWORD}" --team-id "${APPLE_TEAM_ID}")
+  else
+    echo "Skipping notarization: no Apple notarization credentials configured."
+    return 0
+  fi
+
+  echo "[+] Submitting ${target_file} to Apple Notary Service..."
+  xcrun notarytool submit "${target_file}" "${notary_args[@]}" --wait
+  if [[ -n "${tmp_key}" ]]; then
+    rm -f "${tmp_key}"
+  fi
+}
+
+if [[ "${MAKE_DMG}" == "1" ]]; then
+  DMG_NAME="Unbezel-${APP_VERSION}-darwin-${PLATFORM_ARCH}.dmg"
+  DMG_PATH="dist/${DMG_NAME}"
+  DMG_STAGE="dist/.dmg-stage-${PLATFORM_ARCH}"
+  rm -rf "${DMG_STAGE}" "${DMG_PATH}"
+  mkdir -p "${DMG_STAGE}"
+  cp -R "${APP_DIR}" "${DMG_STAGE}/Unbezel.app"
+  ln -s /Applications "${DMG_STAGE}/Applications"
+
+  echo ""
+  echo "[+] Creating drag-to-Applications installer ${DMG_PATH}..."
+  hdiutil create \
+    -volname "Unbezel ${APP_VERSION}" \
+    -srcfolder "${DMG_STAGE}" \
+    -ov \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    "${DMG_PATH}"
+  rm -rf "${DMG_STAGE}"
+
+  if [[ "${IS_DEVELOPER_ID}" == "1" ]]; then
+    codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_PATH}"
+  fi
+
+  if [[ "${DO_NOTARIZE}" == "1" ]]; then
+    notarize_file "${DMG_PATH}"
+    if [[ "${IS_DEVELOPER_ID}" == "1" ]]; then
+      xcrun stapler staple "${DMG_PATH}"
+      xcrun stapler validate "${DMG_PATH}"
+      xcrun stapler staple "${APP_DIR}"
+      xcrun stapler validate "${APP_DIR}"
+      spctl -a -vvv -t execute "${APP_DIR}" || true
+    fi
+  fi
+
+  shasum -a 256 "${DMG_PATH}" > "${DMG_PATH}.sha256"
+  ls -lh "${DMG_PATH}"
+  cat "${DMG_PATH}.sha256"
+fi
+
 if [[ "${MAKE_ARCHIVE}" == "1" ]]; then
   ARCHIVE_NAME="Unbezel-${APP_VERSION}-darwin-${PLATFORM_ARCH}.tar.gz"
   ARCHIVE_PATH="dist/${ARCHIVE_NAME}"
   echo ""
-  echo "[+] Creating update archive ${ARCHIVE_PATH}..."
+  echo "[+] Creating auto-update archive ${ARCHIVE_PATH}..."
   COPYFILE_DISABLE=1 tar -C dist -czf "${ARCHIVE_PATH}" Unbezel.app
   shasum -a 256 "${ARCHIVE_PATH}" > "${ARCHIVE_PATH}.sha256"
   ls -lh "${ARCHIVE_PATH}"
