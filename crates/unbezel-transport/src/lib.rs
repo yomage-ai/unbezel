@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bulk;
+pub mod compress;
 pub mod discovery;
 pub mod error;
 pub mod framing;
@@ -16,13 +17,15 @@ pub mod quic;
 pub mod reconnect;
 
 pub use bulk::{
-    BulkPayloadKind, IncomingBulkStream, ReceivedBulkPayload, STREAM_TAG_TYPED_BULK,
+    BulkPayloadKind, IncomingBulkStream, ReceivedBulkPayload, STREAM_TAG_STRIPED_BULK,
+    STREAM_TAG_TYPED_BULK, STREAM_TAG_TYPED_BULK_V2, STRIPE_COUNT, STRIPED_MIN_BYTES,
     SentBulkSummary, sanitize_relative_path,
 };
 
 pub use discovery::{
     DiscoveredPeer, DiscoveryEvent, DiscoveryService, NetworkDiagnostic, UNBEZEL_BEACON_PORT,
-    UNBEZEL_MDNS_SERVICE_TYPE, run_network_doctor,
+    UNBEZEL_MDNS_SERVICE_TYPE, detect_all_candidate_ipv4s, detect_local_lan_ipv4,
+    run_network_doctor,
 };
 pub use error::TransportError;
 pub use framing::{BulkStats, STREAM_TAG_BULK, STREAM_TAG_CONTROL};

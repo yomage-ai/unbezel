@@ -39,9 +39,11 @@ struct UdpBeaconPacket {
     port: u16,
     #[serde(default)]
     ip: String,
+    #[serde(default)]
+    ips: Vec<String>,
 }
 
-/// Peer discovered via zero-config LAN mDNS.
+/// Peer discovered via zero-config LAN mDNS or UDP beacon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredPeer {
     pub device_id: DeviceId,
@@ -122,7 +124,10 @@ impl DiscoveryService {
         props.insert("fp".to_owned(), fingerprint.short_code());
         props.insert("proto".to_owned(), PROTOCOL_VERSION.to_string());
 
-        let ip = detect_local_lan_ipv4()
+        let ranked_ips = detect_all_candidate_ipv4s();
+        let ip = ranked_ips
+            .first()
+            .copied()
             .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4);
 
         let info = ServiceInfo::new(
@@ -142,7 +147,8 @@ impl DiscoveryService {
             .map_err(|e| TransportError::Discovery(e.to_string()))?;
         self.registered_fullname = Some(fullname);
 
-        // Update UDP LAN broadcast beacon payload so peers on mDNS-blocked Wi-Fi still discover us.
+        // Update UDP LAN broadcast beacon payload with primary + all ranked multi-NIC candidates
+        // (Thunderbolt Bridge, RFC1918 LAN, Tailscale/WireGuard CGNAT) for Happy Eyeballs dialing.
         let pkt = UdpBeaconPacket {
             v: 1,
             probe: false,
@@ -152,6 +158,7 @@ impl DiscoveryService {
             fp: fingerprint.short_code(),
             port,
             ip: ip.to_string(),
+            ips: ranked_ips.into_iter().map(|v| v.to_string()).collect(),
         };
         if let Ok(bytes) = serde_json::to_vec(&pkt)
             && let Ok(mut guard) = self.advertised_beacon.lock()
@@ -235,23 +242,15 @@ impl DiscoveryService {
                             .get_addresses()
                             .iter()
                             .copied()
-                            .filter(|ip| match ip {
-                                IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified(),
-                                // mdns-sd strips IPv6 scope_id, so link-local fe80::/10 addresses
-                                // cannot be dialed via SocketAddr without an interface index.
-                                IpAddr::V6(v6) => {
-                                    !v6.is_loopback()
-                                        && !v6.is_unspecified()
-                                        && (v6.segments()[0] & 0xffc0) != 0xfe80
-                                }
-                            })
+                            .filter(|ip| is_usable_remote_ip(*ip))
                             .map(|ip| SocketAddr::new(ip, port))
                             .collect();
-                        // Prefer IPv4 LAN addresses first for predictable Win <-> Mac connectivity.
-                        addrs.sort_by_key(|a| !a.is_ipv4());
+                        addrs.sort_by_key(|a| socket_addr_rank(*a));
+                        addrs.dedup();
 
                         if !addrs.is_empty() {
-                            known_fullnames.insert(info.get_fullname().to_owned(), device_id.clone());
+                            known_fullnames
+                                .insert(info.get_fullname().to_owned(), device_id.clone());
                             if tx
                                 .send(DiscoveryEvent::PeerFound(DiscoveredPeer {
                                     device_id,
@@ -294,10 +293,19 @@ fn collect_lan_broadcast_targets() -> Vec<SocketAddr> {
     let mut targets = vec![SocketAddr::from((Ipv4Addr::BROADCAST, UNBEZEL_BEACON_PORT))];
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
+            if is_excluded_interface(&iface.name) {
+                continue;
+            }
             if let if_addrs::IfAddr::V4(v4_if) = iface.addr {
                 let ip = v4_if.ip;
-                if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || is_tun_fake_ip(ip)
+                if ip.is_loopback()
+                    || ip.is_unspecified()
+                    || is_tun_fake_ip(ip)
+                    || is_cgnat_overlay_ip(ip)
                 {
+                    continue;
+                }
+                if ip.is_link_local() && !is_wired_or_bridge_interface(&iface.name) {
                     continue;
                 }
                 let bcast = v4_if.broadcast.unwrap_or_else(|| {
@@ -363,6 +371,7 @@ fn run_udp_beacon_listener(
         fp: String::new(),
         port: 0,
         ip: String::new(),
+        ips: Vec::new(),
     })
     .unwrap_or_default();
 
@@ -394,20 +403,21 @@ fn run_udp_beacon_listener(
                 }
                 let mut addrs = Vec::new();
                 if let IpAddr::V4(v4) = src.ip()
-                    && !v4.is_loopback()
-                    && !v4.is_unspecified()
+                    && is_usable_remote_ipv4(v4)
                 {
                     addrs.push(SocketAddr::new(IpAddr::V4(v4), pkt.port));
                 }
-                if let Ok(ip) = pkt.ip.parse::<Ipv4Addr>()
-                    && !ip.is_loopback()
-                    && !ip.is_unspecified()
-                {
-                    let sa = SocketAddr::new(IpAddr::V4(ip), pkt.port);
-                    if !addrs.contains(&sa) {
-                        addrs.push(sa);
+                for raw_ip in std::iter::once(pkt.ip.as_str()).chain(pkt.ips.iter().map(String::as_str)) {
+                    if let Ok(ip) = raw_ip.parse::<Ipv4Addr>()
+                        && is_usable_remote_ipv4(ip)
+                    {
+                        let sa = SocketAddr::new(IpAddr::V4(ip), pkt.port);
+                        if !addrs.contains(&sa) {
+                            addrs.push(sa);
+                        }
                     }
                 }
+                addrs.sort_by_key(|a| socket_addr_rank(*a));
                 if addrs.is_empty() {
                     continue;
                 }
@@ -486,36 +496,82 @@ pub fn run_network_doctor() -> NetworkDiagnostic {
     }
 }
 
-/// Finds the preferred real LAN IPv4 address (automatically ignoring loopback, link-local,
-/// and proxy TUN fake-IP adapters such as `198.18.0.0/15`).
+/// Finds the highest-priority local IPv4 candidate (Thunderbolt Bridge / wired P2P / RFC1918 LAN
+/// preferred over Tailscale/WireGuard CGNAT overlay, excluding loopback/AWDL/TUN `198.18.0.0/15`).
 pub fn detect_local_lan_ipv4() -> Option<Ipv4Addr> {
     collect_lan_ipv4s().0.into_iter().next()
 }
 
-fn collect_lan_ipv4s() -> (Vec<Ipv4Addr>, bool) {
-    let mut detected_tun = false;
-    let mut addrs = Vec::new();
+/// Returns all ranked local candidate IPv4 addresses (Thunderbolt Bridge, RFC1918 LAN, wired P2P
+/// link-local on `bridge*`/`en*`, and Tailscale/WireGuard CGNAT `100.64.0.0/10`).
+pub fn detect_all_candidate_ipv4s() -> Vec<Ipv4Addr> {
+    collect_lan_ipv4s().0
+}
 
+fn collect_lan_ipv4s() -> (Vec<Ipv4Addr>, bool) {
+    let mut raw_ifaces: Vec<(String, Ipv4Addr)> = Vec::new();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
             if let IpAddr::V4(v4) = iface.ip() {
-                if is_tun_fake_ip(v4) {
-                    detected_tun = true;
-                    continue;
-                }
-                if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
-                    continue;
-                }
-                if !addrs.contains(&v4) {
-                    addrs.push(v4);
-                }
+                raw_ifaces.push((iface.name, v4));
             }
         }
     }
+    rank_candidate_ipv4s(&raw_ifaces)
+}
 
-    // Prioritize standard RFC1918 LAN ranges (192.168.x.x > 10.x.x.x > 172.16-31.x.x > others).
-    addrs.sort_by_key(|ip| lan_ip_rank(*ip));
-    (addrs, detected_tun)
+/// Ranks `(interface_name, ipv4)` candidates, preserving Thunderbolt Bridge & wired P2P link-local
+/// (`169.254.x.x` on `bridge*`/`en*`) and Tailscale/WireGuard CGNAT (`100.64.0.0/10`) while
+/// filtering loopback, AWDL/virtual interfaces, and proxy TUN fake-IPs (`198.18.0.0/15`).
+fn rank_candidate_ipv4s(ifaces: &[(String, Ipv4Addr)]) -> (Vec<Ipv4Addr>, bool) {
+    let mut detected_tun = false;
+    let mut ranked: Vec<(u8, Ipv4Addr)> = Vec::new();
+
+    for (iface_name, ip) in ifaces {
+        let v4 = *ip;
+        if is_tun_fake_ip(v4) {
+            detected_tun = true;
+            continue;
+        }
+        if v4.is_loopback() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+            continue;
+        }
+        if is_excluded_interface(iface_name) {
+            continue;
+        }
+        if v4.is_link_local() && !is_wired_or_bridge_interface(iface_name) {
+            continue;
+        }
+
+        let rank = candidate_ipv4_rank(iface_name, v4);
+        if let Some(existing) = ranked.iter_mut().find(|(_, existing_ip)| *existing_ip == v4) {
+            existing.0 = existing.0.min(rank);
+        } else {
+            ranked.push((rank, v4));
+        }
+    }
+
+    ranked.sort_by_key(|(rank, ip)| (*rank, u32::from(*ip)));
+    (ranked.into_iter().map(|(_, ip)| ip).collect(), detected_tun)
+}
+
+fn is_usable_remote_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_usable_remote_ipv4(v4),
+        // mdns-sd strips IPv6 scope_id, so link-local fe80::/10 addresses
+        // cannot be dialed via SocketAddr without an interface index.
+        IpAddr::V6(v6) => {
+            !v6.is_loopback() && !v6.is_unspecified() && (v6.segments()[0] & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+const fn is_usable_remote_ipv4(v4: Ipv4Addr) -> bool {
+    !v4.is_loopback()
+        && !v4.is_unspecified()
+        && !v4.is_multicast()
+        && !v4.is_broadcast()
+        && !is_tun_fake_ip(v4)
 }
 
 const fn is_tun_fake_ip(ip: Ipv4Addr) -> bool {
@@ -523,16 +579,79 @@ const fn is_tun_fake_ip(ip: Ipv4Addr) -> bool {
     a == 198 && (b == 18 || b == 19)
 }
 
-const fn lan_ip_rank(ip: Ipv4Addr) -> u8 {
+/// Returns `true` for RFC 6598 Shared Address Space (`100.64.0.0/10`), used by Tailscale/WireGuard.
+const fn is_cgnat_overlay_ip(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
-    if a == 192 && b == 168 {
+    a == 100 && (b & 0xC0) == 64
+}
+
+fn is_excluded_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("lo")
+        || lower.starts_with("awdl")
+        || lower.starts_with("llw")
+        || lower.starts_with("anpi")
+        || lower.starts_with("ap")
+        || lower.starts_with("nan")
+        || lower.starts_with("gif")
+        || lower.starts_with("stf")
+}
+
+fn is_thunderbolt_bridge_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("bridge") || lower.contains("thunderbolt")
+}
+
+fn is_wired_or_bridge_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("bridge")
+        || lower.starts_with("en")
+        || lower.starts_with("eth")
+        || lower.contains("ethernet")
+        || lower.contains("thunderbolt")
+}
+
+fn candidate_ipv4_rank(iface_name: &str, ip: Ipv4Addr) -> u8 {
+    let [a, b, ..] = ip.octets();
+    let is_rfc1918 = (a == 192 && b == 168) || a == 10 || (a == 172 && matches!(b, 16..=31));
+
+    // Prefer Thunderbolt Bridge (10–40 Gbps P2P) and RFC1918 LAN over CGNAT overlays.
+    if is_thunderbolt_bridge_interface(iface_name) && (ip.is_link_local() || is_rfc1918) {
         0
-    } else if a == 10 {
+    } else if a == 192 && b == 168 {
         1
-    } else if a == 172 && matches!(b, 16..=31) {
+    } else if a == 10 {
         2
-    } else {
+    } else if a == 172 && matches!(b, 16..=31) {
         3
+    } else if ip.is_link_local() {
+        4
+    } else if is_cgnat_overlay_ip(ip) {
+        6
+    } else {
+        5
+    }
+}
+
+const fn socket_addr_rank(addr: SocketAddr) -> u8 {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            if a == 192 && b == 168 {
+                0
+            } else if a == 10 {
+                1
+            } else if a == 172 && matches!(b, 16..=31) {
+                2
+            } else if ip.is_link_local() {
+                3
+            } else if is_cgnat_overlay_ip(ip) {
+                5
+            } else {
+                4
+            }
+        }
+        IpAddr::V6(_) => 6,
     }
 }
 
@@ -551,5 +670,47 @@ fn sanitize_instance_name(raw: &str) -> String {
         "unbezel-node".to_owned()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_nic_ranking_preserves_thunderbolt_lan_and_tailscale_while_filtering_awdl_and_tun() {
+        let ifaces = vec![
+            ("lo0".to_owned(), Ipv4Addr::LOCALHOST),
+            ("utun3".to_owned(), Ipv4Addr::new(198, 18, 0, 1)),
+            ("awdl0".to_owned(), Ipv4Addr::new(169, 254, 99, 10)),
+            ("llw0".to_owned(), Ipv4Addr::new(169, 254, 88, 20)),
+            ("utun2".to_owned(), Ipv4Addr::new(169, 254, 77, 30)),
+            ("utun4".to_owned(), Ipv4Addr::new(100, 101, 20, 30)),
+            ("en5".to_owned(), Ipv4Addr::new(169, 254, 44, 2)),
+            ("en1".to_owned(), Ipv4Addr::new(172, 20, 10, 4)),
+            ("en0".to_owned(), Ipv4Addr::new(192, 168, 2, 100)),
+            ("bridge0".to_owned(), Ipv4Addr::new(169, 254, 10, 2)),
+        ];
+
+        let (ranked, detected_tun) = rank_candidate_ipv4s(&ifaces);
+        assert!(detected_tun, "must flag 198.18.0.0/15 proxy TUN");
+        assert_eq!(
+            ranked,
+            vec![
+                Ipv4Addr::new(169, 254, 10, 2),  // Thunderbolt Bridge (rank 0)
+                Ipv4Addr::new(192, 168, 2, 100), // RFC1918 192.168/16 (rank 1)
+                Ipv4Addr::new(172, 20, 10, 4),   // RFC1918 172.16/12 (rank 3)
+                Ipv4Addr::new(169, 254, 44, 2),  // Wired P2P en5 link-local (rank 4)
+                Ipv4Addr::new(100, 101, 20, 30), // Tailscale/WireGuard CGNAT (rank 6)
+            ]
+        );
+    }
+
+    #[test]
+    fn cgnat_overlay_bounds_are_exact_slash_10() {
+        assert!(!is_cgnat_overlay_ip(Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(is_cgnat_overlay_ip(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_cgnat_overlay_ip(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_cgnat_overlay_ip(Ipv4Addr::new(100, 128, 0, 1)));
     }
 }
