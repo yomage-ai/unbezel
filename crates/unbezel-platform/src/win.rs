@@ -4,7 +4,8 @@
 //! - Per-Monitor DPI V2 + GDI `HORZSIZE`/`VERTSIZE` for physical millimeter dimensions
 //! - `WH_MOUSE_LL` + `WH_KEYBOARD_LL` on a dedicated pump thread with zero-blocking dispatch
 //! - `SendInput` with synthetic held-key tracking for stuck-key immunity
-//! - Win32 Clipboard (`CF_UNICODETEXT` + `PNG`) with sequence echo suppression
+//! - Win32 Clipboard (`CF_UNICODETEXT` + `PNG`) with sequence caching, echo suppression, and `WM_CLIPBOARDUPDATE`
+//! - Hardware/GDI `HALFTONE` `StretchBlt` direct downsampling before `GetDIBits`
 //! - Transparent topmost `WS_EX_ACCEPTFILES` edge strip (`WM_DROPFILES`) for Spatial Shelf drops
 
 #![allow(unsafe_code, clippy::cast_possible_wrap)]
@@ -16,7 +17,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -30,13 +31,15 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetDeviceCaps, HORZSIZE,
-        ReleaseDC, SRCCOPY, SelectObject, VERTSIZE,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetDeviceCaps, HALFTONE, HDC,
+        HORZSIZE, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+        VERTSIZE,
     },
     System::{
         DataExchange::{
-            CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-            IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+            AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+            GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+            RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
         },
         LibraryLoader::GetModuleHandleW,
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
@@ -61,9 +64,10 @@ use windows_sys::Win32::{
             SetWindowsHookExW, ShowWindow, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
             SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
             SWP_NOACTIVATE, TranslateMessage, UnhookWindowsHookEx, WHEEL_DELTA, WH_KEYBOARD_LL,
-            WH_MOUSE_LL, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_ACCEPTFILES,
+            WH_MOUSE_LL, WM_CLIPBOARDUPDATE, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+            WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            WNDCLASSW, WS_EX_ACCEPTFILES,
             WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
             WS_POPUP, XBUTTON1, XBUTTON2,
         },
@@ -71,7 +75,7 @@ use windows_sys::Win32::{
 };
 
 use crate::{
-    capture::{encode_rgba_png, resize_rgba_bilinear},
+    capture::encode_rgba_png,
     error::PlatformError,
     keymap_win::{keycode_to_win_vk, win_vk_to_keycode},
     latency::{HookDispatcher, HookLatencySnapshot, HookLatencyTracker},
@@ -87,8 +91,11 @@ const EDGE_STRIP_PX: i32 = 4;
 #[derive(Debug)]
 struct HookRuntimeGlobals {
     dispatcher: HookDispatcher,
+    clipboard: Arc<WinClipboardBackend>,
+    clipboard_notify_tx: mpsc::SyncSender<()>,
     origin: Instant,
     locked: AtomicBool,
+    shutdown: AtomicBool,
     virt_x: i32,
     virt_y: i32,
     anchor_x: AtomicI32,
@@ -168,12 +175,18 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
     let tracker = Arc::new(HookLatencyTracker::new());
     let dispatcher = HookDispatcher::new(tx, tracker);
 
+    let clipboard = Arc::new(WinClipboardBackend::new());
+    let (clipboard_notify_tx, clipboard_notify_rx) = mpsc::sync_channel::<()>(1);
+
     // Pin hardware cursor anchor inside the primary monitor center `(prim_w/2, prim_h/2)` so it is
     // always on a real monitor even in asymmetric/L-shaped multi-monitor topologies.
     let globals = Arc::new(HookRuntimeGlobals {
         dispatcher,
+        clipboard: Arc::clone(&clipboard),
+        clipboard_notify_tx,
         origin: Instant::now(),
         locked: AtomicBool::new(false),
+        shutdown: AtomicBool::new(false),
         virt_x,
         virt_y,
         anchor_x: AtomicI32::new((prim_w / 2) as i32),
@@ -207,6 +220,14 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
         .map_err(|_| PlatformError::Os("win hook thread exited before ready".to_owned()))?
         .map_err(PlatformError::Os)?;
 
+    // Background worker that inspects Win32 clipboard metadata off the low-level hook pump thread
+    // whenever `WM_CLIPBOARDUPDATE` fires, preventing any cross-process clipboard IPC stall.
+    let cb_globals = Arc::clone(&globals);
+    std::thread::Builder::new()
+        .name("unbezel-win-cb".to_owned())
+        .spawn(move || run_clipboard_notify_worker(&cb_globals, &clipboard_notify_rx))
+        .ok();
+
     // Background poller for foreground app name & fullscreen state (lightweight, every 200ms).
     let fg_globals = Arc::clone(&globals);
     let prim_w_i32 = prim_w as i32;
@@ -221,7 +242,6 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
         pump_thread_id: thread_id,
     });
     let injector = Arc::new(WinInputInjector::new(display, virt_x, virt_y));
-    let clipboard = Arc::new(WinClipboardBackend::new());
     let edge_catcher = Arc::new(WinEdgeCatcher {
         globals,
         hwnd_raw: edge_hwnd_raw,
@@ -267,6 +287,8 @@ fn run_win_message_pump(
         }
 
         let edge_hwnd = create_edge_catcher_window(hmod, virt_x, virt_y, screen_w, screen_h);
+        let clipboard_listener_registered =
+            !edge_hwnd.is_null() && AddClipboardFormatListener(edge_hwnd) != 0;
         let _ = ready_tx.send(Ok((tid, edge_hwnd as isize)));
 
         let mut msg: MSG = std::mem::zeroed();
@@ -276,6 +298,9 @@ fn run_win_message_pump(
         }
 
         if !edge_hwnd.is_null() {
+            if clipboard_listener_registered {
+                let _ = RemoveClipboardFormatListener(edge_hwnd);
+            }
             windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(edge_hwnd);
         }
         UnhookWindowsHookEx(kb_hook);
@@ -469,6 +494,14 @@ unsafe extern "system" fn edge_catcher_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_CLIPBOARDUPDATE {
+        // Strictly non-blocking wake on the low-level hook pump thread; clipboard metadata
+        // inspection runs on `unbezel-win-cb` so delayed-render IPC can never stall hooks.
+        if let Some(g) = HOOK_GLOBALS.get() {
+            let _ = g.clipboard_notify_tx.try_send(());
+        }
+        return 0;
+    }
     if msg == WM_DROPFILES
         && let Some(g) = HOOK_GLOBALS.get()
     {
@@ -509,12 +542,42 @@ unsafe extern "system" fn edge_catcher_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn run_clipboard_notify_worker(
+    globals: &Arc<HookRuntimeGlobals>,
+    notify_rx: &mpsc::Receiver<()>,
+) {
+    let mut last_emitted_seq: Option<u64> = None;
+    while !globals.shutdown.load(Ordering::Acquire) {
+        match notify_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(()) => {
+                if globals.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(Some(meta)) = globals.clipboard.read_local_meta()
+                    && last_emitted_seq != Some(meta.sequence)
+                {
+                    last_emitted_seq = Some(meta.sequence);
+                    globals.dispatcher.dispatch(PlatformEvent::ClipboardChanged {
+                        mime_types: meta.mime_types,
+                        total_bytes: meta.total_bytes,
+                    });
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
 fn poll_foreground_app(globals: &Arc<HookRuntimeGlobals>, screen_w: i32, screen_h: i32) {
     let mut last_title: Option<String> = None;
     let mut last_fullscreen = false;
 
-    loop {
+    while !globals.shutdown.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(200));
+        if globals.shutdown.load(Ordering::Acquire) {
+            break;
+        }
         // SAFETY: Read-only Win32 foreground window title & bounding rect inspection.
         let (title, fullscreen) = unsafe {
             let hwnd = GetForegroundWindow();
@@ -557,6 +620,8 @@ struct WinInputCapture {
 
 impl Drop for WinInputCapture {
     fn drop(&mut self) {
+        self.globals.shutdown.store(true, Ordering::Release);
+        let _ = self.globals.clipboard_notify_tx.try_send(());
         // SAFETY: Signals the dedicated Win32 message-pump thread to unhook and exit cleanly.
         unsafe {
             PostThreadMessageW(self.pump_thread_id, WM_QUIT, 0, 0);
@@ -879,10 +944,17 @@ pub fn create_local_clipboard() -> Arc<dyn ClipboardBackend> {
     Arc::new(WinClipboardBackend::new())
 }
 
+#[derive(Debug, Default)]
+struct WinClipboardCache {
+    last_written_seq: Option<u64>,
+    last_seen_seq: Option<u64>,
+    last_meta: Option<LocalClipboardMeta>,
+}
+
 #[derive(Debug)]
 struct WinClipboardBackend {
     png_format: u32,
-    last_written_seq: AtomicU64,
+    state: Mutex<WinClipboardCache>,
     pending_remote_offer: Mutex<Option<PayloadOffer>>,
 }
 
@@ -893,7 +965,7 @@ impl WinClipboardBackend {
         let png_format = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
         Self {
             png_format,
-            last_written_seq: AtomicU64::new(0),
+            state: Mutex::new(WinClipboardCache::default()),
             pending_remote_offer: Mutex::new(None),
         }
     }
@@ -901,15 +973,26 @@ impl WinClipboardBackend {
 
 impl ClipboardBackend for WinClipboardBackend {
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
+        let mut cache = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: Read-only Win32 clipboard sequence & format availability inspection.
         unsafe {
             let seq = u64::from(GetClipboardSequenceNumber());
-            if seq == self.last_written_seq.load(Ordering::Relaxed) {
+            if cache.last_written_seq == Some(seq) {
+                cache.last_seen_seq = Some(seq);
+                cache.last_meta = None;
                 return Ok(None);
+            }
+            if cache.last_seen_seq == Some(seq) {
+                return Ok(cache.last_meta.clone());
             }
             let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
             let has_png = self.png_format != 0 && IsClipboardFormatAvailable(self.png_format) != 0;
             if !has_text && !has_png {
+                cache.last_seen_seq = Some(seq);
+                cache.last_meta = None;
                 return Ok(None);
             }
             if OpenClipboard(ptr::null_mut()) == 0 {
@@ -932,19 +1015,26 @@ impl ClipboardBackend for WinClipboardBackend {
                 }
             }
             CloseClipboard();
-            if mimes.is_empty() {
-                Ok(None)
+            let meta = if mimes.is_empty() {
+                None
             } else {
-                Ok(Some(LocalClipboardMeta {
+                Some(LocalClipboardMeta {
                     sequence: seq,
                     mime_types: mimes,
                     total_bytes,
-                }))
-            }
+                })
+            };
+            cache.last_seen_seq = Some(seq);
+            cache.last_meta.clone_from(&meta);
+            Ok(meta)
         }
     }
 
     fn read_local_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError> {
+        let _lock = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: Opens Win32 clipboard, locks global handle, copies out owned bytes, and closes.
         unsafe {
             if OpenClipboard(ptr::null_mut()) == 0 {
@@ -988,6 +1078,10 @@ impl ClipboardBackend for WinClipboardBackend {
             )));
         };
 
+        let mut cache = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: Allocates moveable Win32 global memory, writes payload, transfers ownership to clipboard.
         unsafe {
             if OpenClipboard(ptr::null_mut()) == 0 {
@@ -1008,11 +1102,13 @@ impl ClipboardBackend for WinClipboardBackend {
             GlobalUnlock(hmem);
             let set_ok = !SetClipboardData(fmt, hmem).is_null();
             CloseClipboard();
+            let new_seq = u64::from(GetClipboardSequenceNumber());
+            cache.last_written_seq = Some(new_seq);
+            cache.last_seen_seq = Some(new_seq);
+            cache.last_meta = None;
             if !set_ok {
                 return Err(PlatformError::Clipboard("SetClipboardData failed".to_owned()));
             }
-            self.last_written_seq
-                .store(u64::from(GetClipboardSequenceNumber()), Ordering::Relaxed);
         }
         Ok(())
     }
@@ -1154,18 +1250,24 @@ impl ScreenCapture for WinScreenCapture {
             (virt_x, virt_y, virt_w.max(1), virt_h.max(1))
         };
 
-        let mut rgba = capture_gdi_rgba(src_x, src_y, src_w, src_h)?;
-        let (mut out_w, mut out_h) = (src_w, src_h);
-        if let Some(max_w) = req.max_width
+        let (out_w, out_h) = if let Some(max_w) = req.max_width
             && max_w > 0
-            && out_w > max_w
+            && src_w > max_w
         {
             let target_h =
-                ((u64::from(out_h) * u64::from(max_w)) / u64::from(out_w.max(1))).max(1) as u32;
-            rgba = resize_rgba_bilinear(out_w, out_h, &rgba, max_w, target_h);
-            out_w = max_w;
-            out_h = target_h;
-        }
+                ((u64::from(src_h) * u64::from(max_w)) / u64::from(src_w.max(1))).max(1) as u32;
+            (max_w, target_h)
+        } else {
+            (src_w, src_h)
+        };
+        let rgba = capture_gdi_rgba(GdiBlitRect {
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            dst_w: out_w,
+            dst_h: out_h,
+        })?;
         let bytes = encode_rgba_png(out_w, out_h, &rgba)?;
         let scale_factor = (out_w as f32) / (src_w.max(1) as f32);
 
@@ -1182,13 +1284,55 @@ impl ScreenCapture for WinScreenCapture {
     }
 }
 
-fn capture_gdi_rgba(
+#[derive(Clone, Copy)]
+struct GdiBlitRect {
     src_x: i32,
     src_y: i32,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>, PlatformError> {
-    // SAFETY: Standard Win32 GDI BitBlt + GetDIBits screen copy with deterministic cleanup.
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+unsafe fn blit_screen_to_dc(mem_dc: HDC, screen_dc: HDC, rect: GdiBlitRect) -> i32 {
+    // SAFETY: Caller provides valid compatible memory DC and screen DC with a selected bitmap
+    // matching `(rect.dst_w, rect.dst_h)`.
+    unsafe {
+        if rect.dst_w == rect.src_w && rect.dst_h == rect.src_h {
+            BitBlt(
+                mem_dc,
+                0,
+                0,
+                rect.dst_w as i32,
+                rect.dst_h as i32,
+                screen_dc,
+                rect.src_x,
+                rect.src_y,
+                SRCCOPY,
+            )
+        } else {
+            let _ = SetStretchBltMode(mem_dc, HALFTONE);
+            let _ = SetBrushOrgEx(mem_dc, 0, 0, ptr::null_mut());
+            StretchBlt(
+                mem_dc,
+                0,
+                0,
+                rect.dst_w as i32,
+                rect.dst_h as i32,
+                screen_dc,
+                rect.src_x,
+                rect.src_y,
+                rect.src_w as i32,
+                rect.src_h as i32,
+                SRCCOPY,
+            )
+        }
+    }
+}
+
+fn capture_gdi_rgba(rect: GdiBlitRect) -> Result<Vec<u8>, PlatformError> {
+    // SAFETY: Standard Win32 GDI BitBlt/StretchBlt(HALFTONE) + GetDIBits screen copy with
+    // deterministic cleanup of all DC/bitmap handles.
     unsafe {
         let screen_dc = GetDC(ptr::null_mut());
         if screen_dc.is_null() {
@@ -1199,31 +1343,21 @@ fn capture_gdi_rgba(
             ReleaseDC(ptr::null_mut(), screen_dc);
             return Err(PlatformError::Os("CreateCompatibleDC failed".to_owned()));
         }
-        let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+        let bmp = CreateCompatibleBitmap(screen_dc, rect.dst_w as i32, rect.dst_h as i32);
         if bmp.is_null() {
             DeleteDC(mem_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
             return Err(PlatformError::Os("CreateCompatibleBitmap failed".to_owned()));
         }
         let old_obj = SelectObject(mem_dc, bmp);
-        let blt_ok = BitBlt(
-            mem_dc,
-            0,
-            0,
-            width as i32,
-            height as i32,
-            screen_dc,
-            src_x,
-            src_y,
-            SRCCOPY,
-        );
+        let blt_ok = blit_screen_to_dc(mem_dc, screen_dc, rect);
 
-        let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
+        let mut buf = vec![0u8; (rect.dst_w as usize) * (rect.dst_h as usize) * 4];
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            biHeight: -(height as i32), // top-down DIB
+            biWidth: rect.dst_w as i32,
+            biHeight: -(rect.dst_h as i32), // top-down DIB
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -1239,7 +1373,7 @@ fn capture_gdi_rgba(
                 mem_dc,
                 bmp,
                 0,
-                height,
+                rect.dst_h,
                 buf.as_mut_ptr().cast(),
                 &raw mut bmi,
                 DIB_RGB_COLORS,
@@ -1255,7 +1389,7 @@ fn capture_gdi_rgba(
 
         if blt_ok == 0 || lines == 0 {
             return Err(PlatformError::Os(
-                "Win32 GDI BitBlt/GetDIBits screen capture failed".to_owned(),
+                "Win32 GDI BitBlt/StretchBlt/GetDIBits screen capture failed".to_owned(),
             ));
         }
 

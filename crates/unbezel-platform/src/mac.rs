@@ -5,6 +5,7 @@
 //! - `CGEventTapCreate` + `CFRunLoop` + `CGAssociateMouseAndMouseCursorPosition(false)` when locked
 //! - `CGEventPost(kCGHIDEventTap)` for synthetic mouse/keyboard/scroll injection
 //! - Native `AppKit` `NSPasteboard` Objective-C runtime FFI lazy clipboard backend with `changeCount` caching
+//! - Native GPU-scaled `ScreenCaptureKit` (`SCScreenshotManager`) + in-memory `ImageIO` PNG screen capture
 
 #![allow(unsafe_code)]
 
@@ -1689,6 +1690,103 @@ impl EdgeCatcher for MacEdgeCatcher {
     }
 }
 
+const UNBEZEL_SCK_OK: i32 = 0;
+const UNBEZEL_SCK_UNAVAILABLE: i32 = 1;
+const UNBEZEL_SCK_PERMISSION_DENIED: i32 = 2;
+const UNBEZEL_SCK_TIMEOUT: i32 = 3;
+const UNBEZEL_SCK_INVALID_ARG: i32 = 4;
+
+unsafe extern "C" {
+    fn unbezel_sck_capture_png(
+        has_region: u8,
+        region_x: u32,
+        region_y: u32,
+        region_w: u32,
+        region_h: u32,
+        max_width: u32,
+        out_buf: *mut *mut u8,
+        out_len: *mut usize,
+        out_width: *mut u32,
+        out_height: *mut u32,
+        out_logical_width: *mut u32,
+        out_logical_height: *mut u32,
+        err_buf: *mut core::ffi::c_char,
+        err_buf_len: usize,
+    ) -> i32;
+    fn unbezel_imageio_encode_rgba_png(
+        rgba: *const u8,
+        w: u32,
+        h: u32,
+        out_buf: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn unbezel_sck_free(ptr: *mut c_void);
+}
+
+struct SckBufferGuard(*mut u8);
+
+impl Drop for SckBufferGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Pointer was allocated via `malloc` in `mac_sck.m` and is released once.
+            unsafe { unbezel_sck_free(self.0.cast::<c_void>()) };
+        }
+    }
+}
+
+fn c_buf_to_string(buf: &[core::ffi::c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Encodes tightly packed 8-bit non-premultiplied RGBA pixels into an in-memory PNG buffer
+/// using Apple's `ImageIO` (`CGImageDestinationCreateWithData`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn encode_rgba_png_imageio(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, PlatformError> {
+    if width == 0 || height == 0 {
+        return Err(PlatformError::Os(
+            "cannot encode empty image via ImageIO".to_owned(),
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| PlatformError::Os("ImageIO RGBA dimensions overflow".to_owned()))?;
+    if rgba.len() < expected {
+        return Err(PlatformError::Os(format!(
+            "ImageIO RGBA buffer too small: got {}, expected {expected}",
+            rgba.len()
+        )));
+    }
+
+    let mut out_ptr: *mut u8 = ptr::null_mut();
+    let mut out_len: usize = 0;
+    // SAFETY: `rgba` contains at least `width * height * 4` bytes; any returned `out_ptr` is
+    // owned by `SckBufferGuard` and released via `unbezel_sck_free` before return.
+    let status = unsafe {
+        unbezel_imageio_encode_rgba_png(
+            rgba.as_ptr(),
+            width,
+            height,
+            &raw mut out_ptr,
+            &raw mut out_len,
+        )
+    };
+    let _guard = SckBufferGuard(out_ptr);
+    if status != UNBEZEL_SCK_OK || out_ptr.is_null() || out_len == 0 {
+        return Err(PlatformError::Os(format!(
+            "Apple ImageIO PNG encode failed (status={status})"
+        )));
+    }
+    // SAFETY: `out_ptr` points to `out_len` initialized bytes until `_guard` drops.
+    let bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+    Ok(bytes)
+}
+
 /// Creates a standalone macOS screen capture backend without starting input hooks.
 pub fn create_local_screen_capture() -> Arc<dyn ScreenCapture> {
     Arc::new(MacScreenCapture::new())
@@ -1705,10 +1803,102 @@ impl MacScreenCapture {
             seq: AtomicU64::new(0),
         }
     }
-}
 
-impl ScreenCapture for MacScreenCapture {
-    fn capture_screen(
+    fn capture_screen_sck(
+        req: &ScreenCaptureRequest,
+    ) -> Result<Option<CapturedScreen>, PlatformError> {
+        let (has_region, rx, ry, rw, rh) = req.region.map_or((0u8, 0, 0, 0, 0), |r| {
+            (1u8, r.x, r.y, r.width.max(1), r.height.max(1))
+        });
+        let max_width = req.max_width.unwrap_or(0);
+
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len: usize = 0;
+        let mut out_w: u32 = 0;
+        let mut out_h: u32 = 0;
+        let mut logical_w: u32 = 0;
+        let mut logical_h: u32 = 0;
+        let mut err_buf = [0 as core::ffi::c_char; 512];
+
+        // SAFETY: All output pointers and `err_buf` are valid for the synchronous FFI call;
+        // any allocated `out_ptr` is freed deterministically by `SckBufferGuard`.
+        let status = unsafe {
+            unbezel_sck_capture_png(
+                has_region,
+                rx,
+                ry,
+                rw,
+                rh,
+                max_width,
+                &raw mut out_ptr,
+                &raw mut out_len,
+                &raw mut out_w,
+                &raw mut out_h,
+                &raw mut logical_w,
+                &raw mut logical_h,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        let _guard = SckBufferGuard(out_ptr);
+
+        let err_detail = c_buf_to_string(&err_buf);
+        match status {
+            UNBEZEL_SCK_OK => {
+                if out_ptr.is_null() || out_len == 0 || out_w == 0 || out_h == 0 {
+                    return Err(PlatformError::Os(
+                        "ScreenCaptureKit returned empty screenshot buffer".to_owned(),
+                    ));
+                }
+                // SAFETY: `out_ptr` is valid for `out_len` initialized bytes until `_guard` drops.
+                let raw_bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+                let (width, height, bytes) = if req.max_width.is_some_and(|mw| mw > 0 && out_w > mw)
+                {
+                    process_png_bytes(raw_bytes, req.max_width)?
+                } else {
+                    (out_w, out_h, raw_bytes.to_vec())
+                };
+                let lw = logical_w.max(1);
+                let lh = logical_h.max(1);
+                let scale_factor = (width as f32) / (lw as f32);
+                Ok(Some(CapturedScreen {
+                    request_id: req.request_id,
+                    width,
+                    height,
+                    logical_width: lw,
+                    logical_height: lh,
+                    scale_factor,
+                    mime_type: "image/png".to_owned(),
+                    bytes,
+                }))
+            }
+            UNBEZEL_SCK_UNAVAILABLE => Ok(None),
+            UNBEZEL_SCK_PERMISSION_DENIED => Err(PlatformError::PermissionDenied(
+                if err_detail.is_empty() {
+                    "macOS Screen Recording permission required (System Settings -> Privacy & Security -> Screen & System Audio Recording)".to_owned()
+                } else {
+                    err_detail
+                },
+            )),
+            UNBEZEL_SCK_TIMEOUT => Err(PlatformError::Os(if err_detail.is_empty() {
+                "ScreenCaptureKit capture timed out".to_owned()
+            } else {
+                err_detail
+            })),
+            UNBEZEL_SCK_INVALID_ARG => Err(PlatformError::Os(if err_detail.is_empty() {
+                "ScreenCaptureKit invalid capture argument".to_owned()
+            } else {
+                err_detail
+            })),
+            other => Err(PlatformError::Os(if err_detail.is_empty() {
+                format!("ScreenCaptureKit capture failed (status={other})")
+            } else {
+                err_detail
+            })),
+        }
+    }
+
+    fn capture_screen_screencapture_fallback(
         &self,
         req: &ScreenCaptureRequest,
     ) -> Result<CapturedScreen, PlatformError> {
@@ -1760,6 +1950,18 @@ impl ScreenCapture for MacScreenCapture {
             mime_type: "image/png".to_owned(),
             bytes,
         })
+    }
+}
+
+impl ScreenCapture for MacScreenCapture {
+    fn capture_screen(
+        &self,
+        req: &ScreenCaptureRequest,
+    ) -> Result<CapturedScreen, PlatformError> {
+        if let Some(captured) = Self::capture_screen_sck(req)? {
+            return Ok(captured);
+        }
+        self.capture_screen_screencapture_fallback(req)
     }
 }
 
@@ -1912,5 +2114,134 @@ mod tests {
         assert_eq!(inj.modifier_flags_cache.load(Ordering::Acquire), 0);
         assert_eq!(inj.held_buttons_mask.load(Ordering::Acquire), 0);
         assert_eq!(inj.move_event_type_and_button(), (K_CG_EVENT_MOUSE_MOVED, 0));
+    }
+
+    #[test]
+    fn imageio_encode_rgba_png_roundtrips_exact_pixels_and_dimensions() {
+        let cases = [(1u32, 1u32), (16, 12), (127, 63)];
+        for (w, h) in cases {
+            let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((x.wrapping_mul(53) ^ y.wrapping_mul(19)) & 0xFF) as u8;
+                    let g = ((x.wrapping_mul(11).wrapping_add(y.wrapping_mul(37))) & 0xFF) as u8;
+                    let b = ((y.wrapping_mul(255)) / h.max(1)) as u8;
+                    // Include opaque, semi-transparent, and zero-alpha pixels to prove straight RGBA fidelity.
+                    let a = match (x + y) % 3 {
+                        0 => 255,
+                        1 => 128,
+                        _ => 0,
+                    };
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+
+            let encoded = encode_rgba_png_imageio(w, h, &rgba).expect("ImageIO PNG encode");
+            assert!(
+                encoded.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "ImageIO output must start with PNG magic"
+            );
+
+            let mut decoder = png::Decoder::new(std::io::Cursor::new(&encoded));
+            decoder.set_transformations(
+                png::Transformations::EXPAND | png::Transformations::STRIP_16,
+            );
+            let mut reader = decoder.read_info().expect("decode ImageIO PNG header");
+            let mut decoded = vec![0u8; reader.output_buffer_size()];
+            let info = reader
+                .next_frame(&mut decoded)
+                .expect("decode ImageIO PNG frame");
+            assert_eq!(info.width, w);
+            assert_eq!(info.height, h);
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            assert_eq!(
+                &decoded[..info.buffer_size()],
+                rgba.as_slice(),
+                "decoded pixels for {w}x{h} must match input RGBA losslessly"
+            );
+        }
+    }
+
+    #[test]
+    fn imageio_encode_rgba_png_handles_720p_and_rejects_invalid_inputs() {
+        let (w, h) = (1280u32, 720u32);
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for (idx, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (idx & 0xFF) as u8;
+            px[1] = ((idx >> 8) & 0xFF) as u8;
+            px[2] = 180;
+            px[3] = 255;
+        }
+        let encoded = encode_rgba_png_imageio(w, h, &rgba).expect("encode 720p via ImageIO");
+        assert!(encoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let decoder = png::Decoder::new(std::io::Cursor::new(&encoded));
+        let reader = decoder.read_info().expect("read 720p header");
+        assert_eq!(reader.info().width, w);
+        assert_eq!(reader.info().height, h);
+
+        // Safe wrapper rejects empty or undersized buffers.
+        assert!(encode_rgba_png_imageio(0, 10, &[]).is_err());
+        assert!(encode_rgba_png_imageio(10, 0, &[]).is_err());
+        assert!(encode_rgba_png_imageio(4, 4, &[0u8; 16]).is_err());
+
+        // Direct FFI null/zero guards and null free.
+        // SAFETY: Explicitly verifies C ABI null/invalid-arg guards and free(NULL).
+        unsafe {
+            unbezel_sck_free(ptr::null_mut());
+            let mut out_ptr: *mut u8 = ptr::null_mut();
+            let mut out_len: usize = 0;
+            assert_eq!(
+                unbezel_imageio_encode_rgba_png(
+                    ptr::null(),
+                    4,
+                    4,
+                    &raw mut out_ptr,
+                    &raw mut out_len
+                ),
+                UNBEZEL_SCK_INVALID_ARG
+            );
+            assert!(out_ptr.is_null());
+            assert_eq!(out_len, 0);
+        }
+    }
+
+    #[test]
+    fn local_screen_capture_handles_permission_or_succeeds_cleanly() {
+        let capture = create_local_screen_capture();
+        let req = ScreenCaptureRequest {
+            request_id: 42,
+            region: None,
+            max_width: Some(640),
+            format: unbezel_proto::ImageFormat::Png,
+        };
+        let perms = check_permissions();
+        let start = Instant::now();
+        let result = capture.capture_screen(&req);
+        let elapsed = start.elapsed();
+
+        match result {
+            Ok(cap) => {
+                assert_eq!(cap.request_id, 42);
+                assert_eq!(cap.mime_type, "image/png");
+                assert!(cap.width > 0 && cap.width <= 640);
+                assert!(cap.height > 0);
+                assert!(cap.logical_width > 0);
+                assert!(cap.logical_height > 0);
+                assert!(cap.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
+            Err(PlatformError::PermissionDenied(msg)) => {
+                assert!(!msg.is_empty());
+                if !perms.screen_recording {
+                    assert!(
+                        elapsed < std::time::Duration::from_millis(500),
+                        "permission-denied capture must fast-fail without spawning screencapture (took {elapsed:?})"
+                    );
+                }
+            }
+            Err(other) => {
+                panic!("unexpected local screen capture error: {other}");
+            }
+        }
     }
 }
