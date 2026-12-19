@@ -1504,7 +1504,12 @@ impl PeerSession {
         self.bulk_lanes
             .read()
             .ok()
-            .and_then(|lanes| lanes.first().cloned())
+            .and_then(|lanes| {
+                lanes
+                    .iter()
+                    .find(|c| c.close_reason().is_none())
+                    .cloned()
+            })
     }
 
     fn bulk_conn(&self) -> Connection {
@@ -1513,9 +1518,13 @@ impl PeerSession {
     }
 
     fn bulk_lanes_snapshot(&self) -> Vec<Connection> {
-        self.bulk_lanes
-            .read()
-            .map_or_default(|lanes| lanes.clone())
+        self.bulk_lanes.read().map_or_default(|lanes| {
+            lanes
+                .iter()
+                .filter(|c| c.close_reason().is_none())
+                .cloned()
+                .collect()
+        })
     }
 
     fn attach_secondary_bulk_lane(&self, conn: Connection) {
@@ -1570,15 +1579,14 @@ impl PeerSession {
         }
     }
 
-    fn prune_dead_secondary_lane(&self, idx: usize) {
-        if idx == 0 {
-            return;
-        }
-        if let Ok(mut lanes) = self.bulk_lanes.write()
-            && idx < lanes.len()
-            && lanes[idx].close_reason().is_some()
-        {
-            lanes.remove(idx);
+    fn prune_dead_secondary_lanes(&self) {
+        if let Ok(mut lanes) = self.bulk_lanes.write() {
+            let mut i = 0usize;
+            lanes.retain(|c| {
+                let keep = i == 0 || c.close_reason().is_none();
+                i += 1;
+                keep
+            });
         }
     }
 
@@ -1590,6 +1598,9 @@ impl PeerSession {
 
     async fn accept_uni_stream(&self) -> Result<RecvStream, TransportError> {
         loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(TransportError::Disconnected);
+            }
             let notified = self.lanes_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1603,12 +1614,19 @@ impl PeerSession {
                 (idx, res) = accept_any_lane_uni(&lanes) => {
                     match res {
                         Ok(stream) => return Ok(stream),
-                        Err(e) if idx == 0 => return Err(TransportError::Connection(e)),
-                        Err(_) => {
+                        Err(e) => {
                             if let Some(reason) = self.connection.close_reason() {
                                 return Err(TransportError::Connection(reason));
                             }
-                            self.prune_dead_secondary_lane(idx);
+                            if idx == 0
+                                && self
+                                    .bulk_lanes
+                                    .read()
+                                    .is_ok_and(|l| l.first().is_some_and(|c| c.close_reason().is_some()))
+                            {
+                                return Err(TransportError::Connection(e));
+                            }
+                            self.prune_dead_secondary_lanes();
                         }
                     }
                 }
@@ -1782,9 +1800,46 @@ impl PeerSession {
         self.accept_next_logical_bulk().await
     }
 
+    async fn classify_incoming_uni(
+        &self,
+        mut recv: RecvStream,
+    ) -> Result<Option<IncomingBulkStream>, TransportError> {
+        let mut tag = [0u8; 1];
+        match recv.read_exact(&mut tag).await {
+            Ok(()) => {}
+            Err(quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(ce))) => {
+                self.stripe_coordinator.abort_all();
+                return Err(TransportError::Connection(ce));
+            }
+            Err(e) => {
+                return Ok(Some(IncomingBulkStream::from_err(
+                    TransportError::ReadExact(e),
+                )));
+            }
+        }
+
+        if tag[0] == STREAM_TAG_STRIPED_BULK {
+            let header = match read_striped_header(&mut recv).await {
+                Ok(h) => h,
+                Err(e) if e.is_connection_closed() => {
+                    self.stripe_coordinator.abort_all();
+                    return Err(e);
+                }
+                Err(e) => return Ok(Some(IncomingBulkStream::from_err(e))),
+            };
+            match self.stripe_coordinator.dispatch(header, recv) {
+                StripeDispatch::First(stream) => Ok(Some(stream)),
+                StripeDispatch::Attached => Ok(None),
+                StripeDispatch::Rejected(err) => Ok(Some(IncomingBulkStream::from_err(err))),
+            }
+        } else {
+            Ok(Some(IncomingBulkStream::single_with_tag(tag[0], recv)))
+        }
+    }
+
     async fn accept_next_logical_bulk(&self) -> Result<IncomingBulkStream, TransportError> {
         loop {
-            let mut recv = match self.accept_uni_stream().await {
+            let recv = match self.accept_uni_stream().await {
                 Ok(r) => r,
                 Err(e) => {
                     if e.is_connection_closed() {
@@ -1793,35 +1848,8 @@ impl PeerSession {
                     return Err(e);
                 }
             };
-
-            let mut tag = [0u8; 1];
-            match recv.read_exact(&mut tag).await {
-                Ok(()) => {}
-                Err(quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(ce))) => {
-                    self.stripe_coordinator.abort_all();
-                    return Err(TransportError::Connection(ce));
-                }
-                Err(e) => {
-                    return Ok(IncomingBulkStream::from_err(TransportError::ReadExact(e)));
-                }
-            }
-
-            if tag[0] == STREAM_TAG_STRIPED_BULK {
-                let header = match read_striped_header(&mut recv).await {
-                    Ok(h) => h,
-                    Err(e) if e.is_connection_closed() => {
-                        self.stripe_coordinator.abort_all();
-                        return Err(e);
-                    }
-                    Err(e) => return Ok(IncomingBulkStream::from_err(e)),
-                };
-                match self.stripe_coordinator.dispatch(header, recv) {
-                    StripeDispatch::First(stream) => return Ok(stream),
-                    StripeDispatch::Attached => {}
-                    StripeDispatch::Rejected(err) => return Ok(IncomingBulkStream::from_err(err)),
-                }
-            } else {
-                return Ok(IncomingBulkStream::single_with_tag(tag[0], recv));
+            if let Some(stream) = self.classify_incoming_uni(recv).await? {
+                return Ok(stream);
             }
         }
     }
@@ -1837,18 +1865,26 @@ impl PeerSession {
             return stream.receive(inbox_dir).await;
         }
 
-        // Pump incoming companion stripes concurrently for single-shot `accept_typed_bulk` callers,
-        // stashing any unrelated logical streams so subsequent calls receive them in order.
+        // Pump companion stripes using only cancel-safe `accept_uni_stream()` inside `select!`.
+        // Once a `RecvStream` is dequeued, classify it unconditionally so unrelated concurrent
+        // streams arriving right as the striped transfer finishes are never lost.
         let mut recv_fut = std::pin::pin!(stream.receive(inbox_dir));
         loop {
             tokio::select! {
                 res = &mut recv_fut => return res,
-                pump = self.accept_next_logical_bulk() => {
-                    match pump {
-                        Ok(other) => {
-                            self.pending_bulk_handles.lock().await.push_back(other);
-                        }
+                accepted = self.accept_uni_stream() => {
+                    match accepted {
+                        Ok(recv) => match self.classify_incoming_uni(recv).await {
+                            Ok(Some(other)) => {
+                                self.pending_bulk_handles.lock().await.push_back(other);
+                            }
+                            Err(e) if e.is_connection_closed() => {
+                                return recv_fut.await;
+                            }
+                            Ok(None) | Err(_) => {}
+                        },
                         Err(e) if e.is_connection_closed() => {
+                            self.stripe_coordinator.abort_all();
                             return recv_fut.await;
                         }
                         Err(_) => {}

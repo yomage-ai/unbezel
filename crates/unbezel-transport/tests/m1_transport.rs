@@ -1092,43 +1092,69 @@ async fn striped_large_file_and_adaptive_lz4_bulk_verify_blake3() {
     let mac_s = mac_s.unwrap();
     let win_s = win_s.unwrap().unwrap();
 
-    // Test A: single-shot `accept_typed_bulk` with 16 MiB + 137 incompressible striped file.
+    // Test A: `accept_typed_bulk` cancel-safety with concurrent 16 MiB + 137 striped file AND
+    // unrelated clipboard payload arriving concurrently — neither payload may be dropped.
+    let side_clip = b"concurrent-side-clipboard-must-never-be-lost".to_vec();
+    let side_clip_hash = blake3::hash(&side_clip).to_hex().to_string();
     let recv_a = tokio::spawn({
         let s = win_s.clone();
         let inbox = inbox.clone();
-        async move { s.accept_typed_bulk(&inbox).await }
+        async move {
+            let p1 = s.accept_typed_bulk(&inbox).await?;
+            let p2 = s.accept_typed_bulk(&inbox).await?;
+            Ok::<(ReceivedBulkPayload, ReceivedBulkPayload), TransportError>((p1, p2))
+        }
     });
-    let sent_a = mac_s
-        .send_shelf_file_bulk(PayloadId(501), "striped/odd.bin".to_owned(), &incomp_path)
-        .await
-        .expect("send odd striped file");
+    let (sent_a, sent_side) = tokio::join!(
+        mac_s.send_shelf_file_bulk(PayloadId(501), "striped/odd.bin".to_owned(), &incomp_path),
+        mac_s.send_clipboard_bulk(PayloadId(505), "text/plain".to_owned(), &side_clip),
+    );
+    let sent_a = sent_a.expect("send odd striped file");
     assert_eq!(sent_a.blake3_hex, expected_incomp_hash);
     assert_eq!(sent_a.bytes_transferred, odd_len as u64);
+    assert_eq!(sent_side.expect("send side clip").blake3_hex, side_clip_hash);
 
-    match timeout(Duration::from_secs(10), recv_a)
+    let (p1, p2) = timeout(Duration::from_secs(10), recv_a)
         .await
-        .expect("recv odd striped timeout")
+        .expect("recv odd striped + side clip timeout")
         .unwrap()
-        .expect("recv odd striped ok")
-    {
-        ReceivedBulkPayload::ShelfFile {
-            payload_id,
-            saved_path,
-            bytes_transferred,
-            blake3_hex,
-            ..
-        } => {
-            assert_eq!(payload_id, PayloadId(501));
-            assert_eq!(bytes_transferred, odd_len as u64);
-            assert_eq!(blake3_hex, expected_incomp_hash);
-            let disk_bytes = tokio::fs::read(&saved_path).await.unwrap();
-            assert_eq!(
-                blake3::hash(&disk_bytes).to_hex().as_str(),
-                expected_incomp_hash
-            );
+        .expect("recv odd striped + side clip ok");
+    let mut saw_odd_file = false;
+    let mut saw_side_clip = false;
+    for payload in [p1, p2] {
+        match payload {
+            ReceivedBulkPayload::ShelfFile {
+                payload_id,
+                saved_path,
+                bytes_transferred,
+                blake3_hex,
+                ..
+            } => {
+                assert_eq!(payload_id, PayloadId(501));
+                assert_eq!(bytes_transferred, odd_len as u64);
+                assert_eq!(blake3_hex, expected_incomp_hash);
+                let disk_bytes = tokio::fs::read(&saved_path).await.unwrap();
+                assert_eq!(
+                    blake3::hash(&disk_bytes).to_hex().as_str(),
+                    expected_incomp_hash
+                );
+                saw_odd_file = true;
+            }
+            ReceivedBulkPayload::Clipboard {
+                offer_id,
+                bytes,
+                blake3_hex,
+                ..
+            } => {
+                assert_eq!(offer_id, PayloadId(505));
+                assert_eq!(bytes, side_clip);
+                assert_eq!(blake3_hex, side_clip_hash);
+                saw_side_clip = true;
+            }
+            other => panic!("unexpected payload: {other:?}"),
         }
-        other => panic!("unexpected payload: {other:?}"),
     }
+    assert!(saw_odd_file && saw_side_clip);
 
     // Test B: `accept_bulk_stream_handle` loop with 16 MiB compressible JSONL + traversal fault + compressible clipboard.
     let recv_b = tokio::spawn({
