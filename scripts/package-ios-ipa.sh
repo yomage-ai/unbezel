@@ -3,7 +3,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-source "$HOME/.cargo/env" 2>/dev/null || true
+if [[ -f "$HOME/.cargo/env" ]]; then
+  source "$HOME/.cargo/env"
+fi
 
 TEAM_ID="${UNBEZEL_IOS_TEAM:-XY6CR393CC}"
 BUNDLE_ID="${UNBEZEL_IOS_BUNDLE_ID:-com.yomage.unbezel.ios}"
@@ -49,7 +51,11 @@ done
 
 APP_VERSION="${UNBEZEL_APP_VERSION:-$(awk '/^\[workspace\.package\]/{flag=1;next}/^\[/{flag=0}flag && /^version[[:space:]]*=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)}"
 APP_VERSION="${APP_VERSION:-0.1.0}"
-BUILD_NUM="${UNBEZEL_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}}"
+GIT_COMMIT_COUNT="$(git rev-list --count HEAD 2>/dev/null || echo 0)"
+RUN_NUM="${GITHUB_RUN_NUMBER:-0}"
+DEFAULT_BUILD_NUM=$(( GIT_COMMIT_COUNT > RUN_NUM ? GIT_COMMIT_COUNT : RUN_NUM ))
+BUILD_NUM="${UNBEZEL_BUILD_NUMBER:-${DEFAULT_BUILD_NUM}}"
+[[ "${BUILD_NUM}" -gt 0 ]] || BUILD_NUM=1
 
 ensure_target() {
   local target="$1"
