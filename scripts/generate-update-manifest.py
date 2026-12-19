@@ -55,7 +55,13 @@ def main() -> None:
         if not path.is_file():
             raise SystemExit(f"artifact file not found: {path}")
         filename = path.name
-        archive = "zip" if filename.lower().endswith(".zip") else "tar.gz"
+        lower_name = filename.lower()
+        if lower_name.endswith(".zip"):
+            archive = "zip"
+        elif lower_name.endswith(".apk"):
+            archive = "apk"
+        else:
+            archive = "tar.gz"
         platforms[key.strip()] = {
             "url": f"{base_url}/{filename}",
             "fallback_urls": [f"{fb}/{filename}" for fb in fallback_bases],

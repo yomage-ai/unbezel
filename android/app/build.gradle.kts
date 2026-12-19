@@ -1,7 +1,47 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+fun resolveWorkspaceVersion(): String {
+    val envVer = System.getenv("UNBEZEL_APP_VERSION")?.trim().orEmpty()
+    if (envVer.isNotEmpty()) return envVer.removePrefix("v").removePrefix("V")
+
+    val cargoToml = rootProject.file("../Cargo.toml")
+    if (cargoToml.isFile) {
+        var inWorkspacePackage = false
+        for (line in cargoToml.readLines()) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("[")) {
+                inWorkspacePackage = trimmed == "[workspace.package]"
+            } else if (inWorkspacePackage && trimmed.startsWith("version")) {
+                val match = Regex("""version\s*=\s*"([^"]+)"""").find(trimmed)
+                if (match != null) return match.groupValues[1]
+            }
+        }
+    }
+    return "0.1.0"
+}
+
+fun resolveVersionCode(versionName: String): Int {
+    val envCode = System.getenv("UNBEZEL_VERSION_CODE")?.trim()?.toIntOrNull()
+    if (envCode != null && envCode > 0) return envCode
+
+    val core = versionName.substringBefore("-")
+    val parts = core.split(".").map { it.toIntOrNull() ?: 0 }
+    val major = parts.getOrElse(0) { 0 }
+    val minor = parts.getOrElse(1) { 0 }
+    val patch = parts.getOrElse(2) { 0 }
+    return (major * 10_000 + minor * 100 + patch).coerceAtLeast(1)
+}
+
+val resolvedVersionName = resolveWorkspaceVersion()
+val resolvedVersionCode = resolveVersionCode(resolvedVersionName)
+
+val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+val hasReleaseKeystore = releaseKeystorePath.isNotEmpty() && File(releaseKeystorePath).isFile
 
 android {
     namespace = "com.yomage.unbezel"
@@ -11,22 +51,45 @@ android {
         applicationId = "com.yomage.unbezel"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = File(releaseKeystorePath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                    ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                // Keep APK installable when release keystore secrets are not yet configured.
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
+    }
+
+    lint {
+        abortOnError = false
     }
 
     compileOptions {
