@@ -133,8 +133,8 @@ pub fn start_os_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformEr
     #[cfg(not(target_os = "macos"))]
     {
         let _ = paths;
-        Err(PlatformError::UnsupportedPlatform(
-            "native outbound file drag is currently implemented on macOS",
+        Err(PlatformError::Unsupported(
+            "native outbound file drag is currently implemented on macOS".to_owned(),
         ))
     }
 }
