@@ -1,21 +1,28 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use quinn::{
-    ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig, RecvStream, SendStream,
-    ServerConfig, TransportConfig, VarInt,
+    ClientConfig, Connecting, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig, RecvStream,
+    SendStream, ServerConfig, TransportConfig, VarInt, ZeroRttAccepted,
     congestion::CubicConfig,
     crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig},
 };
-use rustls::{client::Resumption, pki_types::CertificateDer};
+use rustls::{
+    client::Resumption,
+    pki_types::CertificateDer,
+    server::{ServerSessionMemoryCache, StoresServerSessions},
+};
 use tokio::{
-    sync::{Mutex, mpsc, oneshot},
-    task::JoinHandle,
+    sync::{Mutex, Notify, mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use unbezel_proto::{
@@ -25,8 +32,10 @@ use unbezel_proto::{
 
 use crate::{
     bulk::{
-        IncomingBulkStream, ReceivedBulkPayload, SentBulkSummary, read_typed_bulk,
-        write_clipboard_bulk, write_direct_file_bulk, write_screenshot_bulk, write_shelf_file_bulk,
+        BulkPayloadKind, IncomingBulkStream, ReceivedBulkPayload, STREAM_TAG_STRIPED_BULK,
+        STRIPED_MIN_BYTES, SentBulkSummary, StripeCoordinator, StripeDispatch,
+        probe_file_compressible, read_striped_header, write_clipboard_bulk, write_direct_file_bulk,
+        write_screenshot_bulk, write_shelf_file_bulk, write_striped_file_bulk_multi,
     },
     error::TransportError,
     framing::{
@@ -48,6 +57,22 @@ const STREAM_TAG_CONTROL_DUAL: u8 = 0x11;
 /// Initial 17-byte uni-stream header on `unbezel-bulk/1` carrying `[0x10, token[0..16]]`.
 const STREAM_TAG_BULK_BIND: u8 = 0x10;
 
+/// Bi-stream advertisement tag on `bulk_0` announcing 3 extra dedicated OS UDP stripe endpoints.
+const STREAM_TAG_BULK_LANES: u8 = 0x12;
+
+/// Number of extra dedicated UDP bulk stripe endpoints paired lazily in background (`1 + 3 = 4`).
+const EXTRA_STRIPE_LANES: usize = 3;
+
+/// Total companion bulk lanes (`bulk_0` + `EXTRA_STRIPE_LANES`).
+const MAX_BULK_LANES: usize = 1 + EXTRA_STRIPE_LANES;
+
+/// Fixed 26-byte advertisement payload: `[0x12, primary_port:u16, count:u8, port1..3:u16, token:16B]`.
+const BULK_LANES_AD_BYTES: usize = 1 + 2 + 1 + EXTRA_STRIPE_LANES * 2 + 16;
+
+/// Maximum brief wait for background 4-lane stripe socket setup before sending a large
+/// incompressible file (`>= 16 MiB`); wakes immediately once all 4 lanes are paired.
+const STRIPE_LANES_READY_WAIT: Duration = Duration::from_millis(30);
+
 /// LAN/loopback initial RTT estimate for fast QUIC handshake PTO and pacing warmup.
 const LAN_INITIAL_RTT: Duration = Duration::from_millis(2);
 
@@ -66,10 +91,16 @@ const PAIRING_TTL: Duration = Duration::from_secs(10);
 /// Hard cap on pending unpaired bulk connections to prevent unbounded memory growth.
 const MAX_PENDING_PAIRINGS: usize = 64;
 
-/// Bulk connection flow-control and congestion tuning constants.
-const BULK_SEND_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
-const BULK_RECEIVE_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
-const BULK_STREAM_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+/// Stagger interval between parallel Happy Eyeballs candidate dials in [`QuicNode::connect_best`].
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(25);
+
+/// Per-lane bulk connection flow-control and congestion tuning constants.
+///
+/// Sized to `8 MiB` per socket (`4 x 8 MiB = 32 MiB` aggregate across 4 parallel stripe sockets)
+/// with `1 MiB` initial cwnd so OS UDP socket receive buffers never overflow on LAN/loopback.
+const BULK_SEND_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+const BULK_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+const BULK_STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
 const BULK_INITIAL_CWND_BYTES: u64 = 1024 * 1024;
 const BULK_MAX_CONCURRENT_UNI_STREAMS: u32 = 64;
 const BULK_MAX_UDP_PAYLOAD_BYTES: u16 = 8952;
@@ -96,6 +127,40 @@ const INTERACTIVE_BULK_PRIORITY_BOOST: i32 = 80;
 
 /// TLS 1.3 client session resumption cache capacity.
 const TLS_RESUMPTION_SESSIONS: usize = 32;
+
+/// Number of single-use TLS 1.3 session tickets issued per handshake (supports rapid reconnects).
+const SERVER_SEND_TLS13_TICKETS: usize = 4;
+
+/// Stateful server-side TLS 1.3 session cache capacity per node identity (single-use anti-replay).
+const SERVER_RESUMPTION_SESSIONS: usize = 256;
+
+/// Hard bound on process-local per-identity server session caches.
+const MAX_SERVER_SESSION_CACHES: usize = 32;
+
+/// Process-local per-identity stateful TLS 1.3 server session cache so rebinding the same
+/// [`NodeIdentity`] after sleep-wake or interface change preserves true 0-RTT early data while
+/// enforcing single-use anti-replay (`ServerSessionMemoryCache::take`) and strict post-handshake
+/// [`TrustStore::verify_or_record`] checks.
+static SERVER_SESSION_CACHES: OnceLock<
+    StdMutex<HashMap<PeerFingerprint, Arc<dyn StoresServerSessions>>>,
+> = OnceLock::new();
+
+fn server_session_storage_for(fp: PeerFingerprint) -> Arc<dyn StoresServerSessions> {
+    let map = SERVER_SESSION_CACHES.get_or_init(|| StdMutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return ServerSessionMemoryCache::new(SERVER_RESUMPTION_SESSIONS);
+    };
+    if let Some(existing) = guard.get(&fp) {
+        return Arc::clone(existing);
+    }
+    if guard.len() >= MAX_SERVER_SESSION_CACHES {
+        guard.clear();
+    }
+    let cache: Arc<dyn StoresServerSessions> =
+        ServerSessionMemoryCache::new(SERVER_RESUMPTION_SESSIONS);
+    guard.insert(fp, Arc::clone(&cache));
+    cache
+}
 
 /// Transport tuning parameters implementing `unbezel`'s 3-lane isolation.
 #[derive(Debug, Clone)]
@@ -239,6 +304,16 @@ impl BulkPairingTable {
             None
         }
     }
+
+    fn clear(&self) {
+        if let Ok(mut map) = self.slots.lock() {
+            for (_, slot) in map.drain() {
+                if let PairingSlot::Ready { conn, .. } = slot {
+                    conn.close(VarInt::from_u32(0), b"endpoint closed");
+                }
+            }
+        }
+    }
 }
 
 struct ClearErrSlotOnDrop {
@@ -257,6 +332,8 @@ impl Drop for ClearErrSlotOnDrop {
 struct QuicNodeInner {
     endpoint: Endpoint,
     bulk_endpoint: Endpoint,
+    stripe_endpoints: [Endpoint; EXTRA_STRIPE_LANES],
+    pairing: Arc<BulkPairingTable>,
     local_device: DeviceInfo,
     identity: NodeIdentity,
     trust: TrustStore,
@@ -264,14 +341,29 @@ struct QuicNodeInner {
     accepted_rx: Mutex<mpsc::UnboundedReceiver<PeerSession>>,
     active_err_tx: ActiveErrSlot,
     acceptor_task: JoinHandle<()>,
+    stripe_acceptor_tasks: [JoinHandle<()>; EXTRA_STRIPE_LANES],
 }
 
 impl Drop for QuicNodeInner {
     fn drop(&mut self) {
         // Stop accepting new incoming connections when the last `QuicNode` handle is dropped,
         // without tearing down existing `PeerSession`s that may outlive the `QuicNode`.
+        self.pairing.clear();
         self.acceptor_task.abort();
+        for task in &self.stripe_acceptor_tasks {
+            task.abort();
+        }
     }
+}
+
+enum BulkConnectAttempt {
+    ZeroRtt {
+        conn: Connection,
+        zra: ZeroRttAccepted,
+        bind_sent_early: bool,
+    },
+    Full(Connecting),
+    None,
 }
 
 /// Bound QUIC node capable of both accepting and initiating dual-connection isolated peer sessions.
@@ -305,30 +397,61 @@ impl QuicNode {
         let primary_socket = bind_tuned_udp_socket(bind_addr)?;
         let mut endpoint = Endpoint::new(
             endpoint_cfg.clone(),
-            Some(server_cfg),
+            Some(server_cfg.clone()),
             primary_socket,
             Arc::clone(&runtime),
         )?;
         endpoint.set_default_client_config(interactive_client_cfg);
+        let primary_port = endpoint.local_addr()?.port();
 
         // Dedicated secondary OS UDP socket (ephemeral port on the same IP family) so outbound
         // bulk floods never share a kernel UDP queue or QUIC pacing state with interactive traffic.
         let bulk_bind_addr = SocketAddr::new(bind_addr.ip(), 0);
         let bulk_socket = bind_tuned_udp_socket(bulk_bind_addr)?;
         let mut bulk_endpoint =
-            Endpoint::new(endpoint_cfg, None, bulk_socket, runtime)?;
-        bulk_endpoint.set_default_client_config(bulk_client_cfg);
+            Endpoint::new(endpoint_cfg.clone(), None, bulk_socket, Arc::clone(&runtime))?;
+        bulk_endpoint.set_default_client_config(bulk_client_cfg.clone());
+
+        // Three additional dedicated OS UDP sockets for 4-lane parallel striping across CPU cores.
+        let pairing = Arc::new(BulkPairingTable::default());
+        let mut stripe_eps_vec = Vec::with_capacity(EXTRA_STRIPE_LANES);
+        let mut stripe_ports = [0u16; EXTRA_STRIPE_LANES];
+        let mut stripe_tasks_vec = Vec::with_capacity(EXTRA_STRIPE_LANES);
+        for port_slot in &mut stripe_ports {
+            let sock = bind_tuned_udp_socket(bulk_bind_addr)?;
+            let mut ep = Endpoint::new(
+                endpoint_cfg.clone(),
+                Some(server_cfg.clone()),
+                sock,
+                Arc::clone(&runtime),
+            )?;
+            ep.set_default_client_config(bulk_client_cfg.clone());
+            *port_slot = ep.local_addr()?.port();
+            stripe_tasks_vec.push(tokio::spawn(run_stripe_acceptor(
+                ep.clone(),
+                trust.clone(),
+                Arc::clone(&pairing),
+            )));
+            stripe_eps_vec.push(ep);
+        }
+        let stripe_endpoints: [Endpoint; EXTRA_STRIPE_LANES] = stripe_eps_vec
+            .try_into()
+            .map_err(|_| TransportError::Tls("stripe endpoint array size mismatch".to_owned()))?;
+        let stripe_acceptor_tasks: [JoinHandle<()>; EXTRA_STRIPE_LANES] = stripe_tasks_vec
+            .try_into()
+            .map_err(|_| TransportError::Tls("stripe task array size mismatch".to_owned()))?;
 
         let (sessions_tx, sessions_rx) = mpsc::unbounded_channel();
         let active_err_tx: ActiveErrSlot = Arc::new(StdMutex::new(None));
-        let pairing = Arc::new(BulkPairingTable::default());
 
         let acceptor_task = tokio::spawn(run_acceptor(
             endpoint.clone(),
+            primary_port,
+            stripe_ports,
             local_device.clone(),
             trust.clone(),
             config.clone(),
-            pairing,
+            Arc::clone(&pairing),
             sessions_tx,
             Arc::clone(&active_err_tx),
         ));
@@ -337,6 +460,8 @@ impl QuicNode {
             inner: Arc::new(QuicNodeInner {
                 endpoint,
                 bulk_endpoint,
+                stripe_endpoints,
+                pairing,
                 local_device,
                 identity,
                 trust,
@@ -344,6 +469,7 @@ impl QuicNode {
                 accepted_rx: Mutex::new(sessions_rx),
                 active_err_tx,
                 acceptor_task,
+                stripe_acceptor_tasks,
             }),
         })
     }
@@ -383,14 +509,282 @@ impl QuicNode {
         }
     }
 
-    /// Initiates an outbound mutual-TLS QUIC session (opening both the interactive primary
-    /// connection and the dedicated secondary-socket bulk connection concurrently) and completes
-    /// the `Hello` handshake. Falls back seamlessly to primary-only for legacy peers.
+    /// Initiates an outbound mutual-TLS QUIC session (attempting TLS 1.3 0-RTT early data when a
+    /// session ticket is cached, opening both primary and dedicated bulk connections concurrently)
+    /// and completes the `Hello` handshake. Always enforces post-handshake [`TrustStore`]
+    /// verification and falls back seamlessly to 1-RTT if early data is rejected.
     pub async fn connect(&self, addr: SocketAddr) -> Result<PeerSession, TransportError> {
         let server_name = "unbezel.local";
         let primary_connecting = self.inner.endpoint.connect(addr, server_name)?;
         let bulk_connecting = self.inner.bulk_endpoint.connect(addr, server_name).ok();
 
+        let session = match primary_connecting.into_0rtt() {
+            Ok((primary_conn, primary_zra)) => {
+                self.connect_with_zero_rtt(primary_conn, primary_zra, bulk_connecting)
+                    .await?
+            }
+            Err(primary_connecting) => {
+                self.connect_full_1rtt(primary_connecting, bulk_connecting)
+                    .await?
+            }
+        };
+
+        if session.has_dedicated_bulk_connection() {
+            spawn_client_stripe_lane_connector(
+                session.clone(),
+                self.inner.stripe_endpoints.clone(),
+                self.inner.trust.clone(),
+                self.inner.config.control_stream_priority,
+            );
+        }
+        Ok(session)
+    }
+
+    /// Races multiple candidate peer addresses using staggered Happy Eyeballs (25 ms stagger,
+    /// immediate promotion on fast failure), returning the fastest verified [`PeerSession`] and
+    /// cleanly closing any slower runners.
+    pub async fn connect_best(&self, addrs: &[SocketAddr]) -> Result<PeerSession, TransportError> {
+        let mut unique: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+        for &addr in addrs {
+            if !unique.contains(&addr) {
+                unique.push(addr);
+            }
+        }
+        if unique.is_empty() {
+            return Err(TransportError::Handshake(
+                "no candidate peer addresses provided".to_owned(),
+            ));
+        }
+        if unique.len() == 1 {
+            return self.connect(unique[0]).await;
+        }
+
+        let won = Arc::new(AtomicBool::new(false));
+        let mut in_flight: JoinSet<Result<PeerSession, TransportError>> = JoinSet::new();
+
+        let spawn_attempt =
+            |set: &mut JoinSet<Result<PeerSession, TransportError>>, addr: SocketAddr| {
+                let node = self.clone();
+                let won_flag = Arc::clone(&won);
+                set.spawn(async move {
+                    let session = node.connect(addr).await?;
+                    if won_flag.swap(true, Ordering::AcqRel) {
+                        session.close("happy eyeballs superseded");
+                        return Err(TransportError::Disconnected);
+                    }
+                    Ok(session)
+                });
+            };
+
+        spawn_attempt(&mut in_flight, unique[0]);
+        let mut next_idx = 1usize;
+        let mut last_err: Option<TransportError> = None;
+        let stagger = tokio::time::sleep(HAPPY_EYEBALLS_STAGGER);
+        tokio::pin!(stagger);
+
+        while next_idx < unique.len() || !in_flight.is_empty() {
+            if next_idx < unique.len() {
+                tokio::select! {
+                    biased;
+                    Some(join_res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                        match join_res {
+                            Ok(Ok(winner)) => {
+                                drain_and_abort_losers(&mut in_flight);
+                                return Ok(winner);
+                            }
+                            Ok(Err(err)) => {
+                                last_err = Some(err);
+                                // Fast failure: immediately promote next candidate without waiting out stagger.
+                                spawn_attempt(&mut in_flight, unique[next_idx]);
+                                next_idx += 1;
+                                stagger
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    () = &mut stagger => {
+                        spawn_attempt(&mut in_flight, unique[next_idx]);
+                        next_idx += 1;
+                        stagger
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER);
+                    }
+                }
+            } else if let Some(join_res) = in_flight.join_next().await {
+                match join_res {
+                    Ok(Ok(winner)) => {
+                        drain_and_abort_losers(&mut in_flight);
+                        return Ok(winner);
+                    }
+                    Ok(Err(err)) => {
+                        last_err = Some(err);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or(TransportError::Disconnected))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn connect_with_zero_rtt(
+        &self,
+        primary_conn: Connection,
+        primary_zra: ZeroRttAccepted,
+        bulk_connecting: Option<Connecting>,
+    ) -> Result<PeerSession, TransportError> {
+        let token = generate_pair_token()?;
+        let hello = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            device: self.inner.local_device.clone(),
+        };
+        let ctrl_prio = self.inner.config.control_stream_priority;
+
+        let declare_dual = bulk_connecting.is_some();
+        let (bulk_attempt, early_ctrl) = tokio::join!(
+            async {
+                match bulk_connecting {
+                    Some(bc) => match bc.into_0rtt() {
+                        Ok((bulk_conn, bulk_zra)) => {
+                            let bind_sent_early = send_bulk_bind_frame(&bulk_conn, &token, ctrl_prio)
+                                .await
+                                .is_ok();
+                            BulkConnectAttempt::ZeroRtt {
+                                conn: bulk_conn,
+                                zra: bulk_zra,
+                                bind_sent_early,
+                            }
+                        }
+                        Err(bc) => BulkConnectAttempt::Full(bc),
+                    },
+                    None => BulkConnectAttempt::None,
+                }
+            },
+            async {
+                match primary_conn.open_bi().await {
+                    Ok((mut tx, rx)) => {
+                        let _ = tx.set_priority(ctrl_prio);
+                        let res = if declare_dual {
+                            let mut prefix = [0u8; 17];
+                            prefix[0] = STREAM_TAG_CONTROL_DUAL;
+                            prefix[1..17].copy_from_slice(&token);
+                            write_prefixed_control_frame(&mut tx, &prefix, &hello).await
+                        } else {
+                            write_prefixed_control_frame(&mut tx, &[STREAM_TAG_CONTROL], &hello)
+                                .await
+                        };
+                        res.ok().map(|()| (tx, rx))
+                    }
+                    Err(_) => None,
+                }
+            }
+        );
+
+        // Drive primary TLS completion concurrently with companion bulk completion.
+        let mut bulk_fut = std::pin::pin!(resolve_bulk_attempt(bulk_attempt));
+        let mut primary_fut = std::pin::pin!(primary_zra);
+        let mut bulk_resolved: Option<(Option<Connection>, bool)> = None;
+        let primary_accepted = loop {
+            tokio::select! {
+                accepted = &mut primary_fut => break accepted,
+                res = &mut bulk_fut, if bulk_resolved.is_none() => {
+                    bulk_resolved = Some(res);
+                }
+            }
+        };
+
+        // `ZeroRttAccepted` returns `false` on both 0-RTT rejection AND fatal handshake failure;
+        // check `close_reason()` immediately to distinguish connection loss from 1-RTT fallback.
+        if let Some(reason) = primary_conn.close_reason() {
+            if let Some((Some(bc), _)) = bulk_resolved {
+                bc.close(VarInt::from_u32(0), b"primary handshake failed");
+            }
+            return Err(TransportError::Connection(reason));
+        }
+
+        let (mut bulk_conn, mut bulk_bind_accepted) = match bulk_resolved {
+            Some(res) => res,
+            None => (timeout(BULK_CONNECT_GRACE, bulk_fut).await).unwrap_or((None, false)),
+        };
+
+        // ALWAYS enforce post-handshake trust verification even when resuming via a cached ticket.
+        let remote_fp = extract_peer_fingerprint(&primary_conn)?;
+        if !self.inner.trust.verify_or_record(remote_fp) {
+            primary_conn.close(VarInt::from_u32(0), b"peer fingerprint not trusted");
+            if let Some(bc) = bulk_conn {
+                bc.close(VarInt::from_u32(0), b"peer fingerprint not trusted");
+            }
+            return Err(TransportError::Handshake(format!(
+                "untrusted peer certificate fingerprint {remote_fp}"
+            )));
+        }
+
+        if let Some(ref bc) = bulk_conn
+            && !extract_peer_fingerprint(bc).is_ok_and(|fp| fp == remote_fp)
+        {
+            bc.close(VarInt::from_u32(0), b"bulk fingerprint mismatch");
+            bulk_conn = None;
+            bulk_bind_accepted = false;
+        }
+
+        // If companion bulk connection succeeded via 1-RTT (or its 0-RTT was rejected), resend
+        // the 17-byte bind frame carrying the exact same pairing token now.
+        if let Some(ref bc) = bulk_conn
+            && !bulk_bind_accepted
+        {
+            if send_bulk_bind_frame(bc, &token, ctrl_prio).await.is_ok() {
+                bulk_bind_accepted = true;
+            } else {
+                bc.close(VarInt::from_u32(0), b"bulk bind write failed");
+                bulk_conn = None;
+            }
+        }
+
+        let (ctrl_tx, mut ctrl_rx, used_zero_rtt) =
+            if primary_accepted && let Some((tx, rx)) = early_ctrl {
+                (tx, rx, true)
+            } else {
+                // Seamless 1-RTT fallback when server rejected 0-RTT early data.
+                drop(early_ctrl);
+                let (mut tx, rx) = primary_conn.open_bi().await?;
+                let _ = tx.set_priority(ctrl_prio);
+                if bulk_bind_accepted && bulk_conn.is_some() {
+                    let mut prefix = [0u8; 17];
+                    prefix[0] = STREAM_TAG_CONTROL_DUAL;
+                    prefix[1..17].copy_from_slice(&token);
+                    write_prefixed_control_frame(&mut tx, &prefix, &hello).await?;
+                } else {
+                    write_prefixed_control_frame(&mut tx, &[STREAM_TAG_CONTROL], &hello).await?;
+                }
+                (tx, rx, false)
+            };
+
+        let peer_hello = read_control_frame(&mut ctrl_rx)
+            .await?
+            .ok_or_else(|| TransportError::Handshake("server closed before Hello".to_owned()))?;
+        let remote_device = validate_hello(peer_hello)?;
+
+        Ok(PeerSession::new(
+            primary_conn,
+            bulk_conn,
+            remote_device,
+            remote_fp,
+            ctrl_tx,
+            ctrl_rx,
+            self.inner.config.clone(),
+            true,
+            used_zero_rtt,
+        ))
+    }
+
+    async fn connect_full_1rtt(
+        &self,
+        primary_connecting: Connecting,
+        bulk_connecting: Option<Connecting>,
+    ) -> Result<PeerSession, TransportError> {
         let (connection, mut bulk_conn) = match bulk_connecting {
             Some(mut bulk_fut) => {
                 let mut primary_fut = std::pin::pin!(primary_connecting);
@@ -444,9 +838,6 @@ impl QuicNode {
             device: self.inner.local_device.clone(),
         };
 
-        // If the companion bulk connection succeeded, send the 17-byte pairing frame on it and
-        // declare the matching token in the primary control stream header; on error, gracefully
-        // fall back to legacy single-connection mode.
         let mut pair_token: Option<[u8; 16]> = None;
         if let Some(ref bc) = bulk_conn {
             let token = generate_pair_token()?;
@@ -483,27 +874,91 @@ impl QuicNode {
             ctrl_tx,
             ctrl_rx,
             self.inner.config.clone(),
+            true,
+            false,
         ))
     }
 
-    /// Closes both the primary and companion bulk endpoints and notifies all connected peers immediately.
+    /// Closes primary, companion bulk, and stripe endpoints and notifies connected peers immediately.
     pub fn close(&self, reason: &str) {
+        self.inner.pairing.clear();
         let bytes = reason.as_bytes();
         self.inner.endpoint.close(VarInt::from_u32(0), bytes);
         self.inner.bulk_endpoint.close(VarInt::from_u32(0), bytes);
+        for ep in &self.inner.stripe_endpoints {
+            ep.close(VarInt::from_u32(0), bytes);
+        }
     }
 
-    /// Waits for all connections and both underlying UDP socket drivers to finish shutting down.
+    /// Waits for all connections and underlying UDP socket drivers to finish shutting down.
     pub async fn wait_idle(&self) {
         tokio::join!(
             self.inner.endpoint.wait_idle(),
             self.inner.bulk_endpoint.wait_idle(),
+            self.inner.stripe_endpoints[0].wait_idle(),
+            self.inner.stripe_endpoints[1].wait_idle(),
+            self.inner.stripe_endpoints[2].wait_idle(),
         );
     }
 }
 
+fn drain_and_abort_losers(in_flight: &mut JoinSet<Result<PeerSession, TransportError>>) {
+    while let Some(res) = in_flight.try_join_next() {
+        if let Ok(Ok(loser)) = res {
+            loser.close("happy eyeballs superseded");
+        }
+    }
+    in_flight.abort_all();
+}
+
+async fn resolve_bulk_attempt(attempt: BulkConnectAttempt) -> (Option<Connection>, bool) {
+    match attempt {
+        BulkConnectAttempt::ZeroRtt {
+            conn,
+            zra,
+            bind_sent_early,
+        } => {
+            let accepted = zra.await;
+            if conn.close_reason().is_some() {
+                (None, false)
+            } else {
+                (Some(conn), accepted && bind_sent_early)
+            }
+        }
+        BulkConnectAttempt::Full(bc) => match bc.await {
+            Ok(c) => (Some(c), false),
+            Err(_) => (None, false),
+        },
+        BulkConnectAttempt::None => (None, false),
+    }
+}
+
+async fn run_stripe_acceptor(
+    endpoint: Endpoint,
+    trust: TrustStore,
+    pairing: Arc<BulkPairingTable>,
+) {
+    while let Some(incoming) = endpoint.accept().await {
+        let trust = trust.clone();
+        let pairing = Arc::clone(&pairing);
+        tokio::spawn(async move {
+            let Ok(connection) = incoming.await else {
+                return;
+            };
+            if negotiated_alpn(&connection).as_deref() == Some(UNBEZEL_BULK_ALPN) {
+                handle_incoming_bulk(connection, &trust, &pairing).await;
+            } else {
+                connection.close(VarInt::from_u32(0), b"bulk-only stripe endpoint");
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_acceptor(
     endpoint: Endpoint,
+    primary_port: u16,
+    stripe_ports: [u16; EXTRA_STRIPE_LANES],
     local_device: DeviceInfo,
     trust: TrustStore,
     config: QuicConfig,
@@ -520,21 +975,47 @@ async fn run_acceptor(
         let active_err_tx = Arc::clone(&active_err_tx);
 
         tokio::spawn(async move {
-            let connection = match incoming.await {
+            let mut connecting = match incoming.accept() {
                 Ok(c) => c,
                 Err(e) => {
                     notify_accept_error(&active_err_tx, TransportError::Connection(e));
                     return;
                 }
             };
+            let is_bulk = connecting
+                .handshake_data()
+                .await
+                .ok()
+                .and_then(|d| d.downcast::<HandshakeData>().ok())
+                .and_then(|h| h.protocol)
+                .as_deref()
+                == Some(UNBEZEL_BULK_ALPN);
 
-            if negotiated_alpn(&connection).as_deref() == Some(UNBEZEL_BULK_ALPN) {
+            let connection = match connecting.await {
+                Ok(c) => c,
+                Err(e) => {
+                    if !is_bulk {
+                        notify_accept_error(&active_err_tx, TransportError::Connection(e));
+                    }
+                    return;
+                }
+            };
+
+            if is_bulk || negotiated_alpn(&connection).as_deref() == Some(UNBEZEL_BULK_ALPN) {
                 handle_incoming_bulk(connection, &trust, &pairing).await;
                 return;
             }
 
-            match handle_incoming_primary(connection, &local_device, &trust, &config, &pairing)
-                .await
+            match handle_incoming_primary(
+                connection,
+                primary_port,
+                stripe_ports,
+                &local_device,
+                &trust,
+                &config,
+                &pairing,
+            )
+            .await
             {
                 Ok(session) => {
                     let _ = sessions_tx.send(session);
@@ -593,10 +1074,12 @@ async fn handle_incoming_bulk(
 
 async fn handle_incoming_primary(
     connection: Connection,
+    primary_port: u16,
+    stripe_ports: [u16; EXTRA_STRIPE_LANES],
     local_device: &DeviceInfo,
     trust: &TrustStore,
     config: &QuicConfig,
-    pairing: &BulkPairingTable,
+    pairing: &Arc<BulkPairingTable>,
 ) -> Result<PeerSession, TransportError> {
     let remote_fp = extract_peer_fingerprint(&connection)?;
     if !trust.verify_or_record(remote_fp) {
@@ -649,7 +1132,7 @@ async fn handle_incoming_primary(
     )
     .await?;
 
-    Ok(PeerSession::new(
+    let session = PeerSession::new(
         connection,
         bulk_conn,
         remote_device,
@@ -657,7 +1140,201 @@ async fn handle_incoming_primary(
         ctrl_tx,
         ctrl_rx,
         config.clone(),
-    ))
+        false,
+        false,
+    );
+
+    if session.has_dedicated_bulk_connection() {
+        spawn_server_stripe_lane_advertiser(
+            session.clone(),
+            primary_port,
+            stripe_ports,
+            Arc::clone(pairing),
+        );
+    }
+
+    Ok(session)
+}
+
+fn derive_lane_token(base: &[u8; 16], lane_idx: usize) -> [u8; 16] {
+    let mut t = *base;
+    t[0] ^= (lane_idx as u8).wrapping_add(1);
+    t
+}
+
+/// Lazily advertises the server's 3 extra dedicated UDP stripe endpoints over a bi-stream on
+/// `bulk_0` (never blocking `accept()` and never interfering with `accept_uni()` bulk streams).
+fn spawn_server_stripe_lane_advertiser(
+    session: PeerSession,
+    primary_port: u16,
+    stripe_ports: [u16; EXTRA_STRIPE_LANES],
+    pairing: Arc<BulkPairingTable>,
+) {
+    tokio::spawn(async move {
+        let Some(bulk0) = session.primary_bulk_conn() else {
+            return;
+        };
+        let Ok(base_token) = generate_pair_token() else {
+            return;
+        };
+        let Ok((mut tx, _rx)) = bulk0.open_bi().await else {
+            return;
+        };
+
+        let mut ad = [0u8; BULK_LANES_AD_BYTES];
+        ad[0] = STREAM_TAG_BULK_LANES;
+        ad[1..3].copy_from_slice(&primary_port.to_be_bytes());
+        ad[3] = EXTRA_STRIPE_LANES as u8;
+        for (i, port) in stripe_ports.iter().enumerate() {
+            let off = 4 + i * 2;
+            ad[off..off + 2].copy_from_slice(&port.to_be_bytes());
+        }
+        ad[4 + EXTRA_STRIPE_LANES * 2..].copy_from_slice(&base_token);
+
+        if tx.write_all(&ad).await.is_err() || tx.finish().is_err() {
+            return;
+        }
+
+        let remote_fp = session.remote_fingerprint();
+        let mut waiters = JoinSet::new();
+        for lane_idx in 0..EXTRA_STRIPE_LANES {
+            let pairing = Arc::clone(&pairing);
+            let sub_token = derive_lane_token(&base_token, lane_idx);
+            waiters.spawn(async move {
+                pairing
+                    .take_or_wait((remote_fp, sub_token), BULK_PAIR_TIMEOUT)
+                    .await
+            });
+        }
+
+        let conn_closed = session.connection.closed();
+        tokio::pin!(conn_closed);
+        loop {
+            tokio::select! {
+                _ = &mut conn_closed => {
+                    waiters.abort_all();
+                    break;
+                }
+                maybe = waiters.join_next() => {
+                    match maybe {
+                        Some(Ok(Some(conn))) => session.attach_secondary_bulk_lane(conn),
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            }
+        }
+        session.mark_stripe_lanes_settled();
+    });
+}
+
+/// Lazily connects the client's 3 extra dedicated UDP stripe endpoints in the background when
+/// directly connected (automatically skipped behind port-translating UDP proxies or NATs).
+fn spawn_client_stripe_lane_connector(
+    session: PeerSession,
+    stripe_endpoints: [Endpoint; EXTRA_STRIPE_LANES],
+    trust: TrustStore,
+    bind_priority: i32,
+) {
+    tokio::spawn(async move {
+        let Some(bulk0) = session.primary_bulk_conn() else {
+            session.mark_stripe_lanes_settled();
+            return;
+        };
+        let conn_closed = session.connection.closed();
+        tokio::pin!(conn_closed);
+        let accepted_bi = tokio::select! {
+            _ = &mut conn_closed => {
+                session.mark_stripe_lanes_settled();
+                return;
+            }
+            res = timeout(BULK_PAIR_TIMEOUT, bulk0.accept_bi()) => res,
+        };
+        let Ok(Ok((_tx, mut rx))) = accepted_bi else {
+            session.mark_stripe_lanes_settled();
+            return;
+        };
+        let mut ad = [0u8; BULK_LANES_AD_BYTES];
+        let read_res = tokio::select! {
+            _ = &mut conn_closed => {
+                session.mark_stripe_lanes_settled();
+                return;
+            }
+            res = timeout(BULK_BIND_READ_TIMEOUT, rx.read_exact(&mut ad)) => res,
+        };
+        if !matches!(read_res, Ok(Ok(()))) || ad[0] != STREAM_TAG_BULK_LANES {
+            session.mark_stripe_lanes_settled();
+            return;
+        }
+
+        let advertised_primary_port = u16::from_be_bytes([ad[1], ad[2]]);
+        let remote_primary = session.remote_addr();
+        // Skip direct ephemeral bulk ports when traversing a port-translating NAT or UDP proxy.
+        if advertised_primary_port != remote_primary.port() {
+            session.mark_stripe_lanes_settled();
+            return;
+        }
+        let count = usize::from(ad[3]).min(EXTRA_STRIPE_LANES);
+        let mut ports = [0u16; EXTRA_STRIPE_LANES];
+        for (i, slot) in ports.iter_mut().enumerate().take(count) {
+            let off = 4 + i * 2;
+            *slot = u16::from_be_bytes([ad[off], ad[off + 1]]);
+        }
+        let mut base_token = [0u8; 16];
+        base_token.copy_from_slice(&ad[4 + EXTRA_STRIPE_LANES * 2..]);
+
+        let expected_fp = session.remote_fingerprint();
+        let remote_ip = remote_primary.ip();
+        let mut dialers = JoinSet::new();
+        for (lane_idx, (ep, port)) in stripe_endpoints
+            .into_iter()
+            .zip(ports)
+            .enumerate()
+            .take(count)
+        {
+            if port == 0 {
+                continue;
+            }
+            let target = SocketAddr::new(remote_ip, port);
+            let sub_token = derive_lane_token(&base_token, lane_idx);
+            let trust = trust.clone();
+            dialers.spawn(async move {
+                let connecting = ep.connect(target, "unbezel.local").ok()?;
+                let conn = timeout(BULK_PAIR_TIMEOUT, connecting).await.ok()?.ok()?;
+                if !extract_peer_fingerprint(&conn)
+                    .is_ok_and(|fp| fp == expected_fp && trust.verify_or_record(fp))
+                {
+                    conn.close(VarInt::from_u32(0), b"stripe bulk fingerprint mismatch");
+                    return None;
+                }
+                if send_bulk_bind_frame(&conn, &sub_token, bind_priority)
+                    .await
+                    .is_err()
+                {
+                    conn.close(VarInt::from_u32(0), b"stripe bulk bind failed");
+                    return None;
+                }
+                Some(conn)
+            });
+        }
+
+        loop {
+            tokio::select! {
+                _ = &mut conn_closed => {
+                    dialers.abort_all();
+                    break;
+                }
+                maybe = dialers.join_next() => {
+                    match maybe {
+                        Some(Ok(Some(conn))) => session.attach_secondary_bulk_lane(conn),
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            }
+        }
+        session.mark_stripe_lanes_settled();
+    });
 }
 
 async fn send_bulk_bind_frame(
@@ -707,23 +1384,53 @@ fn negotiated_alpn(conn: &Connection) -> Option<Vec<u8>> {
     tls_data.protocol
 }
 
+async fn accept_any_lane_uni(lanes: &[Connection]) -> (usize, Result<RecvStream, quinn::ConnectionError>) {
+    match lanes {
+        [c0] => (0, c0.accept_uni().await),
+        [c0, c1] => tokio::select! {
+            r = c0.accept_uni() => (0, r),
+            r = c1.accept_uni() => (1, r),
+        },
+        [c0, c1, c2] => tokio::select! {
+            r = c0.accept_uni() => (0, r),
+            r = c1.accept_uni() => (1, r),
+            r = c2.accept_uni() => (2, r),
+        },
+        [c0, c1, c2, c3, ..] => tokio::select! {
+            r = c0.accept_uni() => (0, r),
+            r = c1.accept_uni() => (1, r),
+            r = c2.accept_uni() => (2, r),
+            r = c3.accept_uni() => (3, r),
+        },
+        [] => std::future::pending().await,
+    }
+}
+
 /// Active authenticated QUIC session with isolated Datagram, High-Priority Control, and Bulk lanes.
 ///
-/// When connected to a dual-connection peer, Lane 3 bulk streams run on a dedicated companion QUIC
-/// connection (`unbezel-bulk/1`) backed by a separate OS UDP socket so multi-megabyte transfers never
-/// contend with interactive pointer datagrams or keystroke control frames.
+/// When connected to a dual-connection peer, Lane 3 bulk streams run on dedicated companion QUIC
+/// connections (`unbezel-bulk/1`) backed by separate OS UDP sockets so multi-megabyte transfers
+/// never contend with interactive pointer datagrams or keystroke control frames.
 #[derive(Debug, Clone)]
 pub struct PeerSession {
     connection: Connection,
-    bulk_connection: Option<Connection>,
+    bulk_lanes: Arc<StdRwLock<Vec<Connection>>>,
+    lanes_notify: Arc<Notify>,
+    lanes_settled: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     remote_device: DeviceInfo,
     remote_fingerprint: PeerFingerprint,
     control_tx: Arc<Mutex<SendStream>>,
     control_rx: Arc<Mutex<RecvStream>>,
     config: QuicConfig,
+    is_outbound: bool,
+    used_zero_rtt: bool,
+    stripe_coordinator: Arc<StripeCoordinator>,
+    pending_bulk_handles: Arc<Mutex<VecDeque<IncomingBulkStream>>>,
 }
 
 impl PeerSession {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         connection: Connection,
         bulk_connection: Option<Connection>,
@@ -732,15 +1439,29 @@ impl PeerSession {
         control_tx: SendStream,
         control_rx: RecvStream,
         config: QuicConfig,
+        is_outbound: bool,
+        used_zero_rtt: bool,
     ) -> Self {
+        let mut lanes = Vec::with_capacity(1 + EXTRA_STRIPE_LANES);
+        let has_bulk = bulk_connection.is_some();
+        if let Some(bc) = bulk_connection {
+            lanes.push(bc);
+        }
         Self {
             connection,
-            bulk_connection,
+            bulk_lanes: Arc::new(StdRwLock::new(lanes)),
+            lanes_notify: Arc::new(Notify::new()),
+            lanes_settled: Arc::new(AtomicBool::new(!has_bulk)),
+            closed: Arc::new(AtomicBool::new(false)),
             remote_device,
             remote_fingerprint,
             control_tx: Arc::new(Mutex::new(control_tx)),
             control_rx: Arc::new(Mutex::new(control_rx)),
             config,
+            is_outbound,
+            used_zero_rtt,
+            stripe_coordinator: Arc::new(StripeCoordinator::default()),
+            pending_bulk_handles: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -760,13 +1481,105 @@ impl PeerSession {
         self.connection.rtt()
     }
 
-    /// Returns `true` when Lane 3 bulk transfers are isolated on a dedicated companion QUIC connection.
-    pub fn has_dedicated_bulk_connection(&self) -> bool {
-        self.bulk_connection.is_some()
+    /// Returns `true` when this session was initiated locally via [`QuicNode::connect`]
+    /// (`false` for inbound sessions accepted via [`QuicNode::accept`]).
+    pub fn is_outbound(&self) -> bool {
+        self.is_outbound
     }
 
-    fn bulk_conn(&self) -> &Connection {
-        self.bulk_connection.as_ref().unwrap_or(&self.connection)
+    /// Returns `true` when this session completed its QUIC handshake using accepted TLS 1.3 0-RTT
+    /// early data.
+    pub fn used_zero_rtt(&self) -> bool {
+        self.used_zero_rtt
+    }
+
+    /// Returns `true` when Lane 3 bulk transfers are isolated on a dedicated companion QUIC connection.
+    pub fn has_dedicated_bulk_connection(&self) -> bool {
+        self.bulk_lanes
+            .read()
+            .is_ok_and(|lanes| !lanes.is_empty())
+    }
+
+    fn primary_bulk_conn(&self) -> Option<Connection> {
+        self.bulk_lanes
+            .read()
+            .ok()
+            .and_then(|lanes| lanes.first().cloned())
+    }
+
+    fn bulk_conn(&self) -> Connection {
+        self.primary_bulk_conn()
+            .unwrap_or_else(|| self.connection.clone())
+    }
+
+    fn bulk_lanes_snapshot(&self) -> Vec<Connection> {
+        self.bulk_lanes
+            .read()
+            .map_or_default(|lanes| lanes.clone())
+    }
+
+    fn attach_secondary_bulk_lane(&self, conn: Connection) {
+        if self.closed.load(Ordering::Acquire) || self.connection.close_reason().is_some() {
+            conn.close(VarInt::from_u32(0), b"session closed");
+            return;
+        }
+        if let Ok(mut lanes) = self.bulk_lanes.write() {
+            if self.closed.load(Ordering::Acquire) || lanes.len() >= MAX_BULK_LANES {
+                conn.close(VarInt::from_u32(0), b"stripe lane unneeded");
+                return;
+            }
+            lanes.push(conn);
+        } else {
+            conn.close(VarInt::from_u32(0), b"stripe lane lock poisoned");
+            return;
+        }
+        self.lanes_notify.notify_waiters();
+    }
+
+    fn mark_stripe_lanes_settled(&self) {
+        self.lanes_settled.store(true, Ordering::Release);
+        self.lanes_notify.notify_waiters();
+    }
+
+    async fn wait_for_stripe_lanes_ready(&self, max_wait: Duration) {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            if self.lanes_settled.load(Ordering::Acquire)
+                || self.closed.load(Ordering::Acquire)
+                || self
+                    .bulk_lanes
+                    .read()
+                    .is_ok_and(|l| l.len() >= MAX_BULK_LANES)
+            {
+                return;
+            }
+            let notified = self.lanes_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lanes_settled.load(Ordering::Acquire)
+                || self
+                    .bulk_lanes
+                    .read()
+                    .is_ok_and(|l| l.len() >= MAX_BULK_LANES)
+            {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, &mut notified).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn prune_dead_secondary_lane(&self, idx: usize) {
+        if idx == 0 {
+            return;
+        }
+        if let Ok(mut lanes) = self.bulk_lanes.write()
+            && idx < lanes.len()
+            && lanes[idx].close_reason().is_some()
+        {
+            lanes.remove(idx);
+        }
     }
 
     fn interactive_bulk_priority(&self) -> i32 {
@@ -776,13 +1589,32 @@ impl PeerSession {
     }
 
     async fn accept_uni_stream(&self) -> Result<RecvStream, TransportError> {
-        if let Some(bulk_conn) = &self.bulk_connection {
-            tokio::select! {
-                res = bulk_conn.accept_uni() => Ok(res?),
-                res = self.connection.accept_uni() => Ok(res?),
+        loop {
+            let notified = self.lanes_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let lanes = self.bulk_lanes_snapshot();
+            if lanes.is_empty() {
+                return Ok(self.connection.accept_uni().await?);
             }
-        } else {
-            Ok(self.connection.accept_uni().await?)
+
+            tokio::select! {
+                (idx, res) = accept_any_lane_uni(&lanes) => {
+                    match res {
+                        Ok(stream) => return Ok(stream),
+                        Err(e) if idx == 0 => return Err(TransportError::Connection(e)),
+                        Err(_) => {
+                            if let Some(reason) = self.connection.close_reason() {
+                                return Err(TransportError::Connection(reason));
+                            }
+                            self.prune_dead_secondary_lane(idx);
+                        }
+                    }
+                }
+                res = self.connection.accept_uni() => return Ok(res?),
+                () = &mut notified => {}
+            }
         }
     }
 
@@ -841,13 +1673,39 @@ impl PeerSession {
         write_clipboard_bulk(&mut send, offer_id, mime_type, bytes).await
     }
 
-    /// Lane 3 (M3): Streams a local file from disk with pipelined BLAKE3 integrity verification.
+    /// Lane 3 (M3/Wave-2): Streams a local file from disk with adaptive LZ4 compression, parallel
+    /// 4-stream striping for files `>= 16 MiB`, and end-to-end uncompressed BLAKE3 verification.
     pub async fn send_shelf_file_bulk(
         &self,
         payload_id: PayloadId,
         relative_path: String,
         source_path: &Path,
     ) -> Result<SentBulkSummary, TransportError> {
+        let total_bytes = tokio::fs::metadata(source_path).await?.len();
+        if total_bytes >= STRIPED_MIN_BYTES {
+            let (framed_v2, shared_file) = probe_file_compressible(source_path, total_bytes).await?;
+            if !framed_v2 && self.has_dedicated_bulk_connection() {
+                self.wait_for_stripe_lanes_ready(STRIPE_LANES_READY_WAIT)
+                    .await;
+            }
+            let mut lanes = self.bulk_lanes_snapshot();
+            if lanes.is_empty() {
+                lanes.push(self.connection.clone());
+            }
+            return write_striped_file_bulk_multi(
+                &lanes,
+                self.config.bulk_stream_priority,
+                BulkPayloadKind::ShelfFile {
+                    payload_id,
+                    relative_path,
+                },
+                source_path,
+                total_bytes,
+                framed_v2,
+                shared_file,
+            )
+            .await;
+        }
         let mut send = self.bulk_conn().open_uni().await?;
         let _ = send.set_priority(self.config.bulk_stream_priority);
         write_shelf_file_bulk(&mut send, payload_id, relative_path, source_path).await
@@ -864,7 +1722,8 @@ impl PeerSession {
         write_screenshot_bulk(&mut send, capture).await
     }
 
-    /// Lane 3 (P1): Streams a file for bidirectional authorized path push or pull with BLAKE3 verification.
+    /// Lane 3 (P1/Wave-2): Streams a file for bidirectional authorized path push or pull with
+    /// adaptive LZ4 compression, 4-stream striping for files `>= 16 MiB`, and BLAKE3 verification.
     pub async fn send_direct_file_bulk(
         &self,
         request_id: u64,
@@ -873,6 +1732,33 @@ impl PeerSession {
         is_pull_reply: bool,
         source_path: &Path,
     ) -> Result<SentBulkSummary, TransportError> {
+        let total_bytes = tokio::fs::metadata(source_path).await?.len();
+        if total_bytes >= STRIPED_MIN_BYTES {
+            let (framed_v2, shared_file) = probe_file_compressible(source_path, total_bytes).await?;
+            if !framed_v2 && self.has_dedicated_bulk_connection() {
+                self.wait_for_stripe_lanes_ready(STRIPE_LANES_READY_WAIT)
+                    .await;
+            }
+            let mut lanes = self.bulk_lanes_snapshot();
+            if lanes.is_empty() {
+                lanes.push(self.connection.clone());
+            }
+            return write_striped_file_bulk_multi(
+                &lanes,
+                self.config.bulk_stream_priority,
+                BulkPayloadKind::DirectFile {
+                    request_id,
+                    target_path,
+                    overwrite,
+                    is_pull_reply,
+                },
+                source_path,
+                total_bytes,
+                framed_v2,
+                shared_file,
+            )
+            .await;
+        }
         let mut send = self.bulk_conn().open_uni().await?;
         let _ = send.set_priority(self.config.bulk_stream_priority);
         write_direct_file_bulk(
@@ -886,30 +1772,104 @@ impl PeerSession {
         .await
     }
 
-    /// Lane 3: Accepts the next incoming unidirectional bulk stream from either the companion bulk
-    /// connection or the primary connection without reading its body, allowing callers to spawn
-    /// concurrent per-stream receivers.
+    /// Lane 3: Accepts the next incoming logical bulk payload handle from any companion bulk lane
+    /// or the primary connection without reading its body, transparently multiplexing parallel
+    /// stripes for `STREAM_TAG_STRIPED_BULK` transfers.
     pub async fn accept_bulk_stream_handle(&self) -> Result<IncomingBulkStream, TransportError> {
-        let recv = self.accept_uni_stream().await?;
-        Ok(IncomingBulkStream::new(recv))
+        if let Some(queued) = self.pending_bulk_handles.lock().await.pop_front() {
+            return Ok(queued);
+        }
+        self.accept_next_logical_bulk().await
     }
 
-    /// Lane 3 (M3): Accepts the next incoming typed clipboard, screenshot, or file bulk stream.
+    async fn accept_next_logical_bulk(&self) -> Result<IncomingBulkStream, TransportError> {
+        loop {
+            let mut recv = match self.accept_uni_stream().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if e.is_connection_closed() {
+                        self.stripe_coordinator.abort_all();
+                    }
+                    return Err(e);
+                }
+            };
+
+            let mut tag = [0u8; 1];
+            match recv.read_exact(&mut tag).await {
+                Ok(()) => {}
+                Err(quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(ce))) => {
+                    self.stripe_coordinator.abort_all();
+                    return Err(TransportError::Connection(ce));
+                }
+                Err(e) => {
+                    return Ok(IncomingBulkStream::from_err(TransportError::ReadExact(e)));
+                }
+            }
+
+            if tag[0] == STREAM_TAG_STRIPED_BULK {
+                let header = match read_striped_header(&mut recv).await {
+                    Ok(h) => h,
+                    Err(e) if e.is_connection_closed() => {
+                        self.stripe_coordinator.abort_all();
+                        return Err(e);
+                    }
+                    Err(e) => return Ok(IncomingBulkStream::from_err(e)),
+                };
+                match self.stripe_coordinator.dispatch(header, recv) {
+                    StripeDispatch::First(stream) => return Ok(stream),
+                    StripeDispatch::Attached => {}
+                    StripeDispatch::Rejected(err) => return Ok(IncomingBulkStream::from_err(err)),
+                }
+            } else {
+                return Ok(IncomingBulkStream::single_with_tag(tag[0], recv));
+            }
+        }
+    }
+
+    /// Lane 3 (M3/Wave-2): Accepts the next incoming typed clipboard, screenshot, or file bulk
+    /// payload (including 4-stream parallel-striped large files).
     pub async fn accept_typed_bulk(
         &self,
         inbox_dir: &Path,
     ) -> Result<ReceivedBulkPayload, TransportError> {
-        let mut recv = self.accept_uni_stream().await?;
-        read_typed_bulk(&mut recv, inbox_dir).await
+        let stream = self.accept_bulk_stream_handle().await?;
+        if !stream.is_striped() {
+            return stream.receive(inbox_dir).await;
+        }
+
+        // Pump incoming companion stripes concurrently for single-shot `accept_typed_bulk` callers,
+        // stashing any unrelated logical streams so subsequent calls receive them in order.
+        let mut recv_fut = std::pin::pin!(stream.receive(inbox_dir));
+        loop {
+            tokio::select! {
+                res = &mut recv_fut => return res,
+                pump = self.accept_next_logical_bulk() => {
+                    match pump {
+                        Ok(other) => {
+                            self.pending_bulk_handles.lock().await.push_back(other);
+                        }
+                        Err(e) if e.is_connection_closed() => {
+                            return recv_fut.await;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
     }
 
-    /// Closes both the primary interactive connection and any companion bulk connection.
+    /// Closes the primary interactive connection and all companion bulk connections cleanly.
     pub fn close(&self, reason: &str) {
+        self.closed.store(true, Ordering::Release);
+        self.stripe_coordinator.abort_all();
         let bytes = reason.as_bytes();
         self.connection.close(VarInt::from_u32(0), bytes);
-        if let Some(bulk) = &self.bulk_connection {
-            bulk.close(VarInt::from_u32(0), bytes);
+        if let Ok(mut lanes) = self.bulk_lanes.write() {
+            for bulk in lanes.drain(..) {
+                bulk.close(VarInt::from_u32(0), bytes);
+            }
         }
+        self.lanes_notify.notify_waiters();
     }
 
     /// Runs a standard M1 responder loop: echoes Datagram `Ping -> Pong`, answers
@@ -1048,6 +2008,9 @@ fn build_server_config(
         .with_single_cert(identity.cert_chain(), identity.private_key())
         .map_err(|e| TransportError::Tls(e.to_string()))?;
     tls.alpn_protocols = vec![UNBEZEL_ALPN.to_vec(), UNBEZEL_BULK_ALPN.to_vec()];
+    tls.max_early_data_size = u32::MAX;
+    tls.send_tls13_tickets = SERVER_SEND_TLS13_TICKETS;
+    tls.session_storage = server_session_storage_for(identity.fingerprint());
 
     let quic_crypto = QuicServerConfig::try_from(tls)
         .map_err(|e| TransportError::Tls(format!("quic server tls error: {e}")))?;
@@ -1071,6 +2034,7 @@ fn build_interactive_client_config(
         .map_err(|e| TransportError::Tls(e.to_string()))?;
     tls.alpn_protocols = vec![UNBEZEL_ALPN.to_vec()];
     tls.resumption = Resumption::in_memory_sessions(TLS_RESUMPTION_SESSIONS);
+    tls.enable_early_data = true;
 
     let quic_crypto = QuicClientConfig::try_from(tls)
         .map_err(|e| TransportError::Tls(format!("quic client tls error: {e}")))?;
@@ -1094,6 +2058,7 @@ fn build_bulk_client_config(
         .map_err(|e| TransportError::Tls(e.to_string()))?;
     tls.alpn_protocols = vec![UNBEZEL_BULK_ALPN.to_vec()];
     tls.resumption = Resumption::in_memory_sessions(TLS_RESUMPTION_SESSIONS);
+    tls.enable_early_data = true;
 
     let quic_crypto = QuicClientConfig::try_from(tls)
         .map_err(|e| TransportError::Tls(format!("quic bulk client tls error: {e}")))?;

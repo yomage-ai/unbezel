@@ -794,3 +794,428 @@ async fn concurrent_shelf_files_same_relative_path_do_not_clobber_temp_files() {
     mac_node.close("done");
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn zero_rtt_warm_reconnect_succeeds_and_rejects_revoked_peer_with_cached_ticket() {
+    let srv_id = NodeIdentity::generate("srv-0rtt").unwrap();
+    let cli_id = NodeIdentity::generate("cli-0rtt").unwrap();
+    let srv_trust = TrustStore::allow_pairing_tofu();
+    let cli_trust = TrustStore::allow_pairing_tofu();
+
+    let srv_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sample_device("srv-0rtt", Platform::Windows),
+        srv_id.clone(),
+        srv_trust.clone(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let srv_addr = srv_node.local_addr().unwrap();
+
+    let cli_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sample_device("cli-0rtt", Platform::MacOs),
+        cli_id.clone(),
+        cli_trust.clone(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+
+    // 1. Cold handshake: 1-RTT, is_outbound distinguishes client vs server.
+    let (cli_s1, srv_s1) = tokio::join!(cli_node.connect(srv_addr), srv_node.accept());
+    let cli_s1 = cli_s1.expect("cold connect succeeds");
+    let srv_s1 = srv_s1.expect("cold accept ok").expect("cold session");
+    assert!(cli_s1.is_outbound());
+    assert!(!srv_s1.is_outbound());
+    assert!(!cli_s1.used_zero_rtt(), "first cold connect cannot use 0-RTT");
+    assert!(cli_s1.has_dedicated_bulk_connection());
+    assert!(srv_s1.has_dedicated_bulk_connection());
+
+    // Wait briefly for post-handshake TLS 1.3 NewSessionTickets to arrive.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    cli_s1.close("warm drop");
+    srv_s1.close("warm drop");
+
+    // 2. Warm reconnect to the same server: must achieve true 0-RTT!
+    let t0 = Instant::now();
+    let (cli_s2, srv_s2) = tokio::join!(cli_node.connect(srv_addr), srv_node.accept());
+    let warm_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let cli_s2 = cli_s2.expect("warm reconnect succeeds");
+    let srv_s2 = srv_s2.expect("warm accept ok").expect("warm session");
+    assert!(
+        cli_s2.used_zero_rtt(),
+        "warm reconnect with cached ticket must achieve used_zero_rtt() == true (took {warm_ms:.2}ms)"
+    );
+    assert!(cli_s2.is_outbound());
+    assert!(!srv_s2.is_outbound());
+    assert!(cli_s2.has_dedicated_bulk_connection());
+    assert!(srv_s2.has_dedicated_bulk_connection());
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    cli_s2.close("rebind drop");
+    srv_s2.close("rebind drop");
+    drop(srv_s1);
+    drop(srv_s2);
+    srv_node.close("rebind");
+    let _ = timeout(Duration::from_millis(500), srv_node.wait_idle()).await;
+    drop(srv_node);
+
+    // 3. Rebind server with SAME NodeIdentity -> warm 0-RTT still succeeds across rebind!
+    let mut srv_node_2 = None;
+    for _ in 0..40 {
+        if let Ok(n) = QuicNode::bind(
+            srv_addr,
+            sample_device("srv-0rtt", Platform::Windows),
+            srv_id.clone(),
+            srv_trust.clone(),
+            QuicConfig::default(),
+        ) {
+            srv_node_2 = Some(n);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let srv_node_2 = srv_node_2.expect("rebind server on same addr");
+    let t1 = Instant::now();
+    let (cli_s3, srv_s3) = tokio::join!(cli_node.connect(srv_addr), srv_node_2.accept());
+    let rebind_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let cli_s3 = cli_s3.expect("rebind 0-RTT reconnect succeeds");
+    let srv_s3 = srv_s3.expect("rebind accept ok").expect("rebind session");
+    assert!(
+        cli_s3.used_zero_rtt(),
+        "rebind with same NodeIdentity must achieve used_zero_rtt() == true (took {rebind_ms:.2}ms)"
+    );
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    cli_s3.close("pre-revoke");
+    srv_s3.close("pre-revoke");
+
+    // 4. Server revokes client while client STILL holds a cached 0-RTT ticket -> MUST be rejected!
+    srv_trust.revoke(cli_id.fingerprint());
+    let srv_accept_revoked = tokio::spawn({
+        let n = srv_node_2.clone();
+        async move { n.accept().await }
+    });
+    let revoked_res = timeout(Duration::from_secs(2), cli_node.connect(srv_addr))
+        .await
+        .expect("revoked connect attempt finishes");
+    assert!(
+        revoked_res.is_err(),
+        "server-revoked peer must be rejected even with a cached 0-RTT ticket"
+    );
+    let _ = timeout(Duration::from_secs(1), srv_accept_revoked).await;
+
+    // 5. Re-trust client, acquire fresh ticket, then CLIENT revokes SERVER -> MUST be rejected!
+    srv_trust.trust(cli_id.fingerprint());
+    let (cli_s4, srv_s4) = tokio::join!(cli_node.connect(srv_addr), srv_node_2.accept());
+    let cli_s4 = cli_s4.expect("re-trusted connect ok");
+    let srv_s4 = srv_s4.expect("re-trusted accept ok").expect("session");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    cli_s4.close("pre-client-revoke");
+    srv_s4.close("pre-client-revoke");
+
+    cli_trust.revoke(srv_id.fingerprint());
+    let srv_accept_2 = tokio::spawn({
+        let n = srv_node_2.clone();
+        async move { n.accept().await }
+    });
+    let client_revoked_res = timeout(Duration::from_secs(2), cli_node.connect(srv_addr))
+        .await
+        .expect("client-revoked attempt finishes");
+    assert!(
+        client_revoked_res.is_err(),
+        "client-revoked server must be rejected post-handshake even with cached 0-RTT ticket"
+    );
+    let _ = timeout(Duration::from_millis(500), srv_accept_2).await;
+
+    srv_node_2.close("done");
+    cli_node.close("done");
+}
+
+#[tokio::test]
+async fn happy_eyeballs_connect_best_skips_blackhole_and_races_candidates() {
+    // Bind a silent UDP blackhole socket that never replies to QUIC Initial packets.
+    let blackhole = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let blackhole_addr = blackhole.local_addr().unwrap();
+
+    let srv_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sample_device("he-srv", Platform::Windows),
+        NodeIdentity::generate("he-srv").unwrap(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let srv_addr = srv_node.local_addr().unwrap();
+
+    let cli_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sample_device("he-cli", Platform::MacOs),
+        NodeIdentity::generate("he-cli").unwrap(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+
+    // Empty slice must fail fast.
+    assert!(cli_node.connect_best(&[]).await.is_err());
+
+    // Blackhole first, live server second -> Happy Eyeballs 25ms stagger must win promptly!
+    let accept_task = tokio::spawn({
+        let n = srv_node.clone();
+        async move { n.accept().await.unwrap().unwrap() }
+    });
+    let started = Instant::now();
+    let cli_session = timeout(
+        Duration::from_secs(2),
+        cli_node.connect_best(&[blackhole_addr, srv_addr, blackhole_addr]),
+    )
+    .await
+    .expect("connect_best did not hang on blackhole")
+    .expect("connect_best connected to live candidate");
+    let elapsed_ms = started.elapsed().as_millis();
+    let srv_session = timeout(Duration::from_secs(2), accept_task)
+        .await
+        .expect("server accept finished")
+        .expect("accept join");
+
+    assert_eq!(cli_session.remote_addr(), srv_addr);
+    assert!(cli_session.is_outbound());
+    assert!(!srv_session.is_outbound());
+    assert!(
+        elapsed_ms < 500,
+        "expected fast Happy Eyeballs failover over blackhole, took {elapsed_ms}ms"
+    );
+
+    cli_session.close("done");
+    srv_session.close("done");
+
+    // Racing two live endpoints: fastest wins and slower runner is cleanly closed/cancelled.
+    let srv_node_2 = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sample_device("he-srv-2", Platform::Windows),
+        NodeIdentity::generate("he-srv-2").unwrap(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let srv_addr_2 = srv_node_2.local_addr().unwrap();
+
+    let a1 = tokio::spawn({
+        let n = srv_node.clone();
+        async move { n.accept().await }
+    });
+    let a2 = tokio::spawn({
+        let n = srv_node_2.clone();
+        async move { n.accept().await }
+    });
+    let raced = timeout(
+        Duration::from_secs(2),
+        cli_node.connect_best(&[srv_addr, srv_addr_2]),
+    )
+    .await
+    .expect("two-live race completes")
+    .expect("two-live race succeeds");
+    assert!(raced.remote_addr() == srv_addr || raced.remote_addr() == srv_addr_2);
+    raced.close("done");
+    let _ = timeout(Duration::from_millis(200), a1).await;
+    let _ = timeout(Duration::from_millis(200), a2).await;
+
+    srv_node_2.close("done");
+    srv_node.close("done");
+    cli_node.close("done");
+    drop(blackhole);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn striped_large_file_and_adaptive_lz4_bulk_verify_blake3() {
+    let dir = unique_test_dir("w2-striped-lz4");
+    let inbox = dir.join("inbox");
+    tokio::fs::create_dir_all(&inbox).await.unwrap();
+
+    // 1. 16 MiB + 137 bytes incompressible (odd size!) triggers 4-stream striping with raw bypass.
+    let odd_len = 16 * 1024 * 1024 + 137;
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut incomp = vec![0u8; odd_len];
+    for chunk in incomp.chunks_mut(8) {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let bytes = state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    let expected_incomp_hash = blake3::hash(&incomp).to_hex().to_string();
+    let incomp_path = dir.join("incomp_16mb_odd.bin");
+    tokio::fs::write(&incomp_path, &incomp).await.unwrap();
+
+    // 2. 16 MiB compressible structured JSONL triggers 4-stream striping + adaptive LZ4 V2.
+    let mut comp = Vec::with_capacity(16 * 1024 * 1024);
+    let mut seq = 0u64;
+    while comp.len() < 16 * 1024 * 1024 {
+        use std::io::Write as _;
+        let mut line = Vec::with_capacity(192);
+        let _ = writeln!(
+            line,
+            "{{\"ts\":\"2026-12-19T09:00:{:02}.{:03}Z\",\"level\":\"INFO\",\"req_id\":{seq},\"event\":\"pointer_sync\",\"status\":\"ok\",\"msg\":\"dispatched frame\"}}",
+            seq % 60,
+            (seq * 13) % 1000
+        );
+        let take = line.len().min(16 * 1024 * 1024 - comp.len());
+        comp.extend_from_slice(&line[..take]);
+        seq += 1;
+    }
+    let expected_comp_hash = blake3::hash(&comp).to_hex().to_string();
+    let comp_path = dir.join("comp_16mb.jsonl");
+    tokio::fs::write(&comp_path, &comp).await.unwrap();
+
+    let win_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sample_device("win-stripe", Platform::Windows),
+        NodeIdentity::generate("win-stripe").unwrap(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let win_addr = win_node.local_addr().unwrap();
+    let mac_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sample_device("mac-stripe", Platform::MacOs),
+        NodeIdentity::generate("mac-stripe").unwrap(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+
+    let (mac_s, win_s) = tokio::join!(mac_node.connect(win_addr), win_node.accept());
+    let mac_s = mac_s.unwrap();
+    let win_s = win_s.unwrap().unwrap();
+
+    // Test A: single-shot `accept_typed_bulk` with 16 MiB + 137 incompressible striped file.
+    let recv_a = tokio::spawn({
+        let s = win_s.clone();
+        let inbox = inbox.clone();
+        async move { s.accept_typed_bulk(&inbox).await }
+    });
+    let sent_a = mac_s
+        .send_shelf_file_bulk(PayloadId(501), "striped/odd.bin".to_owned(), &incomp_path)
+        .await
+        .expect("send odd striped file");
+    assert_eq!(sent_a.blake3_hex, expected_incomp_hash);
+    assert_eq!(sent_a.bytes_transferred, odd_len as u64);
+
+    match timeout(Duration::from_secs(10), recv_a)
+        .await
+        .expect("recv odd striped timeout")
+        .unwrap()
+        .expect("recv odd striped ok")
+    {
+        ReceivedBulkPayload::ShelfFile {
+            payload_id,
+            saved_path,
+            bytes_transferred,
+            blake3_hex,
+            ..
+        } => {
+            assert_eq!(payload_id, PayloadId(501));
+            assert_eq!(bytes_transferred, odd_len as u64);
+            assert_eq!(blake3_hex, expected_incomp_hash);
+            let disk_bytes = tokio::fs::read(&saved_path).await.unwrap();
+            assert_eq!(
+                blake3::hash(&disk_bytes).to_hex().as_str(),
+                expected_incomp_hash
+            );
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // Test B: `accept_bulk_stream_handle` loop with 16 MiB compressible JSONL + traversal fault + compressible clipboard.
+    let recv_b = tokio::spawn({
+        let s = win_s.clone();
+        let inbox = inbox.clone();
+        async move {
+            let mut tasks = Vec::new();
+            for _ in 0..3 {
+                let handle = s.accept_bulk_stream_handle().await.unwrap();
+                let d = inbox.clone();
+                tasks.push(tokio::spawn(async move { handle.receive(&d).await }));
+            }
+            let mut out = Vec::new();
+            for t in tasks {
+                out.push(t.await.unwrap());
+            }
+            out
+        }
+    });
+
+    // Traversal on 16 MiB striped file must fail cleanly without killing session or leaking files!
+    let _ = mac_s
+        .send_shelf_file_bulk(PayloadId(502), "../escape_big.bin".to_owned(), &comp_path)
+        .await;
+    let sent_comp = mac_s
+        .send_shelf_file_bulk(
+            PayloadId(503),
+            "logs/comp_16mb.jsonl".to_owned(),
+            &comp_path,
+        )
+        .await
+        .expect("send compressible striped file");
+    assert_eq!(sent_comp.blake3_hex, expected_comp_hash);
+
+    let big_clip = comp[..128 * 1024].to_vec();
+    let expected_clip_hash = blake3::hash(&big_clip).to_hex().to_string();
+    let sent_clip = mac_s
+        .send_clipboard_bulk(PayloadId(504), "application/json".to_owned(), &big_clip)
+        .await
+        .expect("send compressible clipboard V2");
+    assert_eq!(sent_clip.blake3_hex, expected_clip_hash);
+
+    let results = timeout(Duration::from_secs(10), recv_b)
+        .await
+        .expect("recv_b timeout")
+        .unwrap();
+    let mut saw_err = false;
+    let mut saw_comp = false;
+    let mut saw_clip = false;
+    for res in results {
+        match res {
+            Err(e) => {
+                assert!(!e.is_connection_closed());
+                saw_err = true;
+            }
+            Ok(ReceivedBulkPayload::ShelfFile {
+                payload_id,
+                saved_path,
+                blake3_hex,
+                bytes_transferred,
+                ..
+            }) => {
+                assert_eq!(payload_id, PayloadId(503));
+                assert_eq!(bytes_transferred, 16 * 1024 * 1024);
+                assert_eq!(blake3_hex, expected_comp_hash);
+                let disk = tokio::fs::read(&saved_path).await.unwrap();
+                assert_eq!(blake3::hash(&disk).to_hex().as_str(), expected_comp_hash);
+                saw_comp = true;
+            }
+            Ok(ReceivedBulkPayload::Clipboard {
+                offer_id,
+                bytes,
+                blake3_hex,
+                ..
+            }) => {
+                assert_eq!(offer_id, PayloadId(504));
+                assert_eq!(blake3_hex, expected_clip_hash);
+                assert_eq!(bytes, big_clip);
+                saw_clip = true;
+            }
+            Ok(other) => panic!("unexpected payload: {other:?}"),
+        }
+    }
+    assert!(saw_err && saw_comp && saw_clip);
+    assert!(!dir.join("escape_big.bin").exists());
+
+    win_node.close("done");
+    mac_node.close("done");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

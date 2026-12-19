@@ -3,7 +3,7 @@ use std::{
     fmt,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -413,7 +413,8 @@ impl TrustStore {
 
 #[allow(deprecated)] // `ring` compiles zero-CMake on Win/Mac; upgrade to PQ provider when aws-lc-rs is zero-dep.
 pub(crate) fn ring_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
 }
 
 /// Mutual-TLS verifier validating cryptographic handshake signatures and checking
@@ -425,12 +426,9 @@ pub(crate) struct FingerprintVerifier {
 }
 
 impl FingerprintVerifier {
-    #[allow(deprecated)]
     pub(crate) fn new(trust: TrustStore) -> Self {
-        Self {
-            trust,
-            supported: rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        }
+        let supported = ring_provider().signature_verification_algorithms;
+        Self { trust, supported }
     }
 }
 
