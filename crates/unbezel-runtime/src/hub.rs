@@ -50,6 +50,8 @@ use crate::{
 
 const PENDING_RPC_TTL: Duration = Duration::from_secs(20);
 const PENDING_FILE_TTL: Duration = Duration::from_secs(120);
+/// Time window during which opposite-direction simultaneous connects are treated as glare.
+const GLARE_WINDOW: Duration = Duration::from_secs(3);
 
 /// Serializable snapshot of a connected remote peer and its physical millimeter placement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -773,8 +775,13 @@ impl DeskHubRuntime {
             return;
         }
 
+        let now = Instant::now();
         let now_ms = self.now_ms();
-        self.replace_existing_peer(&peer_id, now_ms, "replaced by newer connection", true);
+        let incoming_is_outbound = session.is_outbound();
+        if self.resolve_existing_peer_on_add(&peer_id, incoming_is_outbound, now, now_ms, &session)
+        {
+            return;
+        }
 
         let placement_res = if let Some((ox, oy)) =
             origin_mm.or_else(|| self.remembered_positions.get(&peer_id).copied())
@@ -826,6 +833,7 @@ impl DeskHubRuntime {
 
         let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
         let remote_addr_str = session.remote_addr().to_string();
+        let used_0rtt = session.used_zero_rtt();
         let snap = HubPeerSnapshot {
             device: remote_device,
             fingerprint: session.remote_fingerprint().short_code(),
@@ -836,13 +844,15 @@ impl DeskHubRuntime {
             connected: true,
         };
 
-        let now = Instant::now();
         self.flight.observe_peer_rtt(peer_id.as_str(), rtt_ms);
         self.flight.record_event(
             now_ms,
             FlightEventKind::PeerConnected,
             Some(peer_id.as_str()),
-            format!("connected via {remote_addr_str} (gen={conn_gen}, rtt={rtt_ms:.2}ms)"),
+            format!(
+                "connected {} via {remote_addr_str} (gen={conn_gen}, rtt={rtt_ms:.2}ms, 0rtt={used_0rtt})",
+                if incoming_is_outbound { "outbound" } else { "inbound" }
+            ),
         );
 
         self.peers.insert(
@@ -850,7 +860,7 @@ impl DeskHubRuntime {
             ConnectedPeer {
                 conn_gen,
                 connected_at: now,
-                is_outbound: false,
+                is_outbound: incoming_is_outbound,
                 session,
                 control,
                 last_warp_seq: None,
@@ -863,6 +873,63 @@ impl DeskHubRuntime {
         let _ = self
             .notify_tx
             .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+    }
+
+    /// Resolves an existing entry for `peer_id` before inserting `incoming`.
+    ///
+    /// Returns `true` if `incoming` lost a deterministic glare tie-break and was closed so the
+    /// caller should keep the existing winning connection untouched.
+    fn resolve_existing_peer_on_add(
+        &mut self,
+        peer_id: &DeviceId,
+        incoming_is_outbound: bool,
+        now: Instant,
+        now_ms: u64,
+        incoming: &PeerSession,
+    ) -> bool {
+        let Some(existing) = self.peers.get(peer_id) else {
+            return false;
+        };
+
+        let within_glare_window = now.saturating_duration_since(existing.connected_at) < GLARE_WINDOW;
+        if within_glare_window && existing.is_outbound != incoming_is_outbound {
+            // Canonical deterministic tie-breaker: the connection initiated by the
+            // lexicographically smaller DeviceId wins on BOTH endpoints.
+            let prefer_outbound = self.local_device.id < *peer_id;
+            let existing_dir = if existing.is_outbound { "outbound" } else { "inbound" };
+            let incoming_dir = if incoming_is_outbound { "outbound" } else { "inbound" };
+            let existing_gen = existing.conn_gen;
+
+            if existing.is_outbound == prefer_outbound {
+                self.flight.record_glare_resolved(
+                    now_ms,
+                    peer_id.as_str(),
+                    format!(
+                        "kept existing {existing_dir} winner (gen={existing_gen}); closed incoming {incoming_dir} glare loser"
+                    ),
+                );
+                incoming.close("glare loser");
+                return true;
+            }
+
+            self.flight.record_glare_resolved(
+                now_ms,
+                peer_id.as_str(),
+                format!(
+                    "replaced existing {existing_dir} glare loser (gen={existing_gen}) with incoming {incoming_dir} winner"
+                ),
+            );
+            // Replace cleanly without firing spurious disconnect or injector.release_all();
+            // any pending Disconnected event from the old connection carries `existing_gen`
+            // and is ignored once the winning connection installs a higher `conn_gen`.
+            self.replace_existing_peer(peer_id, now_ms, "glare loser", false);
+            return false;
+        }
+
+        // Same direction (e.g. real fast-reconnect after drop) or outside glare window:
+        // preserve full replacement semantics including injector.release_all().
+        self.replace_existing_peer(peer_id, now_ms, "replaced by newer connection", true);
+        false
     }
 
     fn replace_existing_peer(
@@ -3630,6 +3697,111 @@ mod tests {
         assert!(diag_b.counters.modifier_healings >= 1);
         assert!(diag_b.counters.datagrams_rx >= 2);
         assert_eq!(diag_b.counters.stale_warps_dropped, 1);
+
+        node_a.close("done");
+        node_b.close("done");
+        let _ = hub_a.shutdown().await;
+        let _ = hub_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn glare_tie_breaker_converges_deterministically_in_both_arrival_orders() {
+        let dev_a = make_device("glare-a", Platform::Windows, 2560, 1440, 27.0);
+        let dev_b = make_device("glare-b", Platform::MacOs, 2560, 1440, 27.0);
+        let node_a = bind_test_node(&dev_a);
+        let node_b = bind_test_node(&dev_b);
+        let addr_a = node_a.local_addr().unwrap();
+        let addr_b = node_b.local_addr().unwrap();
+
+        let (_mock_a, bundle_a) = MockPlatform::create();
+        let (services_a, rx_a) = split_platform_bundle(bundle_a).unwrap();
+        let mut cfg_a = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_a.poll_local_clipboard = false;
+        let hub_a = DeskHubRuntime::spawn(dev_a.clone(), services_a, rx_a, cfg_a).unwrap();
+
+        let (_mock_b, bundle_b) = MockPlatform::create();
+        let (services_b, rx_b) = split_platform_bundle(bundle_b).unwrap();
+        let mut cfg_b = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_b.poll_local_clipboard = false;
+        let hub_b = DeskHubRuntime::spawn(dev_b.clone(), services_b, rx_b, cfg_b).unwrap();
+
+        for inbound_first in [false, true] {
+            let ((a_out, b_in), (b_out, a_in)) = tokio::join!(
+                async { tokio::join!(node_a.connect(addr_b), node_b.accept()) },
+                async { tokio::join!(node_b.connect(addr_a), node_a.accept()) },
+            );
+            let (a_out, b_in) = (a_out.unwrap(), b_in.unwrap().unwrap());
+            let (b_out, a_in) = (b_out.unwrap(), a_in.unwrap().unwrap());
+
+            let (a1, a2, b1, b2) = if inbound_first {
+                (a_in, a_out, b_in, b_out)
+            } else {
+                (a_out, a_in, b_out, b_in)
+            };
+            hub_a
+                .send(HubCommand::AddPeer {
+                    session: a1,
+                    preferred_edge: Some(Edge::Right),
+                    origin_mm: None,
+                })
+                .unwrap();
+            hub_b
+                .send(HubCommand::AddPeer {
+                    session: b1,
+                    preferred_edge: Some(Edge::Left),
+                    origin_mm: None,
+                })
+                .unwrap();
+            hub_a
+                .send(HubCommand::AddPeer {
+                    session: a2,
+                    preferred_edge: Some(Edge::Right),
+                    origin_mm: None,
+                })
+                .unwrap();
+            hub_b
+                .send(HubCommand::AddPeer {
+                    session: b2,
+                    preferred_edge: Some(Edge::Left),
+                    origin_mm: None,
+                })
+                .unwrap();
+
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            // Both hubs must retain exactly one live session and complete bidirectional RPCs.
+            assert_eq!(hub_a.client().list_peers().await.unwrap().len(), 1);
+            assert_eq!(hub_b.client().list_peers().await.unwrap().len(), 1);
+            hub_a.client().remote_state(dev_b.id.clone()).await.unwrap();
+            hub_b.client().remote_state(dev_a.id.clone()).await.unwrap();
+
+            // Canonical winner: "glare-a" < "glare-b" => A holds outbound, B holds inbound.
+            let diag_a = hub_a.client().diagnostics().await.unwrap();
+            let diag_b = hub_b.client().diagnostics().await.unwrap();
+            assert!(diag_a.peer_rtt[0].is_outbound, "glare-a must keep outbound winner");
+            assert!(!diag_b.peer_rtt[0].is_outbound, "glare-b must keep inbound winner");
+            assert!(diag_a.counters.glare_tie_breaks_resolved >= 1);
+
+            // Clean up between rounds.
+            hub_a
+                .send(HubCommand::RemovePeer {
+                    device_id: dev_b.id.clone(),
+                })
+                .unwrap();
+            hub_b
+                .send(HubCommand::RemovePeer {
+                    device_id: dev_a.id.clone(),
+                })
+                .unwrap();
+            for _ in 0..40 {
+                if hub_a.client().list_peers().await.unwrap().is_empty()
+                    && hub_b.client().list_peers().await.unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
 
         node_a.close("done");
         node_b.close("done");

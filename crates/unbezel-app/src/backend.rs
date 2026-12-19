@@ -51,6 +51,7 @@ const RECONNECT_MAX_BACKOFF_MS: u64 = 30_000;
 struct ReconnectTarget {
     device_id: String,
     addr: SocketAddr,
+    candidate_addrs: Vec<SocketAddr>,
     expected_fingerprint: Option<String>,
     remember_trust: bool,
     attempt: u32,
@@ -253,6 +254,8 @@ struct PeerCardDto {
     platform: String,
     fingerprint: String,
     addr: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    addrs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2097,6 +2100,24 @@ async fn spawn_outbound_connect(
         }
     };
 
+    let mut candidate_addrs = vec![addr];
+    let addr_str = addr.to_string();
+    for card in st.discovered.values() {
+        let addr_match = card.addr == addr_str || card.addrs.iter().any(|a| a == &addr_str);
+        let fp_match = effective_expected_fp.as_deref().is_some_and(|fp| {
+            !card.fingerprint.is_empty() && card.fingerprint.eq_ignore_ascii_case(fp)
+        });
+        if addr_match || fp_match {
+            for raw in &card.addrs {
+                if let Ok(parsed) = raw.parse::<SocketAddr>()
+                    && !candidate_addrs.contains(&parsed)
+                {
+                    candidate_addrs.push(parsed);
+                }
+            }
+        }
+    }
+
     let node = match st.ensure_client_node() {
         Ok(n) => n,
         Err(err) => {
@@ -2112,11 +2133,21 @@ async fn spawn_outbound_connect(
     let session_gen = st.session_gen;
 
     st.connecting_count = st.connecting_count.saturating_add(1);
-    st.push_log("info", &format!("正在连接新设备 {addr}..."));
+    if candidate_addrs.len() > 1 {
+        st.push_log(
+            "info",
+            &format!(
+                "正在连接新设备 {addr}（并行竞速 {} 个候选地址）...",
+                candidate_addrs.len()
+            ),
+        );
+    } else {
+        st.push_log("info", &format!("正在连接新设备 {addr}..."));
+    }
     st.push_state();
 
     tokio::spawn(async move {
-        match timeout(Duration::from_secs(6), node.connect(addr)).await {
+        match timeout(Duration::from_secs(6), node.connect_best(&candidate_addrs)).await {
             Ok(Ok(session)) => {
                 let _ = tx.send(InternalEvent::OutboundConnected {
                     session_gen,
@@ -2182,15 +2213,30 @@ fn drive_auto_reconnect(st: &mut BackendState) {
         let Some(target) = st.reconnect_targets.get_mut(&dev_id) else {
             continue;
         };
-        // Pick up any fresher mDNS/UDP discovered address before dialing.
-        if let Some(card) = st.discovered.get(&dev_id)
-            && let Ok(fresh_addr) = card.addr.parse::<SocketAddr>()
-        {
-            target.addr = fresh_addr;
+        // Pick up any fresher mDNS/UDP discovered addresses (Thunderbolt/LAN/Tailscale) before dialing.
+        if let Some(card) = st.discovered.get(&dev_id) {
+            let mut fresh: Vec<SocketAddr> = card
+                .addrs
+                .iter()
+                .filter_map(|raw| raw.parse::<SocketAddr>().ok())
+                .collect();
+            if fresh.is_empty()
+                && let Ok(single) = card.addr.parse::<SocketAddr>()
+            {
+                fresh.push(single);
+            }
+            if let Some(&primary) = fresh.first() {
+                target.addr = primary;
+                target.candidate_addrs = fresh;
+            }
         }
         target.in_flight = true;
         target.attempt = target.attempt.saturating_add(1);
         let addr = target.addr;
+        let mut dial_addrs = target.candidate_addrs.clone();
+        if !dial_addrs.contains(&addr) {
+            dial_addrs.insert(0, addr);
+        }
         let expected_fingerprint = target.expected_fingerprint.clone();
         let remember_trust = target.remember_trust;
         let tx = st.internal_tx.clone();
@@ -2198,7 +2244,7 @@ fn drive_auto_reconnect(st: &mut BackendState) {
         let node_clone = node.clone();
 
         tokio::spawn(async move {
-            match timeout(Duration::from_secs(6), node_clone.connect(addr)).await {
+            match timeout(Duration::from_secs(6), node_clone.connect_best(&dial_addrs)).await {
                 Ok(Ok(session)) => {
                     let _ = tx.send(InternalEvent::OutboundConnected {
                         session_gen,
@@ -2665,11 +2711,22 @@ fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             }
 
             // Register/refresh supervised auto-reconnect target pinned to verified fingerprint.
+            let mut candidate_addrs = vec![remote_addr];
+            if let Some(card) = st.discovered.get(&peer_id) {
+                for raw in &card.addrs {
+                    if let Ok(parsed) = raw.parse::<SocketAddr>()
+                        && !candidate_addrs.contains(&parsed)
+                    {
+                        candidate_addrs.push(parsed);
+                    }
+                }
+            }
             st.reconnect_targets.insert(
                 peer_id.clone(),
                 ReconnectTarget {
                     device_id: peer_id,
                     addr: remote_addr,
+                    candidate_addrs,
                     expected_fingerprint: Some(actual_fp),
                     remember_trust,
                     attempt: 0,
@@ -3258,13 +3315,19 @@ fn handle_discovery_event(st: &mut BackendState, ev: DiscoveryEvent) {
             if device_id == st.local_device.id {
                 return;
             }
-            if let Some(addr) = addrs.iter().find(|a| a.is_ipv4()) {
+            let mut ipv4_addrs: Vec<SocketAddr> = Vec::new();
+            for a in addrs {
+                if a.is_ipv4() && !ipv4_addrs.contains(&a) {
+                    ipv4_addrs.push(a);
+                }
+            }
+            if let Some(&primary) = ipv4_addrs.first() {
                 let id_s = device_id.as_str().to_owned();
                 let is_connected = st
                     .connected_peers
                     .iter()
                     .any(|p| p.device.id.as_str() == id_s.as_str());
-                // Refresh auto-reconnect target address on mDNS/UDP rediscovery (e.g. sleep/wake or DHCP change).
+                // Refresh auto-reconnect candidate addresses on mDNS/UDP rediscovery (e.g. sleep/wake or DHCP change).
                 for entry in st.reconnect_targets.values_mut() {
                     let fp_match = !fingerprint.is_empty()
                         && entry
@@ -3272,13 +3335,16 @@ fn handle_discovery_event(st: &mut BackendState, ev: DiscoveryEvent) {
                             .as_deref()
                             .is_some_and(|fp| fp.eq_ignore_ascii_case(&fingerprint));
                     if entry.device_id == id_s || fp_match {
-                        entry.addr = *addr;
+                        entry.addr = primary;
+                        entry.candidate_addrs.clone_from(&ipv4_addrs);
                         if !is_connected && !entry.in_flight {
                             entry.attempt = 0;
                             entry.next_retry_at = tokio::time::Instant::now();
                         }
                     }
                 }
+                let addr_strings: Vec<String> =
+                    ipv4_addrs.iter().map(ToString::to_string).collect();
                 st.discovered.insert(
                     id_s.clone(),
                     PeerCardDto {
@@ -3286,7 +3352,8 @@ fn handle_discovery_event(st: &mut BackendState, ev: DiscoveryEvent) {
                         name,
                         platform,
                         fingerprint,
-                        addr: addr.to_string(),
+                        addr: primary.to_string(),
+                        addrs: addr_strings,
                     },
                 );
                 st.push_state();

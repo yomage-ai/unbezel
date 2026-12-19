@@ -248,15 +248,25 @@ async fn connect_to_peer(
     args: &[String],
 ) -> Result<PeerSession, String> {
     let target_arg = parse_flag(args, "--target").unwrap_or_else(|| "auto".to_owned());
-    let addr = if target_arg == "auto" {
+    let addrs = if target_arg == "auto" {
         discover_first(id).await?
     } else {
-        target_arg
-            .parse::<SocketAddr>()
-            .map_err(|e| format!("invalid target `{target_arg}`: {e}"))?
+        vec![
+            target_arg
+                .parse::<SocketAddr>()
+                .map_err(|e| format!("invalid target `{target_arg}`: {e}"))?,
+        ]
     };
-    println!("Connecting to peer at {addr}...");
-    timeout(Duration::from_secs(5), node.connect(addr))
+    if addrs.len() > 1 {
+        println!(
+            "Connecting to peer via Happy Eyeballs ({} candidates, primary={})...",
+            addrs.len(),
+            addrs[0]
+        );
+    } else {
+        println!("Connecting to peer at {}...", addrs[0]);
+    }
+    timeout(Duration::from_secs(5), node.connect_best(&addrs))
         .await
         .map_err(|_| "connect timed out after 5s".to_owned())?
         .map_err(|e| e.to_string())
@@ -344,17 +354,23 @@ fn print_notification(note: &RuntimeNotification) {
     }
 }
 
-async fn discover_first(local_id: &str) -> Result<SocketAddr, String> {
+async fn discover_first(local_id: &str) -> Result<Vec<SocketAddr>, String> {
     let service = DiscoveryService::new().map_err(|e| e.to_string())?;
     let mut rx = service
         .browse(DeviceId::new(local_id))
         .map_err(|e| e.to_string())?;
     let found = timeout(Duration::from_secs(5), async {
         while let Some(ev) = rx.recv().await {
-            if let DiscoveryEvent::PeerFound(peer) = ev
-                && let Some(&addr) = peer.addrs.iter().find(|a| a.is_ipv4())
-            {
-                return Some(addr);
+            if let DiscoveryEvent::PeerFound(peer) = ev {
+                let mut ipv4s: Vec<SocketAddr> = Vec::new();
+                for addr in peer.addrs {
+                    if addr.is_ipv4() && !ipv4s.contains(&addr) {
+                        ipv4s.push(addr);
+                    }
+                }
+                if !ipv4s.is_empty() {
+                    return Some(ipv4s);
+                }
             }
         }
         None
