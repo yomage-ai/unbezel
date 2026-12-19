@@ -150,6 +150,29 @@ jobs:
           name: release-android-universal
           path: dist/Unbezel-*-android.apk
 
+  build-ios-testflight:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - name: Build & Upload iOS to TestFlight (Cloud Signing)
+        env:
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          if [[ -z "${APPLE_API_KEY_P8_BASE64:-}" || -z "${APPLE_API_KEY_ID:-}" || -z "${APPLE_API_ISSUER_ID:-}" ]]; then
+            echo "Skipping iOS TestFlight upload: Apple API Key secrets not configured."
+            exit 0
+          fi
+          chmod +x scripts/package-ios-ipa.sh
+          ./scripts/package-ios-ipa.sh --upload-testflight
+
   publish:
     needs: [build-macos, build-windows, build-android]
     runs-on: ubuntu-latest

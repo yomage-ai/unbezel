@@ -11,6 +11,7 @@ EXPORT_METHOD="${UNBEZEL_IOS_EXPORT_METHOD:-debugging}"
 BUILD_SIM=0
 INSTALL_DEVICE=""
 SKIP_RUST=0
+UPLOAD_TESTFLIGHT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -34,12 +35,21 @@ while [[ $# -gt 0 ]]; do
       EXPORT_METHOD="$2"
       shift 2
       ;;
+    --upload-testflight)
+      UPLOAD_TESTFLIGHT=1
+      EXPORT_METHOD="app-store-connect"
+      shift
+      ;;
     *)
-      echo "Usage: $0 [--sim] [--install <UDID>] [--team <TEAM_ID>] [--method debugging|ad-hoc|app-store-connect] [--skip-rust]" >&2
+      echo "Usage: $0 [--sim] [--install <UDID>] [--team <TEAM_ID>] [--method debugging|ad-hoc|app-store-connect] [--upload-testflight] [--skip-rust]" >&2
       exit 1
       ;;
   esac
 done
+
+APP_VERSION="${UNBEZEL_APP_VERSION:-$(awk '/^\[workspace\.package\]/{flag=1;next}/^\[/{flag=0}flag && /^version[[:space:]]*=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)}"
+APP_VERSION="${APP_VERSION:-0.1.0}"
+BUILD_NUM="${UNBEZEL_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}}"
 
 ensure_target() {
   local target="$1"
@@ -51,23 +61,33 @@ ensure_target() {
 
 if [[ "$SKIP_RUST" -eq 0 ]]; then
   ensure_target "aarch64-apple-ios"
-  ensure_target "aarch64-apple-ios-sim"
 
-  echo "[1/4] Cross-compiling libunbezel_ios.a (aarch64-apple-ios)..."
+  echo "[1/4] Cross-compiling libunbezel_ios.a v${APP_VERSION} (aarch64-apple-ios)..."
   IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --release -p unbezel-ios --target aarch64-apple-ios
 
-  echo "[2/4] Cross-compiling libunbezel_ios.a (aarch64-apple-ios-sim)..."
-  IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --release -p unbezel-ios --target aarch64-apple-ios-sim
-
-  echo "[3/4] Assembling ios/Frameworks/UnbezelCore.xcframework..."
   rm -rf ios/Frameworks/UnbezelCore.xcframework
   mkdir -p ios/Frameworks
-  xcodebuild -create-xcframework \
-    -library target/aarch64-apple-ios/release/libunbezel_ios.a \
-    -headers crates/unbezel-ios/include \
-    -library target/aarch64-apple-ios-sim/release/libunbezel_ios.a \
-    -headers crates/unbezel-ios/include \
-    -output ios/Frameworks/UnbezelCore.xcframework
+
+  if [[ "$UPLOAD_TESTFLIGHT" -eq 1 ]]; then
+    echo "[2/4] Skipping simulator slice for TestFlight upload..."
+    echo "[3/4] Assembling device-only ios/Frameworks/UnbezelCore.xcframework..."
+    xcodebuild -create-xcframework \
+      -library target/aarch64-apple-ios/release/libunbezel_ios.a \
+      -headers crates/unbezel-ios/include \
+      -output ios/Frameworks/UnbezelCore.xcframework
+  else
+    ensure_target "aarch64-apple-ios-sim"
+    echo "[2/4] Cross-compiling libunbezel_ios.a (aarch64-apple-ios-sim)..."
+    IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --release -p unbezel-ios --target aarch64-apple-ios-sim
+
+    echo "[3/4] Assembling ios/Frameworks/UnbezelCore.xcframework..."
+    xcodebuild -create-xcframework \
+      -library target/aarch64-apple-ios/release/libunbezel_ios.a \
+      -headers crates/unbezel-ios/include \
+      -library target/aarch64-apple-ios-sim/release/libunbezel_ios.a \
+      -headers crates/unbezel-ios/include \
+      -output ios/Frameworks/UnbezelCore.xcframework
+  fi
 fi
 
 mkdir -p ios/build dist
@@ -85,6 +105,8 @@ if [[ "$BUILD_SIM" -eq 1 ]]; then
     ONLY_ACTIVE_ARCH=NO \
     ENABLE_DEBUG_DYLIB=NO \
     CODE_SIGNING_ALLOWED=NO \
+    MARKETING_VERSION="${APP_VERSION}" \
+    CURRENT_PROJECT_VERSION="${BUILD_NUM}" \
     build
 
   SIM_APP="ios/build/DerivedDataSim/Build/Products/Debug-iphonesimulator/Unbezel.app"
@@ -98,6 +120,42 @@ ARCHIVE_PATH="ios/build/UnbezelIOS.xcarchive"
 EXPORT_DIR="ios/build/export"
 EXPORT_PLIST="ios/build/ExportOptions.generated.plist"
 
+# Optional App Store Connect API Key authentication (enables Xcode Cloud Signing & CI TestFlight upload).
+AUTH_ARGS=()
+TMP_P8=""
+cleanup_tmp_p8() {
+  if [[ -n "$TMP_P8" && -f "$TMP_P8" ]]; then
+    rm -f "$TMP_P8"
+  fi
+}
+trap cleanup_tmp_p8 EXIT
+
+if [[ -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
+  if [[ -n "${APPLE_API_KEY_P8_PATH:-}" && -f "${APPLE_API_KEY_P8_PATH}" ]]; then
+    AUTH_ARGS=(
+      -authenticationKeyPath "${APPLE_API_KEY_P8_PATH}"
+      -authenticationKeyID "${APPLE_API_KEY_ID}"
+      -authenticationKeyIssuerID "${APPLE_API_ISSUER_ID}"
+    )
+  elif [[ -n "${APPLE_API_KEY_P8_BASE64:-}" ]]; then
+    TMP_P8="$(mktemp "${TMPDIR:-/tmp}/unbezel-asc-key-XXXXXX.p8")"
+    printf '%s' "${APPLE_API_KEY_P8_BASE64}" | base64 --decode > "${TMP_P8}"
+    chmod 600 "${TMP_P8}"
+    AUTH_ARGS=(
+      -authenticationKeyPath "${TMP_P8}"
+      -authenticationKeyID "${APPLE_API_KEY_ID}"
+      -authenticationKeyIssuerID "${APPLE_API_ISSUER_ID}"
+    )
+  fi
+fi
+
+DESTINATION_XML=""
+EXTRA_PLIST_XML=""
+if [[ "$UPLOAD_TESTFLIGHT" -eq 1 ]]; then
+  DESTINATION_XML=$'\t<key>destination</key>\n\t<string>upload</string>'
+  EXTRA_PLIST_XML=$'\t<key>manageAppVersionAndBuildNumber</key>\n\t<false/>\n\t<key>uploadSymbols</key>\n\t<true/>'
+fi
+
 cat > "$EXPORT_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -105,6 +163,7 @@ cat > "$EXPORT_PLIST" <<EOF
 <dict>
 	<key>compileBitcode</key>
 	<false/>
+${DESTINATION_XML}
 	<key>method</key>
 	<string>${EXPORT_METHOD}</string>
 	<key>signingStyle</key>
@@ -115,21 +174,36 @@ cat > "$EXPORT_PLIST" <<EOF
 	<string>${TEAM_ID}</string>
 	<key>thinning</key>
 	<string>&lt;none&gt;</string>
+${EXTRA_PLIST_XML}
 </dict>
 </plist>
 EOF
 
 rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR"
 
-echo "[4/4] Archiving & exporting Universal iPhone/iPad .ipa (Team: $TEAM_ID, Method: $EXPORT_METHOD)..."
+echo "[4/4] Archiving iOS v${APP_VERSION} (build ${BUILD_NUM}, Team: ${TEAM_ID}, Method: ${EXPORT_METHOD})..."
+ARCHIVE_SIGN_ARGS=(
+  DEVELOPMENT_TEAM="${TEAM_ID}"
+  PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}"
+  MARKETING_VERSION="${APP_VERSION}"
+  CURRENT_PROJECT_VERSION="${BUILD_NUM}"
+)
+if [[ "$UPLOAD_TESTFLIGHT" -eq 1 && ${#AUTH_ARGS[@]} -gt 0 ]]; then
+  # Archive unsigned when using Cloud Signing; -exportArchive signs with Apple Cloud Distribution cert.
+  ARCHIVE_SIGN_ARGS+=(
+    CODE_SIGN_STYLE=Automatic
+    CODE_SIGNING_ALLOWED=NO
+  )
+fi
+
 xcodebuild \
   -project ios/UnbezelIOS.xcodeproj \
   -scheme UnbezelIOS \
   -configuration Release \
   -destination "generic/platform=iOS" \
   -archivePath "$ARCHIVE_PATH" \
-  DEVELOPMENT_TEAM="$TEAM_ID" \
-  PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+  "${ARCHIVE_SIGN_ARGS[@]}" \
+  "${AUTH_ARGS[@]}" \
   -allowProvisioningUpdates \
   archive
 
@@ -138,7 +212,14 @@ xcodebuild \
   -archivePath "$ARCHIVE_PATH" \
   -exportOptionsPlist "$EXPORT_PLIST" \
   -exportPath "$EXPORT_DIR" \
+  "${AUTH_ARGS[@]}" \
   -allowProvisioningUpdates
+
+if [[ "$UPLOAD_TESTFLIGHT" -eq 1 ]]; then
+  echo ""
+  echo "Successfully uploaded Unbezel iOS v${APP_VERSION} (build ${BUILD_NUM}) to TestFlight!"
+  exit 0
+fi
 
 IPA_SRC="$(find "$EXPORT_DIR" -maxdepth 2 -name '*.ipa' | head -n 1)"
 if [[ -z "$IPA_SRC" || ! -f "$IPA_SRC" ]]; then
