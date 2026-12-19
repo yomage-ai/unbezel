@@ -30,6 +30,7 @@ pub(crate) fn run_ctl_command(args: &[String]) {
         "peers" => rt.block_on(cmd_peers(&args[1..])),
         "status" => rt.block_on(cmd_status(&args[1..])),
         "diagnostics" => rt.block_on(cmd_diagnostics(&args[1..])),
+        "logs" => rt.block_on(cmd_logs(&args[1..])),
         "discovered" => rt.block_on(cmd_discovered(&args[1..])),
         "listen" => rt.block_on(cmd_listen(&args[1..])),
         "connect" => rt.block_on(cmd_connect(&args[1..])),
@@ -71,7 +72,9 @@ fn print_ctl_help() {
         "Usage: unbezel-cli ctl <subcommand>\n\
          \x20 peers                                           List local, connected QUIC peers & SSH hosts (JSON)\n\
          \x20 status                                          Query full desktop app status & permissions (JSON)\n\
-         \x20 diagnostics                                     Inspect in-process flight recorder counters, RTT & event ring (JSON)\n\
+         \x20 diagnostics [--target local|peer|<id>]          Inspect Unbezel flight recorder counters, RTT & input perf telemetry (JSON)\n\
+         \x20 logs [--target local|peer|<id>] [--limit <n>] [--no-diagnostics]\n\
+         \x20                                                 Fetch strictly Unbezel-only diagnostic logs & perf telemetry (JSON)\n\
          \x20 discovered                                      List LAN peers discovered via mDNS + UDP beacon\n\
          \x20 capabilities [--target local|<id>|ssh:<host>]   Inspect granular capabilities & denial reasons\n\
          \x20 policy [--screenshot true|false] [--input ...] [--clipboard ...] [--file-read ...] [--file-write ...]\n\
@@ -114,7 +117,39 @@ async fn cmd_status(args: &[String]) -> Result<(), String> {
 }
 
 async fn cmd_diagnostics(args: &[String]) -> Result<(), String> {
-    let val = call_daemon_as(IpcCommand::Diagnostics, cli_caller(args), None).await?;
+    let target = parse_flag(args, "--target");
+    let cmd = if let Some(t) = target
+        && !t.eq_ignore_ascii_case("local")
+    {
+        IpcCommand::Logs {
+            target: Some(t),
+            limit: Some(0),
+            include_diagnostics: true,
+        }
+    } else {
+        IpcCommand::Diagnostics
+    };
+    let val = call_daemon_as(cmd, cli_caller(args), None).await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_logs(args: &[String]) -> Result<(), String> {
+    let target = parse_flag(args, "--target");
+    let limit = parse_flag(args, "--limit")
+        .map(|s| s.parse::<usize>().map_err(|e| format!("invalid --limit: {e}")))
+        .transpose()?;
+    let include_diagnostics = !args.iter().any(|a| a == "--no-diagnostics");
+    let val = call_daemon_as(
+        IpcCommand::Logs {
+            target,
+            limit,
+            include_diagnostics,
+        },
+        cli_caller(args),
+        None,
+    )
+    .await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
 }

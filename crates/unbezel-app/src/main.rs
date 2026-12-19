@@ -4,9 +4,12 @@
 
 mod backend;
 mod config;
+mod delivery;
+mod desk;
 mod remote_viewer;
 mod stage;
 mod state;
+mod table_drag;
 mod table_drawer;
 mod updater;
 
@@ -14,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::mpsc as std_mpsc;
 
 use cpui::{
-    App, AppControl, Appearance, Bitmap, Color, IconName, Options, Sizing, Style, Theme, Ui, Window,
+    App, AppControl, Appearance, Bitmap, Color, IconName, Options, Sizing, Theme, Ui, Window,
 };
 use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
 use serde_json::Value;
@@ -29,15 +32,14 @@ use crate::backend::{
 };
 use crate::config::{DrawerMode, default_inbox_dir};
 use crate::remote_viewer::{
-    ClickMode, LiveRefreshRate, RemoteViewerState, build_target_options,
-    render_interactive_frame_surface, render_viewer_window, viewer_window, viewer_window_options,
+    LiveRefreshRate, RemoteViewerState, build_target_options, render_viewer_window, viewer_window,
+    viewer_window_options,
 };
-use crate::stage::{StageAction, StageDragState, render_spatial_stage};
+use crate::stage::StageDragState;
 use crate::state::{
     AppSnapshot, CommandResultInfo, DiscoveredPeerInfo, LogEntryInfo, NetDoctorReport,
-    PermissionsSnapshot, ToastPayload, circle_preset_desc, circle_preset_label,
-    command_outcome_label, format_bytes, format_time_hms, mime_types_label, parked_status_label,
-    platform_enum_label, platform_label, relation_label, relation_short_desc,
+    PermissionsSnapshot, ToastPayload, command_outcome_label, format_bytes, format_time_hms,
+    mime_types_label, parked_status_label, platform_enum_label, platform_label, relation_label,
 };
 use crate::table_drawer::{
     CoffeeTableBoardState, TableDrawerState, drawer_edge_to_str, drawer_window,
@@ -76,39 +78,12 @@ cpui::actions! {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DropAction {
-    PublishTable { circle_id: String },
-    BlockedEmptyTable,
-    DirectSend { target: Option<String> },
-}
-
-fn classify_drop_action(
-    active_tab: NavTab,
-    table_circle_choice: &str,
-    file_target_choice: &str,
-) -> DropAction {
-    if active_tab == NavTab::Table {
-        if table_circle_choice.is_empty() {
-            DropAction::BlockedEmptyTable
-        } else {
-            DropAction::PublishTable {
-                circle_id: table_circle_choice.to_owned(),
-            }
-        }
-    } else {
-        DropAction::DirectSend {
-            target: (!file_target_choice.is_empty()).then(|| file_target_choice.to_owned()),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum NavTab {
     Desk,
     Table,
     Share,
-    Agent,
+    Terminal,
     Security,
     Settings,
 }
@@ -118,21 +93,9 @@ enum SettingsTab {
     General,
     Crossing,
     Permissions,
+    Access,
     Updates,
     Diagnostics,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AgentSubTab {
-    Screen,
-    Mcp,
-    Shell,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CircleJoinRole {
-    Personal,
-    Shared,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,11 +145,9 @@ struct UnbezelApp {
     snap: AppSnapshot,
     active_tab: NavTab,
     settings_tab: SettingsTab,
-    agent_sub_tab: AgentSubTab,
-    appearance: Appearance,
-    appearance_hydrated: bool,
-    appearance_dirty: bool,
+    show_table_members: bool,
     selected_peer_id: Option<String>,
+    reveal_security_peer: Option<String>,
     stage_drag: StageDragState,
     visibility_choice: String,
 
@@ -202,14 +163,14 @@ struct UnbezelApp {
     circle_name_input: String,
     circle_preset_choice: CirclePreset,
     circle_dialog_step: CircleDialogStep,
-    pending_circle_invite_role: Option<(String, CircleJoinRole)>,
     table_circle_choice: String,
     table_note_input: String,
+    show_table_note: bool,
     table_text_input: String,
-    file_target_choice: String,
+    delivery: delivery::Delivery,
     clip_target_choice: Option<UiTarget>,
     clip_text_input: String,
-    pending_approve_circles: Option<(String, Vec<String>)>,
+    inbound_review: Option<desk::InboundReview>,
     exec_target_choice: String,
     exec_cmd_input: String,
     exec_cwd_input: String,
@@ -278,11 +239,9 @@ impl UnbezelApp {
             snap: AppSnapshot::default(),
             active_tab: NavTab::Desk,
             settings_tab: SettingsTab::General,
-            agent_sub_tab: AgentSubTab::Screen,
-            appearance: Appearance::System,
-            appearance_hydrated: false,
-            appearance_dirty: false,
+            show_table_members: false,
             selected_peer_id: None,
+            reveal_security_peer: None,
             stage_drag: StageDragState::default(),
             visibility_choice: "discoverable".to_owned(),
             viewer: RemoteViewerState::default(),
@@ -294,14 +253,14 @@ impl UnbezelApp {
             circle_name_input: "我家".to_owned(),
             circle_preset_choice: CirclePreset::Home,
             circle_dialog_step: CircleDialogStep::Create,
-            pending_circle_invite_role: None,
             table_circle_choice: String::new(),
             table_note_input: String::new(),
+            show_table_note: false,
             table_text_input: String::new(),
-            file_target_choice: String::new(),
+            delivery: delivery::Delivery::default(),
             clip_target_choice: None,
             clip_text_input: String::new(),
-            pending_approve_circles: None,
+            inbound_review: None,
             exec_target_choice: String::new(),
             exec_cmd_input: String::new(),
             exec_cwd_input: String::new(),
@@ -406,7 +365,12 @@ impl UnbezelApp {
                 } => {
                     if let Some(bmp) = Bitmap::from_rgba(width, height, rgba) {
                         if self.table_thumbs.len() >= 64 {
-                            self.table_thumbs.clear();
+                            self.table_thumbs.retain(|key, _| {
+                                self.snap
+                                    .shared_table_items
+                                    .iter()
+                                    .any(|it| format!("{}:{}", it.source, it.id) == *key)
+                            });
                         }
                         let slot = self.table_thumbs.entry(key).or_default();
                         if index < slot.len() {
@@ -449,6 +413,7 @@ impl UnbezelApp {
             }
             "permissions" => {
                 if let Ok(perms) = serde_json::from_value::<PermissionsSnapshot>(data) {
+                    self.snap.windows_elevated = perms.windows_elevated.clone();
                     self.snap.permissions = perms;
                 }
             }
@@ -467,7 +432,7 @@ impl UnbezelApp {
             }
             "circle_created" => {
                 if let Some(cid) = data.get("circle_id").and_then(Value::as_str) {
-                    cid.clone_into(&mut self.table_circle_choice);
+                    self.select_table(cid);
                     self.circle_dialog_step = CircleDialogStep::Invite {
                         circle_id: cid.to_owned(),
                     };
@@ -487,7 +452,12 @@ impl UnbezelApp {
                 }
             }
             "clipboard_read" => {
-                if let Some(text) = data.get("text").and_then(Value::as_str) {
+                if let Some(text) = data.get("text").and_then(Value::as_str)
+                    && let Some(target) = data
+                        .get("target")
+                        .and_then(|v| serde_json::from_value::<UiTarget>(v.clone()).ok())
+                    && self.clip_target_choice.as_ref() == Some(&target)
+                {
                     text.clone_into(&mut self.clip_text_input);
                 }
             }
@@ -536,16 +506,10 @@ impl UnbezelApp {
                 .iter()
                 .any(|c| c.circle_id == self.table_circle_choice);
         if !table_circle_valid {
-            self.table_circle_choice = next.circles.first().map_or_default(|c| c.circle_id.clone());
+            self.select_table(next.circles.first().map_or("", |c| c.circle_id.as_str()));
         }
 
-        if !self.appearance_hydrated {
-            self.appearance_hydrated = true;
-            self.appearance = theme_str_to_appearance(&next.theme);
-            self.appearance_dirty = true;
-        }
-
-        // Live-sync permission policy whenever the backend policy changes (e.g. MCP quick switch or CLI)
+        // Keep unsaved choices until the backend policy itself changes.
         if self.policy_synced_snapshot.as_ref() != Some(&next.permission_policy) {
             self.policy_synced_snapshot = Some(next.permission_policy.clone());
             self.policy_draft = next.permission_policy.clone();
@@ -556,39 +520,27 @@ impl UnbezelApp {
             self.logs.clone_from(&next.recent_logs);
         }
 
-        let peer_valid = self.selected_peer_id.as_deref().is_some_and(|id| {
-            next.connected_peers
-                .iter()
-                .any(|p| p.device.id.as_str() == id)
-        });
-        if !peer_valid {
-            self.selected_peer_id = next
-                .connected_peers
-                .first()
-                .map(|p| p.device.id.as_str().to_owned());
+        // A layout selection is deliberate and independent of both focus and file routing.
+        if self.selected_peer_id.as_deref().is_some_and(|id| {
+            next.screen_peers().next().is_none()
+                || (id != next.local_id()
+                    && !next.screen_peers().any(|p| p.device.id.as_str() == id))
+        }) {
+            self.selected_peer_id = None;
         }
-
-        if let Some(ref ft) = next.file_target_device_id {
-            self.file_target_choice.clone_from(ft);
-        } else if let Some(first) = next.connected_peers.first() {
-            self.file_target_choice = first.device.id.as_str().to_owned();
-        } else {
-            self.file_target_choice.clear();
-        }
+        self.stage_drag.retain_connected(&next);
 
         let clip_valid = match &self.clip_target_choice {
             Some(UiTarget::Local) => true,
             Some(UiTarget::Peer(id)) => next
                 .connected_peers
                 .iter()
-                .any(|p| p.device.id.as_str() == id),
+                .any(|p| p.connected && p.device.id.as_str() == id),
             None => false,
         };
-        if !clip_valid {
-            self.clip_target_choice =
-                Some(next.connected_peers.first().map_or(UiTarget::Local, |p| {
-                    UiTarget::Peer(p.device.id.as_str().to_owned())
-                }));
+        if !clip_valid && self.clip_target_choice.is_some() {
+            self.clip_text_input.clear();
+            self.clip_target_choice = None;
         }
 
         let exec_targets = build_exec_target_options(&next);
@@ -596,11 +548,22 @@ impl UnbezelApp {
             .iter()
             .any(|(v, _)| *v == self.exec_target_choice)
         {
-            self.exec_target_choice = exec_targets.first().map_or_default(|(v, _)| v.clone());
+            self.exec_target_choice.clear();
+            self.exec_cmd_input.clear();
+            self.exec_cwd_input.clear();
         }
 
         self.viewer.sync_target_from_snapshot(&next);
         self.drawer.sync_from_snapshot(&next);
+        // Payload counters can be reused after a publisher restarts.
+        for old in &self.snap.shared_table_items {
+            if !next.shared_table_items.iter().any(|it| {
+                it.source == old.source && it.id == old.id && it.created_at_ms == old.created_at_ms
+            }) {
+                self.table_thumbs
+                    .remove(&format!("{}:{}", old.source, old.id));
+            }
+        }
         self.main_table_board.sync_positions(&next);
         let next_edge = next.automatic_drawer_edge();
         if next_edge != self.snap.automatic_drawer_edge() {
@@ -656,7 +619,7 @@ impl UnbezelApp {
             .item(TrayItem::new(MENU_ID_STATUS, &snap.status_text).disabled(true))
             .separator()
             .item(TrayItem::new(MENU_ID_SHOW, "打开主窗口"))
-            .item(TrayItem::new(MENU_ID_TABLE_DRAWER, "打开共享茶几悬浮抽屉"))
+            .item(TrayItem::new(MENU_ID_TABLE_DRAWER, "打开茶几小窗"))
             .item(TrayItem::new(MENU_ID_REMOTE_VIEWER, "打开独立实时画面窗口"))
             .item(TrayItem::new(MENU_ID_TOGGLE_VISIBILITY, vis_label))
             .item(TrayItem::new(MENU_ID_ESCAPE, "紧急收回焦点（双击 Esc）"))
@@ -726,32 +689,21 @@ impl UnbezelApp {
         }
     }
 
-    fn set_appearance(&mut self, appearance: Appearance) {
-        self.appearance = appearance;
-        self.appearance_dirty = true;
-        let theme_str = appearance_to_theme_str(self.appearance).to_owned();
-        self.snap.theme.clone_from(&theme_str);
-        self.send(UiCommand::SetConfig {
-            device_id: None,
-            peer_side: None,
-            allow_agent: None,
-            edge_dwell_ms: None,
-            target_device_id: None,
-            auto_listen: None,
-            minimize_to_tray: None,
-            theme: Some(theme_str),
-        });
-    }
-
-    fn open_remote_viewer(&mut self, target: Option<UiTarget>) {
-        if let Some(t) = target {
-            self.viewer.select_target(t);
-        } else {
-            self.viewer.sync_target_from_snapshot(&self.snap);
-        }
+    fn open_remote_viewer(&mut self, id: &str) {
+        self.viewer.select_target(UiTarget::Peer(id.to_owned()));
         self.open_viewer_requested = true;
         if let Some(cmd) = self.viewer.request_capture(None) {
             self.send(cmd);
+        }
+    }
+
+    fn select_table(&mut self, id: &str) {
+        if self.table_circle_choice != id {
+            self.show_table_note = false;
+            self.table_note_input.clear();
+            self.table_text_input.clear();
+            self.show_table_members = false;
+            id.clone_into(&mut self.table_circle_choice);
         }
     }
 
@@ -783,7 +735,7 @@ impl UnbezelApp {
         } else if ui.action(ToastNav::Share) {
             self.active_tab = NavTab::Share;
         } else if ui.action(ToastNav::Agent) {
-            self.active_tab = NavTab::Agent;
+            self.active_tab = NavTab::Terminal;
         } else if ui.action(ToastNav::Security) {
             self.active_tab = NavTab::Security;
         } else if ui.action(ToastNav::Settings) {
@@ -806,8 +758,8 @@ impl UnbezelApp {
                     "desk" => ("去设备页", ToastNav::Desk),
                     "table" | "share_table" => ("去共享茶几", ToastNav::Table),
                     "share" => ("去查看", ToastNav::Share),
-                    "agent" => ("去远程页", ToastNav::Agent),
-                    "security" => ("去安全页", ToastNav::Security),
+                    "agent" => ("查看终端", ToastNav::Agent),
+                    "security" => ("查看设备权限", ToastNav::Security),
                     "perms" => ("查看权限", ToastNav::Permissions),
                     "settings" => ("去设置", ToastNav::Settings),
                     _ => ("去查看", ToastNav::Desk),
@@ -831,14 +783,6 @@ impl UnbezelApp {
         }
     }
 
-    fn current_drop_action(&self) -> DropAction {
-        classify_drop_action(
-            self.active_tab,
-            &self.table_circle_choice,
-            &self.file_target_choice,
-        )
-    }
-
     fn active_circle_name(&self) -> String {
         self.snap
             .circles
@@ -849,63 +793,10 @@ impl UnbezelApp {
 
     #[allow(clippy::too_many_lines)]
     fn render_main_window(&mut self, ui: &mut Ui<'_>) {
-        if self.appearance_dirty {
-            self.appearance_dirty = false;
-            ui.set_appearance(self.appearance);
-        }
-
         self.handle_toast_navigation(ui);
         self.flush_toasts(ui);
 
-        // Context-aware file drag-and-drop: branch on the active page first so drops on
-        // an empty Shared Coffee Table never silently leak to an individual peer.
-        let dropped: Vec<String> = ui
-            .dropped_files()
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        if !dropped.is_empty() {
-            match self.current_drop_action() {
-                DropAction::PublishTable { circle_id } => {
-                    let note = self.table_note();
-                    let drop_pos = self.main_table_board.pointer_to_drop_norm(ui.pointer());
-                    self.send(UiCommand::PublishTableFiles {
-                        circle_id,
-                        paths: dropped,
-                        note,
-                        drop_pos,
-                    });
-                }
-                DropAction::BlockedEmptyTable => {
-                    ui.toast("尚未加入共享圈")
-                        .description("请先创建或加入一个共享圈，再把文件拖到共享茶几。")
-                        .warning();
-                }
-                DropAction::DirectSend { target } => {
-                    self.send(UiCommand::SendFiles {
-                        target_device_id: target,
-                        edge: None,
-                        paths: dropped,
-                    });
-                }
-            }
-        } else if let Some(text) = ui.dropped_text() {
-            let trimmed = text.trim();
-            if !trimmed.is_empty()
-                && let DropAction::PublishTable { circle_id } = self.current_drop_action()
-            {
-                let note = self.table_note();
-                let drop_pos = self.main_table_board.pointer_to_drop_norm(ui.pointer());
-                self.send(UiCommand::PublishTableText {
-                    circle_id,
-                    text: trimmed.to_owned(),
-                    note,
-                    drop_pos,
-                });
-            }
-        }
-
-        let hovering_files = ui.files_hovering();
+        let hover_message = self.handle_drops(ui);
         let theme = ui.theme();
 
         ui.row()
@@ -921,60 +812,31 @@ impl UnbezelApp {
                     .h_fill()
                     .bg(theme.surface)
                     .children(|ui| {
-                        self.render_topbar(ui);
-
-                        if hovering_files {
-                            let (target_label, is_warn) = match self.current_drop_action() {
-                                DropAction::PublishTable { .. } => (
-                                    format!(
-                                        "松开鼠标即可将文件放到共享茶几「{}」",
-                                        self.active_circle_name()
-                                    ),
-                                    false,
-                                ),
-                                DropAction::BlockedEmptyTable => (
-                                    "当前尚未加入共享圈：请先创建或加入共享圈后再拖放文件到茶几"
-                                        .to_owned(),
-                                    true,
-                                ),
-                                DropAction::DirectSend { target: None } => (
-                                    "请先连接设备后再拖入文件（或切换到「共享茶几」投放）"
-                                        .to_owned(),
-                                    true,
-                                ),
-                                DropAction::DirectSend { target: Some(t) } => {
-                                    (format!("松开鼠标即可发送文件至「{t}」"), false)
-                                }
-                            };
-                            ui.container(Style::row().w_fill().px(20).pt(10))
-                                .children(|ui| {
-                                    if is_warn {
-                                        ui.alert(&target_label).warning();
-                                    } else {
-                                        ui.alert(&target_label).primary();
-                                    }
-                                });
-                        }
-
+                        self.render_topbar(ui, hover_message.as_deref());
                         self.render_global_banners(ui);
 
                         ui.key(self.active_tab, |ui| {
-                            ui.scroll().w_fill().h(Sizing::FILL).children(|ui| {
-                                ui.column()
-                                    .w_fill()
-                                    .px(26)
-                                    .pt(14)
-                                    .pb(24)
-                                    .gap(18)
-                                    .children(|ui| match self.active_tab {
-                                        NavTab::Desk => self.render_tab_desk(ui),
-                                        NavTab::Table => self.render_shared_table_card(ui),
-                                        NavTab::Share => self.render_tab_share(ui),
-                                        NavTab::Agent => self.render_tab_agent(ui),
-                                        NavTab::Security => self.render_tab_security(ui),
-                                        NavTab::Settings => self.render_tab_settings(ui),
-                                    });
-                            });
+                            let mut reveal_stage = false;
+                            let ((), body) = ui
+                                .scroll()
+                                .w_fill()
+                                .h(Sizing::FILL)
+                                .children_with_response(|ui| {
+                                    ui.column().w_fill().px(26).pt(14).pb(24).gap(18).children(
+                                        |ui| match self.active_tab {
+                                            NavTab::Desk => reveal_stage = self.render_tab_desk(ui),
+                                            NavTab::Table => self.render_shared_table_card(ui),
+                                            NavTab::Share => self.render_tab_share(ui),
+                                            NavTab::Terminal => self.render_agent_shell_card(ui),
+                                            NavTab::Security => self.render_tab_security(ui),
+                                            NavTab::Settings => self.render_tab_settings(ui),
+                                        },
+                                    );
+                                });
+                            self.delivery.set_viewport(body.rect());
+                            if reveal_stage {
+                                ui.set_scroll_offset(&body, 0);
+                            }
                         });
                     });
             });
@@ -993,7 +855,7 @@ impl UnbezelApp {
             .bg(theme.background)
             .children(|ui| {
                 ui.row().px(8).pb(12).children(|ui| {
-                    ui.image(wordmark(theme.is_dark())).size(124, 40);
+                    ui.image(wordmark()).size(124, 40);
                 });
                 self.render_navigation(ui);
                 ui.spacer();
@@ -1059,32 +921,29 @@ impl UnbezelApp {
         let items = [
             (
                 NavTab::Desk,
-                "设备与屏幕",
+                "设备",
                 IconName::Monitor,
-                self.snap.connected_peers.len(),
+                self.snap
+                    .connected_peers
+                    .iter()
+                    .filter(|p| p.connected)
+                    .count(),
             ),
             (
                 NavTab::Table,
                 "共享茶几",
                 IconName::Coffee,
-                self.snap.shared_table_items.len(),
+                self.snap.pending_circle_invites.len(),
             ),
             (
                 NavTab::Share,
-                "文件与剪贴板",
-                IconName::Folder,
+                "传输记录",
+                IconName::Inbox,
                 self.snap.parked_shelf.len(),
-            ),
-            (NavTab::Agent, "远程与 AI", IconName::Terminal, 0),
-            (
-                NavTab::Security,
-                "共享圈与安全",
-                IconName::ShieldCheck,
-                self.snap.pending_inbound.len() + self.snap.pending_circle_invites.len(),
             ),
             (
                 NavTab::Settings,
-                "设置与诊断",
+                "设置",
                 IconName::Settings,
                 usize::from(
                     self.snap.permissions.needs_accessibility_prompt
@@ -1094,22 +953,14 @@ impl UnbezelApp {
         ];
         ui.column().w_fill().gap(5).children(|ui| {
             for (tab, label, icon, count) in items {
-                if tab == NavTab::Desk || tab == NavTab::Security {
-                    ui.row()
-                        .px(10)
-                        .pt(if tab == NavTab::Desk { 0 } else { 16 })
-                        .pb(3)
-                        .children(|ui| {
-                            ui.text(if tab == NavTab::Desk {
-                                "工作区"
-                            } else {
-                                "管理"
-                            })
-                            .text_sm()
-                            .muted();
-                        });
+                if tab == NavTab::Share {
+                    ui.separator();
                 }
-                let selected = self.active_tab == tab;
+                let mut current = match self.active_tab {
+                    NavTab::Terminal | NavTab::Security => NavTab::Desk,
+                    tab => tab,
+                };
+                let selected = current == tab;
                 let ink = if selected {
                     brand_ink(&theme)
                 } else {
@@ -1130,13 +981,19 @@ impl UnbezelApp {
                         ..theme
                     },
                     |ui| {
-                        let item = ui.sidebar_item(&mut self.active_tab, tab, label).icon(icon);
-                        if count > 0 {
+                        let item = ui.sidebar_item(&mut current, tab, label).icon(icon);
+                        let item = if count > 0 {
                             item.badge(if tab == NavTab::Settings {
                                 "!".to_owned()
                             } else {
                                 count.to_string()
-                            });
+                            })
+                        } else {
+                            item
+                        };
+                        let response = item.response();
+                        if response.changed() || response.clicked() {
+                            self.active_tab = tab;
                         }
                     },
                 );
@@ -1144,14 +1001,14 @@ impl UnbezelApp {
         });
     }
 
-    fn render_topbar(&mut self, ui: &mut Ui<'_>) {
+    fn render_topbar(&mut self, ui: &mut Ui<'_>, drop_hint: Option<&str>) {
         let title = match self.active_tab {
-            NavTab::Desk => "设备与屏幕",
+            NavTab::Desk => "设备",
             NavTab::Table => "共享茶几",
-            NavTab::Share => "文件与剪贴板",
-            NavTab::Agent => "远程与 AI",
-            NavTab::Security => "共享圈与安全",
-            NavTab::Settings => "设置与诊断",
+            NavTab::Share => "传输记录",
+            NavTab::Terminal => "终端",
+            NavTab::Security => "设备权限",
+            NavTab::Settings => "设置",
         };
         ui.row()
             .w_fill()
@@ -1161,14 +1018,46 @@ impl UnbezelApp {
             .gap(8)
             .items_center()
             .children(|ui| {
+                if let Some(hint) = drop_hint {
+                    ui.row().w_fill().h(36).items_center().children(|ui| {
+                        ui.text(hint)
+                            .w_fill()
+                            .font_semibold()
+                            .truncate()
+                            .tooltip(hint);
+                    });
+                    return;
+                }
+                if matches!(self.active_tab, NavTab::Security | NavTab::Terminal)
+                    && ui.button("返回设备").ghost().small().clicked()
+                {
+                    self.active_tab = NavTab::Desk;
+                }
                 ui.text(title).text_size(23).font_bold();
                 ui.spacer();
                 match self.active_tab {
                     NavTab::Desk => {
+                        if self.remote_focus_active()
+                            && ui
+                                .button("收回键鼠   Esc × 2")
+                                .icon(IconName::Keyboard)
+                                .primary()
+                                .tooltip(format!(
+                                    "键鼠在「{}」，连按两次 Esc 收回",
+                                    self.snap.active_focus
+                                ))
+                                .clicked()
+                        {
+                            self.send(UiCommand::EmergencyEscape);
+                        }
+                        if ui.button("设备权限").ghost().small().clicked() {
+                            self.active_tab = NavTab::Security;
+                            self.reveal_security_peer = None;
+                        }
                         if ui
                             .button("添加设备")
                             .icon(IconName::Plus)
-                            .primary()
+                            .outline()
                             .clicked()
                         {
                             self.open_add_device_dialog = true;
@@ -1184,22 +1073,12 @@ impl UnbezelApp {
                             self.send(UiCommand::OpenInbox);
                         }
                     }
-                    NavTab::Agent if self.agent_sub_tab == AgentSubTab::Screen => {
-                        if ui
-                            .button("独立窗口")
-                            .icon(IconName::WindowRestore)
-                            .outline()
-                            .clicked()
-                        {
-                            self.open_remote_viewer(None);
-                        }
-                    }
-                    NavTab::Table => {
-                        if ui.button("收件箱").icon(IconName::Inbox).ghost().clicked() {
-                            self.send(UiCommand::OpenInbox);
+                    NavTab::Table if !self.snap.circles.is_empty() => {
+                        if ui.button("新建茶几").icon(IconName::Plus).ghost().clicked() {
+                            self.open_create_circle_wizard();
                         }
                         if ui
-                            .button("打开抽屉")
+                            .button("打开小窗")
                             .icon(IconName::WindowRestore)
                             .outline()
                             .clicked()
@@ -1208,17 +1087,13 @@ impl UnbezelApp {
                         }
                     }
                     NavTab::Security => {
-                        if ui
-                            .button("创建共享圈")
-                            .icon(IconName::Plus)
-                            .primary()
-                            .clicked()
-                        {
-                            self.open_create_circle_wizard();
+                        if ui.button("本机远程访问").outline().clicked() {
+                            self.settings_tab = SettingsTab::Access;
+                            self.active_tab = NavTab::Settings;
                         }
                     }
                     NavTab::Settings => self.render_settings_actions(ui),
-                    NavTab::Agent => {}
+                    NavTab::Terminal | NavTab::Table => {}
                 }
             });
     }
@@ -1244,6 +1119,11 @@ impl UnbezelApp {
                 {
                     self.net_doctor_running = true;
                     self.send(UiCommand::RunNetDoctor);
+                }
+            }
+            SettingsTab::Access => {
+                if ui.button("终端与 SSH 主机").outline().clicked() {
+                    self.active_tab = NavTab::Terminal;
                 }
             }
             SettingsTab::General | SettingsTab::Crossing | SettingsTab::Updates => {}
@@ -1326,23 +1206,10 @@ impl UnbezelApp {
 
         // Pending incoming LAN Shared Circle invitation banner
         if let Some(inv) = self.snap.pending_circle_invites.first().cloned() {
-            if self
-                .pending_circle_invite_role
-                .as_ref()
-                .is_none_or(|(id, _)| id != &inv.pending_invite_id)
-            {
-                self.pending_circle_invite_role =
-                    Some((inv.pending_invite_id.clone(), CircleJoinRole::Personal));
-            }
             let owner_text = if inv.inviter_owner.trim().is_empty() {
                 inv.inviter_device_id.clone()
             } else {
                 format!("{}（{}）", inv.inviter_owner, inv.inviter_device_id)
-            };
-            let addr_suffix = if inv.remote_addr.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", inv.remote_addr)
             };
             let mut respond_cmd: Option<UiCommand> = None;
 
@@ -1359,44 +1226,36 @@ impl UnbezelApp {
                             ui.icon(IconName::Users)
                                 .size(18)
                                 .text_color(brand_ink(&theme));
-                            ui.text(format!("收到共享圈邀请：「{}」", inv.circle_name))
+                            ui.text(format!("邀请你加入「{}」", inv.circle_name))
+                                .w_fill()
                                 .text_sm()
                                 .font_bold()
                                 .truncate()
                                 .tooltip(&inv.circle_name);
-                            ui.badge(circle_preset_label(inv.preset)).primary();
+                            if inv.preset == CirclePreset::Guest {
+                                ui.badge("临时 · 24 小时").primary();
+                            }
                         });
-                        ui.text(format!(
-                            "邀请人：{owner_text}{addr_suffix} · 配对码 {}",
-                            inv.inviter_fingerprint
-                        ))
-                        .text_sm()
-                        .mono()
-                        .muted();
-                        if let Some((_, ref mut role)) = self.pending_circle_invite_role {
-                            ui.column().w_fill().gap(4).children(|ui| {
-                                ui.radio(
-                                    role,
-                                    CircleJoinRole::Personal,
-                                    "我的个人设备（推荐，仅共享茶几，不跨屏且剪贴板隔离）",
-                                );
-                                ui.radio(
-                                    role,
-                                    CircleJoinRole::Shared,
-                                    "公共 / 共享设备（允许对方跨屏操控本机，剪贴板隔离）",
-                                );
-                            });
-                        }
-                        let as_shared_device = self
-                            .pending_circle_invite_role
-                            .as_ref()
-                            .is_some_and(|(_, r)| *r == CircleJoinRole::Shared);
+                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                            ui.text(&owner_text)
+                                .text_sm()
+                                .muted()
+                                .w_fill()
+                                .truncate()
+                                .tooltip(format!("{owner_text} · {}", inv.remote_addr));
+                            ui.text(format!("核对配对码  {}", inv.inviter_fingerprint))
+                                .text_sm()
+                                .mono();
+                        });
+                        ui.text("你的设备都能访问这张茶几。加入不会新增键鼠或剪贴板权限。")
+                            .text_sm()
+                            .muted();
                         ui.row().gap(8).children(|ui| {
-                            if ui.button("接受并加入").primary().small().clicked() {
+                            if ui.button("加入茶几").primary().small().clicked() {
                                 respond_cmd = Some(UiCommand::RespondCircleInvite {
                                     pending_invite_id: inv.pending_invite_id.clone(),
                                     accept: true,
-                                    as_shared_device,
+                                    as_shared_device: false,
                                 });
                             }
                             if ui.button("拒绝").danger().small().clicked() {
@@ -1411,150 +1270,11 @@ impl UnbezelApp {
             });
 
             if let Some(cmd) = respond_cmd {
-                self.pending_circle_invite_role = None;
                 self.send(cmd);
             }
-        } else {
-            self.pending_circle_invite_role = None;
         }
 
-        // Pending inbound peer approval banner (highlights suggested_relation + explicit circle binding)
-        if let Some(pending) = self.snap.pending_inbound.first().cloned() {
-            if self
-                .pending_approve_circles
-                .as_ref()
-                .is_none_or(|(id, _)| id != &pending.pending_id)
-            {
-                self.pending_approve_circles = Some((
-                    pending.pending_id.clone(),
-                    pending.suggested_circles.clone(),
-                ));
-            }
-            let local_circles = self.snap.circles.clone();
-            let owner_suffix = if pending.owner_label.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" · 归属: {}", pending.owner_label)
-            };
-            let suggested = pending.suggested_relation;
-            let mut approve_cmd: Option<UiCommand> = None;
-            let mut reject_cmd: Option<UiCommand> = None;
-
-            ui.row()
-                .w_fill()
-                .px(20)
-                .pt(10)
-                .children(|ui| {
-                    ui.column()
-                        .w_fill()
-                        .p(12)
-                        .gap(8)
-                        .rounded(10)
-                        .bg(theme.accent.alpha(0.11))
-                        .border(1, theme.accent.alpha(0.38))
-                        .children(|ui| {
-                            ui.column()
-                                .w_fill()
-                                .gap(10)
-                                .children(|ui| {
-                                    ui.column().gap(4).w_fill().children(|ui| {
-                                        ui.text(format!(
-                                            "新设备请求连接：{}（{} · {}{}）· 配对码 {}",
-                                            pending.device_id,
-                                            platform_enum_label(pending.platform),
-                                            pending.remote_addr,
-                                            owner_suffix,
-                                            pending.fingerprint,
-                                        ))
-                                        .text_sm()
-                                        .font_semibold();
-                                        ui.text(
-                                            "我的设备：跨屏+自动剪贴板  ·  共享设备：仅跨屏，剪贴板隔离  ·  仅共享茶几：只互传，不控屏",
-                                        )
-                                        .text_sm()
-                                        .muted();
-                                    });
-                                    let chosen_circles = self
-                                        .pending_approve_circles
-                                        .as_ref()
-                                        .map_or_else(Vec::new, |(_, c)| c.clone());
-                                    ui.row().gap(6).children(|ui| {
-                                        for (rel, label) in [
-                                            (PeerRelation::Personal, "我的设备"),
-                                            (PeerRelation::SharedDevice, "共享设备"),
-                                            (PeerRelation::CircleMember, "仅共享茶几"),
-                                        ] {
-                                            let is_rec = rel == suggested;
-                                            let btn_text = if is_rec {
-                                                format!("{label}（推荐）")
-                                            } else {
-                                                label.to_owned()
-                                            };
-                                            let clicked = if is_rec {
-                                                ui.button(&btn_text)
-                                                    .primary()
-                                                    .small()
-                                                    .tooltip(relation_short_desc(rel))
-                                                    .clicked()
-                                            } else {
-                                                ui.button(&btn_text)
-                                                    .outline()
-                                                    .small()
-                                                    .tooltip(relation_short_desc(rel))
-                                                    .clicked()
-                                            };
-                                            if clicked {
-                                                approve_cmd =
-                                                    Some(UiCommand::ApprovePendingInbound {
-                                                        pending_id: pending.pending_id.clone(),
-                                                        remember: true,
-                                                        relation: rel,
-                                                        circle_ids: chosen_circles.clone(),
-                                                    });
-                                            }
-                                        }
-                                        if ui.button("拒绝").danger().small().clicked() {
-                                            reject_cmd = Some(UiCommand::RejectPendingInbound {
-                                                pending_id: pending.pending_id.clone(),
-                                            });
-                                        }
-                                    });
-                                });
-
-                            if !local_circles.is_empty()
-                                && let Some((_, ref mut selected)) = self.pending_approve_circles
-                            {
-                                ui.collapsible("为共享设备或茶几成员选择共享圈").default_open(true).children(|ui| {
-                                    ui.scroll().w_fill().h((local_circles.len() as f32 * 32.0).min(100.0)).children(|ui|{
-                                    for c in &local_circles {
-                                        let mut checked =
-                                            selected.iter().any(|x| x == &c.circle_id);
-                                        if ui.checkbox(&mut checked, &c.name).changed() {
-                                            if checked {
-                                                if !selected.contains(&c.circle_id) {
-                                                    selected.push(c.circle_id.clone());
-                                                }
-                                            } else {
-                                                selected.retain(|x| x != &c.circle_id);
-                                            }
-                                        }
-                                    }
-                                    });
-                                });
-                            }
-                        });
-                });
-
-            if let Some(cmd) = approve_cmd {
-                self.pending_approve_circles = None;
-                self.send(cmd);
-            } else if let Some(cmd) = reject_cmd {
-                self.pending_approve_circles = None;
-                self.send(cmd);
-            }
-        } else {
-            self.pending_approve_circles = None;
-        }
+        self.render_inbound_request(ui);
 
         // Shared Device active remote control lease banner
         if self.snap.device_mode == DeviceMode::Shared
@@ -1593,11 +1313,8 @@ impl UnbezelApp {
                 });
         }
 
-        // Remote focus active banner (only visible while cursor is actually on a remote peer)
-        if !self.snap.active_focus.is_empty()
-            && self.snap.active_focus != self.snap.local_id()
-            && !self.snap.connected_peers.is_empty()
-        {
+        // On the desk the fixed header owns the emergency action.
+        if self.active_tab != NavTab::Desk && self.remote_focus_active() {
             ui.row().w_fill().px(20).pt(10).children(|ui| {
                 ui.row()
                     .w_fill()
@@ -1613,14 +1330,12 @@ impl UnbezelApp {
                             "当前键鼠焦点位于远端设备「{}」（{}）",
                             self.snap.active_focus, self.snap.focus_reason
                         ))
+                        .w_fill()
                         .text_sm()
-                        .font_semibold();
-                        if ui
-                            .button("收回焦点（双击 Esc）")
-                            .outline()
-                            .small()
-                            .clicked()
-                        {
+                        .font_semibold()
+                        .truncate()
+                        .tooltip(&self.snap.active_focus);
+                        if ui.button("收回键鼠   Esc × 2").outline().small().clicked() {
                             self.send(UiCommand::EmergencyEscape);
                         }
                     });
@@ -1628,151 +1343,17 @@ impl UnbezelApp {
         }
     }
 
-    fn render_tab_desk(&mut self, ui: &mut Ui<'_>) {
-        let theme = ui.theme();
-        if self.snap.connected_peers.is_empty() {
-            ui.column()
-                .w_fill()
-                .py(38)
-                .gap(10)
-                .rounded(16)
-                .bg(theme.background)
-                .items_center()
-                .children(|ui| {
-                    ui.row().gap(12).items_center().children(|ui| {
-                        for (icon, size) in [
-                            (IconName::Laptop, 54),
-                            (IconName::ArrowLeftRight, 22),
-                            (IconName::Monitor, 54),
-                        ] {
-                            ui.icon(icon).size(size).text_color(brand_ink(&theme));
-                        }
-                    });
-                    ui.text("用一套键鼠，操作多台设备")
-                        .text_size(18)
-                        .font_semibold();
-                    ui.text("在同一局域网的另一台设备上打开 Unbezel，即可自动发现并一键连接。")
-                        .muted();
-                });
-        } else {
-            let stage_action = render_spatial_stage(
-                ui,
-                &self.snap,
-                self.selected_peer_id.as_deref(),
-                &mut self.stage_drag,
-            );
-            if let Some(act) = stage_action {
-                match act {
-                    StageAction::SelectPeer(id) => {
-                        self.selected_peer_id = Some(id);
-                    }
-                    StageAction::FocusDevice(id) => {
-                        self.send(UiCommand::FocusDevice { device_id: id });
-                    }
-                    StageAction::CommitPosition {
-                        device_id,
-                        origin_x_mm,
-                        origin_y_mm,
-                    } => {
-                        self.send(UiCommand::UpdateDevicePosition {
-                            device_id,
-                            origin_x_mm,
-                            origin_y_mm,
-                        });
-                    }
-                }
-            }
-
-            self.render_connected_devices(ui);
+    fn open_device_access(&mut self, id: &str) {
+        self.reveal_security_peer = Some(id.to_owned());
+        let target = UiTarget::Peer(id.to_owned());
+        if self.clip_target_choice.as_ref() != Some(&target) {
+            self.clip_text_input.clear();
+            self.clip_target_choice = Some(target);
         }
-        let nearby: Vec<_> = self
-            .snap
-            .discovered_peers
-            .iter()
-            .filter(|d| {
-                !self
-                    .snap
-                    .connected_peers
-                    .iter()
-                    .any(|c| c.device.id.as_str() == d.id)
-            })
-            .cloned()
-            .collect();
-        if !nearby.is_empty() || self.snap.connected_peers.is_empty() {
-            ui.row().w_fill().items_center().gap(10).children(|ui| {
-                ui.text("附近设备").text_size(16).font_semibold();
-                ui.text(if self.snap.listening {
-                    "自动发现中"
-                } else {
-                    "本机已暂停广播"
-                })
-                .muted()
-                .text_sm();
-            });
-            if nearby.is_empty() {
-                ui.text("暂未发现设备，请确认两台设备连接到同一网络。")
-                    .muted();
-            }
-            for peer in nearby {
-                self.render_discovered_peer_row(ui, &peer);
-            }
-        }
+        self.active_tab = NavTab::Security;
     }
 
-    fn render_connected_devices(&mut self, ui: &mut Ui<'_>) {
-        ui.row().w_fill().items_center().children(|ui| {
-            ui.text("已连接设备").text_size(16).font_semibold();
-            ui.spacer();
-            ui.text("连按两次 Esc 收回键鼠").muted().text_sm();
-        });
-        ui.column().w_fill().gap(8).children(|ui| {
-            if let Some(local) = &self.snap.local_device {
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .gap(12)
-                    .py(5)
-                    .children(|ui| {
-                        device_label(
-                            ui,
-                            local,
-                            "本机",
-                            self.snap.active_focus == self.snap.local_id(),
-                        );
-                    });
-            }
-            for peer in self.snap.connected_peers.clone() {
-                let id = peer.device.id.as_str();
-                let relation = self.snap.peer_relation(id);
-                ui.separator();
-                ui.key(id, |ui| {
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .gap(10)
-                        .py(5)
-                        .children(|ui| {
-                            let detail =
-                                format!("{} · {:.1} ms", relation_label(relation), peer.rtt_ms);
-                            device_label(ui, &peer.device, &detail, self.snap.active_focus == id);
-                            if ui.button("看画面").ghost().small().clicked() {
-                                self.open_remote_viewer(Some(UiTarget::Peer(id.to_owned())));
-                            }
-                            if ui.button("传文件").outline().small().clicked() {
-                                id.clone_into(&mut self.file_target_choice);
-                                self.send(UiCommand::SetFileTarget {
-                                    device_id: id.to_owned(),
-                                });
-                                self.active_tab = NavTab::Share;
-                            }
-                            self.render_device_menu(ui, id, relation);
-                        });
-                });
-            }
-        });
-    }
-
-    fn render_device_menu(&mut self, ui: &mut Ui<'_>, id: &str, relation: PeerRelation) {
+    fn render_device_menu(&mut self, ui: &mut Ui<'_>, id: &str, relation: PeerRelation) -> bool {
         let more = ui
             .button("更多操作")
             .icon(IconName::More)
@@ -1781,69 +1362,52 @@ impl UnbezelApp {
             .small()
             .tooltip("更多操作")
             .response();
-        ui.dropdown_menu(&more).children(|ui| {
-            if ui.menu_item("在画布中选中").clicked() {
-                self.selected_peer_id = Some(id.to_owned());
-            }
-            if relation != PeerRelation::CircleMember && ui.menu_item("切换键鼠焦点").clicked()
-            {
-                self.send(UiCommand::FocusDevice {
-                    device_id: id.to_owned(),
-                });
-            }
-            ui.menu_separator();
-            for (edge, label) in [
-                ("left", "左侧"),
-                ("right", "右侧"),
-                ("top", "上方"),
-                ("bottom", "下方"),
-            ] {
-                if ui.menu_item(format!("移至本机{label}")).clicked() {
-                    self.send(UiCommand::PlacePeerRelative {
-                        device_id: id.to_owned(),
-                        edge: edge.to_owned(),
-                    });
+        ui.dropdown_menu(&more)
+            .children(|ui| {
+                if ui.menu_item("设备权限").clicked() {
+                    self.open_device_access(id);
                 }
-            }
-            if !self.snap.circles.is_empty() {
-                let peer_fp = self.snap.peer_fingerprints.get(id).cloned();
-                let circles_to_invite: Vec<_> = self
-                    .snap
-                    .circles
-                    .iter()
-                    .filter(|c| {
-                        let already_granted_non_personal = relation != PeerRelation::Personal
-                            && peer_fp.as_deref().is_some_and(|fp| {
-                                self.snap
-                                    .peer_profiles
-                                    .get(&fp.to_ascii_uppercase())
-                                    .is_some_and(|p| p.policy.circle_ids.contains(&c.circle_id))
-                            });
-                        !already_granted_non_personal
-                    })
-                    .cloned()
-                    .collect();
-                if !circles_to_invite.is_empty() {
+                if ui.menu_item("打开终端").clicked() {
+                    if !self.exec_running && self.exec_target_choice != id {
+                        self.exec_cmd_input.clear();
+                        self.exec_cwd_input.clear();
+                        id.clone_into(&mut self.exec_target_choice);
+                    }
+                    self.active_tab = NavTab::Terminal;
+                }
+                if self.snap.screen_peers().any(|p| p.device.id.as_str() == id) {
+                    if relation != PeerRelation::CircleMember
+                        && ui.menu_item("切换键鼠焦点").clicked()
+                    {
+                        self.send(UiCommand::FocusDevice {
+                            device_id: id.to_owned(),
+                        });
+                    }
                     ui.menu_separator();
-                    for c in circles_to_invite {
-                        if ui.menu_item(format!("邀请加入「{}」", c.name)).clicked() {
-                            self.send(UiCommand::InvitePeerToCircle {
-                                circle_id: c.circle_id,
+                    for (edge, label) in [
+                        ("left", "左侧"),
+                        ("right", "右侧"),
+                        ("top", "上方"),
+                        ("bottom", "下方"),
+                    ] {
+                        if ui.menu_item(format!("移至本机{label}")).clicked() {
+                            self.send(UiCommand::PlacePeerRelative {
                                 device_id: id.to_owned(),
-                                addr: None,
-                                fingerprint: peer_fp.clone(),
+                                edge: edge.to_owned(),
                             });
                         }
                     }
+                } else if ui.menu_item("看画面").clicked() {
+                    self.open_remote_viewer(id);
                 }
-            }
-            ui.menu_separator();
-            if ui.menu_item("断开连接").danger().clicked() {
-                self.send(UiCommand::DisconnectPeer {
-                    device_id: id.to_owned(),
-                });
-            }
-        });
+                ui.menu_separator();
+                if ui.menu_item("断开连接").danger().clicked() {
+                    self.send(UiCommand::DisconnectPeer {
+                        device_id: id.to_owned(),
+                    });
+                }
+            })
+            .is_some()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1866,14 +1430,19 @@ impl UnbezelApp {
         ui.key(&peer.id, |ui| {
             ui.row()
                 .w_fill()
-                .p(10)
-                .gap(8)
-                .bg(theme.muted)
-                .rounded(8)
+                .p(14)
+                .gap(12)
+                .bg(theme.background)
+                .rounded(12)
                 .items_center()
-                .justify_between()
                 .children(|ui| {
-                    ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                    let icon = match peer.platform.to_ascii_lowercase().as_str() {
+                        "android" | "ios" => IconName::Smartphone,
+                        "macos" => IconName::Laptop,
+                        _ => IconName::Monitor,
+                    };
+                    ui.icon(icon).size(26).text_color(brand_ink(&theme));
+                    ui.column().gap(4).w(Sizing::FILL).children(|ui| {
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
                             discovered_device_label(ui, peer);
                             if version_incompatible {
@@ -1899,89 +1468,14 @@ impl UnbezelApp {
                                 "请先升级本机 Unbezel 后再连接".to_owned()
                             };
                             ui.text(hint).text_sm().text_color(theme.danger).truncate();
-                        } else {
-                            ui.text(if peer.fingerprint.is_empty() {
-                                peer.addr.clone()
-                            } else {
-                                format!("{} · 配对码 {}", peer.addr, peer.fingerprint)
-                            })
-                            .text_sm()
-                            .mono()
-                            .muted()
-                            .truncate();
                         }
                     });
 
                     if version_incompatible {
                         let _ = ui.button("版本不兼容").outline().small().disabled(true);
                     } else {
-                        let circles = self.snap.circles.clone();
                         ui.row().gap(6).items_center().children(|ui| {
-                            if !circles.is_empty() {
-                                let pending_any =
-                                    self.snap.pending_outbound_circle_invites.iter().any(|inv| {
-                                        inv.target_device_id == peer.id
-                                            || (!peer.fingerprint.is_empty()
-                                                && inv
-                                                    .target_fingerprint
-                                                    .eq_ignore_ascii_case(&peer.fingerprint))
-                                    });
-                                if circles.len() == 1 {
-                                    let only = &circles[0];
-                                    let btn_label = if pending_any {
-                                        "等待确认…"
-                                    } else {
-                                        "邀入圈"
-                                    };
-                                    if ui
-                                        .button(btn_label)
-                                        .ghost()
-                                        .small()
-                                        .disabled(pending_any)
-                                        .tooltip(format!(
-                                            "直接邀请「{}」加入共享圈「{}」",
-                                            peer.id, only.name
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.send(UiCommand::InvitePeerToCircle {
-                                            circle_id: only.circle_id.clone(),
-                                            device_id: peer.id.clone(),
-                                            addr: Some(peer.addr.clone()),
-                                            fingerprint: (!peer.fingerprint.is_empty())
-                                                .then(|| peer.fingerprint.clone()),
-                                        });
-                                    }
-                                } else {
-                                    let inv_trigger = ui
-                                        .button(if pending_any {
-                                            "等待确认…"
-                                        } else {
-                                            "邀入圈"
-                                        })
-                                        .ghost()
-                                        .small()
-                                        .tooltip("直接向该设备发送共享圈邀请")
-                                        .response();
-                                    ui.dropdown_menu(&inv_trigger).children(|ui| {
-                                        for c in &circles {
-                                            if ui
-                                                .menu_item(format!("邀请加入「{}」", c.name))
-                                                .clicked()
-                                            {
-                                                self.send(UiCommand::InvitePeerToCircle {
-                                                    circle_id: c.circle_id.clone(),
-                                                    device_id: peer.id.clone(),
-                                                    addr: Some(peer.addr.clone()),
-                                                    fingerprint: (!peer.fingerprint.is_empty())
-                                                        .then(|| peer.fingerprint.clone()),
-                                                });
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                            if ui.button("连接").outline().small().clicked() {
+                            if ui.button("连接").primary().clicked() {
                                 if is_trusted {
                                     self.send(UiCommand::ConnectPeer {
                                         target: peer.addr.clone(),
@@ -2008,77 +1502,6 @@ impl UnbezelApp {
     #[allow(clippy::too_many_lines)]
     fn render_tab_share(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-
-        let peers: Vec<_> = self
-            .snap
-            .connected_peers
-            .iter()
-            .map(|p| {
-                let id = p.device.id.as_str().to_owned();
-                (id.clone(), id)
-            })
-            .collect();
-        ui.row().w_fill().gap(12).items_center().children(|ui| {
-            ui.text("发送至").font_semibold();
-            if peers.is_empty() {
-                ui.text("暂无已连接设备").muted();
-                if ui
-                    .button("添加设备")
-                    .icon(IconName::Plus)
-                    .primary()
-                    .clicked()
-                {
-                    self.open_add_device_dialog = true;
-                }
-            } else if ui
-                .select(&mut self.file_target_choice, &peers)
-                .w(225)
-                .changed()
-            {
-                self.send(UiCommand::SetFileTarget {
-                    device_id: self.file_target_choice.clone(),
-                });
-            }
-        });
-        let connected = peers.iter().any(|(id, _)| id == &self.file_target_choice);
-        ui.column()
-            .w_fill()
-            .py(24)
-            .gap(9)
-            .rounded(16)
-            .bg(theme.background)
-            .items_center()
-            .children(|ui| {
-                ui.icon(IconName::Upload)
-                    .size(34)
-                    .text_color(brand_ink(&theme));
-                ui.text(if connected {
-                    "拖入文件，发送到所选设备"
-                } else {
-                    "连接设备后即可发送文件"
-                })
-                .text_size(16)
-                .font_semibold();
-                ui.text(if connected {
-                    "对方确认接收后开始传输"
-                } else {
-                    "在另一台设备上打开 Unbezel，然后添加设备。"
-                })
-                .muted()
-                .text_sm();
-                if connected
-                    && ui
-                        .button("选择文件")
-                        .icon(IconName::FolderOpen)
-                        .primary()
-                        .clicked()
-                {
-                    self.send(UiCommand::PickAndSendFiles {
-                        target_device_id: Some(self.file_target_choice.clone()),
-                        edge: None,
-                    });
-                }
-            });
         if !self.recent_offers.is_empty() {
             ui.column().w_fill().gap(10).children(|ui| {
                 ui.text("最近发送").text_size(16).font_semibold();
@@ -2103,6 +1526,10 @@ impl UnbezelApp {
             });
         }
         self.render_incoming_files(ui);
+    }
+
+    fn render_clipboard(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
         ui.separator();
         ui.column().w_fill().gap(8).children(|ui| {
             ui.row().w_fill().gap(10).items_center().children(|ui| {
@@ -2122,7 +1549,7 @@ impl UnbezelApp {
                 .text_sm()
                 .truncate();
             } else {
-                ui.text("在「我的设备」间复制和粘贴文本或图片。加入共享圈不会自动共享个人剪贴板。")
+                ui.text("在「我的设备」间复制和粘贴文本或图片。加入茶几不会自动共享个人剪贴板。")
                     .text_sm()
                     .muted();
             }
@@ -2149,21 +1576,32 @@ impl UnbezelApp {
                 });
 
                 ui.text("按设备读写文本").text_sm().muted();
-                let targets = build_target_options(&self.snap);
+                let mut targets = build_target_options(&self.snap);
+                targets.insert(0, (None, "请选择设备".into()));
                 ui.row()
                     .w_fill()
                     .pt(6)
                     .gap(6)
                     .items_center()
                     .children(|ui| {
-                        ui.select(&mut self.clip_target_choice, &targets)
+                        if ui
+                            .select(&mut self.clip_target_choice, &targets)
                             .small()
-                            .w(130);
+                            .w(130)
+                            .changed()
+                        {
+                            self.clip_text_input.clear();
+                        }
                         ui.text_input(&mut self.clip_text_input)
                             .placeholder("输入或读取目标设备的文本剪贴板")
                             .w(Sizing::FILL)
                             .small();
-                        if ui.button("写入").outline().small().clicked()
+                        if ui
+                            .button("写入")
+                            .outline()
+                            .small()
+                            .disabled(self.clip_target_choice.is_none())
+                            .clicked()
                             && let Some(target) = self.clip_target_choice.clone()
                         {
                             self.send(UiCommand::ClipboardWrite {
@@ -2171,7 +1609,12 @@ impl UnbezelApp {
                                 text: self.clip_text_input.clone(),
                             });
                         }
-                        if ui.button("读取").outline().small().clicked()
+                        if ui
+                            .button("读取")
+                            .outline()
+                            .small()
+                            .disabled(self.clip_target_choice.is_none())
+                            .clicked()
                             && let Some(target) = self.clip_target_choice.clone()
                         {
                             self.send(UiCommand::ClipboardRead { target });
@@ -2369,11 +1812,10 @@ impl UnbezelApp {
         (!note.is_empty()).then(|| note.to_owned())
     }
 
-    fn clear_table_positions(&mut self) {
+    fn clear_table_positions(&mut self, circle_id: String) {
         self.main_table_board.clear_optimistic_positions();
         self.drawer.board.clear_optimistic_positions();
-        self.snap.table_item_positions.clear();
-        self.send(UiCommand::ClearTableItemPositions);
+        self.send(UiCommand::ClearTableItemPositions { circle_id });
     }
 
     fn render_table_toolbar(&mut self, ui: &mut Ui<'_>) {
@@ -2381,44 +1823,80 @@ impl UnbezelApp {
             .snap
             .circles
             .iter()
-            .map(|c| {
-                (
-                    c.circle_id.clone(),
-                    format!("{}（{}）", c.name, circle_preset_label(c.preset)),
-                )
-            })
+            .map(|c| (c.circle_id.clone(), c.name.clone()))
             .collect();
         ui.row().w_fill().items_center().gap(8).children(|ui| {
-            ui.select(&mut self.table_circle_choice, &opts).w(168);
+            if opts.len() == 1 {
+                ui.text(&opts[0].1)
+                    .w(164)
+                    .font_semibold()
+                    .truncate()
+                    .tooltip(&opts[0].1);
+            } else {
+                let mut selected = self.table_circle_choice.clone();
+                if ui.select(&mut selected, &opts).w(164).changed() {
+                    self.select_table(&selected);
+                }
+            }
             if ui
-                .button("邀请成员")
+                .button(if self.show_table_members {
+                    "收起成员"
+                } else {
+                    "成员"
+                })
+                .icon(IconName::Users)
+                .ghost()
+                .small()
+                .clicked()
+            {
+                self.show_table_members = !self.show_table_members;
+            }
+            if ui
+                .button("邀请")
                 .icon(IconName::UserPlus)
                 .ghost()
+                .small()
                 .clicked()
             {
                 self.open_invite_circle_modal(self.table_circle_choice.clone());
             }
             ui.spacer();
-            if !self.snap.table_item_positions.is_empty()
-                && ui
-                    .button("整理")
-                    .icon(IconName::Layers)
-                    .ghost()
-                    .tooltip("重置所有共享圈的卡片位置，按网格排列")
-                    .clicked()
-            {
-                self.clear_table_positions();
-            }
-            let folder = ui
-                .button("文件夹")
-                .icon(IconName::FolderPlus)
-                .outline()
-                .clicked();
             let files = ui
                 .button("放文件")
                 .icon(IconName::Upload)
                 .primary()
                 .clicked();
+            let mut folder = false;
+            let more = ui
+                .button("更多操作")
+                .icon(IconName::More)
+                .icon_only()
+                .ghost()
+                .tooltip("更多操作")
+                .response();
+            ui.dropdown_menu(&more).children(|ui| {
+                folder = ui.menu_item("放文件夹").clicked();
+                if ui
+                    .menu_item(if self.show_table_note {
+                        "移除备注"
+                    } else {
+                        "添加备注"
+                    })
+                    .clicked()
+                {
+                    self.show_table_note = !self.show_table_note;
+                    self.table_note_input.clear();
+                }
+                if self
+                    .snap
+                    .shared_table_items
+                    .iter()
+                    .any(|it| it.circle_id == self.table_circle_choice)
+                    && ui.menu_item("整理布局（所有成员可见）").clicked()
+                {
+                    self.clear_table_positions(self.table_circle_choice.clone());
+                }
+            });
             if files || folder {
                 self.send(UiCommand::PickTableFiles {
                     circle_id: self.table_circle_choice.clone(),
@@ -2426,6 +1904,137 @@ impl UnbezelApp {
                     pick_folder: folder,
                 });
             }
+        });
+    }
+
+    fn render_table_members(&self, ui: &mut Ui<'_>) -> f32 {
+        let Some(circle) = self
+            .snap
+            .circles
+            .iter()
+            .find(|c| c.circle_id == self.table_circle_choice)
+        else {
+            return 0.;
+        };
+        let profiles: Vec<_> = self
+            .snap
+            .peer_profiles
+            .values()
+            .filter(|p| p.policy.shares_circle(&circle.circle_id))
+            .collect();
+        let separate: Vec<_> = profiles
+            .iter()
+            .filter(|p| {
+                p.relation != PeerRelation::Personal
+                    && !circle
+                        .member_spaces
+                        .iter()
+                        .any(|m| m.space_fp.eq_ignore_ascii_case(&p.space_fp))
+            })
+            .collect();
+        let mut audience = vec!["我的设备".to_owned()];
+        for member in &circle.member_spaces {
+            audience.push(member_name(member, &profiles).to_owned());
+        }
+        audience.extend(separate.iter().map(|p| p.device_id.clone()));
+        let summary = format!("可见范围  ·  {}", audience.join("、"));
+        ui.row().w_fill().items_center().gap(10).children(|ui| {
+            ui.text(&summary)
+                .w_fill()
+                .muted()
+                .text_sm()
+                .truncate()
+                .tooltip(&summary);
+            if let Some(expires) = circle.expires_at_ms {
+                ui.text(format!("{} 自动关闭", format_time_hms(expires)))
+                    .text_sm()
+                    .muted();
+            }
+        });
+        if !self.show_table_members {
+            return 0.;
+        }
+        let background = ui.theme().background;
+        let ((), panel) = ui
+            .column()
+            .w_fill()
+            .gap(6)
+            .p(12)
+            .rounded(10)
+            .bg(background)
+            .children_with_response(|ui| {
+                ui.key(&circle.circle_id, |ui| {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text("我的设备").font_semibold();
+                        ui.spacer();
+                        if confirm_removal(
+                            ui,
+                            "退出",
+                            &circle.circle_id,
+                            &circle.name,
+                            "退出后，你的所有个人设备都将失去这张茶几的访问权限。",
+                        ) {
+                            self.send(UiCommand::LeaveCircle {
+                                circle_id: circle.circle_id.clone(),
+                            });
+                        }
+                    });
+                    for member in &circle.member_spaces {
+                        self.render_table_member(ui, circle, member, &profiles);
+                    }
+                    for p in separate {
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text(&p.device_id)
+                                .w_fill()
+                                .truncate()
+                                .tooltip(&p.device_id);
+                            ui.text("单独授权 · 在设备权限中管理").text_sm().muted();
+                        });
+                    }
+                });
+            });
+        panel.rect().h + 14.
+    }
+
+    fn render_table_member(
+        &self,
+        ui: &mut Ui<'_>,
+        circle: &state::CircleInfo,
+        member: &unbezel_proto::AuthorizedSpace,
+        profiles: &[&state::PeerProfileInfo],
+    ) {
+        let name = member_name(member, profiles);
+        let devices: Vec<_> = profiles
+            .iter()
+            .filter(|p| p.space_fp.eq_ignore_ascii_case(&member.space_fp))
+            .map(|p| p.device_id.as_str())
+            .collect();
+        ui.key(&member.space_pubkey_b64, |ui| {
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.text(name)
+                    .w_fill()
+                    .font_semibold()
+                    .truncate()
+                    .tooltip(format!("{name} · {}", member.space_fp));
+                if !devices.is_empty() {
+                    ui.text(format!("{} 台设备", devices.len()))
+                        .text_sm()
+                        .muted()
+                        .tooltip(devices.join("、"));
+                }
+                if confirm_removal(
+                    ui,
+                    "移出",
+                    &format!("{}:{}", circle.circle_id, member.space_fp),
+                    name,
+                    &format!("该成员的所有个人设备将失去「{}」的访问权限。", circle.name),
+                ) {
+                    self.send(UiCommand::RemoveCircleMemberSpace {
+                        circle_id: circle.circle_id.clone(),
+                        space_pubkey_b64: member.space_pubkey_b64.clone(),
+                    });
+                }
+            });
         });
     }
 
@@ -2437,10 +2046,12 @@ impl UnbezelApp {
                 .w(Sizing::FILL)
                 .response()
                 .submitted();
-            ui.text_input(&mut self.table_note_input)
-                .placeholder("附加备注（可选）")
-                .tooltip("备注会随文件、文件夹或便签一起分享")
-                .w(158);
+            if self.show_table_note {
+                ui.text_input(&mut self.table_note_input)
+                    .placeholder("附加备注")
+                    .tooltip("备注会随文件、文件夹或便签一起分享")
+                    .w(158);
+            }
             let empty = self.table_text_input.trim().is_empty();
             let clicked = ui
                 .button("放便签")
@@ -2471,14 +2082,12 @@ impl UnbezelApp {
                     .items_center()
                     .children(|ui| {
                         ui.icon(IconName::Users).size(38).text_color(theme.accent);
-                        ui.text("先创建共享圈，或等待局域网邀请")
-                            .text_size(16)
-                            .font_bold();
-                        ui.text("和家人或同事共享文件、照片和便签，各自剪贴板保持独立。创建后可直接选择局域网设备发送邀请。")
+                        ui.text("和家人或同事共享文件").text_size(16).font_bold();
+                        ui.text("放在这里，成员就能自己来拿。你也可以等别人邀请你加入。")
                             .muted();
                         ui.row().gap(8).pt(6).children(|ui| {
                             if ui
-                                .button("创建共享圈")
+                                .button("新建茶几")
                                 .icon(IconName::Plus)
                                 .primary()
                                 .clicked()
@@ -2491,6 +2100,7 @@ impl UnbezelApp {
             }
 
             self.render_table_toolbar(ui);
+            let member_height = self.render_table_members(ui);
             let active_cid = &self.table_circle_choice;
             self.drawer.mark_read(active_cid);
             let count = self
@@ -2501,7 +2111,7 @@ impl UnbezelApp {
                 .count();
             let mut board_cmds = Vec::new();
             let mut board_feedback = None;
-            let height = (ui.window_size().1 - 252.0).clamp(260.0, 760.0);
+            let height = (ui.window_size().1 - 252.0 - member_height).clamp(192.0, 760.0);
             let _ = render_coffee_table_canvas(
                 ui,
                 &self.snap,
@@ -2511,6 +2121,7 @@ impl UnbezelApp {
                 None,
                 &self.table_thumbs,
                 &mut self.main_table_board,
+                &self.backend_tx,
                 &mut board_cmds,
                 &mut board_feedback,
             );
@@ -2518,26 +2129,18 @@ impl UnbezelApp {
                 self.send(cmd);
             }
             if let Some(msg) = board_feedback {
-                ui.toast(&msg).success();
+                ui.toast(&msg).primary();
             }
-            if count > 0 || !self.snap.shelf_files.is_empty() {
+            if count > 0 {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     ui.text(format!("{count} 项")).text_sm().font_semibold();
-                    ui.text("拖入文件即可分享，拖动卡片可调整位置")
-                        .text_sm()
-                        .muted();
-                    ui.spacer();
-                    if let Some(latest) = self.snap.shelf_files.first()
-                        && ui
-                            .button("显示最近下载")
-                            .icon(IconName::FolderOpen)
-                            .ghost()
-                            .small()
-                            .tooltip(&latest.relative_path)
-                            .clicked()
-                    {
-                        self.send(UiCommand::RevealFile { id: latest.id });
-                    }
+                    ui.text(if cfg!(target_os = "macos") {
+                        "拖入分享，拖出保存，在茶几内拖动可调整位置"
+                    } else {
+                        "拖入文件即可分享，拖动卡片可调整位置"
+                    })
+                    .text_sm()
+                    .muted();
                 });
             }
             self.render_table_composer(ui);
@@ -2560,7 +2163,7 @@ impl UnbezelApp {
             .children(|ui| {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     ui.icon(IconName::Coffee).size(18).text_color(theme.accent);
-                    ui.text("共享茶几悬浮抽屉").font_semibold();
+                    ui.text("茶几小窗").font_semibold();
                     ui.spacer();
                     ui.text(if cfg!(target_os = "macos") {
                         "⌥ ⇧ T"
@@ -2571,7 +2174,7 @@ impl UnbezelApp {
                     .muted();
                 });
                 ui.segmented(&mut mode)
-                    .aria_label("抽屉显示方式")
+                    .aria_label("小窗显示方式")
                     .children(|group| {
                         group.item(DrawerMode::Smart, "智能隐藏");
                         group.item(DrawerMode::Minimal, "极简常驻");
@@ -2590,7 +2193,7 @@ impl UnbezelApp {
                     ui.row().w_fill().items_center().gap(12).children(|ui| {
                         ui.text("停靠位置").text_sm().muted();
                         ui.segmented(&mut edge)
-                            .aria_label("抽屉停靠位置")
+                            .aria_label("小窗停靠位置")
                             .children(|group| {
                                 group.item(Edge::Left, "左侧");
                                 group.item(Edge::Top, "顶部");
@@ -2598,7 +2201,7 @@ impl UnbezelApp {
                             });
                     });
                     if self.snap.circles.is_empty() {
-                        ui.text("加入共享圈后显示悬浮入口。").text_sm().muted();
+                        ui.text("加入茶几后显示悬浮入口。").text_sm().muted();
                     } else {
                         ui.text("拖文件时，按住 Shift 或快速来回晃动鼠标，可在指针处打开茶几。")
                             .text_sm()
@@ -2614,132 +2217,6 @@ impl UnbezelApp {
             self.open_drawer_requested = self.snap.automatic_drawer_edge().is_some();
             self.close_drawer_requested = !self.open_drawer_requested;
             self.send(UiCommand::SetTableDrawer { edge, mode });
-        }
-    }
-
-    fn render_tab_agent(&mut self, ui: &mut Ui<'_>) {
-        ui.segmented(&mut self.agent_sub_tab)
-            .aria_label("远程工具")
-            .children(|group| {
-                group
-                    .item(AgentSubTab::Screen, "远程画面")
-                    .icon(IconName::Monitor);
-                group
-                    .item(AgentSubTab::Shell, "远程终端")
-                    .icon(IconName::Terminal);
-                group.item(AgentSubTab::Mcp, "AI 接入").icon(IconName::Code);
-            });
-        match self.agent_sub_tab {
-            AgentSubTab::Screen => self.render_remote_screen(ui),
-            AgentSubTab::Shell => self.render_agent_shell_card(ui),
-            AgentSubTab::Mcp => self.render_agent_mcp_card(ui),
-        }
-    }
-
-    fn render_remote_screen(&mut self, ui: &mut Ui<'_>) {
-        let theme = ui.theme();
-        let targets = build_target_options(&self.snap);
-        let mut viewer_cmds = Vec::new();
-        if let Some(cmd) = self.viewer.poll_scheduled_capture(ui) {
-            viewer_cmds.push(cmd);
-        }
-
-        ui.column().w_fill().gap(12).children(|ui| {
-            ui.row()
-                .w_fill()
-                .items_center()
-                .justify_between()
-                .gap(8)
-                .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.text("目标设备").font_semibold();
-                        if ui
-                            .select(&mut self.viewer.target, &targets)
-                            .small()
-                            .w(194)
-                            .changed()
-                        {
-                            self.viewer.clear_frame_state();
-                        }
-                        ui.segmented(&mut self.viewer.click_mode)
-                            .small()
-                            .children(|s| {
-                                s.item(ClickMode::Left, "左键");
-                                s.item(ClickMode::Double, "双击");
-                                s.item(ClickMode::Right, "右键");
-                            });
-                    });
-
-                    if self.viewer.last_frame.is_some()
-                        && ui
-                            .button(if self.viewer.in_flight {
-                                "获取中…"
-                            } else {
-                                "刷新画面"
-                            })
-                            .outline()
-                            .small()
-                            .disabled(self.viewer.in_flight || self.viewer.target.is_none())
-                            .clicked()
-                        && let Some(cmd) = self.viewer.request_capture(None)
-                    {
-                        viewer_cmds.push(cmd);
-                    }
-                });
-
-            ui.container(
-                Style::column()
-                    .w_fill()
-                    .p(12)
-                    .bg(if self.viewer.last_frame.is_some() {
-                        Color::hex(0x0D111A)
-                    } else {
-                        theme.background
-                    })
-                    .rounded(10)
-                    .items_center()
-                    .justify_center(),
-            )
-            .children(|ui| {
-                let max_width = (ui.available_width() - 24.0).clamp(120.0, 960.0);
-                let max_height = (ui.window_size().1 - 310.0).clamp(200.0, 600.0);
-                render_interactive_frame_surface(
-                    ui,
-                    &self.snap,
-                    &mut self.viewer,
-                    max_width,
-                    max_height,
-                    false,
-                    &mut viewer_cmds,
-                );
-            });
-
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                let resp = ui
-                    .text_input(&mut self.viewer.type_input)
-                    .placeholder("输入文本发送到目标设备（支持中文输入，按 Enter 立即发送）")
-                    .w(Sizing::FILL)
-                    .small()
-                    .response();
-                let clicked = ui
-                    .button("发送文本")
-                    .outline()
-                    .small()
-                    .disabled(self.viewer.target.is_none())
-                    .clicked();
-                if (resp.submitted() || clicked)
-                    && !self.viewer.type_input.is_empty()
-                    && let Some(target) = self.viewer.target.clone()
-                {
-                    let text = std::mem::take(&mut self.viewer.type_input);
-                    viewer_cmds.push(UiCommand::RemoteType { target, text });
-                    self.viewer.schedule_post_action_refresh();
-                }
-            });
-        });
-
-        for cmd in viewer_cmds {
-            self.send(cmd);
         }
     }
 
@@ -2782,26 +2259,6 @@ impl UnbezelApp {
                         }
                     });
 
-                let mut allow_agent = self.snap.allow_agent;
-                if render_pref_switch(
-                    ui,
-                    "允许本机被远端查看画面与自动化操控",
-                    "开启后，独立画面窗口及授权的 CLI / MCP 可截屏、输入和读取受限目录；更细粒度的开关可在「共享圈与安全」调整。",
-                    &mut allow_agent,
-                ) {
-                    self.snap.allow_agent = allow_agent;
-                    self.send(UiCommand::SetConfig {
-                        device_id: None,
-                        peer_side: None,
-                        allow_agent: Some(allow_agent),
-                        edge_dwell_ms: None,
-                        target_device_id: None,
-                        auto_listen: None,
-                        minimize_to_tray: None,
-                        theme: None,
-                    });
-                }
-
                 ui.collapsible("查看配置 JSON").children(|ui|{
                     ui.text(&mcp_json).w_fill().text_sm().mono().selectable();
                 });
@@ -2813,7 +2270,7 @@ impl UnbezelApp {
                         ui.text("2. 在 AI 客户端的 MCP Server 设置中粘贴上方配置（command 指向本机 unbezel-cli）。")
                             .text_sm()
                             .muted();
-                        ui.text("3. 如果要操作远端设备的屏幕或执行命令，请在目标设备的「共享圈与安全」中按需勾选对应权限。")
+                        ui.text("3. 如果要操作远端设备的屏幕或执行命令，请在目标设备的「设置 → 远程访问」中按需勾选权限。")
                             .text_sm()
                             .muted();
                         ui.text(format!(
@@ -2831,7 +2288,10 @@ impl UnbezelApp {
     #[allow(clippy::too_many_lines)]
     fn render_agent_shell_card(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        let exec_targets = build_exec_target_options(&self.snap);
+        let mut exec_targets = build_exec_target_options(&self.snap);
+        if self.exec_target_choice.is_empty() {
+            exec_targets.insert(0, (String::new(), "请选择目标设备".into()));
+        }
         ui.column()
             .w_fill()
             .p(16)
@@ -2846,16 +2306,20 @@ impl UnbezelApp {
                     .justify_between()
                     .gap(8)
                     .children(|ui| {
-                        ui.column().gap(2).children(|ui| {
+                        ui.column().w_fill().gap(2).children(|ui| {
                             ui.text("远程命令执行").font_semibold();
-                            ui.text("直接返回退出码与命令输出，无需模拟打字（支持已连接设备直连终端或 ~/.ssh/config 主机）")
+                            ui.text("可选择本机、已连接设备或 SSH 主机。")
                                 .text_sm()
                                 .muted();
                         });
-                        if !exec_targets.is_empty() {
-                            ui.select(&mut self.exec_target_choice, &exec_targets)
-                                .small()
-                                .w(180);
+                        if ui
+                            .select(&mut self.exec_target_choice, &exec_targets)
+                            .small()
+                            .w(180)
+                            .changed()
+                        {
+                            self.exec_cmd_input.clear();
+                            self.exec_cwd_input.clear();
                         }
                     });
 
@@ -2871,12 +2335,17 @@ impl UnbezelApp {
                         .w(170)
                         .small();
                     let run_clicked = ui
-                        .button(if self.exec_running { "执行中…" } else { "执行" })
+                        .button(if self.exec_running {
+                            "执行中…"
+                        } else {
+                            "执行"
+                        })
                         .outline()
                         .small()
                         .disabled(self.exec_running || self.exec_target_choice.is_empty())
                         .clicked();
-                    if (cmd_resp.submitted() || run_clicked)
+                    if !self.exec_running
+                        && (cmd_resp.submitted() || run_clicked)
                         && !self.exec_cmd_input.trim().is_empty()
                         && !self.exec_target_choice.is_empty()
                     {
@@ -2949,70 +2418,9 @@ impl UnbezelApp {
     #[allow(clippy::too_many_lines)]
     fn render_tab_security(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        let reveal = self.reveal_security_peer.take();
 
-        // Card 1: Shared Circles (clean list; creation & joining live in guided modals!)
-        ui.column().w_fill().gap(10).children(|ui| {
-            ui.text("我的共享圈").text_size(16).font_semibold();
-            ui.text("共享圈内可互传文件和便签，个人剪贴板保持独立。")
-                .text_sm()
-                .muted();
-            if self.snap.circles.is_empty() {
-                ui.text("创建共享圈后，可直接选择局域网内的设备发送邀请，或等待他人邀请你加入。")
-                    .muted();
-            }
-            for circle in self.snap.circles.clone() {
-                ui.key(&circle.circle_id, |ui| {
-                    ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        ui.row()
-                            .p(10)
-                            .rounded(12)
-                            .bg(brand_wash(&theme))
-                            .children(|ui| {
-                                ui.icon(IconName::Users)
-                                    .size(20)
-                                    .text_color(brand_ink(&theme));
-                            });
-                        ui.column().w(Sizing::FILL).gap(3).children(|ui| {
-                            ui.text(&circle.name).font_semibold().truncate();
-                            let count = self
-                                .snap
-                                .peer_profiles
-                                .values()
-                                .filter(|p| p.policy.circle_ids.contains(&circle.circle_id))
-                                .count();
-                            let preset = circle_preset_label(circle.preset);
-                            ui.text(if count == 0 {
-                                preset.to_owned()
-                            } else {
-                                format!("{preset} · 已授权 {count} 台设备")
-                            })
-                            .text_sm()
-                            .muted();
-                        });
-                        if ui.button("打开茶几").ghost().small().clicked() {
-                            self.table_circle_choice.clone_from(&circle.circle_id);
-                            self.active_tab = NavTab::Table;
-                        }
-                        if ui.button("邀请成员").outline().small().clicked() {
-                            self.open_invite_circle_modal(circle.circle_id.clone());
-                        }
-                        if confirm_removal(
-                            ui,
-                            "退出",
-                            &circle.circle_id,
-                            &circle.name,
-                            "退出后将无法访问这个共享圈的茶几。",
-                        ) {
-                            self.send(UiCommand::LeaveCircle {
-                                circle_id: circle.circle_id.clone(),
-                            });
-                        }
-                    });
-                });
-            }
-        });
-        ui.separator();
-        // Card 2: Trusted Devices & Per-Peer Relationship (compact dropdown + Revoke)
+        // Keep device order stable while changing permissions.
         let trusted: Vec<(String, String)> = {
             let mut v: Vec<_> = self
                 .snap
@@ -3024,112 +2432,197 @@ impl UnbezelApp {
             v
         };
         let rel_options = [
-            (PeerRelation::Personal, "我的设备（跨屏+剪贴板）"),
-            (PeerRelation::SharedDevice, "共享设备（仅跨屏）"),
-            (PeerRelation::CircleMember, "仅共享茶几（不跨屏）"),
+            (PeerRelation::Personal, "我的设备 · 键鼠和剪贴板"),
+            (PeerRelation::SharedDevice, "允许跨屏 · 隔离剪贴板"),
+            (PeerRelation::CircleMember, "不共享键鼠和剪贴板"),
         ];
 
+        let phone_options = [
+            (PeerRelation::Personal, "我的设备 · 剪贴板和全部茶几"),
+            (PeerRelation::CircleMember, "不共享键鼠和剪贴板"),
+        ];
         ui.column().w_fill().gap(10).children(|ui| {
             ui.column().gap(2).children(|ui| {
                 ui.text("已配对设备").text_size(16).font_semibold();
-                ui.text("修改设备权限后立即生效。").text_sm().muted();
+                ui.text(
+                    "更改立即生效。「我的设备」会同步全部茶几。已连接设备可查看 Unbezel 诊断日志。",
+                )
+                .text_sm()
+                .muted();
             });
 
             if trusted.is_empty() {
-                ui.text("暂无已配对设备，在「设备与屏幕」连接并信任设备后会显示在此。")
+                ui.text("暂无已配对设备，在「设备」连接并信任设备后会显示在此。")
                     .text_sm()
                     .muted();
-            } else {
-                for (fp, dev_id) in trusted {
-                    let norm_fp = fp.to_ascii_uppercase();
-                    let profile_opt = self.snap.peer_profiles.get(&norm_fp).cloned();
-                    let mut current_rel = profile_opt
-                        .as_ref()
-                        .map_or(PeerRelation::Personal, |p| p.relation);
-                    let granted_circles = profile_opt
-                        .as_ref()
-                        .map_or_default(|p| p.granted_circles.clone());
-                    let local_circles = self.snap.circles.clone();
-                    ui.key(&fp, |ui| {
-                        ui.column()
-                            .w_fill()
-                            .p(10)
-                            .gap(8)
-                            .bg(theme.muted)
-                            .rounded(8)
-                            .children(|ui| {
-                                ui.row()
-                                    .w_fill()
-                                    .gap(10)
-                                    .items_center()
-                                    .justify_between()
-                                    .children(|ui| {
-                                        ui.column().gap(2).w(Sizing::FILL).children(|ui| {
-                                            ui.text(&dev_id).font_semibold().truncate();
-                                            ui.text(format!("配对码 {fp}"))
-                                                .text_sm()
-                                                .mono()
-                                                .muted();
-                                        });
-                                        ui.row().gap(8).items_center().children(|ui| {
-                                            if ui
-                                                .select(&mut current_rel, &rel_options)
-                                                .small()
-                                                .w(196)
-                                                .changed()
-                                            {
-                                                self.send(UiCommand::SetPeerRelation {
-                                                    fingerprint: fp.clone(),
-                                                    device_id: dev_id.clone(),
-                                                    relation: current_rel,
-                                                });
-                                            }
-                                            if confirm_removal(
-                                                ui,
-                                                "撤销配对",
-                                                &fp,
-                                                &dev_id,
-                                                "再次连接此设备时需要重新配对。",
-                                            ) {
-                                                self.send(UiCommand::RevokeTrustedPeer {
-                                                    fingerprint: fp.clone(),
-                                                });
-                                            }
-                                        });
+            }
+            for (fp, dev_id) in &trusted {
+                let norm_fp = fp.to_ascii_uppercase();
+                let profile_opt = self.snap.peer_profiles.get(&norm_fp).cloned();
+                let live = self.snap.connected_peers.iter().find(|peer| {
+                    peer.connected
+                        && self
+                            .snap
+                            .peer_fingerprints
+                            .get(peer.device.id.as_str())
+                            .map_or(peer.fingerprint.as_str(), String::as_str)
+                            .eq_ignore_ascii_case(fp)
+                });
+                let online_id = live.map(|peer| peer.device.id.to_string());
+                let status = match live {
+                    None => "离线",
+                    Some(peer) if peer.device.role == unbezel_proto::DeviceRole::Pocket => {
+                        "在线 · 不支持跨屏"
+                    }
+                    Some(_) => "在线",
+                };
+                let mut current_rel = profile_opt
+                    .as_ref()
+                    .map_or(PeerRelation::Personal, |p| p.relation);
+                let choices = if live
+                    .is_some_and(|p| p.device.role == unbezel_proto::DeviceRole::Pocket)
+                    && current_rel != PeerRelation::SharedDevice
+                {
+                    &phone_options[..]
+                } else {
+                    &rel_options[..]
+                };
+                let granted_circles = profile_opt
+                    .as_ref()
+                    .map_or_default(|p| p.granted_circles.clone());
+                let local_circles = &self.snap.circles;
+                ui.key(fp, |ui| {
+                    let ((), panel) = ui
+                        .column()
+                        .w_fill()
+                        .p(10)
+                        .gap(8)
+                        .bg(theme.muted)
+                        .rounded(8)
+                        .children_with_response(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .gap(10)
+                                .items_center()
+                                .justify_between()
+                                .children(|ui| {
+                                    ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                                        ui.text(dev_id).font_semibold().truncate().tooltip(dev_id);
+                                        ui.text(status)
+                                            .text_sm()
+                                            .muted()
+                                            .tooltip(format!("配对码 {fp}"));
                                     });
-                                if current_rel != PeerRelation::Personal
-                                    && !local_circles.is_empty()
-                                {
-                                    ui.column().w_fill().gap(6).children(|ui| {
-                                        ui.text("可访问的共享圈").text_sm().muted();
-                                        for c in &local_circles {
-                                            let mut allowed =
-                                                granted_circles.contains(&c.circle_id);
-                                            if ui.checkbox(&mut allowed, &c.name).changed() {
-                                                let mut next_circles = granted_circles.clone();
-                                                if allowed {
-                                                    if !next_circles.contains(&c.circle_id) {
-                                                        next_circles.push(c.circle_id.clone());
-                                                    }
-                                                } else {
-                                                    next_circles.retain(|x| x != &c.circle_id);
-                                                }
-                                                self.send(UiCommand::SetPeerCircles {
-                                                    fingerprint: fp.clone(),
-                                                    circle_ids: next_circles,
-                                                });
-                                            }
+                                    ui.row().gap(8).items_center().children(|ui| {
+                                        if ui
+                                            .select(&mut current_rel, choices)
+                                            .small()
+                                            .w(196)
+                                            .changed()
+                                        {
+                                            self.send(UiCommand::SetPeerRelation {
+                                                fingerprint: fp.clone(),
+                                                device_id: dev_id.clone(),
+                                                relation: current_rel,
+                                            });
+                                        }
+                                        if let Some(id) = &online_id
+                                            && ui.button("断开").small().ghost().clicked()
+                                        {
+                                            self.send(UiCommand::DisconnectPeer {
+                                                device_id: id.clone(),
+                                            });
+                                        }
+                                        if confirm_removal(
+                                            ui,
+                                            "撤销配对",
+                                            fp,
+                                            dev_id,
+                                            "再次连接此设备时需要重新配对。",
+                                        ) {
+                                            self.send(UiCommand::RevokeTrustedPeer {
+                                                fingerprint: fp.clone(),
+                                            });
                                         }
                                     });
-                                }
+                                });
+                            if current_rel != PeerRelation::Personal && !local_circles.is_empty() {
+                                ui.collapsible(format!(
+                                    "单独授权的茶几 · {}",
+                                    granted_circles.len()
+                                ))
+                                .children(|ui| {
+                                    for c in local_circles {
+                                        let mut allowed = granted_circles.contains(&c.circle_id);
+                                        if ui.checkbox(&mut allowed, &c.name).changed() {
+                                            let mut next_circles = granted_circles.clone();
+                                            if allowed {
+                                                if !next_circles.contains(&c.circle_id) {
+                                                    next_circles.push(c.circle_id.clone());
+                                                }
+                                            } else {
+                                                next_circles.retain(|x| x != &c.circle_id);
+                                            }
+                                            self.send(UiCommand::SetPeerCircles {
+                                                fingerprint: fp.clone(),
+                                                circle_ids: next_circles,
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    if reveal.is_some() && reveal == online_id {
+                        ui.scroll_into_view(&panel);
+                    }
+                });
+            }
+            let guests: Vec<_> = self
+                .snap
+                .connected_peers
+                .iter()
+                .filter(|p| {
+                    let fp = self
+                        .snap
+                        .peer_fingerprints
+                        .get(p.device.id.as_str())
+                        .map_or(p.fingerprint.as_str(), String::as_str);
+                    !trusted
+                        .iter()
+                        .any(|(saved, _)| saved.eq_ignore_ascii_case(fp))
+                })
+                .cloned()
+                .collect();
+            if !guests.is_empty() {
+                ui.text("本次连接").text_sm().font_semibold().muted();
+                for peer in guests {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        let detail = if peer.device.role == unbezel_proto::DeviceRole::Pocket {
+                            "在线 · 不支持跨屏"
+                        } else {
+                            "在线"
+                        };
+                        device_label(ui, &peer.device, detail, false);
+                        let disconnect = ui.button("断开").small().ghost().response();
+                        if reveal.as_deref() == Some(peer.device.id.as_str()) {
+                            ui.scroll_into_view(&disconnect);
+                        }
+                        if disconnect.clicked() {
+                            self.send(UiCommand::DisconnectPeer {
+                                device_id: peer.device.id.to_string(),
                             });
+                        }
                     });
                 }
             }
         });
 
-        ui.separator();
-        // Card 3: Granular Remote & Automation Capability Authorization (single source of truth, live-synced!)
+        self.render_clipboard(ui);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_access(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
         ui.column().w_fill().gap(10).children(|ui| {
             ui.row()
                 .w_fill()
@@ -3173,32 +2666,35 @@ impl UnbezelApp {
                     ui.checkbox(&mut policy.command_exec, "执行远程命令");
                 });
             });
-            let root = default_inbox_dir();
-            ui.text_input(&mut self.policy_roots_input)
-                .placeholder("授权目录，多个路径用英文逗号分隔")
-                .w_fill();
-            ui.text(format!(
-                "留空时仅授权 {}，更改收件箱不会扩大授权范围。",
-                root.display()
-            ))
-            .w_fill()
-            .text_sm()
-            .muted();
+            if policy.file_read || policy.file_write {
+                let root = default_inbox_dir();
+                ui.text_input(&mut self.policy_roots_input)
+                    .placeholder("授权目录，多个路径用英文逗号分隔")
+                    .w_fill();
+                ui.text(format!(
+                    "留空时仅授权 {}，更改收件箱不会扩大授权范围。",
+                    root.display()
+                ))
+                .w_fill()
+                .text_sm()
+                .muted();
+            }
         });
         ui.separator();
 
-        // Card 4: Callers & Audit
+        ui.collapsible("AI 接入 · MCP")
+            .children(|ui| self.render_agent_mcp_card(ui));
+
         let callers = self.snap.callers.clone();
         let records = self.snap.activity_records.clone();
+        if callers.is_empty() && records.is_empty() {
+            return;
+        }
         ui.column().w_fill().gap(10).children(|ui| {
             ui.text("AI / CLI 调用端与活动记录")
                 .text_size(16)
                 .font_semibold();
-            if callers.is_empty() {
-                ui.text("暂无外部 CLI 或 MCP 客户端调用记录")
-                    .text_sm()
-                    .muted();
-            } else {
+            if !callers.is_empty() {
                 for caller in callers {
                     ui.key(&caller.caller_id, |ui| {
                         ui.row()
@@ -3272,6 +2768,7 @@ impl UnbezelApp {
                 (SettingsTab::General, "常规"),
                 (SettingsTab::Crossing, "跨屏与茶几"),
                 (SettingsTab::Permissions, "系统权限"),
+                (SettingsTab::Access, "远程访问"),
                 (SettingsTab::Updates, "更新"),
                 (SettingsTab::Diagnostics, "网络与日志"),
             ],
@@ -3280,13 +2777,21 @@ impl UnbezelApp {
             SettingsTab::General => self.render_general(ui),
             SettingsTab::Crossing => self.render_crossing(ui),
             SettingsTab::Permissions => self.render_permissions(ui),
+            SettingsTab::Access => self.render_access(ui),
             SettingsTab::Updates => self.render_update_management_card(ui),
             SettingsTab::Diagnostics => self.render_diagnostics(ui),
         }
     }
 
     fn render_crossing(&mut self, ui: &mut Ui<'_>) {
-        ui.text("跨屏控制").text_size(16).font_semibold();
+        ui.row().w_fill().items_center().children(|ui| {
+            ui.text("跨屏手感").text_size(16).font_semibold();
+            ui.spacer();
+            if ui.button("管理设备跨屏权限").outline().small().clicked() {
+                self.active_tab = NavTab::Security;
+                self.reveal_security_peer = None;
+            }
+        });
         let mut edge_resist = self.snap.edge_dwell_ms > 0;
         if render_pref_switch(
             ui,
@@ -3304,7 +2809,6 @@ impl UnbezelApp {
                 target_device_id: None,
                 auto_listen: None,
                 minimize_to_tray: None,
-                theme: None,
             });
         }
 
@@ -3321,25 +2825,6 @@ impl UnbezelApp {
     #[allow(clippy::too_many_lines)]
     fn render_general(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        ui.row()
-            .w_fill()
-            .items_center()
-            .justify_between()
-            .children(|ui| {
-                ui.text("外观").text_size(16).font_semibold();
-                let mut appearance = self.appearance;
-                if ui
-                    .segmented(&mut appearance)
-                    .aria_label("外观")
-                    .children(|group| {
-                        group.item(Appearance::System, "跟随系统");
-                        group.item(Appearance::Light, "浅色");
-                        group.item(Appearance::Dark, "深色");
-                    })
-                {
-                    self.set_appearance(appearance);
-                }
-            });
         // Card 1: Local Device & General Preferences
         ui.column()
             .w_fill()
@@ -3379,7 +2864,6 @@ impl UnbezelApp {
                                         target_device_id: None,
                                         auto_listen: None,
                                         minimize_to_tray: None,
-                                        theme: None,
                                     });
                                 }
                             });
@@ -3391,7 +2875,7 @@ impl UnbezelApp {
                         .justify_between()
                         .gap(8)
                         .children(|ui| {
-                            ui.text("本机归属称呼").text_sm().muted();
+                            ui.text("我的称呼").text_sm().muted();
                             ui.row().gap(6).items_center().children(|ui| {
                                 let resp = ui
                                     .text_input(&mut self.owner_label_input)
@@ -3460,15 +2944,14 @@ impl UnbezelApp {
                         target_device_id: None,
                         auto_listen: None,
                         minimize_to_tray: Some(min_tray),
-                        theme: None,
                     });
                 }
 
                 let mut is_shared = self.snap.device_mode == DeviceMode::Shared;
                 if render_pref_switch(
                     ui,
-                    "设为公共 / 共享设备",
-                    "适用于客厅主机或团队测试机：允许共享圈成员排队跨屏操控，自动隔离剪贴板",
+                    "设为公用电脑",
+                    "已授权成员可以依次跨屏控制这台电脑，个人剪贴板保持隔离。",
                     &mut is_shared,
                 ) {
                     let next_mode = if is_shared {
@@ -3529,24 +3012,112 @@ impl UnbezelApp {
                             });
                         },
                     );
+                } else if self.snap.os == "windows" {
+                    self.render_windows_permissions(ui);
                 } else {
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .justify_between()
-                        .children(|ui| {
-                            ui.column().gap(2).w(Sizing::FILL).children(|ui| {
-                                ui.text("Windows 防火墙与 UAC 说明").font_semibold();
-                                ui.text("首次连接请在防火墙弹窗勾选「专用网络」允许访问；操作管理员窗口时请以管理员身份运行 Unbezel。")
-                                    .text_sm()
-                                    .muted();
-                            });
-                            if ui.button("防火墙设置").outline().small().clicked() {
-                                self.send(UiCommand::OpenPermissionSettings {
-                                    kind: "local_network".to_owned(),
-                                });
-                            }
-                        });
+                    ui.text("当前平台无需额外系统权限配置。").text_sm().muted();
+                }
+            });
+    }
+
+    fn render_windows_permissions(&mut self, ui: &mut Ui<'_>) {
+        let elev = self.snap.windows_elevated.clone();
+        let active = elev.process_elevated || elev.helper_connected;
+        let busy = self.snap.win_elevated_busy;
+        let auto_connect = self.snap.win_elevated_input;
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .gap(10)
+            .children(|ui| {
+                ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.text("管理员窗口控制").font_semibold();
+                        if busy {
+                            ui.badge("处理中…").primary();
+                        } else if active {
+                            ui.badge("已启用").success();
+                        } else if elev.helper_outdated {
+                            ui.badge("需更新").warning();
+                        } else if elev.task_installed {
+                            ui.badge("未连接").warning();
+                        } else if elev.uipi_blocked_count > 0 {
+                            ui.badge("注入受阻").warning();
+                        } else {
+                            ui.badge("未开启");
+                        }
+                    });
+                    let desc = if busy {
+                        "正在等待系统管理员授权或连接提权输入助手…"
+                    } else if elev.process_elevated {
+                        "当前进程已具备管理员权限，可直接操作任务管理器等管理员窗口。"
+                    } else if elev.helper_connected {
+                        if auto_connect {
+                            "主程序保持普通权限（保留文件拖拽与静默更新），提权助手已连接且已开启启动自动连接。"
+                        } else {
+                            "主程序保持普通权限（保留文件拖拽与静默更新），提权助手已连接。"
+                        }
+                    } else if elev.helper_outdated {
+                        "主程序已更新，受保护的提权输入助手需同步更新后才能继续控制管理员窗口。"
+                    } else if elev.task_installed {
+                        if auto_connect {
+                            "计划任务已就绪（启动自动连接：已开启），点击「连接助手」可立即恢复控制管理员窗口。"
+                        } else {
+                            "计划任务已就绪（启动自动连接：未开启），点击「连接助手」即可启用并自动记忆。"
+                        }
+                    } else if elev.uipi_blocked_count > 0 {
+                        "检测到远端输入注入失败（可能是任务管理器等管理员窗口拦截）；开启后首次需一次 UAC 授权，后续自动生效。"
+                    } else {
+                        "主程序保持普通权限，按需通过受保护的提权助手操作任务管理器等管理员窗口；首次开启需一次 UAC 授权。"
+                    };
+                    ui.text(desc).text_sm().muted();
+                });
+                ui.row().gap(6).children(|ui| {
+                    if busy {
+                        ui.text("请稍候…").text_sm().muted();
+                    } else if elev.process_elevated {
+                        ui.text("已提权").text_sm().muted();
+                    } else if elev.helper_connected {
+                        if ui.button("关闭").outline().small().clicked() {
+                            self.send(UiCommand::SetWinElevatedInput { enabled: false });
+                        }
+                    } else if elev.helper_outdated {
+                        if ui.button("更新助手").primary().small().clicked() {
+                            self.send(UiCommand::SetWinElevatedInput { enabled: true });
+                        }
+                        if ui.button("关闭").outline().small().clicked() {
+                            self.send(UiCommand::SetWinElevatedInput { enabled: false });
+                        }
+                    } else if elev.task_installed {
+                        if ui.button("连接助手").primary().small().clicked() {
+                            self.send(UiCommand::ReconnectWinElevatedInput);
+                        }
+                        if ui.button("关闭").outline().small().clicked() {
+                            self.send(UiCommand::SetWinElevatedInput { enabled: false });
+                        }
+                    } else if ui.button("开启").primary().small().clicked() {
+                        self.send(UiCommand::SetWinElevatedInput { enabled: true });
+                    }
+                });
+            });
+        ui.separator();
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .gap(10)
+            .children(|ui| {
+                ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                    ui.text("Windows 防火墙").font_semibold();
+                    ui.text("首次连接请在防火墙弹窗勾选「专用网络」允许访问。")
+                        .text_sm()
+                        .muted();
+                });
+                if ui.button("防火墙设置").outline().small().clicked() {
+                    self.send(UiCommand::OpenPermissionSettings {
+                        kind: "local_network".to_owned(),
+                    });
                 }
             });
     }
@@ -3700,6 +3271,8 @@ impl UnbezelApp {
             ui.open_dialog(DIALOG_UPDATE);
         }
 
+        self.render_recipient_dialog(ui);
+        self.render_inbound_dialog(ui);
         self.render_add_device_dialog(ui);
         self.render_pair_confirm_dialog(ui);
         self.render_create_circle_dialog(ui);
@@ -3719,8 +3292,8 @@ impl UnbezelApp {
             .children(|ui| {
                 ui.column().w_fill().gap(12).children(|ui| {
                     // Section 1: Local direct LAN address & pairing code
-                    ui.text("本机局域网直连信息").font_semibold();
-                    ui.text("同一局域网设备通常会自动出现在「附近设备」中；若跨网段或未自动发现，可在另一台设备输入下方地址直连。")
+                    ui.text("让另一台设备连接本机").font_semibold();
+                    ui.text("在另一台设备的「添加设备」中输入本机地址。")
                         .text_sm()
                         .muted();
                     if usable_addr && let Some(addr) = &listen_addr {
@@ -3863,7 +3436,8 @@ impl UnbezelApp {
                     ui.separator();
 
                     // Section 2: Manual IP:port fallback
-                    ui.text("手动输入地址连接").font_semibold();
+                    ui.text("输入另一台设备的地址").font_semibold();
+                    ui.text("仅连接自己的设备，连接后可共享键鼠、剪贴板和全部茶几。").text_sm().muted();
                     let input_resp = ui
                         .text_input(&mut self.manual_target_input)
                         .placeholder("192.168.x.x:端口")
@@ -3908,12 +3482,17 @@ impl UnbezelApp {
             .children(|ui| {
                 if let Some(ref mut pair) = self.pending_pair {
                     ui.column().w_fill().gap(12).children(|ui| {
-                        ui.text(format!(
-                            "即将连接 {}（{} · {}），请确认对方左下角显示的配对码一致：",
-                            pair.peer_id, pair.platform, pair.addr
-                        ))
-                        .text_sm()
-                        .muted();
+                        ui.text(&pair.peer_id)
+                            .w_fill()
+                            .font_semibold()
+                            .truncate()
+                            .tooltip(&pair.peer_id);
+                        ui.text(format!("{} · {}", pair.platform, pair.addr))
+                            .text_sm()
+                            .muted();
+                        ui.text("请确认配对码与对方设备上显示的一致。")
+                            .text_sm()
+                            .muted();
                         ui.row()
                             .w_fill()
                             .p(12)
@@ -3929,7 +3508,12 @@ impl UnbezelApp {
                                     .mono()
                                     .selectable();
                             });
-                        ui.checkbox(&mut pair.remember, "记住此设备，下次自动重连不再提示");
+                        ui.text("仅连接自己的设备，连接后可共享键鼠、剪贴板和全部茶几。")
+                            .text_sm();
+                        ui.text("如果要与他人分享文件，请在「共享茶几」中邀请对方。")
+                            .text_sm()
+                            .muted();
+                        ui.checkbox(&mut pair.remember, "记住此设备，下次自动重连");
                         ui.row().w_fill().justify_end().gap(8).children(|ui| {
                             if ui.button("取消").outline().small().clicked() {
                                 close_pair = true;
@@ -3966,8 +3550,8 @@ impl UnbezelApp {
         let mut close_circle = false;
         let step = self.circle_dialog_step.clone();
         let dialog_title = match step {
-            CircleDialogStep::Create => "创建共享圈",
-            CircleDialogStep::Invite { .. } => "邀请成员加入共享圈",
+            CircleDialogStep::Create => "新建茶几",
+            CircleDialogStep::Invite { .. } => "邀请成员加入茶几",
         };
 
         ui.dialog(DIALOG_CREATE_CIRCLE)
@@ -3975,59 +3559,24 @@ impl UnbezelApp {
             .children(|ui| {
                 ui.column().w_fill().gap(12).children(|ui| match step {
                     CircleDialogStep::Create => {
-                        ui.text("选择共享场景，圈内成员可共用共享茶几传文件与文字，各自剪贴板默认完全隔离。")
-                            .text_sm()
-                            .muted();
-
-                        let presets = [
-                            (CirclePreset::Home, "家庭共享圈", "我家"),
-                            (CirclePreset::Team, "团队协作圈", "开发团队"),
-                            (CirclePreset::Guest, "临时共享桌 (24h)", "临时茶几"),
-                        ];
-                        for (preset, title, default_name) in presets {
-                            let selected = self.circle_preset_choice == preset;
-                            ui.column()
-                                .w_fill()
-                                .p(10)
-                                .gap(4)
-                                .bg(if selected {
-                                    theme.accent.alpha(0.10)
-                                } else {
-                                    theme.muted
-                                })
-                                .border(
-                                    1,
-                                    if selected {
-                                        theme.accent.alpha(0.45)
-                                    } else {
-                                        theme.border
-                                    },
-                                )
-                                .rounded(8)
-                                .children(|ui| {
-                                    if ui
-                                        .radio(&mut self.circle_preset_choice, preset, title)
-                                        .changed()
-                                    {
-                                        default_name.clone_into(&mut self.circle_name_input);
-                                    }
-                                    ui.text(circle_preset_desc(preset)).text_sm().muted();
-                                });
-                        }
-
+                        ui.text("成员可以拿取你放在这里的文件和便签。").muted().text_sm();
+                        let mut temporary = self.circle_preset_choice == CirclePreset::Guest;
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text("共享圈名称").text_sm().muted();
+                            ui.text("茶几名称").text_sm().muted();
                             ui.text_input(&mut self.circle_name_input)
                                 .placeholder("例如：我家 / 设计组 / 会议临时桌")
                                 .w(Sizing::FILL)
                                 .small();
                         });
 
+                        if ui.checkbox(&mut temporary, "24 小时后关闭").changed() {
+                            self.circle_preset_choice = if temporary {CirclePreset::Guest} else {CirclePreset::Home};
+                        }
                         ui.row().w_fill().justify_end().gap(8).children(|ui| {
                             if ui.button("取消").outline().small().clicked() {
                                 close_circle = true;
                             }
-                            if ui.button("创建并邀请设备").primary().small().clicked() {
+                            if ui.button("创建并邀请").primary().small().disabled(self.circle_name_input.trim().is_empty()).clicked() {
                                 self.send(UiCommand::CreateCircle {
                                     name: self.circle_name_input.trim().to_owned(),
                                     preset: self.circle_preset_choice,
@@ -4046,9 +3595,9 @@ impl UnbezelApp {
                         if let Some(c) = circle {
                             ui.row().w_fill().gap(8).items_center().children(|ui| {
                                 ui.text(&c.name).font_bold().truncate().tooltip(&c.name);
-                                ui.badge(circle_preset_label(c.preset)).primary();
+                                if c.expires_at_ms.is_some() { ui.badge("临时 · 24 小时").primary(); }
                             });
-                            ui.text("直接选择下方局域网设备发送邀请，对方点击顶部横幅确认后即可共享茶几。")
+                            ui.text("选择对方的一台设备发送邀请。对方接受后，其他个人设备也能访问这张茶几。")
                                 .text_sm()
                                 .muted();
 
@@ -4166,7 +3715,7 @@ impl UnbezelApp {
                                                                 }
                                                             });
                                                         if already_in {
-                                                            ui.badge("已在圈内").success();
+                                                            ui.badge("已加入").success();
                                                         } else if is_pending {
                                                             let _ = ui
                                                                 .button("等待确认…")
@@ -4268,7 +3817,7 @@ impl UnbezelApp {
                                                                 .small()
                                                                 .disabled(true);
                                                         } else if already_in {
-                                                            ui.badge("已在圈内").success();
+                                                            ui.badge("已加入").success();
                                                         } else if is_pending {
                                                             let _ = ui
                                                                 .button("等待确认…")
@@ -4307,8 +3856,8 @@ impl UnbezelApp {
                                 .items_center()
                                 .justify_between()
                                 .children(|ui| {
-                                    if ui.button("去共享茶几").ghost().small().clicked() {
-                                        self.table_circle_choice.clone_from(&c.circle_id);
+                                    if ui.button("打开茶几").ghost().small().clicked() {
+                                        self.select_table(&c.circle_id);
                                         self.active_tab = NavTab::Table;
                                         close_circle = true;
                                     }
@@ -4317,7 +3866,7 @@ impl UnbezelApp {
                                     }
                                 });
                         } else {
-                            ui.text("未找到该共享圈").text_sm().muted();
+                            ui.text("未找到该茶几").text_sm().muted();
                             ui.row().w_fill().justify_end().children(|ui| {
                                 if ui.button("关闭").outline().small().clicked() {
                                     close_circle = true;
@@ -4474,85 +4023,49 @@ impl UnbezelApp {
     }
 
     fn render_sidebar_update_footer(&mut self, ui: &mut Ui<'_>) {
-        let installing = self.snap.any_update_installing();
-        let checking = self.snap.local_update.stage == UpdateStage::Checking;
-        let has_unskipped = self.snap.has_unskipped_update();
-        let latest_ver = self.snap.latest_available_version();
-        let upgradable = self.snap.upgradable_device_count();
-
-        ui.row()
-            .w_fill()
-            .h(30)
-            .px(4)
-            .items_center()
-            .justify_between()
-            .gap(6)
-            .children(|ui| {
-                if installing {
-                    let progress_label = if self.snap.local_update.stage.is_busy() {
-                        format!(
-                            "更新中 · {}",
-                            format_update_status_brief(&self.snap.local_update)
-                        )
-                    } else {
-                        "正在同步更新…".to_owned()
-                    };
-                    if ui
-                        .button(&progress_label)
-                        .primary()
-                        .small()
-                        .w_fill()
-                        .clicked()
-                    {
-                        self.open_update_dialog = true;
-                    }
-                } else if has_unskipped && let Some(ref ver) = latest_ver {
-                    let label = if upgradable > 1 {
-                        format!("更新 {upgradable} 台设备")
-                    } else if ver.len() <= 12 {
-                        format!("更新至 v{ver}")
-                    } else {
-                        "查看版本更新".to_owned()
-                    };
-                    if ui
-                        .button(&label)
-                        .primary()
-                        .small()
-                        .w_fill()
-                        .tooltip(format!("可更新至 v{ver}"))
-                        .clicked()
-                    {
-                        self.open_update_dialog = true;
-                    }
+        ui.row().w_fill().h(30).px(4).items_center().children(|ui| {
+            if self.snap.any_update_installing() {
+                let progress = if self.snap.local_update.stage.is_busy() {
+                    format!(
+                        "更新中 · {}",
+                        format_update_status_brief(&self.snap.local_update)
+                    )
                 } else {
-                    ui.text(format!("v{}", self.snap.app_version))
-                        .truncate()
-                        .text_sm()
-                        .mono()
-                        .muted()
-                        .tooltip(format!(
-                            "Unbezel v{} · 协议 v{}",
-                            self.snap.app_version, self.snap.protocol_version
-                        ));
-                    let btn_label = if checking {
-                        "检查中…"
-                    } else {
-                        "检查更新"
-                    };
-                    if ui
-                        .button(btn_label)
-                        .ghost()
-                        .small()
-                        .disabled(checking)
-                        .clicked()
-                    {
-                        self.send(UiCommand::CheckForUpdates {
-                            manual: true,
-                            include_peers: true,
-                        });
-                    }
+                    "正在同步更新…".to_owned()
+                };
+                if ui.button(progress).primary().small().w_fill().clicked() {
+                    self.open_update_dialog = true;
                 }
-            });
+            } else if let Some((ver, count)) = self.snap.sidebar_update() {
+                let label = if count > 1 {
+                    format!("更新 {count} 台设备")
+                } else if ver.len() <= 12 {
+                    format!("更新至 v{ver}")
+                } else {
+                    "查看版本更新".to_owned()
+                };
+                if ui
+                    .button(label)
+                    .primary()
+                    .small()
+                    .w_fill()
+                    .tooltip(format!("可更新至 v{ver}"))
+                    .clicked()
+                {
+                    self.open_update_dialog = true;
+                }
+            } else {
+                ui.text(format!("v{}", self.snap.app_version))
+                    .truncate()
+                    .text_sm()
+                    .mono()
+                    .muted()
+                    .tooltip(format!(
+                        "Unbezel v{} · 协议 v{}",
+                        self.snap.app_version, self.snap.protocol_version
+                    ));
+            }
+        });
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4649,8 +4162,8 @@ impl UnbezelApp {
                         let mut auto_check = self.snap.auto_check_updates;
                         if render_pref_switch(
                             ui,
-                            "启动时自动检查更新",
-                            "应用启动 5 秒后在后台静默检查新版本，不打断正常操作。",
+                            "后台自动检查更新",
+                            "启动 5 秒后检查一次，之后每 6 小时检查一次。有新版本时，左下角会显示更新按钮。",
                             &mut auto_check,
                         ) {
                             self.snap.auto_check_updates = auto_check;
@@ -4665,7 +4178,7 @@ impl UnbezelApp {
                         if render_pref_switch(
                             ui,
                             "允许我的其他设备触发本机更新",
-                            "开启后，你的其他个人设备可一键发起本机更新；共享圈外人始终无权触发。",
+                            "开启后，你的其他个人设备可一键发起本机更新；其他成员无权触发。",
                             &mut allow_remote,
                         ) {
                             self.snap.allow_remote_update = allow_remote;
@@ -4772,7 +4285,6 @@ impl UnbezelApp {
 impl App for UnbezelApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if ui.window() == viewer_window() {
-            ui.set_appearance(self.appearance);
             let mut cmds = Vec::new();
             render_viewer_window(ui, &self.snap, &mut self.viewer, &mut cmds);
             for cmd in cmds {
@@ -4781,7 +4293,6 @@ impl App for UnbezelApp {
             return;
         }
         if ui.window() == drawer_window() {
-            ui.set_appearance(self.appearance);
             let mut cmds = Vec::new();
             let mut open_full = false;
             let mut close_drawer = false;
@@ -4790,13 +4301,14 @@ impl App for UnbezelApp {
                 &self.snap,
                 &self.table_thumbs,
                 &mut self.drawer,
+                &self.backend_tx,
                 &mut cmds,
                 &mut open_full,
                 &mut close_drawer,
             );
             for cmd in cmds {
-                if matches!(cmd, UiCommand::ClearTableItemPositions) {
-                    self.clear_table_positions();
+                if let UiCommand::ClearTableItemPositions { circle_id } = cmd {
+                    self.clear_table_positions(circle_id);
                 } else {
                     self.send(cmd);
                 }
@@ -4859,7 +4371,7 @@ impl App for UnbezelApp {
         }
 
         if std::mem::take(&mut self.open_full_table_requested) {
-            self.table_circle_choice.clone_from(&self.drawer.circle_id);
+            self.select_table(&self.drawer.circle_id.clone());
             self.active_tab = NavTab::Table;
             if app.windows().contains(&Window::MAIN) {
                 app.focus_window(Window::MAIN);
@@ -4897,7 +4409,6 @@ impl App for UnbezelApp {
                         display,
                         &mut self.drawer,
                         self.snap.table_drawer_mode,
-                        &unbezel_themes(),
                     ),
                 );
                 self.drawer_open_edge = Some(edge);
@@ -4917,9 +4428,11 @@ impl App for UnbezelApp {
         }
 
         if self.quit_requested {
+            unbezel_platform::disconnect_windows_elevated_input();
             self.tray = None;
             app.quit();
         } else if app.windows().is_empty() && self.tray.is_none() {
+            unbezel_platform::disconnect_windows_elevated_input();
             app.quit();
         }
     }
@@ -4982,7 +4495,7 @@ fn render_perm_row(
 
 fn build_exec_target_options(snap: &AppSnapshot) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for peer in &snap.connected_peers {
+    for peer in snap.connected_peers.iter().filter(|p| p.connected) {
         let id = peer.device.id.as_str().to_owned();
         out.push((id.clone(), format!("{id}（直连终端）")));
     }
@@ -4995,20 +4508,17 @@ fn build_exec_target_options(snap: &AppSnapshot) -> Vec<(String, String)> {
     out
 }
 
-fn theme_str_to_appearance(s: &str) -> Appearance {
-    match s {
-        "light" => Appearance::Light,
-        "dark" => Appearance::Dark,
-        _ => Appearance::System,
+fn member_name<'a>(
+    member: &'a unbezel_proto::AuthorizedSpace,
+    profiles: &[&'a state::PeerProfileInfo],
+) -> &'a str {
+    if !member.owner_label.trim().is_empty() {
+        return &member.owner_label;
     }
-}
-
-const fn appearance_to_theme_str(a: Appearance) -> &'static str {
-    match a {
-        Appearance::System => "auto",
-        Appearance::Light => "light",
-        Appearance::Dark => "dark",
-    }
+    profiles
+        .iter()
+        .find(|p| !p.device_id.is_empty() && p.space_fp.eq_ignore_ascii_case(&member.space_fp))
+        .map_or("未命名成员", |p| p.device_id.as_str())
 }
 
 fn confirm_removal(ui: &mut Ui<'_>, action: &str, id: &str, name: &str, description: &str) -> bool {
@@ -5046,22 +4556,13 @@ fn truncate_to_width(p: &cpui::Painter<'_>, font: cpui::Font, text: &str, max_w:
     }
 }
 
-fn wordmark(dark: bool) -> &'static Bitmap {
+fn wordmark() -> &'static Bitmap {
     use std::sync::OnceLock;
-    static LIGHT: OnceLock<Bitmap> = OnceLock::new();
-    static DARK: OnceLock<Bitmap> = OnceLock::new();
-    let (slot, bytes): (_, &[u8]) = if dark {
-        (
-            &DARK,
-            include_bytes!("../../../assets/brand/png/horizontal-white.png"),
-        )
-    } else {
-        (
-            &LIGHT,
-            include_bytes!("../../../assets/brand/png/horizontal.png"),
-        )
-    };
-    slot.get_or_init(|| Bitmap::from_png(bytes).expect("embedded Unbezel wordmark"))
+    static WORDMARK: OnceLock<Bitmap> = OnceLock::new();
+    WORDMARK.get_or_init(|| {
+        Bitmap::from_png(include_bytes!("../../../assets/brand/png/horizontal.png"))
+            .expect("embedded Unbezel wordmark")
+    })
 }
 
 fn brand_ink(theme: &Theme) -> Color {
@@ -5093,10 +4594,13 @@ fn discovered_device_label(ui: &mut Ui<'_>, peer: &DiscoveredPeerInfo) {
     } else {
         format!("{} · {owner}", peer.id)
     };
-    ui.text(&name).font_semibold().truncate().tooltip(&name);
+    ui.text(&name)
+        .font_semibold()
+        .truncate()
+        .tooltip(format!("{name} · {}", peer.addr));
     ui.badge(platform_label(&peer.platform));
     if peer.device_mode == DeviceMode::Shared {
-        ui.badge("共享设备").warning();
+        ui.badge("公用电脑").warning();
     }
 }
 
@@ -5139,8 +4643,8 @@ fn device_label(ui: &mut Ui<'_>, device: &unbezel_proto::DeviceInfo, detail: &st
     });
 }
 
-fn unbezel_themes() -> (Theme, Theme) {
-    let controls = |theme: Theme| Theme {
+fn unbezel_theme() -> Theme {
+    Theme {
         font_size: 14.0,
         font_size_sm: 12.0,
         control_height: 36.0,
@@ -5151,9 +4655,6 @@ fn unbezel_themes() -> (Theme, Theme) {
         accent_foreground: Color::hex(0xFFFFFF),
         accent_hover: Color::hex(0x2144DD),
         accent_active: Color::hex(0x1737C7),
-        ..theme
-    };
-    let light = Theme {
         background: Color::hex(0xF7F9FC),
         foreground: Color::hex(0x14161C),
         muted_foreground: Color::hex(0x667085),
@@ -5161,27 +4662,22 @@ fn unbezel_themes() -> (Theme, Theme) {
         muted: Color::hex(0xF0F3F9),
         border: Color::hex(0xE5E9F0),
         border_strong: Color::hex(0xD0D5DD),
-        ..controls(Theme::light().with_accent(Color::hex(0x284EF5)))
-    };
-    let dark = Theme {
-        background: Color::hex(0x0F1218),
-        surface: Color::hex(0x161B24),
-        muted: Color::hex(0x1C2330),
-        border: Color::hex(0x252C3B),
-        border_strong: Color::hex(0x343E52),
-        ..controls(Theme::dark().with_accent(Color::hex(0x375BED)))
-    };
-    (light, dark)
+        ..Theme::light().with_accent(Color::hex(0x284EF5))
+    }
+}
+
+fn desktop_window(title: impl Into<String>) -> Options {
+    Options::new(title)
+        .appearance(Appearance::Light)
+        .theme(unbezel_theme())
 }
 
 fn main_window_options() -> Options {
-    let (light, dark) = unbezel_themes();
-    Options::new("Unbezel")
+    desktop_window("Unbezel")
         .app_id("com.yomage.unbezel")
         .size(1180, 780)
         .min_size(920, 620)
         .centered()
-        .themes(light, dark)
 }
 
 // Keep variable-width names and versions in the flexible column. Badges and actions
@@ -5352,6 +4848,9 @@ fn main() {
     if let Some(code) = updater::maybe_run_cli_mode() {
         std::process::exit(code);
     }
+    if let Some(code) = unbezel_platform::maybe_run_windows_helper_cli() {
+        std::process::exit(code);
+    }
     let launch_opts = parse_launch_options();
     let (event_sink, event_rx) = UiEventSink::new();
     let backend_tx = spawn_backend(event_sink.clone(), launch_opts);
@@ -5365,10 +4864,28 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn all_desktop_windows_use_light_appearance_even_with_legacy_preferences() {
+        let cfg: config::AppConfig =
+            serde_json::from_str(r#"{"theme":"dark","auto_check_updates":false}"#).unwrap();
+        assert!(!cfg.auto_check_updates);
+        let mut drawer = TableDrawerState::default();
+        let light = unbezel_theme();
+        assert!(!light.is_dark());
+        for window in [
+            main_window_options(),
+            viewer_window_options(None, "Mac"),
+            drawer_window_options(Edge::Top, None, &mut drawer, config::DrawerMode::Smart),
+        ] {
+            assert_eq!(window.appearance, Appearance::Light);
+            assert_eq!(window.themes, (light, light));
+        }
+    }
+
     // Use the rendered bounds so the test also accounts for CPUI's own dialog padding.
     fn check_dialog_layout(app: &mut UnbezelApp, actions: &[&str]) -> f64 {
         use cpui::accesskit::Role;
-        let mut theme = unbezel_themes().0;
+        let mut theme = unbezel_theme();
         theme.motion = 0.0;
         let mut ctx = cpui::Context::new(theme);
         let mut surface = cpui::Offscreen::new(920., 620., 1.).unwrap();
@@ -5474,34 +4991,194 @@ mod tests {
     }
 
     #[test]
-    fn drop_on_empty_table_never_falls_through_to_direct_peer() {
-        // Connected peer selected as file_target_choice, but active view is empty Shared Coffee Table.
-        let action = classify_drop_action(NavTab::Table, "", "peer-mac");
-        assert_eq!(action, DropAction::BlockedEmptyTable);
+    fn pocket_peer_stays_manageable_outside_the_screen_layout() {
+        use cpui::accesskit::Role;
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+
+        let mut theme = unbezel_theme();
+        theme.motion = 0.0;
+        for (w, h) in [(1180.0_f32, 780.0_f32), (920.0_f32, 620.0_f32)] {
+            let (sink, rx) = UiEventSink::new();
+            let (tx, _commands) = tokio_mpsc::unbounded_channel();
+            let mut app = UnbezelApp::new(tx, rx, sink);
+            let name = "Pocket 测试手机".repeat(8);
+            app.snap
+                .trusted_fingerprints
+                .insert("1234-1234-1234".into(), name.clone());
+            app.snap
+                .connected_peers
+                .push(unbezel_runtime::HubPeerSnapshot {
+                    device: DeviceInfo::new(
+                        DeviceId::new("phone"),
+                        name,
+                        Platform::Ios,
+                        DeviceRole::Pocket,
+                        DisplaySpec::from_diagonal_inches(1170, 2532, 6.1, 1.0),
+                        DeviceCapabilities::desktop_full(),
+                    ),
+                    fingerprint: "1234-1234-1234".into(),
+                    origin_x_mm: 0.0,
+                    origin_y_mm: 0.0,
+                    rtt_ms: 1.0,
+                    remote_addr: String::new(),
+                    connected: true,
+                });
+            for (tab, label) in [(NavTab::Desk, "发文件"), (NavTab::Security, "断开")] {
+                app.active_tab = tab;
+                let mut ctx = cpui::Context::new(theme);
+                let mut surface = cpui::Offscreen::new(w, h, 1.0).unwrap();
+                for _ in 0..3 {
+                    ctx.frame(&mut surface, &mut app);
+                }
+                let nodes = ctx.accessibility().nodes;
+                let bounds = nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .unwrap_or_else(|| panic!("missing {label} at {w}x{h}"));
+                assert!(bounds.x0 >= 0.0 && bounds.x1 <= f64::from(w), "{bounds:?}");
+            }
+        }
     }
 
     #[test]
-    fn drop_on_active_table_publishes_to_selected_circle() {
-        let action = classify_drop_action(NavTab::Table, "circle-home", "peer-mac");
-        assert_eq!(
-            action,
-            DropAction::PublishTable {
-                circle_id: "circle-home".to_owned()
+    fn windows_permissions_card_renders_cleanly_across_sizes_and_states() {
+        use cpui::accesskit::Role;
+        let states = [
+            (
+                unbezel_platform::WindowsElevatedInputStatus {
+                    supported: true,
+                    process_elevated: false,
+                    task_installed: false,
+                    helper_connected: false,
+                    helper_outdated: false,
+                    uipi_blocked_count: 0,
+                    helper_failed_count: 0,
+                },
+                vec!["开启", "防火墙设置"],
+            ),
+            (
+                unbezel_platform::WindowsElevatedInputStatus {
+                    supported: true,
+                    process_elevated: false,
+                    task_installed: true,
+                    helper_connected: false,
+                    helper_outdated: false,
+                    uipi_blocked_count: 3,
+                    helper_failed_count: 0,
+                },
+                vec!["连接助手", "关闭", "防火墙设置"],
+            ),
+            (
+                unbezel_platform::WindowsElevatedInputStatus {
+                    supported: true,
+                    process_elevated: false,
+                    task_installed: true,
+                    helper_connected: false,
+                    helper_outdated: true,
+                    uipi_blocked_count: 0,
+                    helper_failed_count: 0,
+                },
+                vec!["更新助手", "关闭", "防火墙设置"],
+            ),
+            (
+                unbezel_platform::WindowsElevatedInputStatus {
+                    supported: true,
+                    process_elevated: false,
+                    task_installed: true,
+                    helper_connected: true,
+                    helper_outdated: false,
+                    uipi_blocked_count: 0,
+                    helper_failed_count: 0,
+                },
+                vec!["关闭", "防火墙设置"],
+            ),
+        ];
+
+        for (elev_status, expected_buttons) in states {
+            let mut theme = unbezel_theme();
+            theme.motion = 0.0;
+            for (w, h) in [(1180.0_f32, 780.0_f32), (920.0_f32, 620.0_f32)] {
+                let (sink, rx) = UiEventSink::new();
+                let (tx, _commands) = tokio_mpsc::unbounded_channel();
+                let mut app = UnbezelApp::new(tx, rx, sink);
+                app.active_tab = NavTab::Settings;
+                app.settings_tab = SettingsTab::Permissions;
+                app.snap.os = "windows".to_owned();
+                app.snap.windows_elevated = elev_status.clone();
+
+                let mut ctx = cpui::Context::new(theme);
+                let mut surface = cpui::Offscreen::new(w, h, 1.0).unwrap();
+                for _ in 0..3 {
+                    ctx.frame(&mut surface, &mut app);
+                }
+                let nodes = ctx.accessibility().nodes;
+                for &label in &expected_buttons {
+                    let bounds = nodes
+                        .iter()
+                        .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+                        .and_then(|(_, n)| n.bounds())
+                        .unwrap_or_else(|| {
+                            panic!("missing Windows permission button `{label}` at {w}x{h}")
+                        });
+                    assert!(
+                        bounds.x0 >= 0.0
+                            && bounds.x1 <= f64::from(w)
+                            && bounds.y0 >= 0.0
+                            && bounds.y1 <= f64::from(h),
+                        "button `{label}` out of bounds at {w}x{h}: {bounds:?}"
+                    );
+                }
             }
-        );
+        }
     }
 
     #[test]
-    fn drop_on_direct_or_desk_tab_routes_to_direct_send() {
-        let action = classify_drop_action(NavTab::Share, "circle-home", "peer-win");
-        assert_eq!(
-            action,
-            DropAction::DirectSend {
-                target: Some("peer-win".to_owned())
-            }
-        );
+    fn table_renders_members_cleanly_across_sizes_and_themes() {
+        use cpui::accesskit::Role;
+        for mut theme in [unbezel_theme(), Theme::dark()] {
+            theme.motion = 0.0;
+            for (w, h) in [(1180.0_f32, 780.0_f32), (920.0_f32, 620.0_f32)] {
+                let (sink, rx) = UiEventSink::new();
+                let (tx, _commands) = tokio_mpsc::unbounded_channel();
+                let mut app = UnbezelApp::new(tx, rx, sink);
+                app.active_tab = NavTab::Table;
+                app.table_circle_choice = "CR-HOME-1234".into();
+                app.show_table_members = true;
+                app.snap.circles.push(state::CircleInfo {
+                    circle_id: "CR-HOME-1234".into(),
+                    name: "我家（非常长的测试茶几名称）".into(),
+                    member_spaces: vec![unbezel_proto::AuthorizedSpace {
+                        space_fp: "SP-AAAA-1111".into(),
+                        space_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                        owner_label: "家人（包含 Mac 与 Windows 多设备）".into(),
+                        added_at_ms: 1_000,
+                    }],
+                    ..Default::default()
+                });
 
-        let desk_action = classify_drop_action(NavTab::Desk, "", "");
-        assert_eq!(desk_action, DropAction::DirectSend { target: None });
+                let mut ctx = cpui::Context::new(theme);
+                let mut surface = cpui::Offscreen::new(w, h, 1.0).unwrap();
+                for _ in 0..3 {
+                    ctx.frame(&mut surface, &mut app);
+                }
+                let nodes = ctx.accessibility().nodes;
+                for label in ["收起成员", "邀请", "退出", "移出", "放文件", "放便签"]
+                {
+                    let bounds = nodes
+                        .iter()
+                        .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+                        .and_then(|(_, n)| n.bounds())
+                        .unwrap_or_else(|| panic!("missing table button `{label}` at {w}x{h}"));
+                    assert!(
+                        bounds.x0 >= 0.0
+                            && bounds.x1 <= f64::from(w)
+                            && bounds.y0 >= 0.0
+                            && bounds.y1 <= f64::from(h),
+                        "button `{label}` out of bounds at {w}x{h}: {bounds:?}"
+                    );
+                }
+            }
+        }
     }
 }

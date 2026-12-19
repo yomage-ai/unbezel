@@ -23,6 +23,7 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
     private var browser: NetServiceBrowser?
     private var resolvingServices: [NetService] = []
     private var publishedService: NetService?
+    private var serviceIDs: [String: String] = [:]
     private var peersByKey: [String: DiscoveredLanPeer] = [:]
 
     var onPeersChanged: (([DiscoveredLanPeer]) -> Void)?
@@ -52,6 +53,7 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
     }
 
     func refresh() {
+        serviceIDs.removeAll()
         peersByKey.removeAll()
         onPeersChanged?([])
         startBrowsing(localDeviceId: localDeviceId)
@@ -91,10 +93,15 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
-        resolvingServices.removeAll { $0 === service }
-        let removedName = service.name
-        peersByKey = peersByKey.filter { key, peer in
-            key != removedName && peer.id != removedName
+        resolvingServices.removeAll { candidate in
+            guard candidate.name == service.name else { return false }
+            candidate.delegate = nil
+            candidate.stop()
+            return true
+        }
+        if let removedID = serviceIDs.removeValue(forKey: service.name),
+           !serviceIDs.values.contains(removedID) {
+            peersByKey.removeValue(forKey: removedID)
         }
         emitSorted()
     }
@@ -132,6 +139,7 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
             host: ip,
             port: sender.port
         )
+        serviceIDs[sender.name] = peerId
         peersByKey[peerId] = peer
         emitSorted()
     }

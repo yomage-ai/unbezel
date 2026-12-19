@@ -12,6 +12,8 @@ struct UnbezelIOSApp: App {
                 .onChange(of: scenePhase) { phase in
                     if phase == .active {
                         store.onAppBecameActive()
+                    } else if phase == .background {
+                        store.onAppEnteredBackground()
                     }
                 }
         }

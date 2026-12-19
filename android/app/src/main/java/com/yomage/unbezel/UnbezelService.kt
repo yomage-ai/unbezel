@@ -28,6 +28,10 @@ class UnbezelService : Service(), UnbezelCallback {
     companion object {
         const val ACTION_START_LISTEN = "com.yomage.unbezel.START_LISTEN"
         const val ACTION_CONNECT = "com.yomage.unbezel.CONNECT"
+        const val ACTION_RESUME = "com.yomage.unbezel.RESUME"
+        const val ACTION_RETRY = "com.yomage.unbezel.RETRY"
+        const val ACTION_AUTO = "com.yomage.unbezel.AUTO"
+        const val ACTION_FORGET = "com.yomage.unbezel.FORGET"
         const val ACTION_STOP = "com.yomage.unbezel.STOP"
         const val ACTION_SET_ALLOW_AGENT = "com.yomage.unbezel.SET_ALLOW_AGENT"
         const val ACTION_PUSH_CLIPBOARD = "com.yomage.unbezel.PUSH_CLIPBOARD"
@@ -59,12 +63,79 @@ class UnbezelService : Service(), UnbezelCallback {
     private var wifiLock: WifiManager.WifiLock? = null
     private var initializedRole: String? = null
     private var lastWrittenClip: String = ""
-    @Volatile
-    private var activeConnectAttemptId: Long = 0L
-    @Volatile
-    private var pendingTrustAttemptId: Long = 0L
-    @Volatile
-    private var pendingTrustFp: String? = null
+    private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
+    private var activeConnectAttemptId = 0L
+    private var rememberConnection = false
+    private var listening = false
+    private var resumeAllowed = true
+    private var retryStep = 0
+    private var lastTarget = ""
+    private val retry = Runnable { restoreComputer(false) }
+    private val discoveryObserver: () -> Unit = {
+        val saved = UnbezelState.computer
+        if (saved != null && saved.canRetry && resumeAllowed && !listening &&
+            (UnbezelState.mode == "idle" || (UnbezelState.recovering && UnbezelState.mode == "connecting"))) {
+            val found = discovered(saved)
+            if (found != null && found.addr != lastTarget) restoreComputer(false)
+        }
+    }
+
+    private fun discovered(saved: SavedComputer) = UnbezelState.snapshotPeers().firstOrNull {
+        it.id == saved.id && it.fingerprint.equals(saved.code, ignoreCase = true)
+    }
+
+    private fun saveComputer(computer: SavedComputer) {
+        computer.save(prefs)
+        UnbezelState.computer = computer
+        UnbezelState.notifyChanged()
+    }
+
+    private fun scheduleRecovery(immediate: Boolean = false) {
+        mainHandler.removeCallbacks(retry)
+        if (UnbezelState.computer?.canRetry != true || !resumeAllowed || listening ||
+            UnbezelState.mode != "idle") return
+        val delays = longArrayOf(2000, 5000, 10000, 20000, 30000)
+        val delay = if (immediate) 900L else delays[retryStep.coerceAtMost(delays.lastIndex)]
+        if (!immediate) retryStep++
+        mainHandler.postDelayed(retry, delay)
+    }
+
+    private fun restoreComputer(manual: Boolean) {
+        val saved = UnbezelState.computer ?: return
+        if (listening || saved.identityChanged || (!manual && (!resumeAllowed || !saved.canRetry))) return
+        if (UnbezelState.mode != "idle" && !(UnbezelState.recovering && UnbezelState.mode == "connecting")) return
+        if (manual) {
+            saveComputer(saved.copy(paused = false))
+            retryStep = 0
+        }
+        val addr = discovered(saved)?.addr ?: saved.address
+        dial(addr, saved.pin, saved.id, remember = true, automatic = !manual)
+    }
+
+    private fun dial(target: String, fp: String, id: String, remember: Boolean, automatic: Boolean) {
+        mainHandler.removeCallbacks(retry)
+        listening = false
+        UnbezelState.recovering = automatic
+        resumeAllowed = id.isNotEmpty()
+        rememberConnection = remember
+        lastTarget = target
+        val attempt = ++activeConnectAttemptId
+        ensureNativeInit(if (prefs.getBoolean("control_role", true)) "control" else "pocket")
+        nsdManager?.unregisterService()
+        val response = JSONObject(UnbezelNative.nativeConnect(target, "top",
+            prefs.getBoolean("allow_agent", false), fp, id, attempt))
+        if (response.optBoolean("ok")) {
+            UnbezelState.mode = "connecting"
+            UnbezelState.notifyChanged()
+        } else {
+            UnbezelState.mode = "idle"
+            UnbezelState.recovering = false
+            if (!automatic) UnbezelState.emitNotice("error", response.optString("error"))
+            scheduleRecovery()
+            UnbezelState.notifyChanged()
+        }
+    }
+
     private val shelfTimeouts = HashMap<Long, Runnable>()
     private val deviceId: String by lazy {
         val raw = (Build.MODEL ?: "android").lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "-")
@@ -81,6 +152,10 @@ class UnbezelService : Service(), UnbezelCallback {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        UnbezelState.computer = SavedComputer.load(prefs)?.takeIf {
+            it.code in prefs.getStringSet(KEY_TRUSTED_FPS, emptySet()).orEmpty()
+        }
+        UnbezelState.addListener(discoveryObserver)
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.addPrimaryClipChangedListener(clipListener)
         nsdManager = NsdDiscoveryManager(this, deviceId).apply { startDiscovery() }
@@ -106,7 +181,30 @@ class UnbezelService : Service(), UnbezelCallback {
         val allowAgent = intent?.getBooleanExtra(EXTRA_ALLOW_AGENT, false) ?: false
 
         when (intent?.action) {
+            null, ACTION_RESUME -> {
+                if (UnbezelState.mode == "connected") UnbezelNative.nativeCheckConnection()
+                else scheduleRecovery(immediate = true)
+            }
+            ACTION_RETRY -> restoreComputer(true)
+            ACTION_AUTO -> UnbezelState.computer?.let { saved ->
+                val enabled = !saved.automatic
+                saveComputer(saved.copy(automatic = enabled, paused = false))
+                resumeAllowed = enabled
+                if (!enabled && UnbezelState.recovering && UnbezelState.mode == "connecting") {
+                    ++activeConnectAttemptId
+                    UnbezelNative.nativeStop()
+                    UnbezelState.mode = "idle"
+                    UnbezelState.recovering = false
+                    refreshNotification()
+                }
+                scheduleRecovery(immediate = true)
+            }
             ACTION_START_LISTEN -> {
+                mainHandler.removeCallbacks(retry)
+                ++activeConnectAttemptId
+                UnbezelState.recovering = false
+                listening = true
+                resumeAllowed = false
                 ensureNativeInit(role)
                 val trustedCsv = getTrustedFingerprintsCsv()
                 val raw = UnbezelNative.nativeStartListen(0, "top", allowAgent, trustedCsv)
@@ -122,6 +220,9 @@ class UnbezelService : Service(), UnbezelCallback {
                     refreshNotification()
                 } else {
                     val err = obj.optString("error")
+                    listening = false
+                    resumeAllowed = true
+                    scheduleRecovery()
                     UnbezelState.appendLog("error", "启动监听失败: $err")
                     UnbezelState.emitNotice("error", "启动监听失败：$err")
                 }
@@ -145,36 +246,19 @@ class UnbezelService : Service(), UnbezelCallback {
                     return START_STICKY
                 }
 
-                val attemptId = activeConnectAttemptId + 1L
-                activeConnectAttemptId = attemptId
-                if (rememberTrust && !expectedFp.isNullOrEmpty()) {
-                    pendingTrustAttemptId = attemptId
-                    pendingTrustFp = expectedFp
-                } else {
-                    pendingTrustAttemptId = 0L
-                    pendingTrustFp = null
-                }
-
-                ensureNativeInit(role)
-                nsdManager?.unregisterService()
-                val raw = UnbezelNative.nativeConnect(
-                    target,
-                    "top",
-                    allowAgent,
-                    expectedFp.orEmpty(),
-                    attemptId
-                )
-                val obj = JSONObject(raw)
-                if (!obj.optBoolean("ok")) {
-                    if (pendingTrustAttemptId == attemptId) {
-                        pendingTrustAttemptId = 0L
-                        pendingTrustFp = null
+                val saved = UnbezelState.computer
+                val known = saved != null && (saved.code.equals(expectedFp, true) ||
+                    (expectedFp.isNullOrBlank() && saved.address == target))
+                if (known && saved != null) {
+                    if (saved.identityChanged) {
+                        UnbezelState.emitNotice("error", "设备身份已变化，请取消配对后重新核对")
+                        return START_STICKY
                     }
-                    val err = obj.optString("error")
-                    UnbezelState.appendLog("error", "连接失败: $err")
-                    UnbezelState.emitNotice("error", "连接失败：$err")
+                    dial(target, saved.pin, saved.id, remember = true, automatic = false)
                 } else {
-                    UnbezelState.emitNotice("info", "正在连接 $target...")
+                    val trusted = expectedFp?.uppercase(Locale.US) in
+                        prefs.getStringSet(KEY_TRUSTED_FPS, emptySet()).orEmpty()
+                    dial(target, expectedFp.orEmpty(), "", rememberTrust || trusted, automatic = false)
                 }
             }
             ACTION_RESPOND_INBOUND -> {
@@ -192,16 +276,28 @@ class UnbezelService : Service(), UnbezelCallback {
                     refreshNotification()
                 }
             }
-            ACTION_STOP -> {
-                activeConnectAttemptId += 1L
-                pendingTrustAttemptId = 0L
-                pendingTrustFp = null
+            ACTION_STOP, ACTION_FORGET -> {
+                mainHandler.removeCallbacks(retry)
+                UnbezelState.computer?.let { saved ->
+                    if (intent.action == ACTION_FORGET) {
+                        val trusted = prefs.getStringSet(KEY_TRUSTED_FPS, emptySet()).orEmpty()
+                        prefs.edit().remove(SavedComputer.KEY).remove("last_target")
+                            .putStringSet(KEY_TRUSTED_FPS, trusted - saved.code).apply()
+                        UnbezelState.computer = null
+                    } else if (resumeAllowed) saveComputer(saved.copy(paused = true))
+                }
+                resumeAllowed = false
+                UnbezelState.recovering = false
+                listening = false
+                ++activeConnectAttemptId
                 cancelAllShelfTimeouts()
                 nsdManager?.unregisterService()
                 UnbezelNative.nativeStop()
                 UnbezelAccessibilityService.instance?.hideCursor()
                 UnbezelState.mode = "idle"
                 UnbezelState.peerLabel = ""
+                UnbezelState.peerId = ""
+                mainHandler.post { MobileBoard.clear() }
                 UnbezelState.listenAddr = ""
                 UnbezelState.rttMs = null
                 UnbezelState.pendingInbound = null
@@ -290,6 +386,12 @@ class UnbezelService : Service(), UnbezelCallback {
         } catch (_: Throwable) {
         }
         wifiLock = null
+        UnbezelState.recovering = false
+        UnbezelState.removeListener(discoveryObserver)
+        mainHandler.removeCallbacks(retry)
+        ++activeConnectAttemptId
+        listening = false
+        UnbezelState.mode = "idle"
         nsdManager?.stopAll()
         UnbezelNative.nativeStop()
         super.onDestroy()
@@ -473,39 +575,59 @@ class UnbezelService : Service(), UnbezelCallback {
 
     // --- UnbezelCallback invoked from Rust JNI threads ---
 
+    override fun onMobileTable(json: String) {
+        mainHandler.post {
+            if (UnbezelState.mode == "connected") MobileBoard.applyEvent(JSONObject(json))
+        }
+    }
+
     override fun onStateJson(json: String) {
+        mainHandler.post { applyConnectionState(json) }
+    }
+
+    private fun applyConnectionState(json: String) {
         try {
             val prevMode = UnbezelState.mode
             val obj = JSONObject(json)
             val newMode = obj.optString("mode", "idle")
+            val attemptId = obj.optLong("attempt_id", 0L)
+            if (attemptId == 0L && !listening) return
+            if (attemptId != 0L && attemptId != activeConnectAttemptId) return
             UnbezelState.mode = newMode
             if (obj.has("listen_addr")) {
                 UnbezelState.listenAddr = obj.optString("listen_addr", "")
             }
             val peerObj = obj.optJSONObject("peer")
+            UnbezelState.peerId = peerObj?.optString("id").orEmpty()
+            if (prevMode == "connected" && newMode != "connected") mainHandler.post { MobileBoard.clear() }
             UnbezelState.peerLabel = if (peerObj != null) {
-                "${peerObj.optString("id")} (${peerObj.optString("platform")})"
+                val name = peerTitle(peerObj.optString("name").ifBlank { UnbezelState.peerId })
+                "$name (${peerObj.optString("platform")})"
             } else {
                 ""
             }
-            val attemptId = obj.optLong("attempt_id", 0L)
             UnbezelState.rttMs = if (obj.has("rtt_ms")) obj.optDouble("rtt_ms") else null
-            if (newMode == "connected") {
-                val verifiedFp = obj.optString("peer_fp", "")
-                if (attemptId > 0L && attemptId == pendingTrustAttemptId) {
-                    val pending = pendingTrustFp
-                    if (pending != null && verifiedFp.equals(pending, ignoreCase = true)) {
-                        persistTrustedFingerprint(verifiedFp)
-                    }
-                    pendingTrustAttemptId = 0L
-                    pendingTrustFp = null
+            if (newMode == "connected" && prevMode != "connected") {
+                retryStep = 0
+                UnbezelState.recovering = false
+                val pin = obj.optString("peer_pin")
+                if (attemptId > 0L && rememberConnection && pin.length == 64 && UnbezelState.peerId.isNotBlank()) {
+                    val old = UnbezelState.computer?.takeIf { it.pin == pin }
+                    val saved = SavedComputer(UnbezelState.peerId, peerTitle(peerObj?.optString("name")
+                        .orEmpty().ifBlank { UnbezelState.peerId }), obj.getString("target"), pin,
+                        automatic = old?.automatic ?: true)
+                    persistTrustedFingerprint(saved.code)
+                    resumeAllowed = true
+                    saveComputer(saved)
                 }
             } else if (newMode == "idle") {
-                // Only clear pendingTrust if this idle callback belongs to the same connect attempt.
-                if (attemptId > 0L && attemptId == pendingTrustAttemptId) {
-                    pendingTrustAttemptId = 0L
-                    pendingTrustFp = null
+                if (attemptId == 0L) listening = false
+                if (obj.optBoolean("mismatch") && resumeAllowed) {
+                    UnbezelState.computer?.let { saveComputer(it.copy(identityChanged = true)) }
                 }
+                if (!UnbezelState.recovering && obj.has("error")) UnbezelState.emitNotice("error", obj.getString("error"))
+                UnbezelState.recovering = false
+                scheduleRecovery()
                 cancelAllShelfTimeouts()
                 UnbezelState.expireParkedShelf("连接已断开，请让发送方重新发送")
             }

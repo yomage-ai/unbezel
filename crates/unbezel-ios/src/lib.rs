@@ -14,7 +14,6 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use base64::Engine as _;
@@ -22,7 +21,6 @@ use serde_json::json;
 use tokio::{
     runtime::Runtime,
     sync::{mpsc, watch},
-    time::timeout,
 };
 use unbezel_platform::PlatformEvent;
 use unbezel_proto::{
@@ -419,7 +417,16 @@ pub extern "C" fn unbezel_ios_connect(
 ) -> *mut c_char {
     let target = read_c_str(target_addr);
     let edge = parse_edge(&read_c_str(side));
-    json_result(connect_inner(&target, edge, allow_agent))
+    json_result(connect_inner(&target, edge, allow_agent, String::new(), String::new(), 0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_connect_verified(
+    target: *const c_char, side: *const c_char, allow_agent: bool,
+    expected_id: *const c_char, expected_fp: *const c_char, attempt_id: i64,
+) -> *mut c_char {
+    json_result(connect_inner(&read_c_str(target), parse_edge(&read_c_str(side)), allow_agent,
+        read_c_str(expected_id), read_c_str(expected_fp), attempt_id))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -427,6 +434,9 @@ fn connect_inner(
     target_str: &str,
     side: Edge,
     allow_agent: bool,
+    expected_id: String,
+    expected_fp: String,
+    attempt_id: i64,
 ) -> Result<serde_json::Value, String> {
     let addr: SocketAddr = target_str
         .trim()
@@ -457,131 +467,65 @@ fn connect_inner(
     let allow_flag = Arc::clone(&eng.allow_agent);
 
     let join = eng.rt.spawn(async move {
-        let mut rx = plat_rx;
-        let node = match QuicNode::bind(
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            local_device.clone(),
-            identity,
-            TrustStore::allow_pairing_tofu(),
-            QuicConfig::default(),
-        ) {
-            Ok(n) => n,
+        let emit = |mut state: serde_json::Value| {
+            state["attempt_id"] = json!(attempt_id);
+            state["target"] = json!(addr.to_string());
+            bridge.emit_state(state);
+        };
+        emit(json!({"mode": "connecting"}));
+        let result = tokio::select! {
+            _ = stop_rx.changed() => {
+                emit(json!({"mode":"idle"}));
+                return plat_rx;
+            }
+            result = unbezel_runtime::mobile_link::dial(local_device.clone(), identity, addr,
+                &expected_id, &expected_fp) => result,
+        };
+        let (node, session) = match result {
+            Ok(pair) => pair,
             Err(e) => {
-                bridge.emit_log("error", &format!("创建 QUIC 端点失败: {e}"));
-                return rx;
+                let mismatch = matches!(e, unbezel_runtime::mobile_link::DialError::IdentityChanged);
+                bridge.emit_log("warn", e.message());
+                emit(json!({"mode":"idle","mismatch":mismatch,"error":e.message()}));
+                return plat_rx;
             }
         };
-
-        let mut attempt = 0u32;
+        let peer = session.remote_device().clone();
+        let fp = session.remote_fingerprint();
+        let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
+        let mut cfg = RuntimeConfig::new(side, inbox_dir);
+        cfg.allow_agent = allow_flag.load(Ordering::Acquire);
+        cfg.permission_policy = unbezel_proto::PermissionPolicy::from_allow_agent(cfg.allow_agent);
+        cfg.local_fingerprint = fp_for_task;
+        cfg.allow_agent_flag = Some(Arc::clone(&allow_flag));
+        cfg.engine_config.heartbeat_timeout_ms = 4_000;
+        let mut handle = match LivePeerRuntime::spawn_reusable(local_device, session, services, plat_rx, cfg) {
+            Ok(h) => h,
+            Err(e) => {
+                bridge.emit_log("error", &format!("启动运行时失败: {e}"));
+                emit(json!({"mode":"idle","error":e}));
+                return mpsc::unbounded_channel().1;
+            }
+        };
+        *active_peer.write().await = Some(handle.control());
+        has_remote_offer.store(false, Ordering::Relaxed);
+        emit(json!({"mode":"connected", "peer":peer, "peer_fp":fp.short_code(),
+            "peer_pin":fp.full_hex(), "rtt_ms":rtt_ms}));
+        bridge.emit_log("ok", &format!("已连接 {} | RTT {:.2}ms", peer.id, rtt_ms));
         loop {
-            if *stop_rx.borrow() {
-                break;
-            }
-            attempt = attempt.saturating_add(1);
-            bridge.emit_state(json!({
-                "mode": "connecting",
-                "target": addr.to_string(),
-            }));
-            bridge.emit_log("info", &format!("正在连接 {addr}..."));
-
-            let session = tokio::select! {
-                _ = stop_rx.changed() => break,
-                res = timeout(Duration::from_secs(6), node.connect(addr)) => match res {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        bridge.emit_log("warn", &format!("连接 {addr} 失败: {e}"));
-                        if attempt == 1 {
-                            break;
-                        }
-                        tokio::select! {
-                            _ = stop_rx.changed() => break,
-                            () = tokio::time::sleep(Duration::from_secs(2)) => continue,
-                        }
-                    }
-                    Err(_) => {
-                        bridge.emit_log("warn", &format!("连接 {addr} 超时（6s）"));
-                        if attempt == 1 {
-                            break;
-                        }
-                        tokio::select! {
-                            _ = stop_rx.changed() => break,
-                            () = tokio::time::sleep(Duration::from_secs(2)) => continue,
-                        }
-                    }
-                }
-            };
-
-            let peer = session.remote_device().clone();
-            let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
-            bridge.emit_state(json!({
-                "mode": "connected",
-                "target": addr.to_string(),
-                "peer": peer,
-                "rtt_ms": rtt_ms,
-            }));
-            bridge.emit_log(
-                "ok",
-                &format!("已连接 {} ({:?}) | RTT {:.2}ms", peer.id, peer.platform, rtt_ms),
-            );
-
-            let mut cfg = RuntimeConfig::new(side, inbox_dir.clone());
-            cfg.allow_agent = allow_flag.load(Ordering::Relaxed);
-            cfg.permission_policy =
-                unbezel_proto::PermissionPolicy::from_allow_agent(cfg.allow_agent);
-            cfg.local_fingerprint.clone_from(&fp_for_task);
-            cfg.engine_config.heartbeat_timeout_ms = 4_000;
-            let mut handle = match LivePeerRuntime::spawn_reusable(
-                local_device.clone(),
-                session,
-                services.clone(),
-                rx,
-                cfg,
-            ) {
-                Ok(h) => h,
-                Err(e) => {
-                    bridge.emit_log("error", &format!("启动运行时失败: {e}"));
-                    return mpsc::unbounded_channel().1;
-                }
-            };
-            *active_peer.write().await = Some(handle.control());
-            has_remote_offer.store(false, Ordering::Relaxed);
-
-            let mut stopped = false;
-            loop {
-                tokio::select! {
-                    _ = stop_rx.changed() => {
-                        stopped = true;
-                        break;
-                    }
-                    Some(note) = handle.notifications.recv() => {
-                        if handle_note(&bridge, &has_remote_offer, note) {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            *active_peer.write().await = None;
-            has_remote_offer.store(false, Ordering::Relaxed);
-            rx = handle
-                .shutdown_reusable()
-                .await
-                .unwrap_or_else(|_| mpsc::unbounded_channel().1);
-            if stopped {
-                break;
-            }
-            bridge.emit_log("warn", "连接中断，2 秒后自动重连...");
             tokio::select! {
                 _ = stop_rx.changed() => break,
-                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                note = handle.notifications.recv() => {
+                    let Some(note) = note else { break; };
+                    if handle_note(&bridge, &has_remote_offer, note) { break; }
+                }
             }
         }
-
+        *active_peer.write().await = None;
+        has_remote_offer.store(false, Ordering::Relaxed);
+        let rx = handle.shutdown_reusable().await.unwrap_or_else(|_| mpsc::unbounded_channel().1);
         node.close("done");
-        bridge.emit_state(json!({
-            "mode": "idle",
-            "peer": serde_json::Value::Null,
-        }));
+        emit(json!({"mode":"idle"}));
         rx
     });
 
@@ -698,6 +642,19 @@ pub extern "C" fn unbezel_ios_send_file(path: *const c_char) -> *mut c_char {
         Err("engine not initialized".to_owned())
     };
     json_result(res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_mobile_table(request: *const c_char) {
+    let request = read_c_str(request);
+    if let Ok(guard) = engine_cell().lock() && let Some(eng) = guard.as_ref() {
+        let active = Arc::clone(&eng.active_peer);
+        eng.rt.spawn(async move {
+            if let Some(peer) = active.read().await.clone() {
+                let _ = peer.send(RuntimeCommand::MobileTable(request));
+            }
+        });
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -931,6 +888,20 @@ fn dispatch_remote_action(action: AgentAction) -> *mut c_char {
     json_result(res)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_check_connection() {
+    if let Ok(guard) = engine_cell().lock()
+        && let Some(eng) = guard.as_ref()
+    {
+        let active_peer = Arc::clone(&eng.active_peer);
+        eng.rt.spawn(async move {
+            if let Some(peer) = active_peer.read().await.as_ref() {
+                let _ = peer.send(RuntimeCommand::CheckConnection);
+            }
+        });
+    }
+}
+
 fn stop_active(eng: &mut IosEngine) {
     if let Some(active) = eng.session.take() {
         let _ = active.stop_tx.send(true);
@@ -974,6 +945,10 @@ fn handle_note(
                     elapsed.as_secs_f64() * 1000.0
                 ),
             );
+            false
+        }
+        RuntimeNotification::MobileTable(value) => {
+            bridge.emit_event(&json!({"type":"mobile_table","payload":value}));
             false
         }
         RuntimeNotification::ShelfParked(item) => {

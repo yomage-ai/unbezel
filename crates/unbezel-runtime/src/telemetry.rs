@@ -13,7 +13,8 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use unbezel_proto::DisplaySpec;
+use unbezel_platform::{CaptureDiagnostics, InjectorDiagnostics, WindowsElevatedInputStatus};
+use unbezel_proto::{APP_VERSION, DisplaySpec};
 
 /// Default bounded event ring buffer size for [`FlightRecorder`].
 pub const DEFAULT_FLIGHT_RING_CAPACITY: usize = 256;
@@ -33,6 +34,8 @@ pub enum FlightEventKind {
     BulkCompleted,
     BulkError,
     DeadMansSwitch,
+    PerfSummary,
+    UipiBlocked,
     Warning,
 }
 
@@ -49,9 +52,16 @@ pub struct FlightEvent {
 
 /// Monotonic runtime telemetry counters.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TelemetryCounters {
     pub datagrams_tx: u64,
+    pub datagrams_tx_errors: u64,
     pub datagrams_rx: u64,
+    pub pointer_tx_frames: u64,
+    pub pointer_rx_frames: u64,
+    pub pointer_rx_coalesced_batches: u64,
+    pub pointer_rx_coalesced_events: u64,
+    pub pointer_rx_max_gap_ms: u64,
     pub coalesced_input_batches: u64,
     pub coalesced_input_events: u64,
     pub stale_warps_dropped: u64,
@@ -78,15 +88,28 @@ pub struct PeerRttStats {
 
 /// Serializable diagnostics snapshot exposed via `HubCommand::GetDiagnostics` and `IpcCommand::Diagnostics`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiagnosticsSnapshot {
     pub local_device_id: String,
+    pub os: String,
+    pub app_version: String,
     pub uptime_ms: u64,
     pub connected_peers: usize,
     pub ring_capacity: usize,
     pub total_events_recorded: u64,
     pub counters: TelemetryCounters,
+    pub capture: CaptureDiagnostics,
+    pub injector: InjectorDiagnostics,
+    pub windows_elevated: WindowsElevatedInputStatus,
+    pub log_file_path: Option<String>,
     pub peer_rtt: Vec<PeerRttStats>,
     pub recent_events: Vec<FlightEvent>,
+}
+
+impl Default for DiagnosticsSnapshot {
+    fn default() -> Self {
+        Self::idle("", 0)
+    }
 }
 
 impl DiagnosticsSnapshot {
@@ -94,11 +117,17 @@ impl DiagnosticsSnapshot {
     pub fn idle(local_device_id: impl Into<String>, connected_peers: usize) -> Self {
         Self {
             local_device_id: local_device_id.into(),
+            os: std::env::consts::OS.to_owned(),
+            app_version: APP_VERSION.to_owned(),
             uptime_ms: 0,
             connected_peers,
             ring_capacity: DEFAULT_FLIGHT_RING_CAPACITY,
             total_events_recorded: 0,
             counters: TelemetryCounters::default(),
+            capture: CaptureDiagnostics::default(),
+            injector: InjectorDiagnostics::default(),
+            windows_elevated: WindowsElevatedInputStatus::default(),
+            log_file_path: None,
             peer_rtt: Vec::new(),
             recent_events: Vec::new(),
         }
@@ -150,6 +179,7 @@ pub struct FlightRecorder {
     next_seq: u64,
     events: VecDeque<FlightEvent>,
     counters: TelemetryCounters,
+    interval_pointer_rx_max_gap_ms: u64,
     bulk_bytes_tx_atomic: Arc<AtomicU64>,
     rtt_stats: HashMap<String, RttAccumulator>,
 }
@@ -173,6 +203,7 @@ impl FlightRecorder {
             next_seq: 0,
             events: VecDeque::with_capacity(capacity),
             counters: TelemetryCounters::default(),
+            interval_pointer_rx_max_gap_ms: 0,
             bulk_bytes_tx_atomic: Arc::new(AtomicU64::new(0)),
             rtt_stats: HashMap::new(),
         }
@@ -227,9 +258,63 @@ impl FlightRecorder {
         self.counters.datagrams_tx = self.counters.datagrams_tx.saturating_add(1);
     }
 
+    /// Increments the outgoing unreliable datagram send-error counter (hot-path, zero-alloc).
+    pub fn inc_datagrams_tx_error(&mut self) {
+        self.counters.datagrams_tx_errors = self.counters.datagrams_tx_errors.saturating_add(1);
+    }
+
     /// Increments the incoming unreliable datagram counter (hot-path, zero-alloc).
     pub fn inc_datagrams_rx(&mut self) {
         self.counters.datagrams_rx = self.counters.datagrams_rx.saturating_add(1);
+    }
+
+    /// Increments the incoming unreliable datagram counter by `count` (used for coalesced bursts).
+    pub fn inc_datagrams_rx_by(&mut self, count: u64) {
+        self.counters.datagrams_rx = self.counters.datagrams_rx.saturating_add(count);
+    }
+
+    /// Increments outgoing pointer datagram count (`PointerDelta` / `PointerWarp`).
+    pub fn inc_pointer_tx(&mut self) {
+        self.counters.pointer_tx_frames = self.counters.pointer_tx_frames.saturating_add(1);
+    }
+
+    /// Increments incoming pointer datagram count and updates coalescing & inter-arrival gap stats.
+    pub fn record_pointer_rx(&mut self, merged_count: usize, gap_ms: Option<u64>) {
+        self.counters.pointer_rx_frames = self
+            .counters
+            .pointer_rx_frames
+            .saturating_add(merged_count as u64);
+        if merged_count > 1 {
+            self.counters.pointer_rx_coalesced_batches =
+                self.counters.pointer_rx_coalesced_batches.saturating_add(1);
+            self.counters.pointer_rx_coalesced_events = self
+                .counters
+                .pointer_rx_coalesced_events
+                .saturating_add(merged_count as u64);
+        }
+        if let Some(gap) = gap_ms
+            && gap <= 500
+        {
+            if gap > self.counters.pointer_rx_max_gap_ms {
+                self.counters.pointer_rx_max_gap_ms = gap;
+            }
+            if gap > self.interval_pointer_rx_max_gap_ms {
+                self.interval_pointer_rx_max_gap_ms = gap;
+            }
+        }
+    }
+
+    /// Returns and resets the maximum incoming pointer inter-arrival gap observed in the current
+    /// periodic reporting window (distinct from the lifetime maximum in [`TelemetryCounters`]).
+    pub const fn take_interval_pointer_rx_max_gap_ms(&mut self) -> u64 {
+        let v = self.interval_pointer_rx_max_gap_ms;
+        self.interval_pointer_rx_max_gap_ms = 0;
+        v
+    }
+
+    /// Returns a read-only view of current monotonic counters.
+    pub const fn counters(&self) -> &TelemetryCounters {
+        &self.counters
     }
 
     /// Records an input coalescing batch when `merged_count > 1` consecutive events were folded.
@@ -401,11 +486,17 @@ impl FlightRecorder {
 
         DiagnosticsSnapshot {
             local_device_id: local_device_id.to_owned(),
+            os: std::env::consts::OS.to_owned(),
+            app_version: APP_VERSION.to_owned(),
             uptime_ms,
             connected_peers: active_peers.len(),
             ring_capacity: self.capacity,
             total_events_recorded: self.next_seq,
             counters,
+            capture: CaptureDiagnostics::default(),
+            injector: InjectorDiagnostics::default(),
+            windows_elevated: WindowsElevatedInputStatus::default(),
+            log_file_path: None,
             peer_rtt,
             recent_events: self.events.iter().cloned().collect(),
         }

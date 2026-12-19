@@ -52,6 +52,8 @@ data class UiNotice(
 )
 
 object UnbezelState {
+    @Volatile var computer: SavedComputer? = null
+    @Volatile var recovering = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val noticeListeners = CopyOnWriteArrayList<(UiNotice) -> Unit>()
@@ -61,6 +63,7 @@ object UnbezelState {
     @Volatile var mode: String = "idle"
     @Volatile var fingerprint: String = ""
     @Volatile var listenAddr: String = ""
+    @Volatile var peerId = ""
     @Volatile var peerLabel: String = ""
     @Volatile var rttMs: Double? = null
     @Volatile var accessibilityConnected: Boolean = false

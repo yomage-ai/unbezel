@@ -35,6 +35,9 @@ const PEEK_HOVER_DWELL: Duration = Duration::from_millis(300);
 const OPEN_HOVER_DWELL: Duration = Duration::from_millis(720);
 const TAKEN_BADGE_TTL: Duration = Duration::from_secs(6);
 
+// Y is measured independently of the current scroll extent. A removal below
+// the fold must not rescale every other card.
+const POSITION_UNIT: f32 = 256.0;
 const FILE_CARD_W: f32 = 148.0;
 const FILE_CARD_H: f32 = 96.0;
 const PHOTO_MAX_W: f32 = 176.0;
@@ -224,13 +227,12 @@ pub(crate) fn drawer_window_options(
     display: Option<DisplaySpec>,
     state: &mut TableDrawerState,
     mode: DrawerMode,
-    themes: &(Theme, Theme),
 ) -> Options {
     let frame = state.target_frame(mode);
     state.frame = frame;
     state.frame_since = Instant::now();
     let (x, y, w, h) = drawer_window_bounds(edge, display, frame);
-    Options::new("Unbezel 共享茶几")
+    crate::desktop_window("Unbezel 共享茶几")
         .size(w, h)
         .position(x, y)
         .always_on_top(true)
@@ -240,13 +242,21 @@ pub(crate) fn drawer_window_options(
         .resizable(false)
         .focused(false)
         .skip_taskbar(true)
-        .themes(themes.0, themes.1)
+}
+
+#[derive(Debug)]
+struct PendingPosition {
+    pos: [f32; 2],
+    revision: u64,
+    created_at_ms: u64,
 }
 
 /// Interactive drag, optimistic placement & landing animation state for a spatial Coffee Table.
 #[derive(Debug, Default)]
 pub(crate) struct CoffeeTableBoardState {
     dragging_key: Option<String>,
+    menu_key: Option<String>,
+    synced_circle: String,
     grab_offset_px: (f32, f32),
     press_start_px: (f32, f32),
     live_norm_pos: (f32, f32),
@@ -254,14 +264,15 @@ pub(crate) struct CoffeeTableBoardState {
     moved: bool,
     /// Optimistic positions committed immediately on mouse-up so cards never jump back
     /// during the async backend round-trip.
-    optimistic_positions: HashMap<String, [f32; 2]>,
+    optimistic_positions: HashMap<String, PendingPosition>,
     first_seen: HashMap<String, Instant>,
     taken_at: HashMap<String, Instant>,
     last_canvas_rect: Rect,
+    scroll_viewport: Option<Rect>,
 }
 
 impl CoffeeTableBoardState {
-    /// Converts a window pointer coordinate into a normalized tabletop drop coordinate `[0..1, 0..1]`.
+    /// Converts a window pointer coordinate into a normalized tabletop drop coordinate (width fraction and vertical offset).
     pub(crate) fn pointer_to_drop_norm(&self, pointer_abs: Option<(f32, f32)>) -> Option<[f32; 2]> {
         let (px, py) = pointer_abs?;
         let r = self.last_canvas_rect;
@@ -276,7 +287,7 @@ impl CoffeeTableBoardState {
         let usable_w = (r.w - FILE_CARD_W - BOARD_PAD_X * 2.0).max(1.0);
         let usable_h = (r.h - FILE_CARD_H - BOARD_PAD_Y * 2.0).max(1.0);
         let nx = ((lx - BOARD_PAD_X - FILE_CARD_W * 0.5) / usable_w).clamp(0.0, 1.0);
-        let ny = ((ly - BOARD_PAD_Y - FILE_CARD_H * 0.5) / usable_h).clamp(0.0, 1.0);
+        let ny = (ly - BOARD_PAD_Y - FILE_CARD_H * 0.5).clamp(0.0, usable_h) / POSITION_UNIT;
         Some([nx, ny])
     }
 
@@ -284,11 +295,27 @@ impl CoffeeTableBoardState {
         self.dragging_key.is_some()
     }
 
-    // Ignore stale snapshots during a drag commit, then let either window reposition the card.
+    fn stage_position(&mut self, item: &SharedTableItemInfo, pos: [f32; 2]) {
+        self.optimistic_positions.insert(
+            item_storage_key(item),
+            PendingPosition {
+                pos,
+                revision: item.revision,
+                created_at_ms: item.created_at_ms,
+            },
+        );
+    }
+
+    // An intervening move from another device can supersede our edit before we see its echo.
     pub(crate) fn sync_positions(&mut self, snap: &AppSnapshot) {
-        self.optimistic_positions.retain(|key, pos| {
-            snap.table_item_positions.get(key).is_none_or(|saved| {
-                (saved[0] - pos[0]).abs() > 0.003 || (saved[1] - pos[1]).abs() > 0.003
+        self.optimistic_positions.retain(|key, pending| {
+            snap.shared_table_items.iter().any(|it| {
+                it.created_at_ms == pending.created_at_ms
+                    && it.revision <= pending.revision
+                    && item_storage_key(it) == *key
+            }) && snap.table_item_positions.get(key).is_none_or(|saved| {
+                (saved[0] - pending.pos[0]).abs() > 0.003
+                    || (saved[1] - pending.pos[1]).abs() > 0.003
             })
         });
     }
@@ -309,6 +336,7 @@ pub(crate) struct TableDrawerState {
     frame_since: Instant,
     floating: Option<FloatingPlacement>,
     pub(crate) os_drag_active: bool,
+    drag_circle: Option<String>,
     pub(crate) last_frame_at: Instant,
     pub(crate) expanded_at: Instant,
     pub(crate) pointer_entered_expanded: bool,
@@ -337,6 +365,7 @@ impl Default for TableDrawerState {
             frame_since: now,
             floating: None,
             os_drag_active: false,
+            drag_circle: None,
             last_frame_at: now,
             expanded_at: now,
             pointer_entered_expanded: false,
@@ -371,6 +400,19 @@ impl TableDrawerState {
         self.board.sync_positions(snap);
     }
 
+    // Keep the audience seen on drag-enter even if a snapshot removes that table.
+    fn accepts_drop(&mut self, hovering: bool, dropped: bool) -> bool {
+        if hovering && self.drag_circle.is_none() {
+            self.drag_circle = Some(self.circle_id.clone());
+        }
+        let valid = !self.circle_id.is_empty()
+            && self.drag_circle.as_ref().is_none_or(|id| id == &self.circle_id);
+        if !hovering || dropped {
+            self.drag_circle = None;
+        }
+        valid
+    }
+
     fn target_frame(&self, mode: DrawerMode) -> DrawerFrame {
         if self.expanded || self.anim_t > 0.002 {
             DrawerFrame::Expanded
@@ -388,6 +430,7 @@ impl TableDrawerState {
     }
 
     pub(crate) fn reset_window(&mut self) {
+        self.board.synced_circle.clear();
         self.floating = None;
         self.expanded = false;
         self.pinned = false;
@@ -765,6 +808,51 @@ fn tile_grid(width: f32, sizes: &[(f32, f32)]) -> (Vec<Rect>, f32) {
     (rects, (y - GAP).max(BOARD_PAD_Y) + BOARD_PAD_Y)
 }
 
+fn stable_grid(
+    width: f32,
+    items: &[&SharedTableItemInfo],
+    sizes: &[(f32, f32)],
+    snap: &AppSnapshot,
+    board: &CoffeeTableBoardState,
+) -> (Vec<Rect>, f32) {
+    if items.iter().all(|item| item.slot.is_none()) {
+        return tile_grid(width, sizes);
+    }
+    // Slots use the same three columns on all devices, including narrow side drawers.
+    // Reserve the maximum row height even before a preview arrives.
+    let cell_width = ((width - 2.0 * BOARD_PAD_X - 24.0) / 3.0).clamp(1.0, PHOTO_MAX_W);
+    let pitch = ((width - 2.0 * BOARD_PAD_X - cell_width) * 0.5).max(0.0);
+    let mut bottom = 0.0_f32;
+    let mut grid = Vec::with_capacity(items.len());
+    for (item, &(w, h)) in items.iter().zip(sizes) {
+        let slot = item.slot.unwrap_or_default().min(255);
+        let col = (slot % 3) as f32;
+        let row = (slot / 3) as f32;
+        let h = if w > cell_width && (w, h) != (FILE_CARD_W, FILE_CARD_H) {
+            h * cell_width / w
+        } else {
+            h
+        };
+        let w = w.min(cell_width);
+        let rect = Rect::new(
+            BOARD_PAD_X + col * pitch + (cell_width - w) * 0.5,
+            BOARD_PAD_Y + row * (PHOTO_MAX_H + 22.0),
+            w,
+            h,
+        );
+        let key = item_storage_key(item);
+        let y = board
+            .optimistic_positions
+            .get(&key)
+            .map(|p| &p.pos)
+            .or_else(|| snap.table_item_positions.get(&key))
+            .map_or(rect.y, |pos| BOARD_PAD_Y + pos[1] * POSITION_UNIT);
+        bottom = bottom.max(y + h + BOARD_PAD_Y);
+        grid.push(rect);
+    }
+    (grid, bottom.ceil())
+}
+
 fn norm_to_card_rect(
     nx: f32,
     ny: f32,
@@ -776,7 +864,7 @@ fn norm_to_card_rect(
     let usable_w = (canvas_w - card_w - BOARD_PAD_X * 2.0).max(0.0);
     let usable_h = (canvas_h - card_h - BOARD_PAD_Y * 2.0).max(0.0);
     let x = BOARD_PAD_X + nx.clamp(0.0, 1.0) * usable_w;
-    let y = BOARD_PAD_Y + ny.clamp(0.0, 1.0) * usable_h;
+    let y = BOARD_PAD_Y + (ny * POSITION_UNIT).clamp(0.0, usable_h);
     Rect::new(x, y, card_w, card_h)
 }
 
@@ -792,7 +880,7 @@ fn px_to_norm(
     let usable_h = (canvas_h - card_h - BOARD_PAD_Y * 2.0).max(1.0);
     (
         ((x - BOARD_PAD_X) / usable_w).clamp(0.0, 1.0),
-        ((y - BOARD_PAD_Y) / usable_h).clamp(0.0, 1.0),
+        (y - BOARD_PAD_Y).clamp(0.0, usable_h) / POSITION_UNIT,
     )
 }
 
@@ -802,10 +890,6 @@ fn point_in_rect(px: f32, py: f32, r: Rect) -> bool {
 
 fn remove_dot_rect(card: Rect) -> Rect {
     Rect::new(card.x + card.w - 22.0, card.y + 4.0, 18.0, 18.0)
-}
-
-fn action_hit_rect(card: Rect) -> Rect {
-    Rect::new(card.x + card.w - 66.0, card.y + card.h - 26.0, 60.0, 22.0)
 }
 
 /// Paints a rotated rectangular sheet around `(cx, cy)` to create macOS Finder's fanned pile look.
@@ -1250,9 +1334,9 @@ fn paint_empty_board(p: &mut Painter<'_>, has_circle: bool) {
         );
     }
     let hint = if has_circle {
-        "支持单图原比例呈现 · 多文件自动堆叠打包一起下载"
+        "成员可以自己来拿"
     } else {
-        "首次放入内容时会自动创建家庭共享圈"
+        "请先在主窗口创建或加入茶几"
     };
     for (text, font, ty, color) in [
         (
@@ -1264,6 +1348,26 @@ fn paint_empty_board(p: &mut Painter<'_>, has_circle: bool) {
         (hint, Font::ui(11.5), cy + 34.0, theme.muted_foreground),
     ] {
         p.text(font, (cx - p.measure(font, text) * 0.5, ty), text, color);
+    }
+}
+
+fn paint_transfer(p: &mut Painter<'_>, r: Rect, label: &str, fraction: f32) {
+    let font = Font::ui(10.0).bold();
+    let rect = Rect::new(r.x + 4.0, r.y + r.h - 26.0, r.w - 8.0, 22.0);
+    p.rounded(rect, 7.0, Color::hex(0x18233B));
+    let text = truncate_to_width(p, font, label, rect.w - 8.0);
+    p.text(
+        font,
+        (rect.x + 4.0, rect.y + 3.0),
+        text,
+        Color::hex(0xFFFFFF),
+    );
+    if fraction > 0.0 {
+        p.rounded(
+            Rect::new(rect.x + 4.0, rect.y + 18.0, (rect.w - 8.0) * fraction, 2.0),
+            1.0,
+            p.theme().accent_foreground,
+        );
     }
 }
 
@@ -1279,15 +1383,29 @@ pub(crate) fn render_coffee_table_canvas(
     drawer_edge: Option<Edge>,
     thumbs: &HashMap<String, Vec<Bitmap>>,
     board: &mut CoffeeTableBoardState,
+    backend_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
     commands: &mut Vec<UiCommand>,
     feedback_out: &mut Option<String>,
 ) -> bool {
-    let items: Vec<&SharedTableItemInfo> = snap
+    if !circle_id.is_empty() && board.synced_circle != circle_id {
+        circle_id.clone_into(&mut board.synced_circle);
+        let _ = backend_tx.send(UiCommand::SyncTable(circle_id.to_owned()));
+    }
+    let mut items: Vec<&SharedTableItemInfo> = snap
         .shared_table_items
         .iter()
         .filter(|it| circle_id.is_empty() || it.circle_id == circle_id)
         .collect();
 
+    items.sort_by_key(|it| {
+        let key = item_storage_key(it);
+        (
+            board.dragging_key.as_ref() == Some(&key),
+            board.optimistic_positions.contains_key(&key),
+            it.revision.max(it.created_at_ms),
+            key,
+        )
+    });
     let mut started_os_drag = false;
     ui.column().w_fill().children(|ui| {
         let sizes: Vec<_> = items
@@ -1296,7 +1414,10 @@ pub(crate) fn render_coffee_table_canvas(
                 tile_visual_size(thumbs.get(&item_storage_key(item)).and_then(|v| v.first()))
             })
             .collect();
-        let (grid, needed) = tile_grid(ui.available_width(), &sizes);
+        let (grid, needed) = stable_grid(ui.available_width(), &items, &sizes, snap, board);
+        if needed <= height {
+            board.scroll_viewport = None;
+        }
         let mut paint = |ui: &mut Ui<'_>| {
             started_os_drag = render_coffee_table_canvas_inner(
                 ui,
@@ -1308,12 +1429,14 @@ pub(crate) fn render_coffee_table_canvas(
                 drawer_edge,
                 thumbs,
                 board,
+                backend_tx,
                 commands,
                 feedback_out,
             );
         };
         if needed > height {
-            ui.scroll().w_fill().h(height).children(paint);
+            let ((), viewport) = ui.scroll().w_fill().h(height).children_with_response(paint);
+            board.scroll_viewport = Some(viewport.rect());
         } else {
             paint(ui);
         }
@@ -1359,6 +1482,7 @@ fn render_coffee_table_canvas_inner(
     drawer_edge: Option<Edge>,
     thumbs: &HashMap<String, Vec<Bitmap>>,
     board: &mut CoffeeTableBoardState,
+    backend_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
     commands: &mut Vec<UiCommand>,
     feedback_out: &mut Option<String>,
 ) -> bool {
@@ -1389,13 +1513,12 @@ fn render_coffee_table_canvas_inner(
     let mut overlay_resp = None;
 
     ui.stack().w_fill().h(height).children(|ui| {
-        // Layer 1: Tabletop background + fanned stack backing sheets + card frames / non-photo cards
+        // Compute one ordered set of rectangles for paint, hover and hit testing.
         let _ = ui.canvas(Sizing::FILL, height).rounded(12).paint(|p| {
             let (w, h) = p.size();
             if w <= 1.0 || h <= 1.0 {
                 return;
             }
-            let theme = *p.theme();
             paint_board(p, hovering_os_files);
 
             for (idx, item) in items.iter().enumerate() {
@@ -1403,7 +1526,7 @@ fn render_coffee_table_canvas_inner(
                 let (cw, ch) = (grid[idx].w, grid[idx].h);
                 let (nx, ny) = if board.dragging_key.as_deref() == Some(key.as_str()) {
                     board.live_norm_pos
-                } else if let Some(&[ox, oy]) = board.optimistic_positions.get(&key) {
+                } else if let Some([ox, oy]) = board.optimistic_positions.get(&key).map(|p| p.pos) {
                     (ox, oy)
                 } else if let Some(&[sx, sy]) = snap.table_item_positions.get(&key) {
                     (sx, sy)
@@ -1445,119 +1568,91 @@ fn render_coffee_table_canvas_inner(
 
             if items.is_empty() && !hovering_os_files {
                 paint_empty_board(p, !snap.circles.is_empty());
-                return;
-            }
-
-            for (idx, item) in items.iter().enumerate() {
-                let key = &card_rects[idx].0;
-                let r = anim_rects[idx];
-                let dragging = board.dragging_key.as_deref() == Some(key.as_str());
-                let hovered =
-                    board.dragging_key.is_none() && hovered_key.as_deref() == Some(key.as_str());
-                let landing_t = board.first_seen.get(key).map_or(1.0, |at| {
-                    (now.saturating_duration_since(*at).as_secs_f32() * 1000.0 / LANDING_ANIM_MS)
-                        .clamp(0.0, 1.0)
-                });
-                let taken = board.taken_at.contains_key(key);
-                let has_photo = thumbs.get(key).is_some_and(|v| !v.is_empty());
-
-                // Draw macOS-style fanned tilted sheets behind multi-file stacks
-                if item.files.len() > 1 {
-                    paint_macos_stack_fan(p, r, &theme, item.files.len());
-                }
-
-                if has_photo {
-                    paint_photo_card_chrome(p, r, hovered, dragging, landing_t);
-                } else {
-                    paint_non_photo_card(p, item, r, hovered, dragging, landing_t, taken);
-                }
             }
         });
 
-        // Layer 2: Stable-order image bitmaps (never reorder keys mid-drag to avoid 1-frame flicker!)
-        for (idx, (key, _)) in card_rects.iter().enumerate() {
-            let Some(bitmaps) = thumbs.get(key) else {
-                continue;
-            };
-            let Some(hero) = bitmaps.first() else {
-                continue;
-            };
-            let r = anim_rects[idx];
-            ui.key(key, |ui| {
-                // If stack has 2nd/3rd real photos, peek them slightly behind left/right of hero!
-                if let Some(back_left) = bitmaps.get(1) {
-                    let bw = (r.w * 0.80).max(52.0);
-                    let bh = (r.h * 0.80).max(52.0);
-                    ui.container(
-                        Style::column()
-                            .absolute()
-                            .left((r.x - STACK_PAD).max(2.0))
-                            .top(r.y + (r.h - bh) * 0.5 + 3.0)
-                            .w(bw)
-                            .h(bh)
-                            .rounded(8)
-                            .overflow_hidden(),
-                    )
-                    .children(|ui| {
-                        ui.image(back_left).size(bw, bh);
-                    });
-                }
-                if let Some(back_right) = bitmaps.get(2) {
-                    let bw = (r.w * 0.80).max(52.0);
-                    let bh = (r.h * 0.80).max(52.0);
-                    ui.container(
-                        Style::column()
-                            .absolute()
-                            .left(r.x + r.w - bw + STACK_PAD)
-                            .top(r.y + (r.h - bh) * 0.5 + 2.0)
-                            .w(bw)
-                            .h(bh)
-                            .rounded(8)
-                            .overflow_hidden(),
-                    )
-                    .children(|ui| {
-                        ui.image(back_right).size(bw, bh);
-                    });
-                }
-
-                // Full-bleed natural-aspect-ratio hero photo!
-                ui.container(
-                    Style::column()
-                        .absolute()
-                        .left(r.x)
-                        .top(r.y)
-                        .w(r.w)
-                        .h(r.h)
-                        .rounded(9)
-                        .overflow_hidden(),
-                )
-                .children(|ui| {
-                    ui.image(hero).size(r.w, r.h);
-                });
+        // Paint and hit-test in the same order. Interleaving each card's layers
+        // keeps a photo or its controls from covering a file dragged above it.
+        for ((item, (key, _)), &r) in items.iter().zip(&card_rects).zip(&anim_rects) {
+            let dragging = board.dragging_key.as_deref() == Some(key.as_str());
+            let hovered =
+                board.dragging_key.is_none() && hovered_key.as_deref() == Some(key.as_str());
+            let landing_t = board.first_seen.get(key).map_or(1.0, |at| {
+                (now.saturating_duration_since(*at).as_secs_f32() * 1000.0 / LANDING_ANIM_MS)
+                    .clamp(0.0, 1.0)
             });
-        }
+            let taken = board.taken_at.contains_key(key);
+            let has_photo = thumbs.get(key).is_some_and(|v| !v.is_empty());
 
-        // Layer 3: Transparent interactive overlay (badges, hover captions, drop halo, 100% of pointer input)
-        let resp = ui
-            .canvas(Sizing::FILL, height)
-            .rounded(12)
-            .track_pointer()
-            .paint(|p| {
-                let (w, h) = p.size();
-                if w <= 1.0 || h <= 1.0 {
-                    return;
+            ui.key(key, |ui| {
+                ui.canvas(Sizing::FILL, height).paint(|p| {
+                    let theme = *p.theme();
+                    // Draw macOS-style fanned tilted sheets behind multi-file stacks
+                    if item.files.len() > 1 {
+                        paint_macos_stack_fan(p, r, &theme, item.files.len());
+                    }
+
+                    if has_photo {
+                        paint_photo_card_chrome(p, r, hovered, dragging, landing_t);
+                    } else {
+                        paint_non_photo_card(p, item, r, hovered, dragging, landing_t, taken);
+                    }
+                });
+                if let Some(bitmaps) = thumbs.get(key)
+                    && let Some(hero) = bitmaps.first()
+                {
+                    // If stack has 2nd/3rd real photos, peek them slightly behind left/right of hero!
+                    if let Some(back_left) = bitmaps.get(1) {
+                        let bw = (r.w * 0.80).max(52.0);
+                        let bh = (r.h * 0.80).max(52.0);
+                        ui.container(
+                            Style::column()
+                                .absolute()
+                                .left((r.x - STACK_PAD).max(2.0))
+                                .top(r.y + (r.h - bh) * 0.5 + 3.0)
+                                .w(bw)
+                                .h(bh)
+                                .rounded(8)
+                                .overflow_hidden(),
+                        )
+                        .children(|ui| {
+                            ui.image(back_left).size(bw, bh);
+                        });
+                    }
+                    if let Some(back_right) = bitmaps.get(2) {
+                        let bw = (r.w * 0.80).max(52.0);
+                        let bh = (r.h * 0.80).max(52.0);
+                        ui.container(
+                            Style::column()
+                                .absolute()
+                                .left(r.x + r.w - bw + STACK_PAD)
+                                .top(r.y + (r.h - bh) * 0.5 + 2.0)
+                                .w(bw)
+                                .h(bh)
+                                .rounded(8)
+                                .overflow_hidden(),
+                        )
+                        .children(|ui| {
+                            ui.image(back_right).size(bw, bh);
+                        });
+                    }
+
+                    // Full-bleed natural-aspect-ratio hero photo!
+                    ui.container(
+                        Style::column()
+                            .absolute()
+                            .left(r.x)
+                            .top(r.y)
+                            .w(r.w)
+                            .h(r.h)
+                            .rounded(9)
+                            .overflow_hidden(),
+                    )
+                    .children(|ui| {
+                        ui.image(hero).size(r.w, r.h);
+                    });
                 }
-                let theme = *p.theme();
-
-                for (idx, item) in items.iter().enumerate() {
-                    let key = &card_rects[idx].0;
-                    let r = anim_rects[idx];
-                    let dragging = board.dragging_key.as_deref() == Some(key.as_str());
-                    let hovered = board.dragging_key.is_none()
-                        && hovered_key.as_deref() == Some(key.as_str());
-                    let taken = board.taken_at.contains_key(key);
-                    let has_photo = thumbs.get(key).is_some_and(|v| !v.is_empty());
-
+                ui.canvas(Sizing::FILL, height).paint(|p| {
                     if has_photo {
                         paint_photo_card_overlay(p, item, r, hovered, dragging, taken);
                     } else if item.is_local && hovered && !dragging {
@@ -1569,7 +1664,24 @@ fn render_coffee_table_canvas_inner(
                             Color::hex(0xFFFFFF),
                         );
                     }
+                    if let Some(label) = &item.transfer_label {
+                        paint_transfer(p, r, label, item.transfer_fraction);
+                    }
+                });
+            });
+        }
+
+        // A single transparent overlay owns all pointer input and the drop halo.
+        let resp = ui
+            .canvas(Sizing::FILL, height)
+            .rounded(12)
+            .track_pointer()
+            .paint(|p| {
+                let (w, h) = p.size();
+                if w <= 1.0 || h <= 1.0 {
+                    return;
                 }
+                let theme = *p.theme();
 
                 if hovering_os_files {
                     p.rounded(
@@ -1600,10 +1712,12 @@ fn render_coffee_table_canvas_inner(
                         items.iter().find(|it| item_storage_key(it) == *drag_key)
                     && !drag_item.is_text
                 {
-                    let hint = if !drag_item.local_paths.is_empty() {
-                        "拖出茶几边缘可直接放到桌面 / 访达"
-                    } else if !drag_item.is_local && drag_item.source_online {
-                        "拖出边缘将先拉取到本地，完成后可直接拖出"
+                    let hint = if !cfg!(target_os = "macos") {
+                        "点击卡片下载文件"
+                    } else if !drag_item.local_paths.is_empty()
+                        || (!drag_item.is_local && drag_item.source_online)
+                    {
+                        "拖出茶几，松开即可保存到桌面或访达"
                     } else {
                         "源文件已移动或来源离线"
                     };
@@ -1640,6 +1754,102 @@ fn render_coffee_table_canvas_inner(
             .map(|(i, _)| i)
     });
 
+    if resp.secondary_clicked() {
+        board.menu_key = hit_index.map(|idx| card_rects[idx].0.clone());
+    }
+    if let Some(idx) = card_rects
+        .iter()
+        .position(|(key, _)| Some(key) == board.menu_key.as_ref())
+    {
+        let (key, rect) = &card_rects[idx];
+        let item = items[idx];
+        let _ = ui.context_menu(&resp).children(|ui| {
+            if item.is_text {
+                if ui.menu_item("复制全文").icon(IconName::Copy).clicked() {
+                    ui.copy_text(&item.text);
+                    board.taken_at.insert(key.clone(), now);
+                }
+            } else {
+                if item.files.len() == 1
+                    && (item.source_online || !item.local_paths.is_empty())
+                    && ui.menu_item("另存为…").icon(IconName::FolderOpen).clicked()
+                {
+                    crate::table_drag::save_as(item, backend_tx.clone());
+                }
+                if !item.is_local
+                    && ui
+                        .menu_item(if item.source_online {
+                            "下载到本机"
+                        } else {
+                            "来源离线"
+                        })
+                        .icon(IconName::Download)
+                        .disabled(!item.source_online)
+                        .clicked()
+                {
+                    commands.push(UiCommand::TakeTableItem {
+                        circle_id: item.circle_id.clone(),
+                        payload_id: item.id,
+                        from: item.source.clone(),
+                    });
+                }
+                if let Some(path) = item.local_paths.first() {
+                    if ui
+                        .menu_item(if cfg!(target_os = "macos") {
+                            "在访达中显示"
+                        } else {
+                            "打开所在位置"
+                        })
+                        .icon(IconName::FolderOpen)
+                        .clicked()
+                    {
+                        commands.push(UiCommand::RevealTablePath(path.into()));
+                    }
+                    if ui.menu_item("复制本地路径").clicked() {
+                        ui.copy_text(item.local_paths.join("\n"));
+                    }
+                }
+                if ui.menu_item("复制文件名").icon(IconName::Copy).clicked() {
+                    ui.copy_text(item.files.join("\n"));
+                }
+            }
+            ui.menu_separator();
+            if ui.menu_item("置于顶层").icon(IconName::Layers).clicked() {
+                let (x, y) =
+                    px_to_norm(rect.x, rect.y, rect.w, rect.h, canvas_rect.w, canvas_rect.h);
+                board.stage_position(item, [x, y]);
+                commands.push(UiCommand::SetTableItemPosition {
+                    key: key.clone(),
+                    x,
+                    y,
+                });
+            }
+            if item.is_local && ui.menu_item("从茶几撤回").danger().clicked() {
+                commands.push(UiCommand::RemoveTableItem {
+                    circle_id: item.circle_id.clone(),
+                    payload_id: item.id,
+                });
+            }
+        });
+    }
+
+    if board.menu_key.is_none() && !board.synced_circle.is_empty() {
+        let _ = ui.context_menu(&resp).children(|ui| {
+            if ui.menu_item("重新同步茶几").clicked() {
+                commands.push(UiCommand::SyncTable(board.synced_circle.clone()));
+            }
+            if !items.is_empty()
+                && ui
+                    .menu_item("整理当前茶几")
+                    .icon(IconName::Layers)
+                    .clicked()
+            {
+                commands.push(UiCommand::ClearTableItemPositions {
+                    circle_id: board.synced_circle.clone(),
+                });
+            }
+        });
+    }
     if board.dragging_key.is_some() {
         ui.set_cursor(CursorIcon::Grabbing);
     } else if resp.hovered() && hit_index.is_some() {
@@ -1663,31 +1873,7 @@ fn render_coffee_table_canvas_inner(
                 return false;
             }
 
-            if point_in_rect(lx, ly, action_hit_rect(*rect)) {
-                if item.is_text {
-                    ui.copy_text(&item.text);
-                    board.taken_at.insert(key.clone(), now);
-                    *feedback_out = Some("已复制便签文字到本机剪贴板".to_owned());
-                    board.was_pressed = true;
-                    return false;
-                } else if !item.is_local && item.source_online {
-                    commands.push(UiCommand::TakeTableItem {
-                        circle_id: item.circle_id.clone(),
-                        payload_id: item.id,
-                        from: item.source.clone(),
-                    });
-                    board.taken_at.insert(key.clone(), now);
-                    let msg = if item.files.len() > 1 {
-                        format!("正在一起下载这堆 {} 个文件到收件箱", item.files.len())
-                    } else {
-                        format!("正在拿取「{}」到收件箱", item_display_title(item))
-                    };
-                    *feedback_out = Some(msg);
-                    board.was_pressed = true;
-                    return false;
-                }
-            }
-
+            // Wait for release even over the action label so the entire card is draggable.
             board.dragging_key = Some(key.clone());
             board.grab_offset_px = (lx - rect.x, ly - rect.y);
             board.press_start_px = (lx, ly);
@@ -1695,9 +1881,7 @@ fn render_coffee_table_canvas_inner(
                 px_to_norm(rect.x, rect.y, rect.w, rect.h, canvas_rect.w, canvas_rect.h);
             board.moved = false;
         }
-    } else if pressed_now
-        && let Some(drag_key) = board.dragging_key.clone()
-    {
+    } else if pressed_now && let Some(drag_key) = board.dragging_key.clone() {
         if let Some((lx, ly)) = local_ptr {
             let dist_sq =
                 (lx - board.press_start_px.0).powi(2) + (ly - board.press_start_px.1).powi(2);
@@ -1715,55 +1899,31 @@ fn render_coffee_table_canvas_inner(
                     px_to_norm(nx_px, ny_px, cw, ch, canvas_rect.w, canvas_rect.h);
             }
         }
+        // The scroll content can be much taller than the window. Hand off at the
+        // visible edge, keeping card positioning in the full canvas coordinates.
+        let viewport = board.scroll_viewport.unwrap_or(canvas_rect);
+        let offset = (canvas_rect.x - viewport.x, canvas_rect.y - viewport.y);
         if should_start_outbound_drag(
-            local_ptr,
-            board.press_start_px,
-            canvas_rect,
+            local_ptr.map(|(x, y)| (x + offset.0, y + offset.1)),
+            (
+                board.press_start_px.0 + offset.0,
+                board.press_start_px.1 + offset.1,
+            ),
+            viewport,
             drawer_edge,
             board.moved,
         ) && let Some(item) = items.iter().find(|it| item_storage_key(it) == drag_key)
             && !item.is_text
         {
-            let drag_paths: Vec<std::path::PathBuf> = item
-                .local_paths
-                .iter()
-                .map(std::path::PathBuf::from)
-                .filter(|p| p.exists())
-                .collect();
-            if !drag_paths.is_empty() {
-                match unbezel_platform::start_os_file_drag(&drag_paths) {
-                    Ok(()) => {
-                        board.dragging_key = None;
-                        board.moved = false;
-                        board.was_pressed = true;
-                        board.taken_at.insert(drag_key, now);
-                        let msg = if drag_paths.len() > 1 {
-                            format!("已拖出这堆 {} 个文件，可松手放到桌面或访达", drag_paths.len())
-                        } else {
-                            format!("已拖出「{}」，可松手放到桌面或访达", item_display_title(item))
-                        };
-                        *feedback_out = Some(msg);
-                        return true;
-                    }
-                    Err(e) => {
-                        *feedback_out = Some(format!("无法启动系统拖出：{e}"));
-                    }
+            board.dragging_key = None;
+            board.moved = false;
+            board.was_pressed = true;
+            match crate::table_drag::start(item, backend_tx) {
+                Ok(()) => return true,
+                Err(e) => {
+                    *feedback_out = Some(format!("无法拖出：{e}"));
+                    return false;
                 }
-            } else if !item.is_local && item.source_online {
-                board.dragging_key = None;
-                board.moved = false;
-                board.was_pressed = true;
-                board.taken_at.insert(drag_key, now);
-                commands.push(UiCommand::TakeTableItem {
-                    circle_id: item.circle_id.clone(),
-                    payload_id: item.id,
-                    from: item.source.clone(),
-                });
-                *feedback_out = Some(format!(
-                    "正在拉取「{}」到本地，完成后即可直接拖出（已存入收件箱）",
-                    item_display_title(item)
-                ));
-                return false;
             }
         }
     } else if (!pressed_now || resp.released())
@@ -1771,9 +1931,13 @@ fn render_coffee_table_canvas_inner(
     {
         if board.moved {
             let [nx, ny] = [board.live_norm_pos.0, board.live_norm_pos.1];
-            board.optimistic_positions.insert(key.clone(), [nx, ny]);
+            if let Some(item) = items.iter().find(|it| item_storage_key(it) == key) {
+                board.stage_position(item, [nx, ny]);
+            }
             commands.push(UiCommand::SetTableItemPosition { key, x: nx, y: ny });
-        } else if let Some(item) = items.iter().find(|it| item_storage_key(it) == key) {
+        } else if let Some(idx) = hit_index
+            && let Some(item) = items.get(idx).filter(|it| item_storage_key(it) == key)
+        {
             if item.is_text {
                 ui.copy_text(&item.text);
                 board.taken_at.insert(key, now);
@@ -1784,11 +1948,10 @@ fn render_coffee_table_canvas_inner(
                     payload_id: item.id,
                     from: item.source.clone(),
                 });
-                board.taken_at.insert(key, now);
                 let msg = if item.files.len() > 1 {
-                    format!("正在一起下载这堆 {} 个文件到收件箱", item.files.len())
+                    format!("正在下载 {} 个文件到默认接收目录", item.files.len())
                 } else {
-                    format!("正在拿取「{}」到收件箱", item_display_title(item))
+                    format!("正在下载「{}」到默认接收目录", item_display_title(item))
                 };
                 *feedback_out = Some(msg);
             }
@@ -2116,6 +2279,7 @@ pub(crate) fn render_table_drawer(
     snap: &AppSnapshot,
     thumbs: &HashMap<String, Vec<Bitmap>>,
     state: &mut TableDrawerState,
+    backend_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
     commands: &mut Vec<UiCommand>,
     open_full_table: &mut bool,
     close_drawer: &mut bool,
@@ -2192,10 +2356,9 @@ pub(crate) fn render_table_drawer(
     let active_circle = snap
         .circles
         .iter()
-        .find(|c| c.circle_id == state.circle_id)
-        .or_else(|| snap.circles.first());
+        .find(|c| c.circle_id == state.circle_id);
     let target_cid = active_circle.map_or_default(|c| c.circle_id.clone());
-    let target_name = active_circle.map_or("我家", |c| c.name.as_str()).to_owned();
+    let target_name = active_circle.map_or("暂无茶几", |c| c.name.as_str()).to_owned();
 
     // Handle native OS file/folder/text drops directly onto the floating drawer at the cursor spot.
     let drop_pos = (state.frame == DrawerFrame::Expanded && window_ready_for_expand)
@@ -2207,8 +2370,11 @@ pub(crate) fn render_table_drawer(
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .collect();
-    if active_circle.is_none() && (!dropped_files.is_empty() || ui.dropped_text().is_some()) {
-        state.last_drop_feedback = Some(("请先创建或加入共享圈".to_owned(), now));
+    let dropped = !dropped_files.is_empty() || ui.dropped_text().is_some();
+    let valid_target = state.accepts_drop(ui.files_hovering() || ui.text_hovering(), dropped);
+    if dropped && !valid_target {
+        state.os_drag_active = false;
+        state.last_drop_feedback = Some(("未分享，请重新选择茶几".to_owned(), now));
     } else if !dropped_files.is_empty() {
         let count = dropped_files.len();
         commands.push(UiCommand::PublishTableFiles {
@@ -2261,8 +2427,7 @@ pub(crate) fn render_table_drawer(
         && ui.window_position().is_some_and(|(left, top)| {
             unbezel_platform::mac::global_pointer_position()
                 .is_some_and(|(x, y)| Rect::new(left, top, win_w, win_h).contains(x, y))
-        })
-    {
+        }) {
         // Without a local hover, leaving may not generate a redraw either.
         ui.request_repaint_after(AUTO_COLLAPSE_AFTER_LEAVE);
         true
@@ -2351,22 +2516,27 @@ pub(crate) fn render_table_drawer(
                             }
                         });
                         ui.row().gap(4).items_center().children(|ui| {
-                            if !snap.table_item_positions.is_empty()
+                            if snap
+                                .shared_table_items
+                                .iter()
+                                .any(|it| it.circle_id == target_cid)
                                 && ui
                                     .button("整理")
                                     .icon(IconName::Layers)
                                     .icon_only()
                                     .ghost()
                                     .small()
-                                    .tooltip("重置所有共享圈的卡片位置，按网格排列")
+                                    .tooltip("按网格整理当前茶几的卡片，成员同步可见")
                                     .clicked()
                             {
-                                commands.push(UiCommand::ClearTableItemPositions);
+                                commands.push(UiCommand::ClearTableItemPositions {
+                                    circle_id: target_cid.clone(),
+                                });
                             }
                             let label = if state.pinned {
                                 "取消固定"
                             } else {
-                                "固定抽屉"
+                                "固定小窗"
                             };
                             let pin = ui
                                 .button(label)
@@ -2393,7 +2563,7 @@ pub(crate) fn render_table_drawer(
                                     _ => IconName::ChevronUp,
                                 })
                                 .icon_only()
-                                .tooltip("收起抽屉")
+                                .tooltip("收起小窗")
                                 .ghost()
                                 .small()
                                 .clicked()
@@ -2421,7 +2591,7 @@ pub(crate) fn render_table_drawer(
                                 .icon_only()
                                 .ghost()
                                 .small()
-                                .tooltip("隐藏悬浮抽屉（拖文件、按 ⌥⇧T 或从托盘可再次唤出）")
+                                .tooltip("隐藏小窗（拖文件、按 ⌥⇧T 或从托盘可再次唤出）")
                                 .clicked()
                             {
                                 state.pinned = false;
@@ -2443,6 +2613,7 @@ pub(crate) fn render_table_drawer(
                     Some(state.edge),
                     thumbs,
                     &mut state.board,
+                    backend_tx,
                     commands,
                     &mut board_feedback,
                 );
@@ -2462,10 +2633,21 @@ pub(crate) fn render_table_drawer(
                     .justify_between()
                     .gap(6)
                     .children(|ui| {
-                        let status_msg = if state.os_drag_active || hovering_files {
-                            "松开文件即可分享到当前共享圈"
+                        let status_msg = if unbezel_platform::os_outbound_drag_active() {
+                            "松开即可保存到目标位置"
+                        } else if state.os_drag_active || hovering_files {
+                            "松开文件即可分享到当前茶几"
                         } else if let Some((message, _)) = &state.last_drop_feedback {
                             message.as_str()
+                        } else if cfg!(target_os = "macos")
+                            && snap.shared_table_items.iter().any(|item| {
+                                item.circle_id == target_cid
+                                    && !item.is_text
+                                    && !item.is_local
+                                    && (item.source_online || !item.local_paths.is_empty())
+                            })
+                        {
+                            "点击下载，或拖到桌面和访达"
                         } else if state.pinned {
                             "已固定 · 拖入文件即可分享"
                         } else {
@@ -2481,40 +2663,15 @@ pub(crate) fn render_table_drawer(
                             .truncate()
                             .w(Sizing::FILL);
 
-                        ui.row().gap(4).items_center().children(|ui| {
-                            if let Some(latest) = snap.shelf_files.first()
-                                && ui
-                                    .button("显示最近下载")
-                                    .icon(IconName::FolderOpen)
-                                    .icon_only()
-                                    .ghost()
-                                    .small()
-                                    .tooltip(&latest.relative_path)
-                                    .clicked()
-                            {
-                                commands.push(UiCommand::RevealFile { id: latest.id });
-                            }
-                            if ui
-                                .button("收件箱")
-                                .icon(IconName::Inbox)
-                                .icon_only()
-                                .tooltip("打开收件箱")
-                                .ghost()
-                                .small()
-                                .clicked()
-                            {
-                                commands.push(UiCommand::OpenInbox);
-                            }
-                            if ui.button("放文件").primary().small().clicked() {
-                                state.pinned = true;
-                                state.auto_collapse_at = None;
-                                commands.push(UiCommand::PickTableFiles {
-                                    circle_id: target_cid.clone(),
-                                    note: None,
-                                    pick_folder: false,
-                                });
-                            }
-                        });
+                        if active_circle.is_some() && ui.button("放文件").primary().small().clicked() {
+                            state.pinned = true;
+                            state.auto_collapse_at = None;
+                            commands.push(UiCommand::PickTableFiles {
+                                circle_id: target_cid.clone(),
+                                note: None,
+                                pick_folder: false,
+                            });
+                        }
                     });
             });
     });
@@ -2525,12 +2682,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn drawer_does_not_publish_to_a_replacement_table() {
+        let mut drawer = TableDrawerState::default();
+        assert!(!drawer.accepts_drop(false, true));
+        drawer.circle_id = "family".into();
+        assert!(drawer.accepts_drop(true, false));
+        drawer.circle_id = "work".into();
+        assert!(!drawer.accepts_drop(true, false));
+        assert!(!drawer.accepts_drop(false, true));
+        assert!(drawer.accepts_drop(false, true));
+    }
+
+    #[test]
     fn pending_drag_survives_stale_snapshots_but_yields_to_the_saved_position() {
         let mut board = CoffeeTableBoardState::default();
         let mut snap = AppSnapshot::default();
-        board
-            .optimistic_positions
-            .insert("device:3".into(), [0.1, 0.7]);
+        snap.shared_table_items.push(SharedTableItemInfo {
+            source: "device".into(),
+            id: 3,
+            ..Default::default()
+        });
+        board.stage_position(&snap.shared_table_items[0], [0.1, 0.7]);
         board.sync_positions(&snap);
         assert_eq!(board.optimistic_positions.len(), 1);
         snap.table_item_positions
@@ -2541,6 +2713,35 @@ mod tests {
             .insert("device:3".into(), [0.1, 0.7]);
         board.sync_positions(&snap);
         assert!(board.optimistic_positions.is_empty());
+        board.stage_position(&snap.shared_table_items[0], [0.6, 0.3]);
+        snap.shared_table_items[0].revision += 1;
+        board.sync_positions(&snap);
+        assert!(board.optimistic_positions.is_empty());
+    }
+
+    #[test]
+    fn removing_a_card_preserves_slots_and_free_positions_even_when_scroll_height_changes() {
+        let first = SharedTableItemInfo {
+            slot: Some(0),
+            ..Default::default()
+        };
+        let last = SharedTableItemInfo {
+            slot: Some(7),
+            id: 7,
+            ..Default::default()
+        };
+        let board = CoffeeTableBoardState::default();
+        let snap = AppSnapshot::default();
+        let size = (FILE_CARD_W, FILE_CARD_H);
+        for width in [404.0, 648.0, 922.0] {
+            let (before, _) = stable_grid(width, &[&first, &last], &[size, size], &snap, &board);
+            let (after, h) = stable_grid(width, &[&last], &[size], &snap, &board);
+            assert_eq!(before[1], after[0]);
+            assert!(after[0].y + after[0].h <= h);
+            let (x, y) = px_to_norm(94.0, 152.0, size.0, size.1, width, 910.0);
+            let updated = norm_to_card_rect(x, y, size.0, size.1, width, 315.0);
+            assert!((updated.y - 152.0).abs() < 0.01);
+        }
     }
 
     #[test]
@@ -2750,8 +2951,7 @@ mod tests {
     #[test]
     fn compact_frames_share_the_same_anchor_and_hidden_window_passes_clicks() {
         let mut st = TableDrawerState::default();
-        let themes = crate::unbezel_themes();
-        let opts = drawer_window_options(Edge::Top, None, &mut st, DrawerMode::Smart, &themes);
+        let opts = drawer_window_options(Edge::Top, None, &mut st, DrawerMode::Smart);
         assert!(opts.click_through);
         assert_eq!(opts.size, (58.0, 10.0));
         for frame in [
@@ -2784,6 +2984,7 @@ mod tests {
                 &self.snap,
                 &HashMap::new(),
                 &mut self.drawer,
+                &tokio::sync::mpsc::unbounded_channel().0,
                 &mut self.commands,
                 &mut false,
                 &mut self.close,
@@ -2816,6 +3017,54 @@ mod tests {
     }
 
     #[test]
+    fn scrollable_drawer_defers_take_until_release_even_on_the_action_label() {
+        let mut app = drawer_test_app();
+        app.drawer.open_expanded_pinned(Edge::Top, "home");
+        app.drawer.anim_t = 1.0;
+        for id in 0..13 {
+            app.snap.shared_table_items.push(SharedTableItemInfo {
+                id,
+                slot: Some(id as u32),
+                circle_id: "home".into(),
+                source: "peer".into(),
+                files: vec![format!("{id}.pdf")],
+                source_online: true,
+                ..Default::default()
+            });
+        }
+        let mut ctx = cpui::Context::new(crate::unbezel_theme());
+        let (_, _, w, h) = drawer_window_bounds(Edge::Top, None, DrawerFrame::Expanded);
+        let mut surface = cpui::Offscreen::new(w, h, 1.0).unwrap();
+        for _ in 0..5 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        let board = &app.drawer.board;
+        let viewport = board.scroll_viewport.unwrap();
+        assert!(viewport.h > 0.0 && viewport.h < board.last_canvas_rect.h);
+        let x = board.last_canvas_rect.x
+            + BOARD_PAD_X
+            + (PHOTO_MAX_W - FILE_CARD_W) * 0.5
+            + FILE_CARD_W
+            - 22.0;
+        let y = board.last_canvas_rect.y + BOARD_PAD_Y + FILE_CARD_H - 16.0;
+        for down in [false, true, false] {
+            ctx.input.pointer = Some((x, y));
+            ctx.input.pressed = down && !ctx.input.down;
+            ctx.input.released = !down && ctx.input.down;
+            ctx.input.down = down;
+            ctx.frame(&mut surface, &mut app);
+            if down {
+                assert!(app.drawer.board.is_dragging());
+                assert!(app.commands.is_empty());
+            }
+        }
+        assert!(matches!(
+            &app.commands[..],
+            [UiCommand::TakeTableItem { payload_id: 0, .. }]
+        ));
+    }
+
+    #[test]
     fn floating_placement_uses_the_pointer_monitor_and_stays_inside_its_work_area() {
         let area = Rect::new(-1440.0, 28.0, 1440.0, 850.0);
         let center = floating_bounds((-800.0, 400.0), area);
@@ -2834,7 +3083,7 @@ mod tests {
         app.drawer.circle_id = "team".into();
         app.drawer.on_drag_signal(true, Edge::Right);
         app.drawer.summon_at_pointer((700.0, 400.0));
-        let mut ctx = cpui::Context::new(crate::unbezel_themes().1);
+        let mut ctx = cpui::Context::new(crate::unbezel_theme());
         let mut surface = cpui::Offscreen::new(500.0, 332.0, 1.0).unwrap();
         let opened = ctx.frame(&mut surface, &mut app);
         assert_eq!(opened.window_position, Some((450.0, 234.0)));
@@ -2900,7 +3149,7 @@ mod tests {
     fn notice_click_opens_its_circle_and_manual_mode_closes_without_a_handle() {
         let mut app = drawer_test_app();
         app.drawer.on_remote_peek("team", "新文件");
-        let mut ctx = cpui::Context::new(crate::unbezel_themes().0);
+        let mut ctx = cpui::Context::new(crate::unbezel_theme());
         let mut surface = cpui::Offscreen::new(244.0, 38.0, 1.0).unwrap();
         for _ in 0..3 {
             ctx.frame(&mut surface, &mut app);

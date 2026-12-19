@@ -1,468 +1,722 @@
-//! Interactive multi-device spatial layout canvas rendered natively with `cpui::Ui::canvas`.
-//!
-//! Displays the local screen and all connected remote screens scaled proportionally by physical
-//! millimeters, highlights active shared crossing seams in glowing Unbezel cobalt, supports
-//! click-to-select, double-click-to-focus, and smooth drag-to-reposition with edge snapping.
-
+//! Physical screen layout. Drawing, hit testing and snap previews share one transform.
 use cpui::{
-    Color, ColorStop, CursorIcon, FillRule, Font, GradientShape, IconName, Path, Rect, Sizing, Ui,
+    Color, ColorStop, CursorIcon, FillRule, Font, GradientShape, IconName, Painter, Path, Rect,
+    Sizing, Ui,
 };
-use unbezel_proto::PeerRelation;
 use unbezel_runtime::{SEAM_EPSILON_MM, screens_can_cross};
 
-use crate::{brand_ink, device_icon, state::AppSnapshot, truncate_to_width};
+use crate::{
+    UiCommand, UnbezelApp, brand_ink,
+    desk::focus_ink,
+    device_icon,
+    state::{AppSnapshot, layout_position_overlaps},
+    truncate_to_width,
+};
+
+type Point = (f32, f32);
 
 #[derive(Debug, Default)]
-pub(crate) struct StageDragState {
-    pub(crate) dragging_peer_id: Option<String>,
-    pub(crate) grab_offset_mm: (f32, f32),
-    pub(crate) live_origin_mm: (f32, f32),
-    pub(crate) moved: bool,
-    pub(crate) last_scale: f32,
-    pub(crate) last_origin_px: (f32, f32),
-    pub(crate) was_pressed: bool,
+pub(super) struct StageDragState {
+    active: Option<ScreenDrag>,
+    transform: Transform,
+    menu: Option<ScreenMenu>,
+    was_pressed: bool,
+    last_click: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum StageAction {
-    SelectPeer(String),
-    FocusDevice(String),
-    CommitPosition {
-        device_id: String,
-        origin_x_mm: f32,
-        origin_y_mm: f32,
-    },
+#[derive(Debug)]
+struct ScreenMenu {
+    id: String,
+    trigger: Rect,
+    open: bool,
+}
+
+#[derive(Debug)]
+struct ScreenDrag {
+    id: String,
+    start_px: Point,
+    start_mm: Point,
+    live_mm: Point,
+    moved: bool,
+}
+
+impl StageDragState {
+    pub(super) fn retain_connected(&mut self, snap: &AppSnapshot) {
+        let gone = |id: &str| !snap.screen_peers().any(|p| p.device.id.as_str() == id);
+        if self.active.as_ref().is_some_and(|d| gone(&d.id)) {
+            self.active = None;
+        }
+        if self.menu.as_ref().is_some_and(|menu| gone(&menu.id)) {
+            self.menu = None;
+        }
+        if self
+            .last_click
+            .as_deref()
+            .is_some_and(|id| id != snap.local_id() && gone(id))
+        {
+            self.last_click = None;
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Transform {
+    scale: f32,
+    origin: Point,
+}
+
+impl Transform {
+    fn fit(boxes: &[ScreenBox], (w, h): Point) -> Self {
+        let (lw, lh) = boxes[0].size_mm;
+        let (mut x0, mut y0, mut x1, mut y1) = (0.0_f32, 0.0_f32, lw, lh);
+        for b in boxes {
+            x0 = x0.min(b.origin_mm.0);
+            y0 = y0.min(b.origin_mm.1);
+            x1 = x1.max(b.origin_mm.0 + b.size_mm.0);
+            y1 = y1.max(b.origin_mm.1 + b.size_mm.1);
+        }
+        // Reserve space above the group for focus and below for the contextual actions.
+        let sx = (w - 96.) / (x1 - x0).max(lw * 2.);
+        let sy = (h - 96.) / (y1 - y0).max(lh * 1.4);
+        let scale = sx.min(sy).clamp(0.001, 0.92);
+        Self {
+            scale,
+            origin: (
+                w * 0.5 - x0.midpoint(x1) * scale,
+                h * 0.5 - y0.midpoint(y1) * scale,
+            ),
+        }
+    }
+
+    fn rect(self, b: &ScreenBox) -> Rect {
+        Rect::new(
+            self.origin.0 + b.origin_mm.0 * self.scale,
+            self.origin.1 + b.origin_mm.1 * self.scale,
+            (b.size_mm.0 * self.scale).max(24.),
+            (b.size_mm.1 * self.scale).max(24.),
+        )
+    }
 }
 
 struct ScreenBox {
     id: String,
-    title: String,
     icon: IconName,
     is_local: bool,
     is_focused: bool,
     is_selected: bool,
     accepts_crossing: bool,
-    no_cross_label: &'static str,
-    origin_mm: (f32, f32),
-    size_mm: (f32, f32),
+    origin_mm: Point,
+    size_mm: Point,
+    lift: f32,
 }
 
-impl ScreenBox {
-    fn rect_px(&self, scale: f32, origin_px: (f32, f32)) -> Rect {
-        Rect::new(
-            origin_px.0 + self.origin_mm.0 * scale,
-            origin_px.1 + self.origin_mm.1 * scale,
-            (self.size_mm.0 * scale).max(66.0),
-            (self.size_mm.1 * scale).max(46.0),
-        )
-    }
-}
-
-/// Renders the interactive spatial stage canvas and returns any user action triggered this frame.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn render_spatial_stage(
-    ui: &mut Ui<'_>,
-    snap: &AppSnapshot,
-    selected_peer_id: Option<&str>,
-    drag: &mut StageDragState,
-) -> Option<StageAction> {
-    let local_spec = snap.local_device.as_ref().map(|d| d.display);
-    let local_w_mm = local_spec
-        .filter(|d| d.physical_width_mm > 1.0)
-        .map_or(310.0, |d| d.physical_width_mm);
-    let local_h_mm = local_spec
-        .filter(|d| d.physical_height_mm > 1.0)
-        .map_or(195.0, |d| d.physical_height_mm);
+fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
+    let snap = &app.snap;
+    let selected = if ui.files_hovering() {
+        None
+    } else {
+        app.selected_peer_id.as_deref()
+    };
+    let dragging = app.stage_drag.active.as_ref().filter(|d| d.moved);
     let mut boxes = Vec::with_capacity(1 + snap.connected_peers.len());
+    let local = snap.local_device.as_ref();
     boxes.push(ScreenBox {
         id: snap.local_id().to_owned(),
-        title: snap.local_id().to_owned(),
-        icon: snap
-            .local_device
-            .as_ref()
-            .map_or(IconName::Laptop, |d| device_icon(d.platform)),
+        icon: local.map_or(IconName::Laptop, |d| device_icon(d.platform)),
         is_local: true,
-        is_focused: snap.active_focus == snap.local_id() || snap.connected_peers.is_empty(),
-        is_selected: false,
+        is_focused: snap.active_focus == snap.local_id(),
+        is_selected: selected == Some(snap.local_id()),
         accepts_crossing: true,
-        no_cross_label: "",
-        origin_mm: (0.0, 0.0),
-        size_mm: (local_w_mm, local_h_mm),
+        origin_mm: (0., 0.),
+        size_mm: local
+            .filter(|d| d.display.is_valid())
+            .map_or((310., 195.), |d| {
+                (d.display.physical_width_mm, d.display.physical_height_mm)
+            }),
+        lift: 0.,
     });
-
-    for peer in &snap.connected_peers {
-        let id = peer.device.id.as_str().to_owned();
-        let origin_mm = if drag.dragging_peer_id.as_deref() == Some(id.as_str()) {
-            drag.live_origin_mm
-        } else {
-            (peer.origin_x_mm, peer.origin_y_mm)
-        };
-        let w_mm = if peer.device.display.physical_width_mm > 1.0 {
-            peer.device.display.physical_width_mm
-        } else {
-            72.0
-        };
-        let h_mm = if peer.device.display.physical_height_mm > 1.0 {
-            peer.device.display.physical_height_mm
-        } else {
-            54.0
-        };
-        let accepts_crossing = peer.device.role.accepts_edge_crossing();
-        let no_cross_label = if snap.peer_relation(&id) == PeerRelation::CircleMember {
-            "仅共享茶几"
-        } else {
-            "不支持跨屏"
-        };
+    for peer in snap.screen_peers() {
+        let id = peer.device.id.as_str();
+        let pos = dragging.filter(|d| d.id == id);
+        let display = peer.device.display;
         boxes.push(ScreenBox {
-            title: id.clone(),
+            id: id.to_owned(),
             icon: device_icon(peer.device.platform),
             is_local: false,
             is_focused: snap.active_focus == id,
-            is_selected: selected_peer_id == Some(id.as_str()),
-            accepts_crossing,
-            no_cross_label,
-            id,
-            origin_mm,
-            size_mm: (w_mm, h_mm),
+            is_selected: selected == Some(id) || app.delivery.highlights(id),
+            accepts_crossing: true,
+            origin_mm: pos.map_or((peer.origin_x_mm, peer.origin_y_mm), |d| d.live_mm),
+            size_mm: if display.is_valid() {
+                (display.physical_width_mm, display.physical_height_mm)
+            } else {
+                (72., 54.)
+            },
+            lift: ui.animate(("screen lift", id), if pos.is_some() { 1. } else { 0. }),
+        });
+    }
+    boxes
+}
+
+impl UnbezelApp {
+    pub(super) fn render_spatial_stage(&mut self, ui: &mut Ui<'_>) {
+        let boxes = screens(ui, self);
+        let reachable = compute_reachable_screens(&boxes);
+        let height = (ui.window_size().1 * 0.42).clamp(252., 430.);
+        let mut view = self.stage_drag.transform;
+        let active = self.stage_drag.active.as_ref();
+        let fixed = active.is_some();
+        let moving = active
+            .filter(|d| d.moved)
+            .and_then(|d| boxes.iter().position(|b| b.id == d.id));
+        let blocked =
+            moving.is_some_and(|i| overlaps(&self.snap, &boxes[i].id, boxes[i].origin_mm));
+        ui.column().w_fill().h(height).children(|ui| {
+            let response = ui
+                .canvas(Sizing::FILL, height)
+                .rounded(16)
+                .track_pointer()
+                .aria_label("屏幕排列，拖动调整位置，双击切换键鼠")
+                .paint(|p| {
+                    let size = p.size();
+                    if size.0 <= 1. || size.1 <= 1. {
+                        return;
+                    }
+                    if !fixed || view.scale <= 0. {
+                        view = Transform::fit(&boxes, size);
+                    }
+                    paint_stage(p, &boxes, &reachable, view, moving, blocked);
+                });
+            self.stage_drag.transform = view;
+            self.stage_footer(ui, &boxes, &reachable, moving, blocked);
+            let rect = response.rect();
+            for screen in boxes.iter().filter(|b| !b.is_local) {
+                if let Some(recipient) = self.snap.file_recipient(&screen.id) {
+                    let r = view.rect(screen);
+                    self.delivery
+                        .register(Rect::new(r.x + rect.x, r.y + rect.y, r.w, r.h), recipient);
+                }
+            }
+            let pointer = ui.pointer().map(|(x, y)| (x - rect.x, y - rect.y));
+            let hit =
+                pointer.and_then(|(x, y)| boxes.iter().rev().find(|b| view.rect(b).contains(x, y)));
+            if !ui.files_hovering() {
+                let hovered = hit.filter(|_| response.hovered());
+                self.stage_input(ui, &boxes, response, pointer, hit);
+                self.stage_menu(ui, &boxes, hovered, pointer, view);
+            }
         });
     }
 
-    // Compute world bounds for auto-fit centering (stabilized while dragging so canvas doesn't jump).
-    let (mut min_x, mut min_y, mut max_x, mut max_y) = (0.0_f32, 0.0_f32, local_w_mm, local_h_mm);
-    for b in &boxes {
-        min_x = min_x.min(b.origin_mm.0);
-        min_y = min_y.min(b.origin_mm.1);
-        max_x = max_x.max(b.origin_mm.0 + b.size_mm.0);
-        max_y = max_y.max(b.origin_mm.1 + b.size_mm.1);
+    fn stage_menu(
+        &mut self,
+        ui: &mut Ui<'_>,
+        boxes: &[ScreenBox],
+        hit: Option<&ScreenBox>,
+        pointer: Option<Point>,
+        view: Transform,
+    ) {
+        let prior = self.stage_drag.menu.take();
+        if self.stage_drag.active.is_some() {
+            return;
+        }
+        // The trigger takes hover away from the canvas and can extend outside a small screen.
+        let screen = prior
+            .as_ref()
+            .filter(|menu| menu.open || pointer.is_some_and(|(x, y)| menu.trigger.contains(x, y)))
+            .and_then(|menu| boxes.iter().find(|b| b.id == menu.id))
+            .or(hit);
+        let Some(b) = screen.filter(|b| !b.is_local) else {
+            return;
+        };
+        let r = view.rect(b);
+        let id = b.id.as_str();
+        let (x, y) = if r.w >= 100. && r.h >= 80. {
+            (r.x + r.w - 34., r.y + 4.)
+        } else {
+            (r.x + r.w - 5., r.y - 26.)
+        };
+        let open = ui.key(("screen menu", id), |ui| {
+            ui.row()
+                .absolute()
+                .left(x)
+                .top(y)
+                .rounded(8)
+                .bg_surface()
+                .children(|ui| self.render_device_menu(ui, id, self.snap.peer_relation(id)))
+        });
+        self.stage_drag.menu = Some(ScreenMenu {
+            id: id.to_owned(),
+            trigger: Rect::new(x - 2., y - 2., 34., 34.),
+            open,
+        });
     }
-    let world_w = (max_x - min_x).max(local_w_mm * 2.0);
-    let world_h = (max_y - min_y).max(local_h_mm * 1.4);
 
-    let stage_h = (ui.window_size().1 * 0.42).clamp(252.0, 430.0);
-    let pointer_abs = ui.pointer();
-    let is_dragging = drag.dragging_peer_id.is_some();
-    let fixed_scale = drag.last_scale;
-    let fixed_origin = drag.last_origin_px;
-
-    let mut computed_scale = fixed_scale;
-    let mut computed_origin = fixed_origin;
-
-    let resp = ui
-        .canvas(Sizing::FILL, stage_h)
-        .rounded(12)
-        .track_pointer()
-        .paint(|p| {
-            let (w, h) = p.size();
-            if w <= 1.0 || h <= 1.0 {
-                return;
-            }
-            p.opaque();
-
-            let theme = *p.theme();
-            p.rounded(Rect::new(0.0, 0.0, w, h), 16.0, theme.background);
-            let dot_color = theme.muted_foreground.alpha(0.20);
-            let step = 24.0;
-            let mut gy = 18.0;
-            while gy < h - 8.0 {
-                let mut gx = 18.0;
-                while gx < w - 8.0 {
-                    p.rect(Rect::new(gx, gy, 1.5, 1.5), dot_color);
-                    gx += step;
-                }
-                gy += step;
-            }
-
-            let pad = 42.0;
-            let (scale, origin_px) = if is_dragging && fixed_scale > 0.01 {
-                (fixed_scale, fixed_origin)
+    fn stage_input(
+        &mut self,
+        ui: &mut Ui<'_>,
+        boxes: &[ScreenBox],
+        response: cpui::Response,
+        pointer: Option<Point>,
+        hit: Option<&ScreenBox>,
+    ) {
+        let drag = &mut self.stage_drag;
+        let started = response.pressed() && !drag.was_pressed;
+        drag.was_pressed = response.pressed();
+        if drag.active.is_some() {
+            ui.set_cursor(CursorIcon::Grabbing);
+        } else if response.hovered()
+            && let Some(screen) = hit
+        {
+            ui.set_cursor(if screen.is_local {
+                CursorIcon::Pointer
             } else {
-                let sx = ((w - pad * 2.0) / world_w).max(0.05);
-                let sy = ((h - pad * 2.0) / world_h).max(0.05);
-                let s = sx.min(sy).min(0.92);
-                let cx = (w - (max_x - min_x) * s) * 0.5 - min_x * s;
-                let cy = (h - (max_y - min_y) * s) * 0.5 - min_y * s;
-                (s, (cx, cy))
-            };
-            computed_scale = scale;
-            computed_origin = origin_px;
+                CursorIcon::Grab
+            });
+            ui.tooltip(&response, format!("{}  ·  双击切换键鼠", screen.id));
+        }
 
-            // Precompute rects and physical-mm reachability from local screen (matching engine SEAM_EPSILON_MM)
-            let rects: Vec<Rect> = boxes.iter().map(|b| b.rect_px(scale, origin_px)).collect();
-            let reachable = compute_reachable_screens(&boxes);
-            let has_detached_peer = boxes
-                .iter()
-                .enumerate()
-                .any(|(i, b)| !b.is_local && b.accepts_crossing && !reachable[i]);
-
-            // Draw each screen box
-            for (i, b) in boxes.iter().enumerate() {
-                let r = rects[i];
-                let is_detached = !b.is_local && b.accepts_crossing && !reachable[i];
-                paint_screen(p, b, r, is_detached);
+        if started
+            && drag.active.is_none()
+            && let (Some(b), Some(start_px)) = (hit, pointer)
+        {
+            self.selected_peer_id = Some(b.id.clone());
+            if !b.is_local {
+                drag.active = Some(ScreenDrag {
+                    id: b.id.clone(),
+                    start_px,
+                    start_mm: b.origin_mm,
+                    live_mm: b.origin_mm,
+                    moved: false,
+                });
             }
-
-            // Glowing blue crossing seams between physically touching interactive screens
-            for i in 0..boxes.len() {
-                if !boxes[i].accepts_crossing {
-                    continue;
-                }
-                for j in (i + 1)..boxes.len() {
-                    if !boxes[j].accepts_crossing {
-                        continue;
-                    }
-                    if boxes_touch_mm(&boxes[i], &boxes[j]) {
-                        draw_touching_seam(p, &boxes[i], &boxes[j], rects[i], rects[j]);
-                    }
+            ui.request_repaint();
+        }
+        if let Some(d) = &mut drag.active
+            && let Some((px, py)) = pointer
+        {
+            let (dx, dy) = (px - d.start_px.0, py - d.start_px.1);
+            if (d.moved || dx.hypot(dy) >= 3.)
+                && drag.transform.scale > 0.
+                && let Some(b) = boxes.iter().find(|b| b.id == d.id)
+            {
+                let anchors: Vec<_> = boxes
+                    .iter()
+                    .filter(|b| b.id != d.id)
+                    .map(|b| (b.origin_mm, b.size_mm))
+                    .collect();
+                let live_mm = snap_to_other_edges(
+                    d.start_mm.0 + dx / drag.transform.scale,
+                    d.start_mm.1 + dy / drag.transform.scale,
+                    b.size_mm,
+                    &anchors,
+                );
+                if !d.moved || live_mm != d.live_mm {
+                    d.live_mm = live_mm;
+                    d.moved = true;
+                    ui.request_repaint();
                 }
             }
+        }
+        if !response.pressed()
+            && let Some(d) = drag.active.take()
+            && d.moved
+        {
+            drag.last_click = None;
+            if response.released() && pointer.is_some() && !overlaps(&self.snap, &d.id, d.live_mm) {
+                self.send(UiCommand::UpdateDevicePosition {
+                    device_id: d.id,
+                    origin_x_mm: d.live_mm.0,
+                    origin_y_mm: d.live_mm.1,
+                });
+            }
+            ui.request_repaint();
+            return;
+        }
+        if response.clicked() {
+            self.selected_peer_id = hit.map(|b| b.id.clone());
+            let same_screen = drag.last_click == self.selected_peer_id;
+            drag.last_click.clone_from(&self.selected_peer_id);
+            if response.double_clicked()
+                && same_screen
+                && let Some(b) = hit
+            {
+                self.send(UiCommand::FocusDevice {
+                    device_id: b.id.clone(),
+                });
+            }
+            ui.request_repaint();
+        }
+    }
 
-            let (hint, ink) = if is_dragging {
-                ("靠近屏幕边缘自动吸附，松开生效", brand_ink(&theme))
-            } else if has_detached_peer {
-                (
-                    "屏幕未贴合，拖至边缘出现蓝线即可跨屏",
-                    if theme.is_dark() {
-                        Color::hex(0xFFC96F)
+    fn stage_footer(
+        &mut self,
+        ui: &mut Ui<'_>,
+        boxes: &[ScreenBox],
+        reachable: &[bool],
+        moving: Option<usize>,
+        blocked: bool,
+    ) {
+        let theme = ui.theme();
+        let warn = if theme.is_dark() {
+            Color::hex(0xFFC96F)
+        } else {
+            Color::hex(0x995700)
+        };
+        let detached = boxes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !reachable[*i])
+            .max_by_key(|(_, b)| b.is_selected);
+        ui.row()
+            .absolute()
+            .inset_x(16)
+            .bottom(8)
+            .h(30)
+            .gap(8)
+            .items_center()
+            .children(|ui| {
+                if let Some(i) = moving {
+                    let (hint, ink) = if blocked {
+                        ("屏幕重叠，松开后将保持原位", warn)
+                    } else if reachable[i] {
+                        ("已吸附，松开即可跨屏", brand_ink(&theme))
                     } else {
-                        Color::hex(0x995700)
+                        ("靠近屏幕边缘自动吸附，松开保存位置", theme.foreground)
+                    };
+                    ui.text(hint).text_sm().text_color(ink);
+                } else if let Some((i, b)) = detached {
+                    ui.text(format!("{} 未贴合，鼠标暂时无法滑入", b.id))
+                        .w_fill()
+                        .text_sm()
+                        .text_color(warn)
+                        .truncate()
+                        .tooltip(&b.id);
+                    if let Some(place) = nearest_placement(&self.snap, boxes, reachable, i) {
+                        if ui
+                            .button(place.label)
+                            .outline()
+                            .small()
+                            .tooltip(format!("将「{}」{}", b.id, place.label))
+                            .clicked()
+                        {
+                            self.send(UiCommand::UpdateDevicePosition {
+                                device_id: b.id.clone(),
+                                origin_x_mm: place.origin.0,
+                                origin_y_mm: place.origin.1,
+                            });
+                        }
+                    } else {
+                        ui.text("拖至蓝线出现即可跨屏").text_sm().muted();
+                    }
+                } else {
+                    let (icon, hint) = crossing_hint(boxes);
+                    ui.icon(icon).size(16).text_color(brand_ink(&theme));
+                    ui.text(hint).text_sm();
+                    ui.spacer();
+                    ui.text("拖动排列  ·  双击切换键鼠").text_sm().muted();
+                }
+            });
+    }
+}
+
+fn crossing_hint(boxes: &[ScreenBox]) -> (IconName, &'static str) {
+    if let [a, b] = boxes
+        && (a.is_focused || b.is_focused)
+    {
+        let (from, to) = if a.is_focused { (a, b) } else { (b, a) };
+        if (from.origin_mm.0 + from.size_mm.0 - to.origin_mm.0).abs() <= SEAM_EPSILON_MM {
+            return (IconName::ArrowRight, "向右滑过蓝线即可跨屏");
+        }
+        if (to.origin_mm.0 + to.size_mm.0 - from.origin_mm.0).abs() <= SEAM_EPSILON_MM {
+            return (IconName::ArrowLeft, "向左滑过蓝线即可跨屏");
+        }
+        if from.origin_mm.1 < to.origin_mm.1 {
+            return (IconName::ArrowDown, "向下滑过蓝线即可跨屏");
+        }
+        return (IconName::ArrowUp, "向上滑过蓝线即可跨屏");
+    }
+    (IconName::ArrowLeftRight, "滑过蓝线即可跨屏")
+}
+
+struct Placement {
+    label: &'static str,
+    origin: Point,
+}
+
+fn overlaps(snap: &AppSnapshot, id: &str, origin: Point) -> bool {
+    snap.local_device
+        .as_ref()
+        .is_some_and(|local| layout_position_overlaps(local, &snap.connected_peers, id, origin))
+}
+
+fn nearest_placement(
+    snap: &AppSnapshot,
+    boxes: &[ScreenBox],
+    reachable: &[bool],
+    index: usize,
+) -> Option<Placement> {
+    let target = &boxes[index];
+    let (x, y) = target.origin_mm;
+    let (w, h) = target.size_mm;
+    let mut choices = Vec::new();
+    for (index_anchor, anchor) in boxes
+        .iter()
+        .enumerate()
+        .filter(|(index_anchor, _)| reachable[*index_anchor])
+    {
+        let (ax, ay) = anchor.origin_mm;
+        let (aw, ah) = anchor.size_mm;
+        let cx = ax + (aw - w) * 0.5;
+        let cy = ay + (ah - h) * 0.5;
+        for (label, origin) in [
+            ("贴到本机右侧", (ax + aw, cy)),
+            ("贴到本机左侧", (ax - w, cy)),
+            ("贴到本机上方", (cx, ay - h)),
+            ("贴到本机下方", (cx, ay + ah)),
+        ] {
+            if !overlaps(snap, &target.id, origin) {
+                choices.push(Placement {
+                    label: if index_anchor == 0 {
+                        label
+                    } else {
+                        "贴到相邻屏幕"
                     },
-                )
-            } else {
-                ("拖动屏幕调整位置 · 双击切换键鼠", theme.muted_foreground)
-            };
-            let font = Font::ui(12.0);
-            p.text(
-                font,
-                (w - p.measure(font, hint) - 18.0, h - 29.0),
-                hint,
-                ink,
-            );
-        });
-
-    if computed_scale > 0.01 {
-        drag.last_scale = computed_scale;
-        drag.last_origin_px = computed_origin;
-    }
-
-    let canvas_rect = resp.rect();
-    let local_ptr = pointer_abs.map(|(px, py)| (px - canvas_rect.x, py - canvas_rect.y));
-
-    // Cursor feedback
-    if drag.dragging_peer_id.is_some() {
-        ui.set_cursor(CursorIcon::Grabbing);
-    } else if resp.hovered()
-        && let Some((lx, ly)) = local_ptr
-        && hit_box(&boxes, drag.last_scale, drag.last_origin_px, lx, ly)
-            .is_some_and(|b| !b.is_local)
-    {
-        ui.set_cursor(CursorIcon::Grab);
-    }
-
-    // Handle press start, drag move, release, and double click
-    let mut action: Option<StageAction> = None;
-
-    if resp.double_clicked()
-        && let Some((lx, ly)) = local_ptr
-        && let Some(hit) = hit_box(&boxes, drag.last_scale, drag.last_origin_px, lx, ly)
-    {
-        drag.dragging_peer_id = None;
-        drag.was_pressed = false;
-        return Some(StageAction::FocusDevice(hit.id.clone()));
-    }
-
-    let pressed_now = resp.pressed();
-    if pressed_now && !drag.was_pressed {
-        if let Some((lx, ly)) = local_ptr
-            && let Some(hit) = hit_box(&boxes, drag.last_scale, drag.last_origin_px, lx, ly)
-            && !hit.is_local
-            && drag.last_scale > 0.01
-        {
-            let ptr_x_mm = (lx - drag.last_origin_px.0) / drag.last_scale;
-            let ptr_y_mm = (ly - drag.last_origin_px.1) / drag.last_scale;
-            drag.dragging_peer_id = Some(hit.id.clone());
-            drag.grab_offset_mm = (ptr_x_mm - hit.origin_mm.0, ptr_y_mm - hit.origin_mm.1);
-            drag.live_origin_mm = hit.origin_mm;
-            drag.moved = false;
-            action = Some(StageAction::SelectPeer(hit.id.clone()));
+                    origin,
+                });
+            }
         }
-    } else if pressed_now
-        && let Some(ref peer_id) = drag.dragging_peer_id
-        && let Some((lx, ly)) = local_ptr
-        && drag.last_scale > 0.01
-    {
-        let raw_x = (lx - drag.last_origin_px.0) / drag.last_scale - drag.grab_offset_mm.0;
-        let raw_y = (ly - drag.last_origin_px.1) / drag.last_scale - drag.grab_offset_mm.1;
-        let peer_size = boxes
-            .iter()
-            .find(|b| b.id == *peer_id)
-            .map_or((240.0, 150.0), |b| b.size_mm);
-        let anchors: Vec<((f32, f32), (f32, f32))> = boxes
-            .iter()
-            .filter(|b| b.id != *peer_id && b.accepts_crossing)
-            .map(|b| (b.origin_mm, b.size_mm))
-            .collect();
-        let snapped = snap_to_other_edges(raw_x, raw_y, peer_size, &anchors);
-        if (snapped.0 - drag.live_origin_mm.0).abs() > 0.5
-            || (snapped.1 - drag.live_origin_mm.1).abs() > 0.5
-        {
-            drag.moved = true;
-            drag.live_origin_mm = snapped;
-        }
-    } else if (!pressed_now || resp.released())
-        && let Some(peer_id) = drag.dragging_peer_id.take()
-        && drag.moved
-    {
-        action = Some(StageAction::CommitPosition {
-            device_id: peer_id,
-            origin_x_mm: drag.live_origin_mm.0,
-            origin_y_mm: drag.live_origin_mm.1,
-        });
     }
-
-    drag.was_pressed = pressed_now;
-    action
+    let distance = |p: &Placement| (p.origin.0 - x).hypot(p.origin.1 - y);
+    choices
+        .into_iter()
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
-fn paint_selected_wallpaper(p: &mut cpui::Painter<'_>, r: Rect) {
-    p.fill_gradient(
-        r,
-        11.5,
-        GradientShape::Linear(135.0),
-        &[
-            ColorStop::new(Color::hex(0x547BFF), 0.0),
-            ColorStop::new(Color::hex(0x284EF5), 0.64),
-            ColorStop::new(Color::hex(0x203AC5), 1.0),
-        ],
-    );
-    // Two translucent curves echo the brand artwork, inside the screen silhouette.
-    for offset in [0.0, 0.11] {
-        let mut wave = Path::new();
-        wave.move_to(r.x, r.y + r.h * (0.61 + offset))
-            .cubic_to(
-                r.x + r.w * 0.38,
-                r.y + r.h * (1.23 + offset),
-                r.x + r.w * 0.54,
-                r.y + r.h * (0.1 + offset),
-                r.x + r.w,
-                r.y + r.h * (0.38 + offset),
-            )
-            .line_to(r.x + r.w, r.y + r.h * (0.52 + offset))
-            .cubic_to(
-                r.x + r.w * 0.51,
-                r.y + r.h * (0.19 + offset),
-                r.x + r.w * 0.38,
-                r.y + r.h * (1.39 + offset),
-                r.x,
-                r.y + r.h * (0.72 + offset),
-            )
-            .close();
-        p.fill_path(&wave, FillRule::NonZero, Color::hex(0xFFFFFF).alpha(0.065));
-    }
-}
-
-fn paint_screen(p: &mut cpui::Painter<'_>, b: &ScreenBox, r: Rect, detached: bool) {
+fn paint_stage(
+    p: &mut Painter<'_>,
+    boxes: &[ScreenBox],
+    reachable: &[bool],
+    view: Transform,
+    moving: Option<usize>,
+    blocked: bool,
+) {
+    let (w, h) = p.size();
     let theme = *p.theme();
-    let border = if detached {
-        theme.warning
-    } else if b.is_selected {
-        theme.accent
+    p.opaque();
+    p.rounded(Rect::new(0., 0., w, h), 16., theme.background);
+    let dot = theme.muted_foreground.alpha(0.15);
+    let mut gy = 18.;
+    while gy < h - 8. {
+        let mut gx = 18.;
+        while gx < w - 8. {
+            p.rect(Rect::new(gx, gy, 1.5, 1.5), dot);
+            gx += 24.;
+        }
+        gy += 24.;
+    }
+
+    let rects: Vec<_> = boxes.iter().map(|b| view.rect(b)).collect();
+    for i in (0..boxes.len())
+        .filter(|i| Some(*i) != moving)
+        .chain(moving)
+    {
+        paint_screen(
+            p,
+            &boxes[i],
+            rects[i],
+            !reachable[i] || (blocked && Some(i) == moving),
+        );
+    }
+    for i in 0..boxes.len() {
+        for j in i + 1..boxes.len() {
+            let preview = moving == Some(i) || moving == Some(j);
+            if reachable[i]
+                && reachable[j]
+                && !(preview && blocked)
+                && boxes_touch_mm(&boxes[i], &boxes[j])
+            {
+                draw_touching_seam(p, &boxes[i], &boxes[j], rects[i], rects[j], preview);
+            }
+        }
+    }
+    if let Some(i) = boxes.iter().position(|b| b.is_focused) {
+        paint_focus(p, &rects, i);
+    }
+}
+fn paint_screen(p: &mut cpui::Painter<'_>, screen: &ScreenBox, rect: Rect, detached: bool) {
+    let theme = *p.theme();
+    let dark = theme.is_dark();
+    let edge = Color::hex(match (dark, detached, screen.is_selected) {
+        (true, true, _) => 0xF2B460,
+        (false, true, _) => 0xDA8D2E,
+        (true, false, true) => 0x6589FF,
+        (false, false, true) => 0x486CF6,
+        (true, false, false) => 0x576175,
+        (false, false, false) => 0xB5C2D4,
+    });
+    let ink = brand_ink(&theme);
+    let blue = Color::hex(0x284EF5);
+
+    let shadow = if dark {
+        Color::hex(0x000000)
     } else {
-        theme.border_strong
+        Color::hex(0x162950)
     };
-    let white = Color::hex(0xFFFFFF);
-    let ink = if b.is_selected {
-        white
-    } else {
-        theme.foreground
-    };
-    for (spread, opacity) in [(5.0, 0.025), (2.5, 0.045)] {
+    let radius = 10.0_f32.min(rect.h * 0.2).min(rect.w * 0.2);
+    for i in (1..=6).rev() {
+        let spread = i as f32 * (1.4 + screen.lift * 0.8);
         p.rounded(
             Rect::new(
-                r.x - spread,
-                r.y + 4.0 - spread,
-                r.w + spread * 2.0,
-                r.h + spread * 2.0,
+                rect.x - spread * 0.65,
+                rect.y + 3.8 + 4. * screen.lift - spread * 0.65,
+                rect.w + 1.3 * spread,
+                rect.h + 1.3 * spread,
             ),
-            12.0 + spread,
-            Color::hex(0x152B67).alpha(opacity),
+            radius + spread * 0.65,
+            shadow.alpha((if dark { 0.045 } else { 0.020 }) * (1. + screen.lift * 0.7)),
         );
     }
+    let stroke = if screen.is_selected { 1.8 } else { 1.1 };
     p.rounded(
-        Rect::new(r.x - 1.5, r.y - 1.5, r.w + 3.0, r.h + 3.0),
-        13.0,
-        border,
-    );
-    if b.is_selected {
-        paint_selected_wallpaper(p, r);
-    } else {
-        p.rounded(r, 11.5, theme.surface);
-    }
-    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-    let large = r.w >= 104.0 && r.h >= 84.0;
-    if large {
-        p.icon(
-            b.icon,
-            Rect::new(cx - 15.0, cy - 27.0, 30.0, 30.0),
-            if b.is_selected {
-                white
-            } else {
-                brand_ink(&theme)
-            },
-        );
-    }
-    let font = Font::ui(if large { 14.0 } else { 11.0 }).bold();
-    let title = truncate_to_width(p, font, &b.title, r.w - 14.0);
-    p.text(
-        font,
-        (
-            cx - p.measure(font, &title) / 2.0,
-            cy + if large { 8.0 } else { -7.0 },
+        Rect::new(
+            rect.x - stroke,
+            rect.y - stroke,
+            rect.w + stroke * 2.,
+            rect.h + stroke * 2.,
         ),
-        title,
-        ink,
+        radius + stroke,
+        edge,
     );
-    if b.is_focused {
-        p.rounded(
-            Rect::new(r.x + 9.0, r.y + 9.0, 7.0, 7.0),
-            3.5,
-            Color::hex(0x1BB581),
+    let selected = screen.is_selected;
+    let (c1, c2, c3) = match (dark, selected) {
+        (true, true) => (0x213054, 0x253B72, 0x2F57B4),
+        (false, true) => (0xF3F7FF, 0xE1EAFF, 0x96B1FF),
+        (true, false) => (0x222C3B, 0x1B2432, 0x25344A),
+        (false, false) => (0xFFFFFF, 0xFFFFFF, 0xEAF0FA),
+    };
+    p.fill_gradient(
+        rect,
+        radius,
+        GradientShape::Linear(145.),
+        &[
+            ColorStop::new(Color::hex(c1), 0.),
+            ColorStop::new(Color::hex(c2), 0.58),
+            ColorStop::new(Color::hex(c3), 1.),
+        ],
+    );
+    if selected && rect.h >= 65. && rect.w >= 64. {
+        paint_waves(p, rect, if dark { ink } else { blue });
+    }
+    let (cx, cy) = (rect.x + rect.w / 2., rect.y + rect.h / 2.);
+    let large = rect.w >= 104. && rect.h >= 84.;
+    if large || rect.w < 58. {
+        let size = if large { 28. } else { 18. };
+        let y = cy - if large { 27. } else { size * 0.5 };
+        p.icon(
+            screen.icon,
+            Rect::new(cx - size * 0.5, y, size, size),
+            if selected { ink } else { theme.foreground },
         );
     }
-    if !b.accepts_crossing && r.h >= 104.0 && r.w >= 90.0 {
-        let font = Font::ui(11.0);
+    if rect.w >= 58. {
+        let font = Font::ui(if large { 14. } else { 11. }).bold();
+        let title = truncate_to_width(p, font, &screen.id, rect.w - if large { 34. } else { 12. });
         p.text(
             font,
             (
-                cx - p.measure(font, b.no_cross_label) / 2.0,
-                r.y + r.h - 20.0,
+                cx - p.measure(font, &title) / 2.,
+                cy + if large { 8. } else { -7. },
             ),
-            b.no_cross_label,
-            ink,
+            title,
+            theme.foreground,
         );
     }
 }
 
-fn hit_box(
-    boxes: &[ScreenBox],
-    scale: f32,
-    origin_px: (f32, f32),
-    lx: f32,
-    ly: f32,
-) -> Option<&ScreenBox> {
-    if scale <= 0.01 {
-        return None;
+fn paint_waves(p: &mut Painter<'_>, rect: Rect, color: Color) {
+    for (offset, opacity) in [(0., 0.075), (0.065, 0.079), (0.13, 0.082)] {
+        let mut wave = Path::new();
+        wave.move_to(rect.x, rect.y + rect.h * (0.60 + offset))
+            .cubic_to(
+                rect.x + rect.w * 0.45,
+                rect.y + rect.h * (1.09 + offset * 0.48),
+                rect.x + rect.w * 0.68,
+                rect.y + rect.h * (0.35 + offset),
+                rect.x + rect.w,
+                rect.y + rect.h * (0.31 + offset * 0.42),
+            )
+            .line_to(rect.x + rect.w, rect.y + rect.h * (0.37 + offset * 0.42))
+            .cubic_to(
+                rect.x + rect.w * 0.75,
+                rect.y + rect.h * (0.45 + offset),
+                rect.x + rect.w * 0.49,
+                rect.y + rect.h * (1.16 + offset * 0.48),
+                rect.x,
+                rect.y + rect.h * (0.692 + offset),
+            )
+            .close();
+        p.fill_path(&wave, FillRule::NonZero, color.alpha(opacity));
     }
-    boxes.iter().rev().find(|b| {
-        let r = b.rect_px(scale, origin_px);
-        lx >= r.x && lx <= r.x + r.w && ly >= r.y && ly <= r.y + r.h
-    })
 }
 
+fn paint_focus(p: &mut Painter<'_>, rects: &[Rect], index: usize) {
+    let theme = *p.theme();
+    let dark = theme.is_dark();
+    let rect = rects[index];
+    let green = focus_ink(&theme);
+    let line = if dark {
+        Color::hex(0x275348)
+    } else {
+        Color::hex(0xAADFC9)
+    };
+    let bg = if dark {
+        Color::hex(0x122D29)
+    } else {
+        Color::hex(0xEBFBF3)
+    };
+    let font = Font::ui(12.).bold();
+    let width = p.measure(font, "键鼠在此") + 39.;
+    let x = rect.x + (rect.w - width) * 0.5;
+    let y = rect.y - 35.;
+    let clear = |x: f32, y: f32| {
+        x >= 4.
+            && x + width <= p.size().0 - 4.
+            && y >= 4.
+            && y + 25. <= p.size().1 - 40.
+            && rects
+                .iter()
+                .all(|s| x + width < s.x || x > s.x + s.w || y + 25. < s.y || y > s.y + s.h)
+    };
+    let candidates = [
+        (x, y),
+        (x, rect.y + rect.h + 8.),
+        (rect.x - width - 8., rect.y + (rect.h - 25.) * 0.5),
+        (rect.x + rect.w + 8., rect.y + (rect.h - 25.) * 0.5),
+    ];
+    if let Some((x, y)) = candidates.into_iter().find(|&(x, y)| clear(x, y)) {
+        p.rounded(Rect::new(x, y, width, 25.), 12.5, line);
+        p.rounded(Rect::new(x + 1., y + 1., width - 2., 23.), 11.5, bg);
+        p.icon(
+            IconName::Keyboard,
+            Rect::new(x + 9., y + 5., 15., 15.),
+            green,
+        );
+        p.text(font, (x + 29., y + 4.9), "键鼠在此", green);
+    } else {
+        p.rounded(Rect::new(rect.x + 3., rect.y + 3., 22., 20.), 6., bg);
+        p.icon(
+            IconName::Keyboard,
+            Rect::new(rect.x + 6., rect.y + 5., 16., 16.),
+            green,
+        );
+    }
+}
 type ScreenAnchor = ((f32, f32), (f32, f32));
 
 fn snap_to_other_edges(
-    mut x: f32,
-    mut y: f32,
+    x: f32,
+    y: f32,
     peer_size: (f32, f32),
     anchors: &[ScreenAnchor],
 ) -> (f32, f32) {
@@ -490,10 +744,9 @@ fn snap_to_other_edges(
             }
         }
     }
-    x = best_x;
-    y = best_y;
 
-    (x.round(), y.round())
+    // Rounding fractional display dimensions can turn a valid seam into an overlap.
+    (best_x, best_y)
 }
 
 fn boxes_touch_mm(a: &ScreenBox, b: &ScreenBox) -> bool {
@@ -521,15 +774,27 @@ fn compute_reachable_screens(boxes: &[ScreenBox]) -> Vec<bool> {
     visited
 }
 
-fn draw_touching_seam(p: &mut cpui::Painter<'_>, ba: &ScreenBox, bb: &ScreenBox, a: Rect, b: Rect) {
+fn draw_touching_seam(
+    p: &mut cpui::Painter<'_>,
+    ba: &ScreenBox,
+    bb: &ScreenBox,
+    a: Rect,
+    b: Rect,
+    preview: bool,
+) {
     let glow = Color::hex(0x284EF5);
-    let halo = Color::hex(0x74C2FF).alpha(0.48);
+    let halo = Color::hex(0x628AFF).alpha(if preview { 0.48 } else { 0.30 });
     let mut seam = |from: (f32, f32), to: (f32, f32)| {
-        p.line(from, to, 7.0, halo);
+        p.line(from, to, if preview { 12. } else { 7. }, halo);
         p.line(from, to, 3.0, glow);
         let (mx, my) = (from.0.midpoint(to.0), from.1.midpoint(to.1));
         if (from.0 - to.0).abs() + (from.1 - to.1).abs() > 40.0 {
-            p.rounded(Rect::new(mx - 10.0, my - 10.0, 20.0, 20.0), 10.0, glow);
+            p.rounded(
+                Rect::new(mx - 13., my - 13., 26., 26.),
+                13.,
+                p.theme().surface,
+            );
+            p.rounded(Rect::new(mx - 11.5, my - 11.5, 23., 23.), 11.5, glow);
             let vertical = (from.0 - to.0).abs() < 1.0;
             let point = |a: f32, b: f32| {
                 if vertical {
@@ -603,13 +868,12 @@ mod tests {
     fn mk_box(id: &str, origin: (f32, f32), size: (f32, f32), accepts_crossing: bool) -> ScreenBox {
         ScreenBox {
             id: id.to_owned(),
-            title: id.to_owned(),
+            lift: 0.,
             icon: IconName::Monitor,
             is_local: id == "local",
             is_focused: false,
             is_selected: false,
             accepts_crossing,
-            no_cross_label: "",
             origin_mm: origin,
             size_mm: size,
         }

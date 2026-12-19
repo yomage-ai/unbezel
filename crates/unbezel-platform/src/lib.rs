@@ -9,6 +9,7 @@ pub mod keymap_win;
 pub mod latency;
 pub mod mock;
 pub mod traits;
+pub mod win_elevated;
 
 #[cfg(target_os = "windows")]
 pub mod win;
@@ -17,12 +18,16 @@ pub mod win;
 pub mod mac;
 
 pub use error::PlatformError;
-pub use latency::{HookDispatcher, HookLatencySnapshot, HookLatencyTracker};
+pub use latency::{
+    CaptureDiagnostics, HookDispatcher, HookLatencySnapshot, HookLatencyTracker,
+    InjectorDiagnostics,
+};
 pub use mock::MockPlatform;
 pub use traits::{
     ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, LocalClipboardMeta,
     PlatformBundle, PlatformEvent, ScreenCapture,
 };
+pub use win_elevated::WindowsElevatedInputStatus;
 
 use unbezel_proto::DisplaySpec;
 
@@ -139,6 +144,26 @@ pub fn start_os_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformEr
     }
 }
 
+/// Each promised root is a filename or folder. The callback runs on a background
+/// queue only when the receiver accepts the drop, and yields a private copy to move.
+pub type PrepareDroppedFile =
+    std::sync::Arc<dyn Fn(&std::path::Path) -> Result<std::path::PathBuf, String> + Send + Sync>;
+
+pub fn start_os_promised_file_drag(
+    roots: &[(std::path::PathBuf, bool)],
+    prepare: &PrepareDroppedFile,
+) -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::start_promised_drag(roots, prepare)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (roots, prepare);
+        Err(PlatformError::Unsupported("此平台请点击卡片下载".into()))
+    }
+}
+
 /// Returns `true` while Unbezel itself owns an active native OS outbound file drag session.
 pub fn os_outbound_drag_active() -> bool {
     #[cfg(target_os = "macos")]
@@ -156,6 +181,109 @@ pub fn clear_os_outbound_drag() {
     #[cfg(target_os = "macos")]
     {
         mac::clear_outbound_drag();
+    }
+}
+
+/// Intercepts internal Windows elevated helper CLI modes (`--elevated-input-helper`,
+/// `--setup-elevated-helper`, `--remove-elevated-helper`) before GUI initialization.
+///
+/// Returns `Some(exit_code)` when a helper mode ran and the caller should exit immediately.
+pub fn maybe_run_windows_helper_cli() -> Option<i32> {
+    #[cfg(target_os = "windows")]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.iter().any(|a| a == "--elevated-input-helper") {
+            return Some(win_elevated::run_elevated_input_helper());
+        }
+        if args.iter().any(|a| a == "--setup-elevated-helper") {
+            return Some(win_elevated::run_setup_elevated_helper_cli());
+        }
+        if args.iter().any(|a| a == "--remove-elevated-helper") {
+            return Some(win_elevated::run_remove_elevated_helper_cli());
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Returns current Windows elevated input status without spawning subprocesses (non-Windows returns `supported: false`).
+pub fn windows_elevated_input_status() -> WindowsElevatedInputStatus {
+    #[cfg(target_os = "windows")]
+    {
+        win::elevated_input_status()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        WindowsElevatedInputStatus::default()
+    }
+}
+
+/// Refreshes cached Windows Task Scheduler state (`schtasks /Query`) and returns the latest status.
+/// Call from a blocking thread during startup, toggle, or manual refresh.
+pub fn refresh_windows_elevated_input_status() -> WindowsElevatedInputStatus {
+    #[cfg(target_os = "windows")]
+    {
+        win::refresh_elevated_input_status()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        WindowsElevatedInputStatus::default()
+    }
+}
+
+/// Registers the on-demand High-IL scheduled task on Windows via a single UAC prompt.
+pub fn setup_windows_elevated_input() -> Result<(), PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        win::setup_elevated_input_task()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(PlatformError::Unsupported(
+            "elevated input helper is only needed on Windows".to_owned(),
+        ))
+    }
+}
+
+/// Removes the on-demand High-IL scheduled task on Windows via a single UAC prompt.
+pub fn remove_windows_elevated_input() -> Result<(), PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        win::remove_elevated_input_task()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(PlatformError::Unsupported(
+            "elevated input helper is only needed on Windows".to_owned(),
+        ))
+    }
+}
+
+/// Launches (without UAC via the registered scheduled task) and connects the Windows elevated input helper.
+pub fn connect_windows_elevated_input() -> Result<(), PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        win::connect_elevated_input_helper()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(())
+    }
+}
+
+/// Detaches and cleanly shuts down any active Windows elevated input helper.
+/// Returns `true` when termination is confirmed (always `true` on non-Windows platforms).
+pub fn disconnect_windows_elevated_input() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win::disconnect_elevated_input_helper()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
     }
 }
 

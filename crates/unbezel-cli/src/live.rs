@@ -11,8 +11,8 @@ use unbezel_proto::{
     DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, Edge, PermissionPolicy, Platform,
 };
 use unbezel_runtime::{
-    DaemonControlState, LivePeerRuntime, RuntimeConfig, RuntimeNotification, default_control_path,
-    split_platform_bundle, start_ipc_server,
+    DaemonControlState, LivePeerRuntime, RuntimeConfig, RuntimeNotification, UnbezelLogStore,
+    default_control_path, default_log_file_path, split_platform_bundle, start_ipc_server,
 };
 use unbezel_transport::{
     DiscoveryEvent, DiscoveryService, NodeIdentity, PeerSession, QuicConfig, QuicNode, TrustStore,
@@ -124,6 +124,8 @@ async fn exec_live(args: &[String]) -> Result<(), String> {
     *daemon_state.local_fingerprint.write().await = fp.short_code();
     *daemon_state.permission_policy.write().await = perm_policy.clone();
     *daemon_state.inbox_dir.write().await = inbox.clone();
+    *daemon_state.log_store.write().await =
+        Arc::new(UnbezelLogStore::with_file(default_log_file_path()));
     let ipc_guard = start_ipc_server(Arc::clone(&daemon_state), ctl_port, default_control_path())
         .await?;
 
@@ -373,6 +375,7 @@ fn print_notification(note: &RuntimeNotification) {
                 &blake3_hex[..12]
             );
         }
+        RuntimeNotification::MobileTable(_) => {}
         RuntimeNotification::Warning(w) => eprintln!("[warn] {w}"),
         RuntimeNotification::Disconnected(reason) => println!("[disconnected] {reason}"),
     }

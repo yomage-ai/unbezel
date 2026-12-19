@@ -30,6 +30,8 @@
 	<array>
 		<string>_unbezel._udp</string>
 	</array>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>将你选择的茶几图片保存到相册。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Unbezel 需要局域网权限以自动发现附近的 Mac、Windows 和 Android 设备并建立 QUIC 加密直连。</string>
 	<key>UIApplicationSceneManifest</key>

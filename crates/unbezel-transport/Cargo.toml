@@ -12,6 +12,7 @@ if-addrs.workspace = true
 mdns-sd.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
+ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

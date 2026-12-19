@@ -11,6 +11,7 @@
 pub mod agent;
 pub mod circle;
 pub mod device;
+pub mod diag;
 pub mod focus;
 pub mod input;
 pub mod ops;
@@ -26,11 +27,13 @@ pub use agent::{
     AgentStateSnapshot, CapturedScreen, ImageFormat, ScreenCaptureRequest, ScreenRegion,
 };
 pub use circle::{
-    CircleInviteOffer, CircleInviteReply, CirclePreset, ClipboardIsolation, ControlLeaseInfo,
-    DEFAULT_CIRCLE_ID, DeviceMode, PeerAccessPolicy, PeerRelation, SharedTableItem,
-    SharedTableKind,
+    AuthorizedSpace, CircleInviteOffer, CircleInviteReply, CirclePreset, CircleSyncEntry,
+    ClipboardIsolation, ControlLeaseInfo, DEFAULT_CIRCLE_ID, DeviceMode, MobileTable,
+    PeerAccessPolicy, PeerRelation, PersonalSpaceSync, SharedTableItem, SharedTableKind,
+    SpaceAttestation, SpaceSyncMessage, TableContent, TableLayout, TableMetadata,
 };
 pub use device::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
+pub use diag::{RemoteDiagnosticsResponse, UnbezelLogEntry};
 pub use focus::{Edge, FocusReason, FocusState};
 pub use input::{
     ALL_MODIFIER_KEYS, ButtonState, ControlMessage, DatagramFrame, KeyCode, KeyState,

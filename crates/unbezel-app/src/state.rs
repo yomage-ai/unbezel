@@ -19,7 +19,10 @@ pub(crate) fn init_local_tz_offset() {
 fn detect_local_tz_offset_secs() -> Option<i64> {
     #[cfg(unix)]
     {
-        let out = std::process::Command::new("date").arg("+%z").output().ok()?;
+        let out = std::process::Command::new("date")
+            .arg("+%z")
+            .output()
+            .ok()?;
         let s = String::from_utf8_lossy(&out.stdout);
         let trimmed = s.trim();
         if trimmed.len() == 5 && (trimmed.starts_with('+') || trimmed.starts_with('-')) {
@@ -41,7 +44,10 @@ fn detect_local_tz_offset_secs() -> Option<i64> {
             ])
             .output()
             .ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse::<i64>().ok()
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<i64>()
+            .ok()
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -50,6 +56,7 @@ fn detect_local_tz_offset_secs() -> Option<i64> {
 }
 
 use serde::Deserialize;
+use unbezel_platform::WindowsElevatedInputStatus;
 use unbezel_proto::{
     APP_VERSION, ActivityRecord, CirclePreset, ControlLeaseInfo, DeviceInfo, DeviceMode,
     DeviceUpdateStatus, PROTOCOL_VERSION, PeerAccessPolicy, PeerRelation, PermissionPolicy,
@@ -66,6 +73,7 @@ pub(crate) struct PermissionsSnapshot {
     pub(crate) needs_screen_recording_prompt: bool,
     pub(crate) platform_ready: bool,
     pub(crate) platform_error: Option<String>,
+    pub(crate) windows_elevated: WindowsElevatedInputStatus,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -144,6 +152,7 @@ pub(crate) struct CircleInfo {
     pub(crate) preset: CirclePreset,
     pub(crate) created_at_ms: u64,
     pub(crate) expires_at_ms: Option<u64>,
+    pub(crate) member_spaces: Vec<unbezel_proto::AuthorizedSpace>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -160,6 +169,10 @@ pub(crate) struct PeerProfileInfo {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct SharedTableItemInfo {
+    pub(crate) transfer_label: Option<String>,
+    pub(crate) transfer_fraction: f32,
+    pub(crate) slot: Option<u32>,
+    pub(crate) revision: u64,
     pub(crate) id: u64,
     pub(crate) circle_id: String,
     pub(crate) source: String,
@@ -279,8 +292,6 @@ pub(crate) struct AppSnapshot {
     pub(crate) edge_dwell_ms: u64,
     pub(crate) auto_listen: bool,
     pub(crate) minimize_to_tray: bool,
-    pub(crate) theme: String,
-    pub(crate) file_target_device_id: Option<String>,
     pub(crate) ctl_port: u16,
     pub(crate) control_file: String,
     pub(crate) cli_path: String,
@@ -312,12 +323,46 @@ pub(crate) struct AppSnapshot {
     pub(crate) shelf_files: Vec<ShelfFileInfo>,
     pub(crate) recent_logs: Vec<LogEntryInfo>,
     pub(crate) permissions: PermissionsSnapshot,
+    pub(crate) win_elevated_input: bool,
+    pub(crate) win_elevated_busy: bool,
+    pub(crate) windows_elevated: WindowsElevatedInputStatus,
     pub(crate) auto_check_updates: bool,
     pub(crate) allow_remote_update: bool,
     pub(crate) update_manifest_url: String,
     pub(crate) skipped_update_version: Option<String>,
     pub(crate) local_update: DeviceUpdateStatus,
     pub(crate) peer_updates: HashMap<String, DeviceUpdateStatus>,
+}
+
+/// Both drag previews and committed positions must account for the same occupied space.
+pub(crate) fn layout_position_overlaps(
+    local: &DeviceInfo,
+    peers: &[HubPeerSnapshot],
+    moving_id: &str,
+    (x, y): (f32, f32),
+) -> bool {
+    let Some(moving) = peers.iter().find(|p| p.device.id.as_str() == moving_id) else {
+        return false;
+    };
+    let mw = moving.device.display.physical_width_mm.max(30.0);
+    let mh = moving.device.display.physical_height_mm.max(30.0);
+    let eps = 0.01_f32;
+    let overlaps = |ax: f32, ay: f32, aw: f32, ah: f32| {
+        (x + eps < ax + aw) && (x + mw - eps > ax) && (y + eps < ay + ah) && (y + mh - eps > ay)
+    };
+    let lw = local.display.physical_width_mm.max(30.0);
+    let lh = local.display.physical_height_mm.max(30.0);
+    if overlaps(0.0, 0.0, lw, lh) {
+        return true;
+    }
+    peers.iter().any(|other| {
+        if other.device.id.as_str() == moving_id {
+            return false;
+        }
+        let ow = other.device.display.physical_width_mm.max(30.0);
+        let oh = other.device.display.physical_height_mm.max(30.0);
+        overlaps(other.origin_x_mm, other.origin_y_mm, ow, oh)
+    })
 }
 
 impl Default for AppSnapshot {
@@ -349,8 +394,6 @@ impl Default for AppSnapshot {
             edge_dwell_ms: 0,
             auto_listen: false,
             minimize_to_tray: true,
-            theme: "auto".to_owned(),
-            file_target_device_id: None,
             ctl_port: 0,
             control_file: String::new(),
             cli_path: "unbezel-cli".to_owned(),
@@ -382,6 +425,9 @@ impl Default for AppSnapshot {
             shelf_files: Vec::new(),
             recent_logs: Vec::new(),
             permissions: PermissionsSnapshot::default(),
+            win_elevated_input: false,
+            win_elevated_busy: false,
+            windows_elevated: WindowsElevatedInputStatus::default(),
             auto_check_updates: true,
             allow_remote_update: true,
             update_manifest_url: String::new(),
@@ -390,6 +436,12 @@ impl Default for AppSnapshot {
             peer_updates: HashMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileRecipient {
+    pub(crate) id: String,
+    pub(crate) fingerprint: String,
 }
 
 impl AppSnapshot {
@@ -426,6 +478,41 @@ impl AppSnapshot {
             .is_ok_and(|addr| !addr.ip().is_loopback() && !addr.ip().is_unspecified())
     }
 
+    pub(crate) fn file_recipient(&self, id: &str) -> Option<FileRecipient> {
+        let peer = self.connected_peers.iter().find(|peer| {
+            peer.connected && peer.device.id.as_str() == id && peer.device.capabilities.edge_shelf
+        })?;
+        let key = self.peer_fingerprints.get(id).unwrap_or(&peer.fingerprint);
+        (!key.is_empty()).then(|| FileRecipient {
+            id: id.to_owned(),
+            fingerprint: key.clone(),
+        })
+    }
+
+    /// Only input-capable peers belong to the physical desk. File targets and the
+    /// security panel still use the complete list of authenticated connections.
+    pub(crate) fn screen_peers(&self) -> impl Iterator<Item = &HubPeerSnapshot> {
+        self.connected_peers
+            .iter()
+            .filter(|peer| self.is_screen_peer(peer))
+    }
+
+    pub(crate) fn profile_for_peer(&self, peer: &HubPeerSnapshot) -> Option<&PeerProfileInfo> {
+        let fp = self
+            .peer_fingerprints
+            .get(peer.device.id.as_str())
+            .map_or(peer.fingerprint.as_str(), String::as_str);
+        self.peer_profiles.get(&fp.to_ascii_uppercase())
+    }
+
+    pub(crate) fn is_screen_peer(&self, peer: &HubPeerSnapshot) -> bool {
+        peer.connected
+            && peer.device.role.accepts_edge_crossing()
+            && self.profile_for_peer(peer).is_none_or(|profile| {
+                profile.relation != PeerRelation::CircleMember && profile.policy.input_control
+            })
+    }
+
     pub(crate) fn peer_relation(&self, device_id: &str) -> PeerRelation {
         self.peer_fingerprints
             .get(device_id)
@@ -442,7 +529,8 @@ impl AppSnapshot {
         let mut best: Option<semver::Version> = None;
         let mut consider = |v: Option<&str>| {
             if let Some(raw) = v
-                && let Ok(parsed) = semver::Version::parse(raw.trim().trim_start_matches(['v', 'V']))
+                && let Ok(parsed) =
+                    semver::Version::parse(raw.trim().trim_start_matches(['v', 'V']))
                 && best.as_ref().is_none_or(|b| parsed > *b)
             {
                 best = Some(parsed);
@@ -517,9 +605,7 @@ impl AppSnapshot {
         if self.local_update.stage.is_busy() {
             return true;
         }
-        self.peer_updates
-            .values()
-            .any(|st| st.stage.is_busy())
+        self.peer_updates.values().any(|st| st.stage.is_busy())
     }
 
     /// Returns `true` if any active update work beyond silent checking (download/verify/install/restart) is running.
@@ -541,13 +627,14 @@ impl AppSnapshot {
             .any(|st| is_active_install(st.stage))
     }
 
-    /// Returns `true` when an unskipped newer release is available for local or any personal peer.
-    pub(crate) fn has_unskipped_update(&self) -> bool {
-        let Some(ver) = self.latest_available_version() else {
-            return false;
-        };
-        self.upgradable_device_count() > 0
-            && self.skipped_update_version.as_deref() != Some(ver.as_str())
+    /// The sidebar only advertises releases that can be installed and haven't been skipped.
+    pub(crate) fn sidebar_update(&self) -> Option<(String, usize)> {
+        let version = self.latest_available_version()?;
+        if self.skipped_update_version.as_deref() == Some(version.as_str()) {
+            return None;
+        }
+        let count = self.upgradable_device_count();
+        (count > 0).then_some((version, count))
     }
 
     /// Unified AirDrop-style visibility mode combining listener state & strict pairing.
@@ -672,38 +759,60 @@ pub(crate) fn platform_enum_label(platform: Option<Platform>) -> &'static str {
 pub(crate) const fn relation_label(rel: PeerRelation) -> &'static str {
     match rel {
         PeerRelation::Personal => "我的设备",
-        PeerRelation::SharedDevice => "共享设备",
-        PeerRelation::CircleMember => "仅共享茶几",
-    }
-}
-
-pub(crate) const fn relation_short_desc(rel: PeerRelation) -> &'static str {
-    match rel {
-        PeerRelation::Personal => "跨屏键鼠 + 自动剪贴板 + 文件直传",
-        PeerRelation::SharedDevice => "允许跨屏操控，剪贴板完全隔离",
-        PeerRelation::CircleMember => "仅共享茶几互传，不跨屏不互通剪贴板",
-    }
-}
-
-pub(crate) const fn circle_preset_label(preset: CirclePreset) -> &'static str {
-    match preset {
-        CirclePreset::Home => "家庭",
-        CirclePreset::Team => "团队",
-        CirclePreset::Guest => "临时桌 (24h)",
-    }
-}
-
-pub(crate) const fn circle_preset_desc(preset: CirclePreset) -> &'static str {
-    match preset {
-        CirclePreset::Home => "家人长期共用共享茶几传照片与链接，客厅主机可作为公共设备加入",
-        CirclePreset::Team => "同事间互传构建产物与文件，共享测试机，各自剪贴板严格隔离",
-        CirclePreset::Guest => "会议或访客临时互传文件，24 小时后自动失效解散",
+        PeerRelation::SharedDevice => "允许跨屏",
+        PeerRelation::CircleMember => "不共享键鼠",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_layout_excludes_pocket_table_only_disconnected_and_input_disabled_peers() {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
+        };
+        let mut snap = AppSnapshot::default();
+        for (id, role, relation) in [
+            ("desktop", DeviceRole::Control, PeerRelation::Personal),
+            ("android", DeviceRole::Control, PeerRelation::SharedDevice),
+            ("phone", DeviceRole::Pocket, PeerRelation::Personal),
+            ("table", DeviceRole::Control, PeerRelation::CircleMember),
+            ("restricted", DeviceRole::Control, PeerRelation::Personal),
+            ("offline", DeviceRole::Control, PeerRelation::Personal),
+        ] {
+            let mut policy = PeerAccessPolicy::for_relation(relation);
+            policy.input_control = id != "restricted";
+            snap.peer_profiles.insert(
+                id.to_ascii_uppercase(),
+                PeerProfileInfo {
+                    relation,
+                    policy,
+                    ..Default::default()
+                },
+            );
+            snap.connected_peers.push(HubPeerSnapshot {
+                device: DeviceInfo::new(
+                    DeviceId::new(id),
+                    id.to_owned(),
+                    Platform::Android,
+                    role,
+                    DisplaySpec::from_diagonal_inches(1920, 1080, 6.0, 1.0),
+                    DeviceCapabilities::desktop_full(),
+                ),
+                fingerprint: id.to_owned(),
+                origin_x_mm: 0.0,
+                origin_y_mm: 0.0,
+                rtt_ms: 1.0,
+                remote_addr: String::new(),
+                connected: id != "offline",
+            });
+        }
+        let visible: Vec<_> = snap.screen_peers().map(|p| p.device.id.as_str()).collect();
+        assert_eq!(visible, ["desktop", "android"]);
+        assert_eq!(snap.connected_peers.len(), 6);
+    }
 
     #[test]
     fn format_bytes_human_readable() {
@@ -746,4 +855,3 @@ mod tests {
         assert!(snap.has_usable_listen_addr());
     }
 }
-

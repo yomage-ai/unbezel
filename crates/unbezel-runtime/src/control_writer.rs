@@ -79,6 +79,7 @@ pub(crate) const fn is_high_priority(msg: &ControlMessage) -> bool {
             | ControlMessage::FileOpResp(_)
             | ControlMessage::RemoteCommandDone(_)
             | ControlMessage::RemoteCommandCancel { .. }
+            | ControlMessage::DiagnosticsResponse(_)
     )
 }
 
@@ -147,6 +148,7 @@ where
 }
 
 /// Wrap-safe RFC 1982 monotonic sequence check rejecting stale or duplicate datagram warps.
+#[cfg(test)]
 pub(crate) const fn accept_monotonic_seq(last: &mut Option<u32>, seq: u32) -> bool {
     match *last {
         None => {
@@ -162,6 +164,128 @@ pub(crate) const fn accept_monotonic_seq(last: &mut Option<u32>, seq: u32) -> bo
             }
         }
     }
+}
+
+/// Capability probe advertised over existing v3 `TableSyncRequest` indicating that the peer
+/// implements generation-aware deduplication of paired Lane-1 `PointerWarp` + Lane-2 `FocusEnter`
+/// / `FocusLeave` frames. Legacy v3 peers ignore this probe and receive only `FocusEnter`.
+pub(crate) const ENTRY_WARP_CAP_PROBE: &str = "__unbezel_entry_warp_v1__";
+
+/// Decision returned by [`EntryWarpTracker::observe_entry`] unifying Lane-1 `PointerWarp` and
+/// Lane-2 `FocusEnter` / `FocusLeave` by focus generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WarpDecision {
+    /// New monotonic focus generation / warp sequence: execute `warp_absolute`.
+    Accept,
+    /// Exact companion duplicate for the already-processed or already-left generation: skip
+    /// without counting as an out-of-order error or reacquiring an input lease.
+    Duplicate,
+    /// Strictly older out-of-order warp: drop and record as stale warp.
+    Stale,
+}
+
+/// Generation-aware state tracker unifying paired Lane-1 `PointerWarp`, Lane-2 `FocusEnter`,
+/// Lane-2 `FocusLeave`, and Lane-1 motion frames (`PointerDelta` / `Scroll`) across
+/// `DeskHubRuntime` and `LivePeerRuntime`.
+///
+/// Tracks the active focus generation separately from the highest completed (left) generation so:
+/// 1. Companion `PointerWarp` / `FocusEnter` frames for the same generation deduplicate cleanly.
+/// 2. Delayed Lane-1 `PointerDelta` / `Scroll` arriving after `FocusLeave` cannot move the cursor
+///    or reacquire a control lease for a completed generation.
+/// 3. During rapid leave + re-entry, if the newer generation's `PointerWarp(N+2)` overtakes the
+///    older `FocusLeave(N)`, the stale `FocusLeave(N)` is ignored instead of tearing down `N+2`'s
+///    control lease and held inputs.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct EntryWarpTracker {
+    active_gen: Option<u32>,
+    completed_gen: Option<u32>,
+}
+
+impl EntryWarpTracker {
+    const fn highest_known(&self) -> Option<u32> {
+        match (self.active_gen, self.completed_gen) {
+            (None, None) => None,
+            (Some(a), None) => Some(a),
+            (None, Some(c)) => Some(c),
+            (Some(a), Some(c)) => {
+                if a.wrapping_sub(c).cast_signed() >= 0 {
+                    Some(a)
+                } else {
+                    Some(c)
+                }
+            }
+        }
+    }
+
+    pub(crate) const fn observe_entry(&mut self, seq: u32) -> WarpDecision {
+        match self.highest_known() {
+            None => {
+                self.active_gen = Some(seq);
+                WarpDecision::Accept
+            }
+            Some(prev) => {
+                let diff = seq.wrapping_sub(prev).cast_signed();
+                if diff > 0 {
+                    self.active_gen = Some(seq);
+                    WarpDecision::Accept
+                } else if diff == 0 {
+                    WarpDecision::Duplicate
+                } else {
+                    WarpDecision::Stale
+                }
+            }
+        }
+    }
+
+    /// Records `FocusLeave(generation)`.
+    ///
+    /// Returns `true` when this leave should release the peer's active control lease and held
+    /// inputs, or `false` when a strictly newer generation is already active (stale leave frame
+    /// that arrived after rapid re-entry's `PointerWarp`).
+    pub(crate) const fn observe_leave(&mut self, generation: u32) -> bool {
+        self.completed_gen = match self.completed_gen {
+            None => Some(generation),
+            Some(prev) => {
+                if generation.wrapping_sub(prev).cast_signed() > 0 {
+                    Some(generation)
+                } else {
+                    Some(prev)
+                }
+            }
+        };
+        if let Some(active) = self.active_gen {
+            if active.wrapping_sub(generation).cast_signed() > 0 {
+                // Newer generation is already active: preserve its lease & held inputs.
+                return false;
+            }
+            self.active_gen = None;
+        }
+        true
+    }
+
+    /// Returns `false` when the peer has completed its most recent focus generation (`FocusLeave`)
+    /// and has not yet entered a newer generation, preventing late Lane-1 `PointerDelta` or
+    /// `Scroll` frames from moving the cursor or reacquiring control.
+    pub(crate) const fn allows_motion(&self) -> bool {
+        self.active_gen.is_some() || self.completed_gen.is_none()
+    }
+}
+
+/// Maximum per-axis displacement folded into one receiver-side `PointerDelta` batch so OS
+/// pointer acceleration (e.g. Windows Enhanced Pointer Precision) is not distorted.
+const MAX_COALESCED_RX_DELTA_PX: f32 = 128.0;
+
+/// Returns `true` only when `(ndx, ndy)` can be folded into `(total_dx, total_dy)` without
+/// collapsing an edge-sensitive direction reversal or exceeding [`MAX_COALESCED_RX_DELTA_PX`].
+pub(crate) fn can_coalesce_rx_delta(total_dx: f32, total_dy: f32, ndx: f32, ndy: f32) -> bool {
+    if !ndx.is_finite() || !ndy.is_finite() {
+        return false;
+    }
+    if (total_dx * ndx) < 0.0 || (total_dy * ndy) < 0.0 {
+        return false;
+    }
+    (total_dx + ndx).abs() <= MAX_COALESCED_RX_DELTA_PX
+        && (total_dy + ndy).abs() <= MAX_COALESCED_RX_DELTA_PX
 }
 
 /// Drains immediately queued consecutive `PointerDelta` or `Scroll` events from `rx` into a
@@ -322,5 +446,70 @@ mod tests {
             rx.try_recv(),
             Ok(PlatformEvent::PointerDelta { dx_px, .. }) if (dx_px - 10.0).abs() < 1e-5
         ));
+    }
+
+    #[test]
+    fn entry_warp_tracker_handles_all_arrival_orders_leave_and_reentry() {
+        // Order 1: Lane-1 PointerWarp first -> delayed Lane-2 FocusEnter -> duplicate skipped.
+        let mut t = EntryWarpTracker::default();
+        assert!(t.allows_motion());
+        assert_eq!(t.observe_entry(1), WarpDecision::Accept);
+        assert!(t.allows_motion());
+        assert_eq!(t.observe_entry(1), WarpDecision::Duplicate);
+        // Leave gen 1 -> motion blocked until newer generation enters:
+        assert!(t.observe_leave(1));
+        assert!(!t.allows_motion());
+        assert_eq!(t.observe_entry(1), WarpDecision::Duplicate);
+        assert!(!t.allows_motion());
+        // Rapid re-entry gen 3 -> accepted and motion allowed again:
+        assert_eq!(t.observe_entry(3), WarpDecision::Accept);
+        assert!(t.allows_motion());
+        // Old stale warp seq 2 rejected as Stale:
+        assert_eq!(t.observe_entry(2), WarpDecision::Stale);
+
+        // Order 2: FocusEnter(1) -> FocusLeave(1) -> delayed PointerWarp(1) rejected (no reacquire).
+        let mut t2 = EntryWarpTracker::default();
+        assert_eq!(t2.observe_entry(1), WarpDecision::Accept);
+        assert!(t2.observe_leave(1));
+        assert!(!t2.allows_motion());
+        assert_eq!(t2.observe_entry(1), WarpDecision::Duplicate);
+        assert!(!t2.allows_motion());
+
+        // Order 3: Rapid re-entry where newer PointerWarp(3) overtakes stale FocusLeave(1):
+        // stale FocusLeave(1) MUST return false and keep gen 3 active!
+        let mut t3 = EntryWarpTracker::default();
+        assert_eq!(t3.observe_entry(1), WarpDecision::Accept);
+        assert_eq!(t3.observe_entry(3), WarpDecision::Accept);
+        assert!(
+            !t3.observe_leave(1),
+            "obsolete FocusLeave(1) must not tear down active gen 3"
+        );
+        assert!(t3.allows_motion(), "gen 3 must remain active");
+        assert_eq!(t3.observe_entry(3), WarpDecision::Duplicate);
+        assert!(t3.allows_motion());
+        assert!(t3.observe_leave(3), "matching FocusLeave(3) releases gen 3");
+        assert!(!t3.allows_motion());
+
+        // Order 4: FocusLeave(5) arrives before any delayed PointerWarp(5):
+        let mut t4 = EntryWarpTracker::default();
+        assert!(t4.observe_leave(5));
+        assert!(!t4.allows_motion());
+        assert_eq!(t4.observe_entry(5), WarpDecision::Duplicate);
+        assert!(!t4.allows_motion());
+        assert_eq!(t4.observe_entry(4), WarpDecision::Stale);
+        assert_eq!(t4.observe_entry(7), WarpDecision::Accept);
+        assert!(t4.allows_motion());
+    }
+
+    #[test]
+    fn rx_delta_coalescing_preserves_direction_reversals_and_magnitude_cap() {
+        assert!(can_coalesce_rx_delta(10.0, 0.0, 20.0, 0.0));
+        assert!(can_coalesce_rx_delta(-10.0, 5.0, -5.0, 0.0));
+        // Direction reversal on X (e.g. slammed into right edge then pulled left) must split:
+        assert!(!can_coalesce_rx_delta(100.0, 0.0, -100.0, 0.0));
+        // Direction reversal on Y must split:
+        assert!(!can_coalesce_rx_delta(0.0, -12.0, 0.0, 4.0));
+        // Oversized single-axis sum must split to preserve OS acceleration curves:
+        assert!(!can_coalesce_rx_delta(80.0, 0.0, 80.0, 0.0));
     }
 }

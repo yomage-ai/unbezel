@@ -45,7 +45,10 @@ fn bind_node(dev: &DeviceInfo) -> QuicNode {
 async fn connect_pair(
     client_node: &QuicNode,
     server_node: &QuicNode,
-) -> (unbezel_transport::PeerSession, unbezel_transport::PeerSession) {
+) -> (
+    unbezel_transport::PeerSession,
+    unbezel_transport::PeerSession,
+) {
     let addr = server_node.local_addr().expect("server addr");
     let (c, s) = tokio::join!(client_node.connect(addr), server_node.accept());
     (
@@ -199,7 +202,10 @@ async fn clipboard_isolation_between_personal_family_and_shared_devices() {
         matches!(n, HubNotification::ClipboardOfferReceived(_))
     })
     .await;
-    assert!(win_offer.is_some(), "personal device me-win must receive clipboard offer");
+    assert!(
+        win_offer.is_some(),
+        "personal device me-win must receive clipboard offer"
+    );
 
     win_hub
         .client()
@@ -222,7 +228,10 @@ async fn clipboard_isolation_between_personal_family_and_shared_devices() {
         matches!(n, HubNotification::ClipboardOfferReceived(_))
     })
     .await;
-    assert!(fam_offer.is_none(), "family-pc must NOT receive me-mac clipboard offers");
+    assert!(
+        fam_offer.is_none(),
+        "family-pc must NOT receive me-mac clipboard offers"
+    );
     assert!(fam_mock.get_clipboard_bytes("text/plain").is_none());
     assert!(fam_mock.remote_lazy_offers().is_empty());
 
@@ -230,7 +239,10 @@ async fn clipboard_isolation_between_personal_family_and_shared_devices() {
         matches!(n, HubNotification::ClipboardOfferReceived(_))
     })
     .await;
-    assert!(shr_offer.is_none(), "shared-mini must NOT receive me-mac clipboard offers");
+    assert!(
+        shr_offer.is_none(),
+        "shared-mini must NOT receive me-mac clipboard offers"
+    );
     assert!(shr_mock.get_clipboard_bytes("text/plain").is_none());
     assert!(shr_mock.remote_lazy_offers().is_empty());
 
@@ -401,7 +413,10 @@ async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
         )
     })
     .await;
-    assert!(lease_acquired.is_some(), "shared-mini must grant lease to me-mac");
+    assert!(
+        lease_acquired.is_some(),
+        "shared-mini must grant lease to me-mac"
+    );
 
     mac_mock.emit_event(PlatformEvent::Key {
         code: KeyCode::KeyA,
@@ -463,11 +478,16 @@ async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
 
     // 4) me-mac leaves shared-mini -> lease frees -> family-pc can now take control and type KeyB!
     mac_hub.client().send(HubCommand::FocusLocal).unwrap();
-    let lease_freed = recv_until(&mut shr_hub, Duration::from_secs(2), |n| {
-        matches!(n, HubNotification::ControlLeaseChanged(info) if info.holder.is_none())
-    })
+    let lease_freed = recv_until(
+        &mut shr_hub,
+        Duration::from_secs(2),
+        |n| matches!(n, HubNotification::ControlLeaseChanged(info) if info.holder.is_none()),
+    )
     .await;
-    assert!(lease_freed.is_some(), "shared-mini lease must become free after FocusLeave");
+    assert!(
+        lease_freed.is_some(),
+        "shared-mini lease must become free after FocusLeave"
+    );
 
     fam_hub
         .client()
@@ -483,7 +503,10 @@ async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
         )
     })
     .await;
-    assert!(lease_fam.is_some(), "family-pc must acquire lease once shared-mini is free");
+    assert!(
+        lease_fam.is_some(),
+        "family-pc must acquire lease once shared-mini is free"
+    );
 
     fam_mock.emit_event(PlatformEvent::Key {
         code: KeyCode::KeyB,
@@ -531,7 +554,11 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
     std::fs::create_dir_all(album_dir.join("day2")).unwrap();
 
     std::fs::write(album_dir.join("photo1.txt"), b"hello-photo-1").unwrap();
-    std::fs::write(album_dir.join("day2").join("photo2.txt"), b"hello-photo-2-nested").unwrap();
+    std::fs::write(
+        album_dir.join("day2").join("photo2.txt"),
+        b"hello-photo-2-nested",
+    )
+    .unwrap();
 
     let circle_id = "CR-HOME-0001".to_owned();
 
@@ -574,10 +601,11 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
     out_cfg.poll_local_clipboard = false;
     out_cfg.circle_ids = vec!["CR-OTHER-9999".to_owned()];
 
-    let mac_hub = DeskHubRuntime::spawn(me_mac_dev.clone(), mac_svcs, mac_rx, mac_cfg).unwrap();
+    let mut mac_hub = DeskHubRuntime::spawn(me_mac_dev.clone(), mac_svcs, mac_rx, mac_cfg).unwrap();
     let mut fam_hub = DeskHubRuntime::spawn(family_dev.clone(), fam_svcs, fam_rx, fam_cfg).unwrap();
     let mut shr_hub = DeskHubRuntime::spawn(shared_dev.clone(), shr_svcs, shr_rx, shr_cfg).unwrap();
-    let mut out_hub = DeskHubRuntime::spawn(outsider_dev.clone(), out_svcs, out_rx, out_cfg).unwrap();
+    let mut out_hub =
+        DeskHubRuntime::spawn(outsider_dev.clone(), out_svcs, out_rx, out_cfg).unwrap();
 
     // Set circle-scoped policies
     let mut fam_pol = PeerAccessPolicy::for_relation(PeerRelation::CircleMember);
@@ -653,7 +681,10 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
         )
         .await
         .expect("publish text to table");
-    assert!(matches!(text_item.kind, SharedTableKind::TextSnippet { .. }));
+    assert!(matches!(
+        text_item.kind,
+        SharedTableKind::TextSnippet { .. }
+    ));
 
     // family-pc immediately sees both items!
     let mut fam_seen_folder = false;
@@ -676,17 +707,74 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
             }
         }
     }
-    assert!(fam_seen_folder && fam_seen_text, "family-pc must receive both table items");
+    assert!(
+        fam_seen_folder && fam_seen_text,
+        "family-pc must receive both table items"
+    );
+
+    use unbezel_proto::{TableContent, TableLayout};
+    let placement = folder_item.metadata(TableContent::Layout(TableLayout {
+        position: Some([0.25, 0.75]),
+        slot: 3,
+        revision: 10,
+        editor: DeviceId::new("me-mac"),
+    }));
+    let preview = folder_item.metadata(TableContent::Preview {
+        width: 1,
+        height: 1,
+        rgba: vec![1, 2, 3, 255],
+    });
+    for meta in [&placement, &preview] {
+        mac_hub
+            .client()
+            .send(HubCommand::TableMetadata(meta.clone()))
+            .unwrap();
+        assert!(
+            recv_until(&mut fam_hub, Duration::from_secs(2), |n| {
+                matches!(n, HubNotification::TableMetadata(got) if got == meta)
+            })
+            .await
+            .is_some(),
+            "live metadata missing"
+        );
+    }
+    let moved = folder_item.metadata(TableContent::Layout(TableLayout {
+        position: Some([0.75, 1.5]),
+        slot: 3,
+        revision: 11,
+        editor: DeviceId::new("family-pc"),
+    }));
+    fam_hub
+        .client()
+        .send(HubCommand::TableMetadata(moved.clone()))
+        .unwrap();
+    assert!(
+        recv_until(&mut mac_hub, Duration::from_secs(2), |n| {
+            matches!(n, HubNotification::TableMetadata(got) if got == &moved)
+        })
+        .await
+        .is_some(),
+        "publisher must see a member's edit"
+    );
+    mac_hub
+        .client()
+        .send(HubCommand::TableMetadata(placement))
+        .unwrap();
 
     // outsider-pc (not in CR-HOME-0001) MUST NOT see anything!
     let out_seen = recv_until(&mut out_hub, Duration::from_millis(200), |n| {
         matches!(
             n,
-            HubNotification::TableItemAdded(_) | HubNotification::TableSnapshotUpdated { .. }
+            HubNotification::TableItemAdded(_)
+                | HubNotification::TableSnapshotUpdated { .. }
+                | HubNotification::TableMetadata(_)
         )
     })
     .await;
-    assert!(out_seen.is_none(), "outsider-pc must NOT see CR-HOME-0001 table items");
+    assert!(
+        out_seen.is_none(),
+        "outsider-pc must NOT see CR-HOME-0001 table items"
+    );
 
     // 2) shared-mini connects LATE -> automatically receives TableSyncSnapshot with both items!
     let (mac_to_shr, shr_from_mac) = connect_pair(&me_mac_node, &shared_node).await;
@@ -710,7 +798,7 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
     let shr_sync = recv_until(&mut shr_hub, Duration::from_secs(2), |n| {
         matches!(
             n,
-            HubNotification::TableSnapshotUpdated { circle_id: cid, items }
+            HubNotification::TableSnapshotUpdated { circle_id: cid, items, .. }
                 if cid == &circle_id && items.len() == 2
         )
     })
@@ -718,6 +806,22 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
     assert!(
         shr_sync.is_some(),
         "late-joining shared-mini must receive full TableSyncSnapshot"
+    );
+
+    let mut received = vec![];
+    for _ in 0..2 {
+        if let Some(HubNotification::TableMetadata(meta)) =
+            recv_until(&mut shr_hub, Duration::from_secs(2), |n| {
+                matches!(n, HubNotification::TableMetadata(_))
+            })
+            .await
+        {
+            received.push(meta);
+        }
+    }
+    assert!(
+        received.contains(&moved) && received.contains(&preview),
+        "late join must see the latest placement and thumbnail"
     );
 
     // 3) Multi-copy pull: FIRST family-pc pulls the folder, THEN shared-mini pulls the SAME folder!
@@ -754,7 +858,10 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
             matches!(n, HubNotification::ShelfFileReceived { payload_id, .. } if *payload_id == folder_item.id)
         })
         .await;
-        assert!(got.is_some(), "shared-mini must ALSO receive its own copy of both files");
+        assert!(
+            got.is_some(),
+            "shared-mini must ALSO receive its own copy of both files"
+        );
         shr_received += 1;
     }
     assert_eq!(
@@ -766,16 +873,67 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
         b"hello-photo-2-nested"
     );
 
+    // A native drop must stage the complete directory without touching existing inbox files.
+    std::fs::write(fam_inbox.join("weekend/photo1.txt"), b"local edit").unwrap();
+    let meter = std::sync::Arc::new(unbezel_runtime::TableMeter::default());
+    fam_hub
+        .client()
+        .send(HubCommand::TrackTableTransfer {
+            from: folder_item.source.clone(),
+            id: folder_item.id,
+            meter: meter.clone(),
+        })
+        .unwrap();
+    let (reply, staged) = std::sync::mpsc::channel();
+    fam_hub
+        .client()
+        .send(HubCommand::StageTableItem {
+            item: Box::new(folder_item.clone()),
+            reply,
+        })
+        .unwrap();
+    let dir = tokio::task::spawn_blocking(move || staged.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        meter.bytes.load(std::sync::atomic::Ordering::Acquire),
+        folder_item.total_bytes
+    );
+    assert_eq!(
+        meter.completed.load(std::sync::atomic::Ordering::Acquire),
+        2
+    );
+    let root = dir.path().to_owned();
+    assert_eq!(
+        std::fs::read(root.join("weekend/photo1.txt")).unwrap(),
+        b"hello-photo-1"
+    );
+    assert_eq!(
+        std::fs::read(root.join("weekend/day2/photo2.txt")).unwrap(),
+        b"hello-photo-2-nested"
+    );
+    assert_eq!(
+        std::fs::read(fam_inbox.join("weekend/photo1.txt")).unwrap(),
+        b"local edit"
+    );
+    drop(dir);
+    assert!(!root.exists());
+
     // 4) Removal propagates to circle members.
     mac_hub
         .client()
         .remove_table_item(circle_id.clone(), folder_item.id)
         .unwrap();
     let fam_removed = recv_until(&mut fam_hub, Duration::from_secs(2), |n| {
-        matches!(n, HubNotification::TableItemRemoved { payload_id, .. } if *payload_id == folder_item.id)
+        matches!(n, HubNotification::TableItemRemoved { source, payload_id, .. } if *payload_id == folder_item.id && *source == folder_item.source)
     })
     .await;
-    assert!(fam_removed.is_some(), "family-pc must receive TableItemRemoved");
+    assert!(
+        fam_removed.is_some(),
+        "family-pc must receive TableItemRemoved"
+    );
 
     let _ = mac_hub.shutdown().await;
     let _ = fam_hub.shutdown().await;
@@ -908,4 +1066,232 @@ async fn live_hub_direct_circle_invite_offer_and_reply_roundtrip() {
     let _ = inviter_hub.shutdown().await;
     let _ = invitee_hub.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn mobile_event(
+    phone: &mut unbezel_runtime::LivePeerHandle,
+    event: &str,
+    predicate: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    timeout(Duration::from_secs(6), async {
+        while let Some(note) = phone.notifications.recv().await {
+            match note {
+                unbezel_runtime::RuntimeNotification::MobileTable(v)
+                    if v["event"] == event && predicate(&v) =>
+                {
+                    return v;
+                }
+                unbezel_runtime::RuntimeNotification::Warning(w) => panic!("{w}"),
+                unbezel_runtime::RuntimeNotification::MobileTable(v) if v["event"] == "failed" => {
+                    panic!("{v}")
+                }
+                _ => {}
+            }
+        }
+        panic!("phone disconnected")
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timeout waiting for {event}"))
+}
+
+#[tokio::test]
+async fn phone_gateway_download_post_relay_and_revoke() {
+    use serde_json::json;
+    use unbezel_runtime::{LivePeerRuntime, RuntimeCommand, RuntimeConfig};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let computer = make_dev("gateway", Platform::MacOs);
+    let source = make_dev("other", Platform::Windows);
+    let ios = make_dev("ios", Platform::Ios);
+    let android = make_dev("android", Platform::Android);
+    let mac_node = bind_node(&computer);
+    let other_node = bind_node(&source);
+    let ios_node = bind_node(&ios);
+    let android_node = bind_node(&android);
+    let (mac_platform, mac) = MockPlatform::create();
+    let (other_platform, other) = MockPlatform::create();
+    let (ios_platform, iphone) = MockPlatform::create();
+    let (android_platform, droid) = MockPlatform::create();
+    let (svcs, rx) = split_platform_bundle(mac).unwrap();
+    let mut cfg = HubConfig::new(Edge::Right, root.join("pc"));
+    cfg.circle_ids = vec!["shared".into(), "private".into()];
+    cfg.circle_names.insert("shared".into(), "家人".into());
+    let hub = DeskHubRuntime::spawn(computer, svcs, rx, cfg).unwrap();
+    let (svcs, rx) = split_platform_bundle(other).unwrap();
+    let mut cfg = HubConfig::new(Edge::Left, root.join("other"));
+    cfg.circle_ids = vec!["shared".into()];
+    let other = DeskHubRuntime::spawn(source, svcs, rx, cfg).unwrap();
+    let mut pol = PeerAccessPolicy::for_relation(PeerRelation::CircleMember);
+    pol.circle_ids = vec!["shared".into()];
+    for id in ["ios", "android", "other"] {
+        hub.client()
+            .set_peer_policy(DeviceId::new(id), pol.clone())
+            .unwrap();
+    }
+    other
+        .client()
+        .set_peer_policy(DeviceId::new("gateway"), pol.clone())
+        .unwrap();
+    let (a, b) = connect_pair(&mac_node, &other_node).await;
+    let (c, d) = connect_pair(&mac_node, &ios_node).await;
+    let (e, f) = connect_pair(&mac_node, &android_node).await;
+    for (h, session) in [(&hub, a), (&other, b), (&hub, c), (&hub, e)] {
+        h.client()
+            .send(HubCommand::AddPeer {
+                session,
+                preferred_edge: None,
+                origin_mm: None,
+            })
+            .unwrap();
+    }
+    let mut ios = LivePeerRuntime::spawn(
+        ios,
+        d,
+        iphone,
+        RuntimeConfig::new(Edge::Left, root.join("ios")),
+    )
+    .unwrap();
+    let mut android = LivePeerRuntime::spawn(
+        android,
+        f,
+        droid,
+        RuntimeConfig::new(Edge::Left, root.join("android")),
+    )
+    .unwrap();
+    hub.client()
+        .publish_table_text("private".into(), "secret".into(), None, None)
+        .await
+        .unwrap();
+    for phone in [&mut ios, &mut android] {
+        let cat = mobile_event(phone, "catalog", |x| x["gateway"] == true).await;
+        assert_eq!(cat["circles"], json!([["shared", "家人"]]));
+    }
+    let file = root.join("photo.txt");
+    std::fs::write(&file, b"hello third party").unwrap();
+    let shared = other
+        .client()
+        .publish_table_files("shared".into(), vec![file.clone()], None, None)
+        .await
+        .unwrap();
+    other
+        .client()
+        .send(HubCommand::TableMetadata(shared.metadata(
+            unbezel_proto::TableContent::Preview {
+                width: 1,
+                height: 1,
+                rgba: vec![1, 2, 3, 255],
+            },
+        )))
+        .unwrap();
+    let cat = mobile_event(&mut ios, "catalog", |x| {
+        x["cards"][0]["name"] == "photo.txt"
+    })
+    .await;
+    let key = &cat["cards"][0]["key"];
+    mobile_event(&mut ios, "image", |x| x["key"] == *key).await;
+    ios.send(RuntimeCommand::MobileTable(
+        json!({"action":"take","key":key}).to_string(),
+    ))
+    .unwrap();
+    let saved = mobile_event(&mut ios, "saved", |_| true).await;
+    assert_eq!(
+        std::fs::read(saved["paths"][0].as_str().unwrap()).unwrap(),
+        b"hello third party"
+    );
+    let phone_file = root.join("uploaded.txt");
+    std::fs::write(&phone_file, b"from android").unwrap();
+    android
+        .send(RuntimeCommand::MobileTable(
+            json!({"action":"post","circle":"shared","path":phone_file}).to_string(),
+        ))
+        .unwrap();
+    let cat = mobile_event(&mut ios, "catalog", |x| {
+        x["cards"][0]["name"] == "uploaded.txt"
+    })
+    .await;
+    ios.send(RuntimeCommand::MobileTable(
+        json!({"action":"take","key":cat["cards"][0]["key"]}).to_string(),
+    ))
+    .unwrap();
+    let saved = mobile_event(&mut ios, "saved", |_| true).await;
+    assert_eq!(
+        std::fs::read(saved["paths"][0].as_str().unwrap()).unwrap(),
+        b"from android"
+    );
+    pol.shared_table = false;
+    hub.client()
+        .set_peer_policy(DeviceId::new("ios"), pol)
+        .unwrap();
+    let cat = mobile_event(&mut ios, "catalog", |x| x["circles"] == json!([])).await;
+    assert_eq!(cat["cards"], json!([]));
+    drop((mac_platform, other_platform, ios_platform, android_platform));
+    let _ = hub.shutdown().await;
+    let _ = other.shutdown().await;
+}
+
+#[tokio::test]
+async fn mobile_reconnect_follows_verified_computer_to_new_port() {
+    use unbezel_runtime::mobile_link::{self, DialError};
+
+    let phone = make_dev("phone", Platform::Ios);
+    let phone_key = NodeIdentity::generate("phone").unwrap();
+    let mac_key = NodeIdentity::generate("mac").unwrap();
+    let bind = |id: &str, key: NodeIdentity| {
+        QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            make_dev(id, Platform::MacOs),
+            key,
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        ).unwrap()
+    };
+    let first = bind("mac", mac_key.clone());
+    let second = bind("mac", mac_key.clone());
+    let renamed = bind("wrong-id", mac_key);
+    let replacement = bind("mac", NodeIdentity::generate("mac").unwrap());
+    assert_ne!(first.local_addr().unwrap(), second.local_addr().unwrap());
+
+    let pin = first.fingerprint().full_hex();
+    for (node, expected, should_connect) in [
+        (&first, first.fingerprint().short_code(), true),
+        (&second, pin.clone(), true),
+        (&renamed, pin.clone(), false),
+        (&replacement, pin.clone(), false),
+    ] {
+        let result = mobile_link::dial(
+            phone.clone(), phone_key.clone(), node.local_addr().unwrap(), "mac", &expected,
+        );
+        let (result, _) = tokio::join!(result, timeout(Duration::from_secs(1), node.accept()));
+        if !should_connect {
+            assert!(matches!(result, Err(DialError::IdentityChanged)), "{:?}", result.err());
+        } else {
+            assert_eq!(result.unwrap().1.remote_fingerprint().full_hex(), pin);
+        }
+    }
+}
+
+#[tokio::test]
+async fn granting_input_does_not_promote_a_pocket_peer() {
+    let desktop = make_dev("desktop", Platform::MacOs);
+    let mut phone = make_dev("phone", Platform::Ios);
+    phone.role = DeviceRole::Pocket;
+    let desktop_node = bind_node(&desktop);
+    let phone_node = bind_node(&phone);
+    let (session, _phone_session) = connect_pair(&desktop_node, &phone_node).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (_mock, bundle) = MockPlatform::create();
+    let (svcs, rx) = split_platform_bundle(bundle).unwrap();
+    let cfg = HubConfig::new(Edge::Right, dir.path().join("desktop"));
+    let hub = DeskHubRuntime::spawn(desktop, svcs, rx, cfg).unwrap();
+    let client = hub.client();
+    client.send(HubCommand::AddPeer {
+        session,
+        preferred_edge: None,
+        origin_mm: None,
+    }).unwrap();
+    for relation in [PeerRelation::CircleMember, PeerRelation::Personal] {
+        client.set_peer_policy(phone.id.clone(), PeerAccessPolicy::for_relation(relation)).unwrap();
+        let peers = client.list_peers().await.unwrap();
+        assert_eq!(peers[0].device.role, DeviceRole::Pocket);
+    }
 }

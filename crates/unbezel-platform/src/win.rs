@@ -17,7 +17,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -78,15 +78,173 @@ use crate::{
     capture::encode_rgba_png,
     error::PlatformError,
     keymap_win::{keycode_to_win_vk, win_vk_to_keycode},
-    latency::{HookDispatcher, HookLatencySnapshot, HookLatencyTracker},
+    latency::{
+        CaptureDiagnostics, HookDispatcher, HookLatencySnapshot, HookLatencyTracker,
+        InjectorDiagnostics,
+    },
     traits::{
         ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, LocalClipboardMeta,
         PlatformBundle, PlatformEvent, ScreenCapture,
+    },
+    win_elevated::{
+        AnchorSettleDecision, ConnectElevatedError, DEFAULT_TYPE_CHUNK_UTF16_UNITS,
+        ElevatedCommand, ElevatedPipeClient, WindowsElevatedInputStatus, evaluate_win_anchor_settle,
+        is_process_elevated, is_scheduled_task_installed, split_utf16_chunks,
+        trigger_remove_scheduled_task_uac, trigger_setup_scheduled_task_uac,
     },
 };
 
 const CF_UNICODETEXT: u32 = 13;
 const EDGE_STRIP_PX: i32 = 4;
+
+static ELEVATED_CLIENT: OnceLock<Mutex<Option<Arc<ElevatedPipeClient>>>> = OnceLock::new();
+static UIPI_BLOCKED_COUNT: AtomicU64 = AtomicU64::new(0);
+static HELPER_FAILED_PREV_SESSIONS: AtomicU64 = AtomicU64::new(0);
+static HELPER_OUTDATED: AtomicBool = AtomicBool::new(false);
+/// Cached `is_scheduled_task_installed()` state (`0` = unknown, `1` = false, `2` = true) so
+/// hot-path/async callers of `elevated_input_status()` never spawn `schtasks.exe`.
+static CACHED_TASK_INSTALLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn elevated_client_slot() -> &'static Mutex<Option<Arc<ElevatedPipeClient>>> {
+    ELEVATED_CLIENT.get_or_init(|| Mutex::new(None))
+}
+
+fn active_elevated_client() -> Option<Arc<ElevatedPipeClient>> {
+    let guard = elevated_client_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.as_ref().filter(|c| c.is_connected()).cloned()
+}
+
+fn total_helper_failed_count() -> u64 {
+    let prev = HELPER_FAILED_PREV_SESSIONS.load(Ordering::Relaxed);
+    let live = active_elevated_client().map_or(0, |c| c.helper_failed_count());
+    prev.saturating_add(live)
+}
+
+fn detach_elevated_client(wait_timeout: Duration) -> bool {
+    let taken = {
+        let mut guard = elevated_client_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.take()
+    };
+    if let Some(client) = taken {
+        HELPER_FAILED_PREV_SESSIONS.fetch_add(client.helper_failed_count(), Ordering::Relaxed);
+        client.shutdown_and_wait(wait_timeout)
+    } else {
+        true
+    }
+}
+
+/// Detaches the active elevated client in O(1) without blocking the caller's input thread,
+/// running worker cancellation & join on a short-lived background disposal thread.
+fn detach_elevated_client_async() {
+    let taken = {
+        let mut guard = elevated_client_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.take()
+    };
+    if let Some(client) = taken {
+        HELPER_FAILED_PREV_SESSIONS.fetch_add(client.helper_failed_count(), Ordering::Relaxed);
+        let _ = std::thread::Builder::new()
+            .name("unbezel-elevated-detach".to_owned())
+            .spawn(move || {
+                let _ = client.shutdown_and_wait(Duration::ZERO);
+            });
+    }
+}
+
+/// Connects (launching via the registered High-IL scheduled task if needed) to the Windows
+/// elevated input helper so `SendInput` works across Task Manager and Administrator windows.
+pub fn connect_elevated_input_helper() -> Result<(), PlatformError> {
+    if is_process_elevated() {
+        HELPER_OUTDATED.store(false, Ordering::Release);
+        return Ok(());
+    }
+    if let Some(existing) = active_elevated_client()
+        && existing.send(&ElevatedCommand::Ping).is_ok()
+    {
+        HELPER_OUTDATED.store(false, Ordering::Release);
+        return Ok(());
+    }
+    let _ = detach_elevated_client(Duration::from_millis(500));
+    let client = match ElevatedPipeClient::launch_and_connect() {
+        Ok(client) => {
+            HELPER_OUTDATED.store(false, Ordering::Release);
+            client
+        }
+        Err(ConnectElevatedError::Outdated(msg)) => {
+            HELPER_OUTDATED.store(true, Ordering::Release);
+            return Err(PlatformError::Os(msg));
+        }
+        Err(ConnectElevatedError::Other(msg)) => {
+            return Err(PlatformError::Os(msg));
+        }
+    };
+    CACHED_TASK_INSTALLED.store(2, Ordering::Relaxed);
+    let mut guard = elevated_client_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(client);
+    Ok(())
+}
+
+/// Cleanly stops, detaches, and waits briefly for the active Windows elevated input helper to exit
+/// (falling back to local `SendInput`). Returns `true` iff termination was confirmed.
+pub fn disconnect_elevated_input_helper() -> bool {
+    detach_elevated_client(Duration::from_millis(1500))
+}
+
+/// Triggers the one-time UAC setup prompt to register/upgrade the High-IL scheduled task.
+pub fn setup_elevated_input_task() -> Result<(), PlatformError> {
+    let _ = detach_elevated_client(Duration::from_millis(1500));
+    let res = trigger_setup_scheduled_task_uac().map_err(PlatformError::Os);
+    if res.is_ok() {
+        HELPER_OUTDATED.store(false, Ordering::Release);
+    }
+    res
+}
+
+/// Triggers the UAC removal prompt to delete the High-IL scheduled task and detaches any running helper.
+pub fn remove_elevated_input_task() -> Result<(), PlatformError> {
+    let _ = detach_elevated_client(Duration::from_millis(1500));
+    let res = trigger_remove_scheduled_task_uac().map_err(PlatformError::Os);
+    if res.is_ok() {
+        CACHED_TASK_INSTALLED.store(1, Ordering::Relaxed);
+        HELPER_OUTDATED.store(false, Ordering::Release);
+    }
+    res
+}
+
+/// Queries Windows Task Scheduler (`schtasks /Query`) to refresh the cached task-installed flag,
+/// then returns the up-to-date [`WindowsElevatedInputStatus`]. Call from a blocking thread.
+pub fn refresh_elevated_input_status() -> WindowsElevatedInputStatus {
+    let installed = is_scheduled_task_installed();
+    CACHED_TASK_INSTALLED.store(if installed { 2 } else { 1 }, Ordering::Relaxed);
+    if !installed {
+        HELPER_OUTDATED.store(false, Ordering::Release);
+    }
+    elevated_input_status()
+}
+
+/// Returns current Windows elevated input state without spawning any subprocess (uses cached
+/// scheduled-task presence refreshed by [`refresh_elevated_input_status`]).
+pub fn elevated_input_status() -> WindowsElevatedInputStatus {
+    let process_elevated = is_process_elevated();
+    let helper_connected = active_elevated_client().is_some();
+    let task_installed = CACHED_TASK_INSTALLED.load(Ordering::Relaxed) == 2 || helper_connected;
+    WindowsElevatedInputStatus {
+        supported: true,
+        process_elevated,
+        task_installed,
+        helper_connected,
+        helper_outdated: HELPER_OUTDATED.load(Ordering::Acquire),
+        uipi_blocked_count: UIPI_BLOCKED_COUNT.load(Ordering::Relaxed),
+        helper_failed_count: total_helper_failed_count(),
+    }
+}
 
 #[derive(Debug)]
 struct HookRuntimeGlobals {
@@ -95,15 +253,20 @@ struct HookRuntimeGlobals {
     clipboard_notify_tx: mpsc::SyncSender<()>,
     origin: Instant,
     locked: AtomicBool,
+    awaiting_anchor: AtomicBool,
     shutdown: AtomicBool,
-    virt_x: i32,
-    virt_y: i32,
+    virt_x: AtomicI32,
+    virt_y: AtomicI32,
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
+    settle_radius: AtomicI32,
     last_x: AtomicI32,
     last_y: AtomicI32,
     has_last: AtomicBool,
     active_edge: AtomicU32, // 0=none, 1=Left, 2=Right, 3=Top, 4=Bottom
+    pointer_move_events: AtomicU64,
+    pointer_delta_events: AtomicU64,
+    anchor_jumps_suppressed: AtomicU64,
 }
 
 static HOOK_GLOBALS: OnceLock<Arc<HookRuntimeGlobals>> = OnceLock::new();
@@ -169,6 +332,7 @@ pub fn query_primary_display() -> DisplaySpec {
 
 /// Starts the native Windows capture hooks, injector, clipboard backend, and edge catcher.
 pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
+    let _ = refresh_elevated_input_status();
     let (virt_x, virt_y, virt_w, virt_h, prim_w, prim_h) = query_virtual_desktop_metrics();
     let display = query_primary_display();
     let (tx, rx) = mpsc::sync_channel(4096);
@@ -180,21 +344,27 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
 
     // Pin hardware cursor anchor inside the primary monitor center `(prim_w/2, prim_h/2)` so it is
     // always on a real monitor even in asymmetric/L-shaped multi-monitor topologies.
+    let settle_radius = ((prim_w.min(prim_h) as i32) / 6).clamp(96, 200);
     let globals = Arc::new(HookRuntimeGlobals {
         dispatcher,
         clipboard: Arc::clone(&clipboard),
         clipboard_notify_tx,
         origin: Instant::now(),
         locked: AtomicBool::new(false),
+        awaiting_anchor: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
-        virt_x,
-        virt_y,
+        virt_x: AtomicI32::new(virt_x),
+        virt_y: AtomicI32::new(virt_y),
         anchor_x: AtomicI32::new((prim_w / 2) as i32),
         anchor_y: AtomicI32::new((prim_h / 2) as i32),
+        settle_radius: AtomicI32::new(settle_radius),
         last_x: AtomicI32::new(0),
         last_y: AtomicI32::new(0),
         has_last: AtomicBool::new(false),
         active_edge: AtomicU32::new(0),
+        pointer_move_events: AtomicU64::new(0),
+        pointer_delta_events: AtomicU64::new(0),
+        anchor_jumps_suppressed: AtomicU64::new(0),
     });
 
     if HOOK_GLOBALS.set(Arc::clone(&globals)).is_err() {
@@ -308,6 +478,7 @@ fn run_win_message_pump(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe extern "system" fn low_level_mouse_proc(
     code: i32,
     wparam: WPARAM,
@@ -319,6 +490,7 @@ unsafe extern "system" fn low_level_mouse_proc(
         // SAFETY: `lparam` points to a valid `MSLLHOOKSTRUCT` when `code >= 0`.
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         if (info.flags & LLMHF_INJECTED) == 0 {
+            let _callback_timer = g.dispatcher.measure_callback();
             let now_ms = g.origin.elapsed().as_millis() as u64;
             let locked = g.locked.load(Ordering::Acquire);
             let msg = wparam as u32;
@@ -330,23 +502,55 @@ unsafe extern "system" fn low_level_mouse_proc(
                     if locked {
                         let ax = g.anchor_x.load(Ordering::Relaxed);
                         let ay = g.anchor_y.load(Ordering::Relaxed);
-                        let dx = (raw_x - ax) as f32;
-                        let dy = (raw_y - ay) as f32;
-                        if dx != 0.0 || dy != 0.0 {
-                            g.dispatcher.dispatch(PlatformEvent::PointerDelta {
-                                dx_px: dx,
-                                dy_px: dy,
-                                now_ms,
-                            });
-                            // SAFETY: Keeps hardware cursor pinned near anchor while locked.
+                        let mut awaiting = g.awaiting_anchor.load(Ordering::Acquire);
+                        let cursor_at_anchor = if awaiting {
+                            let mut cur = POINT { x: 0, y: 0 };
+                            // SAFETY: Read-only Win32 cursor coordinate check while waiting for anchor warp.
                             unsafe {
-                                SetCursorPos(ax, ay);
+                                GetCursorPos(&raw mut cur) != 0 && cur.x == ax && cur.y == ay
+                            }
+                        } else {
+                            true
+                        };
+                        let decision = evaluate_win_anchor_settle(
+                            &mut awaiting,
+                            cursor_at_anchor,
+                            raw_x,
+                            raw_y,
+                            ax,
+                            ay,
+                            g.settle_radius.load(Ordering::Relaxed),
+                        );
+                        if !awaiting {
+                            g.awaiting_anchor.store(false, Ordering::Release);
+                        }
+                        match decision {
+                            AnchorSettleDecision::SuppressAndRepin => {
+                                g.anchor_jumps_suppressed.fetch_add(1, Ordering::Relaxed);
+                                // SAFETY: Ensures hardware cursor settles at neutral center anchor before emitting deltas.
+                                unsafe {
+                                    SetCursorPos(ax, ay);
+                                }
+                            }
+                            AnchorSettleDecision::EmitDelta { dx, dy } => {
+                                if dx != 0 || dy != 0 {
+                                    g.pointer_delta_events.fetch_add(1, Ordering::Relaxed);
+                                    g.dispatcher.dispatch_unmeasured(PlatformEvent::PointerDelta {
+                                        dx_px: dx as f32,
+                                        dy_px: dy as f32,
+                                        now_ms,
+                                    });
+                                    // SAFETY: Keeps hardware cursor pinned near anchor while locked.
+                                    unsafe {
+                                        SetCursorPos(ax, ay);
+                                    }
+                                }
                             }
                         }
                         return 1;
                     }
-                    let x = raw_x - g.virt_x;
-                    let y = raw_y - g.virt_y;
+                    let x = raw_x - g.virt_x.load(Ordering::Relaxed);
+                    let y = raw_y - g.virt_y.load(Ordering::Relaxed);
                     let (dx, dy) = if g.has_last.swap(true, Ordering::Relaxed) {
                         let px = g.last_x.swap(x, Ordering::Relaxed);
                         let py = g.last_y.swap(y, Ordering::Relaxed);
@@ -356,7 +560,8 @@ unsafe extern "system" fn low_level_mouse_proc(
                         g.last_y.store(y, Ordering::Relaxed);
                         (0.0, 0.0)
                     };
-                    g.dispatcher.dispatch(PlatformEvent::PointerMove {
+                    g.pointer_move_events.fetch_add(1, Ordering::Relaxed);
+                    g.dispatcher.dispatch_unmeasured(PlatformEvent::PointerMove {
                         x_px: x as f32,
                         y_px: y as f32,
                         dx_px: dx,
@@ -375,7 +580,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                         _ => (MouseButton::Middle, ButtonState::Up),
                     };
                     g.dispatcher
-                        .dispatch(PlatformEvent::MouseButton { button, state });
+                        .dispatch_unmeasured(PlatformEvent::MouseButton { button, state });
                     if locked {
                         return 1;
                     }
@@ -387,7 +592,8 @@ unsafe extern "system" fn low_level_mouse_proc(
                     } else {
                         (raw_delta, 0.0)
                     };
-                    g.dispatcher.dispatch(PlatformEvent::Scroll { dx, dy, now_ms });
+                    g.dispatcher
+                        .dispatch_unmeasured(PlatformEvent::Scroll { dx, dy, now_ms });
                     if locked {
                         return 1;
                     }
@@ -418,10 +624,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 _ => None,
             };
             if let Some(state) = state {
+                let _callback_timer = g.dispatcher.measure_callback();
                 let extended = (info.flags & LLKHF_EXTENDED) != 0;
                 let key = win_vk_to_keycode(info.vkCode as u16, extended);
                 let now_ms = g.origin.elapsed().as_millis() as u64;
-                g.dispatcher.dispatch(PlatformEvent::Key {
+                g.dispatcher.dispatch_unmeasured(PlatformEvent::Key {
                     code: key,
                     state,
                     now_ms,
@@ -530,7 +737,7 @@ unsafe extern "system" fn edge_catcher_wnd_proc(
                 4 => Edge::Bottom,
                 _ => Edge::Right,
             };
-            g.dispatcher.dispatch(PlatformEvent::EdgeFilesDropped {
+            g.dispatcher.dispatch_unmeasured(PlatformEvent::EdgeFilesDropped {
                 edge,
                 paths,
                 now_ms: g.origin.elapsed().as_millis() as u64,
@@ -557,10 +764,12 @@ fn run_clipboard_notify_worker(
                     && last_emitted_seq != Some(meta.sequence)
                 {
                     last_emitted_seq = Some(meta.sequence);
-                    globals.dispatcher.dispatch(PlatformEvent::ClipboardChanged {
-                        mime_types: meta.mime_types,
-                        total_bytes: meta.total_bytes,
-                    });
+                    globals
+                        .dispatcher
+                        .dispatch_unmeasured(PlatformEvent::ClipboardChanged {
+                            mime_types: meta.mime_types,
+                            total_bytes: meta.total_bytes,
+                        });
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -604,10 +813,12 @@ fn poll_foreground_app(globals: &Arc<HookRuntimeGlobals>, screen_w: i32, screen_
         if title != last_title || fullscreen != last_fullscreen {
             last_title.clone_from(&title);
             last_fullscreen = fullscreen;
-            globals.dispatcher.dispatch(PlatformEvent::ForegroundApp {
-                app_name: title,
-                fullscreen,
-            });
+            globals
+                .dispatcher
+                .dispatch_unmeasured(PlatformEvent::ForegroundApp {
+                    app_name: title,
+                    fullscreen,
+                });
         }
     }
 }
@@ -631,27 +842,41 @@ impl Drop for WinInputCapture {
 
 impl InputCapture for WinInputCapture {
     fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError> {
-        self.globals.locked.store(locked, Ordering::Release);
         if locked {
-            let ax = self.globals.anchor_x.load(Ordering::Relaxed);
-            let ay = self.globals.anchor_y.load(Ordering::Relaxed);
+            let (vx, vy, _vw, _vh, prim_w, prim_h) = query_virtual_desktop_metrics();
+            let ax = (prim_w / 2) as i32;
+            let ay = (prim_h / 2) as i32;
+            let radius = ((prim_w.min(prim_h) as i32) / 6).clamp(96, 200);
+            self.globals.virt_x.store(vx, Ordering::Relaxed);
+            self.globals.virt_y.store(vy, Ordering::Relaxed);
+            self.globals.anchor_x.store(ax, Ordering::Relaxed);
+            self.globals.anchor_y.store(ay, Ordering::Relaxed);
+            self.globals.settle_radius.store(radius, Ordering::Relaxed);
+            // Arm anchor settle guard BEFORE flipping `locked = true` so pre-warp edge events
+            // never emit a giant spurious `raw_x - anchor_x` jump into the remote peer.
+            self.globals.awaiting_anchor.store(true, Ordering::Release);
+            self.globals.locked.store(true, Ordering::Release);
             // SAFETY: Moves local cursor to neutral center anchor while capturing remote deltas.
             unsafe {
                 SetCursorPos(ax, ay);
             }
+        } else {
+            self.globals.awaiting_anchor.store(false, Ordering::Release);
+            self.globals.locked.store(false, Ordering::Release);
         }
         Ok(())
     }
 
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
+        self.globals.awaiting_anchor.store(false, Ordering::Release);
         self.globals.locked.store(false, Ordering::Release);
         let nx = x_px as i32;
         let ny = y_px as i32;
         self.globals.last_x.store(nx, Ordering::Relaxed);
         self.globals.last_y.store(ny, Ordering::Relaxed);
         self.globals.has_last.store(true, Ordering::Relaxed);
-        let raw_x = self.globals.virt_x + nx;
-        let raw_y = self.globals.virt_y + ny;
+        let raw_x = self.globals.virt_x.load(Ordering::Relaxed) + nx;
+        let raw_y = self.globals.virt_y.load(Ordering::Relaxed) + ny;
         // SAFETY: Warps cursor to the exact physical crossing entry point on local virtual desktop.
         unsafe {
             SetCursorPos(raw_x, raw_y);
@@ -662,25 +887,97 @@ impl InputCapture for WinInputCapture {
     fn hook_latency_snapshot(&self) -> HookLatencySnapshot {
         self.globals.dispatcher.tracker().snapshot()
     }
+
+    fn capture_diagnostics(&self) -> CaptureDiagnostics {
+        CaptureDiagnostics {
+            backend: "win_ll_hook".to_owned(),
+            hook_latency: self.globals.dispatcher.tracker().snapshot(),
+            pointer_move_events: self.globals.pointer_move_events.load(Ordering::Relaxed),
+            pointer_delta_events: self.globals.pointer_delta_events.load(Ordering::Relaxed),
+            anchor_recenter_warps: 0,
+            tap_disabled_by_timeout: 0,
+            anchor_jumps_suppressed: self.globals.anchor_jumps_suppressed.load(Ordering::Relaxed),
+            input_monitoring_fallback: false,
+        }
+    }
+
+    fn update_display_bounds(&self, _display: DisplaySpec) {
+        let (vx, vy, _vw, _vh, prim_w, prim_h) = query_virtual_desktop_metrics();
+        self.globals.virt_x.store(vx, Ordering::Relaxed);
+        self.globals.virt_y.store(vy, Ordering::Relaxed);
+        self.globals
+            .anchor_x
+            .store((prim_w / 2) as i32, Ordering::Relaxed);
+        self.globals
+            .anchor_y
+            .store((prim_h / 2) as i32, Ordering::Relaxed);
+        let radius = ((prim_w.min(prim_h) as i32) / 6).clamp(96, 200);
+        self.globals.settle_radius.store(radius, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug)]
 struct WinInputInjector {
-    display: DisplaySpec,
-    virt_x: i32,
-    virt_y: i32,
+    display: Mutex<DisplaySpec>,
+    virt_x: AtomicI32,
+    virt_y: AtomicI32,
     held_keys: Mutex<Vec<KeyCode>>,
     held_buttons: Mutex<Vec<MouseButton>>,
+    move_delta_calls: AtomicU64,
+    warp_calls: AtomicU64,
+    inject_latency: HookLatencyTracker,
 }
 
 impl WinInputInjector {
     fn new(display: DisplaySpec, virt_x: i32, virt_y: i32) -> Self {
         Self {
-            display,
-            virt_x,
-            virt_y,
+            display: Mutex::new(display),
+            virt_x: AtomicI32::new(virt_x),
+            virt_y: AtomicI32::new(virt_y),
             held_keys: Mutex::new(Vec::with_capacity(16)),
             held_buttons: Mutex::new(Vec::with_capacity(8)),
+            move_delta_calls: AtomicU64::new(0),
+            warp_calls: AtomicU64::new(0),
+            inject_latency: HookLatencyTracker::new(),
+        }
+    }
+
+    fn send_via_elevated_if_active(cmd: &ElevatedCommand) -> bool {
+        let Some(client) = active_elevated_client() else {
+            return false;
+        };
+        if client.send(cmd).is_ok() {
+            return true;
+        }
+        // Detach off the input thread so worker cancellation/join never stalls incoming input.
+        detach_elevated_client_async();
+        false
+    }
+
+    fn send_inputs_local(inputs: &[INPUT]) {
+        if inputs.is_empty() {
+            return;
+        }
+        // SAFETY: Valid contiguous slice of `INPUT` structs passed to Win32 `SendInput`.
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
+        if sent == 0 {
+            UIPI_BLOCKED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn button_to_code(button: MouseButton) -> u8 {
+        match button {
+            MouseButton::Left => 0,
+            MouseButton::Right => 1,
+            MouseButton::Middle => 2,
+            MouseButton::Back => 3,
+            MouseButton::Forward => 4,
         }
     }
 
@@ -688,8 +985,16 @@ impl WinInputInjector {
         let Some((vk, extended)) = keycode_to_win_vk(code) else {
             return;
         };
+        let key_up = state == KeyState::Up;
+        if Self::send_via_elevated_if_active(&ElevatedCommand::Key {
+            vk,
+            extended,
+            key_up,
+        }) {
+            return;
+        }
         let mut flags = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
-        if state == KeyState::Up {
+        if key_up {
             flags |= KEYEVENTF_KEYUP;
         }
         let input = INPUT {
@@ -704,13 +1009,17 @@ impl WinInputInjector {
                 },
             },
         };
-        // SAFETY: Valid single `INPUT` struct passed to Win32 `SendInput`.
-        unsafe {
-            SendInput(1, &raw const input, size_of::<INPUT>() as i32);
-        }
+        Self::send_inputs_local(&[input]);
     }
 
     fn send_button_raw(button: MouseButton, state: ButtonState) {
+        let button_up = state == ButtonState::Up;
+        if Self::send_via_elevated_if_active(&ElevatedCommand::MouseButton {
+            button_code: Self::button_to_code(button),
+            button_up,
+        }) {
+            return;
+        }
         let (flags, data) = match (button, state) {
             (MouseButton::Left, ButtonState::Down) => (MOUSEEVENTF_LEFTDOWN, 0),
             (MouseButton::Left, ButtonState::Up) => (MOUSEEVENTF_LEFTUP, 0),
@@ -736,100 +1045,116 @@ impl WinInputInjector {
                 },
             },
         };
-        // SAFETY: Valid single `INPUT` struct passed to Win32 `SendInput`.
-        unsafe {
-            SendInput(1, &raw const input, size_of::<INPUT>() as i32);
-        }
+        Self::send_inputs_local(&[input]);
     }
 }
 
 impl InputInjector for WinInputInjector {
     fn move_delta(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: dx.round() as i32,
-                    dy: dy.round() as i32,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
-                    time: 0,
-                    dwExtraInfo: 0,
+        let start = Instant::now();
+        let rx = dx.round() as i32;
+        let ry = dy.round() as i32;
+        if !Self::send_via_elevated_if_active(&ElevatedCommand::MoveDelta { dx: rx, dy: ry }) {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: rx,
+                        dy: ry,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
                 },
-            },
-        };
-        // SAFETY: Valid `INPUT` struct passed to Win32 `SendInput`.
-        unsafe {
-            SendInput(1, &raw const input, size_of::<INPUT>() as i32);
+            };
+            Self::send_inputs_local(&[input]);
         }
+        self.move_delta_calls.fetch_add(1, Ordering::Relaxed);
+        self.inject_latency
+            .record_ns(start.elapsed().as_nanos() as u64);
         Ok(())
     }
 
     fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
-        let w = self.display.pixel_width.max(1) as f32;
-        let h = self.display.pixel_height.max(1) as f32;
+        let start = Instant::now();
+        let display = *self
+            .display
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let w = display.pixel_width.max(1) as f32;
+        let h = display.pixel_height.max(1) as f32;
         let max_x = (w - 1.0).max(1.0);
         let max_y = (h - 1.0).max(1.0);
         let norm_x = ((x_px.clamp(0.0, max_x) * 65535.0) / max_x).round() as i32;
         let norm_y = ((y_px.clamp(0.0, max_y) * 65535.0) / max_y).round() as i32;
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: norm_x,
-                    dy: norm_y,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    time: 0,
-                    dwExtraInfo: 0,
+        if !Self::send_via_elevated_if_active(&ElevatedCommand::WarpAbsolute { norm_x, norm_y }) {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: norm_x,
+                        dy: norm_y,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
                 },
-            },
-        };
-        // SAFETY: Valid `INPUT` struct passed to Win32 `SendInput`.
-        unsafe {
-            SendInput(1, &raw const input, size_of::<INPUT>() as i32);
+            };
+            Self::send_inputs_local(&[input]);
         }
+        self.warp_calls.fetch_add(1, Ordering::Relaxed);
+        self.inject_latency
+            .record_ns(start.elapsed().as_nanos() as u64);
         Ok(())
     }
 
     fn scroll(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
-        if dy != 0.0 {
+        let dy_wheel = if dy == 0.0 {
+            0
+        } else {
+            (dy * WHEEL_DELTA as f32).round() as i32
+        };
+        let dx_wheel = if dx == 0.0 {
+            0
+        } else {
+            (dx * WHEEL_DELTA as f32).round() as i32
+        };
+        if Self::send_via_elevated_if_active(&ElevatedCommand::Scroll { dx_wheel, dy_wheel }) {
+            return Ok(());
+        }
+        if dy_wheel != 0 {
             let input = INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
                         dx: 0,
                         dy: 0,
-                        mouseData: (dy * WHEEL_DELTA as f32).round() as i32 as u32,
+                        mouseData: dy_wheel as u32,
                         dwFlags: MOUSEEVENTF_WHEEL,
                         time: 0,
                         dwExtraInfo: 0,
                     },
                 },
             };
-            // SAFETY: Valid `INPUT` struct passed to Win32 `SendInput`.
-            unsafe {
-                SendInput(1, &raw const input, size_of::<INPUT>() as i32);
-            }
+            Self::send_inputs_local(&[input]);
         }
-        if dx != 0.0 {
+        if dx_wheel != 0 {
             let input = INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
                         dx: 0,
                         dy: 0,
-                        mouseData: (dx * WHEEL_DELTA as f32).round() as i32 as u32,
+                        mouseData: dx_wheel as u32,
                         dwFlags: MOUSEEVENTF_HWHEEL,
                         time: 0,
                         dwExtraInfo: 0,
                     },
                 },
             };
-            // SAFETY: Valid `INPUT` struct passed to Win32 `SendInput`.
-            unsafe {
-                SendInput(1, &raw const input, size_of::<INPUT>() as i32);
-            }
+            Self::send_inputs_local(&[input]);
         }
         Ok(())
     }
@@ -865,47 +1190,50 @@ impl InputInjector for WinInputInjector {
     }
 
     fn type_text(&self, text: &str) -> Result<(), PlatformError> {
-        let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
-        for unit in text.encode_utf16() {
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: 0,
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: 0,
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
+        let chunks = split_utf16_chunks(text, DEFAULT_TYPE_CHUNK_UTF16_UNITS);
+        if chunks.is_empty() {
+            return Ok(());
         }
-        if !inputs.is_empty() {
-            // SAFETY: Valid contiguous slice of `INPUT` structs passed to Win32 `SendInput`.
-            unsafe {
-                SendInput(
-                    inputs.len() as u32,
-                    inputs.as_ptr(),
-                    size_of::<INPUT>() as i32,
-                );
+        for chunk in chunks {
+            if Self::send_via_elevated_if_active(&ElevatedCommand::TypeUnicode {
+                utf16_units: chunk.clone(),
+            }) {
+                continue;
             }
+            let mut inputs: Vec<INPUT> = Vec::with_capacity(chunk.len() * 2);
+            for unit in chunk {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+            Self::send_inputs_local(&inputs);
         }
         Ok(())
     }
 
     fn release_all(&self) -> Result<(), PlatformError> {
+        let _ = Self::send_via_elevated_if_active(&ElevatedCommand::ReleaseAll);
         if let Ok(mut keys) = self.held_keys.lock() {
             for code in keys.drain(..) {
                 Self::send_key_raw(code, KeyState::Up);
@@ -921,21 +1249,63 @@ impl InputInjector for WinInputInjector {
 
     fn cursor_position(&self) -> (f32, f32) {
         let mut pt = POINT { x: 0, y: 0 };
+        let vx = self.virt_x.load(Ordering::Relaxed);
+        let vy = self.virt_y.load(Ordering::Relaxed);
         // SAFETY: Read-only Win32 cursor coordinate query.
         unsafe {
             if GetCursorPos(&raw mut pt) != 0 {
-                return ((pt.x - self.virt_x) as f32, (pt.y - self.virt_y) as f32);
+                return ((pt.x - vx) as f32, (pt.y - vy) as f32);
             }
         }
         (0.0, 0.0)
     }
 
     fn held_keys(&self) -> Vec<KeyCode> {
-        self.held_keys.lock().expect("keys lock").clone()
+        self.held_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn held_buttons(&self) -> Vec<MouseButton> {
-        self.held_buttons.lock().expect("buttons lock").clone()
+        self.held_buttons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn injector_diagnostics(&self) -> InjectorDiagnostics {
+        let helper_connected = active_elevated_client().is_some();
+        InjectorDiagnostics {
+            backend: if helper_connected {
+                "win_elevated_pipe".to_owned()
+            } else if is_process_elevated() {
+                "win_send_input_admin".to_owned()
+            } else {
+                "win_send_input".to_owned()
+            },
+            move_delta_calls: self.move_delta_calls.load(Ordering::Relaxed),
+            warp_calls: self.warp_calls.load(Ordering::Relaxed),
+            inject_latency: self.inject_latency.snapshot(),
+            uipi_blocked_count: UIPI_BLOCKED_COUNT.load(Ordering::Relaxed),
+            helper_failed_count: total_helper_failed_count(),
+            elevated_helper_connected: helper_connected,
+        }
+    }
+
+    fn update_display_bounds(&self, display: DisplaySpec) {
+        let (vx, vy, ..) = query_virtual_desktop_metrics();
+        self.virt_x.store(vx, Ordering::Relaxed);
+        self.virt_y.store(vy, Ordering::Relaxed);
+        let mut guard = self
+            .display
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = display;
+    }
+
+    fn uipi_blocked_count(&self) -> u64 {
+        UIPI_BLOCKED_COUNT.load(Ordering::Relaxed)
     }
 }
 
@@ -945,6 +1315,7 @@ pub fn create_local_clipboard() -> Arc<dyn ClipboardBackend> {
 }
 
 #[derive(Debug, Default)]
+#[allow(clippy::struct_field_names)]
 struct WinClipboardCache {
     last_written_seq: Option<u64>,
     last_seen_seq: Option<u64>,

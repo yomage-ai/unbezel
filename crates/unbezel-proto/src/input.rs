@@ -6,6 +6,7 @@ use crate::{
     },
     circle::{CircleInviteOffer, CircleInviteReply, ControlLeaseInfo, SharedTableItem},
     device::{DeviceId, DeviceInfo, DisplaySpec},
+    diag::RemoteDiagnosticsResponse,
     ops::{
         DeviceCapabilityReport, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
         RemoteCommandRequest, RemoteCommandResult,
@@ -371,4 +372,16 @@ pub enum ControlMessage {
     CircleInviteOffer(Box<CircleInviteOffer>),
     /// Invitee's acceptance/rejection response to a [`ControlMessage::CircleInviteOffer`].
     CircleInviteReply(CircleInviteReply),
+    TableMetadata(Box<crate::TableMetadata>),
+    /// Read-only query for a peer's Unbezel-only runtime diagnostics and internal log ring.
+    DiagnosticsRequest {
+        request_id: u64,
+        include_logs: bool,
+        log_limit: u32,
+    },
+    /// Reply to [`ControlMessage::DiagnosticsRequest`] carrying strictly Unbezel-only telemetry/logs.
+    DiagnosticsResponse(Box<RemoteDiagnosticsResponse>),
+    MobileTable(Box<crate::MobileTable>),
+    /// User/space-scoped Shared Circle attestation and Personal-space sync (negotiated via probe).
+    SpaceSync(Box<crate::SpaceSyncMessage>),
 }

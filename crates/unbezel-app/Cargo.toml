@@ -9,6 +9,7 @@ base64.workspace = true
 cpui.workspace = true
 cpui-desktop.workspace = true
 flate2.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "webp", "gif", "bmp", "tiff"] }
 png.workspace = true
 reqwest.workspace = true
 rfd.workspace = true
@@ -18,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
+tempfile = "3"
 tokio.workspace = true
 unbezel-platform.workspace = true
 unbezel-proto.workspace = true

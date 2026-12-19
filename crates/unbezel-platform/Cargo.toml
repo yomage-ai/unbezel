@@ -6,10 +6,12 @@ license.workspace = true
 
 [dependencies]
 png.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 unbezel-proto.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+serde_json.workspace = true
 windows-sys.workspace = true
 
 [lints]

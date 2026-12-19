@@ -121,6 +121,7 @@ EXPORT_DIR="ios/build/export"
 EXPORT_PLIST="ios/build/ExportOptions.generated.plist"
 
 # Optional App Store Connect API Key authentication (enables Xcode Cloud Signing & CI TestFlight upload).
+# Bash 3.2 with nounset treats an empty array as unset. Expand it conditionally below.
 AUTH_ARGS=()
 TMP_P8=""
 cleanup_tmp_p8() {
@@ -203,7 +204,7 @@ xcodebuild \
   -destination "generic/platform=iOS" \
   -archivePath "$ARCHIVE_PATH" \
   "${ARCHIVE_SIGN_ARGS[@]}" \
-  "${AUTH_ARGS[@]}" \
+  ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
   -allowProvisioningUpdates \
   archive
 
@@ -212,7 +213,7 @@ xcodebuild \
   -archivePath "$ARCHIVE_PATH" \
   -exportOptionsPlist "$EXPORT_PLIST" \
   -exportPath "$EXPORT_DIR" \
-  "${AUTH_ARGS[@]}" \
+  ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
   -allowProvisioningUpdates
 
 if [[ "$UPLOAD_TESTFLIGHT" -eq 1 ]]; then

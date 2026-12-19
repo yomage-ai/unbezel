@@ -37,5 +37,6 @@ pub use quic::{PeerSession, QuicConfig, QuicNode, UNBEZEL_ALPN, UNBEZEL_BULK_ALP
 pub use reconnect::{LinkEvent, ManagedPeerLink, ReconnectPolicy};
 pub use space::{
     CircleInvite, CircleMembership, DiscoveryProfile, SpaceIdentity, SpaceInvite,
-    default_circle_name, default_owner_label, default_space_path,
+    default_circle_name, default_owner_label, default_space_path, space_fp_from_raw_pubkey,
+    verify_space_attestation,
 };

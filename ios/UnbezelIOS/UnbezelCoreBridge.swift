@@ -70,14 +70,18 @@ final class UnbezelCoreBridge {
         return Self.parseJson(raw)
     }
 
-    func connect(targetAddr: String, side: String = "bottom", allowAgent: Bool) -> [String: Any] {
-        let raw = targetAddr.withCString { cTarget in
-            side.withCString { cSide in
-                consumeCString(unbezel_ios_connect(cTarget, cSide, allowAgent))
+    func connect(targetAddr: String, expectedID: String, fingerprint: String, attempt: Int64, allowAgent: Bool) -> [String: Any] {
+        let raw = targetAddr.withCString { addr in
+            expectedID.withCString { id in
+                fingerprint.withCString { fp in
+                    consumeCString(unbezel_ios_connect_verified(addr, "bottom", allowAgent, id, fp, attempt))
+                }
             }
         }
         return Self.parseJson(raw)
     }
+
+    func checkConnection() { unbezel_ios_check_connection() }
 
     func stop() {
         unbezel_ios_stop()
@@ -98,6 +102,11 @@ final class UnbezelCoreBridge {
             consumeCString(unbezel_ios_send_file(cPath))
         }
         return Self.parseJson(raw)
+    }
+
+    func mobileTable(_ request: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: request) else { return }
+        String(decoding: data, as: UTF8.self).withCString { unbezel_ios_mobile_table($0) }
     }
 
     func takeShelfItem(payloadId: UInt64) {

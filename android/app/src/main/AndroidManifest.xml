@@ -18,6 +18,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Unbezel">
 
+        <activity android:name=".CoffeeTableActivity" android:exported="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

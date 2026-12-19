@@ -10,7 +10,7 @@
 #![allow(unsafe_code)]
 
 use std::{
-    ffi::c_void,
+    ffi::{CString, c_char, c_void},
     mem,
     process::Command,
     ptr,
@@ -31,7 +31,10 @@ use crate::{
     capture::process_png_bytes,
     error::PlatformError,
     keymap_mac::{keycode_to_mac_cgkeycode, mac_cgkeycode_to_keycode},
-    latency::{HookDispatcher, HookLatencySnapshot, HookLatencyTracker},
+    latency::{
+        CaptureDiagnostics, HookDispatcher, HookLatencySnapshot, HookLatencyTracker,
+        InjectorDiagnostics,
+    },
     traits::{
         ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, LocalClipboardMeta,
         PlatformBundle, PlatformEvent, ScreenCapture,
@@ -124,6 +127,7 @@ unsafe extern "C" {
     fn CGDisplayScreenSize(display: CGDirectDisplayID) -> CGSize;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+    fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
     fn CGDisplayHideCursor(display: CGDirectDisplayID) -> i32;
     fn CGDisplayShowCursor(display: CGDirectDisplayID) -> i32;
     fn CGSMainConnectionID() -> u32;
@@ -404,19 +408,65 @@ unsafe fn get_or_create_drag_source() -> ObjcId {
     raw as ObjcId
 }
 
-/// Starts a native macOS `NSDraggingSession` carrying one or more local files/folders out of the
-/// Shared Coffee Table so the user can drop copies directly onto Desktop, Finder, or any app.
-#[allow(clippy::too_many_lines)]
+struct FilePromise {
+    name: std::path::PathBuf,
+    prepare: crate::PrepareDroppedFile,
+    result: OnceLock<(bool, CString)>,
+}
+
+unsafe extern "C" {
+    fn unbezel_file_promise(
+        name: ObjcId,
+        folder: bool,
+        context: *mut c_void,
+        prepare: extern "C" fn(*mut c_void, *mut bool) -> *const c_char,
+        release: extern "C" fn(*mut c_void),
+        icon: *mut ObjcId,
+    ) -> ObjcId;
+}
+
+extern "C" fn prepare_promise(context: *mut c_void, success: *mut bool) -> *const c_char {
+    // SAFETY: The delegate owns the boxed context until dealloc and passes a writable bool.
+    let promise = unsafe { &*context.cast::<FilePromise>() };
+    let (ok, value) = promise.result.get_or_init(|| {
+        let (ok, message) = match (promise.prepare)(&promise.name) {
+            Ok(path) => (true, path.to_string_lossy().into_owned()),
+            Err(error) => (false, error),
+        };
+        CString::new(message).map_or_else(|_| (false, CString::default()), |s| (ok, s))
+    });
+    unsafe { *success = *ok };
+    value.as_ptr()
+}
+
+extern "C" fn release_promise(context: *mut c_void) {
+    // SAFETY: Called exactly once from the owning delegate's dealloc.
+    unsafe { drop(Box::from_raw(context.cast::<FilePromise>())) };
+}
+
+pub(crate) fn start_promised_drag(
+    roots: &[(std::path::PathBuf, bool)],
+    prepare: &crate::PrepareDroppedFile,
+) -> Result<(), PlatformError> {
+    start_drag(roots, Some(prepare))
+}
+
 pub fn start_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
-    let existing: Vec<&std::path::Path> = paths
+    let existing: Vec<_> = paths
         .iter()
-        .map(std::path::PathBuf::as_path)
         .filter(|p| p.exists())
+        .map(|p| (p.clone(), false))
         .collect();
-    if existing.is_empty() {
-        return Err(PlatformError::Os(
-            "no existing local files available to drag".to_owned(),
-        ));
+    start_drag(&existing, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn start_drag(
+    roots: &[(std::path::PathBuf, bool)],
+    prepare: Option<&crate::PrepareDroppedFile>,
+) -> Result<(), PlatformError> {
+    if roots.is_empty() {
+        return Err(PlatformError::Os("没有可拖出的文件".into()));
     }
     let objc = PasteboardObjc::get()?;
     let _pool = AutoreleasePool::push();
@@ -558,7 +608,7 @@ pub fn start_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformError
         let drag_items = objc_send_id_usize(
             cls_marray,
             sel_registerName(c"arrayWithCapacity:".as_ptr()),
-            existing.len(),
+            roots.len(),
         );
         if drag_items.is_null() {
             return Err(PlatformError::Os("NSMutableArray allocation failed".to_owned()));
@@ -572,7 +622,7 @@ pub fn start_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformError
         let sel_add_object = sel_registerName(c"addObject:".as_ptr());
         let sel_autorelease = sel_registerName(c"autorelease".as_ptr());
 
-        for (idx, path) in existing.iter().enumerate() {
+        for (idx, (path, folder)) in roots.iter().enumerate() {
             let path_str = path.to_string_lossy();
             let alloc_str = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
             if alloc_str.is_null() {
@@ -588,21 +638,37 @@ pub fn start_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformError
             if ns_path.is_null() {
                 continue;
             }
-            let ns_url = objc_send_id_id(cls_url, sel_file_url, ns_path);
-            let icon = if workspace.is_null() {
-                ptr::null_mut()
+            let mut icon = ptr::null_mut();
+            let writer = if let Some(prepare) = prepare {
+                let promise = Box::new(FilePromise {
+                    name: path.clone(),
+                    prepare: Arc::clone(prepare),
+                    result: OnceLock::new(),
+                });
+                let provider = unbezel_file_promise(
+                    ns_path,
+                    *folder,
+                    Box::into_raw(promise).cast(),
+                    prepare_promise,
+                    release_promise,
+                    &raw mut icon,
+                );
+                objc_send_id(provider, sel_autorelease)
             } else {
-                objc_send_id_id(workspace, sel_icon_for_file, ns_path)
+                if !workspace.is_null() {
+                    icon = objc_send_id_id(workspace, sel_icon_for_file, ns_path);
+                }
+                objc_send_id_id(cls_url, sel_file_url, ns_path)
             };
             objc_send_void(ns_path, objc.sel_release.0);
-            if ns_url.is_null() {
+            if writer.is_null() {
                 continue;
             }
             let alloc_item = objc_send_id(cls_drag_item, objc.sel_alloc.0);
             if alloc_item.is_null() {
                 continue;
             }
-            let drag_item = objc_send_id_id(alloc_item, sel_init_writer, ns_url);
+            let drag_item = objc_send_id_id(alloc_item, sel_init_writer, writer);
             if drag_item.is_null() {
                 continue;
             }
@@ -634,8 +700,10 @@ pub fn start_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformError
         }
 
         let item_count = objc_send_usize(drag_items, sel_registerName(c"count".as_ptr()));
-        if item_count == 0 {
-            return Err(PlatformError::Os("no valid NSDraggingItem constructed".to_owned()));
+        if item_count != roots.len() {
+            return Err(PlatformError::Os(
+                "no valid NSDraggingItem constructed".to_owned(),
+            ));
         }
 
         let drag_source = get_or_create_drag_source();
@@ -738,11 +806,31 @@ struct MacHookGlobals {
     origin: Instant,
     locked: AtomicBool,
     cursor_hidden: AtomicBool,
-    anchor_x: f64,
-    anchor_y: f64,
+    anchor_x_bits: AtomicU64,
+    anchor_y_bits: AtomicU64,
+    last_recenter_ms: AtomicU64,
     last_flags: AtomicU64,
     passive_tap_raw: AtomicUsize,
     active_tap_raw: AtomicUsize,
+    input_monitoring_fallback: AtomicBool,
+    pointer_move_events: AtomicU64,
+    pointer_delta_events: AtomicU64,
+    anchor_recenter_warps: AtomicU64,
+    tap_disabled_by_timeout: AtomicU64,
+}
+
+impl MacHookGlobals {
+    fn anchor(&self) -> (f64, f64) {
+        (
+            f64::from_bits(self.anchor_x_bits.load(Ordering::Acquire)),
+            f64::from_bits(self.anchor_y_bits.load(Ordering::Acquire)),
+        )
+    }
+
+    fn set_anchor(&self, x: f64, y: f64) {
+        self.anchor_x_bits.store(x.to_bits(), Ordering::Release);
+        self.anchor_y_bits.store(y.to_bits(), Ordering::Release);
+    }
 }
 
 static MAC_GLOBALS: OnceLock<Arc<MacHookGlobals>> = OnceLock::new();
@@ -822,11 +910,17 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
         origin: Instant::now(),
         locked: AtomicBool::new(false),
         cursor_hidden: AtomicBool::new(false),
-        anchor_x: f64::from(display.pixel_width) * 0.5,
-        anchor_y: f64::from(display.pixel_height) * 0.5,
+        anchor_x_bits: AtomicU64::new((f64::from(display.pixel_width) * 0.5).to_bits()),
+        anchor_y_bits: AtomicU64::new((f64::from(display.pixel_height) * 0.5).to_bits()),
+        last_recenter_ms: AtomicU64::new(0),
         last_flags: AtomicU64::new(0),
         passive_tap_raw: AtomicUsize::new(0),
         active_tap_raw: AtomicUsize::new(0),
+        input_monitoring_fallback: AtomicBool::new(false),
+        pointer_move_events: AtomicU64::new(0),
+        pointer_delta_events: AtomicU64::new(0),
+        anchor_recenter_warps: AtomicU64::new(0),
+        tap_disabled_by_timeout: AtomicU64::new(0),
     });
 
     if MAC_GLOBALS.set(Arc::clone(&globals)).is_err() {
@@ -851,7 +945,7 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
             globals,
             run_loop_raw,
         }),
-        injector: Arc::new(MacInputInjector::new()),
+        injector: Arc::new(MacInputInjector::new(display)),
         clipboard: Arc::new(MacClipboardBackend::new()),
         edge_catcher: Arc::new(MacEdgeCatcher),
         screen_capture: Arc::new(MacScreenCapture::new()),
@@ -897,6 +991,7 @@ fn run_mac_event_tap(ready_tx: &mpsc::SyncSender<Result<usize, String>>) {
             mac_passive_tap_callback,
             ptr::null_mut(),
         );
+        let mut used_session_fallback = false;
         let mut active_tap = CGEventTapCreate(
             K_CG_HID_EVENT_TAP,
             K_CG_HEAD_INSERT_EVENT_TAP,
@@ -906,6 +1001,7 @@ fn run_mac_event_tap(ready_tx: &mpsc::SyncSender<Result<usize, String>>) {
             ptr::null_mut(),
         );
         if active_tap.is_null() {
+            used_session_fallback = true;
             active_tap = CGEventTapCreate(
                 K_CG_SESSION_EVENT_TAP,
                 K_CG_HEAD_INSERT_EVENT_TAP,
@@ -938,6 +1034,8 @@ fn run_mac_event_tap(ready_tx: &mpsc::SyncSender<Result<usize, String>>) {
                 .store(passive_tap as usize, Ordering::Release);
             g.active_tap_raw
                 .store(active_tap as usize, Ordering::Release);
+            g.input_monitoring_fallback
+                .store(used_session_fallback, Ordering::Release);
         }
 
         if passive_tap.is_null() {
@@ -977,6 +1075,9 @@ unsafe extern "C" fn mac_passive_tap_callback(
         if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
             || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
         {
+            if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+                g.tap_disabled_by_timeout.fetch_add(1, Ordering::Relaxed);
+            }
             if !g.locked.load(Ordering::Acquire) {
                 let tap = g.passive_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
                 if !tap.is_null() {
@@ -997,6 +1098,7 @@ unsafe extern "C" fn mac_passive_tap_callback(
             if CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) == UNBEZEL_EVENT_TAG {
                 return event;
             }
+            let _callback_timer = g.dispatcher.measure_callback();
             match event_type {
                 K_CG_EVENT_MOUSE_MOVED
                 | K_CG_EVENT_LEFT_MOUSE_DRAGGED
@@ -1005,7 +1107,8 @@ unsafe extern "C" fn mac_passive_tap_callback(
                     let dx = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as f32;
                     let dy = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as f32;
                     let loc = CGEventGetLocation(event);
-                    g.dispatcher.dispatch(PlatformEvent::PointerMove {
+                    g.pointer_move_events.fetch_add(1, Ordering::Relaxed);
+                    g.dispatcher.dispatch_unmeasured(PlatformEvent::PointerMove {
                         x_px: loc.x as f32,
                         y_px: loc.y as f32,
                         dx_px: dx,
@@ -1019,7 +1122,7 @@ unsafe extern "C" fn mac_passive_tap_callback(
                     } else {
                         ButtonState::Up
                     };
-                    g.dispatcher.dispatch(PlatformEvent::MouseButton {
+                    g.dispatcher.dispatch_unmeasured(PlatformEvent::MouseButton {
                         button: MouseButton::Left,
                         state,
                     });
@@ -1033,7 +1136,7 @@ unsafe extern "C" fn mac_passive_tap_callback(
                         KeyState::Up
                     };
                     g.dispatcher
-                        .dispatch(PlatformEvent::Key { code, state, now_ms });
+                        .dispatch_unmeasured(PlatformEvent::Key { code, state, now_ms });
                 }
                 K_CG_EVENT_FLAGS_CHANGED => {
                     let flags = CGEventGetFlags(event);
@@ -1051,7 +1154,7 @@ unsafe extern "C" fn mac_passive_tap_callback(
                             } else {
                                 KeyState::Up
                             };
-                            g.dispatcher.dispatch(PlatformEvent::Key {
+                            g.dispatcher.dispatch_unmeasured(PlatformEvent::Key {
                                 code,
                                 state,
                                 now_ms,
@@ -1077,6 +1180,9 @@ unsafe extern "C" fn mac_active_tap_callback(
         if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
             || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
         {
+            if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+                g.tap_disabled_by_timeout.fetch_add(1, Ordering::Relaxed);
+            }
             if g.locked.load(Ordering::Acquire) || g.passive_tap_raw.load(Ordering::Acquire) == 0 {
                 let tap = g.active_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
                 if !tap.is_null() {
@@ -1095,6 +1201,7 @@ unsafe extern "C" fn mac_active_tap_callback(
             if CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) == UNBEZEL_EVENT_TAG {
                 return event;
             }
+            let _callback_timer = g.dispatcher.measure_callback();
             match event_type {
                 K_CG_EVENT_MOUSE_MOVED
                 | K_CG_EVENT_LEFT_MOUSE_DRAGGED
@@ -1104,25 +1211,32 @@ unsafe extern "C" fn mac_active_tap_callback(
                     let dy = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as f32;
                     if locked {
                         if dx != 0.0 || dy != 0.0 {
-                            g.dispatcher.dispatch(PlatformEvent::PointerDelta {
+                            g.pointer_delta_events.fetch_add(1, Ordering::Relaxed);
+                            g.dispatcher.dispatch_unmeasured(PlatformEvent::PointerDelta {
                                 dx_px: dx,
                                 dy_px: dy,
                                 now_ms,
                             });
                         }
-                        // Guard against macOS Trackpad / WindowServer re-associating cursor in background.
+                        // Guard against macOS Trackpad / WindowServer re-associating cursor in background,
+                        // but NEVER warp on every move (calling CGWarpMouseCursorPosition inside the
+                        // HID tap callback synchronously stalls WindowServer and can trip tap timeouts).
                         let loc = CGEventGetLocation(event);
-                        if (loc.x - g.anchor_x).abs() > 2.0 || (loc.y - g.anchor_y).abs() > 2.0 {
+                        let (ax, ay) = g.anchor();
+                        if ((loc.x - ax).abs() > 160.0 || (loc.y - ay).abs() > 160.0)
+                            && now_ms.saturating_sub(g.last_recenter_ms.load(Ordering::Relaxed)) >= 120
+                        {
+                            g.last_recenter_ms.store(now_ms, Ordering::Relaxed);
+                            g.anchor_recenter_warps.fetch_add(1, Ordering::Relaxed);
+                            let _ = CGSetLocalEventsSuppressionInterval(0.0);
                             let _ = CGAssociateMouseAndMouseCursorPosition(0);
-                            let _ = CGWarpMouseCursorPosition(CGPoint {
-                                x: g.anchor_x,
-                                y: g.anchor_y,
-                            });
+                            let _ = CGWarpMouseCursorPosition(CGPoint { x: ax, y: ay });
                         }
                         return ptr::null_mut();
                     }
                     let loc = CGEventGetLocation(event);
-                    g.dispatcher.dispatch(PlatformEvent::PointerMove {
+                    g.pointer_move_events.fetch_add(1, Ordering::Relaxed);
+                    g.dispatcher.dispatch_unmeasured(PlatformEvent::PointerMove {
                         x_px: loc.x as f32,
                         y_px: loc.y as f32,
                         dx_px: dx,
@@ -1136,7 +1250,7 @@ unsafe extern "C" fn mac_active_tap_callback(
                     } else {
                         ButtonState::Up
                     };
-                    g.dispatcher.dispatch(PlatformEvent::MouseButton {
+                    g.dispatcher.dispatch_unmeasured(PlatformEvent::MouseButton {
                         button: MouseButton::Left,
                         state,
                     });
@@ -1150,7 +1264,7 @@ unsafe extern "C" fn mac_active_tap_callback(
                     } else {
                         ButtonState::Up
                     };
-                    g.dispatcher.dispatch(PlatformEvent::MouseButton {
+                    g.dispatcher.dispatch_unmeasured(PlatformEvent::MouseButton {
                         button: MouseButton::Right,
                         state,
                     });
@@ -1164,7 +1278,7 @@ unsafe extern "C" fn mac_active_tap_callback(
                     } else {
                         ButtonState::Up
                     };
-                    g.dispatcher.dispatch(PlatformEvent::MouseButton {
+                    g.dispatcher.dispatch_unmeasured(PlatformEvent::MouseButton {
                         button: MouseButton::Middle,
                         state,
                     });
@@ -1181,7 +1295,7 @@ unsafe extern "C" fn mac_active_tap_callback(
                         KeyState::Up
                     };
                     g.dispatcher
-                        .dispatch(PlatformEvent::Key { code, state, now_ms });
+                        .dispatch_unmeasured(PlatformEvent::Key { code, state, now_ms });
                     if locked {
                         return ptr::null_mut();
                     }
@@ -1202,7 +1316,7 @@ unsafe extern "C" fn mac_active_tap_callback(
                             } else {
                                 KeyState::Up
                             };
-                            g.dispatcher.dispatch(PlatformEvent::Key {
+                            g.dispatcher.dispatch_unmeasured(PlatformEvent::Key {
                                 code,
                                 state,
                                 now_ms,
@@ -1223,7 +1337,7 @@ unsafe extern "C" fn mac_active_tap_callback(
                         K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
                     ) as f32;
                     g.dispatcher
-                        .dispatch(PlatformEvent::Scroll { dx, dy, now_ms });
+                        .dispatch_unmeasured(PlatformEvent::Scroll { dx, dy, now_ms });
                     if locked {
                         return ptr::null_mut();
                     }
@@ -1286,11 +1400,17 @@ impl InputCapture for MacInputCapture {
                     CGEventTapEnable(passive_tap, false);
                 }
                 enable_background_cursor_control();
-                let _ = CGWarpMouseCursorPosition(CGPoint {
-                    x: self.globals.anchor_x,
-                    y: self.globals.anchor_y,
-                });
+                let display = query_primary_display();
+                let ax = f64::from(display.pixel_width) * 0.5;
+                let ay = f64::from(display.pixel_height) * 0.5;
+                self.globals.set_anchor(ax, ay);
+                self.globals.last_recenter_ms.store(
+                    self.globals.origin.elapsed().as_millis() as u64,
+                    Ordering::Relaxed,
+                );
+                let _ = CGSetLocalEventsSuppressionInterval(0.0);
                 let _ = CGAssociateMouseAndMouseCursorPosition(0);
+                let _ = CGWarpMouseCursorPosition(CGPoint { x: ax, y: ay });
                 if self
                     .globals
                     .cursor_hidden
@@ -1331,6 +1451,7 @@ impl InputCapture for MacInputCapture {
             } else if !active_tap.is_null() {
                 CGEventTapEnable(active_tap, true);
             }
+            let _ = CGSetLocalEventsSuppressionInterval(0.0);
             let _ = CGAssociateMouseAndMouseCursorPosition(1);
             let _ = CGWarpMouseCursorPosition(CGPoint {
                 x: f64::from(x_px),
@@ -1346,6 +1467,37 @@ impl InputCapture for MacInputCapture {
     fn hook_latency_snapshot(&self) -> HookLatencySnapshot {
         self.globals.dispatcher.tracker().snapshot()
     }
+
+    fn capture_diagnostics(&self) -> CaptureDiagnostics {
+        let fallback = self
+            .globals
+            .input_monitoring_fallback
+            .load(Ordering::Acquire);
+        CaptureDiagnostics {
+            backend: if fallback {
+                "macos_session_tap".to_owned()
+            } else {
+                "macos_hid_tap".to_owned()
+            },
+            hook_latency: self.globals.dispatcher.tracker().snapshot(),
+            pointer_move_events: self.globals.pointer_move_events.load(Ordering::Relaxed),
+            pointer_delta_events: self.globals.pointer_delta_events.load(Ordering::Relaxed),
+            anchor_recenter_warps: self.globals.anchor_recenter_warps.load(Ordering::Relaxed),
+            tap_disabled_by_timeout: self
+                .globals
+                .tap_disabled_by_timeout
+                .load(Ordering::Relaxed),
+            anchor_jumps_suppressed: 0,
+            input_monitoring_fallback: fallback,
+        }
+    }
+
+    fn update_display_bounds(&self, display: DisplaySpec) {
+        self.globals.set_anchor(
+            f64::from(display.pixel_width) * 0.5,
+            f64::from(display.pixel_height) * 0.5,
+        );
+    }
 }
 
 const BUTTON_MASK_LEFT: u8 = 1 << 0;
@@ -1356,31 +1508,51 @@ const BUTTON_MASK_MIDDLE: u8 = 1 << 2;
 struct MacInputInjector {
     cursor_x_bits: AtomicU64,
     cursor_y_bits: AtomicU64,
+    max_x_bits: AtomicU64,
+    max_y_bits: AtomicU64,
     modifier_flags_cache: AtomicU64,
     held_buttons_mask: AtomicU8,
     held_keys: Mutex<Vec<KeyCode>>,
     held_buttons: Mutex<Vec<MouseButton>>,
+    move_delta_calls: AtomicU64,
+    warp_calls: AtomicU64,
+    inject_latency: HookLatencyTracker,
 }
 
 impl MacInputInjector {
-    fn new() -> Self {
+    fn new(display: DisplaySpec) -> Self {
+        let max_x = f64::from(display.pixel_width.saturating_sub(1).max(1));
+        let max_y = f64::from(display.pixel_height.saturating_sub(1).max(1));
         Self {
-            cursor_x_bits: AtomicU64::new(200.0_f64.to_bits()),
-            cursor_y_bits: AtomicU64::new(200.0_f64.to_bits()),
+            cursor_x_bits: AtomicU64::new((max_x * 0.5).to_bits()),
+            cursor_y_bits: AtomicU64::new((max_y * 0.5).to_bits()),
+            max_x_bits: AtomicU64::new(max_x.to_bits()),
+            max_y_bits: AtomicU64::new(max_y.to_bits()),
             modifier_flags_cache: AtomicU64::new(0),
             held_buttons_mask: AtomicU8::new(0),
             held_keys: Mutex::new(Vec::with_capacity(16)),
             held_buttons: Mutex::new(Vec::with_capacity(8)),
+            move_delta_calls: AtomicU64::new(0),
+            warp_calls: AtomicU64::new(0),
+            inject_latency: HookLatencyTracker::new(),
         }
     }
 
-    fn add_clamped_atomic(coord: &AtomicU64, delta: f64) -> f64 {
+    fn max_bounds(&self) -> (f64, f64) {
+        (
+            f64::from_bits(self.max_x_bits.load(Ordering::Acquire)),
+            f64::from_bits(self.max_y_bits.load(Ordering::Acquire)),
+        )
+    }
+
+    fn add_clamped_atomic(coord: &AtomicU64, delta: f64, max_bound: f64) -> f64 {
+        let upper = max_bound.max(0.0);
         if delta == 0.0 {
-            return f64::from_bits(coord.load(Ordering::Acquire));
+            return f64::from_bits(coord.load(Ordering::Acquire)).clamp(0.0, upper);
         }
         let mut cur_bits = coord.load(Ordering::Relaxed);
         loop {
-            let next = (f64::from_bits(cur_bits) + delta).max(0.0);
+            let next = (f64::from_bits(cur_bits) + delta).clamp(0.0, upper);
             match coord.compare_exchange_weak(
                 cur_bits,
                 next.to_bits(),
@@ -1543,8 +1715,10 @@ impl MacInputInjector {
 
 impl InputInjector for MacInputInjector {
     fn move_delta(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
-        let nx = Self::add_clamped_atomic(&self.cursor_x_bits, f64::from(dx));
-        let ny = Self::add_clamped_atomic(&self.cursor_y_bits, f64::from(dy));
+        let start = Instant::now();
+        let (max_x, max_y) = self.max_bounds();
+        let nx = Self::add_clamped_atomic(&self.cursor_x_bits, f64::from(dx), max_x);
+        let ny = Self::add_clamped_atomic(&self.cursor_y_bits, f64::from(dy), max_y);
         let (ev_type, btn_num) = self.move_event_type_and_button();
         let flags = self.modifier_flags_cache.load(Ordering::Acquire);
         // SAFETY: Posts synthetic mouse move/drag event and releases CF object.
@@ -1558,17 +1732,24 @@ impl InputInjector for MacInputInjector {
                 CFRelease(ev);
             }
         }
+        self.move_delta_calls.fetch_add(1, Ordering::Relaxed);
+        self.inject_latency
+            .record_ns(start.elapsed().as_nanos() as u64);
         Ok(())
     }
 
     fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
-        let (nx, ny) = (f64::from(x_px).max(0.0), f64::from(y_px).max(0.0));
+        let start = Instant::now();
+        let (max_x, max_y) = self.max_bounds();
+        let nx = f64::from(x_px).clamp(0.0, max_x);
+        let ny = f64::from(y_px).clamp(0.0, max_y);
         self.store_cursor(nx, ny);
         let (ev_type, btn_num) = self.move_event_type_and_button();
         let flags = self.modifier_flags_cache.load(Ordering::Acquire);
         // SAFETY: Warps cursor and posts synthetic mouse move/drag event for UI hover/drag fidelity.
         unsafe {
             if ev_type == K_CG_EVENT_MOUSE_MOVED {
+                let _ = CGSetLocalEventsSuppressionInterval(0.0);
                 CGWarpMouseCursorPosition(CGPoint { x: nx, y: ny });
             }
             let ev =
@@ -1580,6 +1761,9 @@ impl InputInjector for MacInputInjector {
                 CFRelease(ev);
             }
         }
+        self.warp_calls.fetch_add(1, Ordering::Relaxed);
+        self.inject_latency
+            .record_ns(start.elapsed().as_nanos() as u64);
         Ok(())
     }
 
@@ -1671,6 +1855,27 @@ impl InputInjector for MacInputInjector {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn injector_diagnostics(&self) -> InjectorDiagnostics {
+        InjectorDiagnostics {
+            backend: "mac_cgevent".to_owned(),
+            move_delta_calls: self.move_delta_calls.load(Ordering::Relaxed),
+            warp_calls: self.warp_calls.load(Ordering::Relaxed),
+            inject_latency: self.inject_latency.snapshot(),
+            uipi_blocked_count: 0,
+            helper_failed_count: 0,
+            elevated_helper_connected: false,
+        }
+    }
+
+    fn update_display_bounds(&self, display: DisplaySpec) {
+        let max_x = f64::from(display.pixel_width.saturating_sub(1).max(1));
+        let max_y = f64::from(display.pixel_height.saturating_sub(1).max(1));
+        self.max_x_bits.store(max_x.to_bits(), Ordering::Release);
+        self.max_y_bits.store(max_y.to_bits(), Ordering::Release);
+        let (cx, cy) = self.load_cursor();
+        self.store_cursor(cx.clamp(0.0, max_x), cy.clamp(0.0, max_y));
     }
 }
 
@@ -2859,17 +3064,42 @@ mod tests {
 
     #[test]
     fn injector_lock_free_state_tracking_and_drain() {
-        let inj = MacInputInjector::new();
-        assert_eq!(inj.cursor_position(), (200.0, 200.0));
+        let display = DisplaySpec::from_diagonal_inches(1512, 982, 14.2, 2.0);
+        let inj = MacInputInjector::new(display);
+        assert_eq!(inj.cursor_position(), (755.5, 490.5));
         assert_eq!(inj.move_event_type_and_button(), (K_CG_EVENT_MOUSE_MOVED, 0));
         assert_eq!(inj.modifier_flags_cache.load(Ordering::Acquire), 0);
 
-        // Atomic cursor math clamps at 0.0.
-        assert!((MacInputInjector::add_clamped_atomic(&inj.cursor_x_bits, -500.0) - 0.0).abs() < 1e-6);
-        assert!((MacInputInjector::add_clamped_atomic(&inj.cursor_y_bits, 42.5) - 242.5).abs() < 1e-6);
-        assert_eq!(inj.cursor_position(), (0.0, 242.5));
+        // Atomic cursor math clamps both lower (0.0) and upper (max_x, max_y) bounds so pushing
+        // past the right/bottom edge never accumulates off-screen overhang.
+        let (max_x, max_y) = inj.max_bounds();
+        assert!((max_x - 1511.0).abs() < 1e-6);
+        assert!((max_y - 981.0).abs() < 1e-6);
+        assert!(
+            (MacInputInjector::add_clamped_atomic(&inj.cursor_x_bits, -1500.0, max_x) - 0.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (MacInputInjector::add_clamped_atomic(&inj.cursor_x_bits, 5000.0, max_x) - 1511.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (MacInputInjector::add_clamped_atomic(&inj.cursor_x_bits, -100.0, max_x) - 1411.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (MacInputInjector::add_clamped_atomic(&inj.cursor_y_bits, 42.5, max_y) - 533.0).abs()
+                < 1e-6
+        );
+        assert_eq!(inj.cursor_position(), (1411.0, 533.0));
         inj.store_cursor(640.0, 360.0);
         assert_eq!(inj.cursor_position(), (640.0, 360.0));
+
+        // Live display shrink immediately re-clamps cached cursor position.
+        inj.update_display_bounds(DisplaySpec::from_diagonal_inches(500, 300, 13.0, 2.0));
+        assert_eq!(inj.cursor_position(), (499.0, 299.0));
 
         // Atomic modifier cache updates on key transitions.
         let flags = inj.update_held_key_state(KeyCode::ShiftLeft, KeyState::Down);

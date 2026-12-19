@@ -9,12 +9,14 @@ use std::{
     time::Instant,
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::traits::PlatformEvent;
 
 const RING_CAPACITY: usize = 1024;
 
 /// Summary of OS hook callback dwell times (used by M2 performance gate `<= 500 us`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookLatencySnapshot {
     pub samples: usize,
     pub dropped_events: u64,
@@ -22,6 +24,34 @@ pub struct HookLatencySnapshot {
     pub p95_ns: u64,
     pub p99_ns: u64,
     pub max_ns: u64,
+}
+
+/// Platform-level input capture telemetry for diagnosing pointer stutter, event tap timeouts,
+/// recenter warps, and anchor-jump suppressions without leaking user input content.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureDiagnostics {
+    pub backend: String,
+    pub hook_latency: HookLatencySnapshot,
+    pub pointer_move_events: u64,
+    pub pointer_delta_events: u64,
+    pub anchor_recenter_warps: u64,
+    pub tap_disabled_by_timeout: u64,
+    pub anchor_jumps_suppressed: u64,
+    pub input_monitoring_fallback: bool,
+}
+
+/// Platform-level synthetic input injection telemetry (latency, UIPI blocks, elevated helper status).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InjectorDiagnostics {
+    pub backend: String,
+    pub move_delta_calls: u64,
+    pub warp_calls: u64,
+    pub inject_latency: HookLatencySnapshot,
+    pub uipi_blocked_count: u64,
+    pub helper_failed_count: u64,
+    pub elevated_helper_connected: bool,
 }
 
 /// Fixed-size atomic ring buffer recording hook callback durations without locks or heap allocations.
@@ -105,7 +135,7 @@ impl HookDispatcher {
         &self.tracker
     }
 
-    /// Dispatches a hook event using non-blocking `try_send` and records exact callback dwell time.
+    /// Dispatches a hook event using non-blocking `try_send` and records `try_send` dwell time.
     pub fn dispatch(&self, event: PlatformEvent) {
         let start = Instant::now();
         if let Err(TrySendError::Full(_)) = self.tx.try_send(event) {
@@ -113,5 +143,42 @@ impl HookDispatcher {
         }
         let elapsed_ns = start.elapsed().as_nanos() as u64;
         self.tracker.record_ns(elapsed_ns);
+    }
+
+    /// Dispatches a hook event without recording a standalone timing sample; pair with
+    /// [`Self::record_callback_duration`] at callback exit to measure total OS hook dwell time
+    /// including cursor warps and anchor checks.
+    pub fn dispatch_unmeasured(&self, event: PlatformEvent) {
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(event) {
+            self.tracker.record_drop();
+        }
+    }
+
+    /// Records the full elapsed wall-clock duration of an OS input hook callback.
+    pub fn record_callback_duration(&self, callback_start: Instant) {
+        self.tracker
+            .record_ns(callback_start.elapsed().as_nanos() as u64);
+    }
+
+    /// Starts a scoped guard that records the entire callback duration upon drop (even across
+    /// early returns and OS cursor warp calls).
+    pub fn measure_callback(&self) -> CallbackDurationGuard<'_> {
+        CallbackDurationGuard {
+            dispatcher: self,
+            start: Instant::now(),
+        }
+    }
+}
+
+/// RAII timer that records total OS hook callback duration on drop.
+#[derive(Debug)]
+pub struct CallbackDurationGuard<'a> {
+    dispatcher: &'a HookDispatcher,
+    start: Instant,
+}
+
+impl Drop for CallbackDurationGuard<'_> {
+    fn drop(&mut self) {
+        self.dispatcher.record_callback_duration(self.start);
     }
 }

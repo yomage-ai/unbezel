@@ -102,6 +102,8 @@ impl AndroidPlatformBridge {
         }
     }
 
+    pub(crate) fn emit_table(&self,json:&str) { self.call_void_str("onMobileTable",json); }
+
     pub(crate) fn emit_state_json(&self, json: &str) {
         self.call_void_str("onStateJson", json);
     }

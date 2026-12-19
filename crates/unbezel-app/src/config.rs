@@ -10,7 +10,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use unbezel_proto::{
-    DeviceMode, PeerAccessPolicy, PeerRelation, PermissionPolicy, SharedTableItem,
+    AuthorizedSpace, CircleSyncEntry, DeviceMode, PeerAccessPolicy, PeerRelation, PermissionPolicy,
+    SharedTableItem,
 };
 use unbezel_runtime::default_control_path;
 use unbezel_transport::{CircleMembership, default_owner_label};
@@ -35,6 +36,11 @@ pub(crate) struct TrustedPeerProfile {
     pub(crate) permanent_relation: Option<PeerRelation>,
     pub(crate) owner_label: String,
     pub(crate) space_fp: String,
+    /// Cryptographically verified 32-byte raw Ed25519 space public key (base64) when attested.
+    pub(crate) space_pubkey_b64: String,
+    /// True when this peer was auto-authorized strictly via a circle's `member_spaces` attestation
+    /// (automatically revoked & disconnected if that member space loses access to all circles).
+    pub(crate) space_attested_only: bool,
     /// Explicitly granted permanent circle IDs, strictly separated from `Personal` inheritance.
     pub(crate) granted_circles: Vec<String>,
     /// Expiring circle-scoped grants (automatically pruned on expiry/leave/startup).
@@ -50,6 +56,8 @@ impl Default for TrustedPeerProfile {
             permanent_relation: Some(PeerRelation::Personal),
             owner_label: String::new(),
             space_fp: String::new(),
+            space_pubkey_b64: String::new(),
+            space_attested_only: false,
             granted_circles: Vec::new(),
             temporary_circle_grants: Vec::new(),
             policy: PeerAccessPolicy::for_relation(PeerRelation::Personal),
@@ -96,7 +104,6 @@ pub(crate) struct AppConfig {
     pub(crate) edge_dwell_ms: u64,
     pub(crate) auto_listen: bool,
     pub(crate) minimize_to_tray: bool,
-    pub(crate) theme: String,
     /// Optional custom directory for received files (defaults to `~/Downloads/Unbezel`).
     pub(crate) inbox_dir: Option<String>,
     /// When true, only explicitly trusted fingerprints can complete the QUIC TLS handshake.
@@ -109,10 +116,14 @@ pub(crate) struct AppConfig {
     pub(crate) peer_profiles: HashMap<String, TrustedPeerProfile>,
     /// Shared Circles this device belongs to (Home / Team / Guest).
     pub(crate) circles: Vec<CircleMembership>,
+    /// Left-circle tombstones (`circle_id -> left_at_ms`) synchronized across `Personal` devices
+    /// so offline personal devices never resurrect a circle the user explicitly left.
+    pub(crate) left_circles: HashMap<String, u64>,
     /// Keep the last dock position even when automatic display is disabled.
     pub(crate) table_drawer_edge: String,
     pub(crate) table_drawer_mode: DrawerMode,
-    /// Freeform normalized `(x, y)` tabletop coordinates keyed by `"{source}:{id}"`.
+    pub(crate) table_layouts: HashMap<String, unbezel_proto::TableLayout>,
+    /// Legacy freeform normalized `(x, y)` tabletop coordinates keyed by `"{source}:{id}"`.
     pub(crate) table_item_positions: HashMap<String, [f32; 2]>,
     /// Local items placed on Shared Coffee Tables (restored on restart if not expired).
     pub(crate) local_table_items: Vec<PersistedTableItem>,
@@ -120,7 +131,7 @@ pub(crate) struct AppConfig {
     pub(crate) revoked_fingerprints: Vec<String>,
     /// Revoked CLI / MCP caller IDs blocked by the local IPC server.
     pub(crate) revoked_callers: Vec<String>,
-    /// Automatically check for updates shortly after startup.
+    /// Check for updates after startup and periodically while the app is running.
     pub(crate) auto_check_updates: bool,
     /// Allow controller devices in the same Personal space to trigger self-update on this device.
     pub(crate) allow_remote_update: bool,
@@ -128,6 +139,9 @@ pub(crate) struct AppConfig {
     pub(crate) update_manifest_url: String,
     /// Version string skipped by the user so the banner does not nag for the same release.
     pub(crate) skipped_update_version: Option<String>,
+    /// Windows-only: automatically connect the High-IL on-demand input helper so remote peers can
+    /// control Task Manager and elevated Administrator windows while keeping the GUI at Medium IL.
+    pub(crate) win_elevated_input: bool,
 }
 
 impl Default for AppConfig {
@@ -148,15 +162,16 @@ impl Default for AppConfig {
             // Discoverable & ready to accept pairings on LAN out of the box (no manual "Start Listen" hurdle).
             auto_listen: true,
             minimize_to_tray: true,
-            theme: "auto".to_owned(),
             inbox_dir: None,
             require_trusted_pairing: false,
             saved_layouts: HashMap::new(),
             trusted_fingerprints: HashMap::new(),
             peer_profiles: HashMap::new(),
             circles: Vec::new(),
+            left_circles: HashMap::new(),
             table_drawer_edge: "top".to_owned(),
             table_drawer_mode: DrawerMode::default(),
+            table_layouts: HashMap::new(),
             table_item_positions: HashMap::new(),
             local_table_items: Vec::new(),
             revoked_fingerprints: Vec::new(),
@@ -165,6 +180,7 @@ impl Default for AppConfig {
             allow_remote_update: true,
             update_manifest_url: String::new(),
             skipped_update_version: None,
+            win_elevated_input: false,
         }
     }
 }
@@ -207,9 +223,6 @@ impl AppConfig {
         }
         if cfg.owner_label.trim().is_empty() {
             cfg.owner_label = default_owner_label();
-        }
-        if !matches!(cfg.theme.as_str(), "auto" | "light" | "dark") {
-            "auto".clone_into(&mut cfg.theme);
         }
         cfg.migrate_legacy_permissions_on_load();
         cfg.normalize_peer_profiles_on_load();
@@ -265,6 +278,8 @@ impl AppConfig {
                     permanent_relation: Some(PeerRelation::Personal),
                     owner_label: String::new(),
                     space_fp: String::new(),
+                    space_pubkey_b64: String::new(),
+                    space_attested_only: false,
                     granted_circles: Vec::new(),
                     temporary_circle_grants: Vec::new(),
                     policy: PeerAccessPolicy::for_relation(PeerRelation::Personal),
@@ -348,6 +363,9 @@ impl AppConfig {
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| existing.map(|e| e.space_fp.clone()))
                 .unwrap_or_default(),
+            space_pubkey_b64: existing
+                .map_or_default(|e| e.space_pubkey_b64.clone()),
+            space_attested_only: false,
             granted_circles,
             temporary_circle_grants,
             policy: PeerAccessPolicy::for_relation(relation),
@@ -409,6 +427,8 @@ impl AppConfig {
                 permanent_relation: None,
                 owner_label: String::new(),
                 space_fp: String::new(),
+                space_pubkey_b64: String::new(),
+                space_attested_only: false,
                 granted_circles: Vec::new(),
                 temporary_circle_grants: Vec::new(),
                 policy: PeerAccessPolicy::for_relation(relation),
@@ -523,7 +543,11 @@ impl AppConfig {
                 .retain(|g| g.expires_at_ms > now_ms && active_cids.contains(&g.circle_id));
             profile.granted_circles.retain(|c| active_cids.contains(c));
 
-            if profile.permanent_relation.is_none() && profile.temporary_circle_grants.is_empty() {
+            if (profile.permanent_relation.is_none() && profile.temporary_circle_grants.is_empty())
+                || (profile.space_attested_only
+                    && profile.granted_circles.is_empty()
+                    && profile.temporary_circle_grants.is_empty())
+            {
                 to_revoke.push(fp.clone());
                 result.policy_changed = true;
                 continue;
@@ -552,11 +576,376 @@ impl AppConfig {
     /// Leaves a circle and immediately reconciles all affected peer permissions & temporary trust.
     pub(crate) fn leave_circle(&mut self, circle_id: &str, now_ms: u64) -> ReconcileCirclesResult {
         self.circles.retain(|c| c.circle_id != circle_id);
+        self.left_circles.insert(circle_id.to_owned(), now_ms);
         self.local_table_items
             .retain(|t| t.item.circle_id != circle_id);
         let mut res = self.reconcile_circle_memberships(now_ms);
         res.policy_changed = true;
         res
+    }
+
+    /// Records a cryptographically verified member user space inside `circle_id` unless locally
+    /// revoked at a newer timestamp. Returns `true` if circle state changed.
+    pub(crate) fn record_circle_member_space(
+        &mut self,
+        circle_id: &str,
+        space: AuthorizedSpace,
+    ) -> bool {
+        if space.space_pubkey_b64.trim().is_empty() || space.space_fp.trim().is_empty() {
+            return false;
+        }
+        let Some(circle) = self.circles.iter_mut().find(|c| c.circle_id == circle_id) else {
+            return false;
+        };
+        if let Some(&revoked_at) = circle.revoked_member_spaces.get(&space.space_pubkey_b64)
+            && revoked_at >= space.added_at_ms
+        {
+            return false;
+        }
+        if let Some(existing) = circle
+            .member_spaces
+            .iter_mut()
+            .find(|s| s.space_pubkey_b64 == space.space_pubkey_b64)
+        {
+            let mut changed = false;
+            if existing.space_fp != space.space_fp {
+                existing.space_fp = space.space_fp;
+                changed = true;
+            }
+            if !space.owner_label.trim().is_empty() && existing.owner_label != space.owner_label {
+                existing.owner_label = space.owner_label;
+                changed = true;
+            }
+            if space.added_at_ms > existing.added_at_ms {
+                existing.added_at_ms = space.added_at_ms;
+                changed = true;
+            }
+            return changed;
+        }
+        circle.member_spaces.push(space);
+        true
+    }
+
+    /// Removes an entire member user space from `circle_id` (recording an LWW tombstone for
+    /// Personal-device sync) and revokes `circle_id` access from every device belonging to that space.
+    pub(crate) fn remove_circle_member_space(
+        &mut self,
+        circle_id: &str,
+        space_pubkey_b64: &str,
+        now_ms: u64,
+    ) -> ReconcileCirclesResult {
+        let mut removed_fp = String::new();
+        if let Some(circle) = self.circles.iter_mut().find(|c| c.circle_id == circle_id) {
+            for s in &circle.member_spaces {
+                if s.space_pubkey_b64 == space_pubkey_b64 {
+                    removed_fp.clone_from(&s.space_fp);
+                }
+            }
+            circle
+                .member_spaces
+                .retain(|s| s.space_pubkey_b64 != space_pubkey_b64);
+            circle
+                .revoked_member_spaces
+                .insert(space_pubkey_b64.to_owned(), now_ms);
+        }
+        for profile in self.peer_profiles.values_mut() {
+            let matches_space = (!space_pubkey_b64.is_empty()
+                && profile.space_pubkey_b64 == space_pubkey_b64)
+                || (!removed_fp.is_empty()
+                    && profile.space_pubkey_b64.is_empty()
+                    && profile.space_fp.eq_ignore_ascii_case(&removed_fp));
+            if matches_space && profile.relation != PeerRelation::Personal {
+                profile.granted_circles.retain(|c| c != circle_id);
+                profile
+                    .temporary_circle_grants
+                    .retain(|g| g.circle_id != circle_id);
+            }
+        }
+        let mut res = self.reconcile_circle_memberships(now_ms);
+        res.policy_changed = true;
+        res
+    }
+
+    /// Returns all active, non-expired circle IDs where `space_pubkey_b64` is an authorized member.
+    pub(crate) fn authorized_circles_for_space_pubkey(
+        &self,
+        space_pubkey_b64: &str,
+        now_ms: u64,
+    ) -> Vec<String> {
+        if space_pubkey_b64.trim().is_empty() {
+            return Vec::new();
+        }
+        self.circles
+            .iter()
+            .filter(|c| !c.is_expired(now_ms))
+            .filter(|c| {
+                c.member_spaces.iter().any(|s| {
+                    s.space_pubkey_b64 == space_pubkey_b64
+                        && c.revoked_member_spaces
+                            .get(&s.space_pubkey_b64)
+                            .is_none_or(|&rev| rev < s.added_at_ms)
+                })
+            })
+            .map(|c| c.circle_id.clone())
+            .collect()
+    }
+
+    /// Fast discovery check: returns `true` if a LAN peer advertising `(space_fp, advertised_circles)`
+    /// matches at least one active circle's authorized `member_spaces`.
+    pub(crate) fn has_authorized_space_fp_for_circles(
+        &self,
+        space_fp: &str,
+        advertised_circles: &[String],
+        now_ms: u64,
+    ) -> bool {
+        let clean = space_fp.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        self.circles.iter().any(|c| {
+            if c.is_expired(now_ms) {
+                return false;
+            }
+            let circle_matches =
+                advertised_circles.is_empty() || advertised_circles.iter().any(|id| id == &c.circle_id);
+            circle_matches
+                && c.member_spaces
+                    .iter()
+                    .any(|s| s.space_fp.eq_ignore_ascii_case(clean))
+        })
+    }
+
+    /// Binds a device whose QUIC TLS certificate was cryptographically attested by an authorized
+    /// member space as strictly `PeerRelation::CircleMember` (Shared Table only; never escalates
+    /// to `Personal` or `SharedDevice`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_space_attested_circle_peer(
+        &mut self,
+        fingerprint: &str,
+        device_id: &str,
+        space_fp: &str,
+        space_pubkey_b64: &str,
+        owner_label: &str,
+        circle_ids: &[String],
+        now_ms: u64,
+    ) -> TrustedPeerProfile {
+        let norm = fingerprint.trim().to_ascii_uppercase();
+        let active_cids = self.circle_ids();
+        let valid_cids: Vec<String> = circle_ids
+            .iter()
+            .filter(|c| active_cids.contains(c))
+            .cloned()
+            .collect();
+
+        if !device_id.trim().is_empty() {
+            self.trusted_fingerprints
+                .insert(norm.clone(), device_id.to_owned());
+        }
+        self.revoked_fingerprints
+            .retain(|f| !f.eq_ignore_ascii_case(&norm));
+
+        let existing = self.peer_profiles.get(&norm).cloned();
+        let mut profile = if let Some(mut prev) = existing {
+            if !device_id.trim().is_empty() {
+                device_id.clone_into(&mut prev.device_id);
+            }
+            if !owner_label.trim().is_empty() {
+                owner_label.clone_into(&mut prev.owner_label);
+            }
+            if !space_fp.trim().is_empty() {
+                space_fp.clone_into(&mut prev.space_fp);
+            }
+            if !space_pubkey_b64.trim().is_empty() {
+                space_pubkey_b64.clone_into(&mut prev.space_pubkey_b64);
+            }
+            if prev.permanent_relation != Some(PeerRelation::Personal) {
+                for c in &valid_cids {
+                    if !prev.granted_circles.contains(c) {
+                        prev.granted_circles.push(c.clone());
+                    }
+                }
+            }
+            prev
+        } else {
+            TrustedPeerProfile {
+                device_id: device_id.to_owned(),
+                relation: PeerRelation::CircleMember,
+                permanent_relation: Some(PeerRelation::CircleMember),
+                owner_label: owner_label.to_owned(),
+                space_fp: space_fp.to_owned(),
+                space_pubkey_b64: space_pubkey_b64.to_owned(),
+                space_attested_only: true,
+                granted_circles: valid_cids,
+                temporary_circle_grants: Vec::new(),
+                policy: PeerAccessPolicy::for_relation(PeerRelation::CircleMember),
+            }
+        };
+
+        recompute_profile_policy(&mut profile, &active_cids);
+        self.peer_profiles.insert(norm, profile.clone());
+        let _ = self.reconcile_circle_memberships(now_ms);
+        profile
+    }
+
+    /// Deterministic LWW merge of Shared Circles, `member_spaces`, and `left_circles` tombstones
+    /// synchronized from another `PeerRelation::Personal` device of the same user.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn merge_personal_circles(
+        &mut self,
+        local_space_pubkey_b64: &str,
+        remote_circles: &[CircleSyncEntry],
+        remote_left: &[(String, u64)],
+        now_ms: u64,
+    ) -> (bool, ReconcileCirclesResult) {
+        let mut changed = false;
+
+        // 1. Merge left-circle tombstones (keep max timestamp per circle_id).
+        for (cid, left_at) in remote_left {
+            let entry = self.left_circles.entry(cid.clone()).or_insert(0);
+            if *left_at > *entry {
+                *entry = *left_at;
+                changed = true;
+            }
+        }
+
+        // Remove any local circles superseded by a newer leave tombstone.
+        let before_len = self.circles.len();
+        self.circles.retain(|c| {
+            self.left_circles
+                .get(&c.circle_id)
+                .is_none_or(|&left_at| left_at <= c.created_at_ms)
+        });
+        if self.circles.len() != before_len {
+            changed = true;
+        }
+
+        // 2. Merge remote circles & their member_spaces / revocations.
+        for remote in remote_circles {
+            if remote.circle_id.trim().is_empty() {
+                continue;
+            }
+            if remote
+                .expires_at_ms
+                .is_some_and(|exp| exp > 0 && now_ms >= exp)
+            {
+                continue;
+            }
+            if self
+                .left_circles
+                .get(&remote.circle_id)
+                .is_some_and(|&left_at| left_at > remote.created_at_ms)
+            {
+                continue;
+            }
+
+            if let Some(local) = self
+                .circles
+                .iter_mut()
+                .find(|c| c.circle_id == remote.circle_id)
+            {
+                for (pub_b64, rev_at) in &remote.revoked_member_spaces {
+                    let slot = local
+                        .revoked_member_spaces
+                        .entry(pub_b64.clone())
+                        .or_insert(0);
+                    if *rev_at > *slot {
+                        *slot = *rev_at;
+                        changed = true;
+                    }
+                }
+                for space in &remote.member_spaces {
+                    if space.space_pubkey_b64 == local_space_pubkey_b64
+                        || space.space_pubkey_b64.trim().is_empty()
+                    {
+                        continue;
+                    }
+                    if local
+                        .revoked_member_spaces
+                        .get(&space.space_pubkey_b64)
+                        .is_some_and(|&rev| rev >= space.added_at_ms)
+                    {
+                        continue;
+                    }
+                    if let Some(ex) = local
+                        .member_spaces
+                        .iter_mut()
+                        .find(|s| s.space_pubkey_b64 == space.space_pubkey_b64)
+                    {
+                        if space.added_at_ms > ex.added_at_ms {
+                            ex.added_at_ms = space.added_at_ms;
+                            changed = true;
+                        }
+                        if !space.owner_label.trim().is_empty() && ex.owner_label != space.owner_label {
+                            ex.owner_label.clone_from(&space.owner_label);
+                            changed = true;
+                        }
+                    } else {
+                        local.member_spaces.push(space.clone());
+                        changed = true;
+                    }
+                }
+                // Prune any member_spaces superseded by merged revocations.
+                let before_members = local.member_spaces.len();
+                local.member_spaces.retain(|s| {
+                    s.space_pubkey_b64 != local_space_pubkey_b64
+                        && local
+                            .revoked_member_spaces
+                            .get(&s.space_pubkey_b64)
+                            .is_none_or(|&rev| rev < s.added_at_ms)
+                });
+                if local.member_spaces.len() != before_members {
+                    changed = true;
+                }
+            } else {
+                let mut added = CircleMembership::from_sync_entry(remote);
+                added.member_spaces.retain(|s| {
+                    s.space_pubkey_b64 != local_space_pubkey_b64
+                        && !s.space_pubkey_b64.trim().is_empty()
+                        && added
+                            .revoked_member_spaces
+                            .get(&s.space_pubkey_b64)
+                            .is_none_or(|&rev| rev < s.added_at_ms)
+                });
+                self.circles.push(added);
+                changed = true;
+            }
+        }
+
+        // 3. Synchronize peer profiles whose verified space_pubkey_b64 gained or lost circles.
+        let active_circles: Vec<(String, Vec<String>)> = self
+            .circles
+            .iter()
+            .filter(|c| !c.is_expired(now_ms))
+            .map(|c| {
+                (
+                    c.circle_id.clone(),
+                    c.member_spaces
+                        .iter()
+                        .map(|s| s.space_pubkey_b64.clone())
+                        .collect(),
+                )
+            })
+            .collect();
+        for profile in self.peer_profiles.values_mut() {
+            if profile.relation == PeerRelation::Personal || profile.space_pubkey_b64.is_empty() {
+                continue;
+            }
+            for (cid, pubkeys) in &active_circles {
+                let space_authorized = pubkeys.iter().any(|pk| pk == &profile.space_pubkey_b64);
+                if space_authorized {
+                    if !profile.granted_circles.contains(cid) {
+                        profile.granted_circles.push(cid.clone());
+                        changed = true;
+                    }
+                } else if profile.space_attested_only && profile.granted_circles.contains(cid) {
+                    profile.granted_circles.retain(|c| c != cid);
+                    changed = true;
+                }
+            }
+        }
+
+        let res = self.reconcile_circle_memberships(now_ms);
+        (changed || res.policy_changed, res)
     }
 
     pub(crate) fn save(&self) -> Result<(), String> {
@@ -839,6 +1228,8 @@ mod tests {
                 permanent_relation: None,
                 owner_label: String::new(),
                 space_fp: String::new(),
+                space_pubkey_b64: String::new(),
+                space_attested_only: false,
                 granted_circles: Vec::new(),
                 temporary_circle_grants: Vec::new(),
                 policy: legacy_policy,
@@ -979,5 +1370,92 @@ mod tests {
             cfg.peer_profiles["3333-BBBB-4444"].policy.circle_ids,
             vec![team.circle_id]
         );
+    }
+
+    #[test]
+    fn space_scoped_circle_sync_auto_binds_member_devices_and_revokes_entire_user_space() {
+        // User A (小丁) has circle "我家" with User B's space authorized.
+        let mut cfg_a = AppConfig::default();
+        let mut home = CircleMembership::create("我家", CirclePreset::Home, None).unwrap();
+        home.created_at_ms = 1_000;
+        let home_id = home.circle_id.clone();
+        cfg_a.circles.push(home);
+        assert!(cfg_a.record_circle_member_space(
+            &home_id,
+            AuthorizedSpace {
+                space_fp: "SP-BBBB-2222".to_owned(),
+                space_pubkey_b64: "PUBKEY_USER_B".to_owned(),
+                owner_label: "家人".to_owned(),
+                added_at_ms: 2_000,
+            }
+        ));
+
+        // User A's second personal device (superbia) starts empty and merges from 小丁.
+        let mut cfg_a2 = AppConfig::default();
+        let sync_entries: Vec<CircleSyncEntry> =
+            cfg_a.circles.iter().map(CircleMembership::to_sync_entry).collect();
+        let (changed, _) = cfg_a2.merge_personal_circles("PUBKEY_USER_A", &sync_entries, &[], 3_000);
+        assert!(changed);
+        assert_eq!(
+            cfg_a2.authorized_circles_for_space_pubkey("PUBKEY_USER_B", 3_000),
+            vec![home_id.clone()]
+        );
+        assert!(cfg_a2.has_authorized_space_fp_for_circles(
+            "SP-BBBB-2222",
+            std::slice::from_ref(&home_id),
+            3_000
+        ));
+
+        // User B's Windows (never manually paired with superbia) auto-binds via SpaceAttestation:
+        // strictly CircleMember (no cross-screen input, isolated clipboard, Shared Table only).
+        let bound = cfg_a2.bind_space_attested_circle_peer(
+            "9999-DDDD-8888",
+            "family-win",
+            "SP-BBBB-2222",
+            "PUBKEY_USER_B",
+            "家人",
+            std::slice::from_ref(&home_id),
+            3_500,
+        );
+        assert_eq!(bound.relation, PeerRelation::CircleMember);
+        assert!(!bound.policy.input_control);
+        assert!(!bound.policy.allows_clipboard_auto_sync());
+        assert!(bound.policy.shares_circle(&home_id));
+        assert!(bound.space_attested_only);
+
+        // Removing User B's space from "我家" on 小丁 and syncing to superbia revokes family-win.
+        let _ = cfg_a.remove_circle_member_space(&home_id, "PUBKEY_USER_B", 4_000);
+        let updated_entries: Vec<CircleSyncEntry> =
+            cfg_a.circles.iter().map(CircleMembership::to_sync_entry).collect();
+        let (changed2, rec2) =
+            cfg_a2.merge_personal_circles("PUBKEY_USER_A", &updated_entries, &[], 4_500);
+        assert!(changed2);
+        assert!(
+            rec2.revoked_fingerprints
+                .contains(&"9999-DDDD-8888".to_owned()),
+            "removing a user space must revoke all auto-attested devices of that user"
+        );
+        assert!(!cfg_a2.peer_profiles.contains_key("9999-DDDD-8888"));
+        assert!(
+            cfg_a2
+                .authorized_circles_for_space_pubkey("PUBKEY_USER_B", 4_500)
+                .is_empty()
+        );
+
+        // Leaving the circle records a tombstone preventing resurrection from an offline Personal peer.
+        let _ = cfg_a.leave_circle(&home_id, 5_000);
+        let left_vec: Vec<(String, u64)> = cfg_a
+            .left_circles
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        let (changed3, _) = cfg_a2.merge_personal_circles("PUBKEY_USER_A", &[], &left_vec, 5_500);
+        assert!(changed3);
+        assert!(cfg_a2.circles.is_empty());
+        // Stale older snapshot from an offline device must NOT resurrect the left circle!
+        let (resurrected, _) =
+            cfg_a2.merge_personal_circles("PUBKEY_USER_A", &sync_entries, &[], 6_000);
+        assert!(!resurrected);
+        assert!(cfg_a2.circles.is_empty());
     }
 }

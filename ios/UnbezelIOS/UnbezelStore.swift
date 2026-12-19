@@ -10,10 +10,26 @@ enum ConnectionMode: String {
     var label: String {
         switch self {
         case .idle: return "未连接"
-        case .listening: return "监听等待接入"
+        case .listening: return "等待电脑连接"
         case .connecting: return "正在连接..."
-        case .connected: return "已加密直连"
+        case .connected: return "已连接"
         }
+    }
+}
+
+struct SavedComputer: Codable {
+    let id: String
+    let name: String
+    let platform: String
+    let pin: String
+    let address: String
+    var automatic = true
+    var paused = false
+    var identityChanged = false
+
+    func matches(_ computer: DiscoveredLanPeer) -> Bool {
+        let code = computer.fingerprint.replacingOccurrences(of: "-", with: "").lowercased()
+        return id == computer.id && (code.isEmpty || code == pin.lowercased() || code == pin.prefix(12).lowercased())
     }
 }
 
@@ -108,9 +124,28 @@ final class UnbezelStore: ObservableObject {
     let currentAppVersion: String
     let currentBuildNumber: String
 
+    @Published var table = MobileBoard()
     private let bridge = UnbezelCoreBridge.shared
     private let discovery = BonjourDiscovery()
     private let defaults = UserDefaults.standard
+    private let computerKey = "unbezel.ios.savedComputer"
+    @Published private(set) var computer: SavedComputer? {
+        didSet {
+            if let computer { defaults.set(try? JSONEncoder().encode(computer), forKey: computerKey) }
+            else { defaults.removeObject(forKey: computerKey) }
+        }
+    }
+    @Published var connectionHint = ""
+    private var retryTask: Task<Void, Never>?
+    private var retryCount = 0
+    private var attempt: Int64 = 0
+    private var attemptingAddress = ""
+    private var attemptStarted: Date?
+    private var foreground = true
+    private var listening = false
+    private var reconnectAllowed = true
+    private var autoAttempt = false
+    private var lastDiscoveryRefresh = Date.distantPast
     private let lastTargetKey = "unbezel.ios.last_target"
     private let deviceIdKey = "unbezel.ios.device_id"
     private let skippedUpdateVersionKey = "unbezel.ios.skipped_update_version"
@@ -140,7 +175,13 @@ final class UnbezelStore: ObservableObject {
         self.inboxDirURL = docs.appendingPathComponent("UnbezelInbox", isDirectory: true)
         try? FileManager.default.createDirectory(at: inboxDirURL, withIntermediateDirectories: true)
 
-        self.targetInput = defaults.string(forKey: lastTargetKey) ?? ""
+        if let data = defaults.data(forKey: computerKey),
+           let saved = try? JSONDecoder().decode(SavedComputer.self, from: data),
+           saved.pin.count == 64, !saved.id.isEmpty {
+            self.computer = saved
+            if saved.identityChanged { connectionHint = "请核对配对码，取消配对后重新连接。" }
+        }
+        self.targetInput = computer?.address ?? defaults.string(forKey: lastTargetKey) ?? ""
 
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         self.deviceFormFactor = isPad ? "iPad" : "iPhone"
@@ -158,6 +199,7 @@ final class UnbezelStore: ObservableObject {
 
         setupCallbacks()
         bootEngine()
+        scheduleReconnect(after: 0.9)
         loadExistingInboxFiles()
         scheduleInitialUpdateCheck()
     }
@@ -174,7 +216,7 @@ final class UnbezelStore: ObservableObject {
         }
         discovery.onPeersChanged = { [weak self] peers in
             Task { @MainActor in
-                self?.discoveredPeers = peers
+                self?.discoveryChanged(peers)
             }
         }
         discovery.onLog = { [weak self] level, msg in
@@ -227,6 +269,9 @@ final class UnbezelStore: ObservableObject {
 
     func startListen() {
         guard mode == .idle else { return }
+        retryTask?.cancel()
+        reconnectAllowed = false
+        listening = true
         let res = bridge.startListen(port: 0, side: "bottom", allowAgent: allowAgent)
         if let ok = res["ok"] as? Bool, ok {
             let addr = (res["addr"] as? String) ?? ""
@@ -239,31 +284,154 @@ final class UnbezelStore: ObservableObject {
                 fingerprint: fingerprint,
                 port: port
             )
-        } else if let err = res["error"] as? String {
+        } else {
+            listening = false
+            reconnectAllowed = true
+            scheduleReconnect()
+            let err = res["error"] as? String ?? "请重试"
             appendLog(level: "error", message: "启动监听失败: \(err)")
         }
     }
 
-    func connect(to rawAddr: String? = nil) {
-        let addr = (rawAddr ?? targetInput).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !addr.isEmpty else {
-            appendLog(level: "warn", message: "请先输入电脑的 IP:端口，或从上方发现列表点击连接")
-            return
-        }
-        targetInput = addr
-        defaults.set(addr, forKey: lastTargetKey)
-        discovery.stopAdvertising()
+    var showsComputer: Bool {
+        guard let computer, !listening else { return false }
+        if let peer { return peer.id == computer.id }
+        return mode == .idle || autoAttempt
+    }
 
-        let res = bridge.connect(targetAddr: addr, side: "bottom", allowAgent: allowAgent)
-        if let ok = res["ok"] as? Bool, !ok, let err = res["error"] as? String {
-            appendLog(level: "error", message: "连接失败: \(err)")
+    var recovering: Bool { autoAttempt && mode == .connecting && retryCount > 0 }
+
+    private var shouldRetry: Bool {
+        guard let computer else { return false }
+        return foreground && reconnectAllowed && computer.automatic && !computer.paused
+            && !computer.identityChanged && !listening
+    }
+
+    private func scheduleReconnect(after delay: Double? = nil) {
+        retryTask?.cancel()
+        guard shouldRetry, mode == .idle else { return }
+        let seconds = delay ?? [2.0, 5, 10, 20, 30][min(retryCount, 4)]
+        retryTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+            catch { return }
+            guard let self, self.shouldRetry, self.mode == .idle else { return }
+            self.dialSaved()
         }
     }
 
-    func stopSession() {
+    private func discoveryChanged(_ peers: [DiscoveredLanPeer]) {
+        let oldAddress = discoveredPeers.first { $0.id == computer?.id }?.addr
+        discoveredPeers = peers
+        guard shouldRetry, let computer, let found = peers.first(where: { $0.id == computer.id }),
+              mode != .connected else { return }
+        guard computer.matches(found) else {
+            if mode == .connecting && autoAttempt { cancelAttempt() }
+            if mode == .idle { identityMismatch() }
+            return
+        }
+        if mode == .connecting && autoAttempt && attemptingAddress != found.addr { cancelAttempt() }
+        if mode == .idle && found.addr != oldAddress && (found.addr != attemptingAddress || retryCount == 0) {
+            scheduleReconnect(after: 0.15)
+        }
+    }
+
+    private func identityMismatch() {
+        retryTask?.cancel()
+        computer?.identityChanged = true
+        connectionHint = "设备身份已变化。请核对配对码，取消配对后重新连接。"
+    }
+
+    private func dialSaved() {
+        guard let computer, mode == .idle, !computer.identityChanged else { return }
+        let found = discoveredPeers.first { $0.id == computer.id }
+        if let found, !computer.matches(found) { identityMismatch(); return }
+        dial(found?.addr ?? computer.address, id: computer.id, pin: computer.pin, automatic: true)
+    }
+
+    func retrySaved() {
+        guard mode == .idle else { return }
+        computer?.paused = false
+        reconnectAllowed = true
+        retryCount = 0
+        // Keep the current Bonjour result while resolving newer announcements.
+        dialSaved()
+        refreshDiscovery()
+    }
+
+    func setAutoConnect(_ enabled: Bool) {
+        computer?.automatic = enabled
+        reconnectAllowed = enabled
+        retryTask?.cancel()
+        if enabled {
+            computer?.paused = false
+            scheduleReconnect(after: 0.2)
+        } else if autoAttempt && mode == .connecting {
+            cancelAttempt()
+        }
+    }
+
+    func forgetComputer() {
+        stopSession()
+        computer = nil
+        targetInput = ""
+        defaults.removeObject(forKey: lastTargetKey)
+        connectionHint = ""
+    }
+
+    func connect(to discovered: DiscoveredLanPeer? = nil) {
+        guard mode == .idle else { return }
+        let addr = (discovered?.addr ?? targetInput).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !addr.isEmpty else { return }
+        let found = discovered ?? discoveredPeers.first { $0.addr == addr }
+        if let saved = computer, found?.id == saved.id || (found == nil && addr == saved.address) {
+            if let found, !saved.matches(found) { identityMismatch(); return }
+            guard !saved.identityChanged else { identityMismatch(); return }
+            computer?.paused = false
+            reconnectAllowed = true
+            dial(addr, id: saved.id, pin: saved.pin, automatic: true)
+        } else {
+            // Never turn the old, address-only preference into a trusted pairing.
+            reconnectAllowed = false
+            dial(addr, id: found?.id ?? "", pin: found?.fingerprint ?? "", automatic: false)
+        }
+    }
+
+    private func dial(_ address: String, id: String, pin: String, automatic: Bool) {
+        retryTask?.cancel()
+        attempt += 1
+        autoAttempt = automatic
+        attemptingAddress = address
+        attemptStarted = Date()
+        connectionHint = ""
+        mode = .connecting
+        targetInput = address
         discovery.stopAdvertising()
+        let result = bridge.connect(targetAddr: address, expectedID: id, fingerprint: pin,
+                                    attempt: attempt, allowAgent: allowAgent)
+        if let error = result["error"] as? String {
+            mode = .idle
+            connectionHint = error
+            scheduleReconnect()
+        }
+    }
+
+    private func cancelAttempt() {
+        attempt += 1
+        retryTask?.cancel()
         bridge.stop()
         mode = .idle
+        attemptStarted = nil
+        autoAttempt = false
+    }
+
+    func stopSession() {
+        if showsComputer { computer?.paused = true }
+        reconnectAllowed = false
+        listening = false
+        discovery.stopAdvertising()
+        cancelAttempt()
+        connectionHint = ""
+        table = MobileBoard()
         peer = nil
         rttMs = nil
         listenAddr = ""
@@ -290,17 +458,28 @@ final class UnbezelStore: ObservableObject {
             return
         }
         bridge.pushClipboard(text)
-        clipboardStatus = "已推送本机剪贴板（\(text.count) 字）"
+        clipboardStatus = "已发送到电脑（\(text.count) 字）"
         appendLog(level: "ok", message: "已推送本机剪贴板（\(text.count) 字）")
     }
 
     func pullRemoteClipboard() {
         bridge.requestRemotePaste()
-        clipboardStatus = "正在从对端拉取最新剪贴板..."
+        clipboardStatus = "正在从电脑复制…"
+    }
+
+    func onAppEnteredBackground() {
+        foreground = false
+        retryTask?.cancel()
     }
 
     func onAppBecameActive() {
-        lanIp = bridge.detectLanIp() ?? lanIp
+        foreground = true
+        refreshDiscovery()
+        if mode == .connecting, let start = attemptStarted, Date().timeIntervalSince(start) > 6 {
+            cancelAttempt()
+        }
+        if mode == .connected { bridge.checkConnection() }
+        else if mode == .idle { scheduleReconnect(after: 0.8) }
         if mode == .connected, let text = UIPasteboard.general.string, !text.isEmpty, text != lastRemoteClipboard {
             bridge.pushClipboard(text)
         }
@@ -326,7 +505,7 @@ final class UnbezelStore: ObservableObject {
             try FileManager.default.copyItem(at: url, to: dest)
             let res = bridge.sendFile(path: dest.path)
             if let ok = res["ok"] as? Bool, ok {
-                appendLog(level: "info", message: "已将「\(url.lastPathComponent)」放入空间托盘发送给对端")
+                appendLog(level: "info", message: "已将「\(url.lastPathComponent)」发送给电脑")
             } else if let err = res["error"] as? String {
                 appendLog(level: "error", message: "发送文件失败: \(err)")
             }
@@ -389,6 +568,11 @@ final class UnbezelStore: ObservableObject {
         return nil
     }
 
+    var hasUpdateNotice: Bool {
+        guard let version = availableRelease?.version else { return false }
+        return defaults.string(forKey: skippedUpdateVersionKey).map(Self.normalizeVersion) != version
+    }
+
     private func scheduleInitialUpdateCheck() {
         guard !hasAutoCheckedUpdate else { return }
         hasAutoCheckedUpdate = true
@@ -437,8 +621,7 @@ final class UnbezelStore: ObservableObject {
                 updateState = .available(release)
                 appendLog(level: "info", message: "发现新版本 v\(latestVersion)（当前 v\(currentAppVersion)）")
 
-                let skipped = defaults.string(forKey: skippedUpdateVersionKey).map(Self.normalizeVersion)
-                if manual || skipped != latestVersion {
+                if manual {
                     showUpdateSheet = true
                 }
             } else {
@@ -510,6 +693,8 @@ final class UnbezelStore: ObservableObject {
         guard let type = obj["type"] as? String else { return }
 
         switch type {
+        case "mobile_table":
+            if mode == .connected, let payload = obj["payload"] as? [String: Any] { table.apply(payload) }
         case "state":
             handleStateEvent(obj)
         case "log":
@@ -572,8 +757,13 @@ final class UnbezelStore: ObservableObject {
     }
 
     private func handleStateEvent(_ obj: [String: Any]) {
+        if let generation = (obj["attempt_id"] as? NSNumber)?.int64Value {
+            guard generation == attempt, !listening else { return }
+        } else if !listening { return }
         let modeStr = (obj["mode"] as? String) ?? "idle"
-        mode = ConnectionMode(rawValue: modeStr) ?? .idle
+        let next = ConnectionMode(rawValue: modeStr) ?? .idle
+        if mode == .connected && next != .connected { table = MobileBoard() }
+        mode = next
         if let addr = obj["listen_addr"] as? String, !addr.isEmpty {
             listenAddr = addr
         }
@@ -590,10 +780,34 @@ final class UnbezelStore: ObservableObject {
                 physicalWidthMm: (disp?["physical_width_mm"] as? Double) ?? 0,
                 physicalHeightMm: (disp?["physical_height_mm"] as? Double) ?? 0
             )
+            if !listening, let peer, let pin = obj["peer_pin"] as? String, pin.count == 64 {
+                let automatic = computer?.id == peer.id ? (computer?.automatic ?? true) : true
+                computer = SavedComputer(id: peer.id, name: peer.name, platform: peer.platform,
+                                         pin: pin, address: attemptingAddress, automatic: automatic)
+                defaults.set(attemptingAddress, forKey: lastTargetKey)
+                retryCount = 0
+                reconnectAllowed = true
+                autoAttempt = false
+                connectionHint = ""
+                attemptStarted = nil
+            }
             UIApplication.shared.isIdleTimerDisabled = true
         } else {
             peer = nil
             if mode == .idle {
+                if listening { listening = false }
+                remoteScreenshot = nil
+                if obj["mismatch"] as? Bool == true {
+                    if autoAttempt { identityMismatch() }
+                    else { connectionHint = "设备身份校验失败，请重新扫描并核对配对码。" }
+                } else if shouldRetry {
+                    if Date().timeIntervalSince(lastDiscoveryRefresh) > 8 {
+                        lastDiscoveryRefresh = Date()
+                        refreshDiscovery()
+                    }
+                    scheduleReconnect()
+                    retryCount = min(4, retryCount + 1)
+                } else if let error = obj["error"] as? String { connectionHint = error }
                 UIApplication.shared.isIdleTimerDisabled = false
             }
         }
@@ -647,13 +861,11 @@ final class UnbezelStore: ObservableObject {
     }
 
     private func loadExistingInboxFiles() {
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: inboxDirURL,
-            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-
-        let items = urls.compactMap { url -> ReceivedShelfFile? in
+        guard let urls = FileManager.default.enumerator(at: inboxDirURL,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]) else { return }
+        let items = urls.compactMap { element -> ReceivedShelfFile? in
+            guard let url = element as? URL else { return nil }
             let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey])
             guard vals?.isRegularFile == true else { return nil }
             return ReceivedShelfFile(
@@ -672,6 +884,123 @@ final class UnbezelStore: ObservableObject {
         logs.insert(LogEntry(timestamp: ts, level: level, message: message), at: 0)
         if logs.count > 200 {
             logs.removeLast(logs.count - 200)
+        }
+    }
+}
+
+func peerTitle(_ raw: String) -> String {
+    let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    for (start, end) in [("Unbezel (", ")"), ("Unbezel（", "）"), ("Unbezel （", "）")] {
+        if value.hasPrefix(start), value.hasSuffix(end) {
+            let name = value.dropFirst(start.count).dropLast().trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty { return name }
+        }
+    }
+    return raw
+}
+
+struct MobileCard: Identifiable {
+    let id, circle, name, owner, text, note: String
+    let bytes: UInt64
+    let count: Int
+    var preview: UIImage?
+    var position: [Double]?
+    var slot: Int?
+    var layer: UInt64 = 0
+    var progress: Double?
+    var rate: UInt64 = 0
+    var files: [URL] = []
+    var failed = false
+}
+
+struct MobileBoard {
+    var circles: [[String]] = []
+    var cards: [MobileCard] = []
+    var gateway = false
+    var message = ""
+
+    mutating func apply(_ obj: [String: Any]) {
+        let event = obj["event"] as? String
+        if event == "catalog" {
+            gateway = obj["gateway"] as? Bool ?? false
+            circles = (obj["circles"] as? [[String]] ?? []).filter { $0.count == 2 }
+            let old = cards
+            cards = (obj["cards"] as? [[String: Any]] ?? []).compactMap { row in
+                guard let key = row["key"] as? String, let circle = row["circle"] as? String else { return nil }
+                return old.first { $0.id == key && $0.circle == circle } ?? MobileCard(
+                    id: key, circle: circle, name: row["name"] as? String ?? "文件",
+                    owner: peerTitle(row["owner"] as? String ?? ""), text: row["text"] as? String ?? "",
+                    note: row["note"] as? String ?? "", bytes: (row["size"] as? NSNumber)?.uint64Value ?? 0,
+                    count: row["count"] as? Int ?? 1)
+            }
+            return
+        }
+        if event == "message" { message = obj["message"] as? String ?? ""; return }
+        guard let key = obj["key"] as? String, let i = cards.firstIndex(where: { $0.id == key }) else { return }
+        switch event {
+        case "image":
+            if let raw = obj["image"] as? String, let data = Data(base64Encoded: raw) {
+                cards[i].preview = UIImage(data: data)
+            }
+        case "layout":
+            cards[i].slot = obj["slot"] as? Int
+            cards[i].position = obj["position"] as? [Double]
+            cards[i].layer = (obj["revision"] as? NSNumber)?.uint64Value ?? 0
+        case "progress":
+            cards[i].failed = false
+            cards[i].progress = obj["fraction"] as? Double
+            cards[i].rate = (obj["rate"] as? NSNumber)?.uint64Value ?? 0
+        case "failed":
+            cards[i].failed = true
+            cards[i].progress = nil
+            message = obj["message"] as? String ?? "接收失败，请重试"
+        case "saved":
+            cards[i].progress = nil
+            cards[i].files = (obj["paths"] as? [String] ?? []).map { URL(fileURLWithPath: $0) }
+            message = "已保存到「文件」中的 UnbezelInbox"
+        default: break
+        }
+    }
+}
+
+extension UnbezelStore {
+    func tableRequest(_ action: String, key: String = "", circle: String = "", text: String = "") {
+        guard mode == .connected else { return }
+        bridge.mobileTable(["action": action, "key": key, "circle": circle, "text": text])
+    }
+
+    func postFile(_ url: URL, circle: String, peerID: String?, temporary: Bool = false) {
+        guard let peerID, peer?.id == peerID else { return }
+        Task {
+            do {
+                let request = try await Task.detached(priority: .userInitiated) {
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("UnbezelTable").appendingPathComponent(UUID().uuidString)
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let copy = dir.appendingPathComponent(url.lastPathComponent)
+                    if temporary { try FileManager.default.moveItem(at: url, to: copy) }
+                    else { try FileManager.default.copyItem(at: url, to: copy) }
+                    var body: [String: Any] = ["action": "post", "path": copy.path, "circle": circle]
+                    let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 176]
+                    if let source = CGImageSourceCreateWithURL(copy as CFURL, nil),
+                       let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                        let w = image.width, h = image.height
+                        var pixels = Data(count: w*h*4)
+                        pixels.withUnsafeMutableBytes { raw in
+                            let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                bytesPerRow: w*4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                            ctx?.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+                        }
+                        body["rgba"] = pixels.base64EncodedString()
+                        body["width"] = w
+                        body["height"] = h
+                    }
+                    return body
+                }.value
+                if mode == .connected && peer?.id == peerID { bridge.mobileTable(request) }
+            } catch { table.message = "读取文件失败，" + error.localizedDescription }
         }
     }
 }

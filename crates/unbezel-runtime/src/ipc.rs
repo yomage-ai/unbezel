@@ -35,6 +35,7 @@ use crate::{
     agent_exec::execute_agent_action,
     audit::AuditAndCallerState,
     hub::{DeskHubClient, HubCommand},
+    log_store::UnbezelLogStore,
     session::{LiveControlClient, PlatformServices, RuntimeCommand},
     shell::{
         build_local_capability_report, current_execution_account, execute_local_command,
@@ -70,6 +71,7 @@ pub struct DaemonControlState {
     pub local_fingerprint: RwLock<String>,
     pub inbox_dir: RwLock<PathBuf>,
     pub audit: AuditAndCallerState,
+    pub log_store: RwLock<Arc<UnbezelLogStore>>,
     pub services: RwLock<Option<PlatformServices>>,
     pub active_peer: RwLock<Option<LiveControlClient>>,
     pub active_hub: RwLock<Option<DeskHubClient>>,
@@ -89,6 +91,7 @@ impl DaemonControlState {
             local_fingerprint: RwLock::new(String::new()),
             inbox_dir: RwLock::new(std::env::temp_dir().join("unbezel-shelf-inbox")),
             audit: AuditAndCallerState::new(),
+            log_store: RwLock::new(Arc::new(UnbezelLogStore::in_memory_only())),
             services: RwLock::new(services),
             active_peer: RwLock::new(None),
             active_hub: RwLock::new(None),
@@ -187,9 +190,19 @@ pub enum IpcCommand {
         fingerprint: String,
     },
     Diagnostics,
+    Logs {
+        target: Option<String>,
+        limit: Option<usize>,
+        #[serde(default = "default_include_diagnostics")]
+        include_diagnostics: bool,
+    },
 }
 
 const fn default_use_shell() -> bool {
+    true
+}
+
+const fn default_include_diagnostics() -> bool {
     true
 }
 
@@ -439,6 +452,7 @@ fn command_op_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::TrustPeer { .. } => "trust_peer",
         IpcCommand::RevokePeer { .. } => "revoke_peer",
         IpcCommand::Diagnostics => "diagnostics",
+        IpcCommand::Logs { .. } => "logs",
     }
 }
 
@@ -1132,8 +1146,56 @@ async fn dispatch_ipc(
             }
             let local_id = state.local_device.read().await.id.as_str().to_owned();
             let connected = usize::from(state.active_peer.read().await.is_some());
-            let snap = DiagnosticsSnapshot::idle(local_id, connected);
+            let mut snap = DiagnosticsSnapshot::idle(local_id, connected);
+            if let Some(services) = state.services.read().await.clone() {
+                snap.capture = services.capture.capture_diagnostics();
+                snap.injector = services.injector.injector_diagnostics();
+            }
+            snap.windows_elevated = unbezel_platform::windows_elevated_input_status();
+            snap.log_file_path = state
+                .log_store
+                .read()
+                .await
+                .file_path()
+                .map(|p| p.display().to_string());
             serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        IpcCommand::Logs {
+            target,
+            limit,
+            include_diagnostics,
+        } => {
+            let raw_target = target.as_deref().unwrap_or("local");
+            let cap = limit.unwrap_or(120).min(500);
+            let outcome = dispatch_ipc_logs(state, raw_target, cap, include_diagnostics).await;
+            match outcome {
+                Ok((target_label, transport, entry_count, payload)) => {
+                    state.audit.record_activity(
+                        caller,
+                        target_label,
+                        "logs",
+                        None,
+                        transport,
+                        true,
+                        None,
+                        format!("returned {entry_count} unbezel-only log entries"),
+                    );
+                    Ok(payload)
+                }
+                Err((target_label, transport, denial_reason, err_msg)) => {
+                    state.audit.record_activity(
+                        caller,
+                        target_label,
+                        "logs",
+                        None,
+                        transport,
+                        false,
+                        denial_reason.or_else(|| infer_denial_reason(&err_msg)),
+                        "unbezel-only logs request failed or denied",
+                    );
+                    Err(err_msg)
+                }
+            }
         }
         app_cmd @ (IpcCommand::Status
         | IpcCommand::Discovered
@@ -1161,6 +1223,134 @@ async fn dispatch_ipc(
                 .map_err(|_| "Unbezel app IPC command timed out after 10s".to_owned())?
                 .map_err(|_| "Unbezel app IPC backend dropped reply".to_owned())?
         }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn dispatch_ipc_logs(
+    state: &DaemonControlState,
+    raw_target: &str,
+    cap: usize,
+    include_diagnostics: bool,
+) -> Result<(String, &'static str, usize, Value), (String, &'static str, Option<DenialReason>, String)>
+{
+    let (which, hub_opt, _) = resolve_target(state, raw_target, false)
+        .await
+        .map_err(|e| (raw_target.to_owned(), "ipc", infer_denial_reason(&e), e))?;
+    match which {
+        ResolvedTarget::Local => {
+            let store = state.log_store.read().await.clone();
+            let log_file_path = store.file_path().map(|p| p.display().to_string());
+            let (diag_val, logs) = if let Some(hub) = hub_opt {
+                let diag = if include_diagnostics {
+                    let snap = hub
+                        .diagnostics()
+                        .await
+                        .map_err(|e| ("local".to_owned(), "local", None, e))?;
+                    Some(
+                        serde_json::to_value(snap)
+                            .map_err(|e| ("local".to_owned(), "local", None, e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+                let hub_logs = hub
+                    .local_logs(cap)
+                    .await
+                    .map_err(|e| ("local".to_owned(), "local", None, e))?;
+                let logs = if hub_logs.is_empty() {
+                    store.recent(cap)
+                } else {
+                    hub_logs
+                };
+                (diag, logs)
+            } else {
+                let diag = if include_diagnostics {
+                    let local_id = state.local_device.read().await.id.as_str().to_owned();
+                    let connected = usize::from(state.active_peer.read().await.is_some());
+                    let mut snap = DiagnosticsSnapshot::idle(local_id, connected);
+                    if let Some(services) = state.services.read().await.clone() {
+                        snap.capture = services.capture.capture_diagnostics();
+                        snap.injector = services.injector.injector_diagnostics();
+                    }
+                    snap.windows_elevated = unbezel_platform::windows_elevated_input_status();
+                    snap.log_file_path.clone_from(&log_file_path);
+                    Some(
+                        serde_json::to_value(snap)
+                            .map_err(|e| ("local".to_owned(), "local", None, e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+                (diag, store.recent(cap))
+            };
+            let count = logs.len();
+            Ok((
+                "local".to_owned(),
+                "local",
+                count,
+                json!({
+                    "target": "local",
+                    "scope": "unbezel_only",
+                    "log_file_path": log_file_path,
+                    "diagnostics": diag_val,
+                    "logs": logs,
+                }),
+            ))
+        }
+        ResolvedTarget::HubRemote(hub, id) => {
+            let lbl = id.as_str().to_owned();
+            let resp = hub
+                .remote_diagnostics(id.clone(), cap > 0, cap as u32)
+                .await
+                .map_err(|e| (lbl.clone(), "quic", infer_denial_reason(&e), e))?;
+            if !resp.ok {
+                let code = resp
+                    .denial_reason
+                    .map_or("denied", DenialReason::as_code);
+                let msg = resp
+                    .error
+                    .unwrap_or_else(|| "remote diagnostics/logs denied".to_owned());
+                return Err((lbl, "quic", resp.denial_reason, format!("{code}: {msg}")));
+            }
+            let diag_val = if include_diagnostics {
+                resp.diagnostics_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            } else {
+                None
+            };
+            let count = resp.logs.len();
+            Ok((
+                lbl,
+                "quic",
+                count,
+                json!({
+                    "target": id.as_str(),
+                    "scope": "unbezel_only",
+                    "diagnostics": diag_val,
+                    "logs": resp.logs,
+                }),
+            ))
+        }
+        ResolvedTarget::LegacyRemote(_) => Err((
+            raw_target.to_owned(),
+            "quic",
+            Some(DenialReason::PlatformUnsupported),
+            format!(
+                "{}: remote Unbezel logs require the multi-peer desktop hub runtime",
+                DenialReason::PlatformUnsupported.as_code()
+            ),
+        )),
+        ResolvedTarget::Ssh(host) => Err((
+            format!("ssh:{host}"),
+            "ssh",
+            Some(DenialReason::PlatformUnsupported),
+            format!(
+                "{}: SSH-only host `{host}` does not expose Unbezel internal logs",
+                DenialReason::PlatformUnsupported.as_code()
+            ),
+        )),
     }
 }
 
@@ -1412,6 +1602,78 @@ mod tests {
         assert_eq!(diag["local_device_id"], "mac-test");
         assert_eq!(diag["ring_capacity"], crate::DEFAULT_FLIGHT_RING_CAPACITY);
         assert!(diag["counters"].is_object());
+
+        guard.shutdown();
+        assert!(!ctl_path.exists());
+    }
+
+    #[tokio::test]
+    async fn ipc_loopback_server_serves_unbezel_only_logs_and_audits() {
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).expect("split");
+        let local_device = DeviceInfo::new(
+            DeviceId::new("mac-logs"),
+            "Mac Logs",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1728, 1117, 14.2, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let state = Arc::new(DaemonControlState::new(
+            local_device,
+            true,
+            Some(services),
+        ));
+        state
+            .log_store
+            .read()
+            .await
+            .record("perf", "input", "ipc log test sample");
+        let ctl_path = std::env::temp_dir().join(format!(
+            "unbezel-runtime-ipc-logs-test-{}.json",
+            std::process::id()
+        ));
+        let guard = start_ipc_server(Arc::clone(&state), 0, ctl_path.clone())
+            .await
+            .expect("start ipc");
+
+        let logs = call_daemon(
+            IpcCommand::Logs {
+                target: Some("local".to_owned()),
+                limit: Some(20),
+                include_diagnostics: true,
+            },
+            Some(&ctl_path),
+        )
+        .await
+        .expect("logs");
+        assert_eq!(logs["scope"], "unbezel_only");
+        assert_eq!(logs["target"], "local");
+        assert_eq!(logs["logs"][0]["message"], "ipc log test sample");
+        assert_eq!(logs["diagnostics"]["local_device_id"], "mac-logs");
+
+        let activity = state.audit.recent_activity(5);
+        assert!(activity.iter().any(|r| r.operation == "logs" && r.ok));
+
+        // Unknown/offline target must fail AND still record a failed audit activity entry.
+        let err = call_daemon(
+            IpcCommand::Logs {
+                target: Some("offline-peer".to_owned()),
+                limit: Some(10),
+                include_diagnostics: true,
+            },
+            Some(&ctl_path),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("device_offline"));
+        let activity2 = state.audit.recent_activity(5);
+        assert!(
+            activity2
+                .iter()
+                .any(|r| r.operation == "logs" && !r.ok && r.target_device == "offline-peer"),
+            "failed log requests must also be audited: {activity2:?}"
+        );
 
         guard.shutdown();
         assert!(!ctl_path.exists());

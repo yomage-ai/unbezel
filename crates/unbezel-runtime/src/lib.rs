@@ -12,9 +12,15 @@ mod control_writer;
 mod drawer_gesture;
 pub mod hub;
 pub mod ipc;
+pub mod log_store;
+pub mod mobile_link;
 pub mod session;
 pub mod shell;
 pub mod ssh;
+mod table_drop;
+const MOBILE_PROBE: &str = "\0unbezel/mobile-table/1";
+const META_PROBE: &str = "\0unbezel/table-metadata/1";
+pub use table_drop::{DropReply, StagedTableFiles, TableMeter};
 pub mod telemetry;
 
 pub use agent_exec::execute_agent_action;
@@ -27,6 +33,7 @@ pub use ipc::{
     AppIpcRequest, ControlEndpointInfo, DaemonControlState, IpcCommand, IpcServerGuard,
     call_daemon, call_daemon_as, default_control_path, start_ipc_server,
 };
+pub use log_store::{MAX_RING_LOG_ENTRIES, UnbezelLogStore, default_log_file_path};
 pub use session::{
     LiveControlClient, LivePeerHandle, LivePeerRuntime, PlatformServices, RuntimeCommand,
     RuntimeConfig, RuntimeNotification, split_platform_bundle,

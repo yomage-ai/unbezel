@@ -212,7 +212,7 @@ jobs:
           python3 scripts/generate-update-manifest.py \
             --version "${VERSION}" \
             --base-url "${BASE_URL}" \
-            --notes "Unbezel v${VERSION} 正式版，新增 Windows 安装程序（setup.exe）、合并 SHA256SUMS.txt 并支持 macOS .dmg / Windows setup.exe 原生自动更新。" \
+            --notes "Unbezel v${VERSION} 正式版：新增共享茶几桌面/移动端联动与拖拽交付、Android 应用内自动更新与固定签名、iOS 更新检测与 TestFlight 引导，并修复多项连接与权限稳定性问题。" \
             "${ARGS[@]}" \
             --out release-artifacts/latest.json
           cat release-artifacts/latest.json

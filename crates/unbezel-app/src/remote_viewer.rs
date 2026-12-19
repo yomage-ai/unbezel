@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use cpui::{Bitmap, Color, CursorIcon, IconName, Options, Sizing, Style, Ui, Window};
+use cpui::{Bitmap, CursorIcon, IconName, Options, Sizing, Style, Ui, Window};
 
 use crate::backend::{ScreenshotFrame, UiCommand, UiTarget};
 use crate::state::{AppSnapshot, format_bytes};
@@ -24,9 +24,7 @@ pub(crate) fn viewer_window_options(target: Option<&UiTarget>, local_id: &str) -
         None => "Unbezel — 独立实时画面".to_owned(),
         Some(t) => format!("Unbezel 实时画面 — {}", t.display_label(local_id)),
     };
-    let (light, dark) = crate::unbezel_themes();
-    Options::new(title)
-        .themes(light, dark)
+    crate::desktop_window(title)
         .size(1120, 720)
         .min_size(640, 420)
         .centered()
@@ -81,7 +79,7 @@ pub(crate) struct DecodedRemoteFrame {
     pub(crate) received_at: Instant,
 }
 
-/// State for the dedicated Remote Screen Viewer window and inline preview thumbnail.
+/// State for the dedicated Remote Screen Viewer window.
 #[derive(Debug)]
 pub(crate) struct RemoteViewerState {
     pub(crate) target: Option<UiTarget>,
@@ -140,6 +138,7 @@ impl RemoteViewerState {
     pub(crate) fn select_target(&mut self, target: UiTarget) {
         if self.target.as_ref() != Some(&target) {
             self.target = Some(target);
+            self.type_input.clear();
             self.clear_frame_state();
         }
     }
@@ -150,18 +149,13 @@ impl RemoteViewerState {
             Some(UiTarget::Peer(id)) => snap
                 .connected_peers
                 .iter()
-                .any(|p| p.device.id.as_str() == id),
+                .any(|p| p.connected && p.device.id.as_str() == id),
             None => false,
         };
-        if !valid {
-            let next = snap
-                .connected_peers
-                .first()
-                .map(|p| UiTarget::Peer(p.device.id.as_str().to_owned()));
-            if self.target != next {
-                self.target = next;
-                self.clear_frame_state();
-            }
+        if !valid && self.target.take().is_some() {
+            self.clear_frame_state();
+            self.type_input.clear();
+            self.refresh_rate = LiveRefreshRate::Manual;
         }
     }
 
@@ -307,7 +301,10 @@ pub(crate) fn render_viewer_window(
 
     let theme = ui.theme();
     let compact = ui.window_size().0 < 800.0;
-    let targets = build_target_options(snap);
+    let mut targets = build_target_options(snap);
+    if viewer.target.is_none() {
+        targets.insert(0, (None, "请选择设备".into()));
+    }
     let rate_options = [
         (LiveRefreshRate::Manual, "手动刷新"),
         (LiveRefreshRate::Fps2, "实时 2 fps"),
@@ -319,7 +316,7 @@ pub(crate) fn render_viewer_window(
     ui.column()
         .w_fill()
         .h_fill()
-        .bg(Color::hex(0x0D111A))
+        .bg(theme.background)
         .children(|ui| {
             // Top control toolbar
             ui.row()
@@ -339,6 +336,7 @@ pub(crate) fn render_viewer_window(
                         .w(if compact { 165 } else { 184 })
                         .changed()
                     {
+                        viewer.type_input.clear();
                         viewer.clear_frame_state();
                         if let Some(cmd) = viewer.request_capture(None) {
                             commands.push(cmd);
@@ -451,7 +449,7 @@ pub(crate) fn render_viewer_window(
 
             ui.separator();
 
-            // Main dark interactive screen viewport
+            // Interactive screen viewport
             let (win_w, win_h) = ui.window_size();
             let viewport_w = (win_w - 24.0).max(240.0);
             let viewport_h = (win_h - 128.0).max(180.0);
@@ -466,7 +464,7 @@ pub(crate) fn render_viewer_window(
             )
             .children(|ui| {
                 render_interactive_frame_surface(
-                    ui, snap, viewer, viewport_w, viewport_h, true, commands,
+                    ui, snap, viewer, viewport_w, viewport_h, commands,
                 );
             });
 
@@ -483,7 +481,7 @@ pub(crate) fn render_viewer_window(
                 .children(|ui| {
                     let input_resp = ui
                         .text_input(&mut viewer.type_input)
-                        .placeholder("输入文本发送到远端设备（支持中文输入，按 Enter 立即发送）")
+                        .placeholder("输入文字，按 Enter 发送")
                         .w(Sizing::FILL)
                         .small()
                         .response();
@@ -509,32 +507,26 @@ pub(crate) fn render_viewer_window(
         });
 }
 
-/// Renders the interactive bitmap frame (shared by both the dedicated viewer window and inline preview).
-#[allow(clippy::too_many_lines)]
-pub(crate) fn render_interactive_frame_surface(
+fn render_interactive_frame_surface(
     ui: &mut Ui<'_>,
     snap: &AppSnapshot,
     viewer: &mut RemoteViewerState,
     max_w: f32,
     max_h: f32,
-    is_standalone: bool,
     commands: &mut Vec<UiCommand>,
 ) {
     if let Some(ref err) = viewer.last_error {
         ui.alert(err).danger();
     }
 
-    let (foreground, muted) = if is_standalone {
-        (Color::hex(0xE2E8F0), Color::hex(0x94A3B8))
-    } else {
-        (ui.theme().foreground, ui.theme().muted_foreground)
-    };
+    let theme = ui.theme();
+    let (foreground, muted) = (theme.foreground, theme.muted_foreground);
     if viewer.target.is_none() {
         ui.column().p(28).gap(10).items_center().children(|ui| {
-            ui.text("尚未连接远端设备")
+            ui.text("选择要查看的设备")
                 .font_semibold()
                 .text_color(foreground);
-            ui.text("请先在「设备与屏幕」连接另一台电脑或手机，连接后即可在此查看画面并点击操控。")
+            ui.text("在上方选择设备。尚未连接时，请先到「设备」添加电脑或手机。")
                 .text_sm()
                 .text_color(muted);
             if ui.button("预览本机画面").outline().small().clicked() {
@@ -549,35 +541,14 @@ pub(crate) fn render_interactive_frame_surface(
     }
 
     let Some(frame) = viewer.last_frame.clone() else {
-        let (heading, subtitle) = if is_standalone {
-            (
-                "查看实时画面",
-                "点击「刷新画面」获取单帧，或选择帧率连续刷新。",
-            )
-        } else {
-            (
-                "查看目标设备画面",
-                "获取画面后可点击操作，需要连续刷新时请打开独立窗口。",
-            )
-        };
         ui.column().p(28).gap(10).items_center().children(|ui| {
             ui.icon(IconName::Monitor).size(36).text_color(muted);
-            ui.text(heading).font_semibold().text_color(foreground);
-            ui.text(subtitle).text_sm().text_color(muted);
-            if !is_standalone
-                && ui
-                    .button(if viewer.in_flight {
-                        "获取中…"
-                    } else {
-                        "获取画面"
-                    })
-                    .primary()
-                    .disabled(viewer.in_flight)
-                    .clicked()
-                && let Some(cmd) = viewer.request_capture(None)
-            {
-                commands.push(cmd);
-            }
+            ui.text("查看实时画面")
+                .font_semibold()
+                .text_color(foreground);
+            ui.text("点击「刷新画面」获取单帧，或选择帧率连续刷新。")
+                .text_sm()
+                .text_color(muted);
         });
         viewer.hover_coords = None;
         return;
@@ -646,7 +617,7 @@ pub(crate) fn render_interactive_frame_surface(
 
 pub(crate) fn build_target_options(snap: &AppSnapshot) -> Vec<(Option<UiTarget>, String)> {
     let mut out = Vec::with_capacity(1 + snap.connected_peers.len());
-    for peer in &snap.connected_peers {
+    for peer in snap.connected_peers.iter().filter(|p| p.connected) {
         let id = peer.device.id.as_str().to_owned();
         out.push((Some(UiTarget::Peer(id.clone())), format!("{id}（已连接）")));
     }
@@ -658,6 +629,35 @@ pub(crate) fn build_target_options(snap: &AppSnapshot) -> Vec<(Option<UiTarget>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_viewer_keeps_controls_in_reach() {
+        #[derive(Default)]
+        struct ViewerTest(RemoteViewerState);
+        impl cpui::App for ViewerTest {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                render_viewer_window(ui, &AppSnapshot::default(), &mut self.0, &mut Vec::new());
+            }
+        }
+        let mut app = ViewerTest::default();
+        let mut ctx = cpui::Context::new(crate::unbezel_theme());
+        let mut surface = cpui::Offscreen::new(640., 420., 1.).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        let nodes = ctx.accessibility().nodes;
+        for label in ["预览本机画面", "刷新画面", "收回焦点", "全屏"] {
+            let rect = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing {label}"));
+            assert!(
+                rect.x0 >= 0. && rect.x1 <= 640. && rect.y0 >= 0. && rect.y1 <= 420.,
+                "{label} at {rect:?}"
+            );
+        }
+    }
 
     #[test]
     fn viewer_stays_empty_without_peers_and_discards_stale_responses() {

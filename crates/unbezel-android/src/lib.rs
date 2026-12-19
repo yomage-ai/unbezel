@@ -483,6 +483,7 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeConnect(
     side: JString<'_>,
     allow_agent: jboolean,
     expected_fp: JString<'_>,
+    expected_id: JString<'_>,
     attempt_id: jlong,
 ) -> jstring {
     let target_str: String = env.get_string(&target).map_or_default(Into::into);
@@ -496,9 +497,9 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeConnect(
     };
     let edge = parse_edge(&side_str);
     let allow = allow_agent != 0;
-    let pin = (!expected_fp_str.trim().is_empty()).then(|| expected_fp_str.trim().to_owned());
+    let expected_id: String = env.get_string(&expected_id).map_or_default(Into::into);
 
-    let res = connect_inner(&target_str, edge, allow, pin, attempt_id);
+    let res = connect_inner(&target_str, edge, allow, expected_id, expected_fp_str, attempt_id);
     let out = match res {
         Ok(v) => v.to_string(),
         Err(e) => json!({ "ok": false, "error": e }).to_string(),
@@ -512,7 +513,8 @@ fn connect_inner(
     target_str: &str,
     side: Edge,
     allow_agent: bool,
-    expected_fp: Option<String>,
+    expected_id: String,
+    expected_fp: String,
     attempt_id: i64,
 ) -> Result<serde_json::Value, String> {
     let addr: SocketAddr = target_str
@@ -542,144 +544,64 @@ fn connect_inner(
     let allow_flag = Arc::clone(&eng.allow_agent);
 
     let join = eng.rt.spawn(async move {
-        let mut rx = plat_rx;
-        let node = match QuicNode::bind(
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            local_device.clone(),
-            identity,
-            TrustStore::allow_pairing_tofu(),
-            QuicConfig::default(),
-        ) {
-            Ok(n) => n,
+        let emit = |mut state: serde_json::Value| {
+            state["attempt_id"] = json!(attempt_id);
+            state["target"] = json!(addr.to_string());
+            bridge.emit_state_json(&state.to_string());
+        };
+        emit(json!({"mode": "connecting"}));
+        let result = tokio::select! {
+            _ = stop_rx.changed() => {
+                emit(json!({"mode":"idle"}));
+                return plat_rx;
+            }
+            result = unbezel_runtime::mobile_link::dial(local_device.clone(), identity, addr,
+                &expected_id, &expected_fp) => result,
+        };
+        let (node, session) = match result {
+            Ok(pair) => pair,
             Err(e) => {
-                bridge.emit_log("error", &format!("创建 QUIC 端点失败: {e}"));
-                return rx;
+                let mismatch = matches!(e, unbezel_runtime::mobile_link::DialError::IdentityChanged);
+                bridge.emit_log("warn", e.message());
+                emit(json!({"mode":"idle","mismatch":mismatch,"error":e.message()}));
+                return plat_rx;
             }
         };
+        let peer = session.remote_device().clone();
+        let fp = session.remote_fingerprint();
+        let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
+        let mut cfg = RuntimeConfig::new(side, inbox_dir);
+        cfg.allow_agent = allow_flag.load(Ordering::Acquire);
 
-        let mut attempt = 0u32;
+        cfg.allow_agent_flag = Some(Arc::clone(&allow_flag));
+        cfg.engine_config.heartbeat_timeout_ms = 4_000;
+        let mut handle = match LivePeerRuntime::spawn_reusable(local_device, session, services, plat_rx, cfg) {
+            Ok(h) => h,
+            Err(e) => {
+                bridge.emit_log("error", &format!("启动运行时失败: {e}"));
+                emit(json!({"mode":"idle","error":e}));
+                return mpsc::unbounded_channel().1;
+            }
+        };
+        *active_peer.write().await = Some(handle.control());
+
+        emit(json!({"mode":"connected", "peer":peer, "peer_fp":fp.short_code(),
+            "peer_pin":fp.full_hex(), "rtt_ms":rtt_ms}));
+        bridge.emit_log("ok", &format!("已连接 {} | RTT {:.2}ms", peer.id, rtt_ms));
         loop {
-            if *stop_rx.borrow() {
-                break;
-            }
-            attempt = attempt.saturating_add(1);
-            bridge.emit_state_json(
-                &json!({ "mode": "connecting", "target": addr.to_string(), "attempt_id": attempt_id })
-                    .to_string(),
-            );
-            bridge.emit_log("info", &format!("正在连接 {addr}..."));
-
-            let session = tokio::select! {
-                _ = stop_rx.changed() => break,
-                res = timeout(Duration::from_secs(6), node.connect(addr)) => match res {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        bridge.emit_log("warn", &format!("连接 {addr} 失败: {e}"));
-                        if attempt == 1 {
-                            break;
-                        }
-                        tokio::select! {
-                            _ = stop_rx.changed() => break,
-                            () = tokio::time::sleep(Duration::from_secs(2)) => continue,
-                        }
-                    }
-                    Err(_) => {
-                        bridge.emit_log("warn", &format!("连接 {addr} 超时（6s）"));
-                        if attempt == 1 {
-                            break;
-                        }
-                        tokio::select! {
-                            _ = stop_rx.changed() => break,
-                            () = tokio::time::sleep(Duration::from_secs(2)) => continue,
-                        }
-                    }
-                }
-            };
-
-            let peer = session.remote_device().clone();
-            let actual_fp = session.remote_fingerprint().short_code();
-            if let Some(ref pinned) = expected_fp
-                && !pinned.eq_ignore_ascii_case(&actual_fp)
-            {
-                session.close("fingerprint mismatch");
-                bridge.emit_log(
-                    "error",
-                    &format!(
-                        "配对码校验失败：远端实际为 {actual_fp}，与预期 {pinned} 不一致，已断开"
-                    ),
-                );
-                break;
-            }
-            let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
-            bridge.emit_state_json(
-                &json!({
-                    "mode": "connected",
-                    "peer": peer,
-                    "peer_fp": actual_fp,
-                    "rtt_ms": rtt_ms,
-                    "attempt_id": attempt_id,
-                })
-                .to_string(),
-            );
-            bridge.emit_log(
-                "ok",
-                &format!("已连接 {} ({:?}) | RTT {:.2}ms", peer.id, peer.platform, rtt_ms),
-            );
-
-            let mut cfg = RuntimeConfig::new(side, inbox_dir.clone());
-            cfg.allow_agent = allow_flag.load(Ordering::Acquire);
-            cfg.allow_agent_flag = Some(Arc::clone(&allow_flag));
-            cfg.engine_config.heartbeat_timeout_ms = 4_000;
-            let mut handle = match LivePeerRuntime::spawn_reusable(
-                local_device.clone(),
-                session,
-                services.clone(),
-                rx,
-                cfg,
-            ) {
-                Ok(h) => h,
-                Err(e) => {
-                    bridge.emit_log("error", &format!("启动运行时失败: {e}"));
-                    return mpsc::unbounded_channel().1;
-                }
-            };
-            *active_peer.write().await = Some(handle.control());
-
-            let mut stopped = false;
-            loop {
-                tokio::select! {
-                    _ = stop_rx.changed() => {
-                        stopped = true;
-                        break;
-                    }
-                    Some(note) = handle.notifications.recv() => {
-                        if handle_note(&bridge, note) {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            *active_peer.write().await = None;
-            rx = handle
-                .shutdown_reusable()
-                .await
-                .unwrap_or_else(|_| mpsc::unbounded_channel().1);
-            if stopped {
-                break;
-            }
-            bridge.emit_log("warn", "连接中断，2 秒后自动重连...");
             tokio::select! {
                 _ = stop_rx.changed() => break,
-                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                note = handle.notifications.recv() => {
+                    let Some(note) = note else { break; };
+                    if handle_note(&bridge, note) { break; }
+                }
             }
         }
+        *active_peer.write().await = None;
 
+        let rx = handle.shutdown_reusable().await.unwrap_or_else(|_| mpsc::unbounded_channel().1);
         node.close("done");
-        bridge.emit_state_json(
-            &json!({ "mode": "idle", "peer": serde_json::Value::Null, "attempt_id": attempt_id })
-                .to_string(),
-        );
+        emit(json!({"mode":"idle"}));
         rx
     });
 
@@ -823,6 +745,21 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetAllowAgent
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeMobileTable(
+    mut env: JNIEnv<'_>, _class: JClass<'_>, request: JString<'_>,
+) {
+    let request:String = env.get_string(&request).map_or_default(Into::into);
+    if let Ok(guard) = engine_cell().lock() && let Some(eng) = guard.as_ref() {
+        let active = Arc::clone(&eng.active_peer);
+        eng.rt.spawn(async move {
+            if let Some(peer) = active.read().await.clone() {
+                let _ = peer.send(RuntimeCommand::MobileTable(request));
+            }
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeTakeShelfItem(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
@@ -875,6 +812,22 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCompleteScree
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCheckConnection(
+    _env: JNIEnv<'_>, _class: JClass<'_>,
+) {
+    if let Ok(guard) = engine_cell().lock()
+        && let Some(eng) = guard.as_ref()
+    {
+        let active_peer = Arc::clone(&eng.active_peer);
+        eng.rt.spawn(async move {
+            if let Some(peer) = active_peer.read().await.as_ref() {
+                let _ = peer.send(RuntimeCommand::CheckConnection);
+            }
+        });
+    }
+}
+
 fn stop_active(eng: &mut AndroidEngine) {
     if let Some(active) = eng.session.take() {
         let _ = active.stop_tx.send(true);
@@ -913,6 +866,10 @@ fn handle_note(bridge: &AndroidPlatformBridge, note: RuntimeNotification) -> boo
                     elapsed.as_secs_f64() * 1000.0
                 ),
             );
+            false
+        }
+        RuntimeNotification::MobileTable(value) => {
+            bridge.emit_table(&value.to_string());
             false
         }
         RuntimeNotification::ShelfParked(item) => {

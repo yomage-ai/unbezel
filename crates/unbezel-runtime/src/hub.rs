@@ -1,6 +1,9 @@
 //! Multi-peer live Desk Space hub runtime supporting simultaneous connections across
 //! Windows, macOS, Linux, and Android with live 2D millimeter layout updates.
 
+mod table_metadata;
+mod mobile;
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -32,8 +35,9 @@ use unbezel_proto::{
     FileWritePrepareRequest, FocusState, KeyCode, KeyState, MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT,
     MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT, MODIFIER_META_LEFT, MODIFIER_META_RIGHT,
     MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT, MouseButton, OverwritePolicy, PayloadId,
-    PayloadOffer, PeerAccessPolicy, PermissionPolicy, RemoteCommandRequest, RemoteCommandResult,
-    ScreenCaptureRequest, SharedTableItem, SharedTableKind, ShelfItem, UpdateTriggerRequest,
+    PayloadOffer, PeerAccessPolicy, PermissionPolicy, RemoteCommandRequest,
+    RemoteCommandResult, RemoteDiagnosticsResponse, ScreenCaptureRequest, SharedTableItem,
+    SharedTableKind, ShelfItem, SpaceSyncMessage, UnbezelLogEntry, UpdateTriggerRequest,
     is_modifier_in_mask,
 };
 use unbezel_transport::{PeerSession, ReceivedBulkPayload};
@@ -41,15 +45,17 @@ use unbezel_transport::{PeerSession, ReceivedBulkPayload};
 use crate::{
     agent_exec::execute_agent_action,
     control_writer::{
-        PeerControlTx, accept_monotonic_seq, coalesce_platform_event_with_count,
-        spawn_peer_control_writer,
+        ENTRY_WARP_CAP_PROBE, EntryWarpTracker, PeerControlTx, WarpDecision, can_coalesce_rx_delta,
+        coalesce_platform_event_with_count, spawn_peer_control_writer,
     },
     drawer_gesture::DrawerGesture,
+    log_store::UnbezelLogStore,
     session::PlatformServices,
     shell::{
         build_local_capability_report, commit_staged_file, evaluate_file_write_prepare,
         spawn_commit_incoming_file_push, spawn_serve_file_read, spawn_serve_remote_command,
     },
+    table_drop::{DropReply, TableDrops},
     telemetry::{ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder},
 };
 
@@ -61,6 +67,22 @@ const GLARE_WINDOW: Duration = Duration::from_secs(3);
 const CONTROL_BUSY_THROTTLE: Duration = Duration::from_millis(500);
 /// Periodic sweep interval for expiring Shared Coffee Table items.
 const TABLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// Periodic interval for logging concise Unbezel-only input performance summaries.
+const PERF_SUMMARY_INTERVAL: Duration = Duration::from_secs(5);
+/// Minimum interval between UIPI-blocked notifications emitted to the UI.
+const UIPI_NOTIFY_THROTTLE: Duration = Duration::from_secs(15);
+/// Maximum consecutive incoming `PointerDelta` datagrams folded into one `move_delta` call.
+const MAX_COALESCED_RX_DELTAS: usize = 64;
+/// Backward-compatible v3 capability probe (old v3 peers ignore unknown `TableSyncRequest` circle IDs).
+const DIAG_CAP_PROBE: &str = "__unbezel_cap_diag_v1__";
+/// Backward-compatible v3 capability probe indicating support for `ControlMessage::SpaceSync`.
+const SPACE_SYNC_CAP_PROBE: &str = "__unbezel_cap_space_v1__";
+/// Prefix used transiently while awaiting a newly connected peer's capability advertisement.
+const DIAG_NEGOTIATING_PREFIX: &str = "diagnostics_negotiating:";
+/// Bounded grace window after connection before concluding a peer is legacy v3 without diagnostics.
+const DIAG_NEGOTIATION_GRACE: Duration = Duration::from_millis(500);
+/// Strict wire-size budget for `DiagnosticsResponse` (well below the 1 MiB control frame limit).
+const MAX_DIAG_RESPONSE_BYTES: usize = 256 * 1024;
 /// Safety bounds for recursive directory staging on the Shared Coffee Table.
 const MAX_TABLE_FILES: usize = 2_000;
 const MAX_TABLE_DEPTH: usize = 16;
@@ -89,10 +111,13 @@ pub struct HubConfig {
     pub device_mode: DeviceMode,
     pub owner_label: String,
     pub circle_ids: Vec<String>,
+    pub circle_names: HashMap<String,String>,
     pub table_drawer_edge: Option<Edge>,
     pub control_lease_idle_timeout: Duration,
     pub heartbeat_interval: Duration,
     pub engine_config: EngineConfig,
+    /// Optional shared Unbezel-only diagnostic log store (defaults to in-memory-only for tests).
+    pub log_store: Option<Arc<UnbezelLogStore>>,
 }
 
 impl HubConfig {
@@ -114,10 +139,12 @@ impl HubConfig {
             device_mode: DeviceMode::Personal,
             owner_label: "我".to_owned(),
             circle_ids: Vec::new(),
+            circle_names: HashMap::new(),
             table_drawer_edge: Some(Edge::Top),
             control_lease_idle_timeout: Duration::from_secs(10),
             heartbeat_interval: Duration::from_millis(100),
             engine_config,
+            log_store: None,
         }
     }
 }
@@ -159,6 +186,7 @@ pub enum HubCommand {
         device_id: DeviceId,
         policy: PeerAccessPolicy,
     },
+    SetCircleNames(HashMap<String,String>),
     SetLocalProfile {
         mode: DeviceMode,
         owner_label: String,
@@ -170,7 +198,7 @@ pub enum HubCommand {
         paths: Vec<PathBuf>,
         note: Option<String>,
         ttl_ms: Option<u64>,
-        reply: oneshot::Sender<Result<SharedTableItem, String>>,
+        reply: oneshot::Sender<Result<(SharedTableItem, Vec<PathBuf>), String>>,
     },
     PublishTableText {
         circle_id: String,
@@ -192,6 +220,12 @@ pub enum HubCommand {
         payload_id: PayloadId,
         from: DeviceId,
     },
+    TableMetadata(unbezel_proto::TableMetadata),
+    TrackTableTransfer { from: DeviceId, id: PayloadId, meter: Arc<crate::TableMeter> },
+    StageTableItem {
+        item: Box<SharedTableItem>,
+        reply: DropReply,
+    },
     RequestTableSync {
         circle_id: String,
     },
@@ -202,6 +236,11 @@ pub enum HubCommand {
     SendCircleInviteReply {
         target: DeviceId,
         reply: CircleInviteReply,
+    },
+    /// Sends a space attestation and (for `Personal` peers) private space/circle sync bundle.
+    SendSpaceSync {
+        target: DeviceId,
+        payload: Box<SpaceSyncMessage>,
     },
     SetEdgeDwellMs {
         dwell_ms: u64,
@@ -306,6 +345,16 @@ pub enum HubCommand {
     GetDiagnostics {
         reply: oneshot::Sender<DiagnosticsSnapshot>,
     },
+    GetLocalLogs {
+        limit: usize,
+        reply: oneshot::Sender<Vec<UnbezelLogEntry>>,
+    },
+    GetRemoteDiagnostics {
+        target: DeviceId,
+        include_logs: bool,
+        log_limit: u32,
+        reply: oneshot::Sender<Result<RemoteDiagnosticsResponse, String>>,
+    },
     Shutdown,
 }
 
@@ -329,6 +378,7 @@ pub enum HubNotification {
     },
     ShelfParked(ShelfItem),
     ShelfFileReceived {
+        source: DeviceId,
         payload_id: PayloadId,
         relative_path: String,
         saved_path: PathBuf,
@@ -343,11 +393,16 @@ pub enum HubNotification {
         holder_label: String,
     },
     TableItemAdded(SharedTableItem),
+    /// A temporary, verified copy hosted for a phone. Never persist its private path.
+    MobileFilesHosted { item: SharedTableItem, files: Vec<(String, PathBuf)> },
+    TableMetadata(unbezel_proto::TableMetadata),
     TableItemRemoved {
+        source: DeviceId,
         circle_id: String,
         payload_id: PayloadId,
     },
     TableSnapshotUpdated {
+        source: DeviceId,
         circle_id: String,
         items: Vec<SharedTableItem>,
     },
@@ -382,6 +437,21 @@ pub enum HubNotification {
     CircleInviteReplied {
         from: DeviceId,
         reply: CircleInviteReply,
+    },
+    /// Peer advertised `SPACE_SYNC_CAP_PROBE`; caller may now send `HubCommand::SendSpaceSync`.
+    SpaceSyncReady {
+        peer_id: DeviceId,
+    },
+    /// Peer delivered a `SpaceSyncMessage` bound to its authenticated full TLS SHA-256 fingerprint.
+    SpaceSyncReceived {
+        from: DeviceId,
+        full_fingerprint_hex: String,
+        payload: Box<SpaceSyncMessage>,
+    },
+    /// Emitted (throttled) when Windows UIPI blocks injected input (`SendInput == 0`) while the
+    /// elevated input helper is not connected.
+    UipiBlocked {
+        count: u64,
     },
     Warning(String),
 }
@@ -664,6 +734,17 @@ impl DeskHubClient {
         note: Option<String>,
         ttl_ms: Option<u64>,
     ) -> Result<SharedTableItem, String> {
+        self.publish_table_files_with_paths(circle_id, paths, note, ttl_ms).await.map(|(item, _)| item)
+    }
+
+    /// Return the exact resolved files in manifest order, including nested folders.
+    pub async fn publish_table_files_with_paths(
+        &self,
+        circle_id: String,
+        paths: Vec<PathBuf>,
+        note: Option<String>,
+        ttl_ms: Option<u64>,
+    ) -> Result<(SharedTableItem, Vec<PathBuf>), String> {
         let (tx, rx) = oneshot::channel();
         self.send(HubCommand::PublishTableFiles {
             circle_id,
@@ -743,6 +824,17 @@ impl DeskHubClient {
         self.send(HubCommand::SendCircleInviteReply { target, reply })
     }
 
+    pub fn send_space_sync(
+        &self,
+        target: DeviceId,
+        payload: SpaceSyncMessage,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SendSpaceSync {
+            target,
+            payload: Box::new(payload),
+        })
+    }
+
     pub fn set_table_drawer_edge(&self, edge: Option<Edge>) -> Result<(), String> {
         self.send(HubCommand::SetTableDrawerEdge { edge })
     }
@@ -752,6 +844,44 @@ impl DeskHubClient {
         self.send(HubCommand::GetDiagnostics { reply: tx })?;
         rx.await
             .map_err(|_| "hub closed before diagnostics reply".to_owned())
+    }
+
+    pub async fn local_logs(&self, limit: usize) -> Result<Vec<UnbezelLogEntry>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::GetLocalLogs { limit, reply: tx })?;
+        rx.await
+            .map_err(|_| "hub closed before local logs reply".to_owned())
+    }
+
+    pub async fn remote_diagnostics(
+        &self,
+        target: DeviceId,
+        include_logs: bool,
+        log_limit: u32,
+    ) -> Result<RemoteDiagnosticsResponse, String> {
+        let negotiation_deadline = Instant::now() + DIAG_NEGOTIATION_GRACE + Duration::from_millis(150);
+        loop {
+            let (tx, rx) = oneshot::channel();
+            self.send(HubCommand::GetRemoteDiagnostics {
+                target: target.clone(),
+                include_logs,
+                log_limit,
+                reply: tx,
+            })?;
+            let res = tokio::time::timeout(Duration::from_secs(10), rx)
+                .await
+                .map_err(|_| "remote diagnostics request timed out after 10s".to_owned())?
+                .map_err(|_| "hub closed before remote diagnostics reply".to_owned())?;
+            match res {
+                Err(ref err)
+                    if err.starts_with(DIAG_NEGOTIATING_PREFIX)
+                        && Instant::now() < negotiation_deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                other => return other,
+            }
+        }
     }
 }
 
@@ -809,12 +939,19 @@ enum PeerWireEvent {
 }
 
 struct ConnectedPeer {
+    mobile: Option<mobile::Subscription>,
+    table_metadata: bool,
+    supports_diagnostics: bool,
+    supports_gen_entry_warp: bool,
+    supports_space_sync: bool,
+    table_drops: TableDrops,
     conn_gen: u64,
     connected_at: Instant,
     is_outbound: bool,
     session: PeerSession,
     control: PeerControlTx,
-    last_warp_seq: Option<u32>,
+    entry_warp: EntryWarpTracker,
+    last_pointer_rx_at: Option<Instant>,
     last_activity: Instant,
     tasks: [JoinHandle<()>; 4],
 }
@@ -845,12 +982,45 @@ struct PendingPeerRpc<T> {
     reply: oneshot::Sender<Result<T, String>>,
 }
 
+struct PendingDiagRpc {
+    peer_id: DeviceId,
+    conn_gen: u64,
+    deadline: Instant,
+    reply: oneshot::Sender<Result<RemoteDiagnosticsResponse, String>>,
+}
+
 struct PendingHubPull {
     peer_id: DeviceId,
     deadline: Instant,
     local_path: PathBuf,
     overwrite: OverwritePolicy,
     reply: oneshot::Sender<Result<FileOpResponse, String>>,
+}
+
+struct PerfLogState {
+    summary_at: Instant,
+    pointer_tx: u64,
+    pointer_rx: u64,
+    datagram_tx_err: u64,
+    coalesced_tx_batches: u64,
+    coalesced_rx_batches: u64,
+    uipi_blocked: u64,
+    uipi_notify_at: Option<Instant>,
+}
+
+impl PerfLogState {
+    fn new(now: Instant) -> Self {
+        Self {
+            summary_at: now,
+            pointer_tx: 0,
+            pointer_rx: 0,
+            datagram_tx_err: 0,
+            coalesced_tx_batches: 0,
+            coalesced_rx_batches: 0,
+            uipi_blocked: 0,
+            uipi_notify_at: None,
+        }
+    }
 }
 
 /// Persistent multi-peer Desk Space runtime orchestrating arbitrary simultaneous peers.
@@ -883,8 +1053,10 @@ pub struct DeskHubRuntime {
     shelf_count: usize,
     staged_files: HashMap<PayloadId, StagedOffer>,
     active_shelf_sends: Arc<Mutex<HashSet<(DeviceId, PayloadId)>>>,
+    mobile: mobile::Gateway,
     next_table_payload_id: u64,
     local_table_items: HashMap<PayloadId, StagedTableEntry>,
+    table_metadata: HashMap<(DeviceId, PayloadId, bool), unbezel_proto::TableMetadata>,
     remote_table_items: HashMap<(DeviceId, PayloadId), SharedTableItem>,
     last_table_sweep_at: Instant,
     local_left_down: bool,
@@ -905,9 +1077,12 @@ pub struct DeskHubRuntime {
     pending_file_prepares: HashMap<u64, PendingPeerRpc<FileOpResponse>>,
     pending_file_pushes: HashMap<u64, PendingPeerRpc<FileOpResponse>>,
     pending_file_pulls: HashMap<u64, PendingHubPull>,
+    pending_diagnostics: HashMap<u64, PendingDiagRpc>,
     active_cmd_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
     agent_lease_until: Option<Instant>,
     flight: FlightRecorder,
+    log_store: Arc<UnbezelLogStore>,
+    perf_state: PerfLogState,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
 
@@ -988,6 +1163,11 @@ impl DeskHubRuntime {
             next_req_id: Arc::new(AtomicU64::new(0)),
         };
 
+        let now = Instant::now();
+        let log_store = config
+            .log_store
+            .clone()
+            .unwrap_or_else(|| Arc::new(UnbezelLogStore::in_memory_only()));
         let runtime = Self {
             local_device,
             engine,
@@ -1009,7 +1189,7 @@ impl DeskHubRuntime {
             screen_capture: services.screen_capture,
             shared_inbox_dir: Arc::new(Mutex::new(config.inbox_dir.clone())),
             config,
-            origin: Instant::now(),
+            origin: now,
             datagram_seq: 0,
             last_clipboard_seq: 0,
             last_clipboard_offer: None,
@@ -1017,15 +1197,17 @@ impl DeskHubRuntime {
             shelf_count: 0,
             staged_files: HashMap::new(),
             active_shelf_sends: Arc::new(Mutex::new(HashSet::new())),
+            mobile: mobile::Gateway::default(),
             next_table_payload_id: 2_000_000,
             local_table_items: HashMap::new(),
+            table_metadata: HashMap::new(),
             remote_table_items: HashMap::new(),
-            last_table_sweep_at: Instant::now(),
+            last_table_sweep_at: now,
             local_left_down: false,
             drag_start_px: None,
             drawer_gesture: DrawerGesture::default(),
             drag_baseline_token: unbezel_platform::os_drag_pasteboard_token(),
-            drag_last_probe_at: Instant::now(),
+            drag_last_probe_at: now,
             drag_confirmed_os_drag: false,
             table_drawer_open: false,
             drawer_inside: false,
@@ -1039,9 +1221,12 @@ impl DeskHubRuntime {
             pending_file_prepares: HashMap::new(),
             pending_file_pushes: HashMap::new(),
             pending_file_pulls: HashMap::new(),
+            pending_diagnostics: HashMap::new(),
             active_cmd_cancels: Arc::new(Mutex::new(HashMap::new())),
             agent_lease_until: None,
             flight: FlightRecorder::with_default_capacity(),
+            log_store,
+            perf_state: PerfLogState::new(now),
             notify_tx,
         };
 
@@ -1087,7 +1272,18 @@ impl DeskHubRuntime {
                     }
                 }
                 Some(wire) = wire_rx.recv() => {
-                    self.handle_wire_event(wire).await;
+                    let mut current = Some(wire);
+                    let mut steps = 0usize;
+                    while let Some(item) = current.take() {
+                        current = self.handle_wire_event_coalesced(item, &mut wire_rx).await;
+                        steps += 1;
+                        if steps >= 16 {
+                            if let Some(rem) = current.take() {
+                                self.handle_wire_event(rem).await;
+                            }
+                            break;
+                        }
+                    }
                 }
                 Some(meta) = cb_rx.recv() => {
                     if !self.peers.is_empty()
@@ -1185,11 +1381,13 @@ impl DeskHubRuntime {
         self.next_conn_gen = self.next_conn_gen.wrapping_add(1);
         let conn_gen = self.next_conn_gen;
 
+        let table_drops = TableDrops::default();
         let [dg_task, ctrl_task, bulk_task] = spawn_peer_readers(
             peer_id.clone(),
             conn_gen,
             session.clone(),
             Arc::clone(&self.shared_inbox_dir),
+            table_drops.clone(),
             self.wire_tx.clone(),
         );
         let (control, writer_task) = spawn_peer_control_writer(session.clone(), {
@@ -1218,27 +1416,61 @@ impl DeskHubRuntime {
         };
 
         self.flight.observe_peer_rtt(peer_id.as_str(), rtt_ms);
+        let conn_detail = format!(
+            "connected {} via {remote_addr_str} (gen={conn_gen}, rtt={rtt_ms:.2}ms, 0rtt={used_0rtt})",
+            if incoming_is_outbound { "outbound" } else { "inbound" }
+        );
         self.flight.record_event(
             now_ms,
             FlightEventKind::PeerConnected,
             Some(peer_id.as_str()),
-            format!(
-                "connected {} via {remote_addr_str} (gen={conn_gen}, rtt={rtt_ms:.2}ms, 0rtt={used_0rtt})",
-                if incoming_is_outbound { "outbound" } else { "inbound" }
-            ),
+            conn_detail.clone(),
+        );
+        self.log_store.record(
+            "info",
+            "hub",
+            format!("peer `{peer_id}` {conn_detail}"),
         );
 
         self.peers.insert(
             peer_id.clone(),
             ConnectedPeer {
+                mobile: None,
+                table_metadata: false,
+                supports_diagnostics: false,
+                supports_gen_entry_warp: false,
+                supports_space_sync: false,
+                table_drops,
                 conn_gen,
                 connected_at: now,
                 is_outbound: incoming_is_outbound,
                 session,
                 control,
-                last_warp_seq: None,
+                entry_warp: EntryWarpTracker::default(),
+                last_pointer_rx_at: None,
                 last_activity: now,
                 tasks: [dg_task, ctrl_task, bulk_task, writer_task],
+            },
+        );
+
+        // Advertise remote diagnostics & generation-aware entry-warp capabilities safely over
+        // existing v3 control frames so older v3 peers ignore them without disconnects.
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: DIAG_CAP_PROBE.to_owned(),
+            },
+        );
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: ENTRY_WARP_CAP_PROBE.to_owned(),
+            },
+        );
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: SPACE_SYNC_CAP_PROBE.to_owned(),
             },
         );
 
@@ -1404,6 +1636,16 @@ impl DeskHubRuntime {
         }
         fail_peer_rpc_map(&mut self.pending_file_prepares, peer_id, &err_msg);
         fail_peer_rpc_map(&mut self.pending_file_pushes, peer_id, &err_msg);
+        let disconnected_diags: Vec<u64> = self
+            .pending_diagnostics
+            .iter()
+            .filter_map(|(k, entry)| (entry.peer_id == *peer_id).then_some(*k))
+            .collect();
+        for req_id in disconnected_diags {
+            if let Some(entry) = self.pending_diagnostics.remove(&req_id) {
+                let _ = entry.reply.send(Err(err_msg.clone()));
+            }
+        }
 
         let disconnected_pulls: Vec<u64> = self
             .pending_file_pulls
@@ -1425,6 +1667,18 @@ impl DeskHubRuntime {
         sweep_expired_rpc_map(&mut self.pending_cmds, now, "remote command");
         sweep_expired_rpc_map(&mut self.pending_file_prepares, now, "file prepare");
         sweep_expired_rpc_map(&mut self.pending_file_pushes, now, "file push");
+        let expired_diags: Vec<u64> = self
+            .pending_diagnostics
+            .iter()
+            .filter_map(|(k, entry)| (entry.deadline <= now).then_some(*k))
+            .collect();
+        for req_id in expired_diags {
+            if let Some(entry) = self.pending_diagnostics.remove(&req_id) {
+                let _ = entry
+                    .reply
+                    .send(Err("remote diagnostics request timed out (TTL expired)".to_owned()));
+            }
+        }
 
         let expired_pulls: Vec<u64> = self
             .pending_file_pulls
@@ -1465,12 +1719,22 @@ impl DeskHubRuntime {
         if reason.contains("backpressure") {
             self.flight
                 .record_slow_peer_eviction(now_ms, peer_id.as_str(), reason);
+            self.log_store.record(
+                "warn",
+                "hub",
+                format!("slow-peer eviction `{peer_id}`: {reason}"),
+            );
         } else {
             self.flight.record_event(
                 now_ms,
                 FlightEventKind::PeerDisconnected,
                 Some(peer_id.as_str()),
                 reason.to_owned(),
+            );
+            self.log_store.record(
+                "info",
+                "hub",
+                format!("peer `{peer_id}` disconnected: {reason}"),
             );
         }
         let effects = self.engine.remove_peer_device(peer_id, now_ms);
@@ -1490,6 +1754,80 @@ impl DeskHubRuntime {
         let _ = self
             .notify_tx
             .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+    }
+
+    async fn handle_wire_event_coalesced(
+        &mut self,
+        ev: PeerWireEvent,
+        wire_rx: &mut mpsc::UnboundedReceiver<PeerWireEvent>,
+    ) -> Option<PeerWireEvent> {
+        if let PeerWireEvent::Datagram {
+            peer_id,
+            conn_gen,
+            frame: DatagramFrame::PointerDelta { dx, dy, .. },
+        } = ev
+        {
+            let mut total_dx = dx;
+            let mut total_dy = dy;
+            let mut merged = 1usize;
+            let mut next_event = None;
+            while merged < MAX_COALESCED_RX_DELTAS {
+                match wire_rx.try_recv() {
+                    Ok(PeerWireEvent::Datagram {
+                        peer_id: next_id,
+                        conn_gen: next_gen,
+                        frame: DatagramFrame::PointerDelta { dx: ndx, dy: ndy, .. },
+                    }) if next_id == peer_id
+                        && next_gen == conn_gen
+                        && can_coalesce_rx_delta(total_dx, total_dy, ndx, ndy) =>
+                    {
+                        total_dx += ndx;
+                        total_dy += ndy;
+                        merged += 1;
+                    }
+                    Ok(other) => {
+                        next_event = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            self.handle_incoming_pointer_delta(&peer_id, conn_gen, total_dx, total_dy, merged);
+            return next_event;
+        }
+        self.handle_wire_event(ev).await;
+        None
+    }
+
+    fn handle_incoming_pointer_delta(
+        &mut self,
+        peer_id: &DeviceId,
+        conn_gen: u64,
+        dx: f32,
+        dy: f32,
+        merged: usize,
+    ) {
+        let now = Instant::now();
+        let (gap_ms, allows_motion) = {
+            let Some(peer) = self.peers.get_mut(peer_id) else {
+                return;
+            };
+            if peer.conn_gen != conn_gen {
+                return;
+            }
+            let gap = peer
+                .last_pointer_rx_at
+                .map(|prev| now.saturating_duration_since(prev).as_millis() as u64);
+            peer.last_pointer_rx_at = Some(now);
+            peer.last_activity = now;
+            (gap, peer.entry_warp.allows_motion())
+        };
+        self.flight.inc_datagrams_rx_by(merged as u64);
+        self.flight.record_pointer_rx(merged, gap_ms);
+        if !allows_motion || !self.authorize_remote_input(peer_id, true) {
+            return;
+        }
+        let _ = self.injector.move_delta(dx, dy);
     }
 
     async fn handle_wire_event(&mut self, ev: PeerWireEvent) {
@@ -1521,7 +1859,7 @@ impl DeskHubRuntime {
                     return;
                 }
                 peer.last_activity = Instant::now();
-                self.handle_incoming_control(&peer_id, msg).await;
+                self.handle_incoming_control(&peer_id, conn_gen, msg).await;
             }
             PeerWireEvent::Bulk {
                 peer_id,
@@ -1864,7 +2202,10 @@ impl DeskHubRuntime {
                 {
                     let mut updated_dev = placed.info.clone();
                     updated_dev.role = if new_input {
-                        DeviceRole::Control
+                        // Granting input permission cannot upgrade a peer's advertised role.
+                        self.peers.get(&device_id).map_or(DeviceRole::Pocket, |peer| {
+                            peer.session.remote_device().role
+                        })
                     } else {
                         DeviceRole::Pocket
                     };
@@ -1890,6 +2231,7 @@ impl DeskHubRuntime {
                     self.sync_tables_with_peer(&device_id);
                 }
             }
+            HubCommand::SetCircleNames(names) => self.config.circle_names = names,
             HubCommand::SetLocalProfile {
                 mode,
                 owner_label,
@@ -1967,9 +2309,43 @@ impl DeskHubRuntime {
                         },
                     );
                     let _ = self.notify_tx.send(HubNotification::TableItemRemoved {
+                        source: self.local_device.id.clone(),
                         circle_id,
                         payload_id,
                     });
+                }
+            }
+            HubCommand::TableMetadata(data) => self.apply_table_metadata(None, data),
+            HubCommand::TrackTableTransfer { from, id, meter } => {
+                if let Some(peer) = self.peers.get(&from) {
+                    peer.table_drops.track(id, &meter);
+                } else {
+                    meter.failed.store(true, Ordering::Release);
+                }
+            }
+            HubCommand::StageTableItem { item, reply } => {
+                let from = &item.source;
+                if let Some(peer) = self.peers.get(from)
+                    && self.peer_shares_active_circle(from, &item.circle_id)
+                    && !item.is_expired(now_epoch_ms())
+                {
+                    if let Err(e) = peer.table_drops.begin(item.id, &item.kind, reply.clone()) {
+                        peer.table_drops.fail_meter(item.id);
+                        let _ = reply.send(Err(e));
+                    } else if let Err(e) = self.enqueue_control(
+                        from,
+                        ControlMessage::TableItemTake {
+                            circle_id: item.circle_id,
+                            payload_id: item.id,
+                        },
+                    ) {
+                        peer.table_drops.fail(item.id, e);
+                    }
+                } else {
+                    if let Some(peer) = self.peers.get(from) {
+                        peer.table_drops.fail_meter(item.id);
+                    }
+                    let _ = reply.send(Err("来源离线或文件已失效".into()));
                 }
             }
             HubCommand::TakeTableItem {
@@ -1977,13 +2353,15 @@ impl DeskHubRuntime {
                 payload_id,
                 from,
             } => {
-                let _ = self.enqueue_control(
+                if self.enqueue_control(
                     &from,
                     ControlMessage::TableItemTake {
                         circle_id,
                         payload_id,
                     },
-                );
+                ).is_err() && let Some(peer) = self.peers.get(&from) {
+                    peer.table_drops.fail_meter(payload_id);
+                }
             }
             HubCommand::SendCircleInvite { target, offer } => {
                 let _ = self.enqueue_control(
@@ -2411,8 +2789,22 @@ impl DeskHubRuntime {
                 match self.engine.update_device_display(&local_id, display) {
                     Ok(()) => {
                         self.local_device.display = display;
+                        self.capture.update_display_bounds(display);
+                        self.injector.update_display_bounds(display);
                         self.flight
                             .record_display_update(now_ms, local_id.as_str(), display);
+                        self.log_store.record(
+                            "info",
+                            "hub",
+                            format!(
+                                "local display updated: {}x{}px ({:.0}x{:.0}mm, scale={:.2})",
+                                display.pixel_width,
+                                display.pixel_height,
+                                display.physical_width_mm,
+                                display.physical_height_mm,
+                                display.scale_factor
+                            ),
+                        );
                         self.broadcast_control(&ControlMessage::DisplayMetricsUpdated(display));
                         let _ = self
                             .notify_tx
@@ -2460,6 +2852,71 @@ impl DeskHubRuntime {
             HubCommand::GetDiagnostics { reply } => {
                 let _ = reply.send(self.build_diagnostics_snapshot());
             }
+            HubCommand::SendSpaceSync { target, payload } => {
+                if self
+                    .peers
+                    .get(&target)
+                    .is_some_and(|peer| peer.supports_space_sync)
+                {
+                    let _ = self.enqueue_control(&target, ControlMessage::SpaceSync(payload));
+                }
+            }
+            HubCommand::GetLocalLogs { limit, reply } => {
+                let _ = reply.send(self.log_store.recent(limit));
+            }
+            HubCommand::GetRemoteDiagnostics {
+                target,
+                include_logs,
+                log_limit,
+                reply,
+            } => {
+                let Some(peer) = self.peers.get(&target) else {
+                    let _ = reply.send(Err(format!(
+                        "{}: peer `{target}` is not connected",
+                        DenialReason::DeviceOffline.as_code()
+                    )));
+                    return false;
+                };
+                if !peer.supports_diagnostics {
+                    if peer.connected_at.elapsed() < DIAG_NEGOTIATION_GRACE {
+                        let _ = reply.send(Err(format!(
+                            "{DIAG_NEGOTIATING_PREFIX} awaiting capability advertisement from `{target}`"
+                        )));
+                    } else {
+                        let _ = reply.send(Err(format!(
+                            "{}: peer `{target}` does not support remote diagnostics (upgrade Unbezel on that device)",
+                            DenialReason::PlatformUnsupported.as_code()
+                        )));
+                    }
+                    return false;
+                }
+                let conn_gen = peer.conn_gen;
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                let deadline = Instant::now() + PENDING_RPC_TTL;
+                self.pending_diagnostics.insert(
+                    request_id,
+                    PendingDiagRpc {
+                        peer_id: target.clone(),
+                        conn_gen,
+                        deadline,
+                        reply,
+                    },
+                );
+                if let Err(e) = self.enqueue_control(
+                    &target,
+                    ControlMessage::DiagnosticsRequest {
+                        request_id,
+                        include_logs,
+                        log_limit: log_limit.min(500),
+                    },
+                ) && let Some(entry) = self.pending_diagnostics.remove(&request_id)
+                {
+                    let _ = entry
+                        .reply
+                        .send(Err(format!("send diagnostics request failed: {e}")));
+                }
+            }
             HubCommand::Shutdown => return true,
         }
         false
@@ -2468,30 +2925,51 @@ impl DeskHubRuntime {
     fn handle_incoming_datagram(&mut self, peer_id: &DeviceId, frame: DatagramFrame) {
         match frame {
             DatagramFrame::PointerDelta { dx, dy, .. } => {
-                if !self.authorize_remote_input(peer_id, true) {
+                let now = Instant::now();
+                let Some((gap_ms, allows_motion)) = self.peers.get_mut(peer_id).map(|peer| {
+                    let gap = peer
+                        .last_pointer_rx_at
+                        .map(|prev| now.saturating_duration_since(prev).as_millis() as u64);
+                    peer.last_pointer_rx_at = Some(now);
+                    (gap, peer.entry_warp.allows_motion())
+                }) else {
+                    return;
+                };
+                self.flight.record_pointer_rx(1, gap_ms);
+                if !allows_motion || !self.authorize_remote_input(peer_id, true) {
                     return;
                 }
                 let _ = self.injector.move_delta(dx, dy);
             }
             DatagramFrame::PointerWarp { seq, x_px, y_px } => {
-                if !self.authorize_remote_input(peer_id, true) {
+                if !self.effective_peer_policy(peer_id).input_control {
                     return;
                 }
-                let accepted = {
+                let decision = {
                     let Some(peer) = self.peers.get_mut(peer_id) else {
                         return;
                     };
-                    accept_monotonic_seq(&mut peer.last_warp_seq, seq)
+                    peer.entry_warp.observe_entry(seq)
                 };
-                if !accepted {
-                    self.flight
-                        .record_stale_warp_dropped(self.now_ms(), peer_id.as_str(), seq);
-                    return;
+                match decision {
+                    WarpDecision::Accept => {
+                        if self.authorize_remote_input(peer_id, true) {
+                            let _ = self.injector.warp_absolute(x_px, y_px);
+                        }
+                    }
+                    WarpDecision::Duplicate => {}
+                    WarpDecision::Stale => {
+                        self.flight
+                            .record_stale_warp_dropped(self.now_ms(), peer_id.as_str(), seq);
+                    }
                 }
-                let _ = self.injector.warp_absolute(x_px, y_px);
             }
             DatagramFrame::Scroll { dx, dy, .. } => {
-                if !self.authorize_remote_input(peer_id, true) {
+                let allows_motion = self
+                    .peers
+                    .get(peer_id)
+                    .is_some_and(|peer| peer.entry_warp.allows_motion());
+                if !allows_motion || !self.authorize_remote_input(peer_id, true) {
                     return;
                 }
                 let _ = self.injector.scroll(dx, dy);
@@ -2511,7 +2989,12 @@ impl DeskHubRuntime {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn handle_incoming_control(&mut self, peer_id: &DeviceId, msg: ControlMessage) {
+    async fn handle_incoming_control(
+        &mut self,
+        peer_id: &DeviceId,
+        conn_gen: u64,
+        msg: ControlMessage,
+    ) {
         let now_ms = self.now_ms();
         match msg {
             ControlMessage::Heartbeat { sent_at_ms } => {
@@ -2533,14 +3016,37 @@ impl DeskHubRuntime {
             ControlMessage::FocusEnter {
                 entry_x_px,
                 entry_y_px,
+                generation,
                 ..
             } => {
-                if !self.authorize_remote_input(peer_id, true) {
+                if !self.effective_peer_policy(peer_id).input_control {
                     return;
                 }
-                let _ = self.injector.warp_absolute(entry_x_px, entry_y_px);
+                let decision = {
+                    let Some(peer) = self.peers.get_mut(peer_id) else {
+                        return;
+                    };
+                    peer.entry_warp.observe_entry(generation as u32)
+                };
+                if decision == WarpDecision::Accept && self.authorize_remote_input(peer_id, true) {
+                    let _ = self.injector.warp_absolute(entry_x_px, entry_y_px);
+                }
             }
-            ControlMessage::FocusLeave { .. } | ControlMessage::ReleaseAllInputs => {
+            ControlMessage::FocusLeave { generation, .. } => {
+                let should_release = self
+                    .peers
+                    .get_mut(peer_id)
+                    .is_none_or(|peer| peer.entry_warp.observe_leave(generation as u32));
+                if !should_release {
+                    return;
+                }
+                if self.controlling_peer.as_ref() == Some(peer_id) {
+                    self.release_control_lease();
+                } else if self.effective_peer_policy(peer_id).input_control {
+                    let _ = self.injector.release_all();
+                }
+            }
+            ControlMessage::ReleaseAllInputs => {
                 if self.controlling_peer.as_ref() == Some(peer_id) {
                     self.release_control_lease();
                 } else if self.effective_peer_policy(peer_id).input_control {
@@ -2761,7 +3267,46 @@ impl DeskHubRuntime {
             ControlMessage::ControlLeaseChanged(info) => {
                 let _ = self.notify_tx.send(HubNotification::ControlLeaseChanged(info));
             }
+            ControlMessage::MobileTable(request) => self.mobile_request(peer_id, *request),
+            ControlMessage::TableMetadata(data) => self.apply_table_metadata(Some(peer_id), *data),
             ControlMessage::TableSyncRequest { circle_id } => {
+                if circle_id == crate::MOBILE_PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.mobile = Some(mobile::Subscription::default());
+                    }
+                    return;
+                }
+                if circle_id == table_metadata::PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.table_metadata = true;
+                    }
+                    return;
+                }
+                if circle_id == DIAG_CAP_PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.supports_diagnostics = true;
+                    }
+                    return;
+                }
+                if circle_id == ENTRY_WARP_CAP_PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.supports_gen_entry_warp = true;
+                    }
+                    return;
+                }
+                if circle_id == SPACE_SYNC_CAP_PROBE {
+                    let newly_ready = self.peers.get_mut(peer_id).is_some_and(|peer| {
+                        let first = !peer.supports_space_sync;
+                        peer.supports_space_sync = true;
+                        first
+                    });
+                    if newly_ready {
+                        let _ = self.notify_tx.send(HubNotification::SpaceSyncReady {
+                            peer_id: peer_id.clone(),
+                        });
+                    }
+                    return;
+                }
                 if self.peer_shares_active_circle(peer_id, &circle_id) {
                     let now = now_epoch_ms();
                     let items: Vec<SharedTableItem> = self
@@ -2772,8 +3317,9 @@ impl DeskHubRuntime {
                         .collect();
                     let _ = self.enqueue_control(
                         peer_id,
-                        ControlMessage::TableSyncSnapshot { circle_id, items },
+                        ControlMessage::TableSyncSnapshot { circle_id: circle_id.clone(), items },
                     );
+                    self.send_table_metadata(peer_id, &circle_id);
                 }
             }
             ControlMessage::TableSyncSnapshot { circle_id, items } => {
@@ -2783,7 +3329,7 @@ impl DeskHubRuntime {
                         .retain(|(src, _), it| !(src == peer_id && it.circle_id == circle_id));
                     let mut accepted = Vec::new();
                     for item in items {
-                        if item.circle_id == circle_id && !item.is_expired(now) {
+                        if item.source == *peer_id && item.circle_id == circle_id && !item.is_expired(now) {
                             self.remote_table_items
                                 .insert((peer_id.clone(), item.id), item.clone());
                             accepted.push(item);
@@ -2792,6 +3338,7 @@ impl DeskHubRuntime {
                     let _ = self
                         .notify_tx
                         .send(HubNotification::TableSnapshotUpdated {
+                            source: peer_id.clone(),
                             circle_id,
                             items: accepted,
                         });
@@ -2799,7 +3346,7 @@ impl DeskHubRuntime {
             }
             ControlMessage::TableItemPublished(item) => {
                 let item = *item;
-                if self.peer_shares_active_circle(peer_id, &item.circle_id)
+                if item.source == *peer_id && self.peer_shares_active_circle(peer_id, &item.circle_id)
                     && !item.is_expired(now_epoch_ms())
                 {
                     self.remote_table_items
@@ -2815,6 +3362,7 @@ impl DeskHubRuntime {
                     self.remote_table_items
                         .remove(&(peer_id.clone(), payload_id));
                     let _ = self.notify_tx.send(HubNotification::TableItemRemoved {
+                        source: peer_id.clone(),
                         circle_id,
                         payload_id,
                     });
@@ -2855,6 +3403,50 @@ impl DeskHubRuntime {
                     from: peer_id.clone(),
                     reply,
                 });
+            }
+            ControlMessage::DiagnosticsRequest {
+                request_id,
+                include_logs,
+                log_limit,
+            } => {
+                // Any paired and connected peer may fetch strictly Unbezel-only diagnostics and
+                // internal logs by default (no user clipboard, typed text, files, or screen content).
+                // Redact absolute local home directory paths before sending over the wire.
+                let mut snap = self.build_diagnostics_snapshot();
+                if snap.log_file_path.is_some() {
+                    snap.log_file_path = Some("~/.unbezel/logs/unbezel.log".to_owned());
+                }
+                let logs = if include_logs {
+                    self.log_store.recent((log_limit as usize).min(500))
+                } else {
+                    Vec::new()
+                };
+                let resp = build_bounded_diagnostics_response(request_id, snap, &logs);
+                let _ = self.enqueue_control(
+                    peer_id,
+                    ControlMessage::DiagnosticsResponse(Box::new(resp)),
+                );
+            }
+            ControlMessage::DiagnosticsResponse(resp) => {
+                let matches_expected = self
+                    .pending_diagnostics
+                    .get(&resp.request_id)
+                    .is_some_and(|entry| entry.peer_id == *peer_id && entry.conn_gen == conn_gen);
+                if matches_expected
+                    && let Some(entry) = self.pending_diagnostics.remove(&resp.request_id)
+                {
+                    let _ = entry.reply.send(Ok(*resp));
+                }
+            }
+            ControlMessage::SpaceSync(payload) => {
+                if let Some(peer) = self.peers.get(peer_id) {
+                    let full_fingerprint_hex = peer.session.remote_fingerprint().full_hex();
+                    let _ = self.notify_tx.send(HubNotification::SpaceSyncReceived {
+                        from: peer_id.clone(),
+                        full_fingerprint_hex,
+                        payload,
+                    });
+                }
             }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
@@ -2915,6 +3507,7 @@ impl DeskHubRuntime {
                 self.shelf_count = self.shelf_count.saturating_sub(1);
                 let _ = self.edge_catcher.set_active_edge(None, self.shelf_count);
                 let _ = self.notify_tx.send(HubNotification::ShelfFileReceived {
+                    source: peer_id.clone(),
                     payload_id,
                     relative_path,
                     saved_path,
@@ -3070,8 +3663,19 @@ impl DeskHubRuntime {
                 current_rtt_ms: *rtt_ms,
             })
             .collect();
-        self.flight
-            .snapshot(self.local_device.id.as_str(), self.now_ms(), &inputs)
+        let mut snap = self.flight.snapshot(
+            self.local_device.id.as_str(),
+            self.now_ms(),
+            &inputs,
+        );
+        snap.capture = self.capture.capture_diagnostics();
+        snap.injector = self.injector.injector_diagnostics();
+        snap.windows_elevated = unbezel_platform::windows_elevated_input_status();
+        snap.log_file_path = self
+            .log_store
+            .file_path()
+            .map(|p| p.display().to_string());
+        snap
     }
 
     fn build_local_state_snapshot(&self) -> AgentStateSnapshot {
@@ -3184,6 +3788,7 @@ impl DeskHubRuntime {
     }
 
     fn handle_heartbeat_tick(&mut self) {
+        self.poll_mobile();
         let now_ms = self.now_ms();
         let now = Instant::now();
         self.broadcast_control(&ControlMessage::Heartbeat { sent_at_ms: now_ms });
@@ -3193,6 +3798,7 @@ impl DeskHubRuntime {
             let _ = self.enqueue_control(&active, ControlMessage::ModifierSync { mask });
         }
         for (peer_id, peer) in &self.peers {
+            peer.table_drops.sweep(now);
             self.flight
                 .observe_peer_rtt(peer_id.as_str(), peer.session.rtt().as_secs_f64() * 1000.0);
         }
@@ -3245,7 +3851,108 @@ impl DeskHubRuntime {
             self.sweep_expired_table_items();
         }
 
+        self.check_perf_and_uipi(now, now_ms);
+
         self.dispatch_engine(EngineInput::Tick { now_ms });
+    }
+
+    fn check_perf_and_uipi(&mut self, now: Instant, now_ms: u64) {
+        let uipi_count = self.injector.uipi_blocked_count();
+        if uipi_count > self.perf_state.uipi_blocked {
+            let delta = uipi_count - self.perf_state.uipi_blocked;
+            self.perf_state.uipi_blocked = uipi_count;
+            let elev = unbezel_platform::windows_elevated_input_status();
+            let detail = format!(
+                "SendInput blocked by Windows UIPI (+{delta}, total={uipi_count}, helper_connected={}, process_elevated={})",
+                elev.helper_connected, elev.process_elevated
+            );
+            self.flight.record_event(
+                now_ms,
+                FlightEventKind::UipiBlocked,
+                None,
+                detail.clone(),
+            );
+            self.log_store.record("warn", "platform", detail);
+            if !elev.helper_connected
+                && !elev.process_elevated
+                && self
+                    .perf_state
+                    .uipi_notify_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= UIPI_NOTIFY_THROTTLE)
+            {
+                self.perf_state.uipi_notify_at = Some(now);
+                let _ = self
+                    .notify_tx
+                    .send(HubNotification::UipiBlocked { count: uipi_count });
+            }
+        }
+
+        let elapsed = now.saturating_duration_since(self.perf_state.summary_at);
+        if elapsed < PERF_SUMMARY_INTERVAL {
+            return;
+        }
+        self.perf_state.summary_at = now;
+
+        let c = self.flight.counters();
+        let d_tx = c.pointer_tx_frames.saturating_sub(self.perf_state.pointer_tx);
+        let d_rx = c.pointer_rx_frames.saturating_sub(self.perf_state.pointer_rx);
+        let d_err = c
+            .datagrams_tx_errors
+            .saturating_sub(self.perf_state.datagram_tx_err);
+        let d_tx_coal = c
+            .coalesced_input_batches
+            .saturating_sub(self.perf_state.coalesced_tx_batches);
+        let d_rx_coal = c
+            .pointer_rx_coalesced_batches
+            .saturating_sub(self.perf_state.coalesced_rx_batches);
+
+        self.perf_state.pointer_tx = c.pointer_tx_frames;
+        self.perf_state.pointer_rx = c.pointer_rx_frames;
+        self.perf_state.datagram_tx_err = c.datagrams_tx_errors;
+        self.perf_state.coalesced_tx_batches = c.coalesced_input_batches;
+        self.perf_state.coalesced_rx_batches = c.pointer_rx_coalesced_batches;
+
+        if d_tx == 0 && d_rx == 0 && d_err == 0 {
+            return;
+        }
+
+        let secs = elapsed.as_secs_f64().max(0.001);
+        let tx_rate = d_tx as f64 / secs;
+        let rx_rate = d_rx as f64 / secs;
+        let life_max_gap_ms = c.pointer_rx_max_gap_ms;
+        let interval_gap_ms = self.flight.take_interval_pointer_rx_max_gap_ms();
+        let cap = self.capture.capture_diagnostics();
+        let inj = self.injector.injector_diagnostics();
+        let mut rtt_parts = Vec::with_capacity(self.peers.len());
+        for (id, peer) in &self.peers {
+            let rtt_ms = peer.session.rtt().as_secs_f64() * 1000.0;
+            rtt_parts.push(format!("{id}={rtt_ms:.1}ms@{}", peer.session.remote_addr()));
+        }
+        rtt_parts.sort();
+        let rtt_str = if rtt_parts.is_empty() {
+            "none".to_owned()
+        } else {
+            rtt_parts.join(",")
+        };
+        let summary = format!(
+            "perf {secs:.1}s: tx={d_tx} ({tx_rate:.0}/s err={d_err} coal={d_tx_coal}) rx={d_rx} ({rx_rate:.0}/s coal={d_rx_coal} gap_max={interval_gap_ms}ms life_gap_max={life_max_gap_ms}ms) rtt=[{rtt_str}] cap[p99={}us warps={} fallback={} timeouts={} anchor_skip={}] inj[p99={}us uipi={} hfail={} elev={}]",
+            cap.hook_latency.p99_ns / 1_000,
+            cap.anchor_recenter_warps,
+            cap.input_monitoring_fallback,
+            cap.tap_disabled_by_timeout,
+            cap.anchor_jumps_suppressed,
+            inj.inject_latency.p99_ns / 1_000,
+            inj.uipi_blocked_count,
+            inj.helper_failed_count,
+            inj.elevated_helper_connected,
+        );
+        self.flight.record_event(
+            now_ms,
+            FlightEventKind::PerfSummary,
+            None,
+            summary.clone(),
+        );
+        self.log_store.record("perf", "input", summary);
     }
 
     fn poll_and_publish_clipboard(&mut self, force: bool) {
@@ -3787,6 +4494,9 @@ impl DeskHubRuntime {
         if !policy.shared_table || policy.circle_ids.is_empty() {
             return;
         }
+        let _ = self.enqueue_control(peer_id, ControlMessage::TableSyncRequest {
+            circle_id: table_metadata::PROBE.to_owned(),
+        });
         let now = now_epoch_ms();
         for circle_id in &policy.circle_ids {
             if !self.config.circle_ids.iter().any(|c| c == circle_id) {
@@ -3822,7 +4532,7 @@ impl DeskHubRuntime {
         paths: Vec<PathBuf>,
         note: Option<String>,
         ttl_ms: Option<u64>,
-    ) -> Result<SharedTableItem, String> {
+    ) -> Result<(SharedTableItem, Vec<PathBuf>), String> {
         if circle_id.trim().is_empty() {
             return Err("未指定目标共享圈".to_owned());
         }
@@ -3857,6 +4567,7 @@ impl DeskHubRuntime {
         {
             self.local_table_items.remove(&oldest);
         }
+        let resolved_paths = staged.iter().map(|(_, path)| path.clone()).collect();
         self.local_table_items.insert(
             id,
             StagedTableEntry {
@@ -3872,7 +4583,7 @@ impl DeskHubRuntime {
         let _ = self
             .notify_tx
             .send(HubNotification::TableItemAdded(item.clone()));
-        Ok(item)
+        Ok((item, resolved_paths))
     }
 
     fn publish_table_text(
@@ -3986,6 +4697,7 @@ impl DeskHubRuntime {
     }
 
     fn sweep_expired_table_items(&mut self) {
+        self.prune_table_metadata();
         let now = now_epoch_ms();
         let expired_local: Vec<(String, PayloadId)> = self
             .local_table_items
@@ -4007,6 +4719,7 @@ impl DeskHubRuntime {
                 },
             );
             let _ = self.notify_tx.send(HubNotification::TableItemRemoved {
+                source: self.local_device.id.clone(),
                 circle_id,
                 payload_id,
             });
@@ -4021,8 +4734,9 @@ impl DeskHubRuntime {
             })
             .collect();
         for (src, circle_id, payload_id) in expired_remote {
-            self.remote_table_items.remove(&(src, payload_id));
+            self.remote_table_items.remove(&(src.clone(), payload_id));
             let _ = self.notify_tx.send(HubNotification::TableItemRemoved {
+                source: src,
                 circle_id,
                 payload_id,
             });
@@ -4050,10 +4764,26 @@ impl DeskHubRuntime {
                 let _ = self.capture.release_and_warp(warp_x_px, warp_y_px);
             }
             EngineEffect::SendDatagram { target, frame } => {
-                if let Some(peer) = self.peers.get(&target)
-                    && peer.session.send_datagram(&frame).is_ok()
-                {
-                    self.flight.inc_datagrams_tx();
+                if let Some(peer) = self.peers.get(&target) {
+                    // Only send companion Lane-1 PointerWarp to peers that advertised
+                    // generation-aware deduplication; legacy v3 receivers use FocusEnter alone.
+                    if matches!(frame, DatagramFrame::PointerWarp { .. })
+                        && !peer.supports_gen_entry_warp
+                    {
+                        return;
+                    }
+                    let is_pointer = matches!(
+                        frame,
+                        DatagramFrame::PointerDelta { .. } | DatagramFrame::PointerWarp { .. }
+                    );
+                    if peer.session.send_datagram(&frame).is_ok() {
+                        self.flight.inc_datagrams_tx();
+                        if is_pointer {
+                            self.flight.inc_pointer_tx();
+                        }
+                    } else {
+                        self.flight.inc_datagrams_tx_error();
+                    }
                 }
             }
             EngineEffect::SendControl { target, message } => {
@@ -4101,11 +4831,17 @@ impl DeskHubRuntime {
                     self.drag_confirmed_os_drag = false;
                     self.drawer_gesture = DrawerGesture::default();
                 }
+                let detail = format!("reason={:?} gen={}", state.reason, state.generation);
                 self.flight.record_event(
                     self.now_ms(),
                     FlightEventKind::FocusChanged,
                     Some(state.active_device.as_str()),
-                    format!("reason={:?} gen={}", state.reason, state.generation),
+                    detail.clone(),
+                );
+                self.log_store.record(
+                    "info",
+                    "focus",
+                    format!("active={} {detail}", state.active_device),
                 );
                 let _ = self.notify_tx.send(HubNotification::FocusChanged(state));
             }
@@ -4138,6 +4874,7 @@ impl DeskHubRuntime {
                     None,
                     msg.clone(),
                 );
+                self.log_store.record("warn", "hub", msg.clone());
                 let _ = self.notify_tx.send(HubNotification::Warning(msg));
             }
         }
@@ -4166,6 +4903,9 @@ impl DeskHubRuntime {
             let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
         for (_, entry) in self.pending_file_pulls.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
+        }
+        for (_, entry) in self.pending_diagnostics.drain() {
             let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
         for (_, entry) in self.peers.drain() {
@@ -4221,6 +4961,100 @@ fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Builds a [`RemoteDiagnosticsResponse`] strictly bounded to [`MAX_DIAG_RESPONSE_BYTES`] on the
+/// postcard control wire so oversized diagnostic/log payloads can never exceed the 1 MiB control
+/// frame cap or disconnect a healthy peer.
+fn build_bounded_diagnostics_response(
+    request_id: u64,
+    mut snap: DiagnosticsSnapshot,
+    logs: &[UnbezelLogEntry],
+) -> RemoteDiagnosticsResponse {
+    let fits = |resp: &RemoteDiagnosticsResponse| -> bool {
+        unbezel_proto::encode_frame(&ControlMessage::DiagnosticsResponse(Box::new(resp.clone())))
+            .is_ok_and(|bytes| bytes.len() <= MAX_DIAG_RESPONSE_BYTES)
+    };
+
+    let diag_json = serde_json::to_string(&snap).ok();
+    let candidate = RemoteDiagnosticsResponse {
+        request_id,
+        ok: true,
+        denial_reason: None,
+        error: None,
+        diagnostics_json: diag_json.clone(),
+        logs: logs.to_vec(),
+    };
+    if fits(&candidate) {
+        return candidate;
+    }
+
+    // Binary-search the largest newest-tail slice of `logs` that keeps the full frame <= budget.
+    if !logs.is_empty() {
+        let mut lo = 0usize;
+        let mut hi = logs.len();
+        let mut best_tail: Vec<UnbezelLogEntry> = Vec::new();
+        while lo <= hi {
+            let keep = lo + (hi - lo) / 2;
+            let start = logs.len() - keep;
+            let trial = RemoteDiagnosticsResponse {
+                request_id,
+                ok: true,
+                denial_reason: None,
+                error: None,
+                diagnostics_json: diag_json.clone(),
+                logs: logs[start..].to_vec(),
+            };
+            if fits(&trial) {
+                best_tail = trial.logs;
+                if keep == logs.len() {
+                    break;
+                }
+                lo = keep + 1;
+            } else if keep == 0 {
+                break;
+            } else {
+                hi = keep - 1;
+            }
+        }
+        let trimmed = RemoteDiagnosticsResponse {
+            request_id,
+            ok: true,
+            denial_reason: None,
+            error: None,
+            diagnostics_json: diag_json,
+            logs: best_tail,
+        };
+        if fits(&trimmed) {
+            return trimmed;
+        }
+    }
+
+    // Even with zero logs, trim oldest `recent_events` if the snapshot itself exceeded the budget.
+    while !snap.recent_events.is_empty() {
+        let drop_n = (snap.recent_events.len() / 2).max(1);
+        snap.recent_events.drain(..drop_n);
+        let trial = RemoteDiagnosticsResponse {
+            request_id,
+            ok: true,
+            denial_reason: None,
+            error: None,
+            diagnostics_json: serde_json::to_string(&snap).ok(),
+            logs: Vec::new(),
+        };
+        if fits(&trial) {
+            return trial;
+        }
+    }
+
+    RemoteDiagnosticsResponse {
+        request_id,
+        ok: true,
+        denial_reason: None,
+        error: Some("diagnostics payload exceeded wire budget and was truncated".to_owned()),
+        diagnostics_json: None,
+        logs: Vec::new(),
+    }
 }
 
 fn sanitize_table_component(raw: &str) -> String {
@@ -4302,6 +5136,7 @@ fn spawn_peer_readers(
     conn_gen: u64,
     session: PeerSession,
     inbox_dir: Arc<Mutex<PathBuf>>,
+    table_drops: TableDrops,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
 ) -> [JoinHandle<()>; 3] {
     let dg_session = session.clone();
@@ -4372,7 +5207,8 @@ fn spawn_peer_readers(
         }
     });
 
-    let bulk_task = spawn_peer_bulk_reader(peer_id, conn_gen, session, inbox_dir, wire_tx);
+    let bulk_task =
+        spawn_peer_bulk_reader(peer_id, conn_gen, session, inbox_dir, table_drops, wire_tx);
 
     [dg_task, ctrl_task, bulk_task]
 }
@@ -4382,6 +5218,7 @@ fn spawn_peer_bulk_reader(
     conn_gen: u64,
     session: PeerSession,
     inbox_dir: Arc<Mutex<PathBuf>>,
+    table_drops: TableDrops,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -4400,9 +5237,35 @@ fn spawn_peer_bulk_reader(
                         .map_or_else(|e| e.into_inner().clone(), |g| g.clone());
                     let tx = wire_tx.clone();
                     let pid = peer_id.clone();
+                    let drops = table_drops.clone();
                     in_flight.spawn(async move {
                         let _permit = permit;
-                        match stream.receive(&dir).await {
+                        let mut staged = None;
+                        let mut meter = None;
+                        let result = stream.receive_with_shelf_dir(&dir, |id, name| {
+                            meter = drops.meter(id);
+                            if let Some(meter) = &meter { meter.started.get_or_init(Instant::now); }
+                            staged = drops.route(id, name)?.map(|dir| (id, dir));
+                            Ok(unbezel_transport::bulk::ShelfDestination {
+                                directory: staged.as_ref().map(|(_, temp)| temp.path().to_owned()),
+                                received: meter.as_ref().map(|m| m.bytes.clone()),
+                            })
+                        }).await;
+                        if let Some(meter) = meter {
+                            if result.is_ok() {
+                                if let Some(start) = meter.started.get() {
+                                    meter.elapsed_micros.fetch_max(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                                }
+                                meter.completed.fetch_add(1, Ordering::Release);
+                            } else {
+                                meter.failed.store(true, Ordering::Release);
+                            }
+                        }
+                        if let Some((id, temp)) = staged {
+                            drops.finish(id, temp, &result);
+                            return;
+                        }
+                        match result {
                             Ok(payload) => {
                                 let _ = tx.send(PeerWireEvent::Bulk {
                                     peer_id: pid,
@@ -5269,6 +6132,703 @@ mod tests {
 
         node_a.close("done");
         node_b.close("done");
+        let _ = hub_a.shutdown().await;
+        let _ = hub_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_diagnostics_and_unbezel_logs_respect_peer_isolation() {
+        let dev_a = make_device("diag-mac", Platform::MacOs, 2560, 1440, 27.0);
+        let dev_b = make_device("diag-win", Platform::Windows, 2560, 1440, 27.0);
+
+        let node_a = bind_test_node(&dev_a);
+        let addr_a = node_a.local_addr().unwrap();
+        let node_b = bind_test_node(&dev_b);
+
+        let (sa, sb) = tokio::join!(node_a.accept(), node_b.connect(addr_a));
+        let (_mock_a, bundle_a) = MockPlatform::create();
+        let (services_a, rx_a) = split_platform_bundle(bundle_a).unwrap();
+        let mut cfg_a = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_a.poll_local_clipboard = false;
+        let hub_a = DeskHubRuntime::spawn(dev_a.clone(), services_a, rx_a, cfg_a).unwrap();
+
+        let (_mock_b, bundle_b) = MockPlatform::create();
+        let (services_b, rx_b) = split_platform_bundle(bundle_b).unwrap();
+        let store_b = Arc::new(UnbezelLogStore::in_memory_only());
+        store_b.record("perf", "input", "synthetic perf sample for diagnostics test");
+        let mut cfg_b = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_b.poll_local_clipboard = false;
+        cfg_b.log_store = Some(Arc::clone(&store_b));
+        let hub_b = DeskHubRuntime::spawn(dev_b.clone(), services_b, rx_b, cfg_b).unwrap();
+
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa.unwrap().unwrap(),
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_b
+            .send(HubCommand::AddPeer {
+                session: sb.unwrap(),
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .unwrap();
+        assert_eq!(hub_a.client().list_peers().await.unwrap().len(), 1);
+        assert_eq!(hub_b.client().list_peers().await.unwrap().len(), 1);
+        // Allow the v3 capability probe frame to settle before requesting diagnostics.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Personal peer is allowed to pull Unbezel-only diagnostics & logs without file_read/exec.
+        let resp = hub_a
+            .client()
+            .remote_diagnostics(dev_b.id.clone(), true, 50)
+            .await
+            .unwrap();
+        assert!(resp.ok, "personal peer diagnostics must succeed: {resp:?}");
+        let snap: DiagnosticsSnapshot =
+            serde_json::from_str(resp.diagnostics_json.as_deref().unwrap()).unwrap();
+        assert_eq!(snap.local_device_id, "diag-win");
+        assert!(
+            resp.logs
+                .iter()
+                .any(|e| e.message.contains("synthetic perf sample")),
+            "remote logs must include Unbezel-only entries"
+        );
+
+        // Connected CircleMember peers can also fetch strictly Unbezel-only diagnostics & logs by
+        // default without enabling cross-screen control or clipboard sync.
+        hub_b
+            .client()
+            .set_peer_policy(
+                dev_a.id.clone(),
+                PeerAccessPolicy::for_relation(unbezel_proto::PeerRelation::CircleMember),
+            )
+            .unwrap();
+        let _ = hub_b.client().local_state().await.unwrap();
+
+        let member_resp = hub_a
+            .client()
+            .remote_diagnostics(dev_b.id.clone(), true, 50)
+            .await
+            .unwrap();
+        assert!(
+            member_resp.ok,
+            "connected CircleMember peer should be able to fetch Unbezel-only diagnostics by default"
+        );
+        assert!(
+            member_resp
+                .logs
+                .iter()
+                .any(|e| e.message.contains("synthetic perf sample"))
+        );
+
+        node_a.close("done");
+        node_b.close("done");
+        let _ = hub_a.shutdown().await;
+        let _ = hub_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn remote_diagnostics_bounds_wire_size_ignores_spoofing_and_guards_legacy_v3() {
+        let dev_a = make_device("diag-ctrl", Platform::MacOs, 2560, 1440, 27.0);
+        let dev_b = make_device("diag-big", Platform::Windows, 2560, 1440, 27.0);
+        let dev_c = make_device("diag-spoof", Platform::Linux, 1920, 1080, 24.0);
+        let dev_d = make_device("diag-slow", Platform::Linux, 1920, 1080, 24.0);
+
+        let node_a = bind_test_node(&dev_a);
+        let addr_a = node_a.local_addr().unwrap();
+        let node_b = bind_test_node(&dev_b);
+        let node_c = bind_test_node(&dev_c);
+        let node_d = bind_test_node(&dev_d);
+
+        let (sa_b, sb) = tokio::join!(node_a.accept(), node_b.connect(addr_a));
+        let (sa_c, sc) = tokio::join!(node_a.accept(), node_c.connect(addr_a));
+        let (sa_d, sd) = tokio::join!(node_a.accept(), node_d.connect(addr_a));
+        let sa_b = sa_b.unwrap().unwrap();
+        let sb = sb.unwrap();
+        let sa_c = sa_c.unwrap().unwrap();
+        let sc_raw = sc.unwrap();
+        let sa_d = sa_d.unwrap().unwrap();
+        let sd_raw = sd.unwrap();
+
+        let (_mock_a, bundle_a) = MockPlatform::create();
+        let (services_a, rx_a) = split_platform_bundle(bundle_a).unwrap();
+        let mut cfg_a = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_a.poll_local_clipboard = false;
+        let hub_a = DeskHubRuntime::spawn(dev_a.clone(), services_a, rx_a, cfg_a).unwrap();
+
+        let (_mock_b, bundle_b) = MockPlatform::create();
+        let (services_b, rx_b) = split_platform_bundle(bundle_b).unwrap();
+        let store_b = Arc::new(UnbezelLogStore::in_memory_only());
+        // Fill 500 max-length Chinese log entries (> 1.5 MiB uncompressed UTF-8).
+        for i in 0..500 {
+            let msg = format!("第{i:03}条日志-{}", "汉".repeat(1000));
+            store_b.record("perf", "input", msg);
+        }
+        let mut cfg_b = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_b.poll_local_clipboard = false;
+        cfg_b.log_store = Some(Arc::clone(&store_b));
+        let hub_b = DeskHubRuntime::spawn(dev_b.clone(), services_b, rx_b, cfg_b).unwrap();
+
+        // Connect B (modern), C (legacy v3 / attacker), and D (raw diagnostics peer).
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa_b,
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_b
+            .send(HubCommand::AddPeer {
+                session: sb,
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa_c,
+                preferred_edge: Some(Edge::Bottom),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa_d,
+                preferred_edge: Some(Edge::Top),
+                origin_mm: None,
+            })
+            .unwrap();
+
+        // 1. Immediate query right after AddPeer (0ms sleep!) succeeds cleanly thanks to bounded
+        //    capability negotiation grace, and trims oversized logs to <= 256 KiB.
+        let big_resp = hub_a
+            .client()
+            .remote_diagnostics(dev_b.id.clone(), true, 500)
+            .await
+            .unwrap();
+        assert!(big_resp.ok);
+        let wire_len = unbezel_proto::encode_frame(&ControlMessage::DiagnosticsResponse(Box::new(
+            big_resp.clone(),
+        )))
+        .unwrap()
+        .len();
+        assert!(
+            wire_len <= MAX_DIAG_RESPONSE_BYTES,
+            "diagnostics frame must stay within 256 KiB budget, got {wire_len}"
+        );
+        let snap: DiagnosticsSnapshot =
+            serde_json::from_str(big_resp.diagnostics_json.as_deref().unwrap()).unwrap();
+        assert_eq!(snap.local_device_id, "diag-big");
+        assert!(
+            big_resp
+                .logs
+                .iter()
+                .any(|e| e.message.starts_with("第499条日志")),
+            "bounded trimming must retain the newest log entries"
+        );
+        assert!(
+            !big_resp
+                .logs
+                .iter()
+                .any(|e| e.message.starts_with("第000条日志")),
+            "bounded trimming must drop oldest entries to stay under 256 KiB"
+        );
+
+        // 2. Legacy v3 peer C (never sent DIAG_CAP_PROBE): returns platform_unsupported without
+        //    sending DiagnosticsRequest over the wire or disconnecting peer C.
+        let legacy_err = hub_a
+            .client()
+            .remote_diagnostics(dev_c.id.clone(), true, 50)
+            .await
+            .unwrap_err();
+        assert!(
+            legacy_err.contains("platform_unsupported"),
+            "expected platform_unsupported for legacy peer, got: {legacy_err}"
+        );
+        assert_eq!(hub_a.client().list_peers().await.unwrap().len(), 3);
+
+        // 3. Synchronized in-flight spoofing test: peer D advertises diagnostics capability, hub A
+        //    starts an in-flight request to D, D observes the exact `request_id` on the wire, then
+        //    attacker C sends a forged DiagnosticsResponse for that exact `request_id` WHILE the
+        //    request is pending. Hub A MUST ignore C's forgery and resolve only on D's real reply.
+        sd_raw
+            .send_control(&ControlMessage::TableSyncRequest {
+                circle_id: DIAG_CAP_PROBE.to_owned(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let client_a = hub_a.client();
+        let target_d = dev_d.id.clone();
+        let mut inflight = tokio::spawn(async move {
+            client_a.remote_diagnostics(target_d, false, 0).await
+        });
+        let req_id = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match sd_raw.recv_control().await.unwrap() {
+                    Some(ControlMessage::DiagnosticsRequest { request_id, .. }) => break request_id,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("peer D must receive DiagnosticsRequest");
+
+        // Attacker C injects forged response with exact in-flight `req_id`.
+        sc_raw
+            .send_control(&ControlMessage::DiagnosticsResponse(Box::new(
+                RemoteDiagnosticsResponse {
+                    request_id: req_id,
+                    ok: true,
+                    denial_reason: None,
+                    error: None,
+                    diagnostics_json: Some("{\"local_device_id\":\"SPOOFED\"}".to_owned()),
+                    logs: Vec::new(),
+                },
+            )))
+            .await
+            .unwrap();
+        // Confirm hub A did NOT accept C's spoofed reply.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut inflight)
+                .await
+                .is_err(),
+            "in-flight diagnostics RPC must ignore spoofed response from another peer"
+        );
+        // Now peer D sends the genuine response for `req_id`.
+        sd_raw
+            .send_control(&ControlMessage::DiagnosticsResponse(Box::new(
+                RemoteDiagnosticsResponse {
+                    request_id: req_id,
+                    ok: true,
+                    denial_reason: None,
+                    error: None,
+                    diagnostics_json: Some("{\"local_device_id\":\"REAL_D\"}".to_owned()),
+                    logs: Vec::new(),
+                },
+            )))
+            .await
+            .unwrap();
+        let real_resp = inflight.await.unwrap().unwrap();
+        assert_eq!(
+            real_resp.diagnostics_json.as_deref(),
+            Some("{\"local_device_id\":\"REAL_D\"}")
+        );
+        assert_eq!(hub_a.client().list_peers().await.unwrap().len(), 3);
+
+        node_a.close("done");
+        node_b.close("done");
+        node_c.close("done");
+        node_d.close("done");
+        let _ = hub_a.shutdown().await;
+        let _ = hub_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn entry_warp_dedup_prevents_snapback_and_post_leave_reacquire() {
+        let dev_a = make_device("warp-win", Platform::Windows, 1920, 1080, 24.0);
+        let dev_b = make_device("warp-mac", Platform::MacOs, 1440, 900, 14.0);
+        let dev_legacy = make_device("warp-legacy", Platform::MacOs, 1440, 900, 14.0);
+
+        let node_a = bind_test_node(&dev_a);
+        let addr_a = node_a.local_addr().unwrap();
+        let node_b = bind_test_node(&dev_b);
+        let node_legacy = bind_test_node(&dev_legacy);
+
+        let (sa, sb) = tokio::join!(node_a.accept(), node_b.connect(addr_a));
+        let (sa_leg, s_leg) = tokio::join!(node_a.accept(), node_legacy.connect(addr_a));
+        let sa = sa.unwrap().unwrap();
+        let sa_raw = sa.clone();
+        let sa_leg = sa_leg.unwrap().unwrap();
+        let s_leg_raw = s_leg.unwrap();
+
+        let (_mock_a, bundle_a) = MockPlatform::create();
+        let (services_a, rx_a) = split_platform_bundle(bundle_a).unwrap();
+        let mut cfg_a = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_a.poll_local_clipboard = false;
+        let hub_a = DeskHubRuntime::spawn(dev_a.clone(), services_a, rx_a, cfg_a).unwrap();
+
+        let (mock_b, bundle_b) = MockPlatform::create();
+        let (services_b, rx_b) = split_platform_bundle(bundle_b).unwrap();
+        let mut cfg_b = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_b.poll_local_clipboard = false;
+        cfg_b.device_mode = DeviceMode::Shared;
+        let hub_b = DeskHubRuntime::spawn(dev_b.clone(), services_b, rx_b, cfg_b).unwrap();
+
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa,
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_b
+            .send(HubCommand::AddPeer {
+                session: sb.unwrap(),
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa_leg,
+                preferred_edge: Some(Edge::Bottom),
+                origin_mm: None,
+            })
+            .unwrap();
+        assert_eq!(hub_b.client().list_peers().await.unwrap().len(), 1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 1. Warp-first (gen=1), then deltas +80px, then late FocusEnter(gen=1) -> NO snapback!
+        sa_raw
+            .send_datagram(&DatagramFrame::PointerWarp {
+                seq: 1,
+                x_px: 0.0,
+                y_px: 450.0,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        sa_raw
+            .send_datagram(&DatagramFrame::PointerDelta {
+                seq: 2,
+                dx: 80.0,
+                dy: 10.0,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sa_raw
+            .send_control(&ControlMessage::FocusEnter {
+                target: dev_b.id.clone(),
+                entry_x_px: 0.0,
+                entry_y_px: 450.0,
+                generation: 1,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (x1, y1) = mock_b.cursor_position();
+        assert!(
+            (x1 - 80.0).abs() < 1.0 && (y1 - 460.0).abs() < 1.0,
+            "late FocusEnter(gen=1) must not snap back, got ({x1}, {y1})"
+        );
+
+        // 2. FocusLeave(gen=1) -> rapid re-entry FocusEnter(gen=3) first -> deltas -> delayed
+        //    PointerWarp(seq=3) -> NO snapback!
+        sa_raw
+            .send_control(&ControlMessage::FocusLeave {
+                target: dev_b.id.clone(),
+                generation: 1,
+            })
+            .await
+            .unwrap();
+        sa_raw
+            .send_control(&ControlMessage::FocusEnter {
+                target: dev_b.id.clone(),
+                entry_x_px: 10.0,
+                entry_y_px: 200.0,
+                generation: 3,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        sa_raw
+            .send_datagram(&DatagramFrame::PointerDelta {
+                seq: 3,
+                dx: 50.0,
+                dy: 0.0,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        sa_raw
+            .send_datagram(&DatagramFrame::PointerWarp {
+                seq: 3,
+                x_px: 10.0,
+                y_px: 200.0,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (x2, y2) = mock_b.cursor_position();
+        assert!(
+            (x2 - 60.0).abs() < 1.0 && (y2 - 200.0).abs() < 1.0,
+            "delayed PointerWarp(seq=3) after FocusEnter(gen=3)+deltas must not snap back, got ({x2}, {y2})"
+        );
+
+        // 3. FocusLeave(gen=5) followed by delayed PointerWarp(seq=5), delayed PointerDelta, and
+        //    delayed Scroll -> cursor must NOT move and control lease must stay released!
+        sa_raw
+            .send_control(&ControlMessage::FocusLeave {
+                target: dev_b.id.clone(),
+                generation: 5,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        sa_raw
+            .send_datagram(&DatagramFrame::PointerWarp {
+                seq: 5,
+                x_px: 500.0,
+                y_px: 500.0,
+            })
+            .unwrap();
+        sa_raw
+            .send_datagram(&DatagramFrame::PointerDelta {
+                seq: 6,
+                dx: 45.0,
+                dy: -15.0,
+            })
+            .unwrap();
+        sa_raw
+            .send_datagram(&DatagramFrame::Scroll {
+                seq: 7,
+                dx: 0.0,
+                dy: 120.0,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (x3, y3) = mock_b.cursor_position();
+        assert!(
+            (x3 - 60.0).abs() < 1.0 && (y3 - 200.0).abs() < 1.0,
+            "delayed warp/motion after FocusLeave(gen=5) must be ignored, got ({x3}, {y3})"
+        );
+
+        // 4. Rapid re-entry where newer PointerWarp(seq=7) arrives BEFORE obsolete FocusLeave(gen=5):
+        //    stale FocusLeave(5) must NOT release gen-7's held key or active lease!
+        sa_raw
+            .send_datagram(&DatagramFrame::PointerWarp {
+                seq: 7,
+                x_px: 100.0,
+                y_px: 100.0,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        sa_raw
+            .send_control(&ControlMessage::Key {
+                code: unbezel_proto::KeyCode::KeyA,
+                state: unbezel_proto::KeyState::Down,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(mock_b.held_keys().contains(&unbezel_proto::KeyCode::KeyA));
+        // Obsolete leave for gen=5 arrives late on Lane-2:
+        sa_raw
+            .send_control(&ControlMessage::FocusLeave {
+                target: dev_b.id.clone(),
+                generation: 5,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            mock_b.held_keys().contains(&unbezel_proto::KeyCode::KeyA),
+            "obsolete FocusLeave(gen=5) must not release active gen=7 held keys"
+        );
+        // Subsequent motion & duplicate FocusEnter(7) keep working smoothly:
+        sa_raw
+            .send_datagram(&DatagramFrame::PointerDelta {
+                seq: 8,
+                dx: 25.0,
+                dy: 5.0,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        sa_raw
+            .send_control(&ControlMessage::FocusEnter {
+                target: dev_b.id.clone(),
+                entry_x_px: 100.0,
+                entry_y_px: 100.0,
+                generation: 7,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (x4, y4) = mock_b.cursor_position();
+        assert!(
+            (x4 - 125.0).abs() < 1.0 && (y4 - 105.0).abs() < 1.0,
+            "gen=7 motion & FocusEnter dedup must remain intact after obsolete FocusLeave(5), got ({x4}, {y4})"
+        );
+
+        // 5. Mixed-version legacy peer (never sent ENTRY_WARP_CAP_PROBE) receives FocusEnter ONLY
+        //    (no companion Lane-1 PointerWarp datagram).
+        hub_a
+            .send(HubCommand::FocusDevice {
+                target: dev_legacy.id.clone(),
+            })
+            .unwrap();
+        let got_focus_enter = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match s_leg_raw.recv_control().await.unwrap() {
+                    Some(ControlMessage::FocusEnter { .. }) => break true,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("legacy peer must receive FocusEnter");
+        assert!(got_focus_enter);
+        let legacy_got_warp = tokio::time::timeout(Duration::from_millis(80), async {
+            loop {
+                match s_leg_raw.recv_datagram().await {
+                    Ok(DatagramFrame::PointerWarp { .. }) => break true,
+                    Ok(_) => continue,
+                    Err(_) => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !legacy_got_warp,
+            "legacy v3 receiver must not receive companion Lane-1 PointerWarp"
+        );
+
+        let diag_b = hub_b.client().diagnostics().await.unwrap();
+        assert!(diag_b.counters.pointer_rx_frames >= 3);
+        assert_eq!(diag_b.counters.stale_warps_dropped, 0);
+
+        node_a.close("done");
+        node_b.close("done");
+        node_legacy.close("done");
+        let _ = hub_a.shutdown().await;
+        let _ = hub_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn space_sync_negotiates_capability_delivers_verified_fingerprint_and_skips_legacy_v3() {
+        use unbezel_proto::SpaceAttestation;
+
+        let dev_a = make_device("space-a", Platform::MacOs, 2560, 1440, 27.0);
+        let dev_b = make_device("space-b", Platform::Windows, 2560, 1440, 27.0);
+        let dev_legacy = make_device("space-legacy", Platform::Linux, 1920, 1080, 24.0);
+
+        let node_a = bind_test_node(&dev_a);
+        let addr_a = node_a.local_addr().unwrap();
+        let expected_a_full_fp = node_a.fingerprint().full_hex();
+        let node_b = bind_test_node(&dev_b);
+        let node_legacy = bind_test_node(&dev_legacy);
+
+        let (sa_b, sb) = tokio::join!(node_a.accept(), node_b.connect(addr_a));
+        let (sa_leg, s_leg) = tokio::join!(node_a.accept(), node_legacy.connect(addr_a));
+        let sa_b = sa_b.unwrap().unwrap();
+        let sb = sb.unwrap();
+        let sa_leg = sa_leg.unwrap().unwrap();
+        let s_leg_raw = s_leg.unwrap();
+
+        let (_mock_a, bundle_a) = MockPlatform::create();
+        let (services_a, rx_a) = split_platform_bundle(bundle_a).unwrap();
+        let mut cfg_a = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_a.poll_local_clipboard = false;
+        let mut hub_a = DeskHubRuntime::spawn(dev_a.clone(), services_a, rx_a, cfg_a).unwrap();
+
+        let (_mock_b, bundle_b) = MockPlatform::create();
+        let (services_b, rx_b) = split_platform_bundle(bundle_b).unwrap();
+        let mut cfg_b = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_b.poll_local_clipboard = false;
+        let mut hub_b = DeskHubRuntime::spawn(dev_b.clone(), services_b, rx_b, cfg_b).unwrap();
+
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa_b,
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_b
+            .send(HubCommand::AddPeer {
+                session: sb,
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa_leg,
+                preferred_edge: Some(Edge::Bottom),
+                origin_mm: None,
+            })
+            .unwrap();
+
+        // Wait for hub_a to observe SpaceSyncReady for modern peer B.
+        let ready = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(n) = hub_a.notifications.recv().await {
+                if matches!(n, HubNotification::SpaceSyncReady { ref peer_id } if *peer_id == dev_b.id)
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(ready, "hub_a must emit SpaceSyncReady for modern peer B");
+
+        let msg = SpaceSyncMessage {
+            attestation: SpaceAttestation {
+                space_fp: "SP-AAAA-1111".to_owned(),
+                space_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+                device_fp_hex: expected_a_full_fp.clone(),
+                owner_label: "小熊".to_owned(),
+                issued_at_ms: 1234,
+                signature_b64: "sig".to_owned(),
+            },
+            personal: None,
+        };
+        hub_a
+            .client()
+            .send_space_sync(dev_b.id.clone(), msg.clone())
+            .unwrap();
+        // Sending to legacy peer (which never sent SPACE_SYNC_CAP_PROBE) must be silently skipped.
+        hub_a
+            .client()
+            .send_space_sync(dev_legacy.id.clone(), msg.clone())
+            .unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(n) = hub_b.notifications.recv().await {
+                if let HubNotification::SpaceSyncReceived {
+                    from,
+                    full_fingerprint_hex,
+                    payload,
+                } = n
+                {
+                    return Some((from, full_fingerprint_hex, *payload));
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        .expect("hub_b must receive SpaceSyncMessage");
+        assert_eq!(received.0, dev_a.id);
+        assert_eq!(received.1, expected_a_full_fp);
+        assert_eq!(received.2, msg);
+
+        // Verify legacy v3 peer never received a SpaceSync frame on the wire.
+        let legacy_got_space_sync = tokio::time::timeout(Duration::from_millis(80), async {
+            loop {
+                match s_leg_raw.recv_control().await {
+                    Ok(Some(ControlMessage::SpaceSync(_))) => break true,
+                    Ok(Some(_)) => continue,
+                    _ => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !legacy_got_space_sync,
+            "legacy v3 peer must never receive ControlMessage::SpaceSync"
+        );
+
+        node_a.close("done");
+        node_b.close("done");
+        node_legacy.close("done");
         let _ = hub_a.shutdown().await;
         let _ = hub_b.shutdown().await;
     }

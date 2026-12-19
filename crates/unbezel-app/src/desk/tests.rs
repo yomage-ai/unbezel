@@ -1,0 +1,654 @@
+use super::*;
+use crate::{
+    UiEventSink, UiTarget,
+    state::{CircleInfo, PeerProfileInfo},
+    tokio_mpsc, unbezel_theme,
+};
+use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceRole, DisplaySpec, Platform};
+
+struct Desk {
+    app: UnbezelApp,
+    commands: tokio_mpsc::UnboundedReceiver<UiCommand>,
+    ctx: cpui::Context,
+    surface: cpui::Offscreen,
+}
+
+impl Desk {
+    fn new() -> Self {
+        let (sink, rx) = UiEventSink::new();
+        let (tx, mut commands) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink);
+        assert!(matches!(commands.try_recv(), Ok(UiCommand::Init)));
+        let device = |id, platform| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                id,
+                platform,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 15.6, 1.),
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let local = device("Mac", Platform::MacOs);
+        let remote = HubPeerSnapshot {
+            device: device("Studio", Platform::Windows),
+            fingerprint: "A123".into(),
+            origin_x_mm: local.display.physical_width_mm,
+            origin_y_mm: 0.,
+            rtt_ms: 2.4,
+            remote_addr: String::new(),
+            connected: true,
+        };
+        app.active_tab = NavTab::Desk;
+        app.apply_snapshot(AppSnapshot {
+            local_device: Some(local),
+            active_focus: "Mac".into(),
+            connected_peers: vec![remote],
+            ..Default::default()
+        });
+        app.snap.permissions.accessibility = true;
+        app.snap.permissions.screen_recording = true;
+        app.snap.permissions.platform_ready = true;
+        let mut theme = unbezel_theme();
+        theme.motion = 0.;
+        Self {
+            app,
+            commands,
+            ctx: cpui::Context::new(theme),
+            surface: cpui::Offscreen::new(920., 620., 1.).unwrap(),
+        }
+    }
+
+    fn assert_position(&mut self, x: f32, y: f32) {
+        let UiCommand::UpdateDevicePosition {
+            device_id,
+            origin_x_mm,
+            origin_y_mm,
+        } = self.commands.try_recv().unwrap()
+        else {
+            panic!("expected a layout update")
+        };
+        assert_eq!(device_id, "Studio");
+        assert!((origin_x_mm - x).abs() < 0.001);
+        assert!((origin_y_mm - y).abs() < 0.001);
+    }
+
+    fn render(&mut self) {
+        for _ in 0..3 {
+            self.ctx.frame(&mut self.surface, &mut self.app);
+        }
+    }
+
+    fn center(&self, label: &str) -> (f32, f32) {
+        let screen = self.surface.snapshot();
+        let b = self
+            .ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("missing {label}"));
+        assert!(
+            b.x0 >= 0.
+                && b.y0 >= 0.
+                && b.x1 <= f64::from(screen.width)
+                && b.y1 <= f64::from(screen.height),
+            "{label} clipped at {b:?}"
+        );
+        (b.x0.midpoint(b.x1) as f32, b.y0.midpoint(b.y1) as f32)
+    }
+
+    fn pointer(&mut self, pos: (f32, f32), down: bool) {
+        let input = &mut self.ctx.input;
+        input.pointer = Some(pos);
+        input.pressed = down && !input.down;
+        input.released = !down && input.down;
+        input.down = down;
+        self.ctx.frame(&mut self.surface, &mut self.app);
+    }
+
+    fn click(&mut self, pos: (f32, f32)) {
+        for down in [false, true, false, false] {
+            self.pointer(pos, down);
+        }
+    }
+}
+
+const CANVAS: &str = "屏幕排列，拖动调整位置，双击切换键鼠";
+
+#[test]
+fn selection_is_independent_of_focus_and_file_routing() {
+    let mut desk = Desk::new();
+    desk.render();
+    assert!(desk.app.selected_peer_id.is_none());
+    let (x, y) = desk.center(CANVAS);
+    let (_, row_y) = desk.center("发文件");
+    desk.click((x - 235., row_y - 10.));
+    assert_eq!(desk.app.selected_peer_id.as_deref(), Some("Studio"));
+    assert_eq!(desk.app.snap.active_focus, "Mac");
+    desk.click((x - 70., y));
+    assert_eq!(desk.app.selected_peer_id.as_deref(), Some("Mac"));
+    assert!(desk.commands.try_recv().is_err());
+    desk.click(desk.center("发文件"));
+    assert_eq!(desk.app.selected_peer_id.as_deref(), Some("Mac"));
+    assert_eq!(desk.app.active_tab, NavTab::Desk);
+    assert!(
+        matches!(desk.commands.try_recv(), Ok(UiCommand::PickAndSendFiles {recipient})
+        if recipient.id == "Studio" && recipient.fingerprint == "A123")
+    );
+}
+
+#[test]
+fn canvas_focus_and_emergency_return_are_explicit() {
+    let mut desk = Desk::new();
+    desk.render();
+    let (x, y) = desk.center(CANVAS);
+    desk.click((x + 70., y));
+    assert!(desk.commands.try_recv().is_err());
+    desk.click((x + 70., y));
+    assert!(
+        matches!(desk.commands.try_recv(), Ok(UiCommand::FocusDevice { device_id }) if device_id == "Studio")
+    );
+    desk.app.snap.active_focus = "Studio".into();
+    desk.render();
+    desk.click(desk.center("收回键鼠   Esc × 2"));
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::EmergencyEscape)
+    ));
+}
+
+#[test]
+fn detached_screen_can_return_to_a_fractional_edge() {
+    let mut desk = Desk::new();
+    let peer = &mut desk.app.snap.connected_peers[0];
+    let edge = peer.origin_x_mm;
+    peer.origin_x_mm += 76.;
+    desk.render();
+    desk.click(desk.center("贴到本机右侧"));
+    desk.assert_position(edge, 0.);
+}
+
+#[test]
+fn pairing_binds_grants_to_the_reviewed_request() {
+    let mut desk = Desk::new();
+    let snap = &mut desk.app.snap;
+    snap.pending_inbound.push(PendingInboundInfo {
+        device_id: "工作室电脑".repeat(12),
+        pending_id: "first".into(),
+        suggested_relation: PeerRelation::CircleMember,
+        suggested_circles: vec!["removed".into()],
+        ..Default::default()
+    });
+    snap.circles.push(CircleInfo {
+        circle_id: "friends".into(),
+        name: "朋友".into(),
+        ..Default::default()
+    });
+    desk.render();
+    desk.click(desk.center("查看请求"));
+    desk.render();
+    assert!(
+        desk.app
+            .inbound_review
+            .as_ref()
+            .unwrap()
+            .approve(&desk.app.snap)
+            .is_none()
+    );
+    desk.click(desk.center("互传文件 · 不共享键鼠和剪贴板"));
+    desk.render();
+    let (x, y) = desk.center("朋友");
+    desk.click((x + 32., y));
+    assert!(
+        desk.app
+            .inbound_review
+            .as_ref()
+            .unwrap()
+            .circles
+            .contains(&"friends".into())
+    );
+    desk.app.snap.pending_inbound[0].pending_id = "second".into();
+    desk.render();
+    assert!(desk.app.inbound_review.is_none());
+    assert!(desk.commands.try_recv().is_err());
+    desk.click(desk.center("查看请求"));
+    desk.render();
+    desk.click(desk.center("允许并记住"));
+    assert!(desk.commands.try_recv().is_err());
+    desk.click(desk.center("互传文件 · 不共享键鼠和剪贴板"));
+    desk.click(desk.center("允许并记住"));
+    let UiCommand::ApprovePendingInbound {
+        pending_id,
+        relation,
+        circle_ids,
+        remember,
+    } = desk.commands.try_recv().unwrap()
+    else {
+        panic!("expected pairing approval")
+    };
+    assert_eq!(pending_id, "second");
+    assert_eq!(relation, PeerRelation::CircleMember);
+    assert!(remember);
+    assert!(circle_ids.is_empty());
+}
+
+#[test]
+fn sharing_only_shortcut_uses_an_authorized_circle() {
+    let mut desk = Desk::new();
+    let mut snap = desk.app.snap.clone();
+    snap.circles = ["private", "shared"]
+        .map(|id| CircleInfo {
+            circle_id: id.into(),
+            name: id.into(),
+            ..Default::default()
+        })
+        .to_vec();
+    let mut profile = PeerProfileInfo {
+        relation: PeerRelation::CircleMember,
+        ..Default::default()
+    };
+    profile.policy.circle_ids = vec!["shared".into()];
+    snap.peer_profiles.insert("A123".into(), profile);
+    desk.app.selected_peer_id = Some("Studio".into());
+    desk.app.apply_snapshot(snap);
+    assert!(desk.app.selected_peer_id.is_none());
+    assert!(desk.app.snap.screen_peers().next().is_none());
+    desk.render();
+    desk.click(desk.center("打开茶几"));
+    assert_eq!(desk.app.table_circle_choice, "shared");
+    assert_eq!(desk.app.active_tab, NavTab::Table);
+}
+
+#[test]
+fn drag_only_starts_on_a_remote_screen_and_snaps_before_commit() {
+    let mut desk = Desk::new();
+    desk.render();
+    let (x, y) = desk.center(CANVAS);
+    let remote = (x + 70., y);
+    desk.pointer((x - 70., y), true);
+    desk.pointer(remote, true);
+    desk.pointer((x + 130., y), true);
+    desk.pointer((x + 130., y), false);
+    assert!(desk.commands.try_recv().is_err());
+
+    // An overlapping placement is only previewed. Releasing it must leave the layout intact.
+    desk.pointer(remote, true);
+    desk.pointer((x, y), true);
+    desk.pointer((x, y), false);
+    assert!(desk.commands.try_recv().is_err());
+
+    let width = desk.app.snap.connected_peers[0].origin_x_mm;
+    desk.pointer(remote, true);
+    desk.pointer((remote.0 + 35., y), true);
+    desk.pointer((remote.0 + 6., y + 2.), true);
+    assert!(desk.commands.try_recv().is_err());
+    desk.pointer((remote.0 + 6., y + 2.), false);
+    desk.assert_position(width, 0.);
+}
+
+#[test]
+fn canvas_menu_remains_open_when_pointer_moves_into_it() {
+    let mut desk = Desk::new();
+    desk.render();
+    let (x, y) = desk.center(CANVAS);
+    desk.pointer((x + 70., y), false);
+    desk.render();
+    let more = desk.center("更多操作");
+    assert!(more.1 < y);
+    desk.click(more);
+    desk.render();
+    desk.click(desk.center("移至本机左侧"));
+    assert!(
+        matches!(desk.commands.try_recv(), Ok(UiCommand::PlacePeerRelative { device_id, edge }) if device_id == "Studio" && edge == "left")
+    );
+}
+
+#[test]
+fn untrusted_nearby_device_waits_for_code_confirmation() {
+    let mut desk = Desk::new();
+    let snap = &mut desk.app.snap;
+    snap.connected_peers.clear();
+    snap.discovered_peers
+        .push(crate::state::DiscoveredPeerInfo {
+            id: "影像工作室".repeat(20),
+            owner_label: "管理员".repeat(20),
+            addr: "192.168.1.20:54467".into(),
+            fingerprint: "AABB-CCDD-EEFF-0011".into(),
+            platform: "Windows".into(),
+            protocol_version: snap.protocol_version,
+            ..Default::default()
+        });
+    desk.render();
+    desk.click(desk.center("连接"));
+    desk.render();
+    assert!(desk.commands.try_recv().is_err());
+    desk.click(desk.center("确认连接"));
+    assert!(
+        matches!(desk.commands.try_recv(), Ok(UiCommand::ConnectPeer { expected_fingerprint: Some(fp), .. }) if fp == "AABB-CCDD-EEFF-0011")
+    );
+}
+
+#[test]
+fn no_common_circle_opens_the_right_permissions_in_a_long_list() {
+    let mut desk = Desk::new();
+    let snap = &mut desk.app.snap;
+    snap.trusted_fingerprints
+        .insert("A123".into(), "Studio".into());
+    snap.peer_profiles.insert(
+        "A123".into(),
+        PeerProfileInfo {
+            relation: PeerRelation::CircleMember,
+            ..Default::default()
+        },
+    );
+    snap.circles = (0..12)
+        .map(|i| CircleInfo {
+            circle_id: i.to_string(),
+            name: format!("Shared {i}"),
+            ..Default::default()
+        })
+        .collect();
+    desk.render();
+    assert!(
+        !desk
+            .ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("打开茶几"))
+    );
+    desk.click(desk.center("查看权限"));
+    desk.render();
+    assert_eq!(desk.app.active_tab, NavTab::Security);
+    desk.center("断开");
+    assert!(desk.commands.try_recv().is_err());
+}
+
+#[test]
+fn file_drag_previews_and_uses_the_same_target_without_changing_selection() {
+    let mut desk = Desk::new();
+    desk.app.selected_peer_id = Some("Mac".into());
+    desk.render();
+    let (x, y) = desk.center(CANVAS);
+    desk.ctx.input.pointer = Some((x + 70., y));
+    desk.ctx.input.file_hover = true;
+    desk.render();
+    desk.center("接收文件");
+    desk.ctx.input.file_hover = false;
+    desk.ctx.input.dropped.push("example.txt".into());
+    desk.render();
+    let UiCommand::SendFiles { recipient, .. } = desk.commands.try_recv().unwrap() else {
+        panic!("expected a file transfer")
+    };
+    assert_eq!(recipient.id, "Studio");
+    assert_eq!(recipient.fingerprint, "A123");
+    assert_eq!(desk.app.selected_peer_id.as_deref(), Some("Mac"));
+}
+
+#[test]
+fn sidebar_update_is_silent_until_a_release_is_available_and_waits_for_confirmation() {
+    use cpui::accesskit::Role;
+    use unbezel_proto::UpdateStage;
+
+    let mut desk = Desk::new();
+    desk.app.snap.connected_peers.clear();
+    desk.app.snap.app_version = "1.0.0".into();
+    desk.app.snap.local_update.current_version = "1.0.0".into();
+    desk.app.snap.local_update.self_update_supported = true;
+    for stage in [
+        UpdateStage::Checking,
+        UpdateStage::UpToDate,
+        UpdateStage::Failed,
+    ] {
+        desk.app.snap.local_update.stage = stage;
+        desk.render();
+        desk.center("v1.0.0");
+        assert!(!desk.ctx.accessibility().nodes.iter().any(|(_, n)| {
+            n.role() == Role::Button
+                && n.label()
+                    .is_some_and(|s| s.contains("更新") || s.contains("检查中"))
+        }));
+    }
+
+    desk.app.snap.local_update.stage = UpdateStage::Available;
+    desk.app.snap.local_update.available_version = Some("1.1.0".into());
+    desk.app.snap.skipped_update_version = Some("1.1.0".into());
+    desk.render();
+    desk.center("v1.0.0");
+    assert!(desk.app.snap.sidebar_update().is_none());
+
+    desk.app.snap.local_update.available_version = Some("1.2.0".into());
+    desk.render();
+    let button = desk.center("更新至 v1.2.0");
+    assert!(button.0 < 210. && button.1 > 550.);
+    desk.click(button);
+    desk.render();
+    desk.center("立即更新并重启");
+    assert!(desk.commands.try_recv().is_err());
+}
+
+#[test]
+fn no_implicit_recipient_on_other_pages_or_empty_table() {
+    let mut desk = Desk::new();
+    for tab in [
+        NavTab::Table,
+        NavTab::Settings,
+        NavTab::Security,
+        NavTab::Share,
+        NavTab::Terminal,
+    ] {
+        desk.app.active_tab = tab;
+        desk.render();
+        desk.ctx.input.dropped.push("private.txt".into());
+        desk.render();
+        assert!(desk.commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn drop_on_phone_pins_its_identity_and_drop_on_blank_requires_choice() {
+    let mut desk = Desk::new();
+    let mut phone = desk.app.snap.connected_peers[0].clone();
+    phone.device.role = DeviceRole::Pocket;
+    phone.device.id = DeviceId::new("Phone");
+    phone.fingerprint = "B456".into();
+    desk.app.snap.connected_peers.push(phone);
+    desk.surface = cpui::Offscreen::new(920., 620., 1.).unwrap();
+    desk.render();
+    let pos = desk.center("Phone");
+    desk.ctx.input.pointer = Some(pos);
+    desk.ctx.input.file_hover = true;
+    desk.render();
+    desk.ctx.input.file_hover = false;
+    desk.ctx.input.dropped.push("photo.jpg".into());
+    desk.render();
+    assert!(
+        matches!(desk.commands.try_recv(),Ok(UiCommand::SendFiles {recipient,..})
+        if recipient.id=="Phone" && recipient.fingerprint=="B456")
+    );
+    desk.ctx.input.pointer = Some((400., 26.));
+    desk.ctx.input.dropped.push("photo.jpg".into());
+    desk.render();
+    assert!(desk.commands.try_recv().is_err());
+    desk.click(desk.center("取消"));
+    desk.render();
+    assert!(desk.commands.try_recv().is_err());
+    desk.ctx.input.dropped.push("picked.txt".into());
+    desk.render();
+    desk.click(desk.center("发送"));
+    assert!(
+        matches!(desk.commands.try_recv(), Ok(UiCommand::SendFiles {ref recipient,ref paths})
+        if recipient.id == "Studio" && paths == &["picked.txt"])
+    );
+}
+
+#[test]
+fn changing_recipient_during_drag_never_reroutes_files() {
+    let mut desk = Desk::new();
+    desk.render();
+    desk.ctx.input.pointer = Some(desk.center("发文件"));
+    desk.ctx.input.file_hover = true;
+    desk.render();
+    desk.app.snap.connected_peers[0].fingerprint = "B456".into();
+    desk.ctx.input.file_hover = false;
+    desk.ctx.input.dropped.push("private.txt".into());
+    desk.render();
+    assert!(desk.commands.try_recv().is_err());
+
+    desk.app.active_tab = NavTab::Table;
+    desk.app.snap.circles = ["family", "team"]
+        .map(|id| CircleInfo {
+            circle_id: id.into(),
+            name: id.into(),
+            ..Default::default()
+        })
+        .to_vec();
+    desk.app.select_table("family");
+    desk.ctx.input.file_hover = true;
+    desk.render();
+    let mut next = desk.app.snap.clone();
+    next.circles.remove(0);
+    desk.app.apply_snapshot(next);
+    desk.ctx.input.file_hover = false;
+    desk.ctx.input.dropped.push("family.txt".into());
+    desk.render();
+    while let Ok(cmd) = desk.commands.try_recv() {
+        assert!(matches!(cmd, UiCommand::SyncTable(_)), "unexpected {cmd:?}");
+    }
+    desk.ctx.input.dropped.push("team.txt".into());
+    desk.render();
+    assert!(
+        matches!(desk.commands.try_recv(),Ok(UiCommand::PublishTableFiles{circle_id,..}) if circle_id=="team")
+    );
+}
+
+#[test]
+fn table_invitation_does_not_grant_input_or_change_device_mode() {
+    let mut desk = Desk::new();
+    desk.app
+        .snap
+        .pending_circle_invites
+        .push(crate::state::PendingCircleInviteInfo {
+            pending_invite_id: "inv".into(),
+            circle_name: "工作资料".repeat(30),
+            inviter_device_id: "Studio".into(),
+            inviter_owner: "工作室".repeat(40),
+            inviter_fingerprint: "AA11-BB22-CC33".into(),
+            ..Default::default()
+        });
+    desk.render();
+    desk.center("核对配对码  AA11-BB22-CC33");
+    desk.click(desk.center("加入茶几"));
+    assert!(
+        matches!(desk.commands.try_recv(),Ok(UiCommand::RespondCircleInvite{
+        pending_invite_id,accept:true,as_shared_device:false
+    }) if pending_invite_id=="inv")
+    );
+}
+
+#[test]
+fn permission_changes_are_explicit_and_secondary_pages_have_a_way_back() {
+    let mut desk = Desk::new();
+    desk.render();
+    desk.click(desk.center("设备权限"));
+    desk.render();
+    assert_eq!(desk.app.active_tab, NavTab::Security);
+    desk.click(desk.center("本机远程访问"));
+    desk.render();
+    assert_eq!(desk.app.settings_tab, crate::SettingsTab::Access);
+    desk.click(desk.center("查看画面与截屏"));
+    assert!(desk.commands.try_recv().is_err());
+    desk.click(desk.center("保存授权"));
+    assert!(
+        matches!(desk.commands.try_recv(),Ok(UiCommand::SetPermissionPolicy{policy}) if policy.screenshot)
+    );
+    desk.click(desk.center("终端与 SSH 主机"));
+    desk.render();
+    assert_eq!(desk.app.active_tab, NavTab::Terminal);
+    desk.click(desk.center("设备"));
+    assert_eq!(desk.app.active_tab, NavTab::Desk);
+    desk.click(desk.center("传输记录"));
+    assert_eq!(desk.app.active_tab, NavTab::Share);
+}
+
+#[test]
+fn losing_the_selected_peer_stops_live_view_and_clears_outgoing_drafts() {
+    let mut desk = Desk::new();
+    let app = &mut desk.app;
+    app.viewer.select_target(UiTarget::Peer("Studio".into()));
+    app.viewer.refresh_rate = crate::LiveRefreshRate::Fps5;
+    app.viewer.type_input = "private".into();
+    app.open_device_access("Studio");
+    app.exec_target_choice = "Studio".into();
+    app.exec_cmd_input = "hostname".into();
+    app.clip_text_input = "private".into();
+    let mut next = app.snap.clone();
+    next.connected_peers[0].device.id = DeviceId::new("Other");
+    app.apply_snapshot(next);
+    app.handle_json_event(r#"{"type":"clipboard_read","data":{"target":{"kind":"peer","device_id":"Studio"},"text":"stale"}}"#);
+    assert!(app.viewer.target.is_none() && app.viewer.type_input.is_empty());
+    assert_eq!(app.viewer.refresh_rate, crate::LiveRefreshRate::Manual);
+    assert!(app.clip_target_choice.is_none() && app.clip_text_input.is_empty());
+    assert!(app.exec_target_choice.is_empty() && app.exec_cmd_input.is_empty());
+}
+
+#[test]
+fn table_actions_stay_with_the_current_table() {
+    let mut desk = Desk::new();
+    desk.app.active_tab = NavTab::Table;
+    desk.app.snap.circles.push(CircleInfo {
+        circle_id: "family".into(),
+        name: "我家".into(),
+        ..Default::default()
+    });
+    desk.app.select_table("family");
+    desk.render();
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::SyncTable(_))
+    ));
+    desk.click(desk.center("更多操作"));
+    desk.render();
+    desk.click(desk.center("添加备注"));
+    desk.render();
+    assert!(desk.app.show_table_note);
+    desk.app.table_note_input = "private".into();
+    desk.click(desk.center("放文件"));
+    assert!(
+        matches!(desk.commands.try_recv(),Ok(UiCommand::PickTableFiles { circle_id, note, pick_folder:false }) if circle_id=="family" && note.as_deref()==Some("private"))
+    );
+    desk.app.select_table("work");
+    assert!(desk.app.table_note().is_none() && !desk.app.show_table_note);
+}
+
+#[test]
+fn table_drop_during_leave_confirmation_does_not_publish() {
+    let mut desk = Desk::new();
+    desk.app.active_tab = NavTab::Table;
+    desk.app.snap.circles.push(CircleInfo {
+        circle_id: "home".into(),
+        name: "我家".into(),
+        ..Default::default()
+    });
+    desk.app.select_table("home");
+    desk.app.show_table_members = true;
+    desk.render();
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::SyncTable(_))
+    ));
+    desk.click(desk.center("退出"));
+    desk.render();
+    desk.ctx.input.dropped.push("private.txt".into());
+    desk.render();
+    assert!(desk.commands.try_recv().is_err());
+    desk.click(desk.center("取消"));
+    desk.render();
+    desk.ctx.input.dropped.push("public.txt".into());
+    desk.render();
+    assert!(
+        matches!(desk.commands.try_recv(), Ok(UiCommand::PublishTableFiles { ref paths, .. }) if paths == &["public.txt"])
+    );
+}

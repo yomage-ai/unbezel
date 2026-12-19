@@ -938,10 +938,22 @@ impl DeskEngine {
             effects.push(EngineEffect::SendControl {
                 target: next_target.clone(),
                 message: ControlMessage::FocusEnter {
-                    target: next_target,
+                    target: next_target.clone(),
                     entry_x_px,
                     entry_y_px,
                     generation: self.focus.generation,
+                },
+            });
+            // Send an immediate Lane-1 PointerWarp on the same datagram channel as subsequent
+            // PointerDelta frames, tagged with the exact same `focus.generation` as `FocusEnter`
+            // and `FocusLeave` so receivers can deduplicate and reject delayed post-leave warps
+            // deterministically without time-window heuristics.
+            effects.push(EngineEffect::SendDatagram {
+                target: next_target,
+                frame: DatagramFrame::PointerWarp {
+                    seq: self.focus.generation as u32,
+                    x_px: entry_x_px,
+                    y_px: entry_y_px,
                 },
             });
         } else if leaving_remote {

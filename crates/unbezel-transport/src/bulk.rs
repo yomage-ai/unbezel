@@ -132,6 +132,13 @@ enum IncomingBulkKind {
     Error(Option<TransportError>),
 }
 
+#[derive(Default, Debug)]
+pub struct ShelfDestination {
+    pub directory: Option<PathBuf>,
+    /// Logical bytes received across all streams, before the final integrity check.
+    pub received: Option<Arc<AtomicU64>>,
+}
+
 impl IncomingBulkStream {
     pub(crate) fn single_with_tag(tag: u8, recv: RecvStream) -> Self {
         Self {
@@ -170,22 +177,44 @@ impl IncomingBulkStream {
 
     /// Reads, verifies (BLAKE3), and materializes the typed bulk payload into `inbox_dir`.
     pub async fn receive(self, inbox_dir: &Path) -> Result<ReceivedBulkPayload, TransportError> {
+        self.receive_with_shelf_dir(inbox_dir, |_, _| Ok(ShelfDestination::default()))
+            .await
+    }
+
+    /// Choose a private destination for an accepted shelf transfer after decoding its header.
+    /// Other payloads, including direct writes, continue to use the configured inbox.
+    pub async fn receive_with_shelf_dir(
+        self,
+        inbox_dir: &Path,
+        shelf_dir: impl FnOnce(PayloadId, &str) -> Result<ShelfDestination, TransportError>,
+    ) -> Result<ReceivedBulkPayload, TransportError> {
         match self.inner {
-            IncomingBulkKind::Single {
-                tag: None,
-                mut recv,
-            } => read_typed_bulk(&mut recv, inbox_dir).await,
-            IncomingBulkKind::Single {
-                tag: Some(tag),
-                mut recv,
-            } => read_typed_bulk_with_tag(tag, &mut recv, inbox_dir).await,
+            IncomingBulkKind::Single { tag, mut recv } => {
+                let tag = if let Some(tag) = tag {
+                    tag
+                } else {
+                    let mut byte = [0];
+                    recv.read_exact(&mut byte).await?;
+                    byte[0]
+                };
+                read_typed_bulk_with_tag(tag, &mut recv, inbox_dir, shelf_dir).await
+            }
             IncomingBulkKind::Striped {
                 transfer_id,
                 first_meta,
                 stripe_rx,
                 coordinator,
-            } => receive_striped_bulk(transfer_id, first_meta, stripe_rx, coordinator, inbox_dir)
-                .await,
+            } => {
+                receive_striped_bulk(
+                    transfer_id,
+                    first_meta,
+                    stripe_rx,
+                    coordinator,
+                    inbox_dir,
+                    shelf_dir,
+                )
+                .await
+            }
             IncomingBulkKind::Error(err) => Err(err.unwrap_or(TransportError::Disconnected)),
         }
     }
@@ -1036,7 +1065,7 @@ pub async fn read_typed_bulk(
 ) -> Result<ReceivedBulkPayload, TransportError> {
     let mut tag = [0u8; 1];
     recv.read_exact(&mut tag).await?;
-    read_typed_bulk_with_tag(tag[0], recv, inbox_dir).await
+    read_typed_bulk_with_tag(tag[0], recv, inbox_dir, |_, _| Ok(ShelfDestination::default())).await
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1044,6 +1073,7 @@ async fn read_typed_bulk_with_tag(
     tag: u8,
     recv: &mut RecvStream,
     inbox_dir: &Path,
+    shelf_dir: impl FnOnce(PayloadId, &str) -> Result<ShelfDestination, TransportError>,
 ) -> Result<ReceivedBulkPayload, TransportError> {
     let started = Instant::now();
     let framed_v2 = match tag {
@@ -1094,10 +1124,15 @@ async fn read_typed_bulk_with_tag(
             payload_id,
             relative_path,
         } => {
-            let (final_path, tmp_path) =
-                prepare_shelf_paths(inbox_dir, payload_id, &relative_path).await?;
+            let dir = shelf_dir(payload_id, &relative_path)?;
+            let (final_path, tmp_path) = prepare_shelf_paths(
+                dir.directory.as_deref().unwrap_or(inbox_dir),
+                payload_id,
+                &relative_path,
+            )
+            .await?;
             let write_res =
-                stream_to_temp_file(recv, &tmp_path, header.total_bytes, framed_v2).await;
+                stream_to_temp_file(recv, &tmp_path, header.total_bytes, framed_v2, dir.received.as_deref()).await;
             let actual_hash = match write_res {
                 Ok(h) => h,
                 Err(e) => {
@@ -1154,7 +1189,7 @@ async fn read_typed_bulk_with_tag(
         } => {
             let staged_path = prepare_direct_staging_path(inbox_dir, request_id).await?;
             let write_res =
-                stream_to_temp_file(recv, &staged_path, header.total_bytes, framed_v2).await;
+                stream_to_temp_file(recv, &staged_path, header.total_bytes, framed_v2, None).await;
             let actual_hash = match write_res {
                 Ok(h) => h,
                 Err(e) => {
@@ -1297,6 +1332,7 @@ async fn receive_striped_bulk(
     mut stripe_rx: mpsc::UnboundedReceiver<AcceptedStripe>,
     coordinator: Arc<StripeCoordinator>,
     inbox_dir: &Path,
+    shelf_dir: impl FnOnce(PayloadId, &str) -> Result<ShelfDestination, TransportError>,
 ) -> Result<ReceivedBulkPayload, TransportError> {
     let started = Instant::now();
     let mut guard = StripeGuard {
@@ -1305,18 +1341,23 @@ async fn receive_striped_bulk(
         completed: false,
     };
 
-    let (final_shelf_path, tmp_path) = match &meta.kind {
+    let (final_shelf_path, tmp_path, received) = match &meta.kind {
         BulkPayloadKind::ShelfFile {
             payload_id,
             relative_path,
         } => {
-            let (final_path, part_path) =
-                prepare_shelf_paths(inbox_dir, *payload_id, relative_path).await?;
-            (Some(final_path), part_path)
+            let dir = shelf_dir(*payload_id, relative_path)?;
+            let (final_path, part_path) = prepare_shelf_paths(
+                dir.directory.as_deref().unwrap_or(inbox_dir),
+                *payload_id,
+                relative_path,
+            )
+            .await?;
+            (Some(final_path), part_path, dir.received)
         }
         BulkPayloadKind::DirectFile { request_id, .. } => {
             let staged = prepare_direct_staging_path(inbox_dir, *request_id).await?;
-            (None, staged)
+            (None, staged, None)
         }
         _ => {
             return Err(TransportError::Handshake(
@@ -1389,8 +1430,9 @@ async fn receive_striped_bulk(
 
                         let file_clone = Arc::clone(&shared_file);
                         let path_clone = tmp_path.clone();
+                        let received = received.clone();
                         tasks.spawn(async move {
-                            receive_one_stripe(accepted, file_clone, path_clone).await
+                            receive_one_stripe(accepted, file_clone, path_clone, received.as_deref()).await
                         });
                     }
                     Some(join_res) = tasks.join_next(), if !tasks.is_empty() => {
@@ -1524,6 +1566,7 @@ async fn receive_one_stripe(
     mut accepted: AcceptedStripe,
     shared_file: Arc<File>,
     tmp_path: PathBuf,
+    received: Option<&AtomicU64>,
 ) -> Result<CompletedStripe, TransportError> {
     let header = accepted.header;
     let recv = &mut accepted.recv;
@@ -1637,6 +1680,7 @@ async fn receive_one_stripe(
                 return Err(TransportError::ReadExact(e));
             }
             remaining -= uncompressed_len as u64;
+            if let Some(bytes) = received { bytes.fetch_add(uncompressed_len as u64, Ordering::Relaxed); }
             if chunk_tx
                 .send(StripeWireChunk::V2 {
                     flags,
@@ -1671,6 +1715,7 @@ async fn receive_one_stripe(
                 }
             };
             remaining -= chunk.bytes.len() as u64;
+            if let Some(bytes) = received { bytes.fetch_add(chunk.bytes.len() as u64, Ordering::Relaxed); }
             if chunk_tx.send(StripeWireChunk::Raw(chunk.bytes)).await.is_err() {
                 pipe_failed = true;
                 break;
@@ -1844,6 +1889,7 @@ async fn stream_to_temp_file(
     tmp_path: &Path,
     total_bytes: u64,
     framed_v2: bool,
+    received: Option<&AtomicU64>,
 ) -> Result<blake3::Hash, TransportError> {
     let RecvFileWorkers {
         write_tx,
@@ -1875,6 +1921,7 @@ async fn stream_to_temp_file(
                 return Err(TransportError::ReadExact(e));
             }
             remaining -= uncompressed_len as u64;
+            if let Some(bytes) = received { bytes.fetch_add(uncompressed_len as u64, Ordering::Relaxed); }
             if write_tx
                 .send(SingleFileWireChunk::V2 {
                     flags,
@@ -1911,6 +1958,7 @@ async fn stream_to_temp_file(
                 }
             };
             remaining -= chunk.bytes.len() as u64;
+            if let Some(bytes) = received { bytes.fetch_add(chunk.bytes.len() as u64, Ordering::Relaxed); }
             if let Some(ref htx) = hash_tx
                 && htx.send(chunk.bytes.clone()).await.is_err()
             {

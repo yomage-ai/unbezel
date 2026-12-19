@@ -47,6 +47,10 @@ char * _Nonnull unbezel_ios_connect(
 );
 
 /// Stops active listener or connection cleanly.
+char * _Nonnull unbezel_ios_connect_verified(
+    const char * _Nonnull target, const char * _Nonnull side, bool allow_agent,
+    const char * _Nonnull expected_id, const char * _Nonnull expected_fp, int64_t attempt_id);
+void unbezel_ios_check_connection(void);
 void unbezel_ios_stop(void);
 
 /// Updates local clipboard text cache and immediately publishes a lazy offer to the peer.
@@ -59,6 +63,7 @@ void unbezel_ios_request_remote_paste(void);
 char * _Nonnull unbezel_ios_send_file(const char * _Nonnull path);
 
 /// Takes (downloads & BLAKE3-verifies) a parked Spatial Shelf item by payload_id.
+void unbezel_ios_mobile_table(const char * _Nonnull request);
 void unbezel_ios_take_shelf_item(uint64_t payload_id);
 
 /// Updates whether remote peers/AI agents may inspect state or capture this app's window.

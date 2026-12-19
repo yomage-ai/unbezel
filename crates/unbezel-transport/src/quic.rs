@@ -27,7 +27,7 @@ use tokio::{
 };
 use unbezel_proto::{
     CapturedScreen, CircleInviteOffer, ControlMessage, DatagramFrame, DeviceInfo, PROTOCOL_VERSION,
-    PayloadId, encode_frame,
+    PayloadId, SpaceAttestation, SpaceSyncMessage, encode_frame,
 };
 
 use crate::{
@@ -59,6 +59,12 @@ const STREAM_TAG_CONTROL_INVITE: u8 = 0x13;
 
 /// Control stream tag for dual-connection handshake immediately carrying a `CircleInviteOffer`.
 const STREAM_TAG_CONTROL_DUAL_INVITE: u8 = 0x14;
+
+/// Control stream tag for single-connection handshake exchanging mutual `SpaceAttestation`s.
+const STREAM_TAG_CONTROL_ATTEST: u8 = 0x15;
+
+/// Control stream tag for dual-connection handshake exchanging mutual `SpaceAttestation`s.
+const STREAM_TAG_CONTROL_DUAL_ATTEST: u8 = 0x16;
 
 /// Initial 17-byte uni-stream header on `unbezel-bulk/1` carrying `[0x10, token[0..16]]`.
 const STREAM_TAG_BULK_BIND: u8 = 0x10;
@@ -344,6 +350,7 @@ struct QuicNodeInner {
     identity: NodeIdentity,
     trust: TrustStore,
     config: QuicConfig,
+    local_space_attestation: Arc<StdRwLock<Option<SpaceAttestation>>>,
     accepted_rx: Mutex<mpsc::UnboundedReceiver<PeerSession>>,
     active_err_tx: ActiveErrSlot,
     acceptor_task: JoinHandle<()>,
@@ -375,6 +382,12 @@ enum BulkConnectAttempt {
     },
     Full(Connecting),
     None,
+}
+
+enum InitialHandshakePayload<'a> {
+    None,
+    CircleInvite(&'a CircleInviteOffer),
+    SpaceAttest(&'a SpaceAttestation),
 }
 
 /// Bound QUIC node capable of both accepting and initiating dual-connection isolated peer sessions.
@@ -454,6 +467,8 @@ impl QuicNode {
 
         let (sessions_tx, sessions_rx) = mpsc::unbounded_channel();
         let active_err_tx: ActiveErrSlot = Arc::new(StdMutex::new(None));
+        let local_space_attestation: Arc<StdRwLock<Option<SpaceAttestation>>> =
+            Arc::new(StdRwLock::new(None));
 
         let acceptor_task = tokio::spawn(run_acceptor(
             endpoint.clone(),
@@ -463,6 +478,7 @@ impl QuicNode {
             trust.clone(),
             config.clone(),
             Arc::clone(&pairing),
+            Arc::clone(&local_space_attestation),
             sessions_tx,
             Arc::clone(&active_err_tx),
         ));
@@ -477,12 +493,21 @@ impl QuicNode {
                 identity,
                 trust,
                 config,
+                local_space_attestation,
                 accepted_rx: Mutex::new(sessions_rx),
                 active_err_tx,
                 acceptor_task,
                 stripe_acceptor_tasks,
             }),
         })
+    }
+
+    /// Updates the local device's signed [`SpaceAttestation`] returned to peers during
+    /// space-attested Shared Circle auto-connect handshakes.
+    pub fn set_local_space_attestation(&self, attestation: Option<SpaceAttestation>) {
+        if let Ok(mut guard) = self.inner.local_space_attestation.write() {
+            *guard = attestation;
+        }
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
@@ -535,8 +560,12 @@ impl QuicNode {
                     .await?
             }
             Err(primary_connecting) => {
-                self.connect_full_1rtt(primary_connecting, bulk_connecting, None)
-                    .await?
+                self.connect_full_1rtt(
+                    primary_connecting,
+                    bulk_connecting,
+                    InitialHandshakePayload::None,
+                )
+                .await?
             }
         };
 
@@ -562,7 +591,11 @@ impl QuicNode {
         let primary_connecting = self.inner.endpoint.connect(addr, server_name)?;
         let bulk_connecting = self.inner.bulk_endpoint.connect(addr, server_name).ok();
         let session = self
-            .connect_full_1rtt(primary_connecting, bulk_connecting, Some(&offer))
+            .connect_full_1rtt(
+                primary_connecting,
+                bulk_connecting,
+                InitialHandshakePayload::CircleInvite(&offer),
+            )
             .await?;
 
         if session.has_dedicated_bulk_connection() {
@@ -607,6 +640,128 @@ impl QuicNode {
                 let inv = offer.clone();
                 set.spawn(async move {
                     let session = node.connect_with_circle_invite(addr, inv).await?;
+                    if won_flag.swap(true, Ordering::AcqRel) {
+                        session.close("happy eyeballs superseded");
+                        return Err(TransportError::Disconnected);
+                    }
+                    Ok(session)
+                });
+            };
+
+        spawn_attempt(&mut in_flight, unique[0]);
+        let mut next_idx = 1usize;
+        let mut last_err: Option<TransportError> = None;
+        let stagger = tokio::time::sleep(HAPPY_EYEBALLS_STAGGER);
+        tokio::pin!(stagger);
+
+        while next_idx < unique.len() || !in_flight.is_empty() {
+            if next_idx < unique.len() {
+                tokio::select! {
+                    biased;
+                    Some(join_res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                        match join_res {
+                            Ok(Ok(winner)) => {
+                                drain_and_abort_losers(&mut in_flight);
+                                return Ok(winner);
+                            }
+                            Ok(Err(err)) => {
+                                last_err = Some(err);
+                                spawn_attempt(&mut in_flight, unique[next_idx]);
+                                next_idx += 1;
+                                stagger
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    () = &mut stagger => {
+                        spawn_attempt(&mut in_flight, unique[next_idx]);
+                        next_idx += 1;
+                        stagger
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER);
+                    }
+                }
+            } else if let Some(join_res) = in_flight.join_next().await {
+                match join_res {
+                    Ok(Ok(winner)) => {
+                        drain_and_abort_losers(&mut in_flight);
+                        return Ok(winner);
+                    }
+                    Ok(Err(err)) => {
+                        last_err = Some(err);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or(TransportError::Disconnected))
+    }
+
+    /// Initiates a 1-RTT mutual-TLS QUIC session exchanging cryptographic [`SpaceAttestation`]s
+    /// atomically during handshake so circle-authorized member devices can verify each other
+    /// before entering `DeskHubRuntime` (zero pairing prompt, zero public-Wi-Fi exposure).
+    pub async fn connect_with_space_attestation(
+        &self,
+        addr: SocketAddr,
+        attestation: SpaceAttestation,
+    ) -> Result<PeerSession, TransportError> {
+        let server_name = "unbezel.local";
+        let primary_connecting = self.inner.endpoint.connect(addr, server_name)?;
+        let bulk_connecting = self.inner.bulk_endpoint.connect(addr, server_name).ok();
+        let session = self
+            .connect_full_1rtt(
+                primary_connecting,
+                bulk_connecting,
+                InitialHandshakePayload::SpaceAttest(&attestation),
+            )
+            .await?;
+
+        if session.has_dedicated_bulk_connection() {
+            spawn_client_stripe_lane_connector(
+                session.clone(),
+                self.inner.stripe_endpoints.clone(),
+                self.inner.trust.clone(),
+                self.inner.config.control_stream_priority,
+            );
+        }
+        Ok(session)
+    }
+
+    /// Races multiple candidate peer addresses for a space-attested circle auto-connect handshake.
+    pub async fn connect_best_with_space_attestation(
+        &self,
+        addrs: &[SocketAddr],
+        attestation: SpaceAttestation,
+    ) -> Result<PeerSession, TransportError> {
+        let mut unique: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+        for &addr in addrs {
+            if !unique.contains(&addr) {
+                unique.push(addr);
+            }
+        }
+        if unique.is_empty() {
+            return Err(TransportError::Handshake(
+                "no candidate peer addresses provided".to_owned(),
+            ));
+        }
+        if unique.len() == 1 {
+            return self
+                .connect_with_space_attestation(unique[0], attestation)
+                .await;
+        }
+
+        let won = Arc::new(AtomicBool::new(false));
+        let mut in_flight: JoinSet<Result<PeerSession, TransportError>> = JoinSet::new();
+        let spawn_attempt =
+            |set: &mut JoinSet<Result<PeerSession, TransportError>>, addr: SocketAddr| {
+                let node = self.clone();
+                let won_flag = Arc::clone(&won);
+                let att = attestation.clone();
+                set.spawn(async move {
+                    let session = node.connect_with_space_attestation(addr, att).await?;
                     if won_flag.swap(true, Ordering::AcqRel) {
                         session.close("happy eyeballs superseded");
                         return Err(TransportError::Disconnected);
@@ -905,6 +1060,7 @@ impl QuicNode {
             true,
             used_zero_rtt,
             None,
+            None,
         ))
     }
 
@@ -913,7 +1069,7 @@ impl QuicNode {
         &self,
         primary_connecting: Connecting,
         bulk_connecting: Option<Connecting>,
-        initial_invite: Option<&CircleInviteOffer>,
+        initial_payload: InitialHandshakePayload<'_>,
     ) -> Result<PeerSession, TransportError> {
         let (connection, mut bulk_conn) = match bulk_connecting {
             Some(mut bulk_fut) => {
@@ -984,33 +1140,66 @@ impl QuicNode {
 
         if let Some(token) = pair_token {
             let mut prefix = [0u8; 17];
-            prefix[0] = if initial_invite.is_some() {
-                STREAM_TAG_CONTROL_DUAL_INVITE
-            } else {
-                STREAM_TAG_CONTROL_DUAL
+            prefix[0] = match initial_payload {
+                InitialHandshakePayload::None => STREAM_TAG_CONTROL_DUAL,
+                InitialHandshakePayload::CircleInvite(_) => STREAM_TAG_CONTROL_DUAL_INVITE,
+                InitialHandshakePayload::SpaceAttest(_) => STREAM_TAG_CONTROL_DUAL_ATTEST,
             };
             prefix[1..17].copy_from_slice(&token);
             write_prefixed_control_frame(&mut ctrl_tx, &prefix, &hello).await?;
         } else {
-            let tag = if initial_invite.is_some() {
-                STREAM_TAG_CONTROL_INVITE
-            } else {
-                STREAM_TAG_CONTROL
+            let tag = match initial_payload {
+                InitialHandshakePayload::None => STREAM_TAG_CONTROL,
+                InitialHandshakePayload::CircleInvite(_) => STREAM_TAG_CONTROL_INVITE,
+                InitialHandshakePayload::SpaceAttest(_) => STREAM_TAG_CONTROL_ATTEST,
             };
             write_prefixed_control_frame(&mut ctrl_tx, &[tag], &hello).await?;
         }
-        if let Some(offer) = initial_invite {
-            write_control_frame(
-                &mut ctrl_tx,
-                &ControlMessage::CircleInviteOffer(Box::new(offer.clone())),
-            )
-            .await?;
+        match initial_payload {
+            InitialHandshakePayload::None => {}
+            InitialHandshakePayload::CircleInvite(offer) => {
+                write_control_frame(
+                    &mut ctrl_tx,
+                    &ControlMessage::CircleInviteOffer(Box::new(offer.clone())),
+                )
+                .await?;
+            }
+            InitialHandshakePayload::SpaceAttest(att) => {
+                write_control_frame(
+                    &mut ctrl_tx,
+                    &ControlMessage::SpaceSync(Box::new(SpaceSyncMessage {
+                        attestation: att.clone(),
+                        personal: None,
+                    })),
+                )
+                .await?;
+            }
         }
 
         let peer_hello = read_control_frame(&mut ctrl_rx)
             .await?
             .ok_or_else(|| TransportError::Handshake("server closed before Hello".to_owned()))?;
         let remote_device = validate_hello(peer_hello)?;
+
+        let server_attestation = if matches!(initial_payload, InitialHandshakePayload::SpaceAttest(_))
+        {
+            match timeout(BULK_BIND_READ_TIMEOUT, read_control_frame(&mut ctrl_rx)).await {
+                Ok(Ok(Some(ControlMessage::SpaceSync(sync)))) => Some(sync.attestation),
+                Ok(Ok(_)) => {
+                    return Err(TransportError::Handshake(
+                        "expected SpaceSync attestation after attested Hello".to_owned(),
+                    ));
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(TransportError::Handshake(
+                        "timed out reading server SpaceAttestation".to_owned(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
 
         Ok(PeerSession::new(
             connection,
@@ -1023,6 +1212,7 @@ impl QuicNode {
             true,
             false,
             None,
+            server_attestation,
         ))
     }
 
@@ -1130,6 +1320,7 @@ async fn run_acceptor(
     trust: TrustStore,
     config: QuicConfig,
     pairing: Arc<BulkPairingTable>,
+    local_space_attestation: Arc<StdRwLock<Option<SpaceAttestation>>>,
     sessions_tx: mpsc::UnboundedSender<PeerSession>,
     active_err_tx: ActiveErrSlot,
 ) {
@@ -1138,6 +1329,7 @@ async fn run_acceptor(
         let trust = trust.clone();
         let config = config.clone();
         let pairing = Arc::clone(&pairing);
+        let local_space_attestation = Arc::clone(&local_space_attestation);
         let sessions_tx = sessions_tx.clone();
         let active_err_tx = Arc::clone(&active_err_tx);
 
@@ -1181,6 +1373,7 @@ async fn run_acceptor(
                 &trust,
                 &config,
                 &pairing,
+                &local_space_attestation,
             )
             .await
             {
@@ -1239,7 +1432,7 @@ async fn handle_incoming_bulk(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn handle_incoming_primary(
     connection: Connection,
     primary_port: u16,
@@ -1248,6 +1441,7 @@ async fn handle_incoming_primary(
     trust: &TrustStore,
     config: &QuicConfig,
     pairing: &Arc<BulkPairingTable>,
+    local_space_attestation: &Arc<StdRwLock<Option<SpaceAttestation>>>,
 ) -> Result<PeerSession, TransportError> {
     let remote_fp = extract_peer_fingerprint(&connection)?;
     if !trust.verify_or_record(remote_fp) {
@@ -1261,18 +1455,24 @@ async fn handle_incoming_primary(
     let mut tag = [0u8; 1];
     ctrl_rx.read_exact(&mut tag).await?;
 
-    let (pair_token, has_initial_invite) = match tag[0] {
-        STREAM_TAG_CONTROL => (None, false),
-        STREAM_TAG_CONTROL_INVITE => (None, true),
+    let (pair_token, has_initial_invite, has_initial_attest) = match tag[0] {
+        STREAM_TAG_CONTROL => (None, false, false),
+        STREAM_TAG_CONTROL_INVITE => (None, true, false),
+        STREAM_TAG_CONTROL_ATTEST => (None, false, true),
         STREAM_TAG_CONTROL_DUAL => {
             let mut token = [0u8; 16];
             ctrl_rx.read_exact(&mut token).await?;
-            (Some(token), false)
+            (Some(token), false, false)
         }
         STREAM_TAG_CONTROL_DUAL_INVITE => {
             let mut token = [0u8; 16];
             ctrl_rx.read_exact(&mut token).await?;
-            (Some(token), true)
+            (Some(token), true, false)
+        }
+        STREAM_TAG_CONTROL_DUAL_ATTEST => {
+            let mut token = [0u8; 16];
+            ctrl_rx.read_exact(&mut token).await?;
+            (Some(token), false, true)
         }
         other => {
             return Err(TransportError::Handshake(format!(
@@ -1323,6 +1523,25 @@ async fn handle_incoming_primary(
         None
     };
 
+    let initial_attest = if has_initial_attest {
+        match timeout(BULK_BIND_READ_TIMEOUT, read_control_frame(&mut ctrl_rx)).await {
+            Ok(Ok(Some(ControlMessage::SpaceSync(sync)))) => Some(sync.attestation),
+            Ok(Ok(_)) => {
+                return Err(TransportError::Handshake(
+                    "expected SpaceSync attestation after attested Hello".to_owned(),
+                ));
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(TransportError::Handshake(
+                    "timed out reading client SpaceAttestation".to_owned(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     // Wait for companion bulk pairing BEFORE replying `Hello`, so both ends have their bulk
     // connection ready immediately when `connect()` and `accept()` return.
     let bulk_conn = if let Some(token) = pair_token {
@@ -1342,6 +1561,26 @@ async fn handle_incoming_primary(
     )
     .await?;
 
+    if has_initial_attest {
+        let server_att = local_space_attestation
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| {
+                TransportError::Handshake(
+                    "server has no local space attestation configured".to_owned(),
+                )
+            })?;
+        write_control_frame(
+            &mut ctrl_tx,
+            &ControlMessage::SpaceSync(Box::new(SpaceSyncMessage {
+                attestation: server_att,
+                personal: None,
+            })),
+        )
+        .await?;
+    }
+
     let session = PeerSession::new(
         connection,
         bulk_conn,
@@ -1353,6 +1592,7 @@ async fn handle_incoming_primary(
         false,
         false,
         initial_invite,
+        initial_attest,
     );
 
     if session.has_dedicated_bulk_connection() {
@@ -1639,6 +1879,7 @@ pub struct PeerSession {
     stripe_coordinator: Arc<StripeCoordinator>,
     pending_bulk_handles: Arc<Mutex<VecDeque<IncomingBulkStream>>>,
     initial_circle_invite: Arc<StdMutex<Option<CircleInviteOffer>>>,
+    initial_space_attestation: Arc<StdMutex<Option<SpaceAttestation>>>,
 }
 
 impl PeerSession {
@@ -1654,6 +1895,7 @@ impl PeerSession {
         is_outbound: bool,
         used_zero_rtt: bool,
         initial_circle_invite: Option<CircleInviteOffer>,
+        initial_space_attestation: Option<SpaceAttestation>,
     ) -> Self {
         let mut lanes = Vec::with_capacity(1 + EXTRA_STRIPE_LANES);
         let has_bulk = bulk_connection.is_some();
@@ -1676,12 +1918,22 @@ impl PeerSession {
             stripe_coordinator: Arc::new(StripeCoordinator::default()),
             pending_bulk_handles: Arc::new(Mutex::new(VecDeque::new())),
             initial_circle_invite: Arc::new(StdMutex::new(initial_circle_invite)),
+            initial_space_attestation: Arc::new(StdMutex::new(initial_space_attestation)),
         }
     }
 
     /// Takes the initial [`CircleInviteOffer`] delivered atomically in the handshake, if any.
     pub fn take_initial_circle_invite(&self) -> Option<CircleInviteOffer> {
         self.initial_circle_invite
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
+    /// Takes the remote peer's [`SpaceAttestation`] exchanged atomically during a space-attested
+    /// circle handshake, if any.
+    pub fn take_initial_space_attestation(&self) -> Option<SpaceAttestation> {
+        self.initial_space_attestation
             .lock()
             .ok()
             .and_then(|mut guard| guard.take())
@@ -2534,6 +2786,71 @@ mod tests {
             .expect("recv ok")
             .expect("reply message");
         assert_eq!(got, ControlMessage::CircleInviteReply(reply));
+
+        client_sess.close("done");
+        server_sess.close("done");
+        client.close("done");
+        server.close("done");
+    }
+
+    #[tokio::test]
+    async fn mutual_space_attestation_handshake_verifies_both_sides_atomically() {
+        use crate::{
+            identity::TrustMode,
+            space::{SpaceIdentity, verify_space_attestation},
+        };
+        use unbezel_proto::DeviceMode;
+
+        let server_id = NodeIdentity::generate("xiaoding").expect("server id");
+        let client_id = NodeIdentity::generate("family-win").expect("client id");
+        let space_a = SpaceIdentity::generate("小熊", DeviceMode::Personal).expect("space a");
+        let space_b = SpaceIdentity::generate("家人", DeviceMode::Personal).expect("space b");
+        let att_a = space_a
+            .sign_device_attestation(&server_id.fingerprint().full_hex())
+            .expect("sign server att");
+        let att_b = space_b
+            .sign_device_attestation(&client_id.fingerprint().full_hex())
+            .expect("sign client att");
+
+        let server = QuicNode::bind(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            sample_dev("xiaoding"),
+            server_id,
+            TrustStore::new(TrustMode::AllowPairingTofu),
+            QuicConfig::default(),
+        )
+        .expect("bind server");
+        server.set_local_space_attestation(Some(att_a.clone()));
+        let server_addr = server.local_addr().expect("server addr");
+
+        let client = QuicNode::bind(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            sample_dev("family-win"),
+            client_id,
+            TrustStore::new(TrustMode::AllowPairingTofu),
+            QuicConfig::default(),
+        )
+        .expect("bind client");
+
+        let (accepted_res, connected_res) = tokio::join!(
+            server.accept(),
+            client.connect_with_space_attestation(server_addr, att_b.clone())
+        );
+        let server_sess = accepted_res.expect("accept ok").expect("accepted session");
+        let client_sess = connected_res.expect("client connected");
+
+        let got_client_att = server_sess
+            .take_initial_space_attestation()
+            .expect("server got client attestation");
+        let got_server_att = client_sess
+            .take_initial_space_attestation()
+            .expect("client got server attestation");
+        assert_eq!(got_client_att, att_b);
+        assert_eq!(got_server_att, att_a);
+        verify_space_attestation(&got_client_att, &server_sess.remote_fingerprint().full_hex())
+            .expect("verify client attestation against TLS cert");
+        verify_space_attestation(&got_server_att, &client_sess.remote_fingerprint().full_hex())
+            .expect("verify server attestation against TLS cert");
 
         client_sess.close("done");
         server_sess.close("done");

@@ -8,7 +8,10 @@ use unbezel_proto::{
     ScreenCaptureRequest,
 };
 
-use crate::{error::PlatformError, latency::HookLatencySnapshot};
+use crate::{
+    error::PlatformError,
+    latency::{CaptureDiagnostics, HookLatencySnapshot, InjectorDiagnostics},
+};
 
 /// Events emitted from the OS hook/clipboard/edge-catcher shell into the runtime.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +70,18 @@ pub trait InputCapture: Send + Sync + std::fmt::Debug {
     fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError>;
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError>;
     fn hook_latency_snapshot(&self) -> HookLatencySnapshot;
+
+    /// Returns detailed capture telemetry (backend, hook latency, tap timeouts, recenter warps).
+    fn capture_diagnostics(&self) -> CaptureDiagnostics {
+        CaptureDiagnostics {
+            backend: "unknown".to_owned(),
+            hook_latency: self.hook_latency_snapshot(),
+            ..CaptureDiagnostics::default()
+        }
+    }
+
+    /// Updates cached display bounds / anchor coordinates after live display resolution changes.
+    fn update_display_bounds(&self, _display: unbezel_proto::DisplaySpec) {}
 }
 
 /// Synthetic input injection on the receiving OS.
@@ -86,6 +101,22 @@ pub trait InputInjector: Send + Sync + std::fmt::Debug {
     fn held_keys(&self) -> Vec<KeyCode>;
     /// Returns mouse buttons currently held via synthetic injection.
     fn held_buttons(&self) -> Vec<MouseButton>;
+
+    /// Returns synthetic input injection telemetry (latency, UIPI blocks, elevated helper status).
+    fn injector_diagnostics(&self) -> InjectorDiagnostics {
+        InjectorDiagnostics {
+            backend: "unknown".to_owned(),
+            ..InjectorDiagnostics::default()
+        }
+    }
+
+    /// Updates cached display bounds used for cursor clamping / absolute warping.
+    fn update_display_bounds(&self, _display: unbezel_proto::DisplaySpec) {}
+
+    /// Cumulative count of OS-level injection denials (e.g., Windows UIPI blocking `SendInput`).
+    fn uipi_blocked_count(&self) -> u64 {
+        0
+    }
 }
 
 /// Captures the local primary display (or a logical pixel region) for AI observation and verification.

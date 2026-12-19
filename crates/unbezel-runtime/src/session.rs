@@ -1,3 +1,4 @@
+mod mobile;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -32,7 +33,8 @@ use unbezel_transport::{PeerSession, ReceivedBulkPayload};
 use crate::{
     agent_exec::execute_agent_action,
     control_writer::{
-        PeerControlTx, accept_monotonic_seq, coalesce_platform_event, spawn_peer_control_writer,
+        ENTRY_WARP_CAP_PROBE, EntryWarpTracker, PeerControlTx, WarpDecision,
+        coalesce_platform_event, spawn_peer_control_writer,
     },
     shell::{
         build_local_capability_report, commit_staged_file, evaluate_file_write_prepare,
@@ -142,6 +144,9 @@ impl RuntimeConfig {
 /// External commands controlling a running [`LivePeerRuntime`].
 #[derive(Debug)]
 pub enum RuntimeCommand {
+    /// Require a fresh pong after the mobile app resumes, even if old frames were buffered.
+    CheckConnection,
+    MobileTable(String),
     FocusPeer,
     FocusLocal,
     EmergencyEscape,
@@ -215,6 +220,7 @@ pub enum RuntimeCommand {
 /// Structured notifications emitted by [`LivePeerRuntime`] for CLI logging and automated verification.
 #[derive(Debug, Clone)]
 pub enum RuntimeNotification {
+    MobileTable(serde_json::Value),
     FocusChanged(FocusState),
     ClipboardOfferReceived(PayloadOffer),
     ClipboardMaterialized {
@@ -484,6 +490,7 @@ struct PendingSessionPull {
 
 /// Live orchestrator combining `DeskEngine`, `PeerSession`, and `PlatformBundle`.
 pub struct LivePeerRuntime {
+    table: mobile::Board,
     local_device: DeviceInfo,
     remote_device: DeviceInfo,
     engine: DeskEngine,
@@ -491,8 +498,10 @@ pub struct LivePeerRuntime {
     session: PeerSession,
     control: PeerControlTx,
     ctrl_err_tx: mpsc::UnboundedSender<String>,
-    last_warp_seq: Option<u32>,
+    entry_warp: EntryWarpTracker,
+    peer_supports_gen_entry_warp: bool,
     last_remote_activity: Instant,
+    resume_probe: Option<(u64, Instant)>,
     capture: Arc<dyn InputCapture>,
     injector: Arc<dyn InputInjector>,
     clipboard: Arc<dyn ClipboardBackend>,
@@ -602,8 +611,10 @@ impl LivePeerRuntime {
             session,
             control: control_tx,
             ctrl_err_tx,
-            last_warp_seq: None,
+            entry_warp: EntryWarpTracker::default(),
+            peer_supports_gen_entry_warp: false,
             last_remote_activity: now,
+            resume_probe: None,
             capture: services.capture,
             injector: services.injector,
             clipboard: services.clipboard,
@@ -614,6 +625,7 @@ impl LivePeerRuntime {
             datagram_seq: 0,
             last_clipboard_seq: 0,
             last_clipboard_offer: None,
+            table: mobile::Board::default(),
             shelf_count: 0,
             staged_files: HashMap::new(),
             active_shelf_sends: Arc::new(Mutex::new(HashSet::new())),
@@ -640,6 +652,7 @@ impl LivePeerRuntime {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_loop(
         mut self,
         mut plat_rx: mpsc::UnboundedReceiver<PlatformEvent>,
@@ -657,7 +670,15 @@ impl LivePeerRuntime {
         let cb_inflight = Arc::new(AtomicBool::new(false));
 
         let (bulk_tx, mut bulk_rx) = mpsc::unbounded_channel();
+        if self.is_mobile() {
+            self.table_refresh();
+        } else {
+            let _ = self.enqueue_control(ControlMessage::TableSyncRequest {
+                circle_id: ENTRY_WARP_CAP_PROBE.to_owned(),
+            });
+        }
         let bulk_task = spawn_bulk_receiver(
+            self.table.meters.clone(),
             self.session.clone(),
             self.config.inbox_dir.clone(),
             bulk_tx,
@@ -733,6 +754,7 @@ impl LivePeerRuntime {
                     }
                 }
                 _ = hb_tick.tick() => {
+                    if self.is_mobile() { self.table_tick(); }
                     if let Err(reason) = self.handle_heartbeat_tick() {
                         break reason;
                     }
@@ -853,6 +875,14 @@ impl LivePeerRuntime {
     async fn handle_command(&mut self, cmd: RuntimeCommand) -> bool {
         let now_ms = self.now_ms();
         match cmd {
+            RuntimeCommand::CheckConnection => {
+                if self.is_mobile() && self.resume_probe.is_none() {
+                    let token = u64::MAX - self.now_ms();
+                    self.resume_probe = Some((token, Instant::now()));
+                    let _ = self.enqueue_control(ControlMessage::Heartbeat { sent_at_ms: token });
+                }
+            }
+            RuntimeCommand::MobileTable(request) => self.table_command(&request),
             RuntimeCommand::FocusPeer => {
                 let target = self.remote_device.id.clone();
                 self.dispatch_engine(EngineInput::FocusDevice { target, now_ms });
@@ -1174,15 +1204,21 @@ impl LivePeerRuntime {
     fn handle_incoming_datagram(&mut self, frame: DatagramFrame) {
         match frame {
             DatagramFrame::PointerDelta { dx, dy, .. } => {
+                if !self.entry_warp.allows_motion() {
+                    return;
+                }
                 let _ = self.injector.move_delta(dx, dy);
             }
             DatagramFrame::PointerWarp { seq, x_px, y_px } => {
-                if !accept_monotonic_seq(&mut self.last_warp_seq, seq) {
+                if self.entry_warp.observe_entry(seq) != WarpDecision::Accept {
                     return;
                 }
                 let _ = self.injector.warp_absolute(x_px, y_px);
             }
             DatagramFrame::Scroll { dx, dy, .. } => {
+                if !self.entry_warp.allows_motion() {
+                    return;
+                }
                 let _ = self.injector.scroll(dx, dy);
             }
             DatagramFrame::Ping { seq, sent_at_us } => {
@@ -1206,7 +1242,10 @@ impl LivePeerRuntime {
                 });
                 let _ = self.enqueue_control(ControlMessage::HeartbeatAck { sent_at_ms });
             }
-            ControlMessage::HeartbeatAck { .. } => {
+            ControlMessage::HeartbeatAck { sent_at_ms } => {
+                if self.resume_probe.is_some_and(|(token, _)| sent_at_ms == token) {
+                    self.resume_probe = None;
+                }
                 self.dispatch_engine(EngineInput::HeartbeatReceived {
                     device: remote_id,
                     now_ms,
@@ -1215,11 +1254,19 @@ impl LivePeerRuntime {
             ControlMessage::FocusEnter {
                 entry_x_px,
                 entry_y_px,
+                generation,
                 ..
             } => {
-                let _ = self.injector.warp_absolute(entry_x_px, entry_y_px);
+                if self.entry_warp.observe_entry(generation as u32) == WarpDecision::Accept {
+                    let _ = self.injector.warp_absolute(entry_x_px, entry_y_px);
+                }
             }
-            ControlMessage::FocusLeave { .. } | ControlMessage::ReleaseAllInputs => {
+            ControlMessage::FocusLeave { generation, .. } => {
+                if self.entry_warp.observe_leave(generation as u32) {
+                    let _ = self.injector.release_all();
+                }
+            }
+            ControlMessage::ReleaseAllInputs => {
                 let _ = self.injector.release_all();
             }
             ControlMessage::Key { code, state } => {
@@ -1371,22 +1418,30 @@ impl LivePeerRuntime {
                     self.remote_device.display = display;
                 }
             }
+            ControlMessage::TableSyncRequest { circle_id } if circle_id == ENTRY_WARP_CAP_PROBE => {
+                self.peer_supports_gen_entry_warp = true;
+            }
+            msg @ (ControlMessage::MobileTable(_)
+            | ControlMessage::TableSyncRequest { .. }
+            | ControlMessage::TableSyncSnapshot { .. }
+            | ControlMessage::TableItemPublished(_)
+            | ControlMessage::TableItemRemoved { .. }
+            | ControlMessage::TableMetadata(_)
+            | ControlMessage::TableItemTake { .. }) => { if self.is_mobile(){self.table_message(msg);} }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
             | ControlMessage::StreamRouteUpdate(_)
             | ControlMessage::RemoteCommandOutput { .. }
             | ControlMessage::ControlBusy { .. }
             | ControlMessage::ControlLeaseChanged(_)
-            | ControlMessage::TableSyncRequest { .. }
-            | ControlMessage::TableSyncSnapshot { .. }
-            | ControlMessage::TableItemPublished(_)
-            | ControlMessage::TableItemRemoved { .. }
-            | ControlMessage::TableItemTake { .. }
             | ControlMessage::AppUpdateStatus(_)
             | ControlMessage::AppUpdateQuery
             | ControlMessage::AppUpdateTrigger(_)
             | ControlMessage::CircleInviteOffer(_)
-            | ControlMessage::CircleInviteReply(_) => {}
+            | ControlMessage::CircleInviteReply(_)
+            | ControlMessage::DiagnosticsRequest { .. }
+            | ControlMessage::DiagnosticsResponse(_)
+            | ControlMessage::SpaceSync(_) => {}
         }
     }
 
@@ -1426,6 +1481,7 @@ impl LivePeerRuntime {
                 blake3_hex,
                 elapsed,
             } => {
+                self.table_received(payload_id, &saved_path);
                 self.shelf_count = self.shelf_count.saturating_sub(1);
                 let _ = self.edge_catcher.set_active_edge(None, self.shelf_count);
                 let _ = self
@@ -1653,6 +1709,10 @@ impl LivePeerRuntime {
     }
 
     fn handle_heartbeat_tick(&mut self) -> Result<(), String> {
+        if self.is_mobile() && (self.resume_probe.is_some_and(|(_, start)| start.elapsed() > Duration::from_secs(3))
+            || self.last_remote_activity.elapsed() > Duration::from_secs(8)) {
+            return Err("电脑未响应，等待重新发现".into());
+        }
         let now_ms = self.now_ms();
         let now = Instant::now();
         self.enqueue_control(ControlMessage::Heartbeat { sent_at_ms: now_ms })
@@ -1868,6 +1928,13 @@ impl LivePeerRuntime {
                 let _ = self.capture.release_and_warp(warp_x_px, warp_y_px);
             }
             EngineEffect::SendDatagram { frame, .. } => {
+                // Only emit companion Lane-1 PointerWarp to peers that advertised generation-aware
+                // deduplication; legacy v3 peers rely solely on Lane-2 FocusEnter.
+                if matches!(frame, DatagramFrame::PointerWarp { .. })
+                    && !self.peer_supports_gen_entry_warp
+                {
+                    return;
+                }
                 let _ = self.session.send_datagram(&frame);
             }
             EngineEffect::SendControl { message, .. }
@@ -1980,6 +2047,7 @@ fn sweep_expired_session_map<T>(
 }
 
 fn spawn_bulk_receiver(
+    meters: crate::table_drop::TableDrops,
     session: PeerSession,
     inbox_dir: PathBuf,
     tx: mpsc::UnboundedSender<ReceivedBulkPayload>,
@@ -1999,9 +2067,20 @@ fn spawn_bulk_receiver(
                     let dir = inbox_dir.clone();
                     let payload_tx = tx.clone();
                     let warn_tx = notify_tx.clone();
+                    let meters = meters.clone();
                     in_flight.spawn(async move {
                         let _permit = permit;
-                        match stream.receive(&dir).await {
+                        let mut active = None;
+                        let received=stream.receive_with_shelf_dir(&dir, |id,_| {
+                            active=meters.meter(id);
+                            if let Some(m)=&active {m.started.get_or_init(Instant::now);}
+                            Ok(unbezel_transport::bulk::ShelfDestination {
+                                directory: active.as_ref().map(|_| dir.join(format!("Table-{}",id.0))),
+                                received: active.as_ref().map(|m|m.bytes.clone())
+                            })
+                        }).await;
+                        if received.is_err() && let Some(m)=active {m.failed.store(true,Ordering::Release);}
+                        match received {
                             Ok(payload) => {
                                 let _ = payload_tx.send(payload);
                             }

@@ -170,6 +170,28 @@ async fn call_tool(name: &str, args: &Value, caller: &CallerIdentity) -> Result<
                 call_daemon_as(IpcCommand::ActivityLog { limit }, caller.clone(), None).await?;
             Ok(vec![text_content(&pretty(&val))])
         }
+        "unbezel_logs" => {
+            let target = str_arg(args, "target").map(ToOwned::to_owned);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let include_diagnostics = args
+                .get("include_diagnostics")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let val = call_daemon_as(
+                IpcCommand::Logs {
+                    target,
+                    limit,
+                    include_diagnostics,
+                },
+                caller.clone(),
+                None,
+            )
+            .await?;
+            Ok(vec![text_content(&pretty(&val))])
+        }
         "unbezel_screenshot" => call_screenshot_tool(args, caller).await,
         "unbezel_pointer" => call_pointer_tool(args, caller).await,
         "unbezel_keyboard" => call_keyboard_tool(args, caller).await,
@@ -717,6 +739,18 @@ fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "unbezel_logs",
+            "description": "Fetch strictly Unbezel-only diagnostic telemetry (QUIC RTT, pointer tx/rx rates, coalescing, hook/inject p99 latency, macOS tap fallback/timeout counters, Windows UIPI & elevated helper status) and recent privacy-safe Unbezel internal logs from the local machine or a connected personal/shared QUIC peer. Never exposes arbitrary OS files, keystrokes, or clipboard content.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Target device: 'local', 'peer', or a connected device ID (default: 'local')." },
+                    "limit": { "type": "integer", "description": "Maximum Unbezel log entries to return (0-500, default: 120)." },
+                    "include_diagnostics": { "type": "boolean", "description": "Whether to include structured DiagnosticsSnapshot counters & latency stats (default: true)." }
+                }
+            }
+        }),
     ]
 }
 
@@ -807,6 +841,7 @@ mod tests {
         .await
         .expect("tools list");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
+        assert!(tools.iter().any(|t| t["name"] == "unbezel_logs"));
     }
 }
