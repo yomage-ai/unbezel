@@ -14,6 +14,7 @@ pub mod ipc;
 pub mod session;
 pub mod shell;
 pub mod ssh;
+pub mod telemetry;
 
 pub use agent_exec::execute_agent_action;
 pub use audit::{AuditAndCallerState, CallerRecord};
@@ -36,5 +37,9 @@ pub use shell::{
 pub use ssh::{
     SshHostEntry, default_ssh_config_path, list_ssh_hosts, parse_ssh_config, run_ssh_command,
     ssh_pull_file, ssh_push_file, strip_ssh_prefix,
+};
+pub use telemetry::{
+    DEFAULT_FLIGHT_RING_CAPACITY, DiagnosticsSnapshot, FlightEvent, FlightEventKind,
+    FlightRecorder, PeerRttStats, TelemetryCounters,
 };
 pub use unbezel_core::{Alignment, default_alignment_for_edge};

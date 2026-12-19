@@ -40,6 +40,7 @@ use crate::{
         build_local_capability_report, current_execution_account, execute_local_command,
     },
     ssh::{list_ssh_hosts, run_ssh_command, ssh_pull_file, ssh_push_file, strip_ssh_prefix},
+    telemetry::DiagnosticsSnapshot,
 };
 
 /// Connection descriptor persisted to `~/.unbezel/control.json` while a daemon or GUI app is active.
@@ -185,6 +186,7 @@ pub enum IpcCommand {
     RevokePeer {
         fingerprint: String,
     },
+    Diagnostics,
 }
 
 const fn default_use_shell() -> bool {
@@ -436,6 +438,7 @@ fn command_op_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::FilePull { .. } => "file_pull",
         IpcCommand::TrustPeer { .. } => "trust_peer",
         IpcCommand::RevokePeer { .. } => "revoke_peer",
+        IpcCommand::Diagnostics => "diagnostics",
     }
 }
 
@@ -1109,6 +1112,29 @@ async fn dispatch_ipc(
             );
             serde_json::to_value(resp).map_err(|e| e.to_string())
         }
+        IpcCommand::Diagnostics => {
+            if let Some(hub) = state.active_hub.read().await.clone() {
+                let snap = hub.diagnostics().await?;
+                return serde_json::to_value(snap).map_err(|e| e.to_string());
+            }
+            if let Some(app_tx) = state.app_ipc.read().await.clone() {
+                let (tx, rx) = oneshot::channel();
+                app_tx
+                    .send(AppIpcRequest {
+                        command: IpcCommand::Diagnostics,
+                        reply: tx,
+                    })
+                    .map_err(|_| "Unbezel app IPC backend closed".to_owned())?;
+                return tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+                    .await
+                    .map_err(|_| "Unbezel app IPC diagnostics timed out after 10s".to_owned())?
+                    .map_err(|_| "Unbezel app IPC backend dropped reply".to_owned())?;
+            }
+            let local_id = state.local_device.read().await.id.as_str().to_owned();
+            let connected = usize::from(state.active_peer.read().await.is_some());
+            let snap = DiagnosticsSnapshot::idle(local_id, connected);
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
         app_cmd @ (IpcCommand::Status
         | IpcCommand::Discovered
         | IpcCommand::StartListen { .. }
@@ -1379,6 +1405,13 @@ mod tests {
         .expect("state");
         assert_eq!(st["cursor_x_px"], 123.0);
         assert_eq!(st["cursor_y_px"], 456.0);
+
+        let diag = call_daemon(IpcCommand::Diagnostics, Some(&ctl_path))
+            .await
+            .expect("diagnostics");
+        assert_eq!(diag["local_device_id"], "mac-test");
+        assert_eq!(diag["ring_capacity"], crate::DEFAULT_FLIGHT_RING_CAPACITY);
+        assert!(diag["counters"].is_object());
 
         guard.shutdown();
         assert!(!ctl_path.exists());

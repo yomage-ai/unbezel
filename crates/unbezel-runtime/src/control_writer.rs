@@ -70,6 +70,7 @@ pub(crate) const fn is_high_priority(msg: &ControlMessage) -> bool {
             | ControlMessage::FocusEnter { .. }
             | ControlMessage::FocusLeave { .. }
             | ControlMessage::ReleaseAllInputs
+            | ControlMessage::ModifierSync { .. }
             | ControlMessage::HeartbeatAck { .. }
             | ControlMessage::AgentStateResponse { .. }
             | ControlMessage::AgentActionResponse(_)
@@ -171,6 +172,15 @@ pub(crate) fn coalesce_platform_event(
     first: PlatformEvent,
     rx: &mut mpsc::UnboundedReceiver<PlatformEvent>,
 ) -> (PlatformEvent, Option<PlatformEvent>) {
+    let (ev, next, _) = coalesce_platform_event_with_count(first, rx);
+    (ev, next)
+}
+
+/// Variant of [`coalesce_platform_event`] that also returns how many events were merged (`>= 1`).
+pub(crate) fn coalesce_platform_event_with_count(
+    first: PlatformEvent,
+    rx: &mut mpsc::UnboundedReceiver<PlatformEvent>,
+) -> (PlatformEvent, Option<PlatformEvent>, usize) {
     match first {
         PlatformEvent::PointerDelta {
             mut dx_px,
@@ -205,6 +215,7 @@ pub(crate) fn coalesce_platform_event(
                     now_ms,
                 },
                 next_unmatched,
+                merged,
             )
         }
         PlatformEvent::Scroll {
@@ -233,9 +244,9 @@ pub(crate) fn coalesce_platform_event(
                     Err(_) => break,
                 }
             }
-            (PlatformEvent::Scroll { dx, dy, now_ms }, next_unmatched)
+            (PlatformEvent::Scroll { dx, dy, now_ms }, next_unmatched, merged)
         }
-        other => (other, None),
+        other => (other, None, 1),
     }
 }
 

@@ -4,7 +4,7 @@ use crate::{
     agent::{
         AgentAction, AgentActionResponse, AgentStateSnapshot, ScreenCaptureRequest,
     },
-    device::{DeviceId, DeviceInfo},
+    device::{DeviceId, DeviceInfo, DisplaySpec},
     ops::{
         DeviceCapabilityReport, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
         RemoteCommandRequest, RemoteCommandResult,
@@ -128,6 +128,66 @@ impl KeyCode {
             Self::MetaRight => Self::ControlRight,
             other => other,
         }
+    }
+
+    /// Returns the canonical 8-bit modifier bit for `Shift/Control/Alt/Meta` (left/right),
+    /// or `None` for non-modifier keys.
+    #[must_use]
+    pub const fn modifier_bit(self) -> Option<u8> {
+        match self {
+            Self::ShiftLeft => Some(MODIFIER_SHIFT_LEFT),
+            Self::ShiftRight => Some(MODIFIER_SHIFT_RIGHT),
+            Self::ControlLeft => Some(MODIFIER_CONTROL_LEFT),
+            Self::ControlRight => Some(MODIFIER_CONTROL_RIGHT),
+            Self::AltLeft => Some(MODIFIER_ALT_LEFT),
+            Self::AltRight => Some(MODIFIER_ALT_RIGHT),
+            Self::MetaLeft => Some(MODIFIER_META_LEFT),
+            Self::MetaRight => Some(MODIFIER_META_RIGHT),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical 8-bit modifier bitmask flags for [`ControlMessage::ModifierSync`].
+pub const MODIFIER_SHIFT_LEFT: u8 = 1 << 0;
+pub const MODIFIER_SHIFT_RIGHT: u8 = 1 << 1;
+pub const MODIFIER_CONTROL_LEFT: u8 = 1 << 2;
+pub const MODIFIER_CONTROL_RIGHT: u8 = 1 << 3;
+pub const MODIFIER_ALT_LEFT: u8 = 1 << 4;
+pub const MODIFIER_ALT_RIGHT: u8 = 1 << 5;
+pub const MODIFIER_META_LEFT: u8 = 1 << 6;
+pub const MODIFIER_META_RIGHT: u8 = 1 << 7;
+
+/// All eight canonical modifier keys in bit-index order (`0..8`).
+pub const ALL_MODIFIER_KEYS: [KeyCode; 8] = [
+    KeyCode::ShiftLeft,
+    KeyCode::ShiftRight,
+    KeyCode::ControlLeft,
+    KeyCode::ControlRight,
+    KeyCode::AltLeft,
+    KeyCode::AltRight,
+    KeyCode::MetaLeft,
+    KeyCode::MetaRight,
+];
+
+/// Computes the 8-bit modifier mask from any slice of held keys without allocating.
+#[must_use]
+pub fn modifier_mask_from_keys(keys: &[KeyCode]) -> u8 {
+    let mut mask = 0u8;
+    for &code in keys {
+        if let Some(bit) = code.modifier_bit() {
+            mask |= bit;
+        }
+    }
+    mask
+}
+
+/// Returns `true` if `code` is a modifier key whose corresponding bit is set in `mask`.
+#[must_use]
+pub const fn is_modifier_in_mask(code: KeyCode, mask: u8) -> bool {
+    match code.modifier_bit() {
+        Some(bit) => (mask & bit) != 0,
+        None => false,
     }
 }
 
@@ -265,4 +325,10 @@ pub enum ControlMessage {
     FileReadReq(Box<FileReadRequest>),
     /// P1: Reply to `FileWritePrepare`, completed `DirectFile` push, or denied `FileReadReq`.
     FileOpResp(Box<FileOpResponse>),
+    /// Wave-2: Idempotent 8-bit modifier bitmask (`Shift/Ctrl/Alt/Meta` L/R) for self-healing stuck modifiers.
+    ModifierSync {
+        mask: u8,
+    },
+    /// Wave-2: Live display hot-plug / DPI / resolution update without dropping the session.
+    DisplayMetricsUpdated(DisplaySpec),
 }

@@ -25,7 +25,7 @@ use unbezel_proto::{
     ControlMessage, DatagramFrame, DenialReason, DeviceCapabilityReport, DeviceInfo, Edge,
     FileEntry, FileOpResponse, FileReadRequest, FileWritePrepareRequest, FocusState, KeyCode,
     KeyState, OverwritePolicy, PayloadId, PayloadOffer, PermissionPolicy, RemoteCommandRequest,
-    RemoteCommandResult, ScreenCaptureRequest, ShelfItem,
+    RemoteCommandResult, ScreenCaptureRequest, ShelfItem, is_modifier_in_mask,
 };
 use unbezel_transport::{PeerSession, ReceivedBulkPayload};
 
@@ -1358,6 +1358,19 @@ impl LivePeerRuntime {
                     let _ = entry.reply.send(Ok(*resp));
                 }
             }
+            ControlMessage::ModifierSync { mask } => {
+                let held = self.injector.held_keys();
+                for code in held {
+                    if code.is_modifier() && !is_modifier_in_mask(code, mask) {
+                        let _ = self.injector.key(code, KeyState::Up);
+                    }
+                }
+            }
+            ControlMessage::DisplayMetricsUpdated(display) => {
+                if self.engine.update_device_display(&remote_id, display).is_ok() {
+                    self.remote_device.display = display;
+                }
+            }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
             | ControlMessage::StreamRouteUpdate(_)
@@ -1632,6 +1645,10 @@ impl LivePeerRuntime {
         let now = Instant::now();
         self.enqueue_control(ControlMessage::Heartbeat { sent_at_ms: now_ms })
             .map_err(|e| format!("heartbeat send failed: {e}"))?;
+        if self.engine.focus().is_remote() {
+            let mask = self.engine.remote_modifier_mask();
+            let _ = self.enqueue_control(ControlMessage::ModifierSync { mask });
+        }
 
         self.sweep_expired_pending_rpcs(now);
 
@@ -2000,4 +2017,107 @@ fn spawn_bulk_receiver(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use unbezel_platform::MockPlatform;
+    use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceRole, DisplaySpec, Platform};
+    use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn live_peer_runtime_modifier_sync_releases_only_drifted_modifiers() {
+        let local_dev = DeviceInfo::new(
+            DeviceId::new("sess-local"),
+            "sess-local",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let remote_dev = DeviceInfo::new(
+            DeviceId::new("sess-remote"),
+            "sess-remote",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+
+        let local_node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            local_dev.clone(),
+            NodeIdentity::generate("sess-local").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr = local_node.local_addr().unwrap();
+        let remote_node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            remote_dev,
+            NodeIdentity::generate("sess-remote").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (ls, rs) = tokio::join!(local_node.accept(), remote_node.connect(addr));
+        let (mock, bundle) = MockPlatform::create();
+        let mut cfg = RuntimeConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let handle = LivePeerRuntime::spawn(local_dev, ls.unwrap().unwrap(), bundle, cfg).unwrap();
+
+        let rs = rs.unwrap();
+        for code in [KeyCode::ShiftLeft, KeyCode::MetaLeft, KeyCode::KeyZ] {
+            rs.send_control(&ControlMessage::Key {
+                code,
+                state: KeyState::Down,
+            })
+            .await
+            .unwrap();
+        }
+        let mut ready = false;
+        for _ in 0..50 {
+            let held = mock.held_keys();
+            if held.contains(&KeyCode::ShiftLeft)
+                && held.contains(&KeyCode::MetaLeft)
+                && held.contains(&KeyCode::KeyZ)
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready);
+
+        // Only ShiftLeft is genuinely held; MetaLeft drifted and must be released while KeyZ stays.
+        rs.send_control(&ControlMessage::ModifierSync {
+            mask: unbezel_proto::MODIFIER_SHIFT_LEFT,
+        })
+        .await
+        .unwrap();
+        let mut healed = false;
+        for _ in 0..50 {
+            let held = mock.held_keys();
+            if held.contains(&KeyCode::ShiftLeft)
+                && !held.contains(&KeyCode::MetaLeft)
+                && held.contains(&KeyCode::KeyZ)
+            {
+                healed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(healed, "LivePeerRuntime must heal drifted MetaLeft via ModifierSync");
+
+        rs.close("done");
+        remote_node.close("done");
+        local_node.close("done");
+        handle.shutdown().await;
+    }
 }

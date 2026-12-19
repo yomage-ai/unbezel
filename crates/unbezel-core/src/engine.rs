@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use unbezel_proto::{
-    ButtonState, ControlMessage, DatagramFrame, DeviceId, DeviceInfo, Edge, FileEntry, FocusReason,
-    FocusState, KeyCode, KeyState, MouseButton, PayloadId, PayloadOffer, StreamRoute,
+    ButtonState, ControlMessage, DatagramFrame, DeviceId, DeviceInfo, DisplaySpec, Edge, FileEntry,
+    FocusReason, FocusState, KeyCode, KeyState, MouseButton, PayloadId, PayloadOffer, StreamRoute,
+    modifier_mask_from_keys,
 };
 
 use crate::{
@@ -298,6 +299,11 @@ impl DeskEngine {
         self.remote_held_keys.as_slice()
     }
 
+    /// Returns the canonical 8-bit bitmask of currently held remote modifier keys.
+    pub fn remote_modifier_mask(&self) -> u8 {
+        modifier_mask_from_keys(self.remote_held_keys.as_slice())
+    }
+
     pub fn remote_held_buttons(&self) -> &[MouseButton] {
         self.remote_held_buttons.as_slice()
     }
@@ -354,6 +360,23 @@ impl DeskEngine {
         origin_y_mm: f32,
     ) -> Result<(), CoreError> {
         self.layout.set_device_position(id, origin_x_mm, origin_y_mm)
+    }
+
+    /// Live-updates a device's display resolution, DPI scale, and physical dimensions
+    /// without dropping the active session or resetting focus.
+    pub fn update_device_display(
+        &mut self,
+        id: &DeviceId,
+        display: DisplaySpec,
+    ) -> Result<(), CoreError> {
+        self.layout.update_device_display(id, display)?;
+        if self.focus.active_device == *id {
+            let max_x = display.pixel_width.saturating_sub(1) as f32;
+            let max_y = display.pixel_height.saturating_sub(1) as f32;
+            self.cursor_x_px = self.cursor_x_px.clamp(0.0, max_x);
+            self.cursor_y_px = self.cursor_y_px.clamp(0.0, max_y);
+        }
+        Ok(())
     }
 
     /// Removes a peer from the Desk Space topology, safely reclaiming local focus if needed.
@@ -766,13 +789,29 @@ impl DeskEngine {
             }
         }
 
-        effects.push(EngineEffect::SendControl {
-            target: target_id,
-            message: ControlMessage::Key {
-                code: translated,
-                state,
-            },
-        });
+        if translated.is_modifier() {
+            effects.push(EngineEffect::SendControl {
+                target: target_id.clone(),
+                message: ControlMessage::Key {
+                    code: translated,
+                    state,
+                },
+            });
+            effects.push(EngineEffect::SendControl {
+                target: target_id,
+                message: ControlMessage::ModifierSync {
+                    mask: self.remote_modifier_mask(),
+                },
+            });
+        } else {
+            effects.push(EngineEffect::SendControl {
+                target: target_id,
+                message: ControlMessage::Key {
+                    code: translated,
+                    state,
+                },
+            });
+        }
     }
 
     fn handle_local_mouse_button(
@@ -1129,5 +1168,75 @@ mod clamped_edge_tests {
             now_ms: 100,
         });
         assert_eq!(seamless.focus().active_device, DeviceId::new("mac"));
+    }
+
+    #[test]
+    fn modifier_transitions_emit_modifier_sync_and_display_hotplug_clamps_cursor() {
+        let win = DeviceInfo::new(
+            DeviceId::new("win"),
+            "Win",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(3840, 2160, 27.0, 1.5),
+            DeviceCapabilities::desktop_full(),
+        );
+        let mac = DeviceInfo::new(
+            DeviceId::new("mac"),
+            "Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(3024, 1964, 14.2, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(win, 0.0, 0.0)).unwrap();
+        layout
+            .place_relative(mac, &DeviceId::new("win"), Edge::Right, Alignment::End)
+            .unwrap();
+
+        let mut engine = DeskEngine::new(DeviceId::new("win"), layout, EngineConfig::default()).unwrap();
+        engine.handle(EngineInput::PeerConnected {
+            device: DeviceId::new("mac"),
+            now_ms: 0,
+        });
+        engine.handle(EngineInput::FocusDevice {
+            target: DeviceId::new("mac"),
+            now_ms: 50,
+        });
+
+        // Pressing Win ControlLeft translates to Mac MetaLeft and emits ModifierSync with META_LEFT bit.
+        let down_eff = engine.handle(EngineInput::LocalKey {
+            code: KeyCode::ControlLeft,
+            state: KeyState::Down,
+            now_ms: 60,
+        });
+        assert!(down_eff.contains(&EngineEffect::SendControl {
+            target: DeviceId::new("mac"),
+            message: ControlMessage::ModifierSync {
+                mask: unbezel_proto::MODIFIER_META_LEFT,
+            },
+        }));
+        assert_eq!(engine.remote_modifier_mask(), unbezel_proto::MODIFIER_META_LEFT);
+
+        // Releasing emits ModifierSync { mask: 0 }.
+        let up_eff = engine.handle(EngineInput::LocalKey {
+            code: KeyCode::ControlLeft,
+            state: KeyState::Up,
+            now_ms: 70,
+        });
+        assert!(up_eff.contains(&EngineEffect::SendControl {
+            target: DeviceId::new("mac"),
+            message: ControlMessage::ModifierSync { mask: 0 },
+        }));
+        assert_eq!(engine.remote_modifier_mask(), 0);
+
+        // Shrinking active Mac display clamps cursor cleanly inside new bounds while keeping focus.
+        let smaller = DisplaySpec::from_diagonal_inches(1280, 720, 13.0, 1.0);
+        engine
+            .update_device_display(&DeviceId::new("mac"), smaller)
+            .expect("live display update");
+        assert_eq!(engine.focus().active_device, DeviceId::new("mac"));
+        let (cx, cy) = engine.cursor_px();
+        assert!(cx <= 1279.0 && cy <= 719.0, "cursor ({cx}, {cy}) must clamp to new display");
     }
 }

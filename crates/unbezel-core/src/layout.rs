@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use unbezel_proto::{DeviceId, DeviceInfo, Edge};
+use unbezel_proto::{DeviceId, DeviceInfo, DisplaySpec, Edge};
 
 use crate::error::CoreError;
 
@@ -193,6 +193,24 @@ impl SpaceLayout {
             .ok_or_else(|| CoreError::DeviceNotFound(id.clone()))?;
         dev.origin_x_mm = origin_x_mm;
         dev.origin_y_mm = origin_y_mm;
+        Ok(())
+    }
+
+    /// Live-updates a device's display resolution, DPI scale, and physical dimensions
+    /// without removing or resetting its desk topology placement.
+    pub fn update_device_display(
+        &mut self,
+        id: &DeviceId,
+        display: DisplaySpec,
+    ) -> Result<(), CoreError> {
+        if !display.is_valid() {
+            return Err(CoreError::InvalidDisplay(id.clone()));
+        }
+        let dev = self
+            .devices
+            .get_mut(id)
+            .ok_or_else(|| CoreError::DeviceNotFound(id.clone()))?;
+        dev.info.display = display;
         Ok(())
     }
 
@@ -431,5 +449,44 @@ mod tests {
 
         let hit = layout.find_crossing(&DeviceId::new("win"), Edge::Bottom, 1920.0, 2159.0);
         assert!(hit.is_none(), "pocket devices must not trap mouse edge crossing");
+    }
+
+    #[test]
+    fn update_device_display_updates_geometry_live_and_validates() {
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(win_27_4k(), 0.0, 0.0)).unwrap();
+        layout
+            .place_relative(mac_14_retina(), &DeviceId::new("win"), Edge::Right, Alignment::End)
+            .unwrap();
+
+        let new_mac_display = DisplaySpec::from_diagonal_inches(5120, 2880, 27.0, 2.0);
+        layout
+            .update_device_display(&DeviceId::new("mac"), new_mac_display)
+            .expect("valid display hot-plug update");
+        let updated = layout.get(&DeviceId::new("mac")).unwrap();
+        assert_eq!(updated.info.display, new_mac_display);
+
+        // Invalid display must be rejected without mutating existing geometry.
+        let invalid = DisplaySpec {
+            pixel_width: 0,
+            pixel_height: 1080,
+            physical_width_mm: 300.0,
+            physical_height_mm: 200.0,
+            scale_factor: 1.0,
+        };
+        assert_eq!(
+            layout.update_device_display(&DeviceId::new("mac"), invalid),
+            Err(CoreError::InvalidDisplay(DeviceId::new("mac")))
+        );
+        assert_eq!(
+            layout.get(&DeviceId::new("mac")).unwrap().info.display,
+            new_mac_display
+        );
+
+        // Unknown device returns DeviceNotFound.
+        assert_eq!(
+            layout.update_device_display(&DeviceId::new("ghost"), new_mac_display),
+            Err(CoreError::DeviceNotFound(DeviceId::new("ghost")))
+        );
     }
 }

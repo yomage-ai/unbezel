@@ -30,10 +30,10 @@ use unbezel_proto::{
     ScreenCaptureRequest,
 };
 use unbezel_runtime::{
-    AppIpcRequest, DaemonControlState, DeskHubClient, DeskHubRuntime, HubCommand, HubConfig,
-    HubNotification, HubPeerSnapshot, IpcCommand, IpcServerGuard, default_alignment_for_edge,
-    default_control_path, execute_agent_action, list_ssh_hosts, run_ssh_command,
-    split_platform_bundle, start_ipc_server, strip_ssh_prefix,
+    AppIpcRequest, DaemonControlState, DeskHubClient, DeskHubRuntime, DiagnosticsSnapshot,
+    HubCommand, HubConfig, HubNotification, HubPeerSnapshot, IpcCommand, IpcServerGuard,
+    default_alignment_for_edge, default_control_path, execute_agent_action, list_ssh_hosts,
+    run_ssh_command, split_platform_bundle, start_ipc_server, strip_ssh_prefix,
 };
 use unbezel_transport::{
     DiscoveredPeer, DiscoveryEvent, DiscoveryService, NodeIdentity, PeerSession, QuicConfig,
@@ -598,6 +598,26 @@ async fn run_backend(
                         )
                         .await;
                     }
+                }
+                let latest_display = query_primary_display();
+                if latest_display.is_valid() && latest_display != st.local_device.display {
+                    st.local_device.display = latest_display;
+                    *st.daemon_state.local_device.write().await = st.local_device.clone();
+                    if let Some(ref hub) = st.hub_client {
+                        let _ = hub.update_local_display(latest_display);
+                    }
+                    st.push_log(
+                        "info",
+                        &format!(
+                            "检测到本机显示器变化：{}x{}px ({:.0}x{:.0}mm, scale={:.2})，已实时同步拓扑",
+                            latest_display.pixel_width,
+                            latest_display.pixel_height,
+                            latest_display.physical_width_mm,
+                            latest_display.physical_height_mm,
+                            latest_display.scale_factor
+                        ),
+                    );
+                    st.push_state();
                 }
                 st.expire_pending_timers();
                 st.push_permissions();
@@ -2399,6 +2419,20 @@ async fn handle_app_ipc_request(st: &mut BackendState, req: AppIpcRequest) {
             let _ = req
                 .reply
                 .send(Ok(json!({ "ok": true, "revoked": fingerprint })));
+        }
+        IpcCommand::Diagnostics => {
+            let res = if let Some(ref hub) = st.hub_client {
+                hub.diagnostics()
+                    .await
+                    .and_then(|snap| serde_json::to_value(snap).map_err(|e| e.to_string()))
+            } else {
+                serde_json::to_value(DiagnosticsSnapshot::idle(
+                    st.local_device.id.as_str(),
+                    st.connected_peers.len(),
+                ))
+                .map_err(|e| e.to_string())
+            };
+            let _ = req.reply.send(res);
         }
         _ => {
             let _ = req

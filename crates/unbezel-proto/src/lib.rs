@@ -25,7 +25,12 @@ pub use agent::{
 };
 pub use device::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
 pub use focus::{Edge, FocusReason, FocusState};
-pub use input::{ButtonState, ControlMessage, DatagramFrame, KeyCode, KeyState, MouseButton};
+pub use input::{
+    ALL_MODIFIER_KEYS, ButtonState, ControlMessage, DatagramFrame, KeyCode, KeyState,
+    MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT, MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT,
+    MODIFIER_META_LEFT, MODIFIER_META_RIGHT, MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT,
+    MouseButton, is_modifier_in_mask, modifier_mask_from_keys,
+};
 pub use ops::{
     ActivityRecord, CallerIdentity, CallerKind, CapabilityKind, CapabilityStatus, CommandOutcome,
     DenialReason, DeviceCapabilityReport, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
@@ -97,5 +102,40 @@ mod tests {
         assert!(bytes.len() <= 16, "pointer datagram should remain tiny");
         let decoded_delta: DatagramFrame = decode_frame(&bytes).expect("decode delta");
         assert_eq!(decoded_delta, delta);
+
+        // Wave-2 appended variants roundtrip and compact wire sizes.
+        let mod_sync = ControlMessage::ModifierSync {
+            mask: MODIFIER_SHIFT_LEFT | MODIFIER_META_RIGHT,
+        };
+        let mod_bytes = encode_frame(&mod_sync).expect("encode modifier sync");
+        assert!(mod_bytes.len() <= 4, "ModifierSync must stay tiny on wire");
+        assert_eq!(
+            decode_frame::<ControlMessage>(&mod_bytes).expect("decode modifier sync"),
+            mod_sync
+        );
+
+        let disp = DisplaySpec::from_diagonal_inches(3840, 2160, 32.0, 2.0);
+        let disp_msg = ControlMessage::DisplayMetricsUpdated(disp);
+        let disp_bytes = encode_frame(&disp_msg).expect("encode display update");
+        assert_eq!(
+            decode_frame::<ControlMessage>(&disp_bytes).expect("decode display update"),
+            disp_msg
+        );
+
+        let mask = modifier_mask_from_keys(&[
+            KeyCode::ShiftLeft,
+            KeyCode::KeyA,
+            KeyCode::AltRight,
+            KeyCode::MetaLeft,
+        ]);
+        assert_eq!(
+            mask,
+            MODIFIER_SHIFT_LEFT | MODIFIER_ALT_RIGHT | MODIFIER_META_LEFT
+        );
+        assert!(is_modifier_in_mask(KeyCode::ShiftLeft, mask));
+        assert!(is_modifier_in_mask(KeyCode::AltRight, mask));
+        assert!(is_modifier_in_mask(KeyCode::MetaLeft, mask));
+        assert!(!is_modifier_in_mask(KeyCode::ControlLeft, mask));
+        assert!(!is_modifier_in_mask(KeyCode::KeyA, mask));
     }
 }

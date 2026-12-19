@@ -27,22 +27,25 @@ use unbezel_platform::{
 use unbezel_proto::{
     AgentAction, AgentActionResponse, AgentStateSnapshot, ButtonState, CapturedScreen,
     CommandOutcome, ControlMessage, DatagramFrame, DenialReason, DeviceCapabilityReport, DeviceId,
-    DeviceInfo, Edge, FileEntry, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
-    FocusState, KeyCode, KeyState, OverwritePolicy, PayloadId, PayloadOffer, PermissionPolicy,
-    RemoteCommandRequest, RemoteCommandResult, ScreenCaptureRequest, ShelfItem,
+    DeviceInfo, DisplaySpec, Edge, FileEntry, FileOpResponse, FileReadRequest,
+    FileWritePrepareRequest, FocusState, KeyCode, KeyState, OverwritePolicy, PayloadId,
+    PayloadOffer, PermissionPolicy, RemoteCommandRequest, RemoteCommandResult,
+    ScreenCaptureRequest, ShelfItem, is_modifier_in_mask,
 };
 use unbezel_transport::{PeerSession, ReceivedBulkPayload};
 
 use crate::{
     agent_exec::execute_agent_action,
     control_writer::{
-        PeerControlTx, accept_monotonic_seq, coalesce_platform_event, spawn_peer_control_writer,
+        PeerControlTx, accept_monotonic_seq, coalesce_platform_event_with_count,
+        spawn_peer_control_writer,
     },
     session::PlatformServices,
     shell::{
         build_local_capability_report, commit_staged_file, evaluate_file_write_prepare,
         spawn_commit_incoming_file_push, spawn_serve_file_read, spawn_serve_remote_command,
     },
+    telemetry::{ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder},
 };
 
 const PENDING_RPC_TTL: Duration = Duration::from_secs(20);
@@ -208,6 +211,10 @@ pub enum HubCommand {
         local_path: PathBuf,
         overwrite: OverwritePolicy,
         reply: oneshot::Sender<Result<FileOpResponse, String>>,
+    },
+    UpdateLocalDisplay(DisplaySpec),
+    GetDiagnostics {
+        reply: oneshot::Sender<DiagnosticsSnapshot>,
     },
     Shutdown,
 }
@@ -454,6 +461,17 @@ impl DeskHubClient {
             .map_err(|_| "file pull timed out after 120s".to_owned())?
             .map_err(|_| "hub closed before file pull reply".to_owned())?
     }
+
+    pub fn update_local_display(&self, display: DisplaySpec) -> Result<(), String> {
+        self.send(HubCommand::UpdateLocalDisplay(display))
+    }
+
+    pub async fn diagnostics(&self) -> Result<DiagnosticsSnapshot, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::GetDiagnostics { reply: tx })?;
+        rx.await
+            .map_err(|_| "hub closed before diagnostics reply".to_owned())
+    }
 }
 
 /// Running handle for [`DeskHubRuntime`].
@@ -511,6 +529,8 @@ enum PeerWireEvent {
 
 struct ConnectedPeer {
     conn_gen: u64,
+    connected_at: Instant,
+    is_outbound: bool,
     session: PeerSession,
     control: PeerControlTx,
     last_warp_seq: Option<u32>,
@@ -580,6 +600,7 @@ pub struct DeskHubRuntime {
     pending_file_pulls: HashMap<u64, PendingHubPull>,
     active_cmd_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
     agent_lease_until: Option<Instant>,
+    flight: FlightRecorder,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
 
@@ -655,6 +676,7 @@ impl DeskHubRuntime {
             pending_file_pulls: HashMap::new(),
             active_cmd_cancels: Arc::new(Mutex::new(HashMap::new())),
             agent_lease_until: None,
+            flight: FlightRecorder::with_default_capacity(),
             notify_tx,
         };
 
@@ -687,7 +709,9 @@ impl DeskHubRuntime {
                 Some(ev) = plat_rx.recv() => {
                     let mut current = Some(ev);
                     while let Some(item) = current.take() {
-                        let (coalesced, next) = coalesce_platform_event(item, &mut plat_rx);
+                        let (coalesced, next, merged) =
+                            coalesce_platform_event_with_count(item, &mut plat_rx);
+                        self.flight.record_coalesced_batch(merged);
                         self.handle_platform_event(coalesced).await;
                         current = next;
                     }
@@ -749,23 +773,8 @@ impl DeskHubRuntime {
             return;
         }
 
-        // Replace existing session with same ID cleanly (e.g. fast reconnect).
         let now_ms = self.now_ms();
-        if let Some(prev) = self.peers.remove(&peer_id) {
-            prev.abort_all();
-            prev.session.close("replaced by newer connection");
-            let _ = self.injector.release_all();
-            if self.controlling_peer.as_ref() == Some(&peer_id) {
-                self.controlling_peer = None;
-            }
-            self.fail_pending_rpcs_for_peer(&peer_id, "replaced by newer connection");
-            if self.engine.focus().active_device == peer_id {
-                self.dispatch_engine(EngineInput::PeerDisconnected {
-                    device: peer_id.clone(),
-                    now_ms,
-                });
-            }
-        }
+        self.replace_existing_peer(&peer_id, now_ms, "replaced by newer connection", true);
 
         let placement_res = if let Some((ox, oy)) =
             origin_mm.or_else(|| self.remembered_positions.get(&peer_id).copied())
@@ -815,24 +824,37 @@ impl DeskHubRuntime {
             }
         });
 
+        let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
+        let remote_addr_str = session.remote_addr().to_string();
         let snap = HubPeerSnapshot {
             device: remote_device,
             fingerprint: session.remote_fingerprint().short_code(),
             origin_x_mm: placed.origin_x_mm,
             origin_y_mm: placed.origin_y_mm,
-            rtt_ms: session.rtt().as_secs_f64() * 1000.0,
-            remote_addr: session.remote_addr().to_string(),
+            rtt_ms,
+            remote_addr: remote_addr_str.clone(),
             connected: true,
         };
+
+        let now = Instant::now();
+        self.flight.observe_peer_rtt(peer_id.as_str(), rtt_ms);
+        self.flight.record_event(
+            now_ms,
+            FlightEventKind::PeerConnected,
+            Some(peer_id.as_str()),
+            format!("connected via {remote_addr_str} (gen={conn_gen}, rtt={rtt_ms:.2}ms)"),
+        );
 
         self.peers.insert(
             peer_id,
             ConnectedPeer {
                 conn_gen,
+                connected_at: now,
+                is_outbound: false,
                 session,
                 control,
                 last_warp_seq: None,
-                last_activity: Instant::now(),
+                last_activity: now,
                 tasks: [dg_task, ctrl_task, bulk_task, writer_task],
             },
         );
@@ -841,6 +863,32 @@ impl DeskHubRuntime {
         let _ = self
             .notify_tx
             .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+    }
+
+    fn replace_existing_peer(
+        &mut self,
+        peer_id: &DeviceId,
+        now_ms: u64,
+        reason: &str,
+        release_inputs: bool,
+    ) {
+        if let Some(prev) = self.peers.remove(peer_id) {
+            prev.abort_all();
+            prev.session.close(reason);
+            if release_inputs {
+                let _ = self.injector.release_all();
+                if self.controlling_peer.as_ref() == Some(peer_id) {
+                    self.controlling_peer = None;
+                }
+            }
+            self.fail_pending_rpcs_for_peer(peer_id, reason);
+            if release_inputs && self.engine.focus().active_device == *peer_id {
+                self.dispatch_engine(EngineInput::PeerDisconnected {
+                    device: peer_id.clone(),
+                    now_ms,
+                });
+            }
+        }
     }
 
     fn choose_free_edge(&self, preferred: Edge) -> Edge {
@@ -963,6 +1011,18 @@ impl DeskHubRuntime {
         self.fail_pending_rpcs_for_peer(peer_id, reason);
 
         let now_ms = self.now_ms();
+        self.flight.remove_peer_rtt(peer_id.as_str());
+        if reason.contains("backpressure") {
+            self.flight
+                .record_slow_peer_eviction(now_ms, peer_id.as_str(), reason);
+        } else {
+            self.flight.record_event(
+                now_ms,
+                FlightEventKind::PeerDisconnected,
+                Some(peer_id.as_str()),
+                reason.to_owned(),
+            );
+        }
         let effects = self.engine.remove_peer_device(peer_id, now_ms);
         for effect in effects {
             self.execute_effect(effect);
@@ -996,6 +1056,7 @@ impl DeskHubRuntime {
                     return;
                 }
                 peer.last_activity = Instant::now();
+                self.flight.inc_datagrams_rx();
                 self.handle_incoming_datagram(&peer_id, frame);
             }
             PeerWireEvent::Control {
@@ -1038,6 +1099,8 @@ impl DeskHubRuntime {
                 {
                     return;
                 }
+                self.flight
+                    .record_bulk_error(self.now_ms(), peer_id.as_str(), &error);
                 let _ = self.notify_tx.send(HubNotification::Warning(format!(
                     "bulk receive from `{peer_id}` failed: {error}"
                 )));
@@ -1095,11 +1158,17 @@ impl DeskHubRuntime {
                     let active = self.engine.focus().active_device.clone();
                     if let Some(peer) = self.peers.get(&active) {
                         self.datagram_seq = self.datagram_seq.wrapping_add(1);
-                        let _ = peer.session.send_datagram(&DatagramFrame::Scroll {
-                            seq: self.datagram_seq,
-                            dx,
-                            dy,
-                        });
+                        if peer
+                            .session
+                            .send_datagram(&DatagramFrame::Scroll {
+                                seq: self.datagram_seq,
+                                dx,
+                                dy,
+                            })
+                            .is_ok()
+                        {
+                            self.flight.inc_datagrams_tx();
+                        }
                     }
                 }
             }
@@ -1216,7 +1285,11 @@ impl DeskHubRuntime {
                 alignment,
             } => {
                 if let Some(peer) = self.peers.get(&device_id) {
-                    let dev = peer.session.remote_device().clone();
+                    let dev = self
+                        .engine
+                        .layout()
+                        .get(&device_id)
+                        .map_or_else(|| peer.session.remote_device().clone(), |p| p.info.clone());
                     match self
                         .engine
                         .place_or_move_peer_relative(dev, edge, alignment, now_ms)
@@ -1552,6 +1625,8 @@ impl DeskHubRuntime {
                     return false;
                 }
 
+                let bulk_tx_counter = self.flight.bulk_bytes_tx_counter();
+                let push_bytes = meta.len();
                 tokio::spawn(async move {
                     let prep_resp = match tokio::time::timeout(Duration::from_secs(15), prep_rx).await
                     {
@@ -1582,6 +1657,7 @@ impl DeskHubRuntime {
                         let _ = reply.send(Err(format!("bulk file push failed: {e}")));
                         return;
                     }
+                    bulk_tx_counter.fetch_add(push_bytes, Ordering::Relaxed);
                     match tokio::time::timeout(Duration::from_secs(60), done_rx).await {
                         Ok(Ok(res)) => {
                             let _ = reply.send(res);
@@ -1646,6 +1722,33 @@ impl DeskHubRuntime {
                         .send(Err(format!("send file read request failed: {e}")));
                 }
             }
+            HubCommand::UpdateLocalDisplay(display) => {
+                let local_id = self.local_device.id.clone();
+                match self.engine.update_device_display(&local_id, display) {
+                    Ok(()) => {
+                        self.local_device.display = display;
+                        self.flight
+                            .record_display_update(now_ms, local_id.as_str(), display);
+                        self.broadcast_control(&ControlMessage::DisplayMetricsUpdated(display));
+                        let _ = self
+                            .notify_tx
+                            .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+                    }
+                    Err(e) => {
+                        let msg = format!("更新本机显示器参数失败: {e}");
+                        self.flight.record_event(
+                            now_ms,
+                            FlightEventKind::Warning,
+                            Some(local_id.as_str()),
+                            msg.clone(),
+                        );
+                        let _ = self.notify_tx.send(HubNotification::Warning(msg));
+                    }
+                }
+            }
+            HubCommand::GetDiagnostics { reply } => {
+                let _ = reply.send(self.build_diagnostics_snapshot());
+            }
             HubCommand::Shutdown => return true,
         }
         false
@@ -1657,10 +1760,15 @@ impl DeskHubRuntime {
                 let _ = self.injector.move_delta(dx, dy);
             }
             DatagramFrame::PointerWarp { seq, x_px, y_px } => {
-                let Some(peer) = self.peers.get_mut(peer_id) else {
-                    return;
+                let accepted = {
+                    let Some(peer) = self.peers.get_mut(peer_id) else {
+                        return;
+                    };
+                    accept_monotonic_seq(&mut peer.last_warp_seq, seq)
                 };
-                if !accept_monotonic_seq(&mut peer.last_warp_seq, seq) {
+                if !accepted {
+                    self.flight
+                        .record_stale_warp_dropped(self.now_ms(), peer_id.as_str(), seq);
                     return;
                 }
                 let _ = self.injector.warp_absolute(x_px, y_px);
@@ -1669,10 +1777,13 @@ impl DeskHubRuntime {
                 let _ = self.injector.scroll(dx, dy);
             }
             DatagramFrame::Ping { seq, sent_at_us } => {
-                if let Some(peer) = self.peers.get(peer_id) {
-                    let _ = peer
+                if let Some(peer) = self.peers.get(peer_id)
+                    && peer
                         .session
-                        .send_datagram(&DatagramFrame::Pong { seq, sent_at_us });
+                        .send_datagram(&DatagramFrame::Pong { seq, sent_at_us })
+                        .is_ok()
+                {
+                    self.flight.inc_datagrams_tx();
                 }
             }
             DatagramFrame::Pong { .. } => {}
@@ -1859,6 +1970,47 @@ impl DeskHubRuntime {
                     let _ = entry.reply.send(Ok(*resp));
                 }
             }
+            ControlMessage::ModifierSync { mask } => {
+                if self.controlling_peer.as_ref().is_none_or(|id| id == peer_id) {
+                    let held = self.injector.held_keys();
+                    let mut healed = 0u64;
+                    for code in held {
+                        if code.is_modifier() && !is_modifier_in_mask(code, mask) {
+                            let _ = self.injector.key(code, KeyState::Up);
+                            healed = healed.saturating_add(1);
+                        }
+                    }
+                    if healed > 0 {
+                        self.flight.record_modifier_healing(
+                            now_ms,
+                            peer_id.as_str(),
+                            healed,
+                            mask,
+                        );
+                    }
+                }
+            }
+            ControlMessage::DisplayMetricsUpdated(display) => {
+                match self.engine.update_device_display(peer_id, display) {
+                    Ok(()) => {
+                        self.flight
+                            .record_display_update(now_ms, peer_id.as_str(), display);
+                        let _ = self
+                            .notify_tx
+                            .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+                    }
+                    Err(e) => {
+                        let msg = format!("忽略来自 `{peer_id}` 的无效显示器参数更新: {e}");
+                        self.flight.record_event(
+                            now_ms,
+                            FlightEventKind::Warning,
+                            Some(peer_id.as_str()),
+                            msg.clone(),
+                        );
+                        let _ = self.notify_tx.send(HubNotification::Warning(msg));
+                    }
+                }
+            }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
             | ControlMessage::StreamRouteUpdate(_)
@@ -1868,6 +2020,7 @@ impl DeskHubRuntime {
 
     #[allow(clippy::too_many_lines)]
     fn handle_received_bulk(&mut self, peer_id: &DeviceId, bulk: ReceivedBulkPayload) {
+        let now_ms = self.now_ms();
         match bulk {
             ReceivedBulkPayload::Clipboard {
                 offer_id,
@@ -1876,6 +2029,12 @@ impl DeskHubRuntime {
                 blake3_hex,
                 elapsed,
             } => {
+                self.flight.record_bulk_rx(
+                    now_ms,
+                    peer_id.as_str(),
+                    bytes.len() as u64,
+                    "clipboard",
+                );
                 if let Err(e) = self.clipboard.write_local_bytes(&mime_type, &bytes) {
                     let _ = self.notify_tx.send(HubNotification::Warning(format!(
                         "write clipboard failed: {e}"
@@ -1902,6 +2061,12 @@ impl DeskHubRuntime {
                 blake3_hex,
                 elapsed,
             } => {
+                self.flight.record_bulk_rx(
+                    now_ms,
+                    peer_id.as_str(),
+                    bytes_transferred,
+                    "shelf_file",
+                );
                 self.shelf_count = self.shelf_count.saturating_sub(1);
                 let _ = self.edge_catcher.set_active_edge(None, self.shelf_count);
                 let _ = self.notify_tx.send(HubNotification::ShelfFileReceived {
@@ -1924,6 +2089,12 @@ impl DeskHubRuntime {
                 bytes,
                 ..
             } => {
+                self.flight.record_bulk_rx(
+                    now_ms,
+                    peer_id.as_str(),
+                    bytes.len() as u64,
+                    "screenshot",
+                );
                 if let Some(entry) = self.pending_captures.remove(&request_id) {
                     let _ = entry.reply.send(Ok(CapturedScreen {
                         request_id,
@@ -1947,6 +2118,12 @@ impl DeskHubRuntime {
                 blake3_hex,
                 ..
             } => {
+                self.flight.record_bulk_rx(
+                    now_ms,
+                    peer_id.as_str(),
+                    bytes_transferred,
+                    "direct_file",
+                );
                 if is_pull_reply {
                     if let Some(PendingHubPull {
                         local_path: local_dest,
@@ -2006,13 +2183,12 @@ impl DeskHubRuntime {
     fn build_peer_snapshots(&self) -> Vec<HubPeerSnapshot> {
         let mut out = Vec::with_capacity(self.peers.len());
         for (id, entry) in &self.peers {
-            let (ox, oy) = self
-                .engine
-                .layout()
-                .get(id)
-                .map_or((0.0, 0.0), |p| (p.origin_x_mm, p.origin_y_mm));
+            let (device, ox, oy) = self.engine.layout().get(id).map_or_else(
+                || (entry.session.remote_device().clone(), 0.0, 0.0),
+                |p| (p.info.clone(), p.origin_x_mm, p.origin_y_mm),
+            );
             out.push(HubPeerSnapshot {
-                device: entry.session.remote_device().clone(),
+                device,
                 fingerprint: entry.session.remote_fingerprint().short_code(),
                 origin_x_mm: ox,
                 origin_y_mm: oy,
@@ -2023,6 +2199,33 @@ impl DeskHubRuntime {
         }
         out.sort_by(|a, b| a.device.id.cmp(&b.device.id));
         out
+    }
+
+    fn build_diagnostics_snapshot(&self) -> DiagnosticsSnapshot {
+        let owned: Vec<(String, String, bool, f64)> = self
+            .peers
+            .iter()
+            .map(|(id, entry)| {
+                let _ = entry.connected_at;
+                (
+                    id.as_str().to_owned(),
+                    entry.session.remote_addr().to_string(),
+                    entry.is_outbound,
+                    entry.session.rtt().as_secs_f64() * 1000.0,
+                )
+            })
+            .collect();
+        let inputs: Vec<ActivePeerRttInput<'_>> = owned
+            .iter()
+            .map(|(id, addr, is_out, rtt_ms)| ActivePeerRttInput {
+                peer_id: id.as_str(),
+                remote_addr: addr.as_str(),
+                is_outbound: *is_out,
+                current_rtt_ms: *rtt_ms,
+            })
+            .collect();
+        self.flight
+            .snapshot(self.local_device.id.as_str(), self.now_ms(), &inputs)
     }
 
     fn build_local_state_snapshot(&self) -> AgentStateSnapshot {
@@ -2059,6 +2262,7 @@ impl DeskHubRuntime {
         }
         let capture = Arc::clone(&self.screen_capture);
         let notify = self.notify_tx.clone();
+        let bulk_tx_counter = self.flight.bulk_bytes_tx_counter();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || capture.capture_screen(&req))
                 .await
@@ -2066,6 +2270,7 @@ impl DeskHubRuntime {
                 .and_then(|r| r.map_err(|e| e.to_string()));
             match result {
                 Ok(captured) => {
+                    let byte_len = captured.bytes.len() as u64;
                     if let Err(e) = session.send_screenshot_bulk(&captured).await {
                         let _ = notify.send(HubNotification::Warning(format!(
                             "send screenshot bulk failed: {e}"
@@ -2074,6 +2279,8 @@ impl DeskHubRuntime {
                             request_id,
                             error: e.to_string(),
                         });
+                    } else {
+                        bulk_tx_counter.fetch_add(byte_len, Ordering::Relaxed);
                     }
                 }
                 Err(error) => {
@@ -2132,6 +2339,15 @@ impl DeskHubRuntime {
         let now_ms = self.now_ms();
         let now = Instant::now();
         self.broadcast_control(&ControlMessage::Heartbeat { sent_at_ms: now_ms });
+        if self.engine.focus().is_remote() {
+            let active = self.engine.focus().active_device.clone();
+            let mask = self.engine.remote_modifier_mask();
+            let _ = self.enqueue_control(&active, ControlMessage::ModifierSync { mask });
+        }
+        for (peer_id, peer) in &self.peers {
+            self.flight
+                .observe_peer_rtt(peer_id.as_str(), peer.session.rtt().as_secs_f64() * 1000.0);
+        }
         self.sweep_expired_pending_rpcs(now);
 
         // Receiver-side dead-man's switch: if local injector holds synthetic keys/buttons and
@@ -2149,7 +2365,14 @@ impl DeskHubRuntime {
             };
             if controller_silent {
                 let _ = self.injector.release_all();
-                if let Some(id) = self.controlling_peer.take() {
+                let silent_id = self.controlling_peer.take();
+                self.flight.record_event(
+                    now_ms,
+                    FlightEventKind::DeadMansSwitch,
+                    silent_id.as_ref().map(DeviceId::as_str),
+                    "released all held local inputs after controller silence",
+                );
+                if let Some(id) = silent_id {
                     let _ = self.notify_tx.send(HubNotification::Warning(format!(
                         "controlling peer `{id}` went silent; released all held local inputs"
                     )));
@@ -2317,6 +2540,7 @@ impl DeskHubRuntime {
         let clipboard = Arc::clone(&self.clipboard);
         let session = peer.session.clone();
         let notify = self.notify_tx.clone();
+        let bulk_tx_counter = self.flight.bulk_bytes_tx_counter();
         tokio::spawn(async move {
             let bytes = match tokio::task::spawn_blocking(move || {
                 clipboard.read_local_bytes(&mime_type).map(|b| (mime_type, b))
@@ -2337,6 +2561,7 @@ impl DeskHubRuntime {
                     return;
                 }
             };
+            let byte_len = bytes.1.len() as u64;
             if let Err(e) = session
                 .send_clipboard_bulk(offer_id, bytes.0, &bytes.1)
                 .await
@@ -2344,6 +2569,8 @@ impl DeskHubRuntime {
                 let _ = notify.send(HubNotification::Warning(format!(
                     "clipboard bulk send failed: {e}"
                 )));
+            } else {
+                bulk_tx_counter.fetch_add(byte_len, Ordering::Relaxed);
             }
         });
     }
@@ -2372,8 +2599,10 @@ impl DeskHubRuntime {
         let active_sends = Arc::clone(&self.active_shelf_sends);
         let session = peer.session.clone();
         let notify = self.notify_tx.clone();
+        let bulk_tx_counter = self.flight.bulk_bytes_tx_counter();
         tokio::spawn(async move {
             for (rel_path, src_path) in offer.files {
+                let file_len = tokio::fs::metadata(&src_path).await.map_or(0, |m| m.len());
                 if let Err(e) = session
                     .send_shelf_file_bulk(payload_id, rel_path, &src_path)
                     .await
@@ -2381,6 +2610,8 @@ impl DeskHubRuntime {
                     let _ = notify.send(HubNotification::Warning(format!(
                         "shelf file send failed: {e}"
                     )));
+                } else {
+                    bulk_tx_counter.fetch_add(file_len, Ordering::Relaxed);
                 }
             }
             active_sends.lock().expect("active shelf lock").remove(&key);
@@ -2428,7 +2659,7 @@ impl DeskHubRuntime {
         }
     }
 
-    fn execute_effect(&self, effect: EngineEffect) {
+    fn execute_effect(&mut self, effect: EngineEffect) {
         match effect {
             EngineEffect::CaptureLocalInput { lock_cursor } => {
                 let _ = self.capture.set_capture_locked(lock_cursor);
@@ -2440,8 +2671,10 @@ impl DeskHubRuntime {
                 let _ = self.capture.release_and_warp(warp_x_px, warp_y_px);
             }
             EngineEffect::SendDatagram { target, frame } => {
-                if let Some(peer) = self.peers.get(&target) {
-                    let _ = peer.session.send_datagram(&frame);
+                if let Some(peer) = self.peers.get(&target)
+                    && peer.session.send_datagram(&frame).is_ok()
+                {
+                    self.flight.inc_datagrams_tx();
                 }
             }
             EngineEffect::SendControl { target, message } => {
@@ -2451,6 +2684,12 @@ impl DeskHubRuntime {
                 self.broadcast_control(&message);
             }
             EngineEffect::FocusChanged(state) => {
+                self.flight.record_event(
+                    self.now_ms(),
+                    FlightEventKind::FocusChanged,
+                    Some(state.active_device.as_str()),
+                    format!("reason={:?} gen={}", state.reason, state.generation),
+                );
                 let _ = self.notify_tx.send(HubNotification::FocusChanged(state));
             }
             EngineEffect::FetchClipboardPayload {
@@ -2476,6 +2715,12 @@ impl DeskHubRuntime {
                 let _ = self.edge_catcher.set_active_edge(edge, count);
             }
             EngineEffect::DiagnosticWarning(msg) => {
+                self.flight.record_event(
+                    self.now_ms(),
+                    FlightEventKind::Warning,
+                    None,
+                    msg.clone(),
+                );
                 let _ = self.notify_tx.send(HubNotification::Warning(msg));
             }
         }
@@ -3047,5 +3292,348 @@ mod tests {
         assert!(map.contains_key(&2));
         assert!(matches!(rx_old.try_recv(), Ok(Err(msg)) if msg.contains("timed out")));
         assert!(rx_fresh.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn modifier_sync_idempotently_heals_drifted_modifiers_without_disturbing_active_keys() {
+        let hub_dev = make_device("hub-mod", Platform::Windows, 2560, 1440, 27.0);
+        let peer_dev = make_device("peer-mod", Platform::MacOs, 2560, 1440, 27.0);
+
+        let hub_node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            hub_dev.clone(),
+            NodeIdentity::generate("hub-mod").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr = hub_node.local_addr().unwrap();
+        let peer_node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            peer_dev.clone(),
+            NodeIdentity::generate("peer-mod").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (hs, ps) = tokio::join!(hub_node.accept(), peer_node.connect(addr));
+        let (hub_mock, hub_bundle) = MockPlatform::create();
+        let (services, rx) = split_platform_bundle(hub_bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let hub = DeskHubRuntime::spawn(hub_dev, services, rx, cfg).unwrap();
+
+        hub.send(HubCommand::AddPeer {
+            session: hs.unwrap().unwrap(),
+            preferred_edge: Some(Edge::Right),
+            origin_mm: None,
+        })
+        .unwrap();
+        assert_eq!(hub.client().list_peers().await.unwrap().len(), 1);
+
+        let ps = ps.unwrap();
+        // Press ShiftLeft, ControlLeft, AltRight, and non-modifier KeyA on receiver.
+        for code in [
+            KeyCode::ShiftLeft,
+            KeyCode::ControlLeft,
+            KeyCode::AltRight,
+            KeyCode::KeyA,
+        ] {
+            ps.send_control(&ControlMessage::Key {
+                code,
+                state: KeyState::Down,
+            })
+            .await
+            .unwrap();
+        }
+
+        let mut all_down = false;
+        for _ in 0..50 {
+            let held = hub_mock.held_keys();
+            if held.contains(&KeyCode::ShiftLeft)
+                && held.contains(&KeyCode::ControlLeft)
+                && held.contains(&KeyCode::AltRight)
+                && held.contains(&KeyCode::KeyA)
+            {
+                all_down = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(all_down, "expected all 4 test keys down before ModifierSync");
+
+        // Send ModifierSync indicating ONLY ControlLeft is truly held on host.
+        ps.send_control(&ControlMessage::ModifierSync {
+            mask: unbezel_proto::MODIFIER_CONTROL_LEFT,
+        })
+        .await
+        .unwrap();
+
+        let mut healed = false;
+        for _ in 0..50 {
+            let held = hub_mock.held_keys();
+            if !held.contains(&KeyCode::ShiftLeft)
+                && !held.contains(&KeyCode::AltRight)
+                && held.contains(&KeyCode::ControlLeft)
+                && held.contains(&KeyCode::KeyA)
+            {
+                healed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            healed,
+            "ModifierSync must release drifted ShiftLeft+AltRight while preserving ControlLeft+KeyA"
+        );
+
+        let diag_after_first = hub.client().diagnostics().await.unwrap();
+        assert_eq!(diag_after_first.counters.modifier_healings, 2);
+
+        // Sending identical ModifierSync again must be 100% idempotent (no extra healings).
+        ps.send_control(&ControlMessage::ModifierSync {
+            mask: unbezel_proto::MODIFIER_CONTROL_LEFT,
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let diag_after_second = hub.client().diagnostics().await.unwrap();
+        assert_eq!(diag_after_second.counters.modifier_healings, 2);
+        assert!(hub_mock.held_keys().contains(&KeyCode::ControlLeft));
+        assert!(hub_mock.held_keys().contains(&KeyCode::KeyA));
+
+        ps.close("done");
+        peer_node.close("done");
+        hub_node.close("done");
+        let _ = hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_display_hotplug_propagates_live_without_dropping_session() {
+        let dev_a = make_device("hub-disp-a", Platform::Windows, 2560, 1440, 27.0);
+        let dev_b = make_device("hub-disp-b", Platform::MacOs, 1728, 1117, 14.2);
+
+        let node_a = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_a.clone(),
+            NodeIdentity::generate("hub-disp-a").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr_a = node_a.local_addr().unwrap();
+        let node_b = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_b.clone(),
+            NodeIdentity::generate("hub-disp-b").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (sa, sb) = tokio::join!(node_a.accept(), node_b.connect(addr_a));
+        let (_mock_a, bundle_a) = MockPlatform::create();
+        let (services_a, rx_a) = split_platform_bundle(bundle_a).unwrap();
+        let mut cfg_a = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_a.poll_local_clipboard = false;
+        let mut hub_a = DeskHubRuntime::spawn(dev_a.clone(), services_a, rx_a, cfg_a).unwrap();
+
+        let (_mock_b, bundle_b) = MockPlatform::create();
+        let (services_b, rx_b) = split_platform_bundle(bundle_b).unwrap();
+        let mut cfg_b = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_b.poll_local_clipboard = false;
+        let hub_b = DeskHubRuntime::spawn(dev_b.clone(), services_b, rx_b, cfg_b).unwrap();
+
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa.unwrap().unwrap(),
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_b
+            .send(HubCommand::AddPeer {
+                session: sb.unwrap(),
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .unwrap();
+
+        assert_eq!(hub_a.client().list_peers().await.unwrap().len(), 1);
+        assert_eq!(hub_b.client().list_peers().await.unwrap().len(), 1);
+
+        // Drain initial notifications on hub_a before hot-plugging hub_b's display.
+        while hub_a.notifications.try_recv().is_ok() {}
+
+        // Hot-plug a 32" 6K external monitor on hub_b.
+        let hotplugged = DisplaySpec::from_diagonal_inches(6016, 3384, 32.0, 2.0);
+        hub_b.client().update_local_display(hotplugged).unwrap();
+
+        // hub_b's local state immediately reflects the hot-plugged monitor.
+        let b_local = hub_b.client().local_state().await.unwrap();
+        assert_eq!(b_local.device.display, hotplugged);
+
+        // hub_a receives DisplayMetricsUpdated, emits LayoutChanged, and updates peer_b's display live.
+        let mut saw_updated_layout = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(HubNotification::LayoutChanged(peers))) =
+                tokio::time::timeout(Duration::from_millis(200), hub_a.notifications.recv()).await
+                && peers
+                    .iter()
+                    .any(|p| p.device.id == dev_b.id && p.device.display == hotplugged)
+            {
+                saw_updated_layout = true;
+                break;
+            }
+        }
+        assert!(
+            saw_updated_layout,
+            "hub_a must emit LayoutChanged with hot-plugged peer DisplaySpec without dropping session"
+        );
+
+        let peers_a = hub_a.client().list_peers().await.unwrap();
+        assert_eq!(peers_a.len(), 1);
+        assert!(peers_a[0].connected);
+        assert_eq!(peers_a[0].device.display, hotplugged);
+
+        // Diagnostics records display updates on both ends + tracks RTT and flight events.
+        let diag_a = hub_a.client().diagnostics().await.unwrap();
+        let diag_b = hub_b.client().diagnostics().await.unwrap();
+        assert!(diag_a.counters.display_updates >= 1);
+        assert!(diag_b.counters.display_updates >= 1);
+        assert_eq!(diag_a.peer_rtt.len(), 1);
+
+        node_a.close("done");
+        node_b.close("done");
+        let _ = hub_a.shutdown().await;
+        let _ = hub_b.shutdown().await;
+    }
+
+    fn bind_test_node(dev: &DeviceInfo) -> QuicNode {
+        QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev.clone(),
+            NodeIdentity::generate(dev.id.as_str()).unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn host_heartbeat_modifier_sync_and_flight_recorder_counters_work_end_to_end() {
+        let dev_a = make_device("hub-sync-a", Platform::Windows, 2560, 1440, 27.0);
+        let dev_b = make_device("hub-sync-b", Platform::Windows, 2560, 1440, 27.0);
+
+        let node_a = bind_test_node(&dev_a);
+        let addr_a = node_a.local_addr().unwrap();
+        let node_b = bind_test_node(&dev_b);
+
+        let (sa, sb) = tokio::join!(node_a.accept(), node_b.connect(addr_a));
+        let (mock_a, bundle_a) = MockPlatform::create();
+        let (services_a, rx_a) = split_platform_bundle(bundle_a).unwrap();
+        let mut cfg_a = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_a.poll_local_clipboard = false;
+        cfg_a.heartbeat_interval = Duration::from_millis(30);
+        let hub_a = DeskHubRuntime::spawn(dev_a.clone(), services_a, rx_a, cfg_a).unwrap();
+
+        let (mock_b, bundle_b) = MockPlatform::create();
+        let (services_b, rx_b) = split_platform_bundle(bundle_b).unwrap();
+        let mut cfg_b = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_b.poll_local_clipboard = false;
+        cfg_b.heartbeat_interval = Duration::from_millis(30);
+        let hub_b = DeskHubRuntime::spawn(dev_b.clone(), services_b, rx_b, cfg_b).unwrap();
+
+        let sa = sa.unwrap().unwrap();
+        let sa_warp = sa.clone();
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa,
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_b
+            .send(HubCommand::AddPeer {
+                session: sb.unwrap(),
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .unwrap();
+
+        assert_eq!(hub_a.client().list_peers().await.unwrap().len(), 1);
+        assert_eq!(hub_b.client().list_peers().await.unwrap().len(), 1);
+
+        // Focus B from A and hold ShiftLeft on A -> propagates to B.
+        hub_a
+            .send(HubCommand::FocusDevice {
+                target: dev_b.id.clone(),
+            })
+            .unwrap();
+        let _ = hub_a.client().local_state().await.unwrap();
+        mock_a.emit_event(PlatformEvent::Key {
+            code: KeyCode::ShiftLeft,
+            state: KeyState::Down,
+            now_ms: 10,
+        });
+
+        let mut shift_down = false;
+        for _ in 0..50 {
+            if mock_b.held_keys().contains(&KeyCode::ShiftLeft) {
+                shift_down = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(shift_down, "ShiftLeft must reach peer B");
+
+        // Artificially inject a drifted AltLeft directly on B's injector.
+        mock_b.key(KeyCode::AltLeft, KeyState::Down).unwrap();
+        assert!(mock_b.held_keys().contains(&KeyCode::AltLeft));
+
+        // Host A's periodic heartbeat ModifierSync heals AltLeft on B while preserving ShiftLeft!
+        let mut healed_by_hb = false;
+        for _ in 0..50 {
+            let held = mock_b.held_keys();
+            if !held.contains(&KeyCode::AltLeft) && held.contains(&KeyCode::ShiftLeft) {
+                healed_by_hb = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            healed_by_hb,
+            "periodic host ModifierSync must heal drifted AltLeft while keeping ShiftLeft held"
+        );
+
+        // Send valid warp seq=10 then stale warp seq=5; verify stale_warps_dropped counter increments.
+        sa_warp
+            .send_datagram(&DatagramFrame::PointerWarp {
+                seq: 10,
+                x_px: 300.0,
+                y_px: 200.0,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        sa_warp
+            .send_datagram(&DatagramFrame::PointerWarp {
+                seq: 5,
+                x_px: 10.0,
+                y_px: 10.0,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let diag_b = hub_b.client().diagnostics().await.unwrap();
+        assert!(diag_b.counters.modifier_healings >= 1);
+        assert!(diag_b.counters.datagrams_rx >= 2);
+        assert_eq!(diag_b.counters.stale_warps_dropped, 1);
+
+        node_a.close("done");
+        node_b.close("done");
+        let _ = hub_a.shutdown().await;
+        let _ = hub_b.shutdown().await;
     }
 }
