@@ -1,4 +1,4 @@
-//! A Finder drop must never land in, or overwrite a similarly named file in, the inbox.
+//! A desktop drop must never land in, or overwrite a similarly named file in, the inbox.
 //! Each peer connection owns its own requests. Only files from the advertised manifest
 //! can enter a private staging directory, and the consumer sees it only after all arrive.
 use std::{
@@ -71,7 +71,8 @@ impl TableDrops {
         for entry in entries {
             let path = sanitize_relative_path(&entry.relative_path).map_err(|e| e.to_string())?;
             if entry.is_dir
-                || path.to_str() != Some(&entry.relative_path)
+                // Wire paths always use '/', even when PathBuf joins components with '\'.
+                || path.to_string_lossy().replace('\\', "/") != entry.relative_path
                 || !remaining.insert(entry.relative_path.clone())
             {
                 return Err("文件列表包含重复或无效的路径".into());

@@ -497,6 +497,16 @@ impl AppSnapshot {
             .filter(|peer| self.is_screen_peer(peer))
     }
 
+    /// Checks whether moving `moving_id` to `(x, y)` overlaps the local display or any OTHER
+    /// visible cross-screen peer, ignoring invisible `Pocket` / table-only peers.
+    pub(crate) fn screen_position_overlaps(&self, moving_id: &str, pos: (f32, f32)) -> bool {
+        let Some(local) = self.local_device.as_ref() else {
+            return false;
+        };
+        let visible: Vec<HubPeerSnapshot> = self.screen_peers().cloned().collect();
+        layout_position_overlaps(local, &visible, moving_id, pos)
+    }
+
     pub(crate) fn profile_for_peer(&self, peer: &HubPeerSnapshot) -> Option<&PeerProfileInfo> {
         let fp = self
             .peer_fingerprints
@@ -514,10 +524,34 @@ impl AppSnapshot {
     }
 
     pub(crate) fn peer_relation(&self, device_id: &str) -> PeerRelation {
-        self.peer_fingerprints
+        let fp = self
+            .peer_fingerprints
             .get(device_id)
-            .and_then(|fp| self.peer_profiles.get(fp))
-            .map_or(PeerRelation::Personal, |p| p.relation)
+            .map(String::as_str)
+            .or_else(|| {
+                self.connected_peers
+                    .iter()
+                    .find(|p| p.device.id.as_str() == device_id)
+                    .map(|p| p.fingerprint.as_str())
+            })
+            .map(|raw| raw.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        let Some(fp) = fp else {
+            return PeerRelation::CircleMember;
+        };
+        if let Some(profile) = self.peer_profiles.get(&fp) {
+            return profile.relation;
+        }
+        if self
+            .trusted_fingerprints
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&fp))
+            || self.peer_profiles.is_empty()
+        {
+            PeerRelation::Personal
+        } else {
+            PeerRelation::CircleMember
+        }
     }
 
     pub(crate) fn is_peer_personal(&self, device_id: &str) -> bool {
@@ -824,6 +858,144 @@ mod tests {
         let visible: Vec<_> = snap.screen_peers().map(|p| p.device.id.as_str()).collect();
         assert_eq!(visible, ["desktop", "android"]);
         assert_eq!(snap.connected_peers.len(), 6);
+    }
+
+    #[test]
+    fn screen_position_overlaps_ignores_invisible_pocket_and_circle_peers() {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
+        };
+        let mut snap = AppSnapshot {
+            local_device: Some(DeviceInfo::new(
+                DeviceId::new("小丁"),
+                "小丁",
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec {
+                    pixel_width: 1728,
+                    pixel_height: 1117,
+                    physical_width_mm: 344.24,
+                    physical_height_mm: 222.52,
+                    scale_factor: 2.0,
+                },
+                DeviceCapabilities::desktop_full(),
+            )),
+            ..AppSnapshot::default()
+        };
+        let specs = [
+            ("superbia", "78CE-BA6D-5136", Platform::Windows, DeviceRole::Control, PeerRelation::Personal, 810.0, 350.0, -810.0, -127.0),
+            ("win", "4F7A-78F5-747D", Platform::Windows, DeviceRole::Pocket, PeerRelation::CircleMember, 797.0, 334.0, 344.24, -111.48),
+            ("mac", "1189-F2B1-9EE7", Platform::MacOs, DeviceRole::Pocket, PeerRelation::CircleMember, 301.21, 195.63, 43.0, -196.0),
+            ("android", "69BE-7719-F14B", Platform::Android, DeviceRole::Control, PeerRelation::Personal, 72.7, 158.0, 100.0, 222.52),
+        ];
+        for (id, fp, platform, role, relation, w, h, ox, oy) in specs {
+            let policy = PeerAccessPolicy::for_relation(relation);
+            snap.peer_fingerprints.insert(id.to_owned(), fp.to_owned());
+            snap.peer_profiles.insert(
+                fp.to_owned(),
+                PeerProfileInfo {
+                    relation,
+                    policy,
+                    ..Default::default()
+                },
+            );
+            snap.connected_peers.push(HubPeerSnapshot {
+                device: DeviceInfo::new(
+                    DeviceId::new(id),
+                    id,
+                    platform,
+                    role,
+                    DisplaySpec {
+                        pixel_width: 1920,
+                        pixel_height: 1080,
+                        physical_width_mm: w,
+                        physical_height_mm: h,
+                        scale_factor: 1.0,
+                    },
+                    DeviceCapabilities::desktop_full(),
+                ),
+                fingerprint: fp.to_owned(),
+                origin_x_mm: ox,
+                origin_y_mm: oy,
+                rtt_ms: 4.0,
+                remote_addr: String::new(),
+                connected: true,
+            });
+        }
+
+        // Moving Android to the right or top of Mac must succeed despite invisible Pocket peers.
+        assert!(!snap.screen_position_overlaps("android", (344.24, 30.0)));
+        assert!(!snap.screen_position_overlaps("android", (120.0, -158.0)));
+        // Overlapping visible `superbia` on the left or local Mac must still be rejected.
+        assert!(snap.screen_position_overlaps("android", (-100.0, 20.0)));
+        assert!(snap.screen_position_overlaps("android", (100.0, 50.0)));
+    }
+
+    #[test]
+    fn peer_relation_and_upgradable_count_ignore_circle_members_even_when_peer_fingerprints_missing()
+    {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
+        };
+        let mut snap = AppSnapshot {
+            local_update: DeviceUpdateStatus {
+                device: DeviceId::new("小丁"),
+                current_version: "0.2.5".into(),
+                available_version: Some("0.2.7".into()),
+                self_update_supported: true,
+                ..Default::default()
+            },
+            ..AppSnapshot::default()
+        };
+
+        for (id, fp, relation, include_in_fp_map) in [
+            ("superbia", "78CE-BA6D-5136", PeerRelation::Personal, true),
+            ("mac", "1189-F2B1-9EE7", PeerRelation::CircleMember, false),
+            ("win", "4F7A-78F5-747D", PeerRelation::CircleMember, false),
+        ] {
+            if include_in_fp_map {
+                snap.peer_fingerprints.insert(id.to_owned(), fp.to_owned());
+            }
+            snap.peer_profiles.insert(
+                fp.to_owned(),
+                PeerProfileInfo {
+                    relation,
+                    policy: PeerAccessPolicy::for_relation(relation),
+                    ..Default::default()
+                },
+            );
+            snap.connected_peers.push(HubPeerSnapshot {
+                device: DeviceInfo::new(
+                    DeviceId::new(id),
+                    id,
+                    Platform::Windows,
+                    DeviceRole::Control,
+                    DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                    DeviceCapabilities::desktop_full(),
+                ),
+                fingerprint: fp.to_owned(),
+                origin_x_mm: 0.0,
+                origin_y_mm: 0.0,
+                rtt_ms: 3.0,
+                remote_addr: String::new(),
+                connected: true,
+            });
+            snap.peer_updates.insert(
+                id.to_owned(),
+                DeviceUpdateStatus {
+                    device: DeviceId::new(id),
+                    current_version: "0.2.5".into(),
+                    available_version: Some("0.2.7".into()),
+                    self_update_supported: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        assert!(snap.is_peer_personal("superbia"));
+        assert!(!snap.is_peer_personal("mac"));
+        assert!(!snap.is_peer_personal("win"));
+        assert_eq!(snap.upgradable_device_count(), 2);
     }
 
     #[test]

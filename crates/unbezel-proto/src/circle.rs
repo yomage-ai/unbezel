@@ -338,7 +338,7 @@ impl SharedTableItem {
     }
 }
 
-/// Only sent after the phone opted in using a legacy-safe TableSyncRequest.
+/// Only sent after the phone opted in using a legacy-safe `TableSyncRequest`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MobileTable {
     Directory(Vec<(String, String)>),
@@ -434,4 +434,14 @@ pub struct SpaceSyncMessage {
     pub attestation: SpaceAttestation,
     /// Present only when sending to a locally verified `PeerRelation::Personal` peer.
     pub personal: Option<PersonalSpaceSync>,
+}
+
+/// Synchronized physical millimeter screen layout exchanged across a user's `Personal` devices.
+/// Only transmitted after negotiating `LAYOUT_SYNC_CAP_PROBE` so legacy v3 peers stay compatible.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeskLayoutSync {
+    pub updated_at_ms: u64,
+    /// Physical millimeter origins `(device_id, origin_x_mm, origin_y_mm)` in the sender's
+    /// coordinate frame (including the sender itself at `(0.0, 0.0)`).
+    pub positions: Vec<(DeviceId, f32, f32)>,
 }

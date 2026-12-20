@@ -1448,7 +1448,8 @@ impl LivePeerRuntime {
             | ControlMessage::CircleInviteReply(_)
             | ControlMessage::DiagnosticsRequest { .. }
             | ControlMessage::DiagnosticsResponse(_)
-            | ControlMessage::SpaceSync(_) => {}
+            | ControlMessage::SpaceSync(_)
+            | ControlMessage::DeskLayoutSync(_) => {}
         }
     }
 

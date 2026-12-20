@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
@@ -93,6 +94,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvListeningSubtitle: TextView
     private lateinit var tvListenAddr: TextView
     private lateinit var btnCopyListenAddr: MaterialButton
+    private lateinit var cardAccessibilityWarning: View
+    private lateinit var btnEnableAccessibility: MaterialButton
     private lateinit var llSavedOptionsRow: View
     private lateinit var swAutoConnect: MaterialSwitch
     private lateinit var btnSavedMore: ImageButton
@@ -293,6 +296,8 @@ class MainActivity : AppCompatActivity() {
         tvListeningSubtitle = findViewById(R.id.tvListeningSubtitle)
         tvListenAddr = findViewById(R.id.tvListenAddr)
         btnCopyListenAddr = findViewById(R.id.btnCopyListenAddr)
+        cardAccessibilityWarning = findViewById(R.id.cardAccessibilityWarning)
+        btnEnableAccessibility = findViewById(R.id.btnEnableAccessibility)
         llSavedOptionsRow = findViewById(R.id.llSavedOptionsRow)
         swAutoConnect = findViewById(R.id.swAutoConnect)
         btnSavedMore = findViewById(R.id.btnSavedMore)
@@ -403,6 +408,9 @@ class MainActivity : AppCompatActivity() {
 
         btnRetrySaved.setOnClickListener {
             sendServiceAction(if (UnbezelState.mode == "connecting") UnbezelService.ACTION_STOP else UnbezelService.ACTION_RETRY)
+        }
+        btnEnableAccessibility.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
         swAutoConnect.setOnClickListener { sendServiceAction(UnbezelService.ACTION_AUTO) }
 
@@ -836,8 +844,9 @@ class MainActivity : AppCompatActivity() {
 
         // Subtle Hero capability badge (matches iOS "允许截屏" + Android "可跨屏")
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val controlRoleEnabled = prefs.getBoolean(KEY_CONTROL_ROLE, true)
         val badges = buildList {
-            if (prefs.getBoolean(KEY_CONTROL_ROLE, true) && UnbezelState.accessibilityConnected) add("可跨屏")
+            if (controlRoleEnabled && UnbezelState.accessibilityConnected) add("可跨屏")
             if (prefs.getBoolean(KEY_ALLOW_AGENT, false)) add("允许截屏")
         }
         if (badges.isNotEmpty()) {
@@ -846,6 +855,8 @@ class MainActivity : AppCompatActivity() {
         } else {
             tvHeroBadge.visibility = View.GONE
         }
+        cardAccessibilityWarning.visibility =
+            if (controlRoleEnabled && !UnbezelState.accessibilityConnected) View.VISIBLE else View.GONE
 
         // Hero Inner Sub-cards (Connected vs Saved Offline vs Listening/Connecting)
         if (mode == "connected" && UnbezelState.peerName.isNotEmpty()) {

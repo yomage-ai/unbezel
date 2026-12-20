@@ -384,4 +384,6 @@ pub enum ControlMessage {
     MobileTable(Box<crate::MobileTable>),
     /// User/space-scoped Shared Circle attestation and Personal-space sync (negotiated via probe).
     SpaceSync(Box<crate::SpaceSyncMessage>),
+    /// Synchronized physical screen layout across a user's Personal devices (negotiated via probe).
+    DeskLayoutSync(Box<crate::DeskLayoutSync>),
 }

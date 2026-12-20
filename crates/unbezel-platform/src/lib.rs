@@ -128,6 +128,8 @@ pub fn os_drag_has_files() -> bool {
     }
 }
 
+pub const SUPPORTS_FILE_DRAG: bool = cfg!(any(target_os = "macos", windows));
+
 /// Starts a native OS drag-and-drop session carrying local files/folders out of Unbezel's UI
 /// (e.g., dragging from the Shared Coffee Table onto Desktop, Finder, or another app).
 pub fn start_os_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
@@ -135,31 +137,45 @@ pub fn start_os_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformEr
     {
         mac::start_file_drag(paths)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        win::drag::start_local(paths)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = paths;
         Err(PlatformError::Unsupported(
-            "native outbound file drag is currently implemented on macOS".to_owned(),
+            "此平台请点击卡片下载".to_owned(),
         ))
     }
 }
 
-/// Each promised root is a filename or folder. The callback runs on a background
-/// queue only when the receiver accepts the drop, and yields a private copy to move.
+/// A promised path is relative to the private staging directory. The callback
+/// runs only when the receiver requests the contents of a dropped item.
 pub type PrepareDroppedFile =
     std::sync::Arc<dyn Fn(&std::path::Path) -> Result<std::path::PathBuf, String> + Send + Sync>;
 
 pub fn start_os_promised_file_drag(
-    roots: &[(std::path::PathBuf, bool)],
+    entries: &[(std::path::PathBuf, bool)],
     prepare: &PrepareDroppedFile,
 ) -> Result<(), PlatformError> {
     #[cfg(target_os = "macos")]
     {
-        mac::start_promised_drag(roots, prepare)
+        // Finder requests one promise per root. Explorer enumerates nested files too.
+        let roots: Vec<_> = entries
+            .iter()
+            .filter(|(p, _)| p.components().count() == 1)
+            .cloned()
+            .collect();
+        mac::start_promised_drag(&roots, prepare)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        let _ = (roots, prepare);
+        win::drag::start_promised(entries, prepare)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (entries, prepare);
         Err(PlatformError::Unsupported("此平台请点击卡片下载".into()))
     }
 }
@@ -170,7 +186,11 @@ pub fn os_outbound_drag_active() -> bool {
     {
         mac::is_outbound_drag_active()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        win::drag::active()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         false
     }
@@ -284,6 +304,33 @@ pub fn disconnect_windows_elevated_input() -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         true
+    }
+}
+
+/// The docked drawer lives on the primary work area. Hook coordinates can
+/// instead cover a virtual desktop that begins left of or above that screen.
+#[derive(Debug, Clone, Copy)]
+pub struct DrawerScreen {
+    pub display: DisplaySpec,
+    pub logical_origin: (f32, f32),
+    pub hook_origin: (f32, f32),
+}
+
+impl DrawerScreen {
+    pub fn query(display: DisplaySpec) -> Self {
+        #[cfg(windows)]
+        if let Some(screen) = win::drawer_screen(display) {
+            return screen;
+        }
+        Self {
+            display,
+            logical_origin: (0.0, 0.0),
+            hook_origin: (0.0, 0.0),
+        }
+    }
+
+    pub fn local(&self, x: f32, y: f32) -> (f32, f32) {
+        (x - self.hook_origin.0, y - self.hook_origin.1)
     }
 }
 

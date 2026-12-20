@@ -2138,7 +2138,7 @@ impl UnbezelApp {
             if count > 0 {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     ui.text(format!("{count} 项")).text_sm().font_semibold();
-                    ui.text(if cfg!(target_os = "macos") {
+                    ui.text(if unbezel_platform::SUPPORTS_FILE_DRAG {
                         "拖入分享，拖出保存，在茶几内拖动可调整位置"
                     } else {
                         "拖入文件即可分享，拖动卡片可调整位置"
@@ -3902,9 +3902,16 @@ impl UnbezelApp {
             .as_deref()
             .or_else(|| {
                 self.snap
-                    .peer_updates
-                    .values()
-                    .find_map(|u| u.release_notes.as_deref())
+                    .connected_peers
+                    .iter()
+                    .filter(|p| self.snap.is_peer_personal(p.device.id.as_str()))
+                    .find_map(|p| {
+                        self.snap
+                            .peer_updates
+                            .get(p.device.id.as_str())?
+                            .release_notes
+                            .as_deref()
+                    })
             })
             .unwrap_or_default()
             .trim();

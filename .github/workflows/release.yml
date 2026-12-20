@@ -212,7 +212,7 @@ jobs:
           python3 scripts/generate-update-manifest.py \
             --version "${VERSION}" \
             --base-url "${BASE_URL}" \
-            --notes "Unbezel v${VERSION} 正式版：修复移动端入站配对重复弹窗与 8 秒超时断连、新增桌面端单实例锁防止双开闪烁、恢复桌面端侧栏手动「检查更新」入口，并全新对齐 Android 四标签界面与 iOS 体验（新增电脑画面远端操控并下沉 Rust 共享移动核心）。" \
+            --notes "Unbezel v${VERSION} 正式版：新增 Windows 共享茶几原生拖出文件到桌面/资源管理器与多屏缩放适配；修复 Mac 与 Windows 跨屏鼠标漂移与落点偏差（Windows 改为浮点绝对坐标注入并统一提权助手 DPI）；修复隐藏的家人/仅茶几设备阻挡屏幕拖动与更新台数误算；支持同用户电脑自动互连与屏幕排布实时同步；新增 Android 无障碍开启提醒、加固悬浮光标调度并修复空间茶几水平抖动。" \
             "${ARGS[@]}" \
             --out release-artifacts/latest.json
           cat release-artifacts/latest.json

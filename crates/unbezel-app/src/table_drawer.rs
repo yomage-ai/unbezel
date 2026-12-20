@@ -137,8 +137,37 @@ fn drawer_window_bounds(
     display: Option<DisplaySpec>,
     frame: DrawerFrame,
 ) -> (f32, f32, f32, f32) {
+    let screen = display.map(unbezel_platform::DrawerScreen::query);
+    let (left, top) = screen.map_or((0.0, 0.0), |s| s.logical_origin);
+    let (x, y, w, h) = docked_bounds(edge, screen.map(|s| s.display), frame);
+    (left + x, top + y, w, h)
+}
+
+fn drawer_pointer(ui: &Ui<'_>) -> Option<(f32, f32)> {
+    #[cfg(windows)]
+    {
+        let (index, x, y) = unbezel_platform::win::pointer_on_monitor()?;
+        let monitor = ui.monitors().get(index)?;
+        Some((monitor.bounds.x + x / monitor.scale, monitor.bounds.y + y / monitor.scale))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ui;
+        #[cfg(target_os = "macos")]
+        return unbezel_platform::mac::global_pointer_position();
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+}
+
+fn docked_bounds(
+    edge: Edge,
+    display: Option<DisplaySpec>,
+    frame: DrawerFrame,
+) -> (f32, f32, f32, f32) {
     let (sw, sh) = logical_screen_size(display);
     let top = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
+    let bottom = if cfg!(windows) { 0.0 } else { 52.0 };
     if frame != DrawerFrame::Expanded {
         let side = matches!(edge, Edge::Right | Edge::Left);
         let (w, h) = match frame {
@@ -157,7 +186,7 @@ fn drawer_window_bounds(
             Edge::Top => (x, top, w, h),
             Edge::Right => (sw - w, y, w, h),
             Edge::Left => (0.0, y, w, h),
-            Edge::Bottom => (x, sh - h - 52.0, w, h),
+            Edge::Bottom => (x, sh - h - bottom, w, h),
         };
     }
 
@@ -175,7 +204,7 @@ fn drawer_window_bounds(
         Edge::Bottom => {
             let w = 680.0_f32.min(sw - 32.0);
             let h = 408.0_f32.min(sh - 88.0);
-            (((sw - w) * 0.5).max(8.0), (sh - h - 52.0).max(40.0), w, h)
+            (((sw - w) * 0.5).max(8.0), (sh - h - bottom).max(40.0), w, h)
         }
         Edge::Top => {
             let w = 680.0_f32.min(sw - 32.0);
@@ -1712,12 +1741,12 @@ fn render_coffee_table_canvas_inner(
                         items.iter().find(|it| item_storage_key(it) == *drag_key)
                     && !drag_item.is_text
                 {
-                    let hint = if !cfg!(target_os = "macos") {
+                    let hint = if !unbezel_platform::SUPPORTS_FILE_DRAG {
                         "点击卡片下载文件"
                     } else if !drag_item.local_paths.is_empty()
                         || (!drag_item.is_local && drag_item.source_online)
                     {
-                        "拖出茶几，松开即可保存到桌面或访达"
+                        "拖到桌面或文件夹，松开即可保存"
                     } else {
                         "源文件已移动或来源离线"
                     };
@@ -2329,6 +2358,8 @@ pub(crate) fn render_table_drawer(
         && frame == DrawerFrame::Expanded
     {
         let (sw, sh) = logical_screen_size(display);
+        #[cfg(windows)]
+        let point = drawer_pointer(ui).unwrap_or(point);
         let area = ui
             .monitors()
             .iter()
@@ -2415,9 +2446,8 @@ pub(crate) fn render_table_drawer(
     let pointer_inside = ui
         .pointer()
         .is_some_and(|(x, y)| (0.0..win_w).contains(&x) && (0.0..win_h).contains(&y));
-    // Finder can end a drag without delivering a new local mouse move.
+    // A native drag can end without delivering a new local mouse move.
     // Recheck the actual pointer only when an automatic dismissal is due.
-    #[cfg(target_os = "macos")]
     let pointer_inside = if !pointer_inside
         && state.expanded
         && !state.pinned
@@ -2425,7 +2455,7 @@ pub(crate) fn render_table_drawer(
         && state.auto_collapse_at.is_some_and(|at| at <= now)
         && state.drop_hold_until.is_none_or(|at| at <= now)
         && ui.window_position().is_some_and(|(left, top)| {
-            unbezel_platform::mac::global_pointer_position()
+            drawer_pointer(ui)
                 .is_some_and(|(x, y)| Rect::new(left, top, win_w, win_h).contains(x, y))
         }) {
         // Without a local hover, leaving may not generate a redraw either.
@@ -2639,7 +2669,7 @@ pub(crate) fn render_table_drawer(
                             "松开文件即可分享到当前茶几"
                         } else if let Some((message, _)) = &state.last_drop_feedback {
                             message.as_str()
-                        } else if cfg!(target_os = "macos")
+                        } else if unbezel_platform::SUPPORTS_FILE_DRAG
                             && snap.shared_table_items.iter().any(|item| {
                                 item.circle_id == target_cid
                                     && !item.is_text
@@ -2647,7 +2677,7 @@ pub(crate) fn render_table_drawer(
                                     && (item.source_online || !item.local_paths.is_empty())
                             })
                         {
-                            "点击下载，或拖到桌面和访达"
+                            "点击下载，或拖到桌面和文件夹"
                         } else if state.pinned {
                             "已固定 · 拖入文件即可分享"
                         } else {
@@ -3064,6 +3094,21 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn high_dpi_drawer_has_the_same_logical_size_and_center() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let screen = DisplaySpec::from_diagonal_inches(
+                (1440.0 * scale) as u32, (900.0 * scale) as u32, 14.0, scale,
+            );
+            for edge in [Edge::Top, Edge::Left, Edge::Right] {
+                let actual = docked_bounds(edge, Some(screen), DrawerFrame::Expanded);
+                let expected = docked_bounds(edge, None, DrawerFrame::Expanded);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
     #[test]
     fn floating_placement_uses_the_pointer_monitor_and_stays_inside_its_work_area() {
         let area = Rect::new(-1440.0, 28.0, 1440.0, 850.0);
@@ -3119,7 +3164,9 @@ mod tests {
         assert!(!app.drawer.expanded);
         app.drawer.anim_t = 0.0;
         let collapsed = ctx.frame(&mut surface, &mut app);
-        assert_eq!(collapsed.window_position, Some((1430.0, 421.0)));
+        let display = app.snap.local_device.as_ref().map(|d| d.display);
+        let (x, y, _, _) = drawer_window_bounds(Edge::Right, display, DrawerFrame::Idle);
+        assert_eq!(collapsed.window_position, Some((x, y)));
         assert!(app.drawer.floating.is_none());
     }
 

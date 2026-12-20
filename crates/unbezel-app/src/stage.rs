@@ -9,7 +9,7 @@ use crate::{
     UiCommand, UnbezelApp, brand_ink,
     desk::focus_ink,
     device_icon,
-    state::{AppSnapshot, layout_position_overlaps},
+    state::AppSnapshot,
     truncate_to_width,
 };
 
@@ -445,9 +445,7 @@ struct Placement {
 }
 
 fn overlaps(snap: &AppSnapshot, id: &str, origin: Point) -> bool {
-    snap.local_device
-        .as_ref()
-        .is_some_and(|local| layout_position_overlaps(local, &snap.connected_peers, id, origin))
+    snap.screen_position_overlaps(id, origin)
 }
 
 fn nearest_placement(

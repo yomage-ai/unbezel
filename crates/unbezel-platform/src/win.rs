@@ -10,6 +10,8 @@
 
 #![allow(unsafe_code, clippy::cast_possible_wrap)]
 
+pub(crate) mod drag;
+
 use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
@@ -88,9 +90,9 @@ use crate::{
     },
     win_elevated::{
         AnchorSettleDecision, ConnectElevatedError, DEFAULT_TYPE_CHUNK_UTF16_UNITS,
-        ElevatedCommand, ElevatedPipeClient, WindowsElevatedInputStatus, evaluate_win_anchor_settle,
-        is_process_elevated, is_scheduled_task_installed, split_utf16_chunks,
-        trigger_remove_scheduled_task_uac, trigger_setup_scheduled_task_uac,
+        ElevatedCommand, ElevatedPipeClient, WinAbsoluteCursor, WindowsElevatedInputStatus,
+        evaluate_win_anchor_settle, is_process_elevated, is_scheduled_task_installed,
+        split_utf16_chunks, trigger_remove_scheduled_task_uac, trigger_setup_scheduled_task_uac,
     },
 };
 
@@ -286,6 +288,84 @@ fn query_virtual_desktop_metrics() -> (i32, i32, u32, u32, u32, u32) {
         let vw = if vw_raw > 0 { vw_raw as u32 } else { prim_w };
         let vh = if vh_raw > 0 { vh_raw as u32 } else { prim_h };
         (vx, vy, vw, vh, prim_w, prim_h)
+    }
+}
+
+pub(crate) fn drawer_screen(mut display: DisplaySpec) -> Option<crate::DrawerScreen> {
+    use windows_sys::Win32::UI::{
+        HiDpi::GetDpiForSystem,
+        WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW},
+    };
+    // SAFETY: SPI_GETWORKAREA writes a single RECT. The global hook reports
+    // physical pixels relative to the upper-left of the virtual desktop.
+    unsafe {
+        let mut area: RECT = std::mem::zeroed();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) == 0 {
+            return None;
+        }
+        let scale = (GetDpiForSystem() as f32 / 96.0).max(1.0);
+        display.pixel_width = (area.right - area.left).max(1) as u32;
+        display.pixel_height = (area.bottom - area.top).max(1) as u32;
+        display.scale_factor = scale;
+        Some(crate::DrawerScreen {
+            display,
+            logical_origin: (area.left as f32 / scale, area.top as f32 / scale),
+            hook_origin: (
+                (area.left - GetSystemMetrics(SM_XVIRTUALSCREEN)) as f32,
+                (area.top - GetSystemMetrics(SM_YVIRTUALSCREEN)) as f32,
+            ),
+        })
+    }
+}
+
+/// Monitor ordinal and pointer offset, in physical pixels. Winit and CPUI
+/// preserve `EnumDisplayMonitors` order, including monitors with mixed DPI.
+pub fn pointer_on_monitor() -> Option<(usize, f32, f32)> {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR};
+
+    struct Search {
+        point: POINT,
+        ordinal: usize,
+        found: Option<(usize, f32, f32)>,
+    }
+    unsafe extern "system" fn visit(_: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> i32 {
+        // SAFETY: EnumDisplayMonitors synchronously passes the Search and a live RECT.
+        let (search, area) = unsafe { (&mut *(data as *mut Search), &*rect) };
+        let POINT { x, y } = search.point;
+        if (area.left..area.right).contains(&x) && (area.top..area.bottom).contains(&y) {
+            search.found = Some((search.ordinal, (x - area.left) as f32, (y - area.top) as f32));
+            return 0;
+        }
+        search.ordinal += 1;
+        1
+    }
+
+    let mut search = Search { point: POINT { x: 0, y: 0 }, ordinal: 0, found: None };
+    // SAFETY: the stack value outlives this synchronous enumeration.
+    unsafe {
+        if GetCursorPos(&raw mut search.point) == 0 { return None; }
+        EnumDisplayMonitors(ptr::null_mut(), ptr::null(), Some(visit), (&raw mut search) as LPARAM);
+    }
+    search.found
+}
+
+/// Windows exposes the data object only to the actual drop target. Exclude
+/// window moves, menus, and our own captured card/scroll gestures beforehand.
+pub fn external_drag_candidate() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GUI_INMENUMODE, GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
+    };
+    // SAFETY: read-only queries on the foreground GUI thread, outside the hook.
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(0, &raw mut info) == 0 || info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE) != 0 {
+            return false;
+        }
+        let mut pid = 0;
+        let window = if info.hwndCapture.is_null() { info.hwndActive } else { info.hwndCapture };
+        GetWindowThreadProcessId(window, &raw mut pid);
+        pid != std::process::id()
     }
 }
 
@@ -870,8 +950,8 @@ impl InputCapture for WinInputCapture {
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         self.globals.awaiting_anchor.store(false, Ordering::Release);
         self.globals.locked.store(false, Ordering::Release);
-        let nx = x_px as i32;
-        let ny = y_px as i32;
+        let nx = x_px.round() as i32;
+        let ny = y_px.round() as i32;
         self.globals.last_x.store(nx, Ordering::Relaxed);
         self.globals.last_y.store(ny, Ordering::Relaxed);
         self.globals.has_last.store(true, Ordering::Relaxed);
@@ -918,7 +998,7 @@ impl InputCapture for WinInputCapture {
 
 #[derive(Debug)]
 struct WinInputInjector {
-    display: Mutex<DisplaySpec>,
+    cursor: Mutex<WinAbsoluteCursor>,
     virt_x: AtomicI32,
     virt_y: AtomicI32,
     held_keys: Mutex<Vec<KeyCode>>,
@@ -931,7 +1011,10 @@ struct WinInputInjector {
 impl WinInputInjector {
     fn new(display: DisplaySpec, virt_x: i32, virt_y: i32) -> Self {
         Self {
-            display: Mutex::new(display),
+            cursor: Mutex::new(WinAbsoluteCursor::new(
+                display.pixel_width,
+                display.pixel_height,
+            )),
             virt_x: AtomicI32::new(virt_x),
             virt_y: AtomicI32::new(virt_y),
             held_keys: Mutex::new(Vec::with_capacity(16)),
@@ -939,6 +1022,25 @@ impl WinInputInjector {
             move_delta_calls: AtomicU64::new(0),
             warp_calls: AtomicU64::new(0),
             inject_latency: HookLatencyTracker::new(),
+        }
+    }
+
+    fn send_absolute_cursor(norm_x: i32, norm_y: i32) {
+        if !Self::send_via_elevated_if_active(&ElevatedCommand::WarpAbsolute { norm_x, norm_y }) {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: norm_x,
+                        dy: norm_y,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            Self::send_inputs_local(&[input]);
         }
     }
 
@@ -1052,23 +1154,15 @@ impl WinInputInjector {
 impl InputInjector for WinInputInjector {
     fn move_delta(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
         let start = Instant::now();
-        let rx = dx.round() as i32;
-        let ry = dy.round() as i32;
-        if !Self::send_via_elevated_if_active(&ElevatedCommand::MoveDelta { dx: rx, dy: ry }) {
-            let input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: rx,
-                        dy: ry,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            Self::send_inputs_local(&[input]);
+        let target = {
+            let mut cursor = self
+                .cursor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cursor.move_delta(dx, dy, || self.cursor_position())
+        };
+        if let Some((norm_x, norm_y)) = target {
+            Self::send_absolute_cursor(norm_x, norm_y);
         }
         self.move_delta_calls.fetch_add(1, Ordering::Relaxed);
         self.inject_latency
@@ -1078,31 +1172,15 @@ impl InputInjector for WinInputInjector {
 
     fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         let start = Instant::now();
-        let display = *self
-            .display
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let w = display.pixel_width.max(1) as f32;
-        let h = display.pixel_height.max(1) as f32;
-        let max_x = (w - 1.0).max(1.0);
-        let max_y = (h - 1.0).max(1.0);
-        let norm_x = ((x_px.clamp(0.0, max_x) * 65535.0) / max_x).round() as i32;
-        let norm_y = ((y_px.clamp(0.0, max_y) * 65535.0) / max_y).round() as i32;
-        if !Self::send_via_elevated_if_active(&ElevatedCommand::WarpAbsolute { norm_x, norm_y }) {
-            let input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: norm_x,
-                        dy: norm_y,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            Self::send_inputs_local(&[input]);
+        let target = {
+            let mut cursor = self
+                .cursor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cursor.warp(x_px, y_px)
+        };
+        if let Some((norm_x, norm_y)) = target {
+            Self::send_absolute_cursor(norm_x, norm_y);
         }
         self.warp_calls.fetch_add(1, Ordering::Relaxed);
         self.inject_latency
@@ -1233,6 +1311,10 @@ impl InputInjector for WinInputInjector {
     }
 
     fn release_all(&self) -> Result<(), PlatformError> {
+        self.cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
         let _ = Self::send_via_elevated_if_active(&ElevatedCommand::ReleaseAll);
         if let Ok(mut keys) = self.held_keys.lock() {
             for code in keys.drain(..) {
@@ -1297,11 +1379,10 @@ impl InputInjector for WinInputInjector {
         let (vx, vy, ..) = query_virtual_desktop_metrics();
         self.virt_x.store(vx, Ordering::Relaxed);
         self.virt_y.store(vy, Ordering::Relaxed);
-        let mut guard = self
-            .display
+        self.cursor
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = display;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update_bounds(display.pixel_width, display.pixel_height);
     }
 
     fn uipi_blocked_count(&self) -> u64 {

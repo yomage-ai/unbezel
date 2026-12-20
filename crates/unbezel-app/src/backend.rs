@@ -30,7 +30,8 @@ use unbezel_platform::{
 use unbezel_proto::{
     APP_VERSION, AgentAction, AgentKeyboardAction, AgentPointerAction, AuthorizedSpace,
     CallerIdentity, CallerKind, CircleInviteOffer, CircleInviteReply, CirclePreset, CommandOutcome,
-    ControlLeaseInfo, ControlMessage, DeviceCapabilities, DeviceId, DeviceInfo, DeviceMode,
+    ControlLeaseInfo, ControlMessage, DeskLayoutSync, DeviceCapabilities, DeviceId, DeviceInfo,
+    DeviceMode,
     DeviceRole, DeviceUpdateStatus, Edge, FocusReason, ImageFormat, MouseButton, PROTOCOL_VERSION,
     PayloadId, PayloadKind, PeerAccessPolicy, PeerRelation, PermissionPolicy, PersonalSpaceSync,
     Platform, RemoteCommandRequest, ScreenCaptureRequest, SharedTableItem, SharedTableKind,
@@ -809,6 +810,7 @@ struct BackendState {
     peer_updates: HashMap<String, DeviceUpdateStatus>,
     update_in_flight: bool,
     pending_space_update_after_check: bool,
+    pending_layout_broadcast: bool,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 }
 
@@ -1006,6 +1008,7 @@ async fn run_backend(
         peer_updates: HashMap::new(),
         update_in_flight: false,
         pending_space_update_after_check: false,
+        pending_layout_broadcast: false,
         internal_tx,
     };
 
@@ -1550,9 +1553,58 @@ impl BackendState {
         }
     }
 
-    /// Auto-connects discovered LAN devices belonging to an authorized member space of our active
-    /// Shared Circles using mutual cryptographic Ed25519 `SpaceAttestation` (zero pairing prompt,
-    /// strictly `CircleMember` Shared Table scope).
+    fn build_desk_layout_sync(&self) -> Option<DeskLayoutSync> {
+        if self.config.device_mode != DeviceMode::Personal || self.config.layout_updated_at_ms == 0 {
+            return None;
+        }
+        let mut positions = Vec::with_capacity(1 + self.connected_peers.len());
+        positions.push((self.local_device.id.clone(), 0.0, 0.0));
+        for peer in &self.connected_peers {
+            if self.is_screen_peer(peer) {
+                positions.push((
+                    peer.device.id.clone(),
+                    peer.origin_x_mm,
+                    peer.origin_y_mm,
+                ));
+            }
+        }
+        (positions.len() >= 2).then_some(DeskLayoutSync {
+            updated_at_ms: self.config.layout_updated_at_ms,
+            positions,
+        })
+    }
+
+    fn send_desk_layout_sync_to_peer(&self, peer_id: &DeviceId) {
+        let Some(ref hub) = self.hub_client else {
+            return;
+        };
+        if self.peer_relation_for_device(peer_id.as_str()) != PeerRelation::Personal {
+            return;
+        }
+        if let Some(msg) = self.build_desk_layout_sync() {
+            let _ = hub.send_desk_layout_sync(peer_id.clone(), msg);
+        }
+    }
+
+    fn broadcast_desk_layout_sync(&self, skip_peer: Option<&DeviceId>) {
+        let peer_ids: Vec<DeviceId> = self
+            .connected_peers
+            .iter()
+            .filter(|p| self.peer_relation_for_device(p.device.id.as_str()) == PeerRelation::Personal)
+            .map(|p| p.device.id.clone())
+            .collect();
+        for pid in peer_ids {
+            if skip_peer.is_some_and(|s| s == &pid) {
+                continue;
+            }
+            self.send_desk_layout_sync_to_peer(&pid);
+        }
+    }
+
+    /// Auto-connects discovered LAN devices belonging either to our own Personal Space (same
+    /// canonical Ed25519 keypair) or to an authorized member space of our active Shared Circles
+    /// using mutual cryptographic Ed25519 `SpaceAttestation` (zero pairing prompt).
+    #[allow(clippy::too_many_lines)]
     fn maybe_auto_connect_circle_spaces(&mut self) {
         if self.effective_require_trusted_pairing() || self.hub_client.is_none() {
             return;
@@ -1565,10 +1617,7 @@ impl BackendState {
         let candidates: Vec<PeerCardDto> = self.discovered.values().cloned().collect();
         for card in candidates {
             let norm_fp = card.fingerprint.trim().to_ascii_uppercase();
-            if norm_fp.is_empty()
-                || card.space_fp.trim().is_empty()
-                || card.space_fp.eq_ignore_ascii_case(&self.space_identity.space_fp)
-            {
+            if norm_fp.is_empty() || card.space_fp.trim().is_empty() {
                 continue;
             }
             if self
@@ -1609,9 +1658,17 @@ impl BackendState {
             {
                 continue;
             }
-            if !self
-                .config
-                .has_authorized_space_fp_for_circles(&card.space_fp, &card.circle_ids, now_ms)
+            let is_same_personal_space = self.config.device_mode == DeviceMode::Personal
+                && card.device_mode == DeviceMode::Personal
+                && card
+                    .space_fp
+                    .eq_ignore_ascii_case(&self.space_identity.space_fp);
+            if !is_same_personal_space
+                && !self.config.has_authorized_space_fp_for_circles(
+                    &card.space_fp,
+                    &card.circle_ids,
+                    now_ms,
+                )
             {
                 continue;
             }
@@ -1774,16 +1831,56 @@ impl BackendState {
         }));
     }
 
-    fn peer_relation_for_device(&self, device_id: &str) -> PeerRelation {
+    fn peer_fingerprint_for_device(&self, device_id: &str) -> Option<String> {
         self.peer_fingerprints
             .get(device_id)
-            .and_then(|fp| self.config.peer_profiles.get(fp))
-            .map_or(PeerRelation::Personal, |p| p.relation)
+            .map(String::as_str)
+            .or_else(|| {
+                self.connected_peers
+                    .iter()
+                    .find(|p| p.device.id.as_str() == device_id)
+                    .map(|p| p.fingerprint.as_str())
+            })
+            .map(|raw| raw.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn peer_relation_for_device(&self, device_id: &str) -> PeerRelation {
+        let Some(fp) = self.peer_fingerprint_for_device(device_id) else {
+            return PeerRelation::CircleMember;
+        };
+        if let Some(profile) = self.config.peer_profiles.get(&fp) {
+            return profile.relation;
+        }
+        if self
+            .config
+            .trusted_fingerprints
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&fp))
+        {
+            PeerRelation::Personal
+        } else {
+            PeerRelation::CircleMember
+        }
+    }
+
+    fn is_screen_peer(&self, peer: &HubPeerSnapshot) -> bool {
+        if !peer.connected || !peer.device.role.accepts_edge_crossing() {
+            return false;
+        }
+        let fp = self
+            .peer_fingerprints
+            .get(peer.device.id.as_str())
+            .map_or(peer.fingerprint.as_str(), String::as_str)
+            .trim()
+            .to_ascii_uppercase();
+        self.config.peer_profiles.get(&fp).is_none_or(|profile| {
+            profile.relation != PeerRelation::CircleMember && profile.policy.input_control
+        })
     }
 
     fn tray_update_summary(&self) -> (Option<String>, usize, bool) {
         let mut best: Option<String> = self.local_update.available_version.clone();
-        let mut count = usize::from(self.local_update.available_version.is_some());
         let mut busy = self.local_update.stage.is_busy();
         for peer in &self.connected_peers {
             let id = peer.device.id.as_str();
@@ -1794,21 +1891,32 @@ impl BackendState {
                 if st.stage.is_busy() {
                     busy = true;
                 }
-                if let Some(ref avail) = st.available_version {
-                    if best
-                        .as_deref()
-                        .is_none_or(|b| is_newer_version(b, avail))
-                    {
-                        best = Some(avail.clone());
-                    }
-                    if st.self_update_supported {
-                        count += 1;
-                    }
-                } else if best
-                    .as_deref()
-                    .is_some_and(|b| is_newer_version(&st.current_version, b))
-                    && st.self_update_supported
+                if let Some(ref avail) = st.available_version
+                    && best.as_deref().is_none_or(|b| is_newer_version(b, avail))
                 {
+                    best = Some(avail.clone());
+                }
+                if best
+                    .as_deref()
+                    .is_none_or(|b| is_newer_version(b, &st.current_version))
+                    && is_newer_version(&self.local_update.current_version, &st.current_version)
+                {
+                    best = Some(st.current_version.clone());
+                }
+            }
+        }
+        let mut count = usize::from(self.local_update.available_version.is_some());
+        for peer in &self.connected_peers {
+            let id = peer.device.id.as_str();
+            if self.peer_relation_for_device(id) != PeerRelation::Personal {
+                continue;
+            }
+            if let Some(st) = self.peer_updates.get(id) {
+                let behind = st.available_version.is_some()
+                    || best
+                        .as_deref()
+                        .is_some_and(|b| is_newer_version(&st.current_version, b));
+                if behind && st.self_update_supported {
                     count += 1;
                 }
             }
@@ -2718,9 +2826,15 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             origin_x_mm,
             origin_y_mm,
         } => {
+            let screen_peers: Vec<HubPeerSnapshot> = st
+                .connected_peers
+                .iter()
+                .filter(|p| st.is_screen_peer(p))
+                .cloned()
+                .collect();
             if crate::state::layout_position_overlaps(
                 &st.local_device,
-                &st.connected_peers,
+                &screen_peers,
                 &device_id,
                 (origin_x_mm, origin_y_mm),
             ) {
@@ -2734,6 +2848,9 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 return;
             }
             // Persist saved_layouts only in HubNotification::LayoutChanged after hub accepts it.
+            st.config.layout_updated_at_ms =
+                now_epoch_ms().max(st.config.layout_updated_at_ms.saturating_add(1));
+            st.pending_layout_broadcast = true;
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.send(HubCommand::UpdateDevicePosition {
                     device_id: DeviceId::new(device_id.as_str()),
@@ -2744,6 +2861,9 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         }
         UiCommand::PlacePeerRelative { device_id, edge } => {
             let parsed = parse_edge(&edge);
+            st.config.layout_updated_at_ms =
+                now_epoch_ms().max(st.config.layout_updated_at_ms.saturating_add(1));
+            st.pending_layout_broadcast = true;
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.send(HubCommand::PlacePeerRelative {
                     device_id: DeviceId::new(device_id.as_str()),
@@ -5021,14 +5141,41 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     .revoked_fingerprints
                     .iter()
                     .any(|r| r.eq_ignore_ascii_case(&fp));
-                let matched_circles = if !revoked && verify_space_attestation(&att, &full_fp_hex).is_ok()
-                {
+                let local_space_pubkey = st
+                    .space_identity
+                    .public_key_raw_b64()
+                    .unwrap_or_default();
+                let att_valid = !revoked && verify_space_attestation(&att, &full_fp_hex).is_ok();
+                let same_personal_space = att_valid
+                    && st.config.device_mode == DeviceMode::Personal
+                    && !local_space_pubkey.is_empty()
+                    && att.space_pubkey_b64 == local_space_pubkey;
+                let matched_circles = if att_valid && !same_personal_space {
                     st.config
                         .authorized_circles_for_space_pubkey(&att.space_pubkey_b64, now)
                 } else {
                     Vec::new()
                 };
-                if matched_circles.is_empty() {
+                if same_personal_space {
+                    st.config.bind_space_attested_personal_peer(
+                        &fp,
+                        &peer_id,
+                        &att.space_fp,
+                        &att.space_pubkey_b64,
+                        &att.owner_label,
+                        now,
+                    );
+                    st.trust_store.trust_code(&fp);
+                    let _ = st.persist_config();
+                    st.activate_peer_session(session, Some(listener_gen), None);
+                    st.sync_hub_profile_and_policies();
+                    st.push_diag_log(
+                        "info",
+                        "circle",
+                        &format!("我的设备 `{peer_id}` 已通过个人空间签名自动接入"),
+                    );
+                    st.push_state();
+                } else if matched_circles.is_empty() {
                     session.close("unauthorized space attestation");
                 } else {
                     st.config.bind_space_attested_circle_peer(
@@ -5414,10 +5561,20 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 session.close("invalid server space attestation");
                 return;
             };
-            let matched_circles = st
-                .config
-                .authorized_circles_for_space_pubkey(&att.space_pubkey_b64, now);
-            if matched_circles.is_empty() {
+            let local_space_pubkey = st
+                .space_identity
+                .public_key_raw_b64()
+                .unwrap_or_default();
+            let same_personal_space = st.config.device_mode == DeviceMode::Personal
+                && !local_space_pubkey.is_empty()
+                && att.space_pubkey_b64 == local_space_pubkey;
+            let matched_circles = if same_personal_space {
+                Vec::new()
+            } else {
+                st.config
+                    .authorized_circles_for_space_pubkey(&att.space_pubkey_b64, now)
+            };
+            if !same_personal_space && matched_circles.is_empty() {
                 session.close("unauthorized server space attestation");
                 return;
             }
@@ -5433,15 +5590,26 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 session.close("duplicate space-attested session");
                 return;
             }
-            st.config.bind_space_attested_circle_peer(
-                &fp,
-                &peer_id,
-                &att.space_fp,
-                &att.space_pubkey_b64,
-                &att.owner_label,
-                &matched_circles,
-                now,
-            );
+            if same_personal_space {
+                st.config.bind_space_attested_personal_peer(
+                    &fp,
+                    &peer_id,
+                    &att.space_fp,
+                    &att.space_pubkey_b64,
+                    &att.owner_label,
+                    now,
+                );
+            } else {
+                st.config.bind_space_attested_circle_peer(
+                    &fp,
+                    &peer_id,
+                    &att.space_fp,
+                    &att.space_pubkey_b64,
+                    &att.owner_label,
+                    &matched_circles,
+                    now,
+                );
+            }
             st.trust_store.trust_code(&fp);
             let _ = st.persist_config();
             let remote_addr = session.remote_addr();
@@ -5473,10 +5641,14 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             st.push_diag_log(
                 "info",
                 "circle",
-                &format!(
-                    "已自动发现并接入茶几成员设备 `{peer_id}`（{}）",
-                    att.owner_label
-                ),
+                &if same_personal_space {
+                    format!("已通过个人空间自动发现并连接我的设备 `{peer_id}`")
+                } else {
+                    format!(
+                        "已自动发现并接入茶几成员设备 `{peer_id}`（{}）",
+                        att.owner_label
+                    )
+                },
             );
             st.push_state();
         }
@@ -5886,6 +6058,12 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
         }
         InternalEvent::Hub(note) => match note {
             HubNotification::PeerConnected(snap) => {
+                if !snap.fingerprint.trim().is_empty() {
+                    st.peer_fingerprints.insert(
+                        snap.device.id.as_str().to_owned(),
+                        snap.fingerprint.trim().to_ascii_uppercase(),
+                    );
+                }
                 if let Some(entry) = st.reconnect_targets.get_mut(snap.device.id.as_str()) {
                     entry.attempt = 0;
                     entry.in_flight = false;
@@ -5979,8 +6157,22 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 st.push_toast("warn", &format!("设备 `{device_id}` 已断开"), &reason, None);
             }
             HubNotification::LayoutChanged(peers) => {
+                // Reconcile `peer_fingerprints` strictly against the hub's authoritative connected
+                // peer list so reconnect/glare races can never drop a peer's fingerprint and cause
+                // CircleMember devices to lose their profile lookup.
+                let mut active_fps = HashMap::with_capacity(peers.len());
+                for p in &peers {
+                    let norm = p.fingerprint.trim().to_ascii_uppercase();
+                    if !norm.is_empty() {
+                        active_fps.insert(p.device.id.as_str().to_owned(), norm);
+                    }
+                }
+                st.peer_fingerprints = active_fps;
                 let mut layout_changed = false;
                 for p in &peers {
+                    if !st.is_screen_peer(p) {
+                        continue;
+                    }
                     let pos = [p.origin_x_mm, p.origin_y_mm];
                     if st.config.saved_layouts.get(p.device.id.as_str()) != Some(&pos) {
                         st.config
@@ -5989,10 +6181,15 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         layout_changed = true;
                     }
                 }
-                if layout_changed {
+                let should_broadcast = st.pending_layout_broadcast;
+                st.pending_layout_broadcast = false;
+                if layout_changed || should_broadcast {
                     let _ = st.persist_config();
                 }
                 st.connected_peers = peers;
+                if should_broadcast {
+                    st.broadcast_desk_layout_sync(None);
+                }
                 st.peer_listener_gen.retain(|id, _| {
                     st.connected_peers
                         .iter()
@@ -6365,6 +6562,12 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             } => {
                 handle_space_sync_received(st, &from, &full_fingerprint_hex, *payload);
             }
+            HubNotification::LayoutSyncReady { peer_id } => {
+                st.send_desk_layout_sync_to_peer(&peer_id);
+            }
+            HubNotification::DeskLayoutSyncReceived { from, payload } => {
+                handle_desk_layout_sync_received(st, &from, &payload);
+            }
             HubNotification::UipiBlocked { count } => {
                 st.push_diag_log(
                     "warn",
@@ -6541,6 +6744,88 @@ fn handle_space_sync_received(
         st.maybe_auto_connect_circle_spaces();
         st.push_state();
     }
+}
+
+fn translate_desk_layout_for_local(
+    local_id: &str,
+    positions: &[(DeviceId, f32, f32)],
+) -> Option<Vec<(String, f32, f32)>> {
+    if positions.len() > 64 {
+        return None;
+    }
+    let (lx, ly) = positions.iter().find_map(|(id, x, y)| {
+        (id.as_str() == local_id && x.is_finite() && y.is_finite()).then_some((*x, *y))
+    })?;
+    let mut translated = Vec::with_capacity(positions.len().saturating_sub(1));
+    for (id, x, y) in positions {
+        if id.as_str() == local_id || !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        translated.push((id.as_str().to_owned(), *x - lx, *y - ly));
+    }
+    Some(translated)
+}
+
+fn handle_desk_layout_sync_received(
+    st: &mut BackendState,
+    from: &DeviceId,
+    payload: &DeskLayoutSync,
+) {
+    if st.config.device_mode != DeviceMode::Personal
+        || st.peer_relation_for_device(from.as_str()) != PeerRelation::Personal
+    {
+        return;
+    }
+    if payload.updated_at_ms == 0 || payload.updated_at_ms <= st.config.layout_updated_at_ms {
+        return;
+    }
+    let Some(translated) =
+        translate_desk_layout_for_local(st.local_device.id.as_str(), &payload.positions)
+    else {
+        return;
+    };
+
+    st.config.layout_updated_at_ms = payload.updated_at_ms;
+    let mut any_saved = false;
+    for (dev_id, tx, ty) in &translated {
+        let pos = [*tx, *ty];
+        if st.config.saved_layouts.get(dev_id.as_str()) != Some(&pos) {
+            st.config.saved_layouts.insert(dev_id.clone(), pos);
+            any_saved = true;
+        }
+        if let Some(peer) = st
+            .connected_peers
+            .iter()
+            .find(|p| p.device.id.as_str() == dev_id.as_str() && st.is_screen_peer(p))
+            && ((peer.origin_x_mm - *tx).abs() > 0.01 || (peer.origin_y_mm - *ty).abs() > 0.01)
+            && let Some(ref hub) = st.hub_client
+        {
+            let _ = hub.send(HubCommand::UpdateDevicePosition {
+                device_id: DeviceId::new(dev_id.as_str()),
+                origin_x_mm: *tx,
+                origin_y_mm: *ty,
+            });
+        }
+    }
+    if any_saved {
+        let _ = st.persist_config();
+    }
+    // Forward the newer canonical layout to any other connected Personal peers without looping back.
+    if let Some(ref hub) = st.hub_client {
+        let forward_targets: Vec<DeviceId> = st
+            .connected_peers
+            .iter()
+            .filter(|p| {
+                p.device.id != *from
+                    && st.peer_relation_for_device(p.device.id.as_str()) == PeerRelation::Personal
+            })
+            .map(|p| p.device.id.clone())
+            .collect();
+        for target in forward_targets {
+            let _ = hub.send_desk_layout_sync(target, payload.clone());
+        }
+    }
+    st.push_state();
 }
 
 fn format_remote_type_action_label(text: &str) -> String {
@@ -8409,5 +8694,29 @@ mod tests {
         );
         assert!(!file_summary.contains(secret_file));
         assert!(file_summary.contains("1 个文件"));
+    }
+
+    #[test]
+    fn desk_layout_sync_translates_coordinates_into_receivers_frame() {
+        let positions = vec![
+            (DeviceId::new("小丁"), 0.0, 0.0),
+            (DeviceId::new("superbia"), -810.0, -127.0),
+            (DeviceId::new("android"), 344.24, 32.0),
+        ];
+
+        let on_superbia = translate_desk_layout_for_local("superbia", &positions)
+            .expect("superbia must find its own anchor");
+        assert_eq!(
+            on_superbia,
+            vec![
+                ("小丁".to_owned(), 810.0, 127.0),
+                ("android".to_owned(), 1154.24, 159.0),
+            ]
+        );
+
+        // Missing local device or non-finite anchor is rejected safely.
+        assert_eq!(translate_desk_layout_for_local("other", &positions), None);
+        let bad = vec![(DeviceId::new("superbia"), f32::NAN, 0.0)];
+        assert_eq!(translate_desk_layout_for_local("superbia", &bad), None);
     }
 }

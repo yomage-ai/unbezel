@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Display
 import android.view.Gravity
 import android.view.View
@@ -45,10 +46,17 @@ class UnbezelAccessibilityService : AccessibilityService() {
     @Volatile
     private var pendingCursorVisible: Boolean = false
     private val frameScheduled = AtomicBoolean(false)
+    private var lastOverlayAttachAttemptMs: Long = 0L
 
     private val applyCursorFrame = Runnable {
         frameScheduled.set(false)
-        val cv = cursorView ?: return@Runnable
+        val cv = cursorView
+        if (cv == null) {
+            if (pendingCursorVisible) {
+                attachCursorOverlay()
+            }
+            return@Runnable
+        }
         if (!pendingCursorVisible) {
             if (cv.visibility != View.INVISIBLE) {
                 cv.visibility = View.INVISIBLE
@@ -95,7 +103,12 @@ class UnbezelAccessibilityService : AccessibilityService() {
     private fun attachCursorOverlay() {
         mainHandler.post {
             try {
-                if (overlayContainer != null) return@post
+                if (overlayContainer != null && cursorView != null) return@post
+                val now = SystemClock.elapsedRealtime()
+                if (lastOverlayAttachAttemptMs != 0L && now - lastOverlayAttachAttemptMs < 3_000L) {
+                    return@post
+                }
+                lastOverlayAttachAttemptMs = now
                 val manager = getSystemService(WINDOW_SERVICE) as WindowManager
                 val container = FrameLayout(this).apply {
                     clipChildren = false
@@ -123,6 +136,12 @@ class UnbezelAccessibilityService : AccessibilityService() {
                 wm = manager
                 overlayContainer = container
                 cursorView = view
+                if (pendingCursorVisible) {
+                    view.visibility = View.VISIBLE
+                    val offset = view.hotspotOffsetPx
+                    view.translationX = pendingCursorX - offset
+                    view.translationY = pendingCursorY - offset
+                }
             } catch (t: Throwable) {
                 UnbezelState.appendLog("warn", "光标悬浮层初始化失败: ${t.message}")
             }
@@ -147,7 +166,7 @@ class UnbezelAccessibilityService : AccessibilityService() {
         pendingCursorVisible = visible
         if (frameScheduled.compareAndSet(false, true)) {
             val container = overlayContainer
-            if (container != null) {
+            if (container != null && container.isAttachedToWindow) {
                 container.postOnAnimation(applyCursorFrame)
             } else {
                 mainHandler.post(applyCursorFrame)

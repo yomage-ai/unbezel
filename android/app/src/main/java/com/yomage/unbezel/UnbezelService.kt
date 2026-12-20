@@ -17,6 +17,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
@@ -79,6 +80,8 @@ class UnbezelService : Service(), UnbezelCallback {
     private var wifiLock: WifiManager.WifiLock? = null
     private var initializedRole: String? = null
     private var lastWrittenClip: String = ""
+    @Volatile
+    private var lastAccessibilityWarnAtMs: Long = 0L
     private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
     private var activeConnectAttemptId = 0L
     private var rememberConnection = false
@@ -754,7 +757,19 @@ class UnbezelService : Service(), UnbezelCallback {
     }
 
     override fun onPointerMove(xPx: Float, yPx: Float, visible: Boolean) {
-        UnbezelAccessibilityService.instance?.movePointer(xPx, yPx, visible)
+        val acc = UnbezelAccessibilityService.instance
+        if (acc != null) {
+            acc.movePointer(xPx, yPx, visible)
+            return
+        }
+        if (visible) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastAccessibilityWarnAtMs >= 15_000L) {
+                lastAccessibilityWarnAtMs = now
+                UnbezelState.appendLog("warn", "收到电脑跨屏鼠标，但无障碍服务未开启，无法显示光标")
+                UnbezelState.emitNotice("warn", "无障碍服务未开启，跨屏鼠标无法显示，请前往无障碍设置开启 Unbezel")
+            }
+        }
     }
 
     override fun onMouseButton(xPx: Float, yPx: Float, button: Int, down: Boolean) {

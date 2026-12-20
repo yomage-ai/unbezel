@@ -30,7 +30,8 @@ use unbezel_platform::{
 use unbezel_proto::{
     AgentAction, AgentActionResponse, AgentStateSnapshot, ButtonState, CapturedScreen,
     CircleInviteOffer, CircleInviteReply, CommandOutcome, ControlLeaseInfo, ControlMessage,
-    DatagramFrame, DenialReason, DeviceCapabilityReport, DeviceId, DeviceInfo, DeviceMode,
+    DatagramFrame, DenialReason, DeskLayoutSync, DeviceCapabilityReport, DeviceId, DeviceInfo,
+    DeviceMode,
     DeviceRole, DeviceUpdateStatus, DisplaySpec, Edge, FileEntry, FileOpResponse, FileReadRequest,
     FileWritePrepareRequest, FocusState, KeyCode, KeyState, MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT,
     MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT, MODIFIER_META_LEFT, MODIFIER_META_RIGHT,
@@ -77,6 +78,8 @@ const MAX_COALESCED_RX_DELTAS: usize = 64;
 const DIAG_CAP_PROBE: &str = "__unbezel_cap_diag_v1__";
 /// Backward-compatible v3 capability probe indicating support for `ControlMessage::SpaceSync`.
 const SPACE_SYNC_CAP_PROBE: &str = "__unbezel_cap_space_v1__";
+/// Backward-compatible v3 capability probe indicating support for `ControlMessage::DeskLayoutSync`.
+const LAYOUT_SYNC_CAP_PROBE: &str = "__unbezel_cap_layout_v1__";
 /// Prefix used transiently while awaiting a newly connected peer's capability advertisement.
 const DIAG_NEGOTIATING_PREFIX: &str = "diagnostics_negotiating:";
 /// Bounded grace window after connection before concluding a peer is legacy v3 without diagnostics.
@@ -241,6 +244,11 @@ pub enum HubCommand {
     SendSpaceSync {
         target: DeviceId,
         payload: Box<SpaceSyncMessage>,
+    },
+    /// Sends a synchronized physical screen layout snapshot to a `Personal` peer.
+    SendDeskLayoutSync {
+        target: DeviceId,
+        payload: Box<DeskLayoutSync>,
     },
     SetEdgeDwellMs {
         dwell_ms: u64,
@@ -447,6 +455,15 @@ pub enum HubNotification {
         from: DeviceId,
         full_fingerprint_hex: String,
         payload: Box<SpaceSyncMessage>,
+    },
+    /// Peer advertised `LAYOUT_SYNC_CAP_PROBE`; caller may now send `HubCommand::SendDeskLayoutSync`.
+    LayoutSyncReady {
+        peer_id: DeviceId,
+    },
+    /// Peer delivered a `DeskLayoutSync` snapshot for cross-device screen layout convergence.
+    DeskLayoutSyncReceived {
+        from: DeviceId,
+        payload: Box<DeskLayoutSync>,
     },
     /// Emitted (throttled) when Windows UIPI blocks injected input (`SendInput == 0`) while the
     /// elevated input helper is not connected.
@@ -835,6 +852,17 @@ impl DeskHubClient {
         })
     }
 
+    pub fn send_desk_layout_sync(
+        &self,
+        target: DeviceId,
+        payload: DeskLayoutSync,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SendDeskLayoutSync {
+            target,
+            payload: Box::new(payload),
+        })
+    }
+
     pub fn set_table_drawer_edge(&self, edge: Option<Edge>) -> Result<(), String> {
         self.send(HubCommand::SetTableDrawerEdge { edge })
     }
@@ -944,6 +972,7 @@ struct ConnectedPeer {
     supports_diagnostics: bool,
     supports_gen_entry_warp: bool,
     supports_space_sync: bool,
+    supports_layout_sync: bool,
     table_drops: TableDrops,
     conn_gen: u64,
     connected_at: Instant,
@@ -1059,6 +1088,7 @@ pub struct DeskHubRuntime {
     table_metadata: HashMap<(DeviceId, PayloadId, bool), unbezel_proto::TableMetadata>,
     remote_table_items: HashMap<(DeviceId, PayloadId), SharedTableItem>,
     last_table_sweep_at: Instant,
+    drawer_screen: unbezel_platform::DrawerScreen,
     local_left_down: bool,
     drag_start_px: Option<(f32, f32)>,
     drawer_gesture: DrawerGesture,
@@ -1116,7 +1146,7 @@ fn near_drawer(edge: Edge, display: DisplaySpec, x: f32, y: f32, dragging: bool)
     };
     let inset = match edge {
         Edge::Top if cfg!(target_os = "macos") => 28.0,
-        Edge::Bottom => 52.0,
+        Edge::Bottom if !cfg!(windows) => 52.0,
         _ => 0.0,
     };
     if !dragging {
@@ -1169,6 +1199,7 @@ impl DeskHubRuntime {
             .clone()
             .unwrap_or_else(|| Arc::new(UnbezelLogStore::in_memory_only()));
         let runtime = Self {
+            drawer_screen: unbezel_platform::DrawerScreen::query(local_device.display),
             local_device,
             engine,
             effects_buf: Vec::with_capacity(32),
@@ -1440,6 +1471,7 @@ impl DeskHubRuntime {
                 supports_diagnostics: false,
                 supports_gen_entry_warp: false,
                 supports_space_sync: false,
+                supports_layout_sync: false,
                 table_drops,
                 conn_gen,
                 connected_at: now,
@@ -1471,6 +1503,12 @@ impl DeskHubRuntime {
             &peer_id,
             ControlMessage::TableSyncRequest {
                 circle_id: SPACE_SYNC_CAP_PROBE.to_owned(),
+            },
+        );
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: LAYOUT_SYNC_CAP_PROBE.to_owned(),
             },
         );
 
@@ -1585,7 +1623,7 @@ impl DeskHubRuntime {
         ];
         for edge in order {
             let occupied = self.engine.layout().devices().any(|d| {
-                if d.info.id == self.local_device.id {
+                if d.info.id == self.local_device.id || !d.info.role.accepts_edge_crossing() {
                     return false;
                 }
                 match edge {
@@ -1928,13 +1966,8 @@ impl DeskHubRuntime {
                     && !self.config.circle_ids.is_empty()
                     && let Some(edge) = self.config.table_drawer_edge
                 {
-                    self.set_drawer_inside(near_drawer(
-                        edge,
-                        self.local_device.display,
-                        x_px,
-                        y_px,
-                        false,
-                    ));
+                    let (x, y) = self.drawer_screen.local(x_px, y_px);
+                    self.set_drawer_inside(near_drawer(edge, self.drawer_screen.display, x, y, false));
                 }
                 if self.peers.is_empty() {
                     return;
@@ -2789,6 +2822,7 @@ impl DeskHubRuntime {
                 match self.engine.update_device_display(&local_id, display) {
                     Ok(()) => {
                         self.local_device.display = display;
+                        self.drawer_screen = unbezel_platform::DrawerScreen::query(display);
                         self.capture.update_display_bounds(display);
                         self.injector.update_display_bounds(display);
                         self.flight
@@ -2859,6 +2893,15 @@ impl DeskHubRuntime {
                     .is_some_and(|peer| peer.supports_space_sync)
                 {
                     let _ = self.enqueue_control(&target, ControlMessage::SpaceSync(payload));
+                }
+            }
+            HubCommand::SendDeskLayoutSync { target, payload } => {
+                if self
+                    .peers
+                    .get(&target)
+                    .is_some_and(|peer| peer.supports_layout_sync)
+                {
+                    let _ = self.enqueue_control(&target, ControlMessage::DeskLayoutSync(payload));
                 }
             }
             HubCommand::GetLocalLogs { limit, reply } => {
@@ -3307,6 +3350,19 @@ impl DeskHubRuntime {
                     }
                     return;
                 }
+                if circle_id == LAYOUT_SYNC_CAP_PROBE {
+                    let newly_ready = self.peers.get_mut(peer_id).is_some_and(|peer| {
+                        let first = !peer.supports_layout_sync;
+                        peer.supports_layout_sync = true;
+                        first
+                    });
+                    if newly_ready {
+                        let _ = self.notify_tx.send(HubNotification::LayoutSyncReady {
+                            peer_id: peer_id.clone(),
+                        });
+                    }
+                    return;
+                }
                 if self.peer_shares_active_circle(peer_id, &circle_id) {
                     let now = now_epoch_ms();
                     let items: Vec<SharedTableItem> = self
@@ -3447,6 +3503,12 @@ impl DeskHubRuntime {
                         payload,
                     });
                 }
+            }
+            ControlMessage::DeskLayoutSync(payload) => {
+                let _ = self.notify_tx.send(HubNotification::DeskLayoutSyncReceived {
+                    from: peer_id.clone(),
+                    payload,
+                });
             }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
@@ -4417,7 +4479,7 @@ impl DeskHubRuntime {
         let scale = if cfg!(target_os = "macos") {
             1.0
         } else {
-            self.local_device.display.scale_factor.max(1.0)
+            self.drawer_screen.display.scale_factor.max(1.0)
         };
         // A key event reuses the last pointer sample. Probe immediately on that
         // transition, but keep pasteboard IPC throttled when Shift stays down.
@@ -4428,7 +4490,8 @@ impl DeskHubRuntime {
             return;
         }
 
-        let near_target = near_drawer(edge, self.local_device.display, x_px, y_px, true);
+        let (x, y) = self.drawer_screen.local(x_px, y_px);
+        let near_target = near_drawer(edge, self.drawer_screen.display, x, y, true);
         if !self.drag_confirmed_os_drag {
             if let Some(base) = self.drag_baseline_token {
                 // On macOS, `NSPasteboardNameDrag` lets us detect real file drags anywhere on
@@ -4457,16 +4520,13 @@ impl DeskHubRuntime {
                     return;
                 }
             } else {
-                // Without a pasteboard token require an explicit gesture or an edge approach.
-                let w = self.local_device.display.pixel_width.max(1) as f32;
-                let h = self.local_device.display.pixel_height.max(1) as f32;
-                let in_edge_zone = match edge {
-                    Edge::Top => y_px <= 115.0 && x_px >= w * 0.18 && x_px <= w * 0.82,
-                    Edge::Right => x_px >= w - 115.0 && y_px >= h * 0.15 && y_px <= h * 0.85,
-                    Edge::Left => x_px <= 115.0 && y_px >= h * 0.15 && y_px <= h * 0.85,
-                    Edge::Bottom => y_px >= h - 115.0 && x_px >= w * 0.18 && x_px <= w * 0.82,
-                };
-                if !in_edge_zone && !near_target && !summon {
+                // Only the actual Windows drop target receives the OLE data object.
+                // Use the same scaled target as the drawer and ignore our own presses.
+                if !near_target && !summon {
+                    return;
+                }
+                #[cfg(windows)]
+                if !unbezel_platform::win::external_drag_candidate() {
                     return;
                 }
                 self.drag_confirmed_os_drag = true;
@@ -4831,7 +4891,11 @@ impl DeskHubRuntime {
                     self.drag_confirmed_os_drag = false;
                     self.drawer_gesture = DrawerGesture::default();
                 }
-                let detail = format!("reason={:?} gen={}", state.reason, state.generation);
+                let (cx, cy) = self.engine.cursor_px();
+                let detail = format!(
+                    "reason={:?} gen={} pos=({cx:.0},{cy:.0})",
+                    state.reason, state.generation
+                );
                 self.flight.record_event(
                     self.now_ms(),
                     FlightEventKind::FocusChanged,
@@ -5326,12 +5390,25 @@ mod tests {
     }
 
     #[test]
+    fn drawer_uses_primary_work_area_with_a_monitor_to_the_left() {
+        let screen = unbezel_platform::DrawerScreen {
+            display: DisplaySpec::from_diagonal_inches(1920, 1040, 24.0, 1.0),
+            logical_origin: (0.0, 40.0),
+            hook_origin: (1600.0, 40.0),
+        };
+        let (x, y) = screen.local(2560.0, 43.0);
+        assert!(near_drawer(Edge::Top, screen.display, x, y, false));
+        let (x, y) = screen.local(800.0, 43.0);
+        assert!(!near_drawer(Edge::Top, screen.display, x, y, true));
+    }
+
+    #[test]
     fn file_drag_can_approach_diagonally_before_reaching_the_handle() {
         let display = DisplaySpec::from_diagonal_inches(1440, 900, 14.0, 1.0);
         for (edge, x, y) in [
             (Edge::Top, 440.0, 190.0),
             (Edge::Top, 1000.0, 190.0),
-            (Edge::Bottom, 1000.0, 665.0),
+            (Edge::Bottom, 1000.0, 710.0),
             (Edge::Left, 190.0, 230.0),
             (Edge::Right, 1250.0, 670.0),
         ] {

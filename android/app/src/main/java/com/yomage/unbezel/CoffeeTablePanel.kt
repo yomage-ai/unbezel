@@ -18,6 +18,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.MimeTypeMap
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -76,10 +77,15 @@ class CoffeeTablePanel(
     private var zoom = 1f
     private var exportFile: File? = null
     private val selected = mutableSetOf<String>()
-    private var scrollX = 0
-    private var scrollY = 0
     private var pageKey = ""
     private var activeTabVisible = false
+    private var mountedKind = ""
+    private var lastBodySignature = ""
+    private var verticalScroll: ScrollView? = null
+    private var horizontalScroll: HorizontalScrollView? = null
+    private var spatialCanvas: FrameLayout? = null
+    private var gridContainer: LinearLayout? = null
+    private var spatialItems: List<Triple<View, Float, Float>> = emptyList()
 
     private val dp get() = activity.resources.displayMetrics.density
     private fun px(n: Int) = (n * dp).roundToInt()
@@ -107,8 +113,11 @@ class CoffeeTablePanel(
     private val pinch by lazy {
         ScaleGestureDetector(activity, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
-                zoom = (zoom * d.scaleFactor).coerceIn(0.45f, 2.5f)
-                scheduleRender()
+                val next = (zoom * d.scaleFactor).coerceIn(0.45f, 2.5f)
+                if (next != zoom) {
+                    zoom = next
+                    applySpatialZoom()
+                }
                 return true
             }
         })
@@ -259,60 +268,66 @@ class CoffeeTablePanel(
             }
         }
 
-        if (pageKey != "$circle:$spatial") {
-            scrollX = 0
-            scrollY = 0
+        val pageChanged = pageKey != "$circle:$spatial"
+        if (pageChanged) {
             pageKey = "$circle:$spatial"
         }
 
-        body.removeAllViews()
-        if (!ready || rows.isEmpty()) {
+        val currentRows = rows
+        val bodySignature = buildString {
+            append(online).append('|').append(ready).append('|')
+            append(circle).append('|').append(spatial).append('|')
+            append(selecting).append('|').append(MobileBoard.version).append('|')
+            append(selected.sorted().joinToString(","))
+        }
+        if (!pageChanged && bodySignature == lastBodySignature && mountedKind.isNotEmpty()) {
+            return
+        }
+        lastBodySignature = bodySignature
+
+        if (!ready || currentRows.isEmpty()) {
+            resetBodyContainers()
             body.addView(buildEmptyState(ready))
+            mountedKind = "empty"
             return
         }
 
-        val vertical = ScrollView(activity).apply { clipToPadding = false }
-        body.addView(
-            vertical,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
-        )
-
         if (spatial) {
-            val horizontal = HorizontalScrollView(activity)
-            val ordered = rows.sortedBy { it.revision }
-            val canvas = FrameLayout(activity).apply {
-                minimumWidth = px((650 * zoom).toInt())
-                setPadding(0, 0, px(24), px(48))
-            }
-            ordered.forEachIndexed { index, card ->
+            val canvas = ensureSpatialContainer()
+            val ordered = currentRows.sortedBy { it.revision }
+            val positioned = ordered.mapIndexed { index, card ->
                 val slot = card.slot ?: index
                 val x = (card.position?.first ?: (slot % 3) / 2f) * 478f + 16f
                 val y = (card.position?.second?.times(256f) ?: (slot / 3) * 174f) + 16f
-                val cell = buildCard(card)
+                Triple(buildCard(card), x, y)
+            }
+            spatialItems = positioned
+            updateSpatialCanvasSize(canvas, positioned)
+            canvas.removeAllViews()
+            val cardScale = 0.86f * zoom
+            val cardW = px(166)
+            for ((cell, x, y) in positioned) {
                 cell.pivotX = 0f
                 cell.pivotY = 0f
-                val cardScale = 0.86f * zoom
                 cell.scaleX = cardScale
                 cell.scaleY = cardScale
                 canvas.addView(
                     cell,
-                    FrameLayout.LayoutParams(px(166), FrameLayout.LayoutParams.WRAP_CONTENT).apply {
-                        leftMargin = px((x * zoom).toInt())
-                        topMargin = px((y * zoom).toInt())
+                    FrameLayout.LayoutParams(cardW, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+                        leftMargin = px((x * zoom).roundToInt())
+                        topMargin = px((y * zoom).roundToInt())
                     }
                 )
             }
-            horizontal.addView(canvas)
-            vertical.addView(horizontal)
-            horizontal.setOnScrollChangeListener { _, x, _, _, _ -> scrollX = x }
-            horizontal.post { horizontal.scrollTo(scrollX, 0) }
-        } else {
-            val cols = if (activity.resources.configuration.smallestScreenWidthDp >= 600) 3 else 2
-            val grid = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(px(12), px(4), px(12), px(20))
+            if (pageChanged) {
+                horizontalScroll?.scrollTo(0, 0)
+                verticalScroll?.scrollTo(0, 0)
             }
-            rows.chunked(cols).forEach { chunk ->
+        } else {
+            val grid = ensureGridContainer()
+            grid.removeAllViews()
+            val cols = if (activity.resources.configuration.smallestScreenWidthDp >= 600) 3 else 2
+            currentRows.chunked(cols).forEach { chunk ->
                 val line = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
                 repeat(cols) { i ->
                     val item = chunk.getOrNull(i)
@@ -326,10 +341,122 @@ class CoffeeTablePanel(
                 }
                 grid.addView(line)
             }
-            vertical.addView(grid)
+            if (pageChanged) {
+                verticalScroll?.scrollTo(0, 0)
+            }
         }
-        vertical.setOnScrollChangeListener { _, _, y, _, _ -> scrollY = y }
-        vertical.post { vertical.scrollTo(0, scrollY) }
+    }
+
+    private fun resetBodyContainers() {
+        body.removeAllViews()
+        verticalScroll = null
+        horizontalScroll = null
+        spatialCanvas = null
+        gridContainer = null
+        spatialItems = emptyList()
+        mountedKind = ""
+    }
+
+    private fun ensureSpatialContainer(): FrameLayout {
+        val existing = spatialCanvas
+        if (mountedKind == "spatial" && existing != null && horizontalScroll != null && verticalScroll != null) {
+            return existing
+        }
+        resetBodyContainers()
+        val vertical = ScrollView(activity).apply {
+            clipToPadding = false
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        }
+        val horizontal = HorizontalScrollView(activity).apply {
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        }
+        val canvas = FrameLayout(activity).apply {
+            clipChildren = false
+            clipToPadding = false
+            setPadding(0, 0, px(24), px(48))
+        }
+        horizontal.addView(
+            canvas,
+            FrameLayout.LayoutParams(px((650 * zoom).roundToInt()), FrameLayout.LayoutParams.WRAP_CONTENT)
+        )
+        vertical.addView(
+            horizontal,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
+        )
+        body.addView(
+            vertical,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+        verticalScroll = vertical
+        horizontalScroll = horizontal
+        spatialCanvas = canvas
+        mountedKind = "spatial"
+        return canvas
+    }
+
+    private fun ensureGridContainer(): LinearLayout {
+        val existing = gridContainer
+        if (mountedKind == "grid" && existing != null && verticalScroll != null) {
+            return existing
+        }
+        resetBodyContainers()
+        val vertical = ScrollView(activity).apply {
+            clipToPadding = false
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        }
+        val grid = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(px(12), px(4), px(12), px(20))
+        }
+        vertical.addView(
+            grid,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
+        )
+        body.addView(
+            vertical,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+        verticalScroll = vertical
+        gridContainer = grid
+        mountedKind = "grid"
+        return grid
+    }
+
+    private fun updateSpatialCanvasSize(canvas: FrameLayout, items: List<Triple<View, Float, Float>>) {
+        val scaledCardW = 166f * 0.86f * zoom
+        val scaledCardH = 210f * 0.86f * zoom
+        val maxRightDp = items.maxOfOrNull { (_, x, _) -> x * zoom + scaledCardW } ?: 0f
+        val maxBottomDp = items.maxOfOrNull { (_, _, y) -> y * zoom + scaledCardH } ?: 0f
+        val targetW = px(maxOf(650f * zoom, maxRightDp + 24f).roundToInt())
+        val targetH = px((maxBottomDp + 48f).roundToInt())
+        val lp = (canvas.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(targetW, FrameLayout.LayoutParams.WRAP_CONTENT)
+        if (lp.width != targetW) {
+            lp.width = targetW
+            canvas.layoutParams = lp
+        }
+        canvas.minimumWidth = targetW
+        canvas.minimumHeight = targetH
+    }
+
+    private fun applySpatialZoom() {
+        val canvas = spatialCanvas ?: return
+        if (mountedKind != "spatial") return
+        val items = spatialItems
+        updateSpatialCanvasSize(canvas, items)
+        val cardScale = 0.86f * zoom
+        for ((cell, x, y) in items) {
+            cell.scaleX = cardScale
+            cell.scaleY = cardScale
+            val lp = cell.layoutParams as? FrameLayout.LayoutParams ?: continue
+            val nx = px((x * zoom).roundToInt())
+            val ny = px((y * zoom).roundToInt())
+            if (lp.leftMargin != nx || lp.topMargin != ny) {
+                lp.leftMargin = nx
+                lp.topMargin = ny
+                cell.layoutParams = lp
+            }
+        }
     }
 
     private fun buildEmptyState(ready: Boolean): View {

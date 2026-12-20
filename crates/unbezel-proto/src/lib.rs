@@ -28,9 +28,9 @@ pub use agent::{
 };
 pub use circle::{
     AuthorizedSpace, CircleInviteOffer, CircleInviteReply, CirclePreset, CircleSyncEntry,
-    ClipboardIsolation, ControlLeaseInfo, DEFAULT_CIRCLE_ID, DeviceMode, MobileTable,
-    PeerAccessPolicy, PeerRelation, PersonalSpaceSync, SharedTableItem, SharedTableKind,
-    SpaceAttestation, SpaceSyncMessage, TableContent, TableLayout, TableMetadata,
+    ClipboardIsolation, ControlLeaseInfo, DEFAULT_CIRCLE_ID, DeskLayoutSync, DeviceMode,
+    MobileTable, PeerAccessPolicy, PeerRelation, PersonalSpaceSync, SharedTableItem,
+    SharedTableKind, SpaceAttestation, SpaceSyncMessage, TableContent, TableLayout, TableMetadata,
 };
 pub use device::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
 pub use diag::{RemoteDiagnosticsResponse, UnbezelLogEntry};

@@ -110,6 +110,9 @@ pub(crate) struct AppConfig {
     pub(crate) require_trusted_pairing: bool,
     /// Saved `(origin_x_mm, origin_y_mm)` layout positions keyed by remote `device_id`.
     pub(crate) saved_layouts: HashMap<String, [f32; 2]>,
+    /// Last-writer-wins timestamp (epoch ms) for personal-space synchronized screen layouts.
+    #[serde(default)]
+    pub(crate) layout_updated_at_ms: u64,
     /// User-confirmed trusted peers keyed by short Ed25519 fingerprint -> last known device ID.
     pub(crate) trusted_fingerprints: HashMap<String, String>,
     /// Per-peer relationship & isolation policies keyed by uppercase short Ed25519 fingerprint.
@@ -165,6 +168,7 @@ impl Default for AppConfig {
             inbox_dir: None,
             require_trusted_pairing: false,
             saved_layouts: HashMap::new(),
+            layout_updated_at_ms: 0,
             trusted_fingerprints: HashMap::new(),
             peer_profiles: HashMap::new(),
             circles: Vec::new(),
@@ -781,6 +785,47 @@ impl AppConfig {
             }
         };
 
+        recompute_profile_policy(&mut profile, &active_cids);
+        self.peer_profiles.insert(norm, profile.clone());
+        let _ = self.reconcile_circle_memberships(now_ms);
+        profile
+    }
+
+    /// Binds a device whose QUIC TLS certificate was cryptographically attested by our OWN
+    /// Personal Space Ed25519 key as `PeerRelation::Personal`, enabling zero-prompt personal mesh
+    /// auto-connection across a user's computers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_space_attested_personal_peer(
+        &mut self,
+        fingerprint: &str,
+        device_id: &str,
+        space_fp: &str,
+        space_pubkey_b64: &str,
+        owner_label: &str,
+        now_ms: u64,
+    ) -> TrustedPeerProfile {
+        let norm = fingerprint.trim().to_ascii_uppercase();
+        let active_cids = self.circle_ids();
+
+        if !device_id.trim().is_empty() {
+            self.trusted_fingerprints
+                .insert(norm.clone(), device_id.to_owned());
+        }
+        self.revoked_fingerprints
+            .retain(|f| !f.eq_ignore_ascii_case(&norm));
+
+        let mut profile = TrustedPeerProfile {
+            device_id: device_id.to_owned(),
+            relation: PeerRelation::Personal,
+            permanent_relation: Some(PeerRelation::Personal),
+            owner_label: owner_label.to_owned(),
+            space_fp: space_fp.to_owned(),
+            space_pubkey_b64: space_pubkey_b64.to_owned(),
+            space_attested_only: false,
+            granted_circles: Vec::new(),
+            temporary_circle_grants: Vec::new(),
+            policy: PeerAccessPolicy::for_relation(PeerRelation::Personal),
+        };
         recompute_profile_policy(&mut profile, &active_cids);
         self.peer_profiles.insert(norm, profile.clone());
         let _ = self.reconcile_circle_memberships(now_ms);

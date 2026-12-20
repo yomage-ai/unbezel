@@ -1393,9 +1393,6 @@ impl InputCapture for MacInputCapture {
         // observation (unlocked) so local macOS clicks/drags/Force Touch are never intercepted.
         unsafe {
             if locked {
-                if !active_tap.is_null() {
-                    CGEventTapEnable(active_tap, true);
-                }
                 if !passive_tap.is_null() {
                     CGEventTapEnable(passive_tap, false);
                 }
@@ -1419,6 +1416,9 @@ impl InputCapture for MacInputCapture {
                 {
                     let _ = CGDisplayHideCursor(CGMainDisplayID());
                 }
+                if !active_tap.is_null() {
+                    CGEventTapEnable(active_tap, true);
+                }
             } else {
                 if !passive_tap.is_null() {
                     if !active_tap.is_null() {
@@ -1441,24 +1441,25 @@ impl InputCapture for MacInputCapture {
         self.globals.locked.store(false, Ordering::Release);
         let active_tap = self.globals.active_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
         let passive_tap = self.globals.passive_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
-        // SAFETY: Disables active HID tap, re-enables passive LISTEN_ONLY tap, restores cursor, and warps.
+        // SAFETY: Disables active HID tap, warps/restores cursor cleanly, then re-enables passive
+        // LISTEN_ONLY observation so no pre-warp anchor position leaks into local pointer tracking.
         unsafe {
-            if !passive_tap.is_null() {
-                if !active_tap.is_null() {
-                    CGEventTapEnable(active_tap, false);
-                }
-                CGEventTapEnable(passive_tap, true);
-            } else if !active_tap.is_null() {
-                CGEventTapEnable(active_tap, true);
+            if !passive_tap.is_null() && !active_tap.is_null() {
+                CGEventTapEnable(active_tap, false);
             }
             let _ = CGSetLocalEventsSuppressionInterval(0.0);
-            let _ = CGAssociateMouseAndMouseCursorPosition(1);
             let _ = CGWarpMouseCursorPosition(CGPoint {
                 x: f64::from(x_px),
                 y: f64::from(y_px),
             });
+            let _ = CGAssociateMouseAndMouseCursorPosition(1);
             if self.globals.cursor_hidden.swap(false, Ordering::AcqRel) {
                 let _ = CGDisplayShowCursor(CGMainDisplayID());
+            }
+            if !passive_tap.is_null() {
+                CGEventTapEnable(passive_tap, true);
+            } else if !active_tap.is_null() {
+                CGEventTapEnable(active_tap, true);
             }
         }
         Ok(())

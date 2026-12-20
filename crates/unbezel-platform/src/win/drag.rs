@@ -1,0 +1,433 @@
+//! Native, copy-only Shell drag source. Existing files use `CF_HDROP`. A remote
+//! card advertises its tree up front, but only renders file contents on drop.
+//! Keep the OLE apartment alive for the entire transfer, off the CPUI thread.
+// The Windows COM implementation macro generates inline conversions and raw vtable pointers.
+#![allow(clippy::inline_always, clippy::ref_as_ptr)]
+
+use std::{
+    mem::{ManuallyDrop, size_of, size_of_val},
+    os::windows::ffi::OsStrExt,
+    path::PathBuf,
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use crate::{PlatformError, PrepareDroppedFile};
+use windows::Win32::{
+    Foundation::{
+        DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_FAIL,
+        E_NOTIMPL, E_POINTER, GlobalFree, OLE_E_ADVISENOTSUPPORTED, S_OK,
+    },
+    Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
+    System::{
+        Com::{
+            DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
+            IEnumFORMATETC, IEnumSTATDATA, STGM_SHARE_DENY_WRITE, STGMEDIUM, STGMEDIUM_0,
+            TYMED_HGLOBAL, TYMED_ISTREAM,
+        },
+        DataExchange::RegisterClipboardFormatW,
+        Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock},
+        Ole::{
+            CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DoDragDrop, IDropSource, IDropSource_Impl,
+            OleInitialize, OleUninitialize,
+        },
+        SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
+    },
+    UI::Shell::{
+        CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, DROPFILES, FD_ATTRIBUTES, FD_PROGRESSUI,
+        FILEDESCRIPTORW, SHCreateStdEnumFmtEtc, SHCreateStreamOnFileW,
+    },
+};
+use windows_core::{BOOL, HRESULT, PCWSTR, Ref, Result as WinResult, implement};
+use windows_sys::Win32::{
+    Foundation::POINT,
+    System::Threading::{AttachThreadInput, GetCurrentThreadId},
+    UI::{
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture},
+        WindowsAndMessaging::{
+            GetCursorPos, GetWindowThreadProcessId, PostMessageW, WM_LBUTTONUP, WindowFromPoint,
+        },
+    },
+};
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
+enum Files {
+    Local(Vec<u16>),
+    Virtual {
+        descriptors: Vec<FILEDESCRIPTORW>,
+        entries: Vec<(PathBuf, bool)>,
+        prepare: PrepareDroppedFile,
+    },
+}
+
+pub(crate) fn start_local(paths: &[PathBuf]) -> Result<(), PlatformError> {
+    let mut names = Vec::new();
+    for path in paths {
+        let path = std::path::absolute(path).map_err(|e| PlatformError::Os(e.to_string()))?;
+        names.extend(path.as_os_str().encode_wide());
+        names.push(0);
+    }
+    if names.is_empty() {
+        return Err(PlatformError::Os("没有可拖出的文件".into()));
+    }
+    names.push(0);
+    start(Files::Local(names))
+}
+
+pub(crate) fn start_promised(
+    entries: &[(PathBuf, bool)],
+    prepare: &PrepareDroppedFile,
+) -> Result<(), PlatformError> {
+    start(virtual_files(entries, prepare)?)
+}
+
+fn virtual_files(
+    entries: &[(PathBuf, bool)],
+    prepare: &PrepareDroppedFile,
+) -> Result<Files, PlatformError> {
+    let mut descriptors = Vec::with_capacity(entries.len());
+    for (path, directory) in entries {
+        let name: Vec<_> = path.as_os_str().encode_wide().collect();
+        let mut descriptor = FILEDESCRIPTORW {
+            dwFlags: (FD_ATTRIBUTES.0 | FD_PROGRESSUI.0) as u32,
+            dwFileAttributes: if *directory {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_NORMAL
+            }
+            .0,
+            ..Default::default()
+        };
+        if name.is_empty()
+            || name.len() >= 260
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            || path.to_string_lossy().contains([':', '\0'])
+        {
+            return Err(PlatformError::Os(
+                "文件名过长或不适用于 Windows，请点击下载".into(),
+            ));
+        }
+        // FILEDESCRIPTORW is packed. Copy through a local, aligned array.
+        let mut filename = [0u16; 260];
+        filename[..name.len()].copy_from_slice(&name);
+        descriptor.cFileName = filename;
+        descriptors.push(descriptor);
+    }
+    Ok(Files::Virtual {
+        descriptors,
+        entries: entries.to_vec(),
+        prepare: prepare.clone(),
+    })
+}
+
+fn start(files: Files) -> Result<(), PlatformError> {
+    if ACTIVE.swap(true, Ordering::AcqRel) {
+        return Err(PlatformError::Os("另一个拖放尚未结束".into()));
+    }
+    // SAFETY: GetCapture returns only a window owned by this UI thread. End
+    // native capture now, then end the local press after OLE releases capture.
+    let (ui_thread, origin) = unsafe {
+        let origin = GetCapture();
+        if !origin.is_null() {
+            ReleaseCapture();
+        }
+        (GetCurrentThreadId(), origin as usize)
+    };
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let spawn = std::thread::Builder::new()
+        .name("unbezel-shell-drag".into())
+        .spawn(move || {
+            // SAFETY: the worker owns this STA. OLE creates its message queue. Share
+            // input with the foreground window only during the drag, then detach.
+            unsafe {
+                if let Err(error) = OleInitialize(None) {
+                    let _ = ready.send(Err(error.to_string()));
+                } else {
+                    if let Ok(data) = FileData::new(files) {
+                        let source: IDropSource = Source(data.released.clone()).into();
+                        let object: IDataObject = data.into();
+                        let _ = ready.send(Ok(()));
+                        // The UI must be pumping messages before the queues are attached.
+                        let worker = GetCurrentThreadId();
+                        let attached = AttachThreadInput(worker, ui_thread, 1) != 0;
+                        let mut effect = DROPEFFECT::default();
+                        let _ = DoDragDrop(&object, &source, DROPEFFECT_COPY, &raw mut effect);
+                        if attached {
+                            AttachThreadInput(worker, ui_thread, 0);
+                        }
+                    } else {
+                        let _ = ready.send(Err("无法注册文件拖放格式".into()));
+                    }
+                    OleUninitialize();
+                }
+                let hwnd = origin as windows_sys::Win32::Foundation::HWND;
+                if !hwnd.is_null() && GetWindowThreadProcessId(hwnd, ptr::null_mut()) == ui_thread {
+                    PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+                }
+            }
+            ACTIVE.store(false, Ordering::Release);
+        });
+    if let Err(error) = spawn {
+        ACTIVE.store(false, Ordering::Release);
+        return Err(PlatformError::Os(error.to_string()));
+    }
+    started
+        .recv()
+        .map_err(|e| PlatformError::Os(e.to_string()))?
+        .map_err(PlatformError::Os)
+}
+
+#[implement(IDropSource)]
+struct Source(Arc<AtomicBool>);
+
+impl IDropSource_Impl for Source_Impl {
+    fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if escape.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if keys.contains(MK_LBUTTON) {
+            return S_OK;
+        }
+        // Returning a card to our own window must never publish it a second time.
+        let mut point = POINT { x: 0, y: 0 };
+        let mut pid = 0;
+        // SAFETY: both out pointers refer to live locals, queried only on mouse-up.
+        unsafe {
+            if GetCursorPos(&raw mut point) != 0 {
+                GetWindowThreadProcessId(WindowFromPoint(point), &raw mut pid);
+            }
+        }
+        if pid == std::process::id() {
+            return DRAGDROP_S_CANCEL;
+        }
+        self.0.store(true, Ordering::Release);
+        DRAGDROP_S_DROP
+    }
+
+    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+#[implement(IDataObject)]
+struct FileData {
+    files: Files,
+    formats: Vec<FORMATETC>,
+    released: Arc<AtomicBool>,
+}
+
+impl FileData {
+    fn new(files: Files) -> WinResult<Self> {
+        let format = |cf, medium, index| FORMATETC {
+            cfFormat: cf,
+            tymed: medium,
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: index,
+            ..Default::default()
+        };
+        let formats = match &files {
+            Files::Local(_) => vec![format(CF_HDROP.0, TYMED_HGLOBAL.0 as u32, -1)],
+            Files::Virtual { .. } => {
+                // SAFETY: these are static NUL-terminated Shell format names.
+                let (group, contents) = unsafe {
+                    (
+                        RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW),
+                        RegisterClipboardFormatW(CFSTR_FILECONTENTS),
+                    )
+                };
+                if group == 0 || contents == 0 {
+                    return Err(E_FAIL.into());
+                }
+                vec![
+                    format(group as u16, TYMED_HGLOBAL.0 as u32, -1),
+                    format(contents as u16, TYMED_ISTREAM.0 as u32, 0),
+                ]
+            }
+        };
+        Ok(Self {
+            files,
+            formats,
+            released: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn supports(&self, request: &FORMATETC) -> bool {
+        self.formats.iter().any(|f| {
+            f.cfFormat == request.cfFormat
+                && f.dwAspect == request.dwAspect
+                && f.tymed & request.tymed != 0
+        })
+    }
+}
+
+// The receiver owns the HGLOBAL through ReleaseStgMedium. Only fixed-size,
+// pointer-free Shell structs and UTF-16 names are written here.
+fn global_data<H: Copy, T: Copy>(header: H, items: &[T]) -> WinResult<STGMEDIUM> {
+    let size = size_of::<H>() + size_of_val(items);
+    // SAFETY: the header and contiguous items fit exactly. The payload can be
+    // unaligned after the header, so copy as bytes, never through typed refs.
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size)?;
+        let bytes = GlobalLock(mem).cast::<u8>();
+        if bytes.is_null() {
+            let _ = GlobalFree(Some(mem));
+            return Err(E_FAIL.into());
+        }
+        ptr::write_unaligned(bytes.cast::<H>(), header);
+        ptr::copy_nonoverlapping(
+            items.as_ptr().cast::<u8>(),
+            bytes.add(size_of::<H>()),
+            size_of_val(items),
+        );
+        let _ = GlobalUnlock(mem);
+        Ok(STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: mem },
+            ..Default::default()
+        })
+    }
+}
+
+impl IDataObject_Impl for FileData_Impl {
+    fn GetData(&self, request: *const FORMATETC) -> WinResult<STGMEDIUM> {
+        // SAFETY: COM passes a FORMATETC valid for this call.
+        let request = unsafe { request.as_ref() }.ok_or(E_POINTER)?;
+        if !self.supports(request) {
+            return Err(DV_E_FORMATETC.into());
+        }
+        match &self.files {
+            Files::Local(names) => global_data(
+                DROPFILES {
+                    pFiles: size_of::<DROPFILES>() as u32,
+                    fWide: BOOL(1),
+                    ..Default::default()
+                },
+                names,
+            ),
+            Files::Virtual { descriptors, .. } if request.cfFormat == self.formats[0].cfFormat => {
+                global_data(descriptors.len() as u32, descriptors)
+            }
+            Files::Virtual {
+                entries, prepare, ..
+            } => {
+                let Some((relative, false)) = entries.get(request.lindex as usize) else {
+                    return Err(DV_E_FORMATETC.into());
+                };
+                if !self.released.load(Ordering::Acquire) {
+                    return Err(E_FAIL.into());
+                }
+                let path = prepare(relative).map_err(|_| E_FAIL)?;
+                let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+                // SAFETY: the path remains valid through the call. Ownership of
+                // the read-only stream moves into the returned storage medium.
+                let stream = unsafe {
+                    SHCreateStreamOnFileW(PCWSTR(wide.as_ptr()), STGM_SHARE_DENY_WRITE.0)?
+                };
+                Ok(STGMEDIUM {
+                    tymed: TYMED_ISTREAM.0 as u32,
+                    u: STGMEDIUM_0 {
+                        pstm: ManuallyDrop::new(Some(stream)),
+                    },
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    fn QueryGetData(&self, request: *const FORMATETC) -> HRESULT {
+        // SAFETY: COM passes a FORMATETC valid for the duration of this query.
+        if unsafe { request.as_ref() }.is_some_and(|f| self.supports(f)) {
+            S_OK
+        } else {
+            DV_E_FORMATETC
+        }
+    }
+
+    fn EnumFormatEtc(&self, direction: u32) -> WinResult<IEnumFORMATETC> {
+        if direction != DATADIR_GET.0 as u32 {
+            return Err(E_NOTIMPL.into());
+        }
+        // SAFETY: the Shell enumerator copies the formats; none has a target device.
+        unsafe { SHCreateStdEnumFmtEtc(&self.formats) }
+    }
+
+    fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> WinResult<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, _: *mut FORMATETC) -> HRESULT {
+        E_NOTIMPL
+    }
+    fn SetData(&self, _: *const FORMATETC, _: *const STGMEDIUM, _: BOOL) -> WinResult<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn DAdvise(&self, _: *const FORMATETC, _: u32, _: Ref<'_, IAdviseSink>) -> WinResult<u32> {
+        Err(OLE_E_ADVISENOTSUPPORTED.into())
+    }
+    fn DUnadvise(&self, _: u32) -> WinResult<()> {
+        Err(OLE_E_ADVISENOTSUPPORTED.into())
+    }
+    fn EnumDAdvise(&self) -> WinResult<IEnumSTATDATA> {
+        Err(OLE_E_ADVISENOTSUPPORTED.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Ole::ReleaseStgMedium;
+
+    #[test]
+    fn explorer_can_probe_names_but_cannot_fetch_contents_before_drop() {
+        let requested = Arc::new(AtomicBool::new(false));
+        let flag = requested.clone();
+        let prepare: PrepareDroppedFile = Arc::new(move |path| {
+            flag.store(true, Ordering::Release);
+            assert_eq!(path, PathBuf::from("相册").join("图.png"));
+            std::env::current_exe().map_err(|e| e.to_string())
+        });
+        let entries = [
+            (PathBuf::from("相册"), true),
+            (PathBuf::from("相册").join("图.png"), false),
+        ];
+        let data = FileData::new(virtual_files(&entries, &prepare).unwrap()).unwrap();
+        let released = data.released.clone();
+        let descriptor = data.formats[0];
+        let mut contents = data.formats[1];
+        let object: IDataObject = data.into();
+        // SAFETY: all formats are valid for each call. Release each returned medium once.
+        unsafe {
+            let mut names = object.GetData(&raw const descriptor).unwrap();
+            let mem = names.u.hGlobal;
+            let header = GlobalLock(mem).cast::<u32>();
+            assert!(!header.is_null());
+            assert_eq!(header.read_unaligned(), 2);
+            let _ = GlobalUnlock(mem);
+            ReleaseStgMedium(&raw mut names);
+            contents.lindex = 1;
+            assert!(object.GetData(&raw const contents).is_err());
+            assert!(!requested.load(Ordering::Acquire));
+            released.store(true, Ordering::Release);
+            for invalid in [-1, 0, 2] {
+                contents.lindex = invalid;
+                assert!(object.GetData(&raw const contents).is_err());
+            }
+            assert!(!requested.load(Ordering::Acquire));
+            contents.lindex = 1;
+            let mut file = object.GetData(&raw const contents).unwrap();
+            assert_eq!(file.tymed, TYMED_ISTREAM.0 as u32);
+            ReleaseStgMedium(&raw mut file);
+            assert!(requested.load(Ordering::Acquire));
+        }
+    }
+}

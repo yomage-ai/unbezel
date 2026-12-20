@@ -36,6 +36,7 @@ internal object MobileBoard {
     var circles = emptyList<Pair<String,String>>()
     var cards = emptyList<MobileCard>()
     var message = ""
+    var version = 0L
     var changed: (() -> Unit)? = null
 
     fun clear() {
@@ -43,6 +44,7 @@ internal object MobileBoard {
         circles = emptyList()
         cards = emptyList()
         message = ""
+        version++
         changed?.invoke()
     }
 
@@ -97,6 +99,7 @@ internal object MobileBoard {
                 }
             }
         }
+        version++
         changed?.invoke()
     }
 }

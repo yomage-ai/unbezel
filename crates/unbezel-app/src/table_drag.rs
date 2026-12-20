@@ -1,6 +1,7 @@
 //! Shared by the main table and the floating drawer. A single native drag can
 //! contain several promised roots, but the sender serves the entire card once.
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, OnceLock, mpsc},
 };
@@ -11,25 +12,28 @@ use unbezel_transport::sanitize_relative_path;
 
 use crate::{backend::UiCommand, state::SharedTableItemInfo};
 
-fn promised_roots(files: &[String]) -> Result<Vec<(PathBuf, bool)>, String> {
-    let mut roots: Vec<(PathBuf, bool)> = Vec::new();
+/// Parents precede children so Windows can create each folder before its files.
+/// The same manifest supplies the top-level file promises on macOS.
+fn promised_entries(files: &[String]) -> Result<Vec<(PathBuf, bool)>, String> {
+    let mut entries = Vec::new();
+    let mut seen = HashMap::new();
     for name in files {
         let path = sanitize_relative_path(name).map_err(|_| "文件名无效，无法拖出")?;
-        let mut parts = path.iter();
-        let root = PathBuf::from(parts.next().ok_or("文件名为空")?);
-        let folder = parts.next().is_some();
-        if let Some((_, was_folder)) = roots.iter().find(|(p, _)| p == &root) {
-            if !folder || !*was_folder {
-                return Err("文件名重复，无法一起拖出".into());
+        let mut current = PathBuf::new();
+        for part in &path {
+            current.push(part);
+            let directory = current != path;
+            match seen.insert(current.clone(), directory) {
+                None => entries.push((current.clone(), directory)),
+                Some(true) if directory => {}
+                _ => return Err("文件名重复，无法一起拖出".into()),
             }
-        } else {
-            roots.push((root, folder));
         }
     }
-    if roots.is_empty() {
+    if entries.is_empty() {
         return Err("没有可拖出的文件".into());
     }
-    Ok(roots)
+    Ok(entries)
 }
 
 fn prepare_drop(item: &SharedTableItemInfo, tx: UnboundedSender<UiCommand>) -> PrepareDroppedFile {
@@ -95,9 +99,9 @@ pub(crate) fn start(
     }
     if item.is_local || (has_copy && paths.len() == item.files.len()) {
         if !item.is_local && item.files.iter().any(|s| s.contains('/')) {
-            let roots = promised_roots(&item.files)?;
+            let entries = promised_entries(&item.files)?;
             let prepare = prepare_cached_folder(item.files.clone(), paths);
-            return unbezel_platform::start_os_promised_file_drag(&roots, &prepare)
+            return unbezel_platform::start_os_promised_file_drag(&entries, &prepare)
                 .map_err(|e| e.to_string());
         }
         return unbezel_platform::start_os_file_drag(&paths).map_err(|e| e.to_string());
@@ -105,8 +109,8 @@ pub(crate) fn start(
     if !item.source_online {
         return Err("来源离线，请在对方上线后重试".into());
     }
-    let roots = promised_roots(&item.files)?;
-    unbezel_platform::start_os_promised_file_drag(&roots, &prepare_drop(item, tx.clone()))
+    let entries = promised_entries(&item.files)?;
+    unbezel_platform::start_os_promised_file_drag(&entries, &prepare_drop(item, tx.clone()))
         .map_err(|e| e.to_string())
 }
 
@@ -175,13 +179,21 @@ mod tests {
     fn promises_keep_folders_and_individual_files_separate() {
         let names = ["相册/01.jpg", "说明.txt", "相册/周末/02.jpg"].map(String::from);
         assert_eq!(
-            promised_roots(&names).unwrap(),
-            vec![("相册".into(), true), ("说明.txt".into(), false)]
+            promised_entries(&names).unwrap(),
+            vec![
+                ("相册".into(), true),
+                (PathBuf::from("相册").join("01.jpg"), false),
+                ("说明.txt".into(), false),
+                (PathBuf::from("相册").join("周末"), true),
+                (PathBuf::from("相册").join("周末").join("02.jpg"), false),
+            ]
         );
         for bad in ["../other", "/etc", "C:\\other", "."] {
-            assert!(promised_roots(&[bad.into()]).is_err());
+            assert!(promised_entries(&[bad.into()]).is_err());
         }
-        assert!(promised_roots(&["a".into(), "a/b".into()]).is_err());
+        for pair in [["a", "a/b"], ["a/b", "a"], ["a/b", "a/b"], ["a/b", "a/b/c"]] {
+            assert!(promised_entries(&pair.map(String::from)).is_err());
+        }
     }
 
     #[test]

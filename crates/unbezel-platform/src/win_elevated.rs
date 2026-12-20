@@ -467,6 +467,7 @@ mod imp {
             },
         },
         UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Input::KeyboardAndMouse::{
                 INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
                 KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -1982,6 +1983,13 @@ mod imp {
     /// running at High IL.
     #[allow(clippy::too_many_lines)]
     pub fn run_elevated_input_helper() -> i32 {
+        // Match the GUI process's Per-Monitor DPI V2 coordinate space so absolute virtual-desktop
+        // mouse injection is never DPI-virtualized on scaled Windows monitors.
+        // SAFETY: Standard Win32 DPI awareness configuration called once at helper process startup.
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+
         let helper_err_path = helper_error_file_path();
         let _ = std::fs::remove_file(&helper_err_path);
 
@@ -2515,6 +2523,26 @@ impl ClientQueueState {
                 self.pending_move = Some((*dx, *dy));
                 Ok(())
             }
+            ElevatedCommand::WarpAbsolute { norm_x, norm_y } => {
+                if let Some((px, py)) = self.pending_move.take() {
+                    self.push_checked(ElevatedCommand::MoveDelta { dx: px, dy: py })?;
+                }
+                // Consecutive absolute cursor updates with no intervening click/key/scroll can be
+                // superseded in place so high-polling-rate mice never overflow the helper queue.
+                if let Some(ElevatedCommand::WarpAbsolute {
+                    norm_x: prev_x,
+                    norm_y: prev_y,
+                }) = self.queue.back_mut()
+                {
+                    *prev_x = *norm_x;
+                    *prev_y = *norm_y;
+                    return Ok(());
+                }
+                self.push_checked(ElevatedCommand::WarpAbsolute {
+                    norm_x: *norm_x,
+                    norm_y: *norm_y,
+                })
+            }
             other => {
                 if let Some((px, py)) = self.pending_move.take() {
                     self.push_checked(ElevatedCommand::MoveDelta { dx: px, dy: py })?;
@@ -2588,6 +2616,114 @@ where
         }
     }
     total_failures
+}
+
+/// Converts a virtual-desktop-local pixel coordinate `px` within `[0, dim - 1]` to the Win32
+/// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` normalized integer `[0, 65535]`.
+///
+/// Targets the exact center of each pixel bucket (`(pixel + 0.5) * 65536 / dim`) so every integer
+/// pixel round-trips with zero off-by-one error under Windows' `(norm * dim) >> 16` mapping.
+pub fn pixel_to_win_abs_norm(px: f64, dim: u32) -> i32 {
+    let dim_u = dim.max(1);
+    let max_px = f64::from(dim_u.saturating_sub(1));
+    let pixel = if px.is_finite() {
+        px.clamp(0.0, max_px).round()
+    } else {
+        0.0
+    };
+    (((pixel + 0.5) * 65536.0) / f64::from(dim_u))
+        .floor()
+        .clamp(0.0, 65535.0) as i32
+}
+
+/// Deterministic floating-point cursor tracker for Windows absolute mouse injection.
+///
+/// Mirrors sender-side `DeskEngine` clamping (`0..=width-1`, `0..=height-1`) and converts each
+/// accumulated position to Win32 absolute virtual-desktop coordinates, bypassing Windows Enhance
+/// Pointer Precision acceleration and pointer-speed scaling so the visible Windows cursor never
+/// drifts from the sender's virtual cursor across screen crossings.
+#[derive(Debug, Clone)]
+pub struct WinAbsoluteCursor {
+    width: u32,
+    height: u32,
+    cursor_x: f64,
+    cursor_y: f64,
+    initialized: bool,
+}
+
+impl WinAbsoluteCursor {
+    pub fn new(width: u32, height: u32) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        Self {
+            width,
+            height,
+            cursor_x: f64::from(width.saturating_sub(1)) * 0.5,
+            cursor_y: f64::from(height.saturating_sub(1)) * 0.5,
+            initialized: false,
+        }
+    }
+
+    pub fn update_bounds(&mut self, width: u32, height: u32) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        let max_x = f64::from(self.width.saturating_sub(1));
+        let max_y = f64::from(self.height.saturating_sub(1));
+        self.cursor_x = self.cursor_x.clamp(0.0, max_x);
+        self.cursor_y = self.cursor_y.clamp(0.0, max_y);
+    }
+
+    /// Marks the cached position stale (e.g. on `release_all` / focus leave) so any later
+    /// standalone `move_delta` without a preceding `warp` resyncs from the real OS cursor.
+    pub fn invalidate(&mut self) {
+        self.initialized = false;
+    }
+
+    pub fn position(&self) -> (f64, f64) {
+        (self.cursor_x, self.cursor_y)
+    }
+
+    pub fn warp(&mut self, x_px: f32, y_px: f32) -> Option<(i32, i32)> {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return None;
+        }
+        let max_x = f64::from(self.width.saturating_sub(1));
+        let max_y = f64::from(self.height.saturating_sub(1));
+        self.cursor_x = f64::from(x_px).clamp(0.0, max_x);
+        self.cursor_y = f64::from(y_px).clamp(0.0, max_y);
+        self.initialized = true;
+        Some((
+            pixel_to_win_abs_norm(self.cursor_x, self.width),
+            pixel_to_win_abs_norm(self.cursor_y, self.height),
+        ))
+    }
+
+    pub fn move_delta(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        fallback_pos: impl FnOnce() -> (f32, f32),
+    ) -> Option<(i32, i32)> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        let max_x = f64::from(self.width.saturating_sub(1));
+        let max_y = f64::from(self.height.saturating_sub(1));
+        if !self.initialized {
+            let (fx, fy) = fallback_pos();
+            if fx.is_finite() && fy.is_finite() {
+                self.cursor_x = f64::from(fx).clamp(0.0, max_x);
+                self.cursor_y = f64::from(fy).clamp(0.0, max_y);
+            }
+            self.initialized = true;
+        }
+        self.cursor_x = (self.cursor_x + f64::from(dx)).clamp(0.0, max_x);
+        self.cursor_y = (self.cursor_y + f64::from(dy)).clamp(0.0, max_y);
+        Some((
+            pixel_to_win_abs_norm(self.cursor_x, self.width),
+            pixel_to_win_abs_norm(self.cursor_y, self.height),
+        ))
+    }
 }
 
 /// Cross-platform pure state transition for Windows `WH_MOUSE_LL` anchor settling so it is
@@ -2844,5 +2980,115 @@ mod tests {
         assert_eq!(held_keys, vec![(0x12, false)], "permanently failed key must stay tracked");
         assert!(held_buttons.is_empty(), "button released on retry must be cleared");
         assert_eq!(failures, 1 + 3 + 1, "all failed attempts across passes must be counted");
+    }
+
+    #[test]
+    fn pixel_to_win_abs_norm_roundtrips_every_pixel_without_off_by_one() {
+        for dim in [1080u32, 1440, 1920, 2160, 3440, 3840, 5360] {
+            for px in 0..dim {
+                let norm = pixel_to_win_abs_norm(f64::from(px), dim);
+                assert!((0..=65535).contains(&norm));
+                // Win32 `SendInput(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)` bucket formula.
+                let win_floor_px = ((u64::from(norm as u32) * u64::from(dim)) >> 16) as u32;
+                assert_eq!(
+                    win_floor_px, px,
+                    "floor mapping mismatch for dim={dim} px={px} norm={norm}"
+                );
+                // Also verify round-to-nearest against [0..dim-1].
+                let win_round_px =
+                    ((f64::from(norm) * f64::from(dim - 1)) / 65535.0).round() as u32;
+                assert_eq!(
+                    win_round_px, px,
+                    "round mapping mismatch for dim={dim} px={px} norm={norm}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn win_absolute_cursor_accumulates_deltas_with_zero_drift_and_resyncs_on_invalidate() {
+        let mut cursor = WinAbsoluteCursor::new(3440, 1440);
+        // Enter from Mac at right edge of 3440x1440 ultrawide.
+        let entry_norm = cursor.warp(3429.0, 686.44).expect("valid warp");
+        assert_eq!(entry_norm.0, pixel_to_win_abs_norm(3429.0, 3440));
+        assert_eq!(entry_norm.1, pixel_to_win_abs_norm(686.44, 1440));
+
+        // 200 small slow downward steps (+0.4px) followed by 8 larger fast upward steps (-10.0px):
+        // total vertical delta = +80.0 - 80.0 = 0.0 -> zero drift regardless of speed/step size!
+        for _ in 0..200 {
+            let _ = cursor.move_delta(-2.5, 0.4, || (0.0, 0.0));
+        }
+        for _ in 0..8 {
+            let _ = cursor.move_delta(62.5, -10.0, || (0.0, 0.0));
+        }
+        let (x, y) = cursor.position();
+        assert!((x - 3429.0).abs() < 1e-4, "expected x=3429.0, got {x}");
+        assert!((y - 686.44).abs() < 1e-4, "expected y=686.44, got {y}");
+
+        // After invalidate (FocusLeave), a standalone move_delta resyncs from OS cursor position.
+        cursor.invalidate();
+        let resynced = cursor
+            .move_delta(10.0, -5.0, || (500.0, 300.0))
+            .expect("valid resynced delta");
+        assert_eq!(cursor.position(), (510.0, 295.0));
+        assert_eq!(resynced, (pixel_to_win_abs_norm(510.0, 3440), pixel_to_win_abs_norm(295.0, 1440)));
+
+        // Non-finite inputs must be ignored without corrupting cursor state.
+        assert_eq!(cursor.move_delta(f32::NAN, 1.0, || (0.0, 0.0)), None);
+        assert_eq!(cursor.warp(f32::INFINITY, 10.0), None);
+        assert_eq!(cursor.position(), (510.0, 295.0));
+    }
+
+    #[test]
+    fn client_queue_coalesces_consecutive_warps_but_preserves_click_ordering() {
+        let mut q = ClientQueueState::new();
+        q.enqueue(&ElevatedCommand::WarpAbsolute {
+            norm_x: 1000,
+            norm_y: 2000,
+        })
+        .unwrap();
+        q.enqueue(&ElevatedCommand::WarpAbsolute {
+            norm_x: 1500,
+            norm_y: 2500,
+        })
+        .unwrap();
+        q.enqueue(&ElevatedCommand::MouseButton {
+            button_code: 0,
+            button_up: false,
+        })
+        .unwrap();
+        q.enqueue(&ElevatedCommand::WarpAbsolute {
+            norm_x: 3000,
+            norm_y: 4000,
+        })
+        .unwrap();
+        q.enqueue(&ElevatedCommand::WarpAbsolute {
+            norm_x: 3500,
+            norm_y: 4500,
+        })
+        .unwrap();
+
+        assert_eq!(
+            q.pop_next(),
+            Some(ElevatedCommand::WarpAbsolute {
+                norm_x: 1500,
+                norm_y: 2500,
+            })
+        );
+        assert_eq!(
+            q.pop_next(),
+            Some(ElevatedCommand::MouseButton {
+                button_code: 0,
+                button_up: false,
+            })
+        );
+        assert_eq!(
+            q.pop_next(),
+            Some(ElevatedCommand::WarpAbsolute {
+                norm_x: 3500,
+                norm_y: 4500,
+            })
+        );
+        assert_eq!(q.pop_next(), None);
     }
 }
