@@ -248,7 +248,6 @@ impl UnbezelApp {
                 connected_count: 0,
                 minimize_to_tray: true,
                 update_available_version: None,
-                update_fleet_count: 0,
                 update_in_progress: false,
             },
             hide_main_requested: false,
@@ -621,11 +620,7 @@ impl UnbezelApp {
         let update_label = if snap.update_in_progress {
             "正在更新 Unbezel…".to_owned()
         } else if let Some(ref ver) = snap.update_available_version {
-            if snap.update_fleet_count > 1 {
-                format!("{} 台设备有更新", snap.update_fleet_count)
-            } else {
-                format!("查看版本更新 v{ver}…")
-            }
+            format!("查看版本更新 v{ver}…")
         } else {
             "检查更新…".to_owned()
         };
@@ -3510,22 +3505,16 @@ impl UnbezelApp {
             .justify_between()
             .gap(6)
             .children(|ui| {
-                if self.snap.any_update_installing() {
-                    let progress = if self.snap.local_update.stage.is_busy() {
-                        format!(
-                            "更新中 · {}",
-                            format_update_status_brief(&self.snap.local_update)
-                        )
-                    } else {
-                        "正在同步更新…".to_owned()
-                    };
+                if self.snap.local_update.stage.is_installing() {
+                    let progress = format!(
+                        "更新中 · {}",
+                        format_update_status_brief(&self.snap.local_update)
+                    );
                     if ui.button(progress).primary().small().w_fill().clicked() {
                         self.open_update_dialog = true;
                     }
-                } else if let Some((ver, count)) = self.snap.sidebar_update() {
-                    let label = if count > 1 {
-                        format!("{count} 台设备有更新")
-                    } else if ver.len() <= 12 {
+                } else if let Some(ver) = self.snap.sidebar_update() {
+                    let label = if ver.len() <= 12 {
                         format!("发现新版本 v{ver}")
                     } else {
                         "查看版本更新".to_owned()
@@ -3535,7 +3524,10 @@ impl UnbezelApp {
                         .primary()
                         .small()
                         .w_fill()
-                        .tooltip(self.snap.updates.summary())
+                        .tooltip(format!(
+                            "当前 v{} · 可更新至 v{ver}",
+                            self.snap.app_version
+                        ))
                         .clicked()
                     {
                         self.open_update_dialog = true;

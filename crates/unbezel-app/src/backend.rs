@@ -84,7 +84,6 @@ pub(crate) struct TraySnapshot {
     pub(crate) connected_count: usize,
     pub(crate) minimize_to_tray: bool,
     pub(crate) update_available_version: Option<String>,
-    pub(crate) update_fleet_count: usize,
     pub(crate) update_in_progress: bool,
 }
 
@@ -1328,8 +1327,7 @@ impl BackendState {
         } else {
             "Unbezel — 点击打开主窗口".to_owned()
         };
-        let (update_available_version, update_fleet_count, update_in_progress) =
-            self.tray_update_summary();
+        let (update_available_version, update_in_progress) = self.tray_update_summary();
         let _ = self.proxy.send_event(UiPushEvent::TraySync(TraySnapshot {
             status_text,
             tooltip,
@@ -1337,7 +1335,6 @@ impl BackendState {
             connected_count: count,
             minimize_to_tray: self.config.minimize_to_tray,
             update_available_version,
-            update_fleet_count,
             update_in_progress,
         }));
     }

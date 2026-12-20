@@ -46,13 +46,12 @@ impl BackendState {
         )
     }
 
-    pub(super) fn tray_update_summary(&self) -> (Option<String>, usize, bool) {
+    pub(super) fn tray_update_summary(&self) -> (Option<String>, bool) {
         let view = self.updates();
-        let notice = view.notice(self.config.skipped_update_version.as_deref());
+        let notice = view.local_notice(self.config.skipped_update_version.as_deref());
         (
             notice.map(str::to_owned),
-            view.found,
-            view.devices.iter().any(|d| d.online && d.stage.is_busy()),
+            self.local_update.stage.is_installing(),
         )
     }
 

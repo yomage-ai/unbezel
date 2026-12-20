@@ -399,6 +399,62 @@ fn sidebar_update_exposes_manual_check_and_waits_for_confirmation() {
 }
 
 #[test]
+fn sidebar_update_only_tracks_local_device() {
+    use unbezel_proto::UpdateStage;
+    use unbezel_runtime::personal::updates::{UpdateInfo, Updates};
+
+    // Peer updates or peer installation must not hijack the sidebar footer when local is up to date.
+    let mut desk = Desk::new();
+    desk.app.snap.connected_peers.clear();
+    desk.app.snap.app_version = "1.2.0".into();
+    desk.app.snap.local_update.current_version = "1.2.0".into();
+    desk.app.snap.local_update.stage = UpdateStage::UpToDate;
+    desk.app.snap.local_update.self_update_supported = true;
+    desk.app.snap.local_update.updated_at_ms = 1;
+    let local = UpdateInfo::desktop(&desk.app.snap.local_update, "stable");
+    let peer_available = UpdateInfo {
+        current: "1.0.0".into(),
+        channel: "stable".into(),
+        available: Some("1.2.0".into()),
+        stage: UpdateStage::Available,
+        installable: true,
+        at_ms: 1,
+    };
+    let peer_downloading = UpdateInfo {
+        stage: UpdateStage::Downloading,
+        ..peer_available.clone()
+    };
+    let mut updates = Updates::default();
+    updates.add("mac", "", 1, "Mac", Platform::MacOs, true, false, Some(0), Some(&local), 1);
+    updates.add("win1", "a", 1, "Win1", Platform::Windows, false, false, Some(2), Some(&peer_available), 1);
+    updates.add("win2", "b", 1, "Win2", Platform::Windows, false, false, Some(3), Some(&peer_downloading), 1);
+    desk.app.snap.updates = updates;
+    desk.render();
+    assert!(desk.app.snap.sidebar_update().is_none());
+    desk.center("v1.2.0");
+    desk.center("检查更新");
+
+    // When both local and peers have updates, the sidebar still shows the local version label.
+    desk.app.snap.local_update.stage = UpdateStage::Available;
+    desk.app.snap.local_update.available_version = Some("1.3.0".into());
+    let local = UpdateInfo::desktop(&desk.app.snap.local_update, "stable");
+    let mut updates = Updates::default();
+    updates.add("mac", "", 1, "Mac", Platform::MacOs, true, false, Some(0), Some(&local), 1);
+    updates.add("win1", "a", 1, "Win1", Platform::Windows, false, false, Some(2), Some(&peer_available), 1);
+    desk.app.snap.updates = updates;
+    desk.render();
+    assert_eq!(desk.app.snap.sidebar_update(), Some("1.3.0"));
+    desk.center("发现新版本 v1.3.0");
+
+    // When local is installing, the sidebar shows local installation progress.
+    desk.app.snap.local_update.stage = UpdateStage::Downloading;
+    desk.app.snap.local_update.downloaded_bytes = 512;
+    desk.app.snap.local_update.total_bytes = 1024;
+    desk.render();
+    desk.center("更新中 · 下载中 50%");
+}
+
+#[test]
 fn update_dialog_separates_discovery_from_the_confirmed_devices() {
     use unbezel_proto::UpdateStage;
     use unbezel_runtime::personal::updates::UpdateInfo;

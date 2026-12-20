@@ -38,9 +38,15 @@ impl UpdateStage {
     /// Returns `true` when an update operation is actively in progress.
     #[must_use]
     pub const fn is_busy(self) -> bool {
+        matches!(self, Self::Checking) || self.is_installing()
+    }
+
+    /// Returns `true` when an update package is actively being downloaded, verified, installed, or restarted.
+    #[must_use]
+    pub const fn is_installing(self) -> bool {
         matches!(
             self,
-            Self::Checking | Self::Downloading | Self::Verifying | Self::Installing | Self::Restarting
+            Self::Downloading | Self::Verifying | Self::Installing | Self::Restarting
         )
     }
 

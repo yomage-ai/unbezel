@@ -59,7 +59,7 @@ use serde::Deserialize;
 use unbezel_platform::WindowsElevatedInputStatus;
 use unbezel_proto::{
     APP_VERSION, ActivityRecord, CirclePreset, DeviceInfo, DeviceUpdateStatus, PROTOCOL_VERSION,
-    PermissionPolicy, Platform, UpdateStage,
+    PermissionPolicy, Platform,
 };
 use unbezel_runtime::{CallerRecord, HubPeerSnapshot, SshHostEntry};
 
@@ -551,22 +551,15 @@ impl AppSnapshot {
     }
 
     pub(crate) fn any_update_installing(&self) -> bool {
-        self.updates.devices.iter().any(|r| {
-            r.online
-                && matches!(
-                    r.stage,
-                    UpdateStage::Downloading
-                        | UpdateStage::Verifying
-                        | UpdateStage::Installing
-                        | UpdateStage::Restarting
-                )
-        })
+        self.updates
+            .devices
+            .iter()
+            .any(|r| r.online && r.stage.is_installing())
     }
 
-    pub(crate) fn sidebar_update(&self) -> Option<(&str, usize)> {
+    pub(crate) fn sidebar_update(&self) -> Option<&str> {
         self.updates
-            .notice(self.skipped_update_version.as_deref())
-            .map(|v| (v, self.updates.found))
+            .local_notice(self.skipped_update_version.as_deref())
     }
 
     /// Unified AirDrop-style visibility mode combining listener state & strict pairing.

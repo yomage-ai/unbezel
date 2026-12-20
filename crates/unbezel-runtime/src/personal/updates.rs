@@ -239,6 +239,14 @@ impl Updates {
             .find(|v| Some(*v) != skipped)
     }
 
+    pub fn local_notice(&self, skipped: Option<&str>) -> Option<&str> {
+        self.devices
+            .iter()
+            .find(|r| r.local)
+            .and_then(|r| r.available.as_deref())
+            .filter(|v| Some(*v) != skipped)
+    }
+
     pub fn summary(&self) -> String {
         format!("{} 台有更新，当前可更新 {} 台", self.found, self.ready)
     }
