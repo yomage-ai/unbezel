@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Receives incoming SMS broadcasts when the user opts into automatic OTP sync,
@@ -23,10 +24,16 @@ class SmsOtpReceiver : BroadcastReceiver() {
             val sender = sms.originatingAddress.orEmpty()
             grouped.getOrPut(sender) { StringBuilder() }.append(body)
         }
-        for (body in grouped.values) {
-            val fullText = body.toString().trim()
-            if (fullText.isNotEmpty()) {
-                OtpSyncManager.handleIncomingMessage(context, fullText, "sms")
+        val texts = grouped.values.map { it.toString().trim() }.filter { it.isNotEmpty() }
+        if (texts.isEmpty()) return
+
+        val pendingResult = goAsync()
+        val remaining = AtomicInteger(texts.size)
+        for (fullText in texts) {
+            OtpSyncManager.handleIncomingMessage(context, fullText, "sms") {
+                if (remaining.decrementAndGet() == 0) {
+                    runCatching { pendingResult.finish() }
+                }
             }
         }
     }

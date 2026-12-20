@@ -51,10 +51,18 @@ class SettingsActivity : AppCompatActivity() {
 
     private val stateListener: () -> Unit = { renderState() }
     private val smsPermLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
             renderState()
-            if (granted) {
-                showFeedback("已获得短信读取权限，收到验证码将自动同步")
+            sendServiceAction(UnbezelService.ACTION_REFRESH_OTP)
+            val anyGranted = results[Manifest.permission.RECEIVE_SMS] == true ||
+                results[Manifest.permission.READ_SMS] == true ||
+                OtpSyncManager.isSmsPermissionGranted(this)
+            if (anyGranted) {
+                if (OtpSyncManager.isXiaomiRom()) {
+                    showFeedback("已授予基础短信权限，小米/澎湃 OS 请再点右侧「权限设置」允许「通知类短信」")
+                } else {
+                    showFeedback("已获得短信读取权限，收到验证码将自动同步")
+                }
             } else {
                 showFeedback("未授予短信权限，你也可以开启下方的通知监听作为兜底")
             }
@@ -97,10 +105,12 @@ class SettingsActivity : AppCompatActivity() {
             openBatteryOptimizationSettings()
         }
         btnRequestSmsPermission.setOnClickListener {
-            if (OtpSyncManager.isSmsPermissionGranted(this)) {
-                openAppDetailsSettings()
+            if (OtpSyncManager.isSmsPermissionGranted(this) && OtpSyncManager.isReadSmsPermissionGranted(this)) {
+                openSmsPermissionSettings()
             } else {
-                smsPermLauncher.launch(Manifest.permission.RECEIVE_SMS)
+                smsPermLauncher.launch(
+                    arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS)
+                )
             }
         }
         btnOpenNotifListener.setOnClickListener {
@@ -145,11 +155,16 @@ class SettingsActivity : AppCompatActivity() {
             if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
             OtpSyncManager.setEnabled(this, checked)
             renderState()
+            sendServiceAction(UnbezelService.ACTION_REFRESH_OTP)
             if (checked) {
                 if (!OtpSyncManager.isSmsPermissionGranted(this) &&
                     !OtpSyncManager.isNotificationListenerEnabled(this)
                 ) {
-                    smsPermLauncher.launch(Manifest.permission.RECEIVE_SMS)
+                    smsPermLauncher.launch(
+                        arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS)
+                    )
+                } else if (OtpSyncManager.isXiaomiRom()) {
+                    showFeedback("已开启，小米/澎湃 OS 请确认已允许「通知类短信」权限")
                 } else {
                     showFeedback("已开启短信验证码自动同步")
                 }
@@ -198,31 +213,48 @@ class SettingsActivity : AppCompatActivity() {
 
         val otpOn = OtpSyncManager.isEnabled(this)
         val smsOk = OtpSyncManager.isSmsPermissionGranted(this)
+        val readSmsOk = OtpSyncManager.isReadSmsPermissionGranted(this)
         val notifOk = OtpSyncManager.isNotificationListenerEnabled(this)
+        val notifBound = UnbezelState.notificationListenerConnected
+        val isXiaomi = OtpSyncManager.isXiaomiRom()
         tvSmsPermissionStatus.text = when {
-            smsOk -> "已授权 · 收到短信验证码时自动提取并同步"
-            otpOn && !notifOk -> "未授权 · 请授权短信权限或开启下方通知监听"
-            else -> "未授权 · 开启后支持后台接收短信广播"
+            smsOk && readSmsOk && isXiaomi ->
+                "已授权 · 小米/澎湃 OS 需在权限管理中同时允许「通知类短信」"
+            smsOk && readSmsOk ->
+                "已授权 · 收到短信验证码时自动提取并同步"
+            smsOk ->
+                "部分授权 · 建议再点右侧授予完整短信权限"
+            otpOn && !notifOk ->
+                "未授权 · 请授权短信权限或开启下方通知监听"
+            else ->
+                "未授权 · 开启后支持后台接收短信广播"
         }
         tvSmsPermissionStatus.setTextColor(
             ContextCompat.getColor(
                 this,
                 when {
-                    smsOk -> R.color.unbezel_ok_text
+                    smsOk && readSmsOk -> R.color.unbezel_ok_text
                     otpOn && !notifOk -> R.color.unbezel_warn_text
                     else -> R.color.unbezel_muted
                 }
             )
         )
-        btnRequestSmsPermission.text = if (smsOk) "应用权限" else "去授权"
+        btnRequestSmsPermission.text = if (smsOk && readSmsOk) "权限设置" else "去授权"
 
-        tvNotifListenerStatus.text = if (notifOk) {
-            "已开启 · 兼容国产系统拦截通知类短信的场景"
-        } else {
-            "未开启 · 国产系统拦截验证码短信时可开启"
+        tvNotifListenerStatus.text = when {
+            notifOk && notifBound -> "已开启且系统已连接 · 兼容国产系统拦截通知类短信的场景"
+            notifOk -> "已开启（等待系统连接，如未生效请关闭后重新开启）"
+            else -> "未开启 · 国产系统拦截验证码短信时可开启"
         }
         tvNotifListenerStatus.setTextColor(
-            ContextCompat.getColor(this, if (notifOk) R.color.unbezel_ok_text else R.color.unbezel_muted)
+            ContextCompat.getColor(
+                this,
+                when {
+                    notifOk && notifBound -> R.color.unbezel_ok_text
+                    notifOk -> R.color.unbezel_warn_text
+                    else -> R.color.unbezel_muted
+                }
+            )
         )
         btnOpenNotifListener.text = if (notifOk) "系统设置" else "去开启"
 
@@ -346,6 +378,16 @@ class SettingsActivity : AppCompatActivity() {
         } catch (_: Throwable) {
             openAppDetailsSettings()
         }
+    }
+
+    private fun openSmsPermissionSettings() {
+        if (OtpSyncManager.isXiaomiRom()) {
+            val miui = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                putExtra("extra_pkgname", packageName)
+            }
+            if (runCatching { startActivity(miui) }.isSuccess) return
+        }
+        openAppDetailsSettings()
     }
 
     private fun openAppDetailsSettings() {

@@ -35,6 +35,7 @@ class UnbezelService : Service(), UnbezelCallback {
     companion object {
         const val EXTRA_ROUTE = "personal_route"
         const val ACTION_RESUME = "com.yomage.unbezel.RESUME"
+        const val ACTION_REFRESH_OTP = "com.yomage.unbezel.REFRESH_OTP"
         const val ACTION_SET_ALLOW_AGENT = "com.yomage.unbezel.SET_ALLOW_AGENT"
         const val ACTION_PUSH_CLIPBOARD = "com.yomage.unbezel.PUSH_CLIPBOARD"
         const val ACTION_PULL_CLIPBOARD = "com.yomage.unbezel.PULL_CLIPBOARD"
@@ -64,11 +65,19 @@ class UnbezelService : Service(), UnbezelCallback {
         private const val CHANNEL_ID = "unbezel_live"
         private const val NOTIF_ID = 1001
         private const val SHELF_TIMEOUT_MS = 60_000L
+        private const val LOCAL_CLIP_BURST_DEBOUNCE_MS = 800L
 
         internal const val EXTRA_UNBEZEL_WRITE_ORIGIN = "com.yomage.unbezel.clipboard_write_origin"
         internal const val EXTRA_UNBEZEL_WRITE_ID = "com.yomage.unbezel.clipboard_write_id"
         private val processOriginToken: String = java.util.UUID.randomUUID().toString()
         private val nextWriteSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
+        internal fun shouldSuppressDuplicateLocalPublish(
+            text: String,
+            nowMs: Long,
+            lastText: String,
+            lastAtMs: Long
+        ): Boolean = text == lastText && lastAtMs > 0L && (nowMs - lastAtMs) in 0L until LOCAL_CLIP_BURST_DEBOUNCE_MS
 
         internal fun buildOwnClip(label: String, text: String, sensitive: Boolean): ClipData {
             val clip = ClipData.newPlainText(label, text)
@@ -108,6 +117,9 @@ class UnbezelService : Service(), UnbezelCallback {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var nsdManager: NsdDiscoveryManager? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var smsInboxObserver: OtpSyncManager.SmsInboxObserver? = null
+    private var lastPublishedClipText: String = ""
+    private var lastPublishedClipAtMs: Long = 0L
     @Volatile private var initializedRole: String? = null
     @Volatile private var engineGeneration = 0L
     @Volatile
@@ -150,7 +162,33 @@ class UnbezelService : Service(), UnbezelCallback {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val text = extractPublishableLocalClipboard(this, cm, PersonalDevices.connected)
         if (text != null) {
-            UnbezelNative.nativePushClipboard(text)
+            val nowMs = SystemClock.elapsedRealtime()
+            if (!shouldSuppressDuplicateLocalPublish(text, nowMs, lastPublishedClipText, lastPublishedClipAtMs)) {
+                lastPublishedClipText = text
+                lastPublishedClipAtMs = nowMs
+                UnbezelNative.nativePushClipboard(text)
+            }
+        }
+    }
+
+    private fun refreshSmsInboxObserver() {
+        val shouldObserve = OtpSyncManager.isEnabled(this) && OtpSyncManager.isReadSmsPermissionGranted(this)
+        if (shouldObserve && smsInboxObserver == null) {
+            runCatching {
+                val observer = OtpSyncManager.SmsInboxObserver(applicationContext, mainHandler)
+                contentResolver.registerContentObserver(
+                    android.provider.Telephony.Sms.CONTENT_URI,
+                    true,
+                    observer
+                )
+                smsInboxObserver = observer
+                UnbezelState.appendLog("ok", "已启用短信收件箱监听兜底")
+            }
+        } else if (!shouldObserve && smsInboxObserver != null) {
+            runCatching {
+                contentResolver.unregisterContentObserver(smsInboxObserver!!)
+            }
+            smsInboxObserver = null
         }
     }
 
@@ -161,6 +199,7 @@ class UnbezelService : Service(), UnbezelCallback {
         UnbezelState.addListener(discoveryObserver)
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.addPrimaryClipChangedListener(clipListener)
+        refreshSmsInboxObserver()
         nsdManager = NsdDiscoveryManager(this, deviceId).apply { startDiscovery() }
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -191,7 +230,11 @@ class UnbezelService : Service(), UnbezelCallback {
             (target == null || target != PersonalDevices.viewTarget)) return START_STICKY
         when (intent?.action) {
             null, ACTION_RESUME -> {
+                refreshSmsInboxObserver()
                 PersonalDevices.command("refresh")
+            }
+            ACTION_REFRESH_OTP -> {
+                refreshSmsInboxObserver()
             }
             ACTION_SET_ALLOW_AGENT -> {
                 ensureNativeInit(role)
@@ -308,6 +351,10 @@ class UnbezelService : Service(), UnbezelCallback {
     override fun onDestroy() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.removePrimaryClipChangedListener(clipListener)
+        smsInboxObserver?.let { observer ->
+            runCatching { contentResolver.unregisterContentObserver(observer) }
+        }
+        smsInboxObserver = null
         try {
             wifiLock?.takeIf { it.isHeld }?.release()
         } catch (_: Throwable) {

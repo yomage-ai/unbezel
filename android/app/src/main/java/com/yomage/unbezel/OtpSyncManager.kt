@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -29,6 +31,7 @@ object OtpSyncManager {
     private const val KEY_OTP_AUTO_SYNC = "otp_auto_sync"
     private const val DEDUP_WINDOW_MS = 10_000L
     private const val MAX_DEDUP_ENTRIES = 32
+    private const val SMS_DB_FRESHNESS_MS = 60_000L
 
     private val knownSmsPackages = setOf(
         "com.google.android.apps.messaging",
@@ -36,6 +39,7 @@ object OtpSyncManager {
         "com.android.messaging",
         "com.samsung.android.messaging",
         "com.miui.mms",
+        "com.xiaomi.mms",
         "com.oplus.mms",
         "com.coloros.mms",
         "com.oneplus.mms",
@@ -63,6 +67,19 @@ object OtpSyncManager {
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECEIVE_SMS) ==
             PackageManager.PERMISSION_GRANTED
 
+    fun isReadSmsPermissionGranted(context: Context): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    fun isXiaomiRom(): Boolean {
+        val m = Build.MANUFACTURER.orEmpty()
+        val b = Build.BRAND.orEmpty()
+        return m.equals("xiaomi", ignoreCase = true) ||
+            b.equals("xiaomi", ignoreCase = true) ||
+            b.equals("redmi", ignoreCase = true) ||
+            b.equals("poco", ignoreCase = true)
+    }
+
     fun isNotificationListenerEnabled(context: Context): Boolean {
         val enabled = Settings.Secure.getString(
             context.contentResolver,
@@ -84,6 +101,15 @@ object OtpSyncManager {
     internal fun isSmsPackageName(packageName: String, defaultSmsPackage: String?): Boolean {
         if (!defaultSmsPackage.isNullOrBlank() && packageName == defaultSmsPackage) return true
         return packageName in knownSmsPackages
+    }
+
+    internal fun isLikelyRedactedNotification(text: String): Boolean {
+        val lower = text.lowercase()
+        return lower.contains("sensitive notification content hidden") ||
+            lower.contains("sensitive content hidden") ||
+            text.contains("敏感通知内容已隐藏") ||
+            text.contains("隐藏了敏感通知") ||
+            text.contains("已隐藏敏感内容")
     }
 
     internal fun shouldProcessCode(code: String, nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
@@ -127,11 +153,41 @@ object OtpSyncManager {
         return ExtractedOtpInfo(code = code, sender = sender)
     }
 
-    fun handleIncomingMessage(context: Context, rawText: String, sourceTag: String) {
+    fun handleIncomingMessage(
+        context: Context,
+        rawText: String,
+        sourceTag: String,
+        onComplete: (() -> Unit)? = null
+    ) {
         val appCtx = context.applicationContext
-        if (!isEnabled(appCtx)) return
-        val extracted = extractOtp(rawText) ?: return
-        if (!shouldProcessCode(extracted.code)) return
+        if (!isEnabled(appCtx)) {
+            onComplete?.invoke()
+            return
+        }
+        val extracted = extractOtp(rawText)
+        if (extracted == null) {
+            mainHandler.post {
+                // Never log raw SMS text or digits; only length and intake channel for diagnosis.
+                UnbezelState.appendLog(
+                    "info",
+                    "收到短信（来源=$sourceTag，${rawText.length} 字），未匹配到验证码规则"
+                )
+                UnbezelState.notifyChanged()
+            }
+            onComplete?.invoke()
+            return
+        }
+        if (!shouldProcessCode(extracted.code)) {
+            mainHandler.post {
+                UnbezelState.appendLog(
+                    "info",
+                    "跳过 10 秒内重复验证码（来源=$sourceTag，${extracted.code.length} 位）"
+                )
+                UnbezelState.notifyChanged()
+            }
+            onComplete?.invoke()
+            return
+        }
 
         val senderLabel = extracted.sender.orEmpty()
 
@@ -141,31 +197,50 @@ object OtpSyncManager {
         if (!PersonalDevices.connected) {
             mainHandler.post {
                 UnbezelState.clipboardStatus = "已复制验证码（${extracted.code.length} 位，暂无在线设备）"
-                UnbezelState.appendLog("info", "已复制短信验证码（${extracted.code.length} 位，来源=$sourceTag，当前离线不补发）")
+                UnbezelState.appendLog(
+                    "info",
+                    "已复制短信验证码（${extracted.code.length} 位，来源=$sourceTag，当前离线不补发）"
+                )
                 UnbezelState.notifyChanged()
             }
+            onComplete?.invoke()
             return
         }
 
         thread(name = "unbezel-otp-push", isDaemon = true) {
-            val raw = runCatching {
-                UnbezelNative.nativePushOtp(extracted.code, senderLabel)
-            }.getOrNull()
-            val obj = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
-            val sent = obj?.optInt("sent", 0) ?: 0
-            mainHandler.post {
-                if (sent > 0) {
-                    UnbezelState.clipboardStatus = "已自动同步验证码到 $sent 台设备（${extracted.code.length} 位）"
-                    UnbezelState.appendLog(
-                        "ok",
-                        "已自动复制并同步短信验证码（${extracted.code.length} 位 -> $sent 台设备，来源=$sourceTag）"
-                    )
-                    UnbezelState.emitNotice("ok", "已自动同步验证码到 $sent 台设备")
-                } else {
-                    UnbezelState.clipboardStatus = "已复制验证码（${extracted.code.length} 位）"
-                    UnbezelState.appendLog("info", "已复制短信验证码（无在线个人设备）")
+            try {
+                val raw = runCatching {
+                    UnbezelNative.nativePushOtp(extracted.code, senderLabel)
+                }.getOrNull()
+                val obj = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
+                val sent = obj?.optInt("sent", 0) ?: 0
+                val err = obj?.optString("error", "").orEmpty().trim()
+                mainHandler.post {
+                    if (sent > 0) {
+                        UnbezelState.clipboardStatus =
+                            "已自动同步验证码到 $sent 台设备（${extracted.code.length} 位）"
+                        UnbezelState.appendLog(
+                            "ok",
+                            "已自动复制并同步短信验证码（${extracted.code.length} 位 -> $sent 台设备，来源=$sourceTag）"
+                        )
+                        UnbezelState.emitNotice("ok", "已自动同步验证码到 $sent 台设备")
+                    } else if (err.isNotEmpty()) {
+                        UnbezelState.clipboardStatus = "已复制验证码（${extracted.code.length} 位）"
+                        UnbezelState.appendLog(
+                            "warn",
+                            "已复制短信验证码，但同步失败（来源=$sourceTag）：$err"
+                        )
+                    } else {
+                        UnbezelState.clipboardStatus = "已复制验证码（${extracted.code.length} 位）"
+                        UnbezelState.appendLog(
+                            "info",
+                            "已复制短信验证码（来源=$sourceTag，无已确认的在线个人设备）"
+                        )
+                    }
+                    UnbezelState.notifyChanged()
                 }
-                UnbezelState.notifyChanged()
+            } finally {
+                onComplete?.invoke()
             }
         }
     }
@@ -176,6 +251,63 @@ object OtpSyncManager {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val clip = UnbezelService.buildOwnClip("Unbezel 验证码", text, sensitive = true)
                 cm.setPrimaryClip(clip)
+            }
+        }
+    }
+
+    /**
+     * Fallback observer watching `content://sms` when the user has granted `READ_SMS`.
+     * Captures newly inserted inbox SMS rows on ROMs where `SMS_RECEIVED` broadcasts are
+     * suppressed, while initializing its cursor at registration time so historical SMS
+     * are never replayed.
+     */
+    class SmsInboxObserver(
+        private val appContext: Context,
+        handler: Handler
+    ) : ContentObserver(handler) {
+        @Volatile
+        private var lastSeenId: Long = queryLatestInboxId()
+
+        private fun queryLatestInboxId(): Long = runCatching {
+            appContext.contentResolver.query(
+                Telephony.Sms.Inbox.CONTENT_URI,
+                arrayOf(Telephony.Sms._ID),
+                null,
+                null,
+                "${Telephony.Sms._ID} DESC LIMIT 1"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(0) else 0L
+            } ?: 0L
+        }.getOrDefault(0L)
+
+        override fun onChange(selfChange: Boolean) {
+            super.onChange(selfChange)
+            if (!isEnabled(appContext) || !isReadSmsPermissionGranted(appContext)) return
+            val minDate = System.currentTimeMillis() - SMS_DB_FRESHNESS_MS
+            val prevId = lastSeenId
+            val freshBodies = ArrayList<String>(2)
+            var newestId = prevId
+            runCatching {
+                appContext.contentResolver.query(
+                    Telephony.Sms.Inbox.CONTENT_URI,
+                    arrayOf(Telephony.Sms._ID, Telephony.Sms.BODY, Telephony.Sms.DATE),
+                    "${Telephony.Sms._ID} > ? AND ${Telephony.Sms.DATE} >= ?",
+                    arrayOf(prevId.toString(), minDate.toString()),
+                    "${Telephony.Sms._ID} ASC"
+                )?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(0)
+                        val body = cursor.getString(1)?.trim().orEmpty()
+                        if (id > newestId) newestId = id
+                        if (body.isNotEmpty()) freshBodies.add(body)
+                    }
+                }
+            }
+            if (newestId > prevId) {
+                lastSeenId = newestId
+            }
+            for (body in freshBodies) {
+                handleIncomingMessage(appContext, body, "sms_db")
             }
         }
     }

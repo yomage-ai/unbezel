@@ -50,8 +50,41 @@ class OtpSyncManagerTest {
     fun smsPackageMatcherHonorsDefaultAndKnownOemPackages() {
         assertTrue(OtpSyncManager.isSmsPackageName("com.custom.sms", "com.custom.sms"))
         assertTrue(OtpSyncManager.isSmsPackageName("com.miui.mms", null))
+        assertTrue(OtpSyncManager.isSmsPackageName("com.xiaomi.mms", null))
         assertTrue(OtpSyncManager.isSmsPackageName("com.google.android.apps.messaging", "com.android.mms"))
         assertFalse(OtpSyncManager.isSmsPackageName("com.tencent.mm", "com.android.mms"))
+    }
+
+    @Test
+    fun detectsRedactedSensitiveNotificationsAndDebouncesDuplicateLocalClipBurst() {
+        assertTrue(OtpSyncManager.isLikelyRedactedNotification("Sensitive notification content hidden"))
+        assertTrue(OtpSyncManager.isLikelyRedactedNotification("敏感通知内容已隐藏"))
+        assertFalse(OtpSyncManager.isLikelyRedactedNotification("【招商银行】验证码 839201"))
+
+        assertTrue(
+            UnbezelService.shouldSuppressDuplicateLocalPublish(
+                text = "hello",
+                nowMs = 1_200L,
+                lastText = "hello",
+                lastAtMs = 1_000L
+            )
+        )
+        assertFalse(
+            UnbezelService.shouldSuppressDuplicateLocalPublish(
+                text = "hello",
+                nowMs = 1_900L,
+                lastText = "hello",
+                lastAtMs = 1_000L
+            )
+        )
+        assertFalse(
+            UnbezelService.shouldSuppressDuplicateLocalPublish(
+                text = "world",
+                nowMs = 1_100L,
+                lastText = "hello",
+                lastAtMs = 1_000L
+            )
+        )
     }
 
     @Test

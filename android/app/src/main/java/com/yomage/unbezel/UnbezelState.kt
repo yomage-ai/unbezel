@@ -64,6 +64,7 @@ object UnbezelState {
     @Volatile var displaySummary: String = ""
     @Volatile var fingerprint: String = ""
     @Volatile var accessibilityConnected: Boolean = false
+    @Volatile var notificationListenerConnected: Boolean = false
 
     // Clipboard state (aligned with iOS WorkspaceTabView)
     @Volatile var clipboardStatus: String = "等待连接后同步"

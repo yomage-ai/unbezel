@@ -11,6 +11,20 @@ import androidx.core.app.NotificationCompat
  * for notification-class verification messages.
  */
 class UnbezelNotificationListenerService : NotificationListenerService() {
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        UnbezelState.notificationListenerConnected = true
+        UnbezelState.appendLog("ok", "短信通知监听服务已连接")
+        UnbezelState.notifyChanged()
+    }
+
+    override fun onListenerDisconnected() {
+        UnbezelState.notificationListenerConnected = false
+        UnbezelState.appendLog("warn", "短信通知监听服务已断开")
+        UnbezelState.notifyChanged()
+        super.onListenerDisconnected()
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val status = sbn ?: return
         if (status.isOngoing) return
@@ -19,9 +33,15 @@ class UnbezelNotificationListenerService : NotificationListenerService() {
 
         val notification = status.notification ?: return
         val text = extractNotificationText(notification)
-        if (text.isNotEmpty()) {
-            OtpSyncManager.handleIncomingMessage(this, text, "notification")
+        if (text.isEmpty() || OtpSyncManager.isLikelyRedactedNotification(text)) {
+            UnbezelState.appendLog(
+                "warn",
+                "收到短信通知（${status.packageName}），但系统隐藏了敏感通知内容，请在系统权限管理中为 Unbezel 开启「通知类短信」"
+            )
+            UnbezelState.notifyChanged()
+            return
         }
+        OtpSyncManager.handleIncomingMessage(this, text, "notification")
     }
 
     private fun extractNotificationText(notification: Notification): String {
