@@ -130,10 +130,8 @@ impl NodeIdentity {
     /// atomically so this device keeps a stable cryptographic identity across restarts, renames,
     /// and IP changes.
     pub fn load_or_create(path: &Path, device_id: &str) -> Result<Self, TransportError> {
-        if path.exists()
-            && let Ok(loaded) = Self::load_from_file(path)
-        {
-            return Ok(loaded);
+        if path.try_exists()? {
+            return Self::load_from_file(path);
         }
         let fresh = Self::generate(device_id)?;
         fresh.save_to_file(path, device_id)?;
@@ -166,11 +164,16 @@ impl NodeIdentity {
                 "persisted identity fingerprint mismatch".to_owned(),
             ));
         }
-        Ok(Self {
+        let identity = Self {
             cert_der: CertificateDer::from(cert_bytes),
             key_der: key_bytes,
             fingerprint,
-        })
+        };
+        // A valid certificate alone is insufficient if a backup restored the wrong key.
+        let challenge = b"unbezel/identity/check/v1";
+        let proof = identity.sign_membership(challenge)?;
+        verify_membership(identity.cert_der.as_ref(), challenge, &proof)?;
+        Ok(identity)
     }
 
     /// Saves this identity atomically to `path` (restricting permissions to `0600` on Unix).
@@ -244,6 +247,12 @@ impl NodeIdentity {
         self.fingerprint
     }
 
+    pub fn sign_membership(&self, record: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&self.key_der)
+            .map_err(|_| TransportError::Tls("invalid node signing key".into()))?;
+        Ok(key.sign(&membership_message(record)).as_ref().to_vec())
+    }
+
     pub fn cert_chain(&self) -> Vec<CertificateDer<'static>> {
         vec![self.cert_der.clone()]
     }
@@ -251,6 +260,20 @@ impl NodeIdentity {
     pub fn private_key(&self) -> PrivateKeyDer<'static> {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()))
     }
+}
+
+fn membership_message(record: &[u8]) -> Vec<u8> {
+    [b"unbezel/personal-space/v1\0".as_slice(), record].concat()
+}
+
+/// The caller must also check the full certificate fingerprint against the roster or TLS peer.
+pub fn verify_membership(cert: &[u8], record: &[u8], proof: &[u8]) -> Result<(), TransportError> {
+    let der = CertificateDer::from(cert);
+    webpki::EndEntityCert::try_from(&der)
+        .and_then(|leaf| {
+            leaf.verify_signature(webpki::ring::ED25519, &membership_message(record), proof)
+        })
+        .map_err(|_| TransportError::Tls("invalid personal space signature".into()))
 }
 
 /// Verification policy for peer certificate fingerprints.
@@ -272,6 +295,7 @@ pub struct TrustStore {
 struct TrustInner {
     mode: TrustMode,
     trusted: HashSet<PeerFingerprint>,
+    table_peers: HashSet<PeerFingerprint>,
     trusted_codes: HashSet<String>,
     revoked_codes: HashSet<String>,
 }
@@ -286,6 +310,7 @@ impl TrustStore {
             inner: Arc::new(RwLock::new(TrustInner {
                 mode,
                 trusted: HashSet::new(),
+                table_peers: HashSet::new(),
                 trusted_codes: HashSet::new(),
                 revoked_codes: HashSet::new(),
             })),
@@ -399,6 +424,26 @@ impl TrustStore {
         }
     }
 
+    /// Separate admission list for reconnecting table-only connections in
+    /// pinned mode. These keys are never trusted for a desktop session.
+    pub fn sync_table_peers(&self, peers: impl IntoIterator<Item = PeerFingerprint>) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.table_peers = peers.into_iter().collect();
+        }
+    }
+
+    pub(crate) fn permits_table(&self, fp: PeerFingerprint) -> bool {
+        self.inner.read().is_ok_and(|guard| {
+            guard.table_peers.contains(&fp)
+                && !guard
+                    .revoked_codes
+                    .contains(&normalize_fp_code(&fp.short_code()))
+                && !guard
+                    .revoked_codes
+                    .contains(&normalize_fp_code(&fp.full_hex()))
+        })
+    }
+
     pub fn is_trusted(&self, fp: PeerFingerprint) -> bool {
         self.inner.read().is_ok_and(|guard| {
             let short = normalize_fp_code(&fp.short_code());
@@ -456,14 +501,21 @@ pub(crate) fn ring_provider() -> Arc<CryptoProvider> {
 /// the peer's SHA-256 certificate fingerprint against [`TrustStore`].
 #[derive(Debug)]
 pub(crate) struct FingerprintVerifier {
+    // QUIC authenticates the certificate before the application tag is read.
+    // Table pins only open that first gate. The tag is checked again in quic.rs.
+    table_pins: bool,
     trust: TrustStore,
     supported: WebPkiSupportedAlgorithms,
 }
 
 impl FingerprintVerifier {
-    pub(crate) fn new(trust: TrustStore) -> Self {
+    pub(crate) fn new(trust: TrustStore, table_pins: bool) -> Self {
         let supported = ring_provider().signature_verification_algorithms;
-        Self { trust, supported }
+        Self {
+            table_pins,
+            trust,
+            supported,
+        }
     }
 }
 
@@ -477,7 +529,7 @@ impl ServerCertVerifier for FingerprintVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         let fp = PeerFingerprint::from_cert_der(end_entity.as_ref());
-        if self.trust.verify_or_record(fp) {
+        if self.trust.verify_or_record(fp) || (self.table_pins && self.trust.permits_table(fp)) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(TlsError::General(format!(
@@ -521,7 +573,7 @@ impl ClientCertVerifier for FingerprintVerifier {
         _now: UnixTime,
     ) -> Result<ClientCertVerified, TlsError> {
         let fp = PeerFingerprint::from_cert_der(end_entity.as_ref());
-        if self.trust.verify_or_record(fp) {
+        if self.trust.verify_or_record(fp) || (self.table_pins && self.trust.permits_table(fp)) {
             Ok(ClientCertVerified::assertion())
         } else {
             Err(TlsError::General(format!(
@@ -575,6 +627,14 @@ mod tests {
         let id2 = NodeIdentity::load_or_create(&path, "mac-renamed").expect("reload identity");
         assert_eq!(id1.fingerprint(), id2.fingerprint());
         assert_eq!(id1.fingerprint().short_code(), id2.fingerprint().short_code());
+
+        let mut wrong = id1.clone();
+        wrong.key_der = NodeIdentity::generate("other").unwrap().key_der;
+        wrong.save_to_file(&path, "mac-test").unwrap();
+        assert!(NodeIdentity::load_or_create(&path, "mac-test").is_err());
+        fs::write(&path, b"damaged").unwrap();
+        assert!(NodeIdentity::load_or_create(&path, "mac-test").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"damaged");
 
         let trust = TrustStore::allow_pairing_tofu();
         assert!(trust.verify_or_record(id1.fingerprint()));

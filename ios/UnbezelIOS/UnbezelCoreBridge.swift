@@ -81,6 +81,12 @@ final class UnbezelCoreBridge {
         return Self.parseJson(raw)
     }
 
+    func personal(_ request: [String: Any]) -> [String: Any] {
+        guard let data = try? JSONSerialization.data(withJSONObject: request),
+              let raw = String(data: data, encoding: .utf8) else { return ["error": "设备请求无效"] }
+        return Self.parseJson(raw.withCString { consumeCString(unbezel_ios_personal($0)) })
+    }
+
     func checkConnection() { unbezel_ios_check_connection() }
 
     func stop() {

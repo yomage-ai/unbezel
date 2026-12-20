@@ -7,7 +7,10 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 png.workspace = true
+quinn.workspace = true
+ring.workspace = true
 blake3.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"

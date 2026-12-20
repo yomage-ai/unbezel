@@ -66,6 +66,20 @@ const STREAM_TAG_CONTROL_ATTEST: u8 = 0x15;
 /// Control stream tag for dual-connection handshake exchanging mutual `SpaceAttestation`s.
 const STREAM_TAG_CONTROL_DUAL_ATTEST: u8 = 0x16;
 
+/// Dedicated 1-RTT handshakes. An old listener rejects these tags before any
+/// pairing, roster data or application traffic can be exchanged.
+const PAIR: u8 = 0x17;
+const PAIR_DUAL: u8 = 0x18;
+const RESUME: u8 = 0x19;
+const RESUME_DUAL: u8 = 0x1a;
+const TABLE_ONLY: u8 = 0x1b;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonalLink {
+    Pair,
+    Resume,
+}
+
 /// Initial 17-byte uni-stream header on `unbezel-bulk/1` carrying `[0x10, token[0..16]]`.
 const STREAM_TAG_BULK_BIND: u8 = 0x10;
 
@@ -177,6 +191,10 @@ fn server_session_storage_for(fp: PeerFingerprint) -> Arc<dyn StoresServerSessio
 /// Transport tuning parameters implementing `unbezel`'s 3-lane isolation.
 #[derive(Debug, Clone)]
 pub struct QuicConfig {
+    /// Only listeners that gate Hub admission on the signed roster opt in.
+    pub accept_personal_links: bool,
+    /// Allow the isolated table protocol. It never enters a desk session.
+    pub accept_table_links: bool,
     pub heartbeat_interval: Duration,
     pub idle_timeout: Duration,
     pub datagram_buffer_bytes: usize,
@@ -187,6 +205,8 @@ pub struct QuicConfig {
 impl Default for QuicConfig {
     fn default() -> Self {
         Self {
+            accept_personal_links: false,
+            accept_table_links: false,
             heartbeat_interval: Duration::from_millis(250),
             idle_timeout: Duration::from_millis(6_000),
             datagram_buffer_bytes: 64 * 1024,
@@ -343,6 +363,7 @@ impl Drop for ClearErrSlotOnDrop {
 #[derive(Debug)]
 struct QuicNodeInner {
     endpoint: Endpoint,
+    table_client: ClientConfig,
     bulk_endpoint: Endpoint,
     stripe_endpoints: [Endpoint; EXTRA_STRIPE_LANES],
     pairing: Arc<BulkPairingTable>,
@@ -386,6 +407,8 @@ enum BulkConnectAttempt {
 
 enum InitialHandshakePayload<'a> {
     None,
+    Personal(PersonalLink),
+    Table,
     CircleInvite(&'a CircleInviteOffer),
     SpaceAttest(&'a SpaceAttestation),
 }
@@ -406,7 +429,9 @@ impl QuicNode {
     ) -> Result<Self, TransportError> {
         let server_cfg = build_server_config(&identity, trust.clone(), &config)?;
         let interactive_client_cfg =
-            build_interactive_client_config(&identity, trust.clone(), &config)?;
+            build_interactive_client_config(&identity, trust.clone(), &config, false)?;
+        let table_client =
+            build_interactive_client_config(&identity, trust.clone(), &config, true)?;
         let bulk_client_cfg = build_bulk_client_config(&identity, trust.clone(), &config)?;
 
         let runtime = quinn::default_runtime().ok_or_else(|| {
@@ -486,6 +511,7 @@ impl QuicNode {
         Ok(Self {
             inner: Arc::new(QuicNodeInner {
                 endpoint,
+                table_client,
                 bulk_endpoint,
                 stripe_endpoints,
                 pairing,
@@ -708,15 +734,39 @@ impl QuicNode {
         addr: SocketAddr,
         attestation: SpaceAttestation,
     ) -> Result<PeerSession, TransportError> {
+        self.connect_tagged(addr, InitialHandshakePayload::SpaceAttest(&attestation))
+            .await
+    }
+
+    pub async fn connect_personal(
+        &self,
+        addr: SocketAddr,
+        mode: PersonalLink,
+    ) -> Result<PeerSession, TransportError> {
+        self.connect_tagged(addr, InitialHandshakePayload::Personal(mode))
+            .await
+    }
+
+    pub async fn connect_table(&self, addr: SocketAddr) -> Result<PeerSession, TransportError> {
+        let connection = self.inner.endpoint.connect_with(
+            self.inner.table_client.clone(),
+            addr,
+            "unbezel.local",
+        )?;
+        self.connect_full_1rtt(connection, None, InitialHandshakePayload::Table)
+            .await
+    }
+
+    async fn connect_tagged(
+        &self,
+        addr: SocketAddr,
+        payload: InitialHandshakePayload<'_>,
+    ) -> Result<PeerSession, TransportError> {
         let server_name = "unbezel.local";
         let primary_connecting = self.inner.endpoint.connect(addr, server_name)?;
         let bulk_connecting = self.inner.bulk_endpoint.connect(addr, server_name).ok();
         let session = self
-            .connect_full_1rtt(
-                primary_connecting,
-                bulk_connecting,
-                InitialHandshakePayload::SpaceAttest(&attestation),
-            )
+            .connect_full_1rtt(primary_connecting, bulk_connecting, payload)
             .await?;
 
         if session.has_dedicated_bulk_connection() {
@@ -1097,7 +1147,9 @@ impl QuicNode {
         };
 
         let remote_fp = extract_peer_fingerprint(&connection)?;
-        if !self.inner.trust.verify_or_record(remote_fp) {
+        let table_allowed = matches!(initial_payload, InitialHandshakePayload::Table)
+            && self.inner.trust.permits_table(remote_fp);
+        if !table_allowed && !self.inner.trust.verify_or_record(remote_fp) {
             connection.close(VarInt::from_u32(0), b"peer fingerprint not trusted");
             if let Some(bc) = bulk_conn {
                 bc.close(VarInt::from_u32(0), b"peer fingerprint not trusted");
@@ -1141,7 +1193,10 @@ impl QuicNode {
         if let Some(token) = pair_token {
             let mut prefix = [0u8; 17];
             prefix[0] = match initial_payload {
+                InitialHandshakePayload::Table => TABLE_ONLY,
                 InitialHandshakePayload::None => STREAM_TAG_CONTROL_DUAL,
+                InitialHandshakePayload::Personal(PersonalLink::Pair) => PAIR_DUAL,
+                InitialHandshakePayload::Personal(PersonalLink::Resume) => RESUME_DUAL,
                 InitialHandshakePayload::CircleInvite(_) => STREAM_TAG_CONTROL_DUAL_INVITE,
                 InitialHandshakePayload::SpaceAttest(_) => STREAM_TAG_CONTROL_DUAL_ATTEST,
             };
@@ -1149,14 +1204,19 @@ impl QuicNode {
             write_prefixed_control_frame(&mut ctrl_tx, &prefix, &hello).await?;
         } else {
             let tag = match initial_payload {
+                InitialHandshakePayload::Table => TABLE_ONLY,
                 InitialHandshakePayload::None => STREAM_TAG_CONTROL,
+                InitialHandshakePayload::Personal(PersonalLink::Pair) => PAIR,
+                InitialHandshakePayload::Personal(PersonalLink::Resume) => RESUME,
                 InitialHandshakePayload::CircleInvite(_) => STREAM_TAG_CONTROL_INVITE,
                 InitialHandshakePayload::SpaceAttest(_) => STREAM_TAG_CONTROL_ATTEST,
             };
             write_prefixed_control_frame(&mut ctrl_tx, &[tag], &hello).await?;
         }
         match initial_payload {
-            InitialHandshakePayload::None => {}
+            InitialHandshakePayload::None
+            | InitialHandshakePayload::Personal(_)
+            | InitialHandshakePayload::Table => {}
             InitialHandshakePayload::CircleInvite(offer) => {
                 write_control_frame(
                     &mut ctrl_tx,
@@ -1201,7 +1261,7 @@ impl QuicNode {
             None
         };
 
-        Ok(PeerSession::new(
+        let mut session = PeerSession::new(
             connection,
             bulk_conn,
             remote_device,
@@ -1213,7 +1273,12 @@ impl QuicNode {
             false,
             None,
             server_attestation,
-        ))
+        );
+        if let InitialHandshakePayload::Personal(mode) = initial_payload {
+            session.personal_link = Some(mode);
+        }
+        session.table_only = matches!(initial_payload, InitialHandshakePayload::Table);
+        Ok(session)
     }
 
     /// Stops accepting any new inbound QUIC connections while keeping already-established
@@ -1444,7 +1509,8 @@ async fn handle_incoming_primary(
     local_space_attestation: &Arc<StdRwLock<Option<SpaceAttestation>>>,
 ) -> Result<PeerSession, TransportError> {
     let remote_fp = extract_peer_fingerprint(&connection)?;
-    if !trust.verify_or_record(remote_fp) {
+    let trusted = trust.verify_or_record(remote_fp);
+    if !(trusted || config.accept_table_links && trust.permits_table(remote_fp)) {
         connection.close(VarInt::from_u32(0), b"peer fingerprint not trusted");
         return Err(TransportError::Handshake(format!(
             "untrusted client certificate fingerprint {remote_fp}"
@@ -1455,11 +1521,27 @@ async fn handle_incoming_primary(
     let mut tag = [0u8; 1];
     ctrl_rx.read_exact(&mut tag).await?;
 
+    if !trusted && tag[0] != TABLE_ONLY {
+        return Err(TransportError::Handshake(
+            "only table access permitted".into(),
+        ));
+    }
+    if tag[0] == TABLE_ONLY && !config.accept_table_links {
+        return Err(TransportError::Handshake("table links disabled".into()));
+    }
+    let personal_link = match tag[0] {
+        PAIR | PAIR_DUAL => Some(PersonalLink::Pair),
+        RESUME | RESUME_DUAL => Some(PersonalLink::Resume),
+        _ => None,
+    };
+    if personal_link.is_some() && !config.accept_personal_links {
+        return Err(TransportError::Handshake("personal links disabled".into()));
+    }
     let (pair_token, has_initial_invite, has_initial_attest) = match tag[0] {
-        STREAM_TAG_CONTROL => (None, false, false),
+        STREAM_TAG_CONTROL | PAIR | RESUME | TABLE_ONLY => (None, false, false),
         STREAM_TAG_CONTROL_INVITE => (None, true, false),
         STREAM_TAG_CONTROL_ATTEST => (None, false, true),
-        STREAM_TAG_CONTROL_DUAL => {
+        STREAM_TAG_CONTROL_DUAL | PAIR_DUAL | RESUME_DUAL => {
             let mut token = [0u8; 16];
             ctrl_rx.read_exact(&mut token).await?;
             (Some(token), false, false)
@@ -1581,7 +1663,7 @@ async fn handle_incoming_primary(
         .await?;
     }
 
-    let session = PeerSession::new(
+    let mut session = PeerSession::new(
         connection,
         bulk_conn,
         remote_device,
@@ -1594,6 +1676,8 @@ async fn handle_incoming_primary(
         initial_invite,
         initial_attest,
     );
+    session.personal_link = personal_link;
+    session.table_only = tag[0] == TABLE_ONLY;
 
     if session.has_dedicated_bulk_connection() {
         spawn_server_stripe_lane_advertiser(
@@ -1864,6 +1948,8 @@ async fn accept_any_lane_uni(lanes: &[Connection]) -> (usize, Result<RecvStream,
 /// never contend with interactive pointer datagrams or keystroke control frames.
 #[derive(Debug, Clone)]
 pub struct PeerSession {
+    personal_link: Option<PersonalLink>,
+    table_only: bool,
     connection: Connection,
     bulk_lanes: Arc<StdRwLock<Vec<Connection>>>,
     lanes_notify: Arc<Notify>,
@@ -1903,6 +1989,8 @@ impl PeerSession {
             lanes.push(bc);
         }
         Self {
+            personal_link: None,
+            table_only: false,
             connection,
             bulk_lanes: Arc::new(StdRwLock::new(lanes)),
             lanes_notify: Arc::new(Notify::new()),
@@ -1945,6 +2033,52 @@ impl PeerSession {
 
     pub fn remote_fingerprint(&self) -> PeerFingerprint {
         self.remote_fingerprint
+    }
+
+    /// Preserve legacy short codes on v3 links. Signed members are keyed by full TLS identity.
+    pub fn peer_key(&self) -> String {
+        if self.personal_link.is_some() {
+            self.remote_fingerprint.full_hex()
+        } else {
+            self.remote_fingerprint.short_code()
+        }
+    }
+
+    pub fn table_only(&self) -> bool {
+        self.table_only
+    }
+
+    /// On a personal link, call only after the roster stream has been established.
+    pub async fn table_stream(
+        &self,
+        open: bool,
+    ) -> Result<(SendStream, RecvStream), TransportError> {
+        if !self.table_only && self.personal_link.is_none() {
+            return Err(TransportError::Handshake("missing table handshake".into()));
+        }
+        Ok(if open {
+            self.connection.open_bi().await?
+        } else {
+            self.connection.accept_bi().await?
+        })
+    }
+
+    pub fn personal_link(&self) -> Option<PersonalLink> {
+        self.personal_link
+    }
+
+    /// A separate reliable stream keeps durable roster writes off the input lane.
+    pub async fn roster_stream(&self) -> Result<(SendStream, RecvStream), TransportError> {
+        if self.personal_link.is_none() {
+            return Err(TransportError::Handshake(
+                "missing personal handshake".into(),
+            ));
+        }
+        Ok(if self.is_outbound {
+            self.connection.open_bi().await?
+        } else {
+            self.connection.accept_bi().await?
+        })
     }
 
     pub fn remote_addr(&self) -> SocketAddr {
@@ -2518,7 +2652,7 @@ fn build_server_config(
     trust: TrustStore,
     cfg: &QuicConfig,
 ) -> Result<ServerConfig, TransportError> {
-    let verifier = Arc::new(FingerprintVerifier::new(trust));
+    let verifier = Arc::new(FingerprintVerifier::new(trust, cfg.accept_table_links));
     let mut tls = rustls::ServerConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| TransportError::Tls(e.to_string()))?
@@ -2541,8 +2675,9 @@ fn build_interactive_client_config(
     identity: &NodeIdentity,
     trust: TrustStore,
     cfg: &QuicConfig,
+    table_only: bool,
 ) -> Result<ClientConfig, TransportError> {
-    let verifier = Arc::new(FingerprintVerifier::new(trust));
+    let verifier = Arc::new(FingerprintVerifier::new(trust, table_only));
     let mut tls = rustls::ClientConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| TransportError::Tls(e.to_string()))?
@@ -2552,7 +2687,7 @@ fn build_interactive_client_config(
         .map_err(|e| TransportError::Tls(e.to_string()))?;
     tls.alpn_protocols = vec![UNBEZEL_ALPN.to_vec()];
     tls.resumption = Resumption::in_memory_sessions(TLS_RESUMPTION_SESSIONS);
-    tls.enable_early_data = true;
+    tls.enable_early_data = !table_only;
 
     let quic_crypto = QuicClientConfig::try_from(tls)
         .map_err(|e| TransportError::Tls(format!("quic client tls error: {e}")))?;
@@ -2566,7 +2701,7 @@ fn build_bulk_client_config(
     trust: TrustStore,
     cfg: &QuicConfig,
 ) -> Result<ClientConfig, TransportError> {
-    let verifier = Arc::new(FingerprintVerifier::new(trust));
+    let verifier = Arc::new(FingerprintVerifier::new(trust, false));
     let mut tls = rustls::ClientConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| TransportError::Tls(e.to_string()))?
@@ -2625,6 +2760,59 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn table_pins_allow_only_table_reconnect_and_honor_revocation() {
+        let id = NodeIdentity::generate("guest").unwrap();
+        let fp = id.fingerprint();
+        let trust = TrustStore::pinned_only();
+        trust.sync_table_peers([fp]);
+        let host = NodeIdentity::generate("host").unwrap();
+        let guest_trust = TrustStore::pinned_only();
+        guest_trust.sync_table_peers([host.fingerprint()]);
+        let server = QuicNode::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            sample_dev("host"),
+            host,
+            trust.clone(),
+            QuicConfig {
+                accept_personal_links: true,
+                accept_table_links: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let guest = QuicNode::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            sample_dev("guest"),
+            id,
+            guest_trust.clone(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        timeout(Duration::from_secs(6), async {
+            let outgoing = guest.connect_table(addr).await.unwrap();
+            let incoming = server.accept().await.unwrap().unwrap();
+            assert!(incoming.table_only() && outgoing.table_only());
+            assert!(!trust.is_trusted(fp));
+            // A trusted server must still reject a guest attempting to use
+            // its table credential for either kind of non-table session.
+            guest_trust.trust(outgoing.remote_fingerprint());
+            assert!(
+                guest
+                    .connect_personal(addr, PersonalLink::Resume)
+                    .await
+                    .is_err()
+            );
+            assert!(guest.connect(addr).await.is_err());
+            trust.revoke(fp);
+            trust.sync_table_peers([fp]);
+            assert!(guest.connect_table(addr).await.is_err());
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn validate_hello_rejects_mismatched_versions_with_clear_guidance() {
         let dev = sample_dev("android-old");
@@ -2657,6 +2845,30 @@ mod tests {
         .expect_err("newer peer must be rejected");
         let new_msg = new_err.to_string();
         assert!(new_msg.contains("更新版本") && new_msg.contains("升级本机"));
+    }
+
+    #[tokio::test]
+    async fn legacy_listener_never_falls_back_from_signed_admission() {
+        let bind = |id| {
+            QuicNode::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                sample_dev(id),
+                NodeIdentity::generate(id).unwrap(),
+                TrustStore::allow_pairing_tofu(),
+                QuicConfig::default(),
+            )
+            .unwrap()
+        };
+        let modern = bind("modern");
+        let legacy = bind("legacy");
+        let addr = legacy.local_addr().unwrap();
+        for mode in [PersonalLink::Pair, PersonalLink::Resume] {
+            let result = timeout(Duration::from_secs(3), modern.connect_personal(addr, mode)).await;
+            assert!(result.unwrap().is_err());
+        }
+        // An explicitly chosen legacy connection still works.
+        let session = modern.connect(addr).await.unwrap();
+        assert!(session.personal_link().is_none());
     }
 
     #[tokio::test]

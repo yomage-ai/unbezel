@@ -94,10 +94,10 @@ pub(crate) fn start(
 ) -> Result<(), String> {
     let paths: Vec<_> = item.local_paths.iter().map(PathBuf::from).collect();
     let has_copy = !paths.is_empty() && paths.iter().all(|path| path.exists());
-    if item.is_local && !has_copy {
+    if item.is_local && !has_copy && !item.circle_id.starts_with("tea:") {
         return Err("源文件已移动，无法拖出".into());
     }
-    if item.is_local || (has_copy && paths.len() == item.files.len()) {
+    if has_copy && (item.is_local || paths.len() == item.files.len()) {
         if !item.is_local && item.files.iter().any(|s| s.contains('/')) {
             let entries = promised_entries(&item.files)?;
             let prepare = prepare_cached_folder(item.files.clone(), paths);

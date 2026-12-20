@@ -31,6 +31,8 @@ impl Desk {
         };
         let local = device("Mac", Platform::MacOs);
         let remote = HubPeerSnapshot {
+            generation: 0,
+            layout_conflict: false,
             device: device("Studio", Platform::Windows),
             fingerprint: "A123".into(),
             origin_x_mm: local.display.physical_width_mm,
@@ -64,6 +66,7 @@ impl Desk {
             device_id,
             origin_x_mm,
             origin_y_mm,
+            ..
         } = self.commands.try_recv().unwrap()
         else {
             panic!("expected a layout update")
@@ -168,6 +171,34 @@ fn detached_screen_can_return_to_a_fractional_edge() {
     desk.render();
     desk.click(desk.center("贴到本机右侧"));
     desk.assert_position(edge, 0.);
+}
+
+#[test]
+fn overlapping_screen_waits_for_confirmation_and_stale_drags_are_discarded() {
+    for (w, h) in [(920., 620.), (1180., 780.)] {
+        let mut desk = Desk::new();
+        desk.surface = cpui::Offscreen::new(w, h, 1.).unwrap();
+        let peer = &mut desk.app.snap.connected_peers[0];
+        let width = peer.origin_x_mm;
+        peer.layout_conflict = true;
+        peer.origin_x_mm = width - 36.;
+        desk.render();
+        desk.center("Studio 位置重叠，鼠标暂时无法滑入");
+        assert!(desk.commands.try_recv().is_err());
+        desk.click(desk.center("贴到本机右侧"));
+        desk.assert_position(width, 0.);
+    }
+
+    let mut desk = Desk::new();
+    desk.render();
+    let (x, y) = desk.center(CANVAS);
+    desk.pointer((x + 70., y), true);
+    desk.pointer((x + 110., y), true);
+    let mut next = desk.app.snap.clone();
+    next.connected_peers[0].generation += 1;
+    desk.app.apply_snapshot(next);
+    desk.pointer((x + 110., y), false);
+    assert!(desk.commands.try_recv().is_err());
 }
 
 #[test]
@@ -301,7 +332,7 @@ fn canvas_menu_remains_open_when_pointer_moves_into_it() {
     desk.render();
     desk.click(desk.center("移至本机左侧"));
     assert!(
-        matches!(desk.commands.try_recv(), Ok(UiCommand::PlacePeerRelative { device_id, edge }) if device_id == "Studio" && edge == "left")
+        matches!(desk.commands.try_recv(), Ok(UiCommand::PlacePeerRelative { device_id, edge, .. }) if device_id == "Studio" && edge == "left")
     );
 }
 
@@ -390,21 +421,41 @@ fn file_drag_previews_and_uses_the_same_target_without_changing_selection() {
 #[test]
 fn sidebar_update_exposes_manual_check_and_waits_for_confirmation() {
     use unbezel_proto::UpdateStage;
+    use unbezel_runtime::personal::updates::{UpdateInfo, Updates};
 
     let mut desk = Desk::new();
     desk.app.snap.connected_peers.clear();
     desk.app.snap.app_version = "1.0.0".into();
     desk.app.snap.local_update.current_version = "1.0.0".into();
     desk.app.snap.local_update.self_update_supported = true;
+    desk.app.snap.local_update.updated_at_ms = 1;
+    let refresh = |desk: &mut Desk| {
+        let local = UpdateInfo::desktop(&desk.app.snap.local_update, "stable");
+        let mut updates = Updates::default();
+        updates.add(
+            "mac",
+            "",
+            1,
+            "Mac",
+            Platform::MacOs,
+            true,
+            false,
+            Some(0),
+            Some(&local),
+            1,
+        );
+        desk.app.snap.updates = updates;
+        desk.render();
+    };
 
     desk.app.snap.local_update.stage = UpdateStage::Checking;
-    desk.render();
+    refresh(&mut desk);
     desk.center("v1.0.0");
     desk.center("检查中…");
 
     for stage in [UpdateStage::UpToDate, UpdateStage::Failed] {
         desk.app.snap.local_update.stage = stage;
-        desk.render();
+        refresh(&mut desk);
         desk.center("v1.0.0");
         let check_btn = desk.center("检查更新");
         desk.click(check_btn);
@@ -420,19 +471,104 @@ fn sidebar_update_exposes_manual_check_and_waits_for_confirmation() {
     desk.app.snap.local_update.stage = UpdateStage::Available;
     desk.app.snap.local_update.available_version = Some("1.1.0".into());
     desk.app.snap.skipped_update_version = Some("1.1.0".into());
-    desk.render();
+    refresh(&mut desk);
     desk.center("v1.0.0");
     desk.center("检查更新");
     assert!(desk.app.snap.sidebar_update().is_none());
 
     desk.app.snap.local_update.available_version = Some("1.2.0".into());
-    desk.render();
-    let button = desk.center("更新至 v1.2.0");
+    refresh(&mut desk);
+    let button = desk.center("发现新版本 v1.2.0");
     assert!(button.0 < 210. && button.1 > 550.);
     desk.click(button);
     desk.render();
-    desk.center("立即更新并重启");
+    let confirm = desk.center("立即更新并重启");
     assert!(desk.commands.try_recv().is_err());
+    desk.click(confirm);
+    assert!(
+        matches!(desk.commands.try_recv(), Ok(UiCommand::InstallUpdates(targets))
+        if targets.len() == 1 && targets[0].fingerprint == "mac" && targets[0].version == "1.2.0")
+    );
+}
+
+#[test]
+fn update_dialog_separates_discovery_from_the_confirmed_devices() {
+    use unbezel_proto::UpdateStage;
+    use unbezel_runtime::personal::updates::UpdateInfo;
+
+    for (w, h) in [(920., 620.), (1180., 780.)] {
+        let mut desk = Desk::new();
+        desk.surface = cpui::Offscreen::new(w, h, 1.).unwrap();
+        let mut update = UpdateInfo {
+            current: "1.0.0".into(),
+            channel: "stable".into(),
+            available: Some("1.1.0".into()),
+            stage: UpdateStage::Available,
+            installable: true,
+            at_ms: 1,
+        };
+        let view = &mut desk.app.snap.updates;
+        view.add(
+            "mac",
+            "",
+            1,
+            "本机",
+            Platform::MacOs,
+            true,
+            false,
+            Some(0),
+            Some(&update),
+            1,
+        );
+        update.channel = "beta".into();
+        update.available = Some("1.5.0-beta.1".into());
+        view.add(
+            "win",
+            "admitted",
+            2,
+            "Windows",
+            Platform::Windows,
+            false,
+            false,
+            Some(19),
+            Some(&update),
+            1,
+        );
+        view.add(
+            "other",
+            "rev",
+            3,
+            "离线设备",
+            Platform::Windows,
+            false,
+            false,
+            None,
+            Some(&update),
+            1,
+        );
+        view.add(
+            "phone",
+            "rev",
+            4,
+            "手机",
+            Platform::Ios,
+            false,
+            false,
+            Some(20),
+            None,
+            1,
+        );
+        desk.app.open_update_dialog = true;
+        desk.render();
+        desk.center("3 台有更新，当前可更新 2 台");
+        assert!(desk.commands.try_recv().is_err());
+        desk.click(desk.center("更新 2 台设备"));
+        assert!(
+            matches!(desk.commands.try_recv(), Ok(UiCommand::InstallUpdates(targets))
+            if targets.len() == 2 && targets[0].fingerprint == "mac" && targets[1].fingerprint == "win"
+                && targets[1].channel == "beta" && targets[1].generation == 19)
+        );
+    }
 }
 
 #[test]
@@ -657,4 +793,80 @@ fn table_drop_during_leave_confirmation_does_not_publish() {
     assert!(
         matches!(desk.commands.try_recv(), Ok(UiCommand::PublishTableFiles { ref paths, .. }) if paths == &["public.txt"])
     );
+}
+
+#[test]
+fn personal_pair_is_explicit_for_both_devices() {
+    let mut desk = Desk::new();
+    desk.app.snap.connected_peers.clear();
+    let snap = &mut desk.app.snap;
+    snap.discovered_peers
+        .push(crate::state::DiscoveredPeerInfo {
+            id: "个人设备".repeat(25),
+            protocol_version: snap.protocol_version,
+            addr: "192.168.1.20:54467".into(),
+            fingerprint: "AABB-CCDD-EEFF".into(),
+            platform: "Windows".into(),
+            ..Default::default()
+        });
+    desk.render();
+    desk.click(desk.center("加入我的设备"));
+    desk.render();
+    assert!(desk.commands.try_recv().is_err());
+    desk.click(desk.center("确认加入"));
+    assert!(
+        matches!(desk.commands.try_recv(), Ok(UiCommand::JoinPersonal { code, .. }) if code == "AABB-CCDD-EEFF")
+    );
+
+    let mut desk = Desk::new();
+    desk.app.snap.pending_inbound.push(PendingInboundInfo {
+        personal_pair: true,
+        device_id: "工作室".repeat(20),
+        pending_id: "signed".into(),
+        ..Default::default()
+    });
+    desk.render();
+    desk.click(desk.center("查看请求"));
+    desk.render();
+    assert!(desk.commands.try_recv().is_err());
+    desk.click(desk.center("加入我的设备"));
+    assert!(
+        matches!(desk.commands.try_recv(), Ok(UiCommand::ApprovePendingInbound {
+        pending_id, remember: true, relation: PeerRelation::Personal, circle_ids
+    }) if pending_id == "signed" && circle_ids.is_empty())
+    );
+}
+
+#[test]
+fn roster_counts_local_and_skips_unrelated_peers_and_resumes_by_identity() {
+    let mut desk = Desk::new();
+    let snap = &mut desk.app.snap;
+    snap.personal_joined = true;
+    let fp = "ab".repeat(32);
+    snap.personal_devices
+        .push(unbezel_runtime::personal::PersonalDevice {
+            fingerprint: fp.clone(),
+            name: "同名离线设备".repeat(20),
+            platform: Platform::Android,
+            paused: true,
+        });
+    desk.render();
+    desk.center("共 2 台，1 台在线");
+    desk.center("已暂停");
+    desk.click(desk.center("恢复连接"));
+    assert!(
+        matches!(desk.commands.try_recv(), Ok(UiCommand::PausePersonal {
+        fingerprint, paused: false
+    }) if fingerprint == fp)
+    );
+    desk.app.snap.personal_devices[0].paused = false;
+    desk.app.snap.connected_peers[0].fingerprint = fp;
+    desk.surface = cpui::Offscreen::new(1180., 780., 1.).unwrap();
+    desk.render();
+    desk.center("共 2 台，2 台在线");
+    desk.click(desk.center("移除设备"));
+    desk.render();
+    assert!(desk.commands.try_recv().is_err());
+    desk.click(desk.center("取消"));
+    assert!(desk.commands.try_recv().is_err());
 }

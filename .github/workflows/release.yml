@@ -175,6 +175,17 @@ jobs:
 
   publish:
     needs: [build-macos, build-windows, build-android]
+    env:
+      RELEASE_NOTES: |-
+        我的设备可以通过任意一台已加入的设备配对。同一网络内的个人设备会自动互联，分开使用时各组仍可独立协作。新复制的文本会同步给当前可达的个人设备。
+
+        手机、平板和电脑都能创建或加入共享茶几。家人只看到共同茶几里的内容。文件按需取回，来源设备重新上线后可以继续拿取。
+
+        屏幕位置按设备同步。分开调整不同屏幕后，重连会保留两边的改动。位置重叠时可在电脑上选择建议空位。
+
+        在电脑的「设置 → 更新」或移动端的「连接 → 我的设备」查看更新汇总。批量更新只包含确认时可执行的设备，手机和平板仍需在本机安装。
+
+        请先升级各台设备，再通过「加入我的设备」核对配对码。旧版共享茶几和授权不会自动迁移，旧版保存的屏幕位置需要重新排列。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -212,7 +223,7 @@ jobs:
           python3 scripts/generate-update-manifest.py \
             --version "${VERSION}" \
             --base-url "${BASE_URL}" \
-            --notes "Unbezel v${VERSION} 正式版：新增 Windows 共享茶几原生拖出文件到桌面/资源管理器与多屏缩放适配；修复 Mac 与 Windows 跨屏鼠标漂移与落点偏差（Windows 改为浮点绝对坐标注入并统一提权助手 DPI）；修复隐藏的家人/仅茶几设备阻挡屏幕拖动与更新台数误算；支持同用户电脑自动互连与屏幕排布实时同步；新增 Android 无障碍开启提醒、加固悬浮光标调度并修复空间茶几水平抖动。" \
+            --notes "$RELEASE_NOTES" \
             "${ARGS[@]}" \
             --out release-artifacts/latest.json
           cat release-artifacts/latest.json
@@ -221,6 +232,7 @@ jobs:
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref_name }}
           name: Unbezel ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref_name }}
+          body: ${{ env.RELEASE_NOTES }}
           generate_release_notes: true
           make_latest: true
           files: |

@@ -10,8 +10,8 @@ use std::{
 use base64::Engine as _;
 use serde_json::{Value, json};
 use unbezel_proto::{
-    AgentAction, AgentKeyboardAction, AgentPointerAction, DeviceInfo, ImageFormat, MouseButton,
-    ScreenCaptureRequest,
+    AgentAction, AgentActionResponse, AgentKeyboardAction, AgentPointerAction, CapturedScreen,
+    DeviceInfo, ImageFormat, MouseButton, ScreenCaptureRequest,
 };
 use unbezel_transport::{NodeIdentity, PeerSession, QuicConfig, QuicNode, TrustStore};
 
@@ -146,12 +146,16 @@ pub async fn request_remote_screenshot_event(
         max_width: Some(cap_width),
         format: ImageFormat::Png,
     };
-    match peer.capture_remote_screen(req).await {
+    screenshot_event(peer.capture_remote_screen(req).await, request_id)
+}
+
+pub(crate) fn screenshot_event(result: Result<CapturedScreen, String>, request_id: u64) -> Value {
+    match result {
         Ok(shot) => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.bytes);
             json!({
                 "type": "remote_screenshot",
-                "request_id": shot.request_id,
+                "request_id": request_id,
                 "ok": true,
                 "width": shot.width,
                 "height": shot.height,
@@ -166,7 +170,9 @@ pub async fn request_remote_screenshot_event(
             "type": "remote_screenshot",
             "request_id": request_id,
             "ok": false,
-            "error": e,
+            "error": if e.contains("user_denied") {
+                "对方未开启画面访问，请在对方设备的设置中开启。"
+            } else { &e },
         }),
     }
 }
@@ -184,7 +190,11 @@ pub async fn exec_remote_action_event(
             "error": "尚未连接电脑设备",
         });
     };
-    match peer.exec_remote_action(action).await {
+    action_event(peer.exec_remote_action(action).await)
+}
+
+pub(crate) fn action_event(result: Result<AgentActionResponse, String>) -> Value {
+    match result {
         Ok(resp) => json!({
             "type": "remote_action_result",
             "ok": resp.ok,
@@ -196,6 +206,20 @@ pub async fn exec_remote_action_event(
             "error": e,
         }),
     }
+}
+
+pub(crate) fn png64(w: u32, h: u32, rgba: &[u8]) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    if !(1..=192).contains(&w) || !(1..=192).contains(&h) || rgba.len() != (w * h * 4) as usize {
+        return None;
+    }
+    let mut data = vec![];
+    let mut enc = png::Encoder::new(&mut data, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    enc.write_header().ok()?.write_image_data(rgba).ok()?;
+    Some(STANDARD.encode(data))
 }
 
 #[cfg(test)]

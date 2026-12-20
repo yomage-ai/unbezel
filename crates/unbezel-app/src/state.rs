@@ -79,6 +79,7 @@ pub(crate) struct PermissionsSnapshot {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct DiscoveredPeerInfo {
+    pub(crate) supports_tables: bool,
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) platform: String,
@@ -106,6 +107,7 @@ pub(crate) struct VersionMismatchNotice {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct PendingInboundInfo {
+    pub(crate) personal_pair: bool,
     pub(crate) pending_id: String,
     pub(crate) device_id: String,
     pub(crate) platform: Option<Platform>,
@@ -146,13 +148,35 @@ pub(crate) struct PendingOutboundCircleInviteInfo {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+pub(crate) struct TableParty {
+    pub(crate) id: String,
+    pub(crate) label: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub(crate) struct CircleInfo {
+    pub(crate) party: Option<String>,
+    pub(crate) parties: Vec<TableParty>,
+    pub(crate) table_codes: Vec<String>,
     pub(crate) circle_id: String,
     pub(crate) name: String,
     pub(crate) preset: CirclePreset,
     pub(crate) created_at_ms: u64,
     pub(crate) expires_at_ms: Option<u64>,
     pub(crate) member_spaces: Vec<unbezel_proto::AuthorizedSpace>,
+}
+
+impl CircleInfo {
+    pub(crate) fn manages(&self) -> bool {
+        self.party
+            .as_ref()
+            .is_some_and(|party| self.circle_id.strip_prefix("tea:") == Some(party.as_str()))
+    }
+
+    pub(crate) fn can_invite(&self) -> bool {
+        self.party.is_none() || self.manages()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -301,6 +325,10 @@ pub(crate) struct AppSnapshot {
     pub(crate) listen_addr: Option<String>,
     pub(crate) listen_error: Option<String>,
     pub(crate) connecting_count: usize,
+    pub(crate) personal_devices: Vec<unbezel_runtime::personal::PersonalDevice>,
+    pub(crate) personal_joined: bool,
+    pub(crate) personal_blocked: bool,
+    pub(crate) pending_removals: usize,
     pub(crate) connected_peers: Vec<HubPeerSnapshot>,
     pub(crate) connected_rtt_ms: Option<f64>,
     pub(crate) peer_fingerprints: HashMap<String, String>,
@@ -331,7 +359,7 @@ pub(crate) struct AppSnapshot {
     pub(crate) update_manifest_url: String,
     pub(crate) skipped_update_version: Option<String>,
     pub(crate) local_update: DeviceUpdateStatus,
-    pub(crate) peer_updates: HashMap<String, DeviceUpdateStatus>,
+    pub(crate) updates: unbezel_runtime::personal::updates::Updates,
 }
 
 /// Both drag previews and committed positions must account for the same occupied space.
@@ -403,6 +431,10 @@ impl Default for AppSnapshot {
             listen_addr: None,
             listen_error: None,
             connecting_count: 0,
+            personal_devices: Vec::new(),
+            personal_joined: false,
+            personal_blocked: false,
+            pending_removals: 0,
             connected_peers: Vec::new(),
             connected_rtt_ms: None,
             peer_fingerprints: HashMap::new(),
@@ -433,7 +465,7 @@ impl Default for AppSnapshot {
             update_manifest_url: String::new(),
             skipped_update_version: None,
             local_update: DeviceUpdateStatus::default(),
-            peer_updates: HashMap::new(),
+            updates: unbezel_runtime::personal::updates::Updates::default(),
         }
     }
 }
@@ -445,6 +477,20 @@ pub(crate) struct FileRecipient {
 }
 
 impl AppSnapshot {
+    pub(crate) fn can_invite_to_table(&self, table: &CircleInfo, peer: &DiscoveredPeerInfo) -> bool {
+        let code = &peer.fingerprint;
+        table.manages()
+            && peer.supports_tables
+            && !code.is_empty()
+            && !code.eq_ignore_ascii_case("unknown")
+            && !table.table_codes.iter().any(|fp| fp.eq_ignore_ascii_case(code))
+            && !self.personal_devices.iter().any(|member| {
+                unbezel_transport::PeerFingerprint::from_hex(&member.fingerprint)
+                    .is_some_and(|fp| fp.short_code().eq_ignore_ascii_case(code))
+            })
+    }
+
+
     pub(crate) fn automatic_drawer_edge(&self) -> Option<unbezel_proto::Edge> {
         if self.local_device.is_none()
             || self.circles.is_empty()
@@ -515,6 +561,10 @@ impl AppSnapshot {
         self.peer_profiles.get(&fp.to_ascii_uppercase())
     }
 
+    pub(crate) fn screen_generation(&self, id: &str) -> Option<u64> {
+        self.screen_peers().find(|p| p.device.id.as_str() == id).map(|p| p.generation)
+    }
+
     pub(crate) fn is_screen_peer(&self, peer: &HubPeerSnapshot) -> bool {
         peer.connected
             && peer.device.role.accepts_edge_crossing()
@@ -523,7 +573,21 @@ impl AppSnapshot {
             })
     }
 
+    pub(crate) fn personal_fingerprint(&self, id: &str) -> Option<&str> {
+        let peer = self
+            .connected_peers
+            .iter()
+            .find(|p| p.connected && p.device.id.as_str() == id)?;
+        self.personal_devices
+            .iter()
+            .find(|d| !d.paused && d.fingerprint.eq_ignore_ascii_case(&peer.fingerprint))
+            .map(|d| d.fingerprint.as_str())
+    }
+
     pub(crate) fn peer_relation(&self, device_id: &str) -> PeerRelation {
+        if self.personal_fingerprint(device_id).is_some() {
+            return PeerRelation::Personal;
+        }
         let fp = self
             .peer_fingerprints
             .get(device_id)
@@ -554,133 +618,23 @@ impl AppSnapshot {
         }
     }
 
-    pub(crate) fn is_peer_personal(&self, device_id: &str) -> bool {
-        self.peer_relation(device_id) == PeerRelation::Personal
-    }
-
-    /// Returns the highest known available release version across local and connected personal peers.
-    pub(crate) fn latest_available_version(&self) -> Option<String> {
-        let mut best: Option<semver::Version> = None;
-        let mut consider = |v: Option<&str>| {
-            if let Some(raw) = v
-                && let Ok(parsed) =
-                    semver::Version::parse(raw.trim().trim_start_matches(['v', 'V']))
-                && best.as_ref().is_none_or(|b| parsed > *b)
-            {
-                best = Some(parsed);
-            }
-        };
-        consider(self.local_update.available_version.as_deref());
-        for peer in &self.connected_peers {
-            let id = peer.device.id.as_str();
-            if self.is_peer_personal(id)
-                && let Some(st) = self.peer_updates.get(id)
-            {
-                consider(st.available_version.as_deref());
-                consider(Some(st.current_version.as_str()));
-            }
-        }
-        let local_cur = semver::Version::parse(
-            self.local_update
-                .current_version
-                .trim()
-                .trim_start_matches(['v', 'V']),
-        )
-        .ok();
-        match (best, local_cur) {
-            (Some(b), Some(cur)) if b > cur => Some(b.to_string()),
-            (Some(b), _) => {
-                // Even if local is already at `b`, check if any connected personal peer is behind `b`.
-                let any_peer_behind = self.connected_peers.iter().any(|p| {
-                    let id = p.device.id.as_str();
-                    self.is_peer_personal(id)
-                        && self.peer_updates.get(id).is_some_and(|st| {
-                            st.available_version.is_some()
-                                || semver::Version::parse(
-                                    st.current_version.trim().trim_start_matches(['v', 'V']),
-                                )
-                                .is_ok_and(|pv| pv < b)
-                        })
-                });
-                if any_peer_behind {
-                    Some(b.to_string())
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// Counts how many personal-space devices (including local) currently have an update available.
-    pub(crate) fn upgradable_device_count(&self) -> usize {
-        let latest = self.latest_available_version();
-        let mut count = usize::from(self.local_update.available_version.is_some());
-        for peer in &self.connected_peers {
-            let id = peer.device.id.as_str();
-            if !self.is_peer_personal(id) {
-                continue;
-            }
-            if let Some(st) = self.peer_updates.get(id) {
-                let behind = st.available_version.is_some()
-                    || latest.as_deref().is_some_and(|lv| {
-                        crate::updater::is_newer_version(&st.current_version, lv)
-                    });
-                if behind && st.self_update_supported {
-                    count += 1;
-                }
-            }
-        }
-        count
-    }
-
-    /// Returns `true` if local or any currently connected personal peer is actively checking/downloading/installing.
-    pub(crate) fn any_update_busy(&self) -> bool {
-        if self.local_update.stage.is_busy() {
-            return true;
-        }
-        self.connected_peers.iter().any(|peer| {
-            let id = peer.device.id.as_str();
-            self.is_peer_personal(id)
-                && self
-                    .peer_updates
-                    .get(id)
-                    .is_some_and(|st| st.stage.is_busy())
-        })
-    }
-
-    /// Returns `true` if any active update work beyond silent checking (download/verify/install/restart) is running.
     pub(crate) fn any_update_installing(&self) -> bool {
-        let is_active_install = |stage: UpdateStage| {
-            matches!(
-                stage,
-                UpdateStage::Downloading
-                    | UpdateStage::Verifying
-                    | UpdateStage::Installing
-                    | UpdateStage::Restarting
-            )
-        };
-        if is_active_install(self.local_update.stage) {
-            return true;
-        }
-        self.connected_peers.iter().any(|peer| {
-            let id = peer.device.id.as_str();
-            self.is_peer_personal(id)
-                && self
-                    .peer_updates
-                    .get(id)
-                    .is_some_and(|st| is_active_install(st.stage))
+        self.updates.devices.iter().any(|r| {
+            r.online
+                && matches!(
+                    r.stage,
+                    UpdateStage::Downloading
+                        | UpdateStage::Verifying
+                        | UpdateStage::Installing
+                        | UpdateStage::Restarting
+                )
         })
     }
 
-    /// The sidebar only advertises releases that can be installed and haven't been skipped.
-    pub(crate) fn sidebar_update(&self) -> Option<(String, usize)> {
-        let version = self.latest_available_version()?;
-        if self.skipped_update_version.as_deref() == Some(version.as_str()) {
-            return None;
-        }
-        let count = self.upgradable_device_count();
-        (count > 0).then_some((version, count))
+    pub(crate) fn sidebar_update(&self) -> Option<(&str, usize)> {
+        self.updates
+            .notice(self.skipped_update_version.as_deref())
+            .map(|v| (v, self.updates.found))
     }
 
     /// Unified AirDrop-style visibility mode combining listener state & strict pairing.
@@ -839,6 +793,8 @@ mod tests {
                 },
             );
             snap.connected_peers.push(HubPeerSnapshot {
+                generation: 0,
+                layout_conflict: false,
                 device: DeviceInfo::new(
                     DeviceId::new(id),
                     id.to_owned(),
@@ -900,6 +856,8 @@ mod tests {
                 },
             );
             snap.connected_peers.push(HubPeerSnapshot {
+                generation: 0,
+                layout_conflict: false,
                 device: DeviceInfo::new(
                     DeviceId::new(id),
                     id,
@@ -932,8 +890,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_relation_and_upgradable_count_ignore_circle_members_even_when_peer_fingerprints_missing()
-    {
+    fn peer_relation_ignores_circle_members_even_when_peer_fingerprints_missing() {
         use unbezel_proto::{
             DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
         };
@@ -965,6 +922,8 @@ mod tests {
                 },
             );
             snap.connected_peers.push(HubPeerSnapshot {
+                generation: 0,
+                layout_conflict: false,
                 device: DeviceInfo::new(
                     DeviceId::new(id),
                     id,
@@ -980,22 +939,10 @@ mod tests {
                 remote_addr: String::new(),
                 connected: true,
             });
-            snap.peer_updates.insert(
-                id.to_owned(),
-                DeviceUpdateStatus {
-                    device: DeviceId::new(id),
-                    current_version: "0.2.5".into(),
-                    available_version: Some("0.2.7".into()),
-                    self_update_supported: true,
-                    ..Default::default()
-                },
-            );
         }
-
-        assert!(snap.is_peer_personal("superbia"));
-        assert!(!snap.is_peer_personal("mac"));
-        assert!(!snap.is_peer_personal("win"));
-        assert_eq!(snap.upgradable_device_count(), 2);
+        assert_eq!(snap.peer_relation("superbia"), PeerRelation::Personal);
+        assert_eq!(snap.peer_relation("mac"), PeerRelation::CircleMember);
+        assert_eq!(snap.peer_relation("win"), PeerRelation::CircleMember);
     }
 
     #[test]

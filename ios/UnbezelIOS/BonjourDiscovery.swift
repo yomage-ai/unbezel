@@ -6,6 +6,7 @@ struct DiscoveredLanPeer: Identifiable, Equatable {
     let name: String
     let platform: String
     let fingerprint: String
+    let supportsTables: Bool
     let host: String
     let port: Int
 
@@ -59,7 +60,7 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
         startBrowsing(localDeviceId: localDeviceId)
     }
 
-    func startAdvertising(deviceId: String, deviceName: String, fingerprint: String, port: Int) {
+    func startAdvertising(deviceId: String, deviceName: String, fingerprint: String, port: Int, version: Int = 2, tables: Bool = false) {
         stopAdvertising()
         guard port > 0, port <= 65535 else { return }
 
@@ -69,7 +70,8 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
             "name": Data(deviceName.utf8),
             "platform": Data("Ios".utf8),
             "fp": Data(fingerprint.utf8),
-            "proto": Data("2".utf8),
+            "proto": Data(String(version).utf8),
+            "tea": Data((tables ? "1" : "0").utf8),
         ]
         svc.setTXTRecord(NetService.data(fromTXTRecord: txtDict))
         svc.includesPeerToPeer = true
@@ -136,6 +138,7 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
             name: txt["name"]?.isEmpty == false ? txt["name"]! : peerId,
             platform: txt["platform"]?.isEmpty == false ? txt["platform"]! : "Desktop",
             fingerprint: txt["fp"] ?? "",
+            supportsTables: txt["tea"] == "1",
             host: ip,
             port: sender.port
         )

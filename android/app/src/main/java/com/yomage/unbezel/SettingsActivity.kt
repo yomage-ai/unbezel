@@ -86,8 +86,13 @@ class SettingsActivity : AppCompatActivity() {
             if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(KEY_CONTROL_ROLE, checked).apply()
             if (UnbezelState.mode == "idle") {
+                val reconnecting = PersonalDevices.online.isNotEmpty()
                 sendServiceAction(null)
-                showFeedback(if (checked) "已开启跨屏鼠标控制" else "已关闭跨屏鼠标控制")
+                showFeedback(when {
+                    reconnecting -> "跨屏控制已变更，本机正在重新连接"
+                    checked -> "已开启跨屏鼠标控制"
+                    else -> "已关闭跨屏鼠标控制"
+                })
             } else {
                 showFeedback("已保存，重新连接后生效")
             }
@@ -97,7 +102,7 @@ class SettingsActivity : AppCompatActivity() {
             if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(KEY_ALLOW_AGENT, checked).apply()
             sendServiceAction(UnbezelService.ACTION_SET_ALLOW_AGENT)
-            showFeedback(if (checked) "已实时开启远端 AI 截屏与操控" else "已实时关闭远端 AI 截屏与操控")
+            showFeedback(if (checked) "已开启远端截屏与操控" else "已关闭远端截屏与操控")
         }
 
         findViewById<View>(R.id.llDeviceInfoHeader).setOnClickListener {
@@ -130,6 +135,7 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun renderState() {
+        swControlRole.isEnabled = !PersonalDevices.pairing && PersonalDevices.pending == null
         val accOn = UnbezelState.accessibilityConnected
         tvAccessibilityStatus.text = if (accOn) "已开启 · 可接收电脑鼠标与键盘输入" else "未开启 · 开启后支持电脑跨屏操控"
         tvAccessibilityStatus.setTextColor(

@@ -120,6 +120,7 @@ class NsdDiscoveryManager(context: Context, private val localDeviceId: String) {
                                         name = name,
                                         platform = platform,
                                         fingerprint = fp,
+                                        supportsTables = attrs["tea"]?.decodeToString() == "1",
                                         addr = "${host.hostAddress}:${info.port}"
                                     )
                                 )
@@ -137,7 +138,7 @@ class NsdDiscoveryManager(context: Context, private val localDeviceId: String) {
         }
     }
 
-    fun registerService(deviceId: String, fingerprint: String, port: Int) {
+    fun registerService(deviceId: String, fingerprint: String, port: Int, protocol: Int = 2, tables: Boolean = false) {
         unregisterService()
         val ip = detectLocalIpv4() ?: "0.0.0.0"
         val json = JSONObject().apply {
@@ -147,6 +148,8 @@ class NsdDiscoveryManager(context: Context, private val localDeviceId: String) {
             put("name", "Android ($deviceId)")
             put("platform", "Android")
             put("fp", fingerprint)
+            put("proto", protocol)
+            if (tables) put("tea", 1)
             put("port", port)
             put("ip", ip)
         }
@@ -160,7 +163,8 @@ class NsdDiscoveryManager(context: Context, private val localDeviceId: String) {
             setAttribute("name", "Android ($deviceId)")
             setAttribute("platform", "Android")
             setAttribute("fp", fingerprint)
-            setAttribute("proto", "2")
+            setAttribute("proto", protocol.toString())
+            if (tables) setAttribute("tea", "1")
         }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(nsdServiceInfo: NsdServiceInfo) {
@@ -287,6 +291,7 @@ class NsdDiscoveryManager(context: Context, private val localDeviceId: String) {
                             name = name,
                             platform = platform,
                             fingerprint = fp,
+                            supportsTables = obj.optInt("tea") == 1,
                             addr = "$ipStr:$port"
                         )
                     )

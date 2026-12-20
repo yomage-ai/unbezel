@@ -33,7 +33,7 @@ pub use framing::{BulkStats, STREAM_TAG_BULK, STREAM_TAG_CONTROL};
 pub use identity::{
     NodeIdentity, PeerFingerprint, TrustMode, TrustStore, default_identity_path,
 };
-pub use quic::{PeerSession, QuicConfig, QuicNode, UNBEZEL_ALPN, UNBEZEL_BULK_ALPN};
+pub use quic::{PeerSession, PersonalLink, QuicConfig, QuicNode, UNBEZEL_ALPN, UNBEZEL_BULK_ALPN};
 pub use reconnect::{LinkEvent, ManagedPeerLink, ReconnectPolicy};
 pub use space::{
     CircleInvite, CircleMembership, DiscoveryProfile, SpaceIdentity, SpaceInvite,

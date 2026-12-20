@@ -49,7 +49,7 @@
                             android:layout_height="wrap_content"
                             android:ellipsize="end"
                             android:maxLines="1"
-                            android:text="尚未连接电脑"
+                            android:text="尚未连接设备"
                             android:textColor="@color/unbezel_ink"
                             android:textSize="16sp"
                             android:textStyle="bold" />
@@ -58,7 +58,8 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="轻点画面即可在电脑对应位置点击（需电脑开启允许远端操控）"
+                            android:id="@+id/remoteAccessHint"
+                            android:text="对方允许远端操控后，可轻点画面进行操作。"
                             android:textColor="@color/unbezel_muted"
                             android:textSize="12sp" />
                     </LinearLayout>
@@ -119,7 +120,7 @@
                     android:layout_height="wrap_content"
                     android:adjustViewBounds="true"
                     android:background="@drawable/bg_card_inner"
-                    android:contentDescription="电脑实时画面"
+                    android:contentDescription="设备实时画面"
                     android:scaleType="fitCenter"
                     android:visibility="gone" />
 
@@ -143,7 +144,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="10dp"
                         android:gravity="center"
-                        android:text="点击「刷新画面」查看已连接电脑的实时屏幕"
+                        android:text="点击「刷新画面」查看已连接设备的实时屏幕"
                         android:textColor="@color/unbezel_muted"
                         android:textSize="14sp" />
                 </LinearLayout>
@@ -214,7 +215,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="8dp"
                         android:layout_weight="1"
-                        android:hint="输入文本发送到电脑焦点窗口..."
+                        android:hint="输入文本发送到设备焦点窗口..."
                         app:boxCornerRadiusBottomEnd="10dp"
                         app:boxCornerRadiusBottomStart="10dp"
                         app:boxCornerRadiusTopEnd="10dp"

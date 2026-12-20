@@ -32,6 +32,9 @@ char * _Nonnull unbezel_ios_init(
     void * _Nullable user_data
 );
 
+/// Submit a signed personal-space command. Results arrive through the event callback.
+char * _Nonnull unbezel_ios_personal(const char * _Nonnull request);
+
 /// Starts QUIC listener mode on `port` (0 = auto ephemeral port).
 char * _Nonnull unbezel_ios_start_listen(
     uint16_t port,

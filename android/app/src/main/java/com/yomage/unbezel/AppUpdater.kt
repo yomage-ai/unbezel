@@ -69,6 +69,13 @@ object AppUpdater {
     var state: AppUpdateState = AppUpdateState.Idle
         private set
 
+    @Volatile
+    var channel = "stable"
+        private set
+    @Volatile
+    var reportedAt = System.currentTimeMillis()
+        private set
+
     private val listeners = mutableSetOf<(AppUpdateState) -> Unit>()
 
     fun addListener(listener: (AppUpdateState) -> Unit) {
@@ -85,6 +92,9 @@ object AppUpdater {
     }
 
     private fun publishState(newState: AppUpdateState) {
+        if (newState !is AppUpdateState.Downloading || state !is AppUpdateState.Downloading) {
+            reportedAt = System.currentTimeMillis()
+        }
         state = newState
         val snapshot = synchronized(listeners) { listeners.toList() }
         mainHandler.post {
@@ -349,6 +359,7 @@ object AppUpdater {
 
     private fun parseRelease(jsonText: String): AndroidReleaseInfo? {
         val root = JSONObject(jsonText)
+        channel = root.optString("channel", "stable").trim().ifBlank { "stable" }
         val version = normalizeVersion(root.optString("version", ""))
         if (version.isEmpty()) return null
         val pubDate = root.optString("pub_date", "").trim()

@@ -14,6 +14,84 @@
         android:paddingTop="8dp"
         android:paddingBottom="24dp">
 
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            app:cardBackgroundColor="@color/unbezel_surface"
+            app:cardCornerRadius="16dp"
+            app:cardElevation="0dp"
+            app:strokeWidth="0dp">
+            <LinearLayout
+                android:id="@+id/personalDevices"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp" />
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Accessibility Warning Banner (shown only when cross-screen control is enabled but AccessibilityService is off) -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardAccessibilityWarning"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            android:visibility="gone"
+            app:cardBackgroundColor="@color/unbezel_warn_soft"
+            app:cardCornerRadius="12dp"
+            app:cardElevation="0dp"
+            app:strokeColor="@color/unbezel_warn"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="10dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="10dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="无障碍服务未开启，跨屏鼠标无法显示"
+                        android:textColor="@color/unbezel_warn_text"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="更新应用后系统可能自动关闭，请前往无障碍设置重新开启"
+                        android:textColor="@color/unbezel_muted"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnEnableAccessibility"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="12dp"
+                    android:text="去开启"
+                    android:textColor="@color/unbezel_warn_text"
+                    android:textSize="12.5sp"
+                    app:cornerRadius="9dp"
+                    app:strokeColor="@color/unbezel_warn" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
         <!-- Pending Inbound Approval Card (only when listening & untrusted desktop connects) -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/cardPendingInbound"
@@ -84,6 +162,7 @@
 
         <!-- Card 1: Hero Connection Status Card (matches iOS heroStatusCard) -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/legacyStatus"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="16dp"
@@ -333,68 +412,6 @@
                         app:cornerRadius="10dp" />
                 </LinearLayout>
 
-                <!-- Accessibility Warning Banner (shown only when cross-screen control is enabled but AccessibilityService is off) -->
-                <com.google.android.material.card.MaterialCardView
-                    android:id="@+id/cardAccessibilityWarning"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:visibility="gone"
-                    app:cardBackgroundColor="@color/unbezel_warn_soft"
-                    app:cardCornerRadius="12dp"
-                    app:cardElevation="0dp"
-                    app:strokeColor="@color/unbezel_warn"
-                    app:strokeWidth="1dp">
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal"
-                        android:paddingHorizontal="12dp"
-                        android:paddingVertical="10dp">
-
-                        <LinearLayout
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_marginEnd="10dp"
-                            android:layout_weight="1"
-                            android:orientation="vertical">
-
-                            <TextView
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:text="无障碍服务未开启，跨屏鼠标无法显示"
-                                android:textColor="@color/unbezel_warn_text"
-                                android:textSize="13sp"
-                                android:textStyle="bold" />
-
-                            <TextView
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:layout_marginTop="2dp"
-                                android:text="更新应用后系统可能自动关闭，请前往无障碍设置重新开启"
-                                android:textColor="@color/unbezel_muted"
-                                android:textSize="11.5sp" />
-                        </LinearLayout>
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnEnableAccessibility"
-                            style="@style/Widget.Material3.Button.OutlinedButton"
-                            android:layout_width="wrap_content"
-                            android:layout_height="34dp"
-                            android:insetTop="0dp"
-                            android:insetBottom="0dp"
-                            android:minWidth="0dp"
-                            android:paddingHorizontal="12dp"
-                            android:text="去开启"
-                            android:textColor="@color/unbezel_warn_text"
-                            android:textSize="12.5sp"
-                            app:cornerRadius="9dp"
-                            app:strokeColor="@color/unbezel_warn" />
-                    </LinearLayout>
-                </com.google.android.material.card.MaterialCardView>
-
                 <!-- Auto-connect + Overflow Menu Row (shown when saved computer applies) -->
                 <LinearLayout
                     android:id="@+id/llSavedOptionsRow"
@@ -544,7 +561,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="切换设备前请先断开当前连接"
+                    android:text="加入我的设备后会停止旧版连接"
                     android:textColor="@color/unbezel_muted"
                     android:textSize="12sp"
                     android:visibility="gone" />
@@ -575,7 +592,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="正在查找附近的电脑…"
+                            android:text="正在查找附近设备…"
                             android:textColor="@color/unbezel_ink"
                             android:textSize="14.5sp" />
 
@@ -583,7 +600,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="请在电脑上打开 Unbezel，并连接同一 Wi-Fi"
+                            android:text="请在另一台设备上打开 Unbezel，并连接同一网络"
                             android:textColor="@color/unbezel_muted"
                             android:textSize="12sp" />
                     </LinearLayout>
@@ -610,6 +627,7 @@
 
         <!-- Card 3: Other Connection Methods (collapsed by default, matches iOS manualAndListenCard) -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/legacyManual"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             app:cardBackgroundColor="@color/unbezel_surface"

@@ -26,6 +26,7 @@ use unbezel_proto::{
     AgentAction, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge,
     PayloadId, PayloadKind, Platform,
 };
+use unbezel_runtime::mobile_space::MobileSpace;
 use unbezel_runtime::{
     LiveControlClient, LivePeerRuntime, PlatformServices, RuntimeCommand, RuntimeConfig,
     RuntimeNotification, mobile_link, split_platform_bundle,
@@ -40,6 +41,7 @@ struct ActiveSession {
 }
 
 struct IosEngine {
+    personal: MobileSpace,
     rt: Runtime,
     local_device: DeviceInfo,
     identity: NodeIdentity,
@@ -151,22 +153,20 @@ fn init_inner(
     callback: Option<UnbezelEventCallback>,
     user_data: usize,
 ) -> Result<serde_json::Value, String> {
-    let clean_id = if device_id.trim().is_empty() {
-        "ios-device"
-    } else {
-        device_id.trim()
+    let clean_id = match device_id.trim() {
+        "" => "ios-device",
+        id => id,
     };
     let clean_name = if device_name.trim().is_empty() {
         format!("iOS ({clean_id})")
     } else {
         device_name.trim().to_owned()
     };
-    let inbox = PathBuf::from(if inbox_dir.trim().is_empty() {
-        "."
-    } else {
-        inbox_dir.trim()
+    let inbox = PathBuf::from(match inbox_dir.trim() {
+        "" => ".",
+        path => path,
     });
-    let _ = std::fs::create_dir_all(&inbox);
+    std::fs::create_dir_all(&inbox).map_err(|e| format!("无法创建收件目录: {e}"))?;
 
     let display = DisplaySpec {
         pixel_width: width_px.max(1),
@@ -198,9 +198,7 @@ fn init_inner(
         .parent()
         .unwrap_or(&inbox)
         .join("unbezel-identity.json");
-    let identity = NodeIdentity::load_or_create(&id_path, clean_id)
-        .or_else(|_| NodeIdentity::generate(clean_id))
-        .map_err(|e| e.to_string())?;
+    let (identity, space) = MobileSpace::load(&id_path, clean_id)?;
     let fingerprint = identity.fingerprint().to_string();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -227,7 +225,21 @@ fn init_inner(
         ),
     );
 
+    let personal = {
+        let _enter = rt.enter();
+        let output = Arc::clone(&bridge);
+        MobileSpace::start(
+            local_device.clone(),
+            identity.clone(),
+            space,
+            services.clone(),
+            inbox.clone(),
+            move |event| output.emit_event(&event),
+        )?
+    };
+    let personal_info = personal.info();
     *guard = Some(IosEngine {
+        personal,
         rt,
         local_device,
         identity,
@@ -246,6 +258,7 @@ fn init_inner(
     Ok(json!({
         "ok": true,
         "fingerprint": fingerprint,
+        "personal": personal_info,
         "role": format!("{dev_role:?}"),
     }))
 }
@@ -270,6 +283,9 @@ fn start_listen_inner(
     let eng = guard
         .as_mut()
         .ok_or_else(|| "Unbezel iOS engine not initialized".to_owned())?;
+    if eng.personal.migrated() {
+        return Err("此设备已升级，请从我的设备连接".into());
+    }
     stop_active(eng);
 
     let plat_rx = eng
@@ -445,6 +461,9 @@ fn connect_inner(
     let eng = guard
         .as_mut()
         .ok_or_else(|| "Unbezel iOS engine not initialized".to_owned())?;
+    if eng.personal.migrated() {
+        return Err("此设备已升级，请从我的设备连接".into());
+    }
     stop_active(eng);
 
     let plat_rx = eng
@@ -551,6 +570,10 @@ pub extern "C" fn unbezel_ios_push_clipboard(text: *const c_char) {
         && let Some(eng) = guard.as_ref()
     {
         eng.bridge.update_local_clipboard(val);
+        if eng.personal.migrated() {
+            let _ = eng.personal.request(r#"{"action":"publish"}"#);
+            return;
+        }
         let peer_lock = Arc::clone(&eng.active_peer);
         eng.rt.spawn(async move {
             if let Some(peer) = peer_lock.read().await.clone() {
@@ -676,6 +699,9 @@ pub extern "C" fn unbezel_ios_set_allow_agent(allow_agent: bool) {
     if let Ok(guard) = engine_cell().lock()
         && let Some(eng) = guard.as_ref()
     {
+        let _ = eng
+            .personal
+            .request(&json!({"action":"permission", "allow":allow_agent}).to_string());
         eng.allow_agent.store(allow_agent, Ordering::Relaxed);
         let peer_lock = Arc::clone(&eng.active_peer);
         eng.rt.spawn(async move {
@@ -820,6 +846,17 @@ pub extern "C" fn unbezel_ios_check_connection() {
             }
         });
     }
+}
+
+fn personal_request(raw: &str) -> Result<serde_json::Value, String> {
+    let mut guard = engine_cell().lock().map_err(|_| "engine lock")?;
+    let eng = guard.as_mut().ok_or("engine not initialized")?;
+    eng.personal.clone().submit(raw, || stop_active(eng))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_personal(request: *const c_char) -> *mut c_char {
+    json_result(personal_request(&read_c_str(request)))
 }
 
 fn stop_active(eng: &mut IosEngine) {

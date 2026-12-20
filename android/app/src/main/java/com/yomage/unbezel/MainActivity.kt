@@ -160,6 +160,9 @@ class MainActivity : AppCompatActivity() {
     private var pairDialog: AlertDialog? = null
     private var autoUpdateCheckedThisProcess = false
     private var fileRecipient: String? = null
+    private val personalCard by lazy { PersonalDevicesCard(findViewById(R.id.personalDevices)) }
+    private var lastInvitation: Long? = null
+    private var lastViewTarget: String? = null
 
     private val stateListener: () -> Unit = { render() }
     private val updateListener: (AppUpdateState) -> Unit = { st ->
@@ -179,7 +182,7 @@ class MainActivity : AppCompatActivity() {
     private val filePickerLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
             uri ?: return@registerForActivityResult
-            if (UnbezelState.mode != "connected" || fileRecipient.isNullOrBlank() || fileRecipient != UnbezelState.peerId) {
+            if (fileRecipient.isNullOrBlank() || fileRecipient != PersonalDevices.recipient) {
                 showFeedback("接收设备已变更，文件未发送", true)
                 return@registerForActivityResult
             }
@@ -373,7 +376,7 @@ class MainActivity : AppCompatActivity() {
             TAB_CONNECT -> "Unbezel"
             TAB_TABLE -> "共享茶几"
             TAB_WORKSPACE -> "剪贴板与文件"
-            TAB_REMOTE -> "电脑画面"
+            TAB_REMOTE -> "设备画面"
             else -> "Unbezel"
         }
         btnTopSettings.visibility = if (tab == TAB_CONNECT) View.VISIBLE else View.GONE
@@ -476,7 +479,7 @@ class MainActivity : AppCompatActivity() {
         btnPushClipboard.setOnClickListener { sendServiceAction(UnbezelService.ACTION_PUSH_CLIPBOARD) }
         btnPullClipboard.setOnClickListener { sendServiceAction(UnbezelService.ACTION_PULL_CLIPBOARD) }
         btnSendFile.setOnClickListener {
-            fileRecipient = UnbezelState.peerId
+            fileRecipient = PersonalDevices.recipient
             filePickerLauncher.launch(arrayOf("*/*"))
         }
     }
@@ -502,7 +505,7 @@ class MainActivity : AppCompatActivity() {
         }
         val sendText = {
             val text = etRemoteText.text?.toString().orEmpty()
-            if (text.isNotEmpty() && UnbezelState.mode == "connected") {
+            if (text.isNotEmpty() && PersonalDevices.preview && UnbezelState.remoteScreenshot != null) {
                 etRemoteText.text?.clear()
                 sendServiceAction(UnbezelService.ACTION_REMOTE_TYPE_TEXT) {
                     putExtra(UnbezelService.EXTRA_REMOTE_TEXT, text)
@@ -521,7 +524,7 @@ class MainActivity : AppCompatActivity() {
 
         // Map touch coordinates onto the fitted screenshot bounds and dispatch normalized remote click
         ivRemoteScreenshot.setOnTouchListener { view, event ->
-            if (event.action == MotionEvent.ACTION_UP && UnbezelState.mode == "connected") {
+            if (event.action == MotionEvent.ACTION_UP && !PersonalDevices.viewOnly && PersonalDevices.preview) {
                 val img = view as ImageView
                 val drawable = img.drawable ?: return@setOnTouchListener false
                 val lw = UnbezelState.remoteLogicalWidth
@@ -757,6 +760,9 @@ class MainActivity : AppCompatActivity() {
         val allowAgent = prefs.getBoolean(KEY_ALLOW_AGENT, false)
         val intent = Intent(this, UnbezelService::class.java).apply {
             this.action = action
+            if (PersonalDevices.history) {
+                putExtra(UnbezelService.EXTRA_ROUTE, if (action == UnbezelService.ACTION_SEND_FILE) fileRecipient else PersonalDevices.viewTarget)
+            }
             putExtra(UnbezelService.EXTRA_ROLE, role)
             putExtra(UnbezelService.EXTRA_ALLOW_AGENT, allowAgent)
             extraBlock?.invoke(this)
@@ -799,7 +805,19 @@ class MainActivity : AppCompatActivity() {
             lastMode = mode
         }
 
-        renderConnectTab()
+        val pending = PersonalDevices.pending?.token
+        if (pending != null && pending != lastInvitation) selectTab(TAB_CONNECT, syncNav = true)
+        lastInvitation = pending
+        personalCard.render()
+        val control = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_CONTROL_ROLE, true)
+        cardAccessibilityWarning.visibility = if (control && !UnbezelState.accessibilityConnected) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.legacyStatus).visibility =
+            if (!PersonalDevices.history && (mode != "idle" || UnbezelState.computer != null)) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.legacyManual).visibility = if (PersonalDevices.history || PersonalDevices.pairing || pending != null) View.GONE else View.VISIBLE
+        if (PersonalDevices.history) {
+            cardPendingInbound.visibility = View.GONE
+            renderPeers()
+        } else renderConnectTab()
         tablePanel.render()
         renderWorkspaceTab()
         renderRemoteTab()
@@ -855,8 +873,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             tvHeroBadge.visibility = View.GONE
         }
-        cardAccessibilityWarning.visibility =
-            if (controlRoleEnabled && !UnbezelState.accessibilityConnected) View.VISIBLE else View.GONE
 
         // Hero Inner Sub-cards (Connected vs Saved Offline vs Listening/Connecting)
         if (mode == "connected" && UnbezelState.peerName.isNotEmpty()) {
@@ -915,7 +931,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Pairing Code Row (shown when disconnected, matches iOS)
-        llPairingCodeRow.visibility = if (mode != "connected") View.VISIBLE else View.GONE
+        llPairingCodeRow.visibility = View.GONE
         tvFingerprint.text = UnbezelState.fingerprint.ifEmpty { "生成中…" }
 
         // Manual & Listen card controls
@@ -932,7 +948,9 @@ class MainActivity : AppCompatActivity() {
         llPeerList.removeAllViews()
         val connected = UnbezelState.mode == "connected"
         val busyOrConnected = UnbezelState.mode != "idle"
-        val peers = UnbezelState.snapshotPeers().filterNot { connected && it.id == UnbezelState.peerId }
+        val peers = UnbezelState.snapshotPeers().filterNot { peer ->
+            PersonalDevices.members.any { it.code.equals(peer.fingerprint, ignoreCase = true) }
+        }
         val expanded = !connected || nearbyExpanded
 
         tvNearbyCount.visibility = if (connected) View.VISIBLE else View.GONE
@@ -1014,9 +1032,10 @@ class MainActivity : AppCompatActivity() {
             })
 
             val btn = MaterialButton(this).apply {
-                text = "连接"
+                text = "加入我的设备"
                 textSize = 13f
-                isEnabled = !busyOrConnected
+                isEnabled = !PersonalDevices.pairing && PersonalDevices.pending == null && !PersonalDevices.blocked &&
+                    p.fingerprint.isNotBlank() && p.fingerprint != "unknown"
                 cornerRadius = (10 * dp).toInt()
                 insetTop = 0
                 insetBottom = 0
@@ -1025,9 +1044,13 @@ class MainActivity : AppCompatActivity() {
                 setPadding((14 * dp).toInt(), 0, (14 * dp).toInt(), 0)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                    (36 * dp).toInt()
+                    (48 * dp).toInt()
                 )
-                setOnClickListener { promptPairingAndConnect(p.id, p.platform, p.addr, p.fingerprint) }
+                setOnClickListener {
+                    personalCard.confirm(p, if (busyOrConnected) null else {
+                        { promptPairingAndConnect(p.id, p.platform, p.addr, p.fingerprint) }
+                    })
+                }
             }
 
             row.addView(iconBox)
@@ -1038,10 +1061,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderWorkspaceTab() {
-        val connected = UnbezelState.mode == "connected"
+        val connected = PersonalDevices.connected
         tvClipboardStatus.text = UnbezelState.clipboardStatus
         btnPushClipboard.isEnabled = connected
-        btnPullClipboard.isEnabled = connected
+        btnPullClipboard.isEnabled = connected && (!PersonalDevices.history || PersonalDevices.clipboard != null)
 
         if (UnbezelState.lastRemoteClipboard.isNotEmpty()) {
             llLastClipboardBox.visibility = View.VISIBLE
@@ -1055,7 +1078,10 @@ class MainActivity : AppCompatActivity() {
         } else {
             "请先在「连接」页连接电脑。"
         }
-        btnSendFile.isEnabled = connected
+        if (PersonalDevices.history) {
+            personalCard.target(tvSendFileTarget, PersonalDevices.fileTarget, "选择接收设备") { PersonalDevices.fileTarget = it }
+        }
+        btnSendFile.isEnabled = !PersonalDevices.recipient.isNullOrBlank()
 
         // Parked incoming files
         val parked = UnbezelState.snapshotParkedShelf()
@@ -1186,19 +1212,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderRemoteTab() {
-        val connected = UnbezelState.mode == "connected"
+        val connected = PersonalDevices.preview
+        if (lastViewTarget != PersonalDevices.viewTarget) {
+            etRemoteText.text?.clear()
+            lastViewTarget = PersonalDevices.viewTarget
+        }
         tvRemoteTarget.text = if (connected && UnbezelState.peerName.isNotEmpty()) {
             "目标：${UnbezelState.peerName} (${platformDisplayName(UnbezelState.peerPlatform)})"
         } else {
             "尚未连接电脑"
         }
 
+        if (PersonalDevices.history) {
+            personalCard.target(tvRemoteTarget, PersonalDevices.viewTarget, "选择查看设备") { PersonalDevices.viewTarget = it }
+        }
+        val interactive = connected && !PersonalDevices.viewOnly && UnbezelState.remoteScreenshot != null
+        findViewById<TextView>(R.id.remoteAccessHint).text = if (PersonalDevices.viewOnly) {
+            "此设备仅支持查看画面。"
+        } else "对方允许远端操控后，可轻点画面进行操作。"
         btnRefreshScreenshot.isEnabled = connected && !UnbezelState.isLoadingScreenshot
         btnRefreshScreenshot.text = if (UnbezelState.isLoadingScreenshot) "刷新中…" else "刷新画面"
-        btnRemoteScrollUp.isEnabled = connected
-        btnRemoteScrollDown.isEnabled = connected
-        etRemoteText.isEnabled = connected
-        btnRemoteSendText.isEnabled = connected
+        btnRemoteScrollUp.isEnabled = interactive
+        btnRemoteScrollDown.isEnabled = interactive
+        etRemoteText.isEnabled = interactive
+        btnRemoteSendText.isEnabled = interactive
 
         val err = UnbezelState.remoteError
         if (!err.isNullOrBlank()) {
@@ -1271,7 +1308,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             val safeName = displayName.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")
-            val dst = File(cacheDir, safeName)
+            val dir = File(cacheDir, java.util.UUID.randomUUID().toString()).apply { mkdirs() }
+            val dst = File(dir, safeName)
             contentResolver.openInputStream(uri)?.use { input ->
                 dst.outputStream().use { output -> input.copyTo(output) }
             }

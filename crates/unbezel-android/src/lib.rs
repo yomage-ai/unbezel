@@ -32,6 +32,7 @@ use unbezel_proto::{
     AgentAction, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge,
     PayloadId, PayloadKind, Platform,
 };
+use unbezel_runtime::mobile_space::MobileSpace;
 use unbezel_runtime::{
     LiveControlClient, LivePeerRuntime, PlatformServices, RuntimeCommand, RuntimeConfig,
     RuntimeNotification, mobile_link, split_platform_bundle,
@@ -52,6 +53,7 @@ struct PendingInboundSlot {
 }
 
 struct AndroidEngine {
+    personal: MobileSpace,
     rt: Runtime,
     local_device: DeviceInfo,
     identity: NodeIdentity,
@@ -110,6 +112,28 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeInit(
         .map_or(std::ptr::null_mut(), JString::into_raw)
 }
 
+fn android_device(id_str: &str, role_str: &str, display: DisplaySpec) -> DeviceInfo {
+    let dev_role = if role_str.eq_ignore_ascii_case("pocket") {
+        DeviceRole::Pocket
+    } else {
+        DeviceRole::Control
+    };
+    let caps = if dev_role == DeviceRole::Control {
+        DeviceCapabilities::desktop_full()
+    } else {
+        DeviceCapabilities::mobile_pocket()
+    };
+
+    DeviceInfo::new(
+        DeviceId::new(id_str),
+        format!("Android ({id_str})"),
+        Platform::Android,
+        dev_role,
+        display,
+        caps,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn init_inner(
     env: &mut JNIEnv<'_>,
@@ -149,33 +173,13 @@ fn init_inner(
         physical_height_mm: phys_h_mm.max(30.0),
         scale_factor: scale_factor.max(0.5),
     };
-    let dev_role = if role_str.eq_ignore_ascii_case("pocket") {
-        DeviceRole::Pocket
-    } else {
-        DeviceRole::Control
-    };
-    let caps = if dev_role == DeviceRole::Control {
-        DeviceCapabilities::desktop_full()
-    } else {
-        DeviceCapabilities::mobile_pocket()
-    };
-
-    let local_device = DeviceInfo::new(
-        DeviceId::new(id_str.as_str()),
-        format!("Android ({id_str})"),
-        Platform::Android,
-        dev_role,
-        display,
-        caps,
-    );
+    let local_device = android_device(&id_str, &role_str, display);
     let inbox_path = PathBuf::from(&inbox_str);
     let id_path = inbox_path
         .parent()
         .unwrap_or(&inbox_path)
         .join("unbezel-identity.json");
-    let identity = NodeIdentity::load_or_create(&id_path, &id_str)
-        .or_else(|_| NodeIdentity::generate(&id_str))
-        .map_err(|e| e.to_string())?;
+    let (identity, space) = MobileSpace::load(&id_path, &id_str)?;
     let fingerprint = identity.fingerprint().to_string();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -202,7 +206,21 @@ fn init_inner(
         ),
     );
 
+    let personal = {
+        let _enter = rt.enter();
+        let output = Arc::clone(&bridge);
+        MobileSpace::start(
+            local_device.clone(),
+            identity.clone(),
+            space,
+            services.clone(),
+            inbox_path.clone(),
+            move |event| output.emit_state_json(&event.to_string()),
+        )?
+    };
+    let personal_info = personal.info();
     *guard = Some(AndroidEngine {
+        personal,
         rt,
         local_device,
         identity,
@@ -223,6 +241,7 @@ fn init_inner(
     Ok(json!({
         "ok": true,
         "fingerprint": fingerprint,
+        "personal": personal_info,
     }))
 }
 
@@ -266,6 +285,9 @@ fn start_listen_inner(
     let eng = guard
         .as_mut()
         .ok_or_else(|| "Unbezel engine not initialized".to_owned())?;
+    if eng.personal.migrated() {
+        return Err("此设备已升级，请从我的设备连接".into());
+    }
     stop_active(eng);
 
     {
@@ -528,6 +550,9 @@ fn connect_inner(
     let eng = guard
         .as_mut()
         .ok_or_else(|| "Unbezel engine not initialized".to_owned())?;
+    if eng.personal.migrated() {
+        return Err("此设备已升级，请从我的设备连接".into());
+    }
     stop_active(eng);
 
     let plat_rx = eng
@@ -666,6 +691,10 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePushClipboard
         && let Some(eng) = guard.as_ref()
     {
         eng.bridge.update_local_clipboard(s);
+        if eng.personal.migrated() {
+            let _ = eng.personal.request(r#"{"action":"publish"}"#);
+            return;
+        }
         let peer_lock = Arc::clone(&eng.active_peer);
         eng.rt.spawn(async move {
             if let Some(peer) = peer_lock.read().await.clone() {
@@ -734,6 +763,9 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetAllowAgent
     {
         // Authoritative atomic store read live by LivePeerRuntime::is_agent_allowed();
         // avoids task-reordering races on rapid On -> Off toggles.
+        let _ = eng
+            .personal
+            .request(&json!({"action":"permission", "allow":allow}).to_string());
         eng.allow_agent.store(allow, Ordering::Release);
         eng.bridge.emit_log(
             if allow { "warn" } else { "info" },
@@ -930,6 +962,34 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeDetectLanIp(
     let ip = mobile_link::detect_lan_ip().unwrap_or_default();
     env.new_string(ip)
         .map_or(std::ptr::null_mut(), JString::into_raw)
+}
+
+fn personal_request(raw: &str) -> Result<serde_json::Value, String> {
+    let mut guard = engine_cell().lock().map_err(|_| "engine lock")?;
+    let eng = guard.as_mut().ok_or("engine not initialized")?;
+    eng.personal.clone().submit(raw, || stop_active(eng))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePersonal(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    request: JString<'_>,
+) -> jstring {
+    let raw: String = env.get_string(&request).map_or_default(Into::into);
+    jni_json_result(&mut env, personal_request(&raw))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeShutdown(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    if let Ok(mut guard) = engine_cell().lock()
+        && let Some(mut eng) = guard.take()
+    {
+        stop_active(&mut eng);
+    }
 }
 
 fn stop_active(eng: &mut AndroidEngine) {

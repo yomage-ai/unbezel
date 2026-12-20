@@ -60,7 +60,7 @@
                         android:layout_marginEnd="10dp"
                         android:layout_weight="1"
                         android:enabled="false"
-                        android:text="复制到电脑"
+                        android:text="共享到设备"
                         app:cornerRadius="10dp" />
 
                     <com.google.android.material.button.MaterialButton
@@ -70,7 +70,7 @@
                         android:layout_height="44dp"
                         android:layout_weight="1"
                         android:enabled="false"
-                        android:text="从电脑复制"
+                        android:text="复制到本机"
                         app:cornerRadius="10dp" />
                 </LinearLayout>
 
@@ -135,7 +135,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="请先在「连接」页连接电脑。"
+                    android:text="请先在「连接」页连接设备。"
                     android:textColor="@color/unbezel_muted"
                     android:textSize="12.5sp" />
 
@@ -145,7 +145,7 @@
                     android:layout_height="44dp"
                     android:layout_marginTop="12dp"
                     android:enabled="false"
-                    android:text="选择文件发给电脑"
+                    android:text="选择文件"
                     app:cornerRadius="10dp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>

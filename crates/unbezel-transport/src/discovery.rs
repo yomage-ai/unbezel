@@ -48,6 +48,8 @@ struct UdpBeaconPacket {
     #[serde(default = "default_legacy_proto")]
     proto: u16,
     #[serde(default)]
+    tea: u8,
+    #[serde(default)]
     app_ver: String,
     #[serde(default)]
     owner: String,
@@ -68,6 +70,7 @@ pub struct DiscoveredPeer {
     pub fingerprint: String,
     pub addrs: Vec<SocketAddr>,
     pub protocol_version: u16,
+    pub supports_tables: bool,
     pub app_version: String,
     pub owner_label: String,
     pub space_fp: String,
@@ -155,6 +158,9 @@ impl DiscoveryService {
         props.insert("name".to_owned(), device.name.clone());
         props.insert("platform".to_owned(), format!("{:?}", device.platform));
         props.insert("fp".to_owned(), fingerprint.short_code());
+        if profile.supports_tables {
+            props.insert("tea".to_owned(), "1".to_owned());
+        }
         props.insert("proto".to_owned(), PROTOCOL_VERSION.to_string());
         props.insert("app_ver".to_owned(), APP_VERSION.to_owned());
         if !profile.owner_label.trim().is_empty() {
@@ -209,6 +215,7 @@ impl DiscoveryService {
             space_fp: profile.space_fp.clone(),
             mode: profile.device_mode.as_str().to_owned(),
             circles: profile.circle_ids.clone(),
+            tea: u8::from(profile.supports_tables),
         };
         if let Ok(bytes) = serde_json::to_vec(&pkt)
             && let Ok(mut guard) = self.advertised_beacon.lock()
@@ -343,6 +350,7 @@ impl DiscoveryService {
                                     space_fp,
                                     device_mode,
                                     circle_ids,
+                                    supports_tables: info.get_property_val_str("tea") == Some("1"),
                                 }))
                                 .is_err()
                             {
@@ -465,6 +473,7 @@ fn run_udp_beacon_listener(
         space_fp: String::new(),
         mode: String::new(),
         circles: Vec::new(),
+        tea: 0,
     })
     .unwrap_or_default();
 
@@ -538,6 +547,7 @@ fn run_udp_beacon_listener(
                     space_fp: pkt.space_fp,
                     device_mode: DeviceMode::from_str_lossy(&pkt.mode),
                     circle_ids: pkt.circles,
+                    supports_tables: pkt.tea == 1,
                 };
                 if tx.send(DiscoveryEvent::PeerFound(peer)).is_err() {
                     break;

@@ -15,7 +15,8 @@ data class DiscoveredDesktopPeer(
     val name: String,
     val platform: String,
     val fingerprint: String,
-    val addr: String
+    val addr: String,
+    val supportsTables: Boolean = false
 )
 
 data class ParkedShelfItem(

@@ -130,11 +130,22 @@ pub struct CrossingMatch {
 #[derive(Debug, Clone, Default)]
 pub struct SpaceLayout {
     devices: BTreeMap<DeviceId, PlacedDevice>,
+    blocked: std::collections::BTreeSet<DeviceId>,
 }
 
 impl SpaceLayout {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep conflicting geometry for rendering and manual repair, but never
+    /// route input through an unresolved screen.
+    pub fn set_blocked_screens(&mut self, ids: impl IntoIterator<Item = DeviceId>) {
+        self.blocked = ids.into_iter().collect();
+    }
+
+    pub fn is_blocked(&self, id: &DeviceId) -> bool {
+        !self.blocked.is_empty() && self.blocked.contains(id)
     }
 
     pub fn add_device(&mut self, placed: PlacedDevice) -> Result<(), CoreError> {
@@ -242,6 +253,7 @@ impl SpaceLayout {
     }
 
     pub fn remove_device(&mut self, id: &DeviceId) -> Option<PlacedDevice> {
+        self.blocked.remove(id);
         self.devices.remove(id)
     }
 
@@ -307,13 +319,16 @@ impl SpaceLayout {
         cursor_x_px: f32,
         cursor_y_px: f32,
     ) -> Option<CrossingMatch> {
+        if self.is_blocked(from_id) { return None; }
         let from = self.devices.get(from_id)?;
         let (gx_mm, gy_mm) = from.pixel_to_global_mm(cursor_x_px, cursor_y_px);
 
         let mut best: Option<(f32, CrossingMatch)> = None;
 
         for candidate in self.devices.values() {
-            if candidate.info.id == *from_id || !candidate.info.role.accepts_edge_crossing() {
+            if candidate.info.id == *from_id || !candidate.info.role.accepts_edge_crossing()
+                || self.is_blocked(&candidate.info.id)
+            {
                 continue;
             }
 
@@ -436,6 +451,24 @@ mod tests {
             DisplaySpec::from_diagonal_inches(1080, 2400, 6.4, 3.0),
             DeviceCapabilities::mobile_pocket(),
         )
+    }
+
+    #[test]
+    fn overlapping_screen_keeps_geometry_but_cannot_cross_in_either_direction() {
+        let mut layout = SpaceLayout::new();
+        let win = DeviceId::new("win");
+        let mac = DeviceId::new("mac");
+        layout.add_device(PlacedDevice::new(win_27_4k(), 0., 0.)).unwrap();
+        layout.place_relative(mac_14_retina(), &win, Edge::Right, Alignment::Start).unwrap();
+        let crosses = |l: &SpaceLayout| (
+            l.find_crossing(&win, Edge::Right, 3839., 120.).is_some(),
+            l.find_crossing(&mac, Edge::Left, 0., 120.).is_some(),
+        );
+        assert_eq!(crosses(&layout), (true, true));
+        layout.set_blocked_screens([mac.clone()]);
+        assert_eq!(crosses(&layout), (false, false));
+        layout.set_blocked_screens([]);
+        assert_eq!(crosses(&layout), (true, true));
     }
 
     #[test]

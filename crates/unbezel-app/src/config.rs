@@ -95,6 +95,8 @@ pub(crate) enum DrawerMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct AppConfig {
+    /// A missing post-migration roster must not reactivate legacy trust.
+    pub(crate) personal_space_migrated: bool,
     pub(crate) device_id: String,
     pub(crate) owner_label: String,
     pub(crate) device_mode: DeviceMode,
@@ -150,6 +152,7 @@ pub(crate) struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            personal_space_migrated: false,
             device_id: default_device_id(),
             owner_label: default_owner_label(),
             device_mode: DeviceMode::Personal,

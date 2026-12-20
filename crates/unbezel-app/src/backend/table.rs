@@ -154,7 +154,8 @@ impl BackendState {
     pub(super) fn restore_circle_connections(&mut self) {
         for card in self.discovered.values() {
             let fp = card.fingerprint.to_ascii_uppercase();
-            if self.reconnect_targets.contains_key(&card.id)
+            if self.personal.has_code(&fp)
+                || self.reconnect_targets.contains_key(&card.id)
                 || self.paused_peers.contains(&card.id)
                 || self.peer_fingerprints.contains_key(&card.id)
                 || self.config.revoked_fingerprints.contains(&fp)
@@ -302,7 +303,7 @@ impl BackendState {
 
     pub(super) fn sample_table_transfers(&mut self) {
         let now = Instant::now();
-        let mut changed = false;
+        let mut changed = self.tea.clear_transfer_labels(now);
         self.table_transfers.retain(|_, transfer| {
             if let Some(end) = transfer.finished {
                 let keep = now.duration_since(end) < Duration::from_secs(6);

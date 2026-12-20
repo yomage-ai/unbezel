@@ -41,6 +41,8 @@ object UnbezelNative {
     external fun nativeCheckConnection()
     external fun nativeConnect(target: String, side: String, allowAgent: Boolean, expectedFp: String, expectedId: String, attemptId: Long): String
     external fun nativeRespondInbound(reqId: Long, approve: Boolean, remember: Boolean)
+    external fun nativePersonal(request: String): String
+    external fun nativeShutdown()
     external fun nativeStop()
     external fun nativeSetAllowAgent(allowAgent: Boolean)
     external fun nativePushClipboard(text: String)

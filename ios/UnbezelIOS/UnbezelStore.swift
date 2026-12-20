@@ -84,8 +84,63 @@ enum AppUpdateState: Equatable {
     case failed(String)
 }
 
+struct PersonalMember: Identifiable, Decodable, Equatable {
+    let fingerprint, name, platform, code: String
+    let paused, input: Bool
+    let route: String?
+    var id: String { fingerprint }
+    var status: String { paused ? "已暂停" : route == nil ? "离线" : "在线" }
+}
+
+struct PersonalRoster: Decodable {
+    struct UpdateTarget: Codable {
+        let fingerprint, admission, version, channel: String
+        let generation, sequence: UInt64
+    }
+    struct UpdatePlan: Decodable, Identifiable {
+        let summary, details: String
+        let targets: [UpdateTarget]
+        var id: String { details }
+    }
+    var updates: UpdatePlan?
+    struct Invitation: Decodable {
+        let token: UInt64
+        let name, code: String
+    }
+    var members: [PersonalMember] = []
+    var history = false
+    var joined = false
+    var blocked = false
+    var pairing = false
+    var remaining = 0
+    var pending: Invitation?
+    var clipboard: String?
+    var online: [PersonalMember] { members.filter { $0.route != nil } }
+}
+
 @MainActor
 final class UnbezelStore: ObservableObject {
+    @Published private(set) var roster = PersonalRoster()
+    @Published var personalMessage = ""
+    @Published var fileTarget: String?
+    @Published var viewTarget: String? {
+        didSet { if viewTarget != oldValue { resetPreview() } }
+    }
+    private var personalPort = 0
+    private var personalProtocol = 0
+    private var screenRequest: UInt64 = 0
+    private var offerRoutes: [UInt64: String] = [:]
+    private var pasteboardChange = UIPasteboard.general.changeCount
+    private var writingPasteboard = false
+
+    var canShare: Bool { roster.history ? !roster.online.isEmpty : mode == .connected }
+    var fileRecipient: String? { roster.history ? fileTarget : mode == .connected ? peer?.id : nil }
+    var canPreview: Bool { roster.history ? viewTarget != nil : mode == .connected }
+    var viewOnly: Bool {
+        guard roster.history, let viewTarget else { return false }
+        return !roster.online.contains { $0.route == viewTarget && $0.input }
+    }
+
     @Published var mode: ConnectionMode = .idle
     @Published var localDeviceId: String = ""
     @Published var localDeviceName: String = ""
@@ -118,13 +173,28 @@ final class UnbezelStore: ObservableObject {
     @Published var logs: [LogEntry] = []
 
     // App Updates (check public GitHub Release manifest & guide to TestFlight)
-    @Published var updateState: AppUpdateState = .idle
+    private var updateChannel = "stable"
+    private var reportedAt = Date()
+    @Published var updateState: AppUpdateState = .idle {
+        didSet {
+            reportedAt = Date()
+            reportUpdate()
+        }
+    }
     @Published var showUpdateSheet: Bool = false
 
     let currentAppVersion: String
     let currentBuildNumber: String
 
-    @Published var table = MobileBoard()
+    @Published private var localTable = MobileBoard()
+    @Published private var legacyTable = MobileBoard()
+    @Published var tableInvitation: TableInvitation?
+    var usesLocalTable: Bool { roster.history || mode != .connected }
+    var tablePeer: String? { usesLocalTable ? "local-table" : peer?.id }
+    var table: MobileBoard {
+        get { usesLocalTable ? localTable : legacyTable }
+        set { if usesLocalTable { localTable = newValue } else { legacyTable = newValue } }
+    }
     private let bridge = UnbezelCoreBridge.shared
     private let discovery = BonjourDiscovery()
     private let defaults = UserDefaults.standard
@@ -262,7 +332,135 @@ final class UnbezelStore: ObservableObject {
             appendLog(level: "error", message: "初始化失败: \(err)")
         }
 
+        if let info = res["personal"] as? [String: Any] {
+            roster.history = info["history"] as? Bool ?? false
+            personalPort = info["port"] as? Int ?? 0
+            personalProtocol = info["protocol"] as? Int ?? 0
+            reportUpdate()
+            advertisePersonal()
+        } else {
+            personalMessage = res["error"] as? String ?? "设备身份初始化失败"
+            reconnectAllowed = false
+        }
         discovery.startBrowsing(localDeviceId: localDeviceId)
+    }
+
+    private func advertisePersonal() {
+        guard personalPort > 0 else { return }
+        discovery.startAdvertising(deviceId: localDeviceId, deviceName: localDeviceName,
+                                   fingerprint: fingerprint, port: personalPort, version: personalProtocol, tables: true)
+    }
+
+    @discardableResult
+    func personal(_ action: String, _ fields: [String: Any] = [:]) -> Bool {
+        var request = fields
+        request["action"] = action
+        if action == "file" { personalMessage = "" }
+        if action == "pair" || (action == "respond" && fields["accept"] as? Bool == true) {
+            retryTask?.cancel()
+            if mode != .idle || listening { stopSession() }
+            personalMessage = ""
+        }
+        let result = bridge.personal(request)
+        if let error = result["error"] as? String { personalMessage = error; return false }
+        return result["ok"] as? Bool == true
+    }
+
+    private func resetPreview() {
+        screenRequest &+= 1
+        remoteScreenshot = nil
+        remoteLogicalWidth = 0
+        remoteLogicalHeight = 0
+        remoteTypeInput = ""
+        remoteError = nil
+        isLoadingScreenshot = false
+    }
+
+    private func updateRoster(_ obj: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let next = try? JSONDecoder().decode(PersonalRoster.self, from: data) else {
+            personalMessage = "无法读取设备名册"
+            return
+        }
+        if next.history && !roster.history {
+            retryTask?.cancel()
+            peer = nil
+            mode = .idle
+            legacyTable = MobileBoard()
+            parkedItems.removeAll()
+            resetPreview()
+        }
+        if next.history {
+            let live = Set(next.online.compactMap(\.route))
+            if let fileTarget, !live.contains(fileTarget) { self.fileTarget = nil }
+            if let viewTarget, !live.contains(viewTarget) { self.viewTarget = nil }
+            offerRoutes = offerRoutes.filter { live.contains($0.value) }
+            parkedItems.removeAll { offerRoutes[$0.payloadId] == nil }
+            if roster.members != next.members { personalMessage = "" }
+            if next.clipboard != roster.clipboard || next.online.isEmpty != roster.online.isEmpty {
+                clipboardStatus = next.online.isEmpty ? "等待设备上线" :
+                    next.clipboard == nil ? "可同步到在线的个人设备" : "有新的剪贴板内容，可复制到本机"
+            }
+        }
+        roster = next
+    }
+
+    private func handlePersonal(_ obj: [String: Any]) {
+        let route = obj["route"] as? String
+        let token = (obj["token"] as? NSNumber)?.uint64Value
+        switch obj["event"] as? String {
+        case "table":
+            guard let data = obj["payload"] as? [String: Any] else { return }
+            switch data["event"] as? String {
+            case "staged":
+                if let path = data["path"] as? String {
+                    let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
+                    let root = FileManager.default.temporaryDirectory.appendingPathComponent("UnbezelTable")
+                    if dir.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path,
+                       UUID(uuidString: dir.lastPathComponent) != nil {
+                        try? FileManager.default.removeItem(at: dir)
+                    }
+                }
+            case "invitation":
+                if let token = data["token"] as? String, let name = data["name"] as? String,
+                   let code = data["code"] as? String, let title = data["title"] as? String {
+                    tableInvitation = TableInvitation(id: token, name: peerTitle(name), code: code, title: title)
+                }
+            case "dismiss":
+                if data["token"] as? String == tableInvitation?.id { tableInvitation = nil }
+            case "saved":
+                localTable.apply(data)
+                loadExistingInboxFiles()
+            default: localTable.apply(data)
+            }
+        case "roster": updateRoster(obj)
+        case "check_update": Task { await checkForUpdates(manual: false) }
+        case "error":
+            personalMessage = obj["message"] as? String ?? "设备操作失败"
+            appendLog(level: "warn", message: personalMessage)
+        case "sent":
+            personalMessage = obj["ok"] as? Bool == true ? "文件已发出，等待对方接收" : obj["message"] as? String ?? "发送失败"
+        case "screen":
+            guard let route, route == viewTarget,
+                  (obj["request_id"] as? NSNumber)?.uint64Value == screenRequest else { return }
+            applyCoreEvent("remote_screenshot", obj)
+        case "input":
+            guard let route, route == viewTarget else { return }
+            applyCoreEvent("remote_action_result", obj)
+        case "offer":
+            guard let route, let token, roster.online.contains(where: { $0.route == route }) else { return }
+            offerRoutes[token] = route
+            parkedItems.insert(ShelfParkedItem(payloadId: token, source: obj["source"] as? String ?? "",
+                summary: obj["name"] as? String ?? "文件", totalBytes: (obj["bytes"] as? NSNumber)?.uint64Value ?? 0), at: 0)
+        case "file":
+            if let token { offerRoutes.removeValue(forKey: token); parkedItems.removeAll { $0.payloadId == token } }
+            var file = obj
+            file["relative_path"] = obj["name"]
+            file["saved_path"] = obj["path"]
+            file["blake3"] = obj["hash"]
+            applyCoreEvent("file_received", file)
+        default: break
+        }
     }
 
     // MARK: - Connection Controls
@@ -303,7 +501,7 @@ final class UnbezelStore: ObservableObject {
 
     private var shouldRetry: Bool {
         guard let computer else { return false }
-        return foreground && reconnectAllowed && computer.automatic && !computer.paused
+        return !roster.history && !roster.pairing && foreground && reconnectAllowed && computer.automatic && !computer.paused
             && !computer.identityChanged && !listening
     }
 
@@ -322,6 +520,11 @@ final class UnbezelStore: ObservableObject {
     private func discoveryChanged(_ peers: [DiscoveredLanPeer]) {
         let oldAddress = discoveredPeers.first { $0.id == computer?.id }?.addr
         discoveredPeers = peers
+        if personalPort > 0 {
+            personal("nearby", ["peers": peers.filter { !$0.fingerprint.isEmpty }.map {
+                ["code": $0.fingerprint, "addr": $0.addr]
+            }])
+        }
         guard shouldRetry, let computer, let found = peers.first(where: { $0.id == computer.id }),
               mode != .connected else { return }
         guard computer.matches(found) else {
@@ -405,7 +608,7 @@ final class UnbezelStore: ObservableObject {
         connectionHint = ""
         mode = .connecting
         targetInput = address
-        discovery.stopAdvertising()
+        advertisePersonal()
         let result = bridge.connect(targetAddr: address, expectedID: id, fingerprint: pin,
                                     attempt: attempt, allowAgent: allowAgent)
         if let error = result["error"] as? String {
@@ -428,10 +631,10 @@ final class UnbezelStore: ObservableObject {
         if showsComputer { computer?.paused = true }
         reconnectAllowed = false
         listening = false
-        discovery.stopAdvertising()
+        advertisePersonal()
         cancelAttempt()
         connectionHint = ""
-        table = MobileBoard()
+        legacyTable = MobileBoard()
         peer = nil
         rttMs = nil
         listenAddr = ""
@@ -442,6 +645,7 @@ final class UnbezelStore: ObservableObject {
     func refreshDiscovery() {
         lanIp = bridge.detectLanIp() ?? lanIp
         discovery.refresh()
+        if personalPort > 0 { personal("refresh") }
     }
 
     func updateAllowAgent(_ newValue: Bool) {
@@ -451,6 +655,14 @@ final class UnbezelStore: ObservableObject {
 
     // MARK: - Clipboard
 
+    func pasteboardDidChange() {
+        let board = UIPasteboard.general
+        guard !writingPasteboard, foreground, UIApplication.shared.applicationState == .active, roster.history, canShare,
+              board.changeCount != pasteboardChange else { return }
+        pasteboardChange = board.changeCount
+        if let text = board.string, !text.isEmpty { bridge.pushClipboard(text) }
+    }
+
     func pushLocalClipboard() {
         guard let text = UIPasteboard.general.string, !text.isEmpty else {
             clipboardStatus = "本机剪贴板为空（仅支持文本）"
@@ -458,11 +670,15 @@ final class UnbezelStore: ObservableObject {
             return
         }
         bridge.pushClipboard(text)
-        clipboardStatus = "已发送到电脑（\(text.count) 字）"
+        clipboardStatus = "已共享到在线设备（\(text.count) 字）"
         appendLog(level: "ok", message: "已推送本机剪贴板（\(text.count) 字）")
     }
 
     func pullRemoteClipboard() {
+        if roster.history {
+            if let token = roster.clipboard, personal("paste", ["token": token]) { clipboardStatus = "正在复制…" }
+            return
+        }
         bridge.requestRemotePaste()
         clipboardStatus = "正在从电脑复制…"
     }
@@ -473,8 +689,10 @@ final class UnbezelStore: ObservableObject {
     }
 
     func onAppBecameActive() {
+        pasteboardChange = UIPasteboard.general.changeCount
         foreground = true
         refreshDiscovery()
+        if roster.history { return }
         if mode == .connecting, let start = attemptStarted, Date().timeIntervalSince(start) > 6 {
             cancelAttempt()
         }
@@ -497,12 +715,18 @@ final class UnbezelStore: ObservableObject {
         do {
             let stagingDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("unbezel-outgoing", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
             let dest = stagingDir.appendingPathComponent(url.lastPathComponent)
             if FileManager.default.fileExists(atPath: dest.path) {
                 try FileManager.default.removeItem(at: dest)
             }
             try FileManager.default.copyItem(at: url, to: dest)
+            if roster.history {
+                guard let fileTarget else { personalMessage = "请重新选择接收设备"; return }
+                personal("file", ["target": fileTarget, "path": dest.path])
+                return
+            }
             let res = bridge.sendFile(path: dest.path)
             if let ok = res["ok"] as? Bool, ok {
                 appendLog(level: "info", message: "已将「\(url.lastPathComponent)」发送给电脑")
@@ -515,7 +739,10 @@ final class UnbezelStore: ObservableObject {
     }
 
     func takeShelfItem(_ item: ShelfParkedItem) {
-        bridge.takeShelfItem(payloadId: item.payloadId)
+        if roster.history {
+            guard offerRoutes[item.payloadId] != nil else { return }
+            personal("take", ["token": item.payloadId])
+        } else { bridge.takeShelfItem(payloadId: item.payloadId) }
         parkedItems.removeAll { $0.payloadId == item.payloadId }
         appendLog(level: "info", message: "正在接收「\(item.summary)」...")
     }
@@ -523,12 +750,17 @@ final class UnbezelStore: ObservableObject {
     // MARK: - Remote Desktop Preview & Control
 
     func refreshRemoteScreenshot() {
-        guard mode == .connected else {
-            remoteError = "请先连接到 Mac 或 Windows"
+        guard canPreview else {
+            remoteError = "请先选择在线设备"
             return
         }
         isLoadingScreenshot = true
         remoteError = nil
+        if let viewTarget, roster.history {
+            screenRequest &+= 1
+            if !personal("screen", ["target": viewTarget, "request": screenRequest]) { isLoadingScreenshot = false }
+            return
+        }
         let res = bridge.requestRemoteScreenshot(maxWidth: 1280)
         if let ok = res["ok"] as? Bool, !ok {
             isLoadingScreenshot = false
@@ -540,16 +772,32 @@ final class UnbezelStore: ObservableObject {
         guard remoteLogicalWidth > 0, remoteLogicalHeight > 0 else { return }
         let x = Float(max(0, min(1, normalizedX)) * remoteLogicalWidth)
         let y = Float(max(0, min(1, normalizedY)) * remoteLogicalHeight)
+        if roster.history {
+            guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
+            personal("click", ["target": viewTarget, "x": x, "y": y, "button": button, "count": count])
+            return
+        }
         _ = bridge.remoteClick(x: x, y: y, button: button, count: count)
     }
 
     func sendRemoteScroll(dx: Float, dy: Float) {
+        if roster.history {
+            guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
+            personal("scroll", ["target": viewTarget, "dx": dx, "dy": dy])
+            return
+        }
         _ = bridge.remoteScroll(dx: dx, dy: dy)
     }
 
     func sendRemoteText() {
         let text = remoteTypeInput
         guard !text.isEmpty else { return }
+        if roster.history {
+            guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
+            personal("text", ["target": viewTarget, "text": text])
+            remoteTypeInput = ""
+            return
+        }
         _ = bridge.remoteTypeText(text)
         remoteTypeInput = ""
         appendLog(level: "info", message: "已向电脑发送文本输入（\(text.count) 字）")
@@ -582,6 +830,30 @@ final class UnbezelStore: ObservableObject {
         }
     }
 
+    private func reportUpdate() {
+        guard personalPort > 0 else { return }
+        var info: [String: Any] = [
+            "current": currentAppVersion, "channel": updateChannel, "installable": false,
+            "at_ms": UInt64(reportedAt.timeIntervalSince1970 * 1000)
+        ]
+        switch updateState {
+        case .idle: info["stage"] = "idle"
+        case .checking: info["stage"] = "checking"
+        case .upToDate: info["stage"] = "up_to_date"
+        case .failed: info["stage"] = "failed"
+        case .available(let release):
+            info["stage"] = "available"
+            info["available"] = release.version
+        }
+        personal("report_update", ["info": info])
+    }
+
+    func installUpdates(_ plan: PersonalRoster.UpdatePlan) {
+        guard let data = try? JSONEncoder().encode(plan.targets),
+              let targets = try? JSONSerialization.jsonObject(with: data) else { return }
+        personal("install_updates", ["targets": targets])
+    }
+
     func checkForUpdates(manual: Bool) async {
         if case .checking = updateState { return }
         updateState = .checking
@@ -612,6 +884,7 @@ final class UnbezelStore: ObservableObject {
                 )
             }
 
+            updateChannel = obj["channel"] as? String ?? "stable"
             let latestVersion = Self.normalizeVersion(rawVersion)
             let pubDate = (obj["pub_date"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let notes = (obj["notes"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -692,6 +965,12 @@ final class UnbezelStore: ObservableObject {
         let obj = UnbezelCoreBridge.parseJson(jsonStr)
         guard let type = obj["type"] as? String else { return }
 
+        if type == "personal" { handlePersonal(obj); return }
+        if roster.history && !["log", "clipboard_write", "screenshot_request"].contains(type) { return }
+        applyCoreEvent(type, obj)
+    }
+
+    private func applyCoreEvent(_ type: String, _ obj: [String: Any]) {
         switch type {
         case "mobile_table":
             if mode == .connected, let payload = obj["payload"] as? [String: Any] { table.apply(payload) }
@@ -704,7 +983,10 @@ final class UnbezelStore: ObservableObject {
         case "clipboard_write":
             if let text = obj["text"] as? String {
                 lastRemoteClipboard = text
+                writingPasteboard = true
                 UIPasteboard.general.string = text
+                pasteboardChange = UIPasteboard.general.changeCount
+                writingPasteboard = false
                 clipboardStatus = "已写入本机剪贴板（\(text.count) 字）"
             }
         case "shelf_parked":
@@ -743,6 +1025,7 @@ final class UnbezelStore: ObservableObject {
                 remoteLogicalHeight = CGFloat((obj["logical_height"] as? NSNumber)?.doubleValue ?? Double(image.size.height))
                 remoteError = nil
             } else {
+                remoteScreenshot = nil
                 remoteError = (obj["error"] as? String) ?? "对端未开启允许远端截屏或获取失败"
             }
         case "remote_action_result":
@@ -762,7 +1045,7 @@ final class UnbezelStore: ObservableObject {
         } else if !listening { return }
         let modeStr = (obj["mode"] as? String) ?? "idle"
         let next = ConnectionMode(rawValue: modeStr) ?? .idle
-        if mode == .connected && next != .connected { table = MobileBoard() }
+        if mode == .connected && next != .connected { legacyTable = MobileBoard() }
         mode = next
         if let addr = obj["listen_addr"] as? String, !addr.isEmpty {
             listenAddr = addr
@@ -795,7 +1078,7 @@ final class UnbezelStore: ObservableObject {
         } else {
             peer = nil
             if mode == .idle {
-                if listening { listening = false }
+                if listening { listening = false; advertisePersonal() }
                 remoteScreenshot = nil
                 if obj["mismatch"] as? Bool == true {
                     if autoAttempt { identityMismatch() }
@@ -899,10 +1182,21 @@ func peerTitle(_ raw: String) -> String {
     return raw
 }
 
+struct TableInvitation: Identifiable {
+    let id, name, code, title: String
+}
+
+struct TableParty: Identifiable {
+    let id, label, circle: String
+    let mine: Bool
+}
+
 struct MobileCard: Identifiable {
     let id, circle, name, owner, text, note: String
     let bytes: UInt64
     let count: Int
+    var mine = false
+    var online = true
     var preview: UIImage?
     var position: [Double]?
     var slot: Int?
@@ -914,28 +1208,57 @@ struct MobileCard: Identifiable {
 }
 
 struct MobileBoard {
+    var memberCodes: [String: Set<String>] = [:]
+    var members: [TableParty] = []
+    var created: String?
     var circles: [[String]] = []
     var cards: [MobileCard] = []
     var gateway = false
-    var message = ""
+    var messageCircle: String?
+    var message = "" { didSet { messageCircle = nil } }
 
     mutating func apply(_ obj: [String: Any]) {
         let event = obj["event"] as? String
+        if event == "created" { created = obj["circle"] as? String; return }
         if event == "catalog" {
+            let details = obj["details"] as? [String: [String: Any]] ?? [:]
+            memberCodes = details.mapValues { row in
+                Set((row["codes"] as? [String] ?? []).map { $0.uppercased() })
+            }
+            members = (obj["members"] as? [[String: Any]] ?? []).compactMap { row in
+                guard let id = row["id"] as? String, let label = row["label"] as? String,
+                      let circle = row["circle"] as? String else { return nil }
+                return TableParty(id: id, label: peerTitle(label), circle: circle, mine: row["mine"] as? Bool ?? false)
+            }
             gateway = obj["gateway"] as? Bool ?? false
             circles = (obj["circles"] as? [[String]] ?? []).filter { $0.count == 2 }
             let old = cards
             cards = (obj["cards"] as? [[String: Any]] ?? []).compactMap { row in
                 guard let key = row["key"] as? String, let circle = row["circle"] as? String else { return nil }
-                return old.first { $0.id == key && $0.circle == circle } ?? MobileCard(
+                var card = old.first { $0.id == key && $0.circle == circle } ?? MobileCard(
                     id: key, circle: circle, name: row["name"] as? String ?? "文件",
                     owner: peerTitle(row["owner"] as? String ?? ""), text: row["text"] as? String ?? "",
                     note: row["note"] as? String ?? "", bytes: (row["size"] as? NSNumber)?.uint64Value ?? 0,
                     count: row["count"] as? Int ?? 1)
+                if let online = row["online"] as? Bool {
+                    card.online = online
+                    card.slot = row["slot"] as? Int
+                    card.mine = row["mine"] as? Bool ?? false
+                    card.position = row["position"] as? [Double]
+                    card.layer = (row["revision"] as? NSNumber)?.uint64Value ?? 0
+                    if card.preview == nil, let image = row["preview"] as? String, let data = Data(base64Encoded: image) {
+                        card.preview = UIImage(data: data)
+                    }
+                }
+                return card
             }
             return
         }
-        if event == "message" { message = obj["message"] as? String ?? ""; return }
+        if event == "message" {
+            message = obj["message"] as? String ?? ""
+            messageCircle = obj["circle"] as? String
+            return
+        }
         guard let key = obj["key"] as? String, let i = cards.firstIndex(where: { $0.id == key }) else { return }
         switch event {
         case "image":
@@ -954,10 +1277,12 @@ struct MobileBoard {
             cards[i].failed = true
             cards[i].progress = nil
             message = obj["message"] as? String ?? "接收失败，请重试"
+            messageCircle = cards[i].circle
         case "saved":
             cards[i].progress = nil
             cards[i].files = (obj["paths"] as? [String] ?? []).map { URL(fileURLWithPath: $0) }
             message = "已保存到「文件」中的 UnbezelInbox"
+            messageCircle = cards[i].circle
         default: break
         }
     }
@@ -965,12 +1290,22 @@ struct MobileBoard {
 
 extension UnbezelStore {
     func tableRequest(_ action: String, key: String = "", circle: String = "", text: String = "") {
-        guard mode == .connected else { return }
-        bridge.mobileTable(["action": action, "key": key, "circle": circle, "text": text])
+        let request = ["action": action, "key": key, "circle": circle, "text": text]
+        if usesLocalTable { tableCommand(request) } else { bridge.mobileTable(request) }
+    }
+
+    func tableCommand(_ request: [String: Any]) {
+        var body = request
+        if body["action"] as? String == "post", body["request_id"] == nil { body["request_id"] = UUID().uuidString }
+        if !personal("table", ["request": body]) { localTable.message = personalMessage }
+    }
+
+    func respondToTable(_ invitation: TableInvitation, accept: Bool) {
+        tableCommand(["action": "respond", "token": invitation.id, "accept": accept])
     }
 
     func postFile(_ url: URL, circle: String, peerID: String?, temporary: Bool = false) {
-        guard let peerID, peer?.id == peerID else { return }
+        guard let peerID, tablePeer == peerID, table.circles.contains(where: { $0.first == circle }) else { return }
         Task {
             do {
                 let request = try await Task.detached(priority: .userInitiated) {
@@ -999,7 +1334,8 @@ extension UnbezelStore {
                     }
                     return body
                 }.value
-                if mode == .connected && peer?.id == peerID { bridge.mobileTable(request) }
+                guard tablePeer == peerID, table.circles.contains(where: { $0.first == circle }) else { return }
+                if usesLocalTable { tableCommand(request) } else { bridge.mobileTable(request) }
             } catch { table.message = "读取文件失败，" + error.localizedDescription }
         }
     }

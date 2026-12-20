@@ -230,7 +230,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="10dp"
-                            android:text="允许已连接的电脑或 AI 截取本应用画面并读取状态"
+                            android:text="允许已连接的设备截取本应用画面并读取状态"
                             android:textColor="@color/unbezel_ink"
                             android:textSize="14.5sp" />
                     </LinearLayout>

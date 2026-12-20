@@ -6,6 +6,7 @@ pub struct ClipboardCoordinator {
     next_id: u64,
     generation: u64,
     active_offer: Option<PayloadOffer>,
+    received: std::collections::HashMap<DeviceId, u64>,
 }
 
 impl Default for ClipboardCoordinator {
@@ -20,6 +21,7 @@ impl ClipboardCoordinator {
             next_id: 1,
             generation: 0,
             active_offer: None,
+            received: std::collections::HashMap::new(),
         }
     }
 
@@ -49,16 +51,29 @@ impl ClipboardCoordinator {
         offer
     }
 
-    /// Accepts a remote clipboard offer if it supersedes the current generation.
-    /// Returns `false` if stale or an echo of the currently active offer.
-    pub fn accept_remote(&mut self, offer: PayloadOffer) -> bool {
-        if let Some(current) = &self.active_offer
-            && (offer.generation < current.generation
-                || (offer.generation == current.generation && offer.source == current.source))
+    /// Independent sources can legitimately have very different counters.
+    pub fn is_fresh(&self, offer: &PayloadOffer) -> bool {
+        self.received
+            .get(&offer.source)
+            .is_none_or(|last| offer.generation > *last)
+    }
+
+    pub fn forget_source(&mut self, source: &DeviceId) {
+        self.received.remove(source);
+        if self
+            .active_offer
+            .as_ref()
+            .is_some_and(|o| o.source == *source)
         {
+            self.active_offer = None;
+        }
+    }
+
+    pub fn accept_remote(&mut self, offer: PayloadOffer) -> bool {
+        if !self.is_fresh(&offer) {
             return false;
         }
-        self.generation = self.generation.max(offer.generation);
+        self.received.insert(offer.source.clone(), offer.generation);
         self.active_offer = Some(offer);
         true
     }
@@ -152,5 +167,29 @@ impl SpatialShelf {
         let count = self.items.len();
         self.items.clear();
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_source_sequences_reject_replays_and_allow_restarts() {
+        let mut receiver = ClipboardCoordinator::new();
+        let mut a = ClipboardCoordinator::new();
+        let mut b = ClipboardCoordinator::new();
+        let publish = |sender: &mut ClipboardCoordinator, name: &str| {
+            sender.publish_local(name.into(), vec!["text/plain".to_owned()], 1)
+        };
+        let old = publish(&mut a, "a");
+        let latest = publish(&mut a, "a");
+        let first_b = publish(&mut b, "b");
+        assert!(receiver.accept_remote(latest.clone()));
+        assert!(receiver.accept_remote(first_b));
+        assert!(!receiver.accept_remote(old.clone()));
+        assert!(!receiver.accept_remote(latest));
+        receiver.forget_source(&"a".into());
+        assert!(receiver.accept_remote(old));
     }
 }

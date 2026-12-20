@@ -3,6 +3,7 @@ use super::{
     Arc, ControlMessage, Duration, FileEntry, HashMap, Instant, LivePeerRuntime, Ordering, PathBuf,
     PayloadId, RuntimeNotification,
 };
+use crate::mobile_link::png64;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use unbezel_proto::{
@@ -39,19 +40,6 @@ fn epoch() -> u64 {
 fn key(i: &Item) -> String {
     format!("{}:{}:{}", i.source, i.id.0, i.created_at_ms)
 }
-fn png64(w: u32, h: u32, rgba: &[u8]) -> Option<String> {
-    if !(1..=192).contains(&w) || !(1..=192).contains(&h) || rgba.len() != (w * h * 4) as usize {
-        return None;
-    }
-    let mut data = vec![];
-    let mut enc = png::Encoder::new(&mut data, w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.write_header().ok()?.write_image_data(rgba).ok()?;
-    Some(STANDARD.encode(data))
-}
-
 impl LivePeerRuntime {
     pub(super) fn is_mobile(&self) -> bool {
         matches!(

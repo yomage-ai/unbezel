@@ -279,6 +279,10 @@ impl DeskEngine {
         &self.local_device
     }
 
+    pub fn set_blocked_screens(&mut self, ids: impl IntoIterator<Item = DeviceId>) {
+        self.layout.set_blocked_screens(ids);
+    }
+
     pub fn layout(&self) -> &SpaceLayout {
         &self.layout
     }
@@ -572,6 +576,7 @@ impl DeskEngine {
         if *device == self.local_device {
             return;
         }
+        self.clipboard.forget_source(device);
         if let Some(peer) = self.peers.get_mut(device) {
             peer.connected = false;
         }
@@ -850,7 +855,10 @@ impl DeskEngine {
             return;
         };
         if *target != self.local_device
-            && (!placed.info.role.accepts_edge_crossing() || !self.is_peer_connected(target))
+            && (!placed.info.role.accepts_edge_crossing()
+                || self.layout.is_blocked(target)
+                || self.layout.is_blocked(&self.local_device)
+                || !self.is_peer_connected(target))
         {
             effects.push(EngineEffect::DiagnosticWarning(format!(
                 "cannot focus device `{target}` (offline or non-control role)"

@@ -70,6 +70,11 @@ impl UnbezelApp {
                     return Destination::Blocked;
                 };
                 if ui.is_dialog_open(("退出", id.as_str()))
+                    || ui.is_dialog_open(("解散", id.as_str()))
+                    || table
+                        .parties
+                        .iter()
+                        .any(|member| ui.is_dialog_open(("移出", format!("{id}:{}", member.id))))
                     || table.member_spaces.iter().any(|member| {
                         ui.is_dialog_open(("移出", format!("{id}:{}", member.space_fp)))
                     })

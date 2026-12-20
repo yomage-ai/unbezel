@@ -14,6 +14,8 @@ pub mod hub;
 pub mod ipc;
 pub mod log_store;
 pub mod mobile_link;
+pub mod mobile_space;
+pub mod personal;
 pub mod session;
 pub mod shell;
 pub mod ssh;

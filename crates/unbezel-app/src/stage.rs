@@ -34,6 +34,7 @@ struct ScreenMenu {
 #[derive(Debug)]
 struct ScreenDrag {
     id: String,
+    generation: u64,
     start_px: Point,
     start_mm: Point,
     live_mm: Point,
@@ -43,7 +44,7 @@ struct ScreenDrag {
 impl StageDragState {
     pub(super) fn retain_connected(&mut self, snap: &AppSnapshot) {
         let gone = |id: &str| !snap.screen_peers().any(|p| p.device.id.as_str() == id);
-        if self.active.as_ref().is_some_and(|d| gone(&d.id)) {
+        if self.active.as_ref().is_some_and(|d| snap.screen_generation(&d.id) != Some(d.generation)) {
             self.active = None;
         }
         if self.menu.as_ref().is_some_and(|menu| gone(&menu.id)) {
@@ -145,7 +146,7 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
             is_local: false,
             is_focused: snap.active_focus == id,
             is_selected: selected == Some(id) || app.delivery.highlights(id),
-            accepts_crossing: true,
+            accepts_crossing: !peer.layout_conflict || pos.is_some(),
             origin_mm: pos.map_or((peer.origin_x_mm, peer.origin_y_mm), |d| d.live_mm),
             size_mm: if display.is_valid() {
                 (display.physical_width_mm, display.physical_height_mm)
@@ -281,8 +282,9 @@ impl UnbezelApp {
             && let (Some(b), Some(start_px)) = (hit, pointer)
         {
             self.selected_peer_id = Some(b.id.clone());
-            if !b.is_local {
+            if !b.is_local && let Some(generation) = self.snap.screen_generation(&b.id) {
                 drag.active = Some(ScreenDrag {
+                    generation,
                     id: b.id.clone(),
                     start_px,
                     start_mm: b.origin_mm,
@@ -302,7 +304,7 @@ impl UnbezelApp {
             {
                 let anchors: Vec<_> = boxes
                     .iter()
-                    .filter(|b| b.id != d.id)
+                    .filter(|b| b.id != d.id && b.accepts_crossing)
                     .map(|b| (b.origin_mm, b.size_mm))
                     .collect();
                 let live_mm = snap_to_other_edges(
@@ -323,9 +325,13 @@ impl UnbezelApp {
             && d.moved
         {
             drag.last_click = None;
-            if response.released() && pointer.is_some() && !overlaps(&self.snap, &d.id, d.live_mm) {
+            if response.released() && pointer.is_some()
+                && self.snap.screen_generation(&d.id) == Some(d.generation)
+                && !overlaps(&self.snap, &d.id, d.live_mm)
+            {
                 self.send(UiCommand::UpdateDevicePosition {
                     device_id: d.id,
+                    generation: d.generation,
                     origin_x_mm: d.live_mm.0,
                     origin_y_mm: d.live_mm.1,
                 });
@@ -367,7 +373,7 @@ impl UnbezelApp {
             .iter()
             .enumerate()
             .filter(|(i, _)| !reachable[*i])
-            .max_by_key(|(_, b)| b.is_selected);
+            .max_by_key(|(_, b)| (!b.accepts_crossing, b.is_selected));
         ui.row()
             .absolute()
             .inset_x(16)
@@ -386,13 +392,16 @@ impl UnbezelApp {
                     };
                     ui.text(hint).text_sm().text_color(ink);
                 } else if let Some((i, b)) = detached {
-                    ui.text(format!("{} 未贴合，鼠标暂时无法滑入", b.id))
+                    let reason = if b.accepts_crossing { "未贴合" } else { "位置重叠" };
+                    ui.text(format!("{} {reason}，鼠标暂时无法滑入", b.id))
                         .w_fill()
                         .text_sm()
                         .text_color(warn)
                         .truncate()
                         .tooltip(&b.id);
-                    if let Some(place) = nearest_placement(&self.snap, boxes, reachable, i) {
+                    if let Some(place) = nearest_placement(&self.snap, boxes, reachable, i)
+                        && let Some(generation) = self.snap.screen_generation(&b.id)
+                    {
                         if ui
                             .button(place.label)
                             .outline()
@@ -402,6 +411,7 @@ impl UnbezelApp {
                         {
                             self.send(UiCommand::UpdateDevicePosition {
                                 device_id: b.id.clone(),
+                                generation,
                                 origin_x_mm: place.origin.0,
                                 origin_y_mm: place.origin.1,
                             });

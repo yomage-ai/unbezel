@@ -15,7 +15,7 @@ struct ContentView: View {
         case connect = "连接"
         case table = "共享茶几"
         case workspace = "剪贴板与文件"
-        case remote = "电脑画面"
+        case remote = "设备画面"
 
         var id: String { rawValue }
 
@@ -69,6 +69,18 @@ struct ContentView: View {
             }
         }
         .tint(unbezelCobalt)
+        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
+            store.pasteboardDidChange()
+        }
+        .onChange(of: store.roster.pending?.token) { token in
+            if token != nil { selectedSection = .connect }
+        }
+        .alert(item: $store.tableInvitation) { invite in
+            Alert(title: Text("加入「\(invite.title)」？"),
+                  message: Text("\(invite.name) · \(invite.code)\n你的个人设备都可访问这张茶几。对方无法使用你的剪贴板、文件直传或设备控制。"),
+                  primaryButton: .default(Text("加入茶几")) { store.respondToTable(invite, accept: true) },
+                  secondaryButton: .cancel(Text("拒绝")) { store.respondToTable(invite, accept: false) })
+        }
         .sheet(isPresented: $store.showUpdateSheet) {
             if let release = store.availableRelease {
                 UpdatePromptSheet(release: release)
@@ -96,9 +108,9 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(statusColor(store.mode))
+                    .fill(store.canShare ? Color.green : statusColor(store.mode))
                     .frame(width: 8, height: 8)
-                Text(store.mode.label)
+                Text(store.roster.history ? store.deviceCount : store.mode.label)
                     .font(.caption.weight(.semibold))
             }
             if let peer = store.peer {
@@ -129,7 +141,11 @@ struct ContentView: View {
 }
 
 private func platformName(_ value: String) -> String {
-    value.lowercased() == "macos" ? "macOS" : value
+    switch value.lowercased() {
+    case "macos": return "macOS"
+    case "ios": return "iOS"
+    default: return value
+    }
 }
 
 private func statusColor(_ mode: ConnectionMode) -> Color {
@@ -147,6 +163,157 @@ private func formatByteSize(_ bytes: UInt64) -> String {
 
 // MARK: - Tab 1: Connect & Discovery
 
+private extension UnbezelStore {
+    var deviceCount: String {
+        "共 \(roster.members.count + 1) 台，\(roster.online.count + 1) 台在线"
+    }
+}
+
+private struct DeviceTargetPicker: View {
+    @EnvironmentObject private var store: UnbezelStore
+    @Binding var target: String?
+    let label: String
+
+    var body: some View {
+        let online = store.roster.online
+        let selected = online.first { $0.route == target }
+        Menu {
+            ForEach(online) { device in
+                Button {
+                    if store.roster.online.contains(where: { $0.route == device.route }) {
+                        target = device.route
+                    }
+                } label: {
+                    let title = "\(peerTitle(device.name)) · \(device.code.suffix(4))"
+                    if device.route == target { Label(title, systemImage: "checkmark") }
+                    else { Text(title) }
+                }
+            }
+        } label: {
+            HStack {
+                Text(label).foregroundStyle(.primary)
+                Spacer()
+                Text(selected.map { "\(peerTitle($0.name)) · \($0.code.suffix(4))" }
+                    ?? (online.isEmpty ? "暂无在线设备" : "请选择设备"))
+                    .lineLimit(2).multilineTextAlignment(.trailing)
+                Image(systemName: "chevron.up.chevron.down").font(.caption)
+            }
+            .font(.subheadline)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .disabled(store.roster.online.isEmpty)
+    }
+}
+
+private struct PersonalDevicesCard: View {
+    @EnvironmentObject private var store: UnbezelStore
+    @State private var updatePlan: PersonalRoster.UpdatePlan?
+    @State private var remove: PersonalMember?
+    @State private var leaving = false
+    private var roster: PersonalRoster { store.roster }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("我的设备", systemImage: "laptopcomputer.and.iphone").font(.headline)
+                Spacer()
+                if roster.joined { Text(store.deviceCount).font(.caption).foregroundStyle(.secondary) }
+            }
+            if roster.joined, let plan = roster.updates {
+                Button { updatePlan = plan } label: {
+                    HStack {
+                        Text(plan.summary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                    }.font(.subheadline).frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .sheet(item: $updatePlan) { selection in
+                    NavigationStack {
+                        ScrollView {
+                            Text(selection.details).frame(maxWidth: .infinity, alignment: .leading).padding()
+                        }
+                        .navigationTitle("设备更新")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("关闭") { updatePlan = nil }
+                            }
+                        }
+                        .safeAreaInset(edge: .bottom) {
+                            if !selection.targets.isEmpty {
+                                Button("更新 \(selection.targets.count) 台设备") {
+                                    store.installUpdates(selection)
+                                    updatePlan = nil
+                                }.buttonStyle(.borderedProminent).padding()
+                            }
+                        }
+                    }.presentationDetents([.medium, .large])
+                }
+            }
+            Text("本机配对码  \(store.fingerprint)").font(.subheadline.monospacedDigit()).textSelection(.enabled)
+            if roster.blocked {
+                Text("名册未能保存，已暂停连接。").foregroundStyle(.orange)
+                Button("重新保存") { store.personal("retry") }
+            } else if let invitation = roster.pending {
+                Divider()
+                Text("「\(invitation.name)」请求加入我的设备").font(.subheadline.bold())
+                Text("对方配对码  \(invitation.code)").monospacedDigit()
+                Text("请核对两端配对码。加入后将同步剪贴板，可互传文件并使用设备支持的画面和键鼠功能。旧版连接将停止，原茶几暂不迁移。")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button("拒绝", role: .cancel) { store.personal("respond", ["token": invitation.token, "accept": false]) }
+                        .buttonStyle(.bordered)
+                    Button("加入我的设备") { store.personal("respond", ["token": invitation.token, "accept": true]) }
+                        .buttonStyle(.borderedProminent)
+                }
+            } else if roster.pairing {
+                HStack { ProgressView(); Text("等待另一台设备确认…").font(.subheadline) }
+            } else if !roster.joined {
+                Text("在同一局域网打开 Unbezel，从附近设备中选择自己的设备。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            ForEach(roster.members) { member in
+                Divider()
+                HStack(spacing: 12) {
+                    Image(systemName: iconForPlatform(member.platform)).foregroundStyle(unbezelCobalt)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(peerTitle(member.name)).lineLimit(2).font(.subheadline.weight(.semibold))
+                        Text("\(member.status) · \(member.code)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Menu {
+                        Button(member.paused ? "恢复连接" : "暂停连接") {
+                            store.personal("pause", ["fingerprint": member.id, "paused": !member.paused])
+                        }
+                        Button("移除设备", role: .destructive) { remove = member }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
+                    }.accessibilityLabel("管理" + member.name)
+                }
+            }
+            if roster.remaining > 0 {
+                Text("还有 \(roster.remaining) 台设备待同步").font(.caption).foregroundStyle(.secondary)
+            }
+            if !store.personalMessage.isEmpty { Text(store.personalMessage).font(.caption).foregroundStyle(.secondary) }
+            if roster.joined {
+                Button("本机退出个人空间", role: .destructive) { leaving = true }.font(.subheadline)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding()
+        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
+        .alert("移除「\(remove?.name ?? "")」？", isPresented: Binding(get: { remove != nil }, set: { if !$0 { remove = nil } }), presenting: remove) { member in
+            Button("移除", role: .destructive) { store.personal("remove", ["fingerprint": member.id]) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in Text("所有个人设备都将停止与它同步。离线设备会在重连后收到变更，再次加入需要重新配对。") }
+        .alert("本机退出个人空间？", isPresented: $leaving) {
+            Button("退出", role: .destructive) { store.personal("leave") }
+            Button("取消", role: .cancel) {}
+        } message: { Text("本机将停止同步。其他设备仍可互联，重新加入需要配对。") }
+    }
+}
+
 private struct ConnectTabView: View {
     @EnvironmentObject private var store: UnbezelStore
     @FocusState private var addressFocused: Bool
@@ -154,18 +321,26 @@ private struct ConnectTabView: View {
     @State private var manualExpanded = false
     @State private var forgetPrompt = false
     @State private var copiedAddress = false
+    @State private var pairing: DiscoveredLanPeer?
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                heroStatusCard
+                PersonalDevicesCard()
+                if !store.roster.history && (store.computer != nil || store.isBusyOrConnected) { heroStatusCard }
                 discoveredPeersCard
-                manualAndListenCard
+                if !store.roster.history && !store.roster.pairing && store.roster.pending == nil { manualAndListenCard }
             }
             .padding()
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("Unbezel")
+        .alert("加入我的设备？", isPresented: Binding(get: { pairing != nil }, set: { if !$0 { pairing = nil } }), presenting: pairing) { device in
+            Button("加入我的设备") { store.personal("pair", ["code": device.fingerprint, "addr": device.addr]) }
+            Button("取消", role: .cancel) {}
+        } message: { device in
+            Text("请在「\(device.name)」上核对配对码 \(device.fingerprint)。加入后将同步剪贴板，可互传文件并使用受支持的画面和键鼠功能。旧版连接将停止，原茶几暂不迁移。")
+        }
         .onChange(of: store.mode) { _ in
             nearbyExpanded = false
             addressFocused = false
@@ -352,8 +527,10 @@ private struct ConnectTabView: View {
     }
 
     private var discoveredPeersCard: some View {
-        let connected = store.mode == .connected
-        let peers = store.discoveredPeers.filter { !connected || $0.id != store.peer?.id }
+        let connected = !store.roster.history && store.mode == .connected
+        let peers = store.discoveredPeers.filter { peer in
+            !store.roster.members.contains { $0.code.caseInsensitiveCompare(peer.fingerprint) == .orderedSame }
+        }
         let expanded = !connected || nearbyExpanded
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -379,7 +556,7 @@ private struct ConnectTabView: View {
             }
             if expanded {
                 if connected && !peers.isEmpty {
-                    Text("切换设备前请先断开当前连接").font(.caption).foregroundStyle(.secondary)
+                    Text("加入我的设备后会停止旧版连接").font(.caption).foregroundStyle(.secondary)
                 }
                 if peers.isEmpty && connected {
                     Text("暂未发现其他设备").foregroundStyle(.secondary).font(.subheadline)
@@ -387,9 +564,9 @@ private struct ConnectTabView: View {
                     HStack(spacing: 10) {
                         ProgressView()
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("正在查找附近的电脑…")
+                            Text("正在查找附近设备…")
                                 .font(.subheadline)
-                            Text("请在电脑上打开 Unbezel，并连接同一 Wi-Fi")
+                            Text("请在另一台设备上打开 Unbezel，并连接同一网络")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -414,11 +591,14 @@ private struct ConnectTabView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("连接") {
-                                store.connect(to: discovered)
+                            VStack {
+                                Button("加入我的设备") { pairing = discovered }
+                                    .font(.subheadline).buttonStyle(.borderedProminent)
+                                    .disabled(discovered.fingerprint.isEmpty || store.roster.pairing || store.roster.blocked || store.roster.pending != nil)
+                                if !store.roster.history && !store.isBusyOrConnected && !store.roster.pairing && store.roster.pending == nil {
+                                    Button("旧版连接") { store.connect(to: discovered) }.font(.caption)
+                                }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(store.isBusyOrConnected)
                         }
                         .padding(10)
                         .background(Color(.secondarySystemGroupedBackground))
@@ -486,7 +666,7 @@ private struct ConnectTabView: View {
                 .foregroundStyle(.secondary)
 
             Toggle(
-                "允许已连接的电脑或 AI 截取本应用画面并读取状态",
+                "允许已连接的设备截取本应用画面并读取状态",
                 isOn: Binding(
                     get: { store.allowAgent },
                     set: { store.updateAllowAgent($0) }
@@ -566,13 +746,14 @@ private struct ConnectTabView: View {
         }
     }
 
-    private func iconForPlatform(_ platform: String) -> String {
-        let lower = platform.lowercased()
-        if lower.contains("win") { return "desktopcomputer" }
-        if lower.contains("mac") { return "laptopcomputer" }
-        if lower.contains("android") || lower.contains("ios") { return "iphone" }
-        return "server.rack"
-    }
+}
+
+private func iconForPlatform(_ platform: String) -> String {
+    let lower = platform.lowercased()
+    if lower.contains("win") { return "desktopcomputer" }
+    if lower.contains("mac") { return "laptopcomputer" }
+    if lower.contains("android") || lower.contains("ios") { return "iphone" }
+    return "server.rack"
 }
 
 // MARK: - Tab 2: Clipboard & Spatial Shelf
@@ -605,7 +786,7 @@ private struct WorkspaceTabView: View {
             switch result {
             case .success(let urls):
                 if let first = urls.first {
-                    guard let fileRecipient, store.peer?.id == fileRecipient, store.mode == .connected else {
+                    guard let fileRecipient, store.fileRecipient == fileRecipient else {
                         recipientChanged = true
                         return
                     }
@@ -633,20 +814,20 @@ private struct WorkspaceTabView: View {
                 Button {
                     store.pushLocalClipboard()
                 } label: {
-                    Label("复制到电脑", systemImage: "arrow.up.doc")
+                    Label("共享到设备", systemImage: "arrow.up.doc")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(store.mode != .connected)
+                .disabled(!store.canShare)
 
                 Button {
                     store.pullRemoteClipboard()
                 } label: {
-                    Label("从电脑复制", systemImage: "arrow.down.doc")
+                    Label("复制到本机", systemImage: "arrow.down.doc")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .disabled(store.mode != .connected)
+                .disabled(!store.canShare || (store.roster.history && store.roster.clipboard == nil))
             }
 
             if !store.lastRemoteClipboard.isEmpty {
@@ -675,19 +856,23 @@ private struct WorkspaceTabView: View {
             Label("发文件", systemImage: "tray.and.arrow.up.fill")
                 .font(.headline)
 
-            Text(store.peer.map { "发送给「\(peerTitle($0.name))」" } ?? "请先在「连接」页连接电脑。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            if store.roster.history {
+                DeviceTargetPicker(target: $store.fileTarget, label: "接收设备")
+                if !store.personalMessage.isEmpty { Text(store.personalMessage).font(.caption).foregroundStyle(.secondary) }
+            } else {
+                Text(store.peer.map { "发送给「\(peerTitle($0.name))」" } ?? "请先在「连接」页连接设备。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             Button {
-                fileRecipient = store.peer?.id
+                fileRecipient = store.fileRecipient
                 showFileImporter = true
             } label: {
-                Label("选择文件发给电脑", systemImage: "plus.circle.fill")
+                Label("选择文件", systemImage: "plus.circle.fill")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(store.mode != .connected)
+            .disabled(store.fileRecipient == nil)
         }
         .padding()
         .background(Color(.systemBackground))
@@ -777,40 +962,40 @@ private struct RemotePreviewTabView: View {
             VStack(spacing: 16) {
                 controlHeaderCard
                 screenshotSurfaceCard
-                remoteKeyboardAndScrollCard
+                if !store.viewOnly { remoteKeyboardAndScrollCard }
             }
             .padding()
         }
         .background(Color(.systemGroupedBackground))
-        .navigationTitle("电脑画面")
+        .navigationTitle("设备画面")
     }
 
     private var controlHeaderCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(store.peer.map { "目标：\(peerTitle($0.name)) (\(platformName($0.platform)))" } ?? "尚未连接电脑")
-                        .font(.headline)
-                    Text("轻点画面即可在电脑对应位置点击（需电脑开启允许远端操控）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            if store.roster.history {
+                DeviceTargetPicker(target: $store.viewTarget, label: "查看设备")
+            } else {
+                Text(store.peer.map { "目标  \(peerTitle($0.name))" } ?? "尚未连接设备").font(.headline)
+            }
+            HStack(spacing: 12) {
+                Text(store.viewOnly ? "此设备仅支持查看画面。" : "对方允许远端操控后，可轻点画面进行操作。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button {
                     store.refreshRemoteScreenshot()
                 } label: {
-                    if store.isLoadingScreenshot {
-                        ProgressView()
-                    } else {
-                        Label("刷新画面", systemImage: "camera.viewfinder")
-                    }
+                    if store.isLoadingScreenshot { ProgressView() }
+                    else { Label("刷新画面", systemImage: "camera.viewfinder") }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(store.mode != .connected || store.isLoadingScreenshot)
+                .disabled(!store.canPreview || store.isLoadingScreenshot)
             }
-
-            Toggle("轻点触发右键点击（关闭为左键）", isOn: $rightClickMode)
-                .font(.caption)
+            if !store.viewOnly {
+                Toggle("轻点触发右键点击（关闭为左键）", isOn: $rightClickMode)
+                    .font(.caption)
+                    .disabled(store.remoteScreenshot == nil)
+            }
         }
         .padding()
         .background(Color(.systemBackground))
@@ -859,7 +1044,7 @@ private struct RemotePreviewTabView: View {
                     Image(systemName: "rectangle.dashed.and.paperclip")
                         .font(.largeTitle)
                         .foregroundStyle(.secondary)
-                    Text("点击「刷新画面」查看已连接电脑的实时屏幕")
+                    Text("点击「刷新画面」查看所选设备的屏幕")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -887,7 +1072,7 @@ private struct RemotePreviewTabView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .disabled(store.mode != .connected)
+                .disabled(!store.canPreview || store.remoteScreenshot == nil)
 
                 Button {
                     store.sendRemoteScroll(dx: 0, dy: -5)
@@ -896,17 +1081,17 @@ private struct RemotePreviewTabView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .disabled(store.mode != .connected)
+                .disabled(!store.canPreview || store.remoteScreenshot == nil)
             }
 
             HStack(spacing: 8) {
-                TextField("输入文本发送到电脑焦点窗口...", text: $store.remoteTypeInput)
+                TextField("输入文本发送到目标设备…", text: $store.remoteTypeInput)
                     .textFieldStyle(.roundedBorder)
                 Button("发送") {
                     store.sendRemoteText()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(store.mode != .connected || store.remoteTypeInput.isEmpty)
+                .disabled(!store.canPreview || store.remoteScreenshot == nil || store.remoteTypeInput.isEmpty)
             }
         }
         .padding()
@@ -1051,6 +1236,10 @@ private struct UpdatePromptSheet: View {
 private struct CoffeeTableView: View {
     @EnvironmentObject private var store: UnbezelStore
     @State private var choice = ""
+    @State private var creating = false
+    @State private var newName = ""
+    @State private var removal: TableParty?
+    @State private var recall: MobileCard?
     @State private var spatial = false
     @State private var selecting = false
     @State private var selected: Set<String> = []
@@ -1069,16 +1258,25 @@ private struct CoffeeTableView: View {
         store.table.circles.contains(where: { $0[0] == choice }) ? choice : store.table.circles.first?.first ?? ""
     }
     private var items: [MobileCard] { store.table.cards.filter { $0.circle == circle } }
-    private var connected: Bool { store.mode == .connected }
-    private func targetNow() { target = circle; targetPeer = store.peer?.id }
+    private var parties: [TableParty] { store.table.members.filter { $0.circle == circle } }
+    private var manages: Bool { parties.contains { $0.mine && $0.id == circle } }
+    private var candidates: [DiscoveredLanPeer] {
+        let members = store.table.memberCodes[circle] ?? []
+        return store.discoveredPeers.filter { peer in
+            let code = peer.fingerprint.uppercased()
+            return peer.supportsTables && !code.isEmpty && code != "UNKNOWN" &&
+                !members.contains(code) && !store.roster.members.contains { $0.code.uppercased() == code }
+        }
+    }
+    private func targetNow() { target = circle; targetPeer = store.tablePeer }
     private func take(_ row: MobileCard) {
         if !row.text.isEmpty { UIPasteboard.general.string = row.text; store.table.message = "已复制便签" }
-        else if row.progress == nil { store.tableRequest("take", key: row.id) }
+        else if row.online && row.progress == nil { store.tableRequest("take", key: row.id, circle: row.circle) }
     }
 
     var body: some View {
         VStack(spacing: 12) {
-            if connected && !circle.isEmpty {
+            if !circle.isEmpty {
                 HStack {
                     let title = store.table.circles.first { $0[0] == circle }?[1] ?? "共享茶几"
                     if store.table.circles.count > 1 {
@@ -1100,23 +1298,25 @@ private struct CoffeeTableView: View {
                 }
                 .padding(.horizontal)
             }
-            if !store.table.message.isEmpty {
+            if !store.table.message.isEmpty && (store.table.messageCircle == nil || store.table.messageCircle == circle) {
                 HStack {
                     Text(store.table.message).font(.footnote)
                     Spacer()
                     Button { store.table.message = "" } label: { Image(systemName: "xmark.circle.fill") }
                 }.padding(.horizontal).foregroundStyle(.secondary)
             }
-            if !connected || items.isEmpty {
+            if items.isEmpty {
                 Spacer()
-                Image(systemName: connected ? "cup.and.saucer" : "link")
+                Image(systemName: "cup.and.saucer")
                     .font(.system(size: 36)).foregroundStyle(unbezelCobalt)
-                Text(!connected ? "先连接电脑" : circle.isEmpty ? "暂无茶几" : "茶几上还没有内容")
+                Text(circle.isEmpty ? "暂无茶几" : "茶几上还没有内容")
                     .font(.headline)
-                Text(!connected ? "在「连接」页连接同一局域网中的电脑" :
-                    circle.isEmpty ? "请在电脑上创建茶几并允许这台设备使用" :
+                Text(circle.isEmpty ? (store.usesLocalTable ? "在本机新建茶几，或接受附近的邀请" : "请在已连接的电脑上创建茶几") :
                     store.table.gateway ? "点击右上角的加号，放一张照片或一份文件" : "等待电脑分享文件")
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
+                if circle.isEmpty && store.usesLocalTable {
+                    Button("新建茶几") { creating = true }.buttonStyle(.borderedProminent)
+                }
                 Spacer()
             } else if spatial { space }
             else {
@@ -1131,8 +1331,8 @@ private struct CoffeeTableView: View {
                     for row in items where selected.contains(row.id) { take(row) }
                     selected.removeAll(); selecting = false
                 }.buttonStyle(.borderedProminent).disabled(selected.isEmpty).padding(.bottom, 8)
-            } else if connected && !circle.isEmpty {
-                Text(store.table.gateway ? "手机上传的内容由电脑临时保管，退出电脑端后清除" : "当前仅显示直连电脑的内容，更新电脑端可使用完整茶几")
+            } else if !circle.isEmpty {
+                Text(store.usesLocalTable ? "茶几成员可见 · 原件由发布设备提供" : store.table.gateway ? "手机上传的内容由电脑临时保管，退出电脑端后清除" : "当前仅显示直连电脑的内容，更新电脑端可使用完整茶几")
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal).padding(.bottom, 6)
             }
         }
@@ -1141,22 +1341,58 @@ private struct CoffeeTableView: View {
         .navigationTitle("共享茶几")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if connected {
-                    Button { store.tableRequest("refresh") } label: { Image(systemName: "arrow.clockwise") }
-                    if items.contains(where: { $0.text.isEmpty }) {
-                        Button(selecting ? "取消" : "选择") { selected.removeAll(); selecting.toggle() }
-                    }
-                    if store.table.gateway && !circle.isEmpty && !selecting {
+                if selecting {
+                    Button("取消") { selected.removeAll(); selecting = false }
+                } else {
+                    if !circle.isEmpty {
                         Menu {
                             Button("照片", systemImage: "photo") { targetNow(); pickingPhoto = true }
                             Button("文件", systemImage: "folder") { targetNow(); pickingFile = true }
                             Button("便签", systemImage: "note.text") { targetNow(); showingNote = true }
                         } label: { Image(systemName: "plus.circle.fill") }
+                        .disabled(!store.table.gateway)
+                        .accessibilityLabel("放到茶几")
+                        tableOptions
                     }
                 }
             }
         }
-        .onChange(of: circle) { _ in selecting = false; selected.removeAll(); previewID = nil }
+        .onAppear {
+            if choice.isEmpty { choice = circle }
+            store.tableRequest("refresh")
+        }
+        .onChange(of: store.table.created) { id in if let id { choice = id } }
+        .onChange(of: circle) { id in
+            if store.table.messageCircle != id { store.table.message = "" }
+            choice = id
+            selecting = false
+            selected.removeAll()
+            previewID = nil
+            target = ""
+            targetPeer = nil
+            showingNote = false
+            note = ""
+            removal = nil
+            recall = nil
+        }
+        .alert("新建茶几", isPresented: $creating) {
+            TextField("茶几名称", text: $newName)
+            Button("取消", role: .cancel) { newName = "" }
+            Button("创建") {
+                store.tableCommand(["action": "create", "name": newName])
+                newName = ""
+            }.disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: { Text("先在自己的设备间共享，之后可邀请其他人。") }
+        .confirmationDialog(removalTitle, isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), titleVisibility: .visible, presenting: removal) { member in
+            Button(removalTitle, role: .destructive) {
+                store.tableCommand(["action": "leave", "circle": member.circle, "party": member.id])
+            }
+        } message: { member in
+            Text(member.id == member.circle ? "所有成员将失去访问权。已下载的文件会保留。" : "这会影响该成员的所有个人设备。已下载的文件会保留。")
+        }
+        .confirmationDialog("撤回这条内容？", isPresented: Binding(get: { recall != nil }, set: { if !$0 { recall = nil } }), titleVisibility: .visible, presenting: recall) { row in
+            Button("撤回", role: .destructive) { store.tableRequest("recall", key: row.id, circle: row.circle) }
+        }
         .onChange(of: items.map(\.id)) { ids in selected.formIntersection(ids) }
         .sheet(isPresented: Binding(get: { previewID != nil }, set: { if !$0 { previewID = nil } })) {
             NavigationStack {
@@ -1198,10 +1434,48 @@ private struct CoffeeTableView: View {
             TextField("输入或粘贴文字、链接", text: $note)
             Button("取消", role: .cancel) {}
             Button("放到茶几") {
-                if store.peer?.id == targetPeer { store.tableRequest("post", circle: target, text: note) }
+                if store.tablePeer == targetPeer && circle == target { store.tableRequest("post", circle: target, text: note) }
                 note = ""
             }.disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
+    }
+
+    private var removalTitle: String {
+        guard let member = removal else { return "" }
+        if member.mine { return manages ? "解散茶几" : "退出茶几" }
+        return "移出「\(member.label)」"
+    }
+
+    private var tableOptions: some View {
+        Menu {
+            if items.contains(where: { $0.text.isEmpty && $0.online }) {
+                Button("选择文件", systemImage: "checkmark.circle") { selected.removeAll(); selecting = true }
+            }
+            Button("刷新", systemImage: "arrow.clockwise") { store.tableRequest("refresh") }
+            if store.usesLocalTable {
+                Divider()
+                if manages {
+                    Menu("邀请附近的人", systemImage: "person.badge.plus") {
+                        if candidates.isEmpty { Text("附近没有可邀请的设备") }
+                        ForEach(candidates) { device in
+                            Button("\(peerTitle(device.name)) · \(device.fingerprint)") {
+                                store.tableCommand(["action": "invite", "circle": circle,
+                                                    "code": device.fingerprint, "addr": device.addr])
+                            }
+                        }
+                    }
+                }
+                Menu("茶几成员", systemImage: "person.2") {
+                    ForEach(parties) { member in
+                        if !member.mine && manages {
+                            Button("移出 " + member.label, role: .destructive) { removal = member }
+                        } else { Text(member.mine ? "我的设备" : member.label) }
+                    }
+                }
+                Button("新建茶几", systemImage: "plus") { creating = true }
+                Button(manages ? "解散茶几" : "退出茶几", role: .destructive) { removal = parties.first { $0.mine } }
+            }
+        } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("茶几选项")
     }
 
     private func saveImage(_ url: URL) {
@@ -1231,6 +1505,8 @@ private struct CoffeeTableView: View {
             }
         } else if !row.files.isEmpty {
             ShareLink(items: row.files) { Label("已下载", systemImage: "square.and.arrow.up") }
+        } else if row.text.isEmpty && !row.online {
+            Text("来源设备离线").foregroundStyle(.secondary)
         } else {
             Button { take(row) } label: {
                 Label(!row.text.isEmpty ? "复制" : row.failed ? "重试" : "下载",
@@ -1243,7 +1519,7 @@ private struct CoffeeTableView: View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
                 if selecting {
-                    if row.text.isEmpty {
+                    if row.text.isEmpty && row.online {
                         if !selected.insert(row.id).inserted { selected.remove(row.id) }
                     }
                 } else if row.preview != nil || !row.text.isEmpty || !row.files.isEmpty { previewID = row.id }
@@ -1262,7 +1538,7 @@ private struct CoffeeTableView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain)
             if selecting {
-                if row.text.isEmpty {
+                if row.text.isEmpty && row.online {
                     Button {
                         if !selected.insert(row.id).inserted { selected.remove(row.id) }
                     } label: {
@@ -1275,7 +1551,8 @@ private struct CoffeeTableView: View {
         .padding(10).background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
         .contextMenu {
             Button("复制" + (row.text.isEmpty ? "文件名" : "便签")) { UIPasteboard.general.string = row.text.isEmpty ? row.name : row.text }
-            if row.text.isEmpty {
+            if row.mine { Button("撤回", role: .destructive) { recall = row } }
+            if row.text.isEmpty && row.online {
                 Button("多选") { selecting = true; selected = [row.id] }
                 if row.files.isEmpty { Button("下载") { take(row) } }
                 else { ShareLink(items: row.files) }

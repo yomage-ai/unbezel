@@ -39,6 +39,8 @@ pub fn default_space_path() -> PathBuf {
 /// Optional discovery metadata advertised via mDNS TXT records and UDP LAN beacons.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryProfile {
+    #[serde(default)]
+    pub supports_tables: bool,
     pub owner_label: String,
     pub space_fp: String,
     pub device_mode: DeviceMode,
@@ -78,10 +80,12 @@ impl Default for SpaceIdentity {
 impl SpaceIdentity {
     /// Loads a persisted [`SpaceIdentity`] from `path` or generates and saves a fresh one.
     pub fn load_or_create(path: &Path) -> Result<Self, TransportError> {
-        if path.exists()
-            && let Ok(loaded) = Self::load_from_file(path)
-            && !loaded.space_fp.is_empty()
-        {
+        if path.try_exists()? {
+            let loaded = Self::load_from_file(path)?;
+            loaded.public_key_raw_b64()?;
+            if loaded.space_fp.is_empty() {
+                return Err(TransportError::Tls("missing space identity".into()));
+            }
             return Ok(loaded);
         }
         let fresh = Self::generate(default_owner_label(), DeviceMode::Personal)?;

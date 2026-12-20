@@ -12,6 +12,16 @@ use crate::{
 
 pub(super) const INBOUND_DIALOG: &str = "review_inbound";
 
+pub(super) fn personal_notice(ui: &mut Ui<'_>) {
+    ui.text(
+        "仅加入自己的设备。成员可添加和移除设备，自动同步剪贴板，并可使用文件、键鼠、画面和茶几。",
+    )
+    .text_sm();
+    ui.text("首次加入前会备份旧配置。加入后停用这台设备的旧版配对。")
+        .text_sm()
+        .muted();
+}
+
 struct DeskRow<'a> {
     device: &'a DeviceInfo,
     detail: String,
@@ -101,15 +111,40 @@ impl UnbezelApp {
             self.render_spatial_stage(ui);
         }
         let connected = self.snap.connected_peers.iter().any(|p| p.connected);
-        if connected {
+        if self.snap.personal_blocked {
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.text("名册保存失败，已暂停个人空间连接。").text_sm();
+                ui.spacer();
+                if ui.button("重试保存").outline().small().clicked() {
+                    self.send(UiCommand::RetryPersonalSave);
+                }
+            });
+        }
+        if connected || self.snap.personal_joined {
             reveal = self.render_connected_devices(ui, has_screens);
+        }
+        if self.snap.pending_removals > 0 {
+            let label = if self.snap.personal_joined {
+                "已移除"
+            } else {
+                "已退出"
+            };
+            ui.text(format!(
+                "{label}，另有 {} 台待同步",
+                self.snap.pending_removals
+            ))
+            .muted()
+            .text_sm();
         }
         let nearby: Vec<_> = self
             .snap
             .discovered_peers
             .iter()
             .filter(|d| {
-                !self
+                !self.snap.personal_devices.iter().any(|m| {
+                    unbezel_transport::PeerFingerprint::from_hex(&m.fingerprint)
+                        .is_some_and(|fp| fp.short_code().eq_ignore_ascii_case(&d.fingerprint))
+                }) && !self
                     .snap
                     .connected_peers
                     .iter()
@@ -117,7 +152,7 @@ impl UnbezelApp {
             })
             .cloned()
             .collect();
-        if !connected || !nearby.is_empty() {
+        if (!connected && !self.snap.personal_joined) || !nearby.is_empty() {
             ui.row().w_fill().items_center().children(|ui| {
                 ui.text("附近设备").text_size(16).font_semibold();
                 ui.spacer();
@@ -175,18 +210,94 @@ impl UnbezelApp {
             });
     }
 
+    fn personal_header(&self, ui: &mut Ui<'_>) {
+        let online = self
+            .snap
+            .connected_peers
+            .iter()
+            .filter(|p| {
+                self.snap
+                    .personal_fingerprint(p.device.id.as_str())
+                    .is_some()
+            })
+            .count()
+            + 1;
+        ui.text("我的设备").text_size(16).font_semibold();
+        ui.text(format!(
+            "共 {} 台，{online} 台在线",
+            self.snap.personal_devices.len() + 1
+        ))
+        .ml(10)
+        .muted()
+        .text_sm();
+        ui.spacer();
+        let local = self
+            .snap
+            .local_device
+            .as_ref()
+            .map_or("本机", |d| d.id.as_str());
+        if crate::confirm_removal(
+            ui,
+            "退出个人空间",
+            "leave-personal",
+            local,
+            "本机将停止与个人设备协作。其他设备仍可互联，已下载的文件会保留。",
+        ) {
+            self.send(UiCommand::LeavePersonal);
+        }
+    }
+
     fn render_connected_devices(&mut self, ui: &mut Ui<'_>, has_screens: bool) -> bool {
         let mut reveal = false;
         ui.column().w_fill().gap(8).children(|ui| {
             ui.row().w_fill().items_center().py(3).children(|ui| {
+                if self.snap.personal_joined {
+                    self.personal_header(ui);
+                    return;
+                }
                 ui.text("已连接").text_size(16).font_semibold();
                 ui.spacer();
                 if has_screens && !self.remote_focus_active() {
                     ui.text("连按两次 Esc 收回键鼠").muted().text_sm();
                 }
             });
-            if has_screens && let Some(local) = self.snap.local_device.clone() {
+            if (has_screens || self.snap.personal_joined)
+                && let Some(local) = self.snap.local_device.clone()
+            {
                 reveal |= self.desk_row(ui, &local, "本机".into(), None);
+            }
+            if self.snap.personal_joined {
+                for member in self.snap.personal_devices.clone() {
+                    if let Some(peer) = self
+                        .snap
+                        .connected_peers
+                        .iter()
+                        .find(|p| {
+                            p.connected
+                                && !member.paused
+                                && p.fingerprint.eq_ignore_ascii_case(&member.fingerprint)
+                        })
+                        .cloned()
+                    {
+                        reveal |= self.desk_row(
+                            ui,
+                            &peer.device,
+                            "在线".into(),
+                            Some(PeerRelation::Personal),
+                        );
+                    } else {
+                        self.offline_member(ui, &member);
+                    }
+                }
+                if self.snap.connected_peers.iter().any(|p| {
+                    p.connected
+                        && self
+                            .snap
+                            .personal_fingerprint(p.device.id.as_str())
+                            .is_none()
+                }) {
+                    ui.text("其他连接").text_size(16).font_semibold();
+                }
             }
             for peer in self
                 .snap
@@ -195,6 +306,13 @@ impl UnbezelApp {
                 .into_iter()
                 .filter(|p| p.connected)
             {
+                if self
+                    .snap
+                    .personal_fingerprint(peer.device.id.as_str())
+                    .is_some()
+                {
+                    continue;
+                }
                 let relation = self
                     .snap
                     .profile_for_peer(&peer)
@@ -210,6 +328,58 @@ impl UnbezelApp {
             }
         });
         reveal
+    }
+
+    fn offline_member(&self, ui: &mut Ui<'_>, member: &unbezel_runtime::personal::PersonalDevice) {
+        let fp = &member.fingerprint;
+        ui.key(fp, |ui| {
+            ui.row()
+                .w_fill()
+                .px(12)
+                .py(8)
+                .gap(10)
+                .items_center()
+                .children(|ui| {
+                    ui.icon(device_icon(member.platform)).size(18);
+                    ui.text(&member.name)
+                        .w_fill()
+                        .truncate()
+                        .tooltip(&member.name);
+                    ui.text(if member.paused { "已暂停" } else { "离线" })
+                        .muted()
+                        .text_sm();
+                    if ui
+                        .button(if member.paused {
+                            "恢复连接"
+                        } else {
+                            "暂停连接"
+                        })
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        self.send(UiCommand::PausePersonal {
+                            fingerprint: fp.clone(),
+                            paused: !member.paused,
+                        });
+                    }
+                    self.remove_personal_button(ui, fp, &member.name);
+                });
+        });
+    }
+
+    fn remove_personal_button(&self, ui: &mut Ui<'_>, fp: &str, name: &str) {
+        if crate::confirm_removal(
+            ui,
+            "移除设备",
+            fp,
+            name,
+            "所有个人设备收到变更后都会停止与它协作。再次加入需要双方重新配对。",
+        ) {
+            self.send(UiCommand::RemovePersonal {
+                fingerprint: fp.to_owned(),
+            });
+        }
     }
 
     fn desk_row(
@@ -271,7 +441,9 @@ impl UnbezelApp {
                                 self.select_table(&table_id);
                                 self.active_tab = NavTab::Table;
                             }
-                        } else if ui.button("查看权限").ghost().small().clicked() {
+                        } else if self.snap.personal_fingerprint(id).is_none()
+                            && ui.button("查看权限").ghost().small().clicked()
+                        {
                             self.open_device_access(id);
                         }
                         if let Some(target) = &recipient
@@ -280,6 +452,9 @@ impl UnbezelApp {
                             self.send(UiCommand::PickAndSendFiles {
                                 recipient: target.clone(),
                             });
+                        }
+                        if let Some(fp) = self.snap.personal_fingerprint(id) {
+                            self.remove_personal_button(ui, fp, id);
                         }
                         self.render_device_menu(ui, id, relation);
                     }
@@ -363,20 +538,20 @@ impl InboundReview {
                 "允许跨屏 · 不共享剪贴板",
             );
         }
-        ui.text("连接后可互传文件、查看 Unbezel 诊断日志。")
+        ui.text("共享茶几成员无法查看设备诊断和日志。")
             .text_sm()
             .muted();
         if self.relation == Some(PeerRelation::Personal) {
-            ui.text("仅限你自己的设备。现在和以后加入的茶几都会同步。")
+            ui.text("仅限你自己的设备。新版共享茶几请通过「加入我的设备」同步。")
                 .muted()
                 .text_sm();
-        } else if self.relation.is_some() && !snap.circles.is_empty() {
+        } else if self.relation.is_some() && snap.circles.iter().any(|c| c.party.is_none()) {
             ui.text("同时共享这些茶几（可选）").font_semibold();
             ui.scroll()
                 .w_fill()
                 .h((snap.circles.len() as f32 * 32.).min(96.))
                 .children(|ui| {
-                    for c in &snap.circles {
+                    for c in snap.circles.iter().filter(|c| c.party.is_none()) {
                         ui.key(&c.circle_id, |ui| {
                             let mut checked = self.circles.contains(&c.circle_id);
                             let (changed, row) = ui
@@ -412,7 +587,11 @@ impl InboundReview {
         let circle_ids = snap
             .circles
             .iter()
-            .filter(|c| relation != PeerRelation::Personal && self.circles.contains(&c.circle_id))
+            .filter(|c| {
+                c.party.is_none()
+                    && relation != PeerRelation::Personal
+                    && self.circles.contains(&c.circle_id)
+            })
             .map(|c| c.circle_id.clone())
             .collect();
         Some(UiCommand::ApprovePendingInbound {
@@ -519,7 +698,12 @@ impl UnbezelApp {
                                 .text_size(17)
                                 .selectable();
                         });
-                    review.render_grants(ui, &self.snap, request.platform);
+                    if request.personal_pair {
+                        review.relation = Some(PeerRelation::Personal);
+                        personal_notice(ui);
+                    } else {
+                        review.render_grants(ui, &self.snap, request.platform);
+                    }
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         if ui.button("拒绝").ghost().clicked() {
                             self.send(UiCommand::RejectPendingInbound {
@@ -532,7 +716,11 @@ impl UnbezelApp {
                             close = true;
                         }
                         if ui
-                            .button("允许并记住")
+                            .button(if request.personal_pair {
+                                "加入我的设备"
+                            } else {
+                                "允许并记住"
+                            })
                             .primary()
                             .disabled(review.relation.is_none())
                             .clicked()

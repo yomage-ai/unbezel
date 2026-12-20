@@ -75,6 +75,7 @@ pub struct DaemonControlState {
     pub services: RwLock<Option<PlatformServices>>,
     pub active_peer: RwLock<Option<LiveControlClient>>,
     pub active_hub: RwLock<Option<DeskHubClient>>,
+    pub personal: RwLock<Option<crate::personal::PersonalSpace>>,
     pub app_ipc: RwLock<Option<mpsc::UnboundedSender<AppIpcRequest>>>,
 }
 
@@ -95,6 +96,7 @@ impl DaemonControlState {
             services: RwLock::new(services),
             active_peer: RwLock::new(None),
             active_hub: RwLock::new(None),
+            personal: RwLock::new(None),
             app_ipc: RwLock::new(None),
         }
     }
@@ -564,6 +566,24 @@ async fn dispatch_ipc(
 ) -> Result<Value, String> {
     match cmd {
         IpcCommand::Peers => {
+            let updates = if let Some(app) = state.app_ipc.read().await.clone() {
+                let (reply, rx) = oneshot::channel();
+                let _ = app.send(AppIpcRequest {
+                    command: IpcCommand::Peers,
+                    reply,
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            let space = state.personal.read().await.clone();
+            let personal_devices = space
+                .as_ref()
+                .map_or_default(crate::personal::PersonalSpace::devices);
             let local_dev = state.local_device.read().await.clone();
             let local_fp = state.local_fingerprint.read().await.clone();
             let ssh_hosts = list_ssh_hosts();
@@ -571,6 +591,7 @@ async fn dispatch_ipc(
                 let peers = hub.list_peers().await.unwrap_or_default();
                 let first_dev = peers.first().map(|p| p.device.clone());
                 return Ok(json!({
+                    "personal_devices": personal_devices, "updates": updates,
                     "local": local_dev,
                     "local_fingerprint": local_fp,
                     "peer": first_dev,
@@ -582,6 +603,7 @@ async fn dispatch_ipc(
             }
             let peer_opt = state.active_peer.read().await.clone();
             Ok(json!({
+                "personal_devices": personal_devices, "updates": updates,
                 "local": local_dev,
                 "local_fingerprint": local_fp,
                 "peer": peer_opt.as_ref().map(LiveControlClient::remote_device),

@@ -12,7 +12,7 @@ use unbezel_platform::{MockPlatform, PlatformEvent, mock::InjectedAction};
 use unbezel_proto::{
     CircleInviteOffer, CircleInviteReply, CirclePreset, DeviceCapabilities, DeviceId, DeviceInfo,
     DeviceMode, DeviceRole, DisplaySpec, Edge, KeyCode, KeyState, PeerAccessPolicy, PeerRelation,
-    Platform, SharedTableKind,
+    Platform, SharedTableKind, TableContent, TableLayout,
 };
 use unbezel_runtime::{
     DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig, HubNotification, split_platform_bundle,
@@ -712,7 +712,6 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
         "family-pc must receive both table items"
     );
 
-    use unbezel_proto::{TableContent, TableLayout};
     let placement = folder_item.metadata(TableContent::Layout(TableLayout {
         position: Some([0.25, 0.75]),
         slot: 3,
@@ -1094,10 +1093,85 @@ async fn mobile_event(
     .unwrap_or_else(|_| panic!("timeout waiting for {event}"))
 }
 
+fn grant_common_table(hub: &DeskHubHandle, other: &DeskHubHandle) -> PeerAccessPolicy {
+    let mut pol = PeerAccessPolicy::for_relation(PeerRelation::CircleMember);
+    pol.circle_ids = vec!["shared".into()];
+    for id in ["ios", "android", "other"] {
+        hub.client()
+            .set_peer_policy(DeviceId::new(id), pol.clone())
+            .unwrap();
+    }
+    other
+        .client()
+        .set_peer_policy(DeviceId::new("gateway"), pol.clone())
+        .unwrap();
+    pol
+}
+
+async fn attach_table_clients(
+    hub: &DeskHubHandle,
+    other: &DeskHubHandle,
+    [mac_node, other_node, ios_node, android_node]: [&QuicNode; 4],
+    [(ios, iphone), (android, droid)]: [(DeviceInfo, unbezel_platform::PlatformBundle); 2],
+    root: &std::path::Path,
+) -> (
+    unbezel_runtime::LivePeerHandle,
+    unbezel_runtime::LivePeerHandle,
+) {
+    use unbezel_runtime::{LivePeerRuntime, RuntimeConfig};
+    let (to_other, to_mac) = connect_pair(mac_node, other_node).await;
+    let (to_ios, from_ios) = connect_pair(mac_node, ios_node).await;
+    let (to_android, from_android) = connect_pair(mac_node, android_node).await;
+    for (server, session) in [
+        (hub, to_other),
+        (other, to_mac),
+        (hub, to_ios),
+        (hub, to_android),
+    ] {
+        server
+            .send(HubCommand::AddPeer {
+                session,
+                preferred_edge: None,
+                origin_mm: None,
+            })
+            .unwrap();
+    }
+    let ios = LivePeerRuntime::spawn(
+        ios,
+        from_ios,
+        iphone,
+        RuntimeConfig::new(Edge::Left, root.join("ios")),
+    )
+    .unwrap();
+    let android = LivePeerRuntime::spawn(
+        android,
+        from_android,
+        droid,
+        RuntimeConfig::new(Edge::Left, root.join("android")),
+    )
+    .unwrap();
+    (ios, android)
+}
+
+async fn assert_private_table_hidden(
+    hub: &DeskHubHandle,
+    phones: [&mut unbezel_runtime::LivePeerHandle; 2],
+) {
+    use serde_json::json;
+    hub.client()
+        .publish_table_text("private".into(), "secret".into(), None, None)
+        .await
+        .unwrap();
+    for phone in phones {
+        let cat = mobile_event(phone, "catalog", |x| x["gateway"] == true).await;
+        assert_eq!(cat["circles"], json!([["shared", "家人"]]));
+    }
+}
+
 #[tokio::test]
 async fn phone_gateway_download_post_relay_and_revoke() {
     use serde_json::json;
-    use unbezel_runtime::{LivePeerRuntime, RuntimeCommand, RuntimeConfig};
+    use unbezel_runtime::RuntimeCommand;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let computer = make_dev("gateway", Platform::MacOs);
@@ -1121,51 +1195,16 @@ async fn phone_gateway_download_post_relay_and_revoke() {
     let mut cfg = HubConfig::new(Edge::Left, root.join("other"));
     cfg.circle_ids = vec!["shared".into()];
     let other = DeskHubRuntime::spawn(source, svcs, rx, cfg).unwrap();
-    let mut pol = PeerAccessPolicy::for_relation(PeerRelation::CircleMember);
-    pol.circle_ids = vec!["shared".into()];
-    for id in ["ios", "android", "other"] {
-        hub.client()
-            .set_peer_policy(DeviceId::new(id), pol.clone())
-            .unwrap();
-    }
-    other
-        .client()
-        .set_peer_policy(DeviceId::new("gateway"), pol.clone())
-        .unwrap();
-    let (a, b) = connect_pair(&mac_node, &other_node).await;
-    let (c, d) = connect_pair(&mac_node, &ios_node).await;
-    let (e, f) = connect_pair(&mac_node, &android_node).await;
-    for (h, session) in [(&hub, a), (&other, b), (&hub, c), (&hub, e)] {
-        h.client()
-            .send(HubCommand::AddPeer {
-                session,
-                preferred_edge: None,
-                origin_mm: None,
-            })
-            .unwrap();
-    }
-    let mut ios = LivePeerRuntime::spawn(
-        ios,
-        d,
-        iphone,
-        RuntimeConfig::new(Edge::Left, root.join("ios")),
+    let mut pol = grant_common_table(&hub, &other);
+    let (mut ios, mut android) = attach_table_clients(
+        &hub,
+        &other,
+        [&mac_node, &other_node, &ios_node, &android_node],
+        [(ios, iphone), (android, droid)],
+        root,
     )
-    .unwrap();
-    let mut android = LivePeerRuntime::spawn(
-        android,
-        f,
-        droid,
-        RuntimeConfig::new(Edge::Left, root.join("android")),
-    )
-    .unwrap();
-    hub.client()
-        .publish_table_text("private".into(), "secret".into(), None, None)
-        .await
-        .unwrap();
-    for phone in [&mut ios, &mut android] {
-        let cat = mobile_event(phone, "catalog", |x| x["gateway"] == true).await;
-        assert_eq!(cat["circles"], json!([["shared", "家人"]]));
-    }
+    .await;
+    assert_private_table_hidden(&hub, [&mut ios, &mut android]).await;
     let file = root.join("photo.txt");
     std::fs::write(&file, b"hello third party").unwrap();
     let shared = other
@@ -1262,10 +1301,14 @@ async fn mobile_reconnect_follows_verified_computer_to_new_port() {
             phone.clone(), phone_key.clone(), node.local_addr().unwrap(), "mac", &expected,
         );
         let (result, _) = tokio::join!(result, timeout(Duration::from_secs(1), node.accept()));
-        if !should_connect {
-            assert!(matches!(result, Err(DialError::IdentityChanged)), "{:?}", result.err());
-        } else {
+        if should_connect {
             assert_eq!(result.unwrap().1.remote_fingerprint().full_hex(), pin);
+        } else {
+            assert!(
+                matches!(result, Err(DialError::IdentityChanged)),
+                "{:?}",
+                result.err()
+            );
         }
     }
 }

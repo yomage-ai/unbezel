@@ -854,7 +854,7 @@ fn stable_grid(
     let mut bottom = 0.0_f32;
     let mut grid = Vec::with_capacity(items.len());
     for (item, &(w, h)) in items.iter().zip(sizes) {
-        let slot = item.slot.unwrap_or_default().min(255);
+        let slot = item.slot.unwrap_or_default().min(4095);
         let col = (slot % 3) as f32;
         let row = (slot / 3) as f32;
         let h = if w > cell_width && (w, h) != (FILE_CARD_W, FILE_CARD_H) {
@@ -1744,7 +1744,8 @@ fn render_coffee_table_canvas_inner(
                     let hint = if !unbezel_platform::SUPPORTS_FILE_DRAG {
                         "点击卡片下载文件"
                     } else if !drag_item.local_paths.is_empty()
-                        || (!drag_item.is_local && drag_item.source_online)
+                        || (drag_item.source_online
+                            && (!drag_item.is_local || drag_item.circle_id.starts_with("tea:")))
                     {
                         "拖到桌面或文件夹，松开即可保存"
                     } else {
@@ -1855,6 +1856,7 @@ fn render_coffee_table_canvas_inner(
             }
             if item.is_local && ui.menu_item("从茶几撤回").danger().clicked() {
                 commands.push(UiCommand::RemoveTableItem {
+                    from: item.source.clone(),
                     circle_id: item.circle_id.clone(),
                     payload_id: item.id,
                 });
@@ -1894,6 +1896,7 @@ fn render_coffee_table_canvas_inner(
             if item.is_local && point_in_rect(lx, ly, remove_dot_rect(*rect)) {
                 board.optimistic_positions.remove(key);
                 commands.push(UiCommand::RemoveTableItem {
+                    from: item.source.clone(),
                     circle_id: item.circle_id.clone(),
                     payload_id: item.id,
                 });

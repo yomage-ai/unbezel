@@ -74,6 +74,7 @@ pub(crate) struct PlatformArtifact {
 /// Resolved release check result for the current platform.
 #[derive(Debug, Clone)]
 pub(crate) struct AvailableRelease {
+    pub(crate) channel: String,
     pub(crate) version: String,
     pub(crate) notes: String,
     pub(crate) platform_key: String,
@@ -84,6 +85,7 @@ pub(crate) struct AvailableRelease {
 #[derive(Debug, Clone)]
 pub(crate) enum CheckOutcome {
     UpToDate {
+        channel: String,
         latest_version: String,
     },
     Available(AvailableRelease),
@@ -314,7 +316,7 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
 /// Fetches the release manifest and checks whether a newer version exists for this platform.
 pub(crate) async fn check_update(
     manifest_url: &str,
-    target_version_hint: Option<&str>,
+    expected: Option<(&str, &str)>,
 ) -> Result<CheckOutcome, String> {
     if !is_allowed_manifest_url(manifest_url) {
         return Err(format!("不允许的更新清单地址: {manifest_url}"));
@@ -343,17 +345,22 @@ pub(crate) async fn check_update(
     let latest_clean = parse_semver(&manifest.version)?.to_string();
     let current_clean = parse_semver(APP_VERSION)?.to_string();
 
-    if let Some(hint) = target_version_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        let hint_clean = parse_semver(hint)?.to_string();
-        if !is_newer_version(&current_clean, &latest_clean) && latest_clean != hint_clean {
-            return Ok(CheckOutcome::UpToDate {
-                latest_version: latest_clean,
-            });
-        }
+    let channel = manifest.channel.unwrap_or_else(|| "stable".into());
+    if channel.is_empty()
+        || channel.len() > 48
+        || !channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+    {
+        return Err("更新渠道无效".into());
+    }
+    if expected.is_some_and(|(version, source)| version != latest_clean || source != channel) {
+        return Err("版本或渠道已变化，请重新确认更新".into());
     }
 
     if !is_newer_version(&current_clean, &latest_clean) {
         return Ok(CheckOutcome::UpToDate {
+            channel,
             latest_version: latest_clean,
         });
     }
@@ -366,13 +373,17 @@ pub(crate) async fn check_update(
     };
 
     if !is_valid_sha256_hex(&artifact.sha256) {
-        return Err(format!("更新清单中的 SHA-256 格式无效: {}", artifact.sha256));
+        return Err(format!(
+            "更新清单中的 SHA-256 格式无效: {}",
+            artifact.sha256
+        ));
     }
     if !is_allowed_manifest_url(&artifact.url) {
         return Err(format!("更新清单中的下载地址不安全: {}", artifact.url));
     }
 
     Ok(CheckOutcome::Available(AvailableRelease {
+        channel,
         version: latest_clean,
         notes: manifest.notes,
         platform_key,
@@ -1587,7 +1598,7 @@ mod tests {
         .expect("serialize manifest");
 
         let server_task = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -1608,7 +1619,13 @@ mod tests {
             }
         });
 
-        let outcome = check_update(&manifest_url, None)
+        for expected in [("98.0.0", "stable"), ("99.0.0", "beta")] {
+            let error = check_update(&manifest_url, Some(expected))
+                .await
+                .unwrap_err();
+            assert!(error.contains("重新确认"));
+        }
+        let outcome = check_update(&manifest_url, Some(("99.0.0", "stable")))
             .await
             .expect("check update");
         let CheckOutcome::Available(release) = outcome else {
