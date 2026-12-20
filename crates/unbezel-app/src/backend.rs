@@ -2410,37 +2410,32 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                                 return (refresh_windows_elevated_input_status(), Err(e.to_string()));
                             }
                             if upgrading_existing {
-                                // Poll until the elevated UAC setup finishes replacing the protected
-                                // helper copy and the new version connects cleanly.
-                                let deadline = std::time::Instant::now() + Duration::from_secs(15);
-                                let mut last_err = "提权输入助手更新未完成（已取消管理员授权或等待超时）".to_owned();
-                                while std::time::Instant::now() < deadline {
-                                    std::thread::sleep(Duration::from_millis(500));
+                                let mut last_err = "提权输入助手更新后重连失败".to_owned();
+                                for attempt in 0..5 {
                                     match connect_windows_elevated_input() {
                                         Ok(()) => {
                                             return (refresh_windows_elevated_input_status(), Ok(()));
                                         }
                                         Err(e) => {
                                             last_err = e.to_string();
+                                            if attempt < 4 {
+                                                std::thread::sleep(Duration::from_millis(300));
+                                            }
                                         }
                                     }
                                 }
                                 return (refresh_windows_elevated_input_status(), Err(last_err));
                             }
-                            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-                            let mut installed = false;
-                            while std::time::Instant::now() < deadline {
-                                if refresh_windows_elevated_input_status().task_installed {
-                                    installed = true;
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(300));
+                            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                            let mut installed = refresh_windows_elevated_input_status().task_installed;
+                            while !installed && std::time::Instant::now() < deadline {
+                                std::thread::sleep(Duration::from_millis(200));
+                                installed = refresh_windows_elevated_input_status().task_installed;
                             }
                             if !installed {
                                 return (
                                     refresh_windows_elevated_input_status(),
-                                    Err("未完成管理员授权（已取消、超时，或当前账户非 Windows 管理员）"
-                                        .to_owned()),
+                                    Err("管理员配置已退出但无法查询到计划任务（请检查 Windows 任务计划程序服务或权限）".to_owned()),
                                 );
                             }
                         }
@@ -2455,14 +2450,11 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                         if let Err(e) = remove_windows_elevated_input() {
                             return (refresh_windows_elevated_input_status(), Err(e.to_string()));
                         }
-                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                        let mut removed = false;
-                        while std::time::Instant::now() < deadline {
-                            if !refresh_windows_elevated_input_status().task_installed {
-                                removed = true;
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(300));
+                        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                        let mut removed = !refresh_windows_elevated_input_status().task_installed;
+                        while !removed && std::time::Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(200));
+                            removed = !refresh_windows_elevated_input_status().task_installed;
                         }
                         let final_st = refresh_windows_elevated_input_status();
                         if removed {
@@ -2470,8 +2462,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                         } else {
                             (
                                 final_st,
-                                Err("未完成管理员移除确认（已取消或等待超时），计划任务仍保留"
-                                    .to_owned()),
+                                Err("计划任务删除命令已返回但任务仍存在".to_owned()),
                             )
                         }
                     }

@@ -158,9 +158,12 @@ pub fn pipe_name_for_sid(user_sid: &str) -> String {
     format!(r"\\.\pipe\unbezel-elevated-input-{hash:016x}")
 }
 
-/// Builds the SDDL string allowing ONLY `user_sid` read/write access to the Named Pipe.
+/// Builds the SDDL string allowing ONLY `user_sid` read/write access to the Named Pipe while
+/// lowering its Mandatory Integrity Label to Medium (`ME`, No-Write-Up) so the non-elevated
+/// `unbezel-app.exe` (same SID, Medium IL) can open the High-IL server pipe without MIC
+/// `ERROR_ACCESS_DENIED`, while Low-IL / `AppContainer` sandboxes remain blocked from writing.
 pub fn pipe_sddl_for_sid(user_sid: &str) -> String {
-    format!("D:(A;;GRGW;;;{user_sid})")
+    format!("D:(A;;GRGW;;;{user_sid})S:(ML;;NW;;;ME)")
 }
 
 /// Builds the Task Scheduler SDDL granting Administrators/SYSTEM full control and ONLY
@@ -365,15 +368,54 @@ pub fn build_scheduled_task_xml(user_sid: &str, exe_path: &str) -> String {
     )
 }
 
+/// Standard RFC 4648 Base64 encoder (used for PowerShell `-EncodedCommand` and in-memory XML
+/// transport without adding crate dependencies or touching Win32 console handles).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Encodes a PowerShell script string as UTF-16LE Base64 for `powershell.exe -EncodedCommand`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&bytes)
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::{
         ffi::OsString,
         fs::OpenOptions,
         io::{self, Read, Write},
-        os::windows::{ffi::OsStringExt, io::AsRawHandle, process::CommandExt},
+        os::windows::{
+            ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt,
+        },
         path::{Path, PathBuf},
-        process::{Command, Stdio},
+        process::Command,
         ptr,
         sync::{
             Arc, Condvar, Mutex,
@@ -385,20 +427,22 @@ mod imp {
     use serde::{Deserialize, Serialize};
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
-            GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+            CloseHandle, ERROR_CANCELLED, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+            ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LUID,
+            LocalFree, WAIT_OBJECT_0,
         },
         Security::{
-            ACL, Authorization::{
+            ACL, AdjustTokenPrivileges, Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
                 SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
             },
             Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
             DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
             GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, GetTokenInformation,
-            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-            PSID, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
-            TokenUser,
+            LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED,
+            SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
+            TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -417,7 +461,7 @@ mod imp {
             },
             SystemInformation::GetSystemDirectoryW,
             Threading::{
-                CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+                CreateEventW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
                 QueryFullProcessImageNameW, ResetEvent, WaitForSingleObject,
             },
@@ -431,7 +475,7 @@ mod imp {
                 MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
                 MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
             },
-            Shell::ShellExecuteW,
+            Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
             WindowsAndMessaging::{SW_HIDE, XBUTTON1, XBUTTON2},
         },
     };
@@ -439,8 +483,9 @@ mod imp {
     use super::{
         ClientQueueState, ElevatedCommand, HANDSHAKE_ACK_OK, HANDSHAKE_MAGIC, HANDSHAKE_NONCE_LEN,
         HANDSHAKE_VERSION, PING_ACK_BYTE, PROTECTED_HELPER_DIR_SDDL, build_scheduled_task_xml,
-        encode_command, is_valid_windows_sid, pipe_name_for_sid, pipe_sddl_for_sid, read_command,
-        release_held_with_retries, task_name_for_sid, task_sddl_for_sid,
+        encode_base64, encode_command, encode_powershell_utf16le_base64, is_valid_windows_sid,
+        pipe_name_for_sid, pipe_sddl_for_sid, read_command, release_held_with_retries,
+        task_name_for_sid, task_sddl_for_sid,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -520,6 +565,81 @@ mod imp {
         let hash = super::fnv1a_64(user_sid.as_bytes());
         base.join("Unbezel")
             .join(format!("elevated-session-{hash:016x}.json"))
+    }
+
+    /// Diagnostic-only error file written by `--setup-elevated-helper` / `--remove-elevated-helper`
+    /// when a step fails so the parent GUI surfaces the exact OS/COM error into `unbezel.log`.
+    /// Never used for trust or authorization decisions.
+    fn op_error_file_path() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        base.join("Unbezel").join("elevated-op-error.txt")
+    }
+
+    /// Diagnostic-only error file written by `--elevated-input-helper` on startup/auth failure.
+    fn helper_error_file_path() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        base.join("Unbezel").join("elevated-helper-error.txt")
+    }
+
+    fn write_diag_error_file(path: &Path, msg: &str) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let compact = msg.trim().replace(['\r', '\n'], " ");
+        let bounded: String = compact.chars().take(600).collect();
+        let _ = std::fs::write(path, bounded.as_bytes());
+    }
+
+    fn read_and_clear_diag_error_file(path: &Path) -> Option<String> {
+        let raw = std::fs::read_to_string(path).ok();
+        let _ = std::fs::remove_file(path);
+        raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+
+    fn enable_token_privilege(name: &str) -> bool {
+        let wide = to_wide_nul(name);
+        // SAFETY: Standard Win32 privilege enable on the current process token (`SeRestorePrivilege`
+        // / `SeTakeOwnershipPrivilege`) so `SetSecurityInfo` can assign `BUILTIN\Administrators`
+        // as owner/group without `ERROR_INVALID_OWNER (1307)`.
+        unsafe {
+            let mut token: HANDLE = ptr::null_mut();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &raw mut token,
+            ) == 0
+            {
+                return false;
+            }
+            let mut luid = LUID {
+                LowPart: 0,
+                HighPart: 0,
+            };
+            if LookupPrivilegeValueW(ptr::null(), wide.as_ptr(), &raw mut luid) == 0 {
+                CloseHandle(token);
+                return false;
+            }
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            let ok = AdjustTokenPrivileges(
+                token,
+                0,
+                &raw const tp,
+                size_of::<TOKEN_PRIVILEGES>() as u32,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            let err = io::Error::last_os_error().raw_os_error();
+            CloseHandle(token);
+            ok != 0 && err == Some(0)
+        }
     }
 
     fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -713,7 +833,51 @@ mod imp {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("create {} failed: {e}", dir.display())),
         }
-        let handle = open_no_reparse_handle(dir, READ_CONTROL | WRITE_DAC | WRITE_OWNER, true)?;
+        let handle = if let Ok(h) =
+            open_no_reparse_handle(dir, READ_CONTROL | WRITE_DAC | WRITE_OWNER, true)
+        {
+            h
+        } else {
+            // If an existing directory had a restrictive non-admin DACL, take ownership first
+            // (with `SeTakeOwnershipPrivilege`/`SeRestorePrivilege`), then reopen for full ACL lock.
+            if let Ok(own_h) = open_no_reparse_handle(dir, WRITE_OWNER, true) {
+                let sddl_w = to_wide_nul(PROTECTED_HELPER_DIR_SDDL);
+                // SAFETY: Parses constant SDDL owner SID and assigns `BUILTIN\Administrators`.
+                unsafe {
+                    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+                    if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl_w.as_ptr(),
+                        SDDL_REVISION_1,
+                        &raw mut sd,
+                        ptr::null_mut(),
+                    ) != 0
+                        && !sd.is_null()
+                    {
+                        let mut owner: PSID = ptr::null_mut();
+                        let mut owner_defaulted = 0i32;
+                        if GetSecurityDescriptorOwner(
+                            sd,
+                            &raw mut owner,
+                            &raw mut owner_defaulted,
+                        ) != 0
+                            && !owner.is_null()
+                        {
+                            let _ = SetSecurityInfo(
+                                own_h.0,
+                                SE_FILE_OBJECT,
+                                OWNER_SECURITY_INFORMATION,
+                                owner,
+                                ptr::null_mut(),
+                                ptr::null_mut(),
+                                ptr::null_mut(),
+                            );
+                        }
+                        LocalFree(sd);
+                    }
+                }
+            }
+            open_no_reparse_handle(dir, READ_CONTROL | WRITE_DAC | WRITE_OWNER, true)?
+        };
         apply_protected_security_to_handle(handle.0)
     }
 
@@ -760,6 +924,8 @@ mod imp {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&staged)
             .map_err(|e| format!("create exclusive staging file failed: {e}"))?;
         if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
@@ -800,6 +966,8 @@ mod imp {
         let mut dst_file = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&staged)
             .map_err(|e| format!("create exclusive helper staging file failed: {e}"))?;
         if let Err(e) = io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all()) {
@@ -950,44 +1118,77 @@ mod imp {
             .is_ok_and(|o| o.status.success())
     }
 
-    /// Triggers a single UAC prompt to install the protected helper copy and register the per-SID task.
+    /// Triggers a single UAC prompt to install the protected helper copy and register the per-SID task,
+    /// waiting for the elevated setup child process to finish and returning any exact failure reason.
     pub fn trigger_setup_scheduled_task_uac() -> Result<(), String> {
         let sid = current_user_sid()?;
         let exe = std::env::current_exe()
             .map_err(|e| format!("resolve current executable failed: {e}"))?;
         let args = format!("--setup-elevated-helper --user-sid {sid}");
-        shell_execute_runas(&exe, &args)
+        shell_execute_runas_and_wait(&exe, &args)
     }
 
-    /// Triggers a single UAC prompt to remove the current user's per-SID scheduled task.
+    /// Triggers a single UAC prompt to remove the current user's per-SID scheduled task, waiting
+    /// for the elevated child process to complete.
     pub fn trigger_remove_scheduled_task_uac() -> Result<(), String> {
         let sid = current_user_sid()?;
         let exe = std::env::current_exe()
             .map_err(|e| format!("resolve current executable failed: {e}"))?;
         let args = format!("--remove-elevated-helper --user-sid {sid}");
-        shell_execute_runas(&exe, &args)
+        shell_execute_runas_and_wait(&exe, &args)
     }
 
-    fn shell_execute_runas(exe: &Path, args: &str) -> Result<(), String> {
+    fn shell_execute_runas_and_wait(exe: &Path, args: &str) -> Result<(), String> {
+        let err_path = op_error_file_path();
+        let _ = std::fs::remove_file(&err_path);
+
         let verb = to_wide_nul("runas");
         let file = to_wide_nul(&exe.to_string_lossy());
         let params = to_wide_nul(args);
-        // SAFETY: Standard Win32 `ShellExecuteW` with valid NUL-terminated UTF-16 strings.
-        let res = unsafe {
-            ShellExecuteW(
-                ptr::null_mut(),
-                verb.as_ptr(),
-                file.as_ptr(),
-                params.as_ptr(),
-                ptr::null(),
-                SW_HIDE,
-            )
-        };
-        if (res as isize) <= 32 {
-            return Err(format!(
-                "UAC 提权请求被取消或失败（ShellExecuteW 返回 {}）",
-                res as isize
-            ));
+        // SAFETY: Standard Win32 `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS` so we can detect
+        // UAC cancellation immediately and wait for the exact exit code of the elevated process.
+        unsafe {
+            let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+            sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = verb.as_ptr();
+            sei.lpFile = file.as_ptr();
+            sei.lpParameters = params.as_ptr();
+            sei.nShow = SW_HIDE;
+            if ShellExecuteExW(&raw mut sei) == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_CANCELLED.cast_signed()) {
+                    return Err("已取消 UAC 管理员授权".to_owned());
+                }
+                return Err(format!("启动 UAC 管理员授权失败：{err}"));
+            }
+            if sei.hProcess.is_null() {
+                return Err("启动 UAC 管理员进程后未返回进程句柄".to_owned());
+            }
+            let wait = WaitForSingleObject(sei.hProcess, 30_000);
+            if wait != WAIT_OBJECT_0 {
+                CloseHandle(sei.hProcess);
+                return Err("等待管理员配置进程完成超时（30 秒）".to_owned());
+            }
+            let mut exit_code = 1u32;
+            let got_code = GetExitCodeProcess(sei.hProcess, &raw mut exit_code) != 0;
+            CloseHandle(sei.hProcess);
+            if !got_code {
+                return Err("读取管理员配置进程退出码失败".to_owned());
+            }
+            if exit_code != 0 {
+                let detail = read_and_clear_diag_error_file(&err_path);
+                let msg = match (exit_code, detail) {
+                    (20, Some(d)) => d,
+                    (20, None) => {
+                        "当前 Windows 登录账户不是管理员（使用了其他管理员账户提权），无法为当前会话创建免 UAC 计划任务".to_owned()
+                    }
+                    (_, Some(d)) => format!("管理员配置失败（exit={exit_code}）：{d}"),
+                    (_, None) => format!("管理员配置失败（exit={exit_code}）"),
+                };
+                return Err(msg);
+            }
+            let _ = std::fs::remove_file(&err_path);
         }
         Ok(())
     }
@@ -1003,41 +1204,67 @@ mod imp {
     /// Runs inside the elevated `--setup-elevated-helper` invocation:
     /// 1. Verifies elevation and confirms the elevated account SID matches the requesting user SID
     ///    (rejecting Standard User Over-the-Shoulder UAC cleanly).
-    /// 2. Copies the binary into `%ProgramData%\Unbezel\elevated\unbezel-helper.exe` with strict
-    ///    Admin+SYSTEM-only DACL (`D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)`).
-    /// 3. Pipes Task Scheduler 2.0 XML strictly in memory over stdin to canonical System32
-    ///    `powershell.exe` to register the per-SID task with `GRGX` SDDL (zero temp XML files).
+    /// 2. Enables `SeRestorePrivilege` and `SeTakeOwnershipPrivilege` so `SetSecurityInfo` can
+    ///    assign `BUILTIN\Administrators` ownership reliably without `ERROR_INVALID_OWNER`.
+    /// 3. Copies the binary into `%ProgramData%\Unbezel\elevated\unbezel-helper.exe` with strict
+    ///    Admin+SYSTEM-only DACL (`O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)`).
+    /// 4. Registers the per-SID task via Task Scheduler 2.0 COM (`Schedule.Service`) using
+    ///    `powershell.exe -EncodedCommand` (zero console APIs, zero temp XML files).
     pub fn run_setup_elevated_helper_cli() -> i32 {
+        let err_path = op_error_file_path();
+        let _ = std::fs::remove_file(&err_path);
+
         if !is_process_elevated() {
+            write_diag_error_file(&err_path, "setup process is not elevated");
             return 2;
         }
-        let Ok(sid) = current_user_sid() else {
-            return 3;
+        let sid = match current_user_sid() {
+            Ok(s) => s,
+            Err(e) => {
+                write_diag_error_file(&err_path, &format!("current_user_sid: {e}"));
+                return 3;
+            }
         };
         if let Some(req_sid) = parse_requested_user_sid()
             && req_sid != sid
         {
             // Standard user elevated via another Administrator's credentials: a task for that admin
             // SID cannot grant High IL to the non-admin user's session.
+            write_diag_error_file(
+                &err_path,
+                "当前 Windows 登录账户不是管理员（使用了其他管理员账户提权），计划任务无法为非管理员会话提供高权限助手",
+            );
             return 20;
         }
-        let Ok(exe) = std::env::current_exe() else {
-            return 4;
+        let _ = enable_token_privilege("SeTakeOwnershipPrivilege");
+        let _ = enable_token_privilege("SeRestorePrivilege");
+
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                write_diag_error_file(&err_path, &format!("current_exe: {e}"));
+                return 4;
+            }
         };
-        let Ok(protected_exe) = install_protected_helper_copy(&exe) else {
-            return 5;
+        let protected_exe = match install_protected_helper_copy(&exe) {
+            Ok(p) => p,
+            Err(e) => {
+                write_diag_error_file(&err_path, &format!("install_protected_helper_copy: {e}"));
+                return 5;
+            }
         };
         let exe_str = protected_exe.to_string_lossy();
         let task_name = task_name_for_sid(&sid);
         let xml = build_scheduled_task_xml(&sid, &exe_str);
+        let xml_b64 = encode_base64(xml.as_bytes());
         let sddl = task_sddl_for_sid(&sid);
 
-        // Register via Task Scheduler 2.0 COM (`Schedule.Service`) reading XML strictly from stdin
-        // (zero mutable temporary files on disk, canonical System32 PowerShell path).
+        // Register via Task Scheduler 2.0 COM (`Schedule.Service`) using `-EncodedCommand` so we
+        // never touch Win32 console handles (`[Console]::InputEncoding` throws `The handle is
+        // invalid` under `CREATE_NO_WINDOW`) and never create mutable temp XML files on disk.
         let ps_script = format!(
             "$ErrorActionPreference = 'Stop'; \
-             [Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
-             $xml = [Console]::In.ReadToEnd(); \
+             $xml = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{xml_b64}')); \
              $svc = New-Object -ComObject Schedule.Service; \
              $svc.Connect(); \
              $root = $svc.GetFolder('\\'); \
@@ -1045,51 +1272,66 @@ mod imp {
             task_name.replace('\'', "''"),
             sddl.replace('\'', "''"),
         );
+        let encoded_ps = encode_powershell_utf16le_base64(&ps_script);
 
-        let Ok(mut child) = Command::new(powershell_exe_path())
+        let output = match Command::new(powershell_exe_path())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
                 "Hidden",
-                "-Command",
-                &ps_script,
+                "-EncodedCommand",
+                &encoded_ps,
             ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-        else {
-            return 6;
-        };
-        if let Some(mut stdin) = child.stdin.take()
-            && stdin.write_all(xml.as_bytes()).is_err()
+            .output()
         {
-            let _ = child.kill();
-            return 7;
-        }
-        match child.wait() {
-            Ok(s) if s.success() => 0,
-            _ => 8,
+            Ok(o) => o,
+            Err(e) => {
+                write_diag_error_file(&err_path, &format!("spawn powershell.exe failed: {e}"));
+                return 6;
+            }
+        };
+        if output.status.success() {
+            0
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_owned()
+            } else if !stdout.trim().is_empty() {
+                stdout.trim().to_owned()
+            } else {
+                format!("powershell exited with status {}", output.status)
+            };
+            write_diag_error_file(&err_path, &format!("RegisterTask failed: {detail}"));
+            8
         }
     }
 
     /// Runs inside the elevated `--remove-elevated-helper` invocation to delete the per-SID task
     /// (and clean up the protected helper copy when no other Unbezel elevated tasks remain).
     pub fn run_remove_elevated_helper_cli() -> i32 {
+        let err_path = op_error_file_path();
+        let _ = std::fs::remove_file(&err_path);
+
         if !is_process_elevated() {
+            write_diag_error_file(&err_path, "remove process is not elevated");
             return 2;
         }
-        let Ok(sid) = current_user_sid() else {
-            return 3;
+        let sid = match current_user_sid() {
+            Ok(s) => s,
+            Err(e) => {
+                write_diag_error_file(&err_path, &format!("current_user_sid: {e}"));
+                return 3;
+            }
         };
         let target_sid = parse_requested_user_sid().unwrap_or(sid);
         let task_name = task_name_for_sid(&target_sid);
-        let status = Command::new(schtasks_exe_path())
+        let del_out = Command::new(schtasks_exe_path())
             .args(["/Delete", "/F", "/TN", &task_name])
             .creation_flags(CREATE_NO_WINDOW)
-            .status();
+            .output();
 
         // Also clean up any legacy global task name from earlier builds if present.
         let _ = Command::new(schtasks_exe_path())
@@ -1110,9 +1352,23 @@ mod imp {
             let _ = std::fs::remove_file(protected_install_record_path());
         }
 
-        match status {
-            Ok(s) if s.success() => 0,
-            _ => 1,
+        match del_out {
+            Ok(o) if o.status.success() => 0,
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                let detail = if stderr.trim().is_empty() {
+                    stdout.trim().to_owned()
+                } else {
+                    stderr.trim().to_owned()
+                };
+                write_diag_error_file(&err_path, &format!("schtasks /Delete failed: {detail}"));
+                1
+            }
+            Err(e) => {
+                write_diag_error_file(&err_path, &format!("spawn schtasks /Delete failed: {e}"));
+                1
+            }
         }
     }
 
@@ -1348,6 +1604,9 @@ mod imp {
                 ConnectElevatedError::Other(format!("write elevated session file failed: {e}"))
             })?;
 
+            let helper_err_path = helper_error_file_path();
+            let _ = std::fs::remove_file(&helper_err_path);
+
             // Trigger the per-SID task without UAC using canonical System32 schtasks.exe.
             let run_out = Command::new(schtasks_exe_path())
                 .args(["/Run", "/TN", &task_name])
@@ -1359,15 +1618,21 @@ mod imp {
             if !run_out.status.success() {
                 let _ = std::fs::remove_file(&sess_path);
                 let stderr = String::from_utf8_lossy(&run_out.stderr);
-                return Err(ConnectElevatedError::Other(format!(
-                    "触发提权输入助手计划任务失败：{}",
+                let stdout = String::from_utf8_lossy(&run_out.stdout);
+                let detail = if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
                     stderr.trim()
+                };
+                return Err(ConnectElevatedError::Other(format!(
+                    "触发提权输入助手计划任务失败：{detail}"
                 )));
             }
 
             let pipe_w = to_wide_nul(&pipe_name);
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(6);
             let mut handle: HANDLE = INVALID_HANDLE_VALUE;
+            let mut last_open_err: Option<io::Error> = None;
             while Instant::now() < deadline {
                 // SAFETY: Attempts to open our per-user overlapped Named Pipe handle.
                 let h = unsafe {
@@ -1385,6 +1650,7 @@ mod imp {
                     handle = h;
                     break;
                 }
+                last_open_err = Some(io::Error::last_os_error());
                 // SAFETY: Brief wait for pipe availability before retrying.
                 unsafe {
                     WaitNamedPipeW(pipe_w.as_ptr(), 60);
@@ -1394,9 +1660,14 @@ mod imp {
 
             if handle == INVALID_HANDLE_VALUE || handle.is_null() {
                 let _ = std::fs::remove_file(&sess_path);
-                return Err(ConnectElevatedError::Other(
-                    "等待提权输入助手启动超时".to_owned(),
-                ));
+                let helper_detail = read_and_clear_diag_error_file(&helper_err_path);
+                let open_detail =
+                    last_open_err.map_or_else(|| "unknown".to_owned(), |e| e.to_string());
+                let msg = match helper_detail {
+                    Some(hd) => format!("等待提权输入助手启动失败（helper: {hd}; open: {open_detail}）"),
+                    None => format!("等待提权输入助手启动超时（open: {open_detail}）"),
+                };
+                return Err(ConnectElevatedError::Other(msg));
             }
 
             // Mutual authentication Gate 1 (Client -> Server): verify server PID & canonical
@@ -1711,11 +1982,19 @@ mod imp {
     /// running at High IL.
     #[allow(clippy::too_many_lines)]
     pub fn run_elevated_input_helper() -> i32 {
+        let helper_err_path = helper_error_file_path();
+        let _ = std::fs::remove_file(&helper_err_path);
+
         if !is_process_elevated() {
+            write_diag_error_file(&helper_err_path, "helper process is not elevated");
             return 2;
         }
-        let Ok(sid) = current_user_sid() else {
-            return 3;
+        let sid = match current_user_sid() {
+            Ok(s) => s,
+            Err(e) => {
+                write_diag_error_file(&helper_err_path, &format!("current_user_sid: {e}"));
+                return 3;
+            }
         };
         let pipe_name = pipe_name_for_sid(&sid);
         let pipe_w = to_wide_nul(&pipe_name);
@@ -1732,6 +2011,10 @@ mod imp {
             ) == 0
                 || sd.is_null()
             {
+                write_diag_error_file(
+                    &helper_err_path,
+                    &format!("ConvertStringSecurityDescriptor failed: {}", io::Error::last_os_error()),
+                );
                 return 5;
             }
             let sa = SECURITY_ATTRIBUTES {
@@ -1749,7 +2032,15 @@ mod imp {
                 0,
                 &raw const sa,
             );
+            let pipe_err = if h == INVALID_HANDLE_VALUE || h.is_null() {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
             LocalFree(sd);
+            if let Some(err) = pipe_err {
+                write_diag_error_file(&helper_err_path, &format!("CreateNamedPipeW failed: {err}"));
+            }
             h
         };
         if raw_pipe == INVALID_HANDLE_VALUE || raw_pipe.is_null() {
@@ -1757,6 +2048,7 @@ mod imp {
         }
 
         let Ok(mut pipe) = OverlappedPipe::new(raw_pipe) else {
+            write_diag_error_file(&helper_err_path, "OverlappedPipe::new failed");
             return 6;
         };
 
@@ -1801,6 +2093,7 @@ mod imp {
         // Security gate 1: verify client PID matches the Admin-recorded canonical `unbezel-app.exe`
         // executable path stored in Admin-only `<SystemDrive>\ProgramData\Unbezel\elevated\client-install.json`.
         let Some(install_record) = read_protected_install_record() else {
+            write_diag_error_file(&helper_err_path, "missing or unreadable client-install.json");
             unsafe {
                 DisconnectNamedPipe(pipe.handle);
             }
@@ -1809,10 +2102,22 @@ mod imp {
         let mut client_pid = 0u32;
         // SAFETY: Queries client PID of the connected Named Pipe handle.
         let pid_ok = unsafe { GetNamedPipeClientProcessId(pipe.handle, &raw mut client_pid) != 0 };
-        let client_is_authorized = pid_ok
-            && query_process_image_path(client_pid)
-                .is_some_and(|p| same_executable_path(&p, Path::new(&install_record.client_exe_path)));
+        let client_path = if pid_ok {
+            query_process_image_path(client_pid)
+        } else {
+            None
+        };
+        let client_is_authorized = client_path
+            .as_ref()
+            .is_some_and(|p| same_executable_path(p, Path::new(&install_record.client_exe_path)));
         if !client_is_authorized {
+            write_diag_error_file(
+                &helper_err_path,
+                &format!(
+                    "unauthorized client pid={client_pid} path={:?} expected={}",
+                    client_path, install_record.client_exe_path
+                ),
+            );
             // SAFETY: Disconnect unauthorized client before handle drops.
             unsafe {
                 DisconnectNamedPipe(pipe.handle);
@@ -1828,6 +2133,7 @@ mod imp {
             || hs[0..4] != HANDSHAKE_MAGIC
             || hs[4] != HANDSHAKE_VERSION
         {
+            write_diag_error_file(&helper_err_path, "handshake frame read/magic/version failed");
             return 9;
         }
         let sess_path = session_file_path(&sid);
@@ -1835,9 +2141,14 @@ mod imp {
         let _ = std::fs::remove_file(&sess_path);
         let Some(sess) = sess_raw.and_then(|s| serde_json::from_str::<ElevatedSessionFile>(&s).ok())
         else {
+            write_diag_error_file(
+                &helper_err_path,
+                &format!("session file missing/invalid at {}", sess_path.display()),
+            );
             return 10;
         };
         let Some(expected_nonce) = hex_decode_32(&sess.nonce_hex) else {
+            write_diag_error_file(&helper_err_path, "invalid session nonce hex");
             return 11;
         };
         let mut provided_nonce = [0u8; 32];
@@ -1847,6 +2158,13 @@ mod imp {
             || age_ms > SESSION_NONCE_TTL_MS
             || !constant_time_eq_32(&expected_nonce, &provided_nonce)
         {
+            write_diag_error_file(
+                &helper_err_path,
+                &format!(
+                    "nonce/pid/ttl mismatch (sess_pid={} client_pid={client_pid} age_ms={age_ms})",
+                    sess.client_pid
+                ),
+            );
             return 12;
         }
 
@@ -2417,9 +2735,20 @@ mod tests {
         );
         assert_eq!(
             pipe_sddl_for_sid("S-1-5-21-1000"),
-            "D:(A;;GRGW;;;S-1-5-21-1000)"
+            "D:(A;;GRGW;;;S-1-5-21-1000)S:(ML;;NW;;;ME)"
         );
         assert!(pipe_name_for_sid("S-1-5-21-1000").starts_with(r"\\.\pipe\unbezel-elevated-input-"));
+    }
+
+    #[test]
+    fn base64_and_powershell_utf16le_encoding_match_rfc4648() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        // "AB" in UTF-16LE is [0x41, 0x00, 0x42, 0x00] -> Base64 "QQBCAA=="
+        assert_eq!(encode_powershell_utf16le_base64("AB"), "QQBCAA==");
     }
 
     #[test]
