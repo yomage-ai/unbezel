@@ -28,7 +28,7 @@ private actor OtpDedupGate {
 struct SyncSmsCodeIntent: AppIntent {
     static var title: LocalizedStringResource = "同步短信验证码"
     static var description = IntentDescription(
-        "从短信正文提取验证码，自动复制到本机并加密同步到局域网内在线的「我的设备」（如 Mac / Windows / Android）。"
+        "从短信正文提取验证码，自动复制到本机并加密同步到局域网内在线的「我的设备」。"
     )
     static var openAppWhenRun: Bool = false
 
