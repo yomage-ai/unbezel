@@ -9,12 +9,17 @@ on:
       tag:
         description: "Release tag to publish (e.g. v0.2.4)"
         required: false
+      testflight_only:
+        description: "Upload only the selected ref to TestFlight, leaving GitHub Release assets untouched"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build-macos:
+    if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     strategy:
       fail-fast: false
       matrix:
@@ -82,6 +87,7 @@ jobs:
             dist/Unbezel-*-darwin-*.tar.gz
 
   build-windows:
+    if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -115,6 +121,7 @@ jobs:
             dist/Unbezel-*-windows-x86_64.zip
 
   build-android:
+    if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -174,6 +181,7 @@ jobs:
           ./scripts/package-ios-ipa.sh --upload-testflight
 
   publish:
+    if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     needs: [build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-

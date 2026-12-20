@@ -1274,29 +1274,76 @@ private struct CoffeeTableView: View {
         else if row.online && row.progress == nil { store.tableRequest("take", key: row.id, circle: row.circle) }
     }
 
-    var body: some View {
+    private var tableHeader: some View {
+        HStack {
+            let title = store.table.circles.first { $0[0] == circle }?[1] ?? "共享茶几"
+            if store.table.circles.count > 1 {
+                Menu {
+                    ForEach(store.table.circles, id: \.first) { pair in
+                        Button(pair[1]) { choice = pair[0] }
+                    }
+                } label: {
+                    Label(title, systemImage: "chevron.down.circle").lineLimit(1)
+                }
+            } else {
+                Text(title).font(.headline).lineLimit(1)
+            }
+            Spacer()
+            Picker("视图", selection: $spatial) {
+                Image(systemName: "square.grid.2x2").tag(false)
+                Image(systemName: "square.stack.3d.up").accessibilityLabel("空间视图").tag(true)
+            }.pickerStyle(.segmented).frame(width: 104)
+        }
+        .padding(.horizontal)
+    }
+
+    @ViewBuilder
+    private var emptyTable: some View {
+        Spacer()
+        Image(systemName: "cup.and.saucer")
+            .font(.system(size: 36)).foregroundStyle(unbezelCobalt)
+        Text(circle.isEmpty ? "暂无茶几" : "茶几上还没有内容")
+            .font(.headline)
+        Text(circle.isEmpty ? (store.usesLocalTable ? "在本机新建茶几，或接受附近的邀请" : "请在已连接的电脑上创建茶几") :
+            store.table.gateway ? "点击右上角的加号，放一张照片或一份文件" : "等待电脑分享文件")
+            .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
+        if circle.isEmpty && store.usesLocalTable {
+            Button("新建茶几") { creating = true }.buttonStyle(.borderedProminent)
+        }
+        Spacer()
+    }
+
+    private var cardGrid: some View {
+        let columns = [GridItem(.adaptive(minimum: 145, maximum: 230), spacing: 12)]
+        return ScrollView {
+            LazyVGrid(columns: columns, spacing: 12) {
+                ForEach(items) { item in
+                    card(item)
+                }
+            }
+            .padding(.horizontal)
+            .padding(.bottom)
+        }
+        .refreshable { store.tableRequest("refresh") }
+    }
+
+    @ViewBuilder
+    private var tableFooter: some View {
+        if selecting {
+            Button("下载所选文件（\(selected.count)）") {
+                for row in items where selected.contains(row.id) { take(row) }
+                selected.removeAll(); selecting = false
+            }.buttonStyle(.borderedProminent).disabled(selected.isEmpty).padding(.bottom, 8)
+        } else if !circle.isEmpty {
+            Text(store.usesLocalTable ? "茶几成员可见 · 原件由发布设备提供" : store.table.gateway ? "手机上传的内容由电脑临时保管，退出电脑端后清除" : "当前仅显示直连电脑的内容，更新电脑端可使用完整茶几")
+                .font(.caption).foregroundStyle(.secondary).padding(.horizontal).padding(.bottom, 6)
+        }
+    }
+
+    private var tableContent: some View {
         VStack(spacing: 12) {
             if !circle.isEmpty {
-                HStack {
-                    let title = store.table.circles.first { $0[0] == circle }?[1] ?? "共享茶几"
-                    if store.table.circles.count > 1 {
-                        Menu {
-                            ForEach(store.table.circles, id: \.first) { pair in
-                                Button(pair[1]) { choice = pair[0] }
-                            }
-                        } label: {
-                            Label(title, systemImage: "chevron.down.circle").lineLimit(1)
-                        }
-                    } else {
-                        Text(title).font(.headline).lineLimit(1)
-                    }
-                    Spacer()
-                    Picker("视图", selection: $spatial) {
-                        Image(systemName: "square.grid.2x2").tag(false)
-                        Image(systemName: "square.stack.3d.up").accessibilityLabel("空间视图").tag(true)
-                    }.pickerStyle(.segmented).frame(width: 104)
-                }
-                .padding(.horizontal)
+                tableHeader
             }
             if !store.table.message.isEmpty && (store.table.messageCircle == nil || store.table.messageCircle == circle) {
                 HStack {
@@ -1306,35 +1353,13 @@ private struct CoffeeTableView: View {
                 }.padding(.horizontal).foregroundStyle(.secondary)
             }
             if items.isEmpty {
-                Spacer()
-                Image(systemName: "cup.and.saucer")
-                    .font(.system(size: 36)).foregroundStyle(unbezelCobalt)
-                Text(circle.isEmpty ? "暂无茶几" : "茶几上还没有内容")
-                    .font(.headline)
-                Text(circle.isEmpty ? (store.usesLocalTable ? "在本机新建茶几，或接受附近的邀请" : "请在已连接的电脑上创建茶几") :
-                    store.table.gateway ? "点击右上角的加号，放一张照片或一份文件" : "等待电脑分享文件")
-                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
-                if circle.isEmpty && store.usesLocalTable {
-                    Button("新建茶几") { creating = true }.buttonStyle(.borderedProminent)
-                }
-                Spacer()
-            } else if spatial { space }
-            else {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 145, maximum: 230), spacing: 12)], spacing: 12) {
-                        ForEach(items) { card($0) }
-                    }.padding(.horizontal).padding(.bottom)
-                }.refreshable { store.tableRequest("refresh") }
+                emptyTable
+            } else if spatial {
+                space
+            } else {
+                cardGrid
             }
-            if selecting {
-                Button("下载所选文件（\(selected.count)）") {
-                    for row in items where selected.contains(row.id) { take(row) }
-                    selected.removeAll(); selecting = false
-                }.buttonStyle(.borderedProminent).disabled(selected.isEmpty).padding(.bottom, 8)
-            } else if !circle.isEmpty {
-                Text(store.usesLocalTable ? "茶几成员可见 · 原件由发布设备提供" : store.table.gateway ? "手机上传的内容由电脑临时保管，退出电脑端后清除" : "当前仅显示直连电脑的内容，更新电脑端可使用完整茶几")
-                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal).padding(.bottom, 6)
-            }
+            tableFooter
         }
         .frame(maxWidth: .infinity)
         .background(Color(.systemGroupedBackground))
@@ -1375,69 +1400,81 @@ private struct CoffeeTableView: View {
             removal = nil
             recall = nil
         }
-        .alert("新建茶几", isPresented: $creating) {
-            TextField("茶几名称", text: $newName)
-            Button("取消", role: .cancel) { newName = "" }
-            Button("创建") {
-                store.tableCommand(["action": "create", "name": newName])
-                newName = ""
-            }.disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        } message: { Text("先在自己的设备间共享，之后可邀请其他人。") }
-        .confirmationDialog(removalTitle, isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), titleVisibility: .visible, presenting: removal) { member in
-            Button(removalTitle, role: .destructive) {
-                store.tableCommand(["action": "leave", "circle": member.circle, "party": member.id])
+    }
+
+    private var previewContent: some View {
+        NavigationStack {
+            if let row = items.first(where: { $0.id == previewID }) {
+                VStack(spacing: 18) {
+                    if let url = row.files.first, let image = UIImage(contentsOfFile: url.path) {
+                        Image(uiImage: image).resizable().scaledToFit()
+                        Button { saveImage(url) } label: {
+                            Label("保存到相册", systemImage: "photo.badge.arrow.down")
+                        }
+                    } else if let image = row.preview { Image(uiImage: image).resizable().scaledToFit() }
+                    if !row.text.isEmpty { ScrollView { Text(row.text).textSelection(.enabled) } }
+                    if !row.note.isEmpty { Text(row.note).foregroundStyle(.secondary) }
+                    action(row)
+                }.padding().navigationTitle(row.name).navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("完成") { previewID = nil } }
+            } else { Text("该内容已撤回") }
+        }
+    }
+
+    private var tableDialogs: some View {
+        tableContent
+            .alert("新建茶几", isPresented: $creating) {
+                TextField("茶几名称", text: $newName)
+                Button("取消", role: .cancel) { newName = "" }
+                Button("创建") {
+                    store.tableCommand(["action": "create", "name": newName])
+                    newName = ""
+                }.disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } message: { Text("先在自己的设备间共享，之后可邀请其他人。") }
+            .confirmationDialog(removalTitle, isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), titleVisibility: .visible, presenting: removal) { member in
+                Button(removalTitle, role: .destructive) {
+                    store.tableCommand(["action": "leave", "circle": member.circle, "party": member.id])
+                }
+            } message: { member in
+                Text(member.id == member.circle ? "所有成员将失去访问权。已下载的文件会保留。" : "这会影响该成员的所有个人设备。已下载的文件会保留。")
             }
-        } message: { member in
-            Text(member.id == member.circle ? "所有成员将失去访问权。已下载的文件会保留。" : "这会影响该成员的所有个人设备。已下载的文件会保留。")
-        }
-        .confirmationDialog("撤回这条内容？", isPresented: Binding(get: { recall != nil }, set: { if !$0 { recall = nil } }), titleVisibility: .visible, presenting: recall) { row in
-            Button("撤回", role: .destructive) { store.tableRequest("recall", key: row.id, circle: row.circle) }
-        }
-        .onChange(of: items.map(\.id)) { ids in selected.formIntersection(ids) }
-        .sheet(isPresented: Binding(get: { previewID != nil }, set: { if !$0 { previewID = nil } })) {
-            NavigationStack {
-                if let row = items.first(where: { $0.id == previewID }) {
-                    VStack(spacing: 18) {
-                        if let url = row.files.first, let image = UIImage(contentsOfFile: url.path) {
-                            Image(uiImage: image).resizable().scaledToFit()
-                            Button { saveImage(url) } label: {
-                                Label("保存到相册", systemImage: "photo.badge.arrow.down")
-                            }
-                        } else if let image = row.preview { Image(uiImage: image).resizable().scaledToFit() }
-                        if !row.text.isEmpty { ScrollView { Text(row.text).textSelection(.enabled) } }
-                        if !row.note.isEmpty { Text(row.note).foregroundStyle(.secondary) }
-                        action(row)
-                    }.padding().navigationTitle(row.name).navigationBarTitleDisplayMode(.inline)
-                    .toolbar { Button("完成") { previewID = nil } }
-                } else { Text("该内容已撤回") }
+            .confirmationDialog("撤回这条内容？", isPresented: Binding(get: { recall != nil }, set: { if !$0 { recall = nil } }), titleVisibility: .visible, presenting: recall) { row in
+                Button("撤回", role: .destructive) { store.tableRequest("recall", key: row.id, circle: row.circle) }
             }
-        }
-        .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.item]) { result in
-            if case .success(let url) = result { store.postFile(url, circle: target, peerID: targetPeer) }
-        }
-        .photosPicker(isPresented: $pickingPhoto, selection: $photo, matching: .images)
-        .onChange(of: photo) { item in
-            guard let item else { return }
-            let peer = targetPeer, destination = target
-            Task {
-                defer { photo = nil }
-                do {
-                    guard let data = try await item.loadTransferable(type: Data.self) else { throw CocoaError(.fileReadUnknown) }
-                    let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-                    let url = FileManager.default.temporaryDirectory.appendingPathComponent("IMG-\(UUID().uuidString.prefix(8)).\(ext)")
-                    try data.write(to: url)
-                    store.postFile(url, circle: destination, peerID: peer, temporary: true)
-                } catch { store.table.message = "无法读取照片" }
+            .onChange(of: items.map(\.id)) { ids in selected.formIntersection(ids) }
+    }
+
+    var body: some View {
+        tableDialogs
+            .sheet(isPresented: Binding(get: { previewID != nil }, set: { if !$0 { previewID = nil } })) {
+                previewContent
             }
-        }
-        .alert("放便签", isPresented: $showingNote) {
-            TextField("输入或粘贴文字、链接", text: $note)
-            Button("取消", role: .cancel) {}
-            Button("放到茶几") {
-                if store.tablePeer == targetPeer && circle == target { store.tableRequest("post", circle: target, text: note) }
-                note = ""
-            }.disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
+            .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.item]) { result in
+                if case .success(let url) = result { store.postFile(url, circle: target, peerID: targetPeer) }
+            }
+            .photosPicker(isPresented: $pickingPhoto, selection: $photo, matching: .images)
+            .onChange(of: photo) { item in
+                guard let item else { return }
+                let peer = targetPeer, destination = target
+                Task {
+                    defer { photo = nil }
+                    do {
+                        guard let data = try await item.loadTransferable(type: Data.self) else { throw CocoaError(.fileReadUnknown) }
+                        let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                        let url = FileManager.default.temporaryDirectory.appendingPathComponent("IMG-\(UUID().uuidString.prefix(8)).\(ext)")
+                        try data.write(to: url)
+                        store.postFile(url, circle: destination, peerID: peer, temporary: true)
+                    } catch { store.table.message = "无法读取照片" }
+                }
+            }
+            .alert("放便签", isPresented: $showingNote) {
+                TextField("输入或粘贴文字、链接", text: $note)
+                Button("取消", role: .cancel) {}
+                Button("放到茶几") {
+                    if store.tablePeer == targetPeer && circle == target { store.tableRequest("post", circle: target, text: note) }
+                    note = ""
+                }.disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
     }
 
     private var removalTitle: String {
