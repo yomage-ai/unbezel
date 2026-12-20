@@ -202,6 +202,8 @@ pub(crate) struct ClipboardOfferInfo {
     pub(crate) total_bytes: u64,
     pub(crate) mime_types: Vec<String>,
     pub(crate) ts_ms: u64,
+    pub(crate) retained_inline: bool,
+    pub(crate) expires_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -292,6 +294,7 @@ pub(crate) struct AppSnapshot {
     pub(crate) edge_dwell_ms: u64,
     pub(crate) auto_listen: bool,
     pub(crate) minimize_to_tray: bool,
+    pub(crate) auto_sync_clipboard: bool,
     pub(crate) ctl_port: u16,
     pub(crate) control_file: String,
     pub(crate) cli_path: String,
@@ -390,6 +393,7 @@ impl Default for AppSnapshot {
             edge_dwell_ms: 0,
             auto_listen: false,
             minimize_to_tray: true,
+            auto_sync_clipboard: true,
             ctl_port: 0,
             control_file: String::new(),
             cli_path: "unbezel-cli".to_owned(),

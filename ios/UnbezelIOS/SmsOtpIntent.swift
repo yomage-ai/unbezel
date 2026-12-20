@@ -1,0 +1,147 @@
+import AppIntents
+import Foundation
+import UIKit
+import UniformTypeIdentifiers
+
+private actor OtpDedupGate {
+    static let shared = OtpDedupGate()
+    private var recentCodes: [String: Date] = [:]
+    private let windowSeconds: TimeInterval = 10.0
+    private let maxEntries = 32
+
+    func shouldProcess(_ code: String) -> Bool {
+        let now = Date()
+        recentCodes = recentCodes.filter { now.timeIntervalSince($0.value) < windowSeconds }
+        if let prev = recentCodes[code], now.timeIntervalSince(prev) < windowSeconds {
+            return false
+        }
+        if recentCodes.count >= maxEntries,
+           let oldestKey = recentCodes.min(by: { $0.value < $1.value })?.key {
+            recentCodes.removeValue(forKey: oldestKey)
+        }
+        recentCodes[code] = now
+        return true
+    }
+}
+
+@available(iOS 16.0, *)
+struct SyncSmsCodeIntent: AppIntent {
+    static var title: LocalizedStringResource = "同步短信验证码"
+    static var description = IntentDescription(
+        "从短信正文提取验证码，自动复制到本机并加密同步到局域网内在线的「我的设备」（如 Mac / Windows / Android）。"
+    )
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(
+        title: "短信内容",
+        description: "在快捷指令自动化中选择「快捷指令输入」以传入收到的短信正文。"
+    )
+    var message: String
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard let otp = UnbezelCoreBridge.shared.extractOtp(message) else {
+            return .result(dialog: "未在内容中识别到验证码")
+        }
+        guard await OtpDedupGate.shared.shouldProcess(otp.code) else {
+            return .result(dialog: "该验证码刚刚已同步")
+        }
+
+        // Best-effort local sensitive copy via shared coordinator so an active app never
+        // re-broadcasts the OTP as an ordinary non-sensitive clipboard offer.
+        await MainActor.run {
+            PasteboardCoordinator.shared.writeLocal(text: otp.code, sensitive: true)
+        }
+
+        let identity = await MainActor.run { UnbezelStore.resolvedDeviceIdentity() }
+
+        // 1. Fast path: verified live delivery + cached LAN peer addresses for unresolved members.
+        let first = await Task.detached(priority: .userInitiated) {
+            UnbezelCoreBridge.shared.pushOtpOneshot(
+                inboxDir: identity.inboxDir,
+                deviceId: identity.deviceId,
+                deviceName: identity.deviceName,
+                code: otp.code,
+                sender: otp.sender,
+                nearby: [],
+                excludeFps: [],
+                timeoutMs: 3000
+            )
+        }.value
+
+        var sent = first.sent
+        let resolvedFps = first.confirmedFps
+
+        // 2. Fallback path: if any eligible members remain unresolved (e.g. stale suspended link
+        // or restarted Mac on a new port/IP), run a short Bonjour scan and dial only remaining peers.
+        if !first.blocked && first.remaining > 0 {
+            let discovered = await quickBonjourScan(localDeviceId: identity.deviceId)
+            if !discovered.isEmpty {
+                let second = await Task.detached(priority: .userInitiated) {
+                    UnbezelCoreBridge.shared.pushOtpOneshot(
+                        inboxDir: identity.inboxDir,
+                        deviceId: identity.deviceId,
+                        deviceName: identity.deviceName,
+                        code: otp.code,
+                        sender: otp.sender,
+                        nearby: discovered,
+                        excludeFps: resolvedFps,
+                        timeoutMs: 4000
+                    )
+                }.value
+                sent += second.sent
+            }
+        }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        let timeStr = formatter.string(from: Date())
+        // Never persist SMS-derived labels or OTP digits to UserDefaults.
+        let summary = sent > 0
+            ? "最近同步：\(timeStr)（已送到 \(sent) 台设备）"
+            : "最近识别：\(timeStr)（局域网暂无在线设备）"
+        UserDefaults.standard.set(summary, forKey: UnbezelStore.lastOtpSyncSummaryKey)
+
+        if sent > 0 {
+            return .result(dialog: "已自动复制并同步验证码到 \(sent) 台设备")
+        }
+        return .result(dialog: "已提取验证码，但局域网内暂无在线设备")
+    }
+
+    private func quickBonjourScan(localDeviceId: String) async -> [(code: String, addr: String)] {
+        let state = await MainActor.run { () -> (BonjourDiscovery, BoxedPeers) in
+            let box = BoxedPeers()
+            let discovery = BonjourDiscovery()
+            discovery.onPeersChanged = { peers in
+                box.peers = peers
+                    .filter { $0.supportsTables && !$0.fingerprint.isEmpty && $0.fingerprint.uppercased() != "UNKNOWN" }
+                    .map { (code: $0.fingerprint, addr: $0.addr) }
+            }
+            discovery.startBrowsing(localDeviceId: localDeviceId)
+            return (discovery, box)
+        }
+        try? await Task.sleep(nanoseconds: 1_400_000_000)
+        return await MainActor.run {
+            state.0.stopBrowsing()
+            return state.1.peers
+        }
+    }
+}
+
+private final class BoxedPeers: @unchecked Sendable {
+    var peers: [(code: String, addr: String)] = []
+}
+
+@available(iOS 16.0, *)
+struct UnbezelAppShortcuts: AppShortcutsProvider {
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: SyncSmsCodeIntent(),
+            phrases: [
+                "用 \(.applicationName) 同步短信验证码",
+                "使用 \(.applicationName) 同步验证码",
+            ],
+            shortTitle: "同步短信验证码",
+            systemImageName: "key.radiowaves.forward"
+        )
+    }
+}

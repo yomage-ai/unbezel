@@ -858,13 +858,17 @@ impl LivePeerRuntime {
                 });
             }
             PlatformEvent::ClipboardChanged {
+                sequence,
                 mime_types,
                 total_bytes,
             } => {
-                self.dispatch_engine(EngineInput::LocalClipboardChanged {
-                    mime_types,
-                    total_bytes,
-                });
+                if sequence != self.last_clipboard_seq {
+                    self.last_clipboard_seq = sequence;
+                    self.dispatch_engine(EngineInput::LocalClipboardChanged {
+                        mime_types,
+                        total_bytes,
+                    });
+                }
             }
             PlatformEvent::EdgeFilesDropped {
                 edge,
@@ -1449,7 +1453,8 @@ impl LivePeerRuntime {
             | ControlMessage::DiagnosticsRequest { .. }
             | ControlMessage::DiagnosticsResponse(_)
             | ControlMessage::SpaceSync(_)
-            | ControlMessage::DeskLayoutSync(_) => {}
+            | ControlMessage::DeskLayoutSync(_)
+            | ControlMessage::ClipboardInline(_) => {}
         }
     }
 

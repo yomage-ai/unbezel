@@ -330,6 +330,7 @@ private struct ConnectTabView: View {
                     ScrollView {
                         VStack(spacing: 16) {
                             capabilitiesCard
+                            smsOtpGuideCard
                             appVersionCard
                             DisclosureGroup("本机信息") {
                                 VStack(spacing: 8) {
@@ -442,6 +443,49 @@ private struct ConnectTabView: View {
                 )
             )
             .font(.subheadline)
+        }
+        .padding()
+        .background(Color(.systemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var smsOtpGuideCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("短信验证码自动同步", systemImage: "key.radiowaves.forward")
+                .font(.headline)
+
+            Text("由于 iOS 系统限制，第三方应用无法直接后台读取短信。在「快捷指令」中配置一条个人自动化即可在收到短信时自动复制并同步到 Mac 等在线个人设备：")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("1. 打开「快捷指令 → 自动化 → 新建」，选择「信息」")
+                Text("2. 条件填写「信息包含：验证码」，勾选「立即运行」（iOS 17+）")
+                Text("3. 添加操作「Unbezel：同步短信验证码」，内容选「快捷指令输入」")
+            }
+            .font(.caption)
+            .foregroundStyle(.primary)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+
+            if !store.lastOtpSyncSummary.isEmpty {
+                Text(store.lastOtpSyncSummary)
+                    .font(.caption)
+                    .foregroundStyle(unbezelCobalt)
+            }
+
+            Button {
+                if let url = URL(string: "shortcuts://") {
+                    UIApplication.shared.open(url)
+                }
+            } label: {
+                Label("打开「快捷指令」配置自动化", systemImage: "arrow.up.forward.app")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
         .padding()
         .background(Color(.systemBackground))
@@ -596,7 +640,7 @@ private struct WorkspaceTabView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .disabled(!store.canShare || store.roster.clipboard == nil)
+                .disabled(!store.canShare || !store.roster.canPullClipboardText)
             }
 
             if !store.lastRemoteClipboard.isEmpty {

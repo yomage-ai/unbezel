@@ -325,6 +325,10 @@ impl DeskEngine {
         &self.clipboard
     }
 
+    pub fn clipboard_mut(&mut self) -> &mut ClipboardCoordinator {
+        &mut self.clipboard
+    }
+
     pub fn shelf(&self) -> &SpatialShelf {
         &self.shelf
     }

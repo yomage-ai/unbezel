@@ -2,6 +2,11 @@ import Foundation
 import UIKit
 import UnbezelCore
 
+struct ExtractedOtp {
+    let code: String
+    let sender: String?
+}
+
 /// Thin Swift-to-C-ABI bridge wrapping `UnbezelCore.xcframework` (`libunbezel_ios.a`).
 final class UnbezelCoreBridge {
     static let shared = UnbezelCoreBridge()
@@ -73,6 +78,105 @@ final class UnbezelCoreBridge {
         text.withCString { cText in
             unbezel_ios_push_clipboard(cText)
         }
+    }
+
+    func extractOtp(_ text: String) -> ExtractedOtp? {
+        let raw = text.withCString { cText in
+            consumeCString(unbezel_ios_extract_otp(cText))
+        }
+        let obj = Self.parseJson(raw)
+        guard (obj["found"] as? Bool) == true,
+              let code = obj["code"] as? String, !code.isEmpty else {
+            return nil
+        }
+        let sender = (obj["sender"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ExtractedOtp(code: code, sender: sender?.isEmpty == false ? sender : nil)
+    }
+
+    func pushOtp(code: String, sender: String?) -> Int {
+        let senderStr = sender ?? ""
+        let raw = code.withCString { cCode in
+            senderStr.withCString { cSender in
+                consumeCString(unbezel_ios_push_otp(cCode, cSender))
+            }
+        }
+        let obj = Self.parseJson(raw)
+        return (obj["sent"] as? NSNumber)?.intValue ?? 0
+    }
+
+    struct OtpPushOutcome: Sendable {
+        let sent: Int
+        let confirmedFps: [String]
+        let remaining: Int
+        let blocked: Bool
+    }
+
+    func pushOtpOneshot(
+        inboxDir: String,
+        deviceId: String,
+        deviceName: String,
+        code: String,
+        sender: String?,
+        nearby: [(code: String, addr: String)],
+        excludeFps: [String] = [],
+        timeoutMs: UInt32 = 5500
+    ) -> OtpPushOutcome {
+        let senderStr = sender ?? ""
+        let nearbyList = nearby.map { ["code": $0.code, "addr": $0.addr] }
+        let nearbyJson: String
+        if let data = try? JSONSerialization.data(withJSONObject: nearbyList),
+           let str = String(data: data, encoding: .utf8) {
+            nearbyJson = str
+        } else {
+            nearbyJson = "[]"
+        }
+        let excludeJson: String
+        if let data = try? JSONSerialization.data(withJSONObject: excludeFps),
+           let str = String(data: data, encoding: .utf8) {
+            excludeJson = str
+        } else {
+            excludeJson = "[]"
+        }
+        let raw = inboxDir.withCString { cInbox in
+            deviceId.withCString { cId in
+                deviceName.withCString { cName in
+                    code.withCString { cCode in
+                        senderStr.withCString { cSender in
+                            nearbyJson.withCString { cNearby in
+                                excludeJson.withCString { cExclude in
+                                    consumeCString(
+                                        unbezel_ios_push_otp_oneshot(
+                                            cInbox,
+                                            cId,
+                                            cName,
+                                            cCode,
+                                            cSender,
+                                            cNearby,
+                                            cExclude,
+                                            timeoutMs
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let obj = Self.parseJson(raw)
+        let ok = (obj["ok"] as? Bool) ?? false
+        let sent = (obj["sent"] as? NSNumber)?.intValue ?? 0
+        let confirmedFps = (obj["confirmed_fps"] as? [String]) ?? []
+        let blocked = (obj["blocked"] as? Bool) ?? false
+        let remaining: Int
+        if ok, let rem = (obj["remaining"] as? NSNumber)?.intValue {
+            remaining = rem
+        } else {
+            // Treat transport/actor errors or missing counts as unresolved so Bonjour fallback runs
+            // unless the authoritative space explicitly reported a blocked state.
+            remaining = blocked ? 0 : 1
+        }
+        return OtpPushOutcome(sent: sent, confirmedFps: confirmedFps, remaining: remaining, blocked: blocked)
     }
 
     func setAllowAgent(_ allow: Bool) {

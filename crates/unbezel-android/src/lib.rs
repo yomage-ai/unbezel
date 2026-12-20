@@ -18,12 +18,12 @@ use std::{
 };
 use tokio::runtime::Runtime;
 use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
-use unbezel_runtime::{mobile_link, mobile_space::MobileSpace, split_platform_bundle};
+use unbezel_runtime::{extract_sms_otp, mobile_link, mobile_space::MobileSpace, split_platform_bundle};
 
 struct AndroidEngine {
     personal: MobileSpace,
     bridge: Arc<AndroidPlatformBridge>,
-    _rt: Runtime,
+    rt: Runtime,
 }
 
 static ENGINE: OnceLock<Mutex<Option<AndroidEngine>>> = OnceLock::new();
@@ -173,7 +173,7 @@ fn init_inner(
     *guard = Some(AndroidEngine {
         personal,
         bridge,
-        _rt: rt,
+        rt,
     });
 
     Ok(json!({
@@ -196,9 +196,59 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePushClipboard
     if let Ok(guard) = engine_cell().lock()
         && let Some(eng) = guard.as_ref()
     {
-        eng.bridge.update_local_clipboard(s);
-        let _ = eng.personal.request(r#"{"action":"publish"}"#);
+        let seq = eng.bridge.update_local_clipboard(s);
+        let _ = eng
+            .personal
+            .request(&json!({"action":"publish", "sequence": seq}).to_string());
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeExtractOtp(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    raw_text: JString<'_>,
+) -> jstring {
+    let raw: String = env.get_string(&raw_text).map_or_default(Into::into);
+    let out = match extract_sms_otp(&raw) {
+        Some(otp) => json!({
+            "found": true,
+            "code": otp.code,
+            "sender": otp.sender,
+        }),
+        None => json!({ "found": false }),
+    };
+    env.new_string(out.to_string())
+        .map_or(std::ptr::null_mut(), JString::into_raw)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePushOtp(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    code: JString<'_>,
+    sender: JString<'_>,
+) -> jstring {
+    let code_str: String = env.get_string(&code).map_or_default(Into::into);
+    let sender_str: String = if sender.is_null() {
+        String::new()
+    } else {
+        env.get_string(&sender).map_or_default(Into::into)
+    };
+    let clean_sender = (!sender_str.trim().is_empty()).then(|| sender_str.trim().to_owned());
+
+    let res = (|| -> Result<serde_json::Value, String> {
+        let (personal, handle) = {
+            let guard = engine_cell().lock().map_err(|_| "engine lock")?;
+            let eng = guard.as_ref().ok_or("engine not initialized")?;
+            (eng.personal.clone(), eng.rt.handle().clone())
+        };
+        // Keep sensitive OTP payloads completely separate from ordinary clipboard bridge state.
+        let sent = handle.block_on(personal.push_otp(code_str, clean_sender))?;
+        Ok(json!({ "ok": true, "sent": sent }))
+    })();
+
+    jni_json_result(&mut env, res)
 }
 
 #[unsafe(no_mangle)]

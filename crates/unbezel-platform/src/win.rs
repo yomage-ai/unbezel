@@ -13,7 +13,7 @@
 pub(crate) mod drag;
 
 use std::{
-    ffi::OsString,
+    ffi::{OsString, c_void},
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     ptr,
@@ -30,7 +30,7 @@ use unbezel_proto::{
     ScreenCaptureRequest,
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetDeviceCaps, HALFTONE, HDC,
@@ -876,7 +876,12 @@ fn run_clipboard_notify_worker(
     globals: &Arc<HookRuntimeGlobals>,
     notify_rx: &mpsc::Receiver<()>,
 ) {
-    let mut last_emitted_seq: Option<u64> = None;
+    let mut last_emitted_seq: Option<u64> = globals
+        .clipboard
+        .read_local_meta()
+        .ok()
+        .flatten()
+        .map(|m| m.sequence);
     while !globals.shutdown.load(Ordering::Acquire) {
         match notify_rx.recv_timeout(Duration::from_millis(250)) {
             Ok(()) => {
@@ -890,6 +895,7 @@ fn run_clipboard_notify_worker(
                     globals
                         .dispatcher
                         .dispatch_unmeasured(PlatformEvent::ClipboardChanged {
+                            sequence: meta.sequence,
                             mime_types: meta.mime_types,
                             total_bytes: meta.total_bytes,
                         });
@@ -1449,20 +1455,130 @@ struct WinClipboardCache {
 #[derive(Debug)]
 struct WinClipboardBackend {
     png_format: u32,
+    exclude_monitor_format: u32,
+    allow_history_format: u32,
+    allow_cloud_format: u32,
     state: Mutex<WinClipboardCache>,
     pending_remote_offer: Mutex<Option<PayloadOffer>>,
 }
 
 impl WinClipboardBackend {
+    fn register_format(name: &str) -> u32 {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: Null-terminated UTF-16 clipboard format name passed to Win32 RegisterClipboardFormatW.
+        unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+    }
+
     fn new() -> Self {
-        let name: Vec<u16> = "PNG\0".encode_utf16().collect();
-        // SAFETY: Registers/queries standard Windows `"PNG"` clipboard format ID.
-        let png_format = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
         Self {
-            png_format,
+            png_format: Self::register_format("PNG"),
+            exclude_monitor_format: Self::register_format(
+                "ExcludeClipboardContentFromMonitorProcessing",
+            ),
+            allow_history_format: Self::register_format("CanIncludeInClipboardHistory"),
+            allow_cloud_format: Self::register_format("CanUploadClipboardToCloud"),
             state: Mutex::new(WinClipboardCache::default()),
             pending_remote_offer: Mutex::new(None),
         }
+    }
+
+    fn write_clipboard_inner(
+        &self,
+        fmt: u32,
+        raw_bytes: &[u8],
+        sensitive: bool,
+    ) -> Result<(), PlatformError> {
+        let mut cache = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: Allocates moveable Win32 global memory, writes payload, transfers ownership to clipboard.
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return Err(PlatformError::Clipboard("OpenClipboard failed".to_owned()));
+            }
+            EmptyClipboard();
+            let set_ok = set_clipboard_global_bytes(fmt, raw_bytes);
+            if set_ok && sensitive {
+                for (marker_fmt, val) in [
+                    (self.exclude_monitor_format, 1u32),
+                    (self.allow_history_format, 0u32),
+                    (self.allow_cloud_format, 0u32),
+                ] {
+                    if marker_fmt != 0 {
+                        let _ = set_clipboard_global_bytes(marker_fmt, &val.to_ne_bytes());
+                    }
+                }
+            }
+            CloseClipboard();
+            let new_seq = u64::from(GetClipboardSequenceNumber());
+            cache.last_written_seq = Some(new_seq);
+            cache.last_seen_seq = Some(new_seq);
+            cache.last_meta = None;
+            if !set_ok {
+                return Err(PlatformError::Clipboard("SetClipboardData failed".to_owned()));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct GlobalMemGuard(*mut c_void);
+
+impl Drop for GlobalMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Handle was allocated by GlobalAlloc and ownership was not transferred to the OS.
+            unsafe {
+                let _ = GlobalFree(self.0);
+            }
+        }
+    }
+}
+
+unsafe fn set_clipboard_global_bytes(fmt: u32, raw_bytes: &[u8]) -> bool {
+    // SAFETY: Caller holds an open Win32 clipboard session; ownership transfers to OS only on success.
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, raw_bytes.len());
+        if hmem.is_null() {
+            return false;
+        }
+        let mut guard = GlobalMemGuard(hmem);
+        let dst = GlobalLock(hmem).cast::<u8>();
+        if dst.is_null() {
+            return false;
+        }
+        ptr::copy_nonoverlapping(raw_bytes.as_ptr(), dst, raw_bytes.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(fmt, hmem).is_null() {
+            return false;
+        }
+        // Ownership transferred to Windows clipboard.
+        guard.0 = ptr::null_mut();
+        true
+    }
+}
+
+unsafe fn utf16_clipboard_utf8_len(h: *mut c_void) -> u64 {
+    // SAFETY: Caller holds an open Win32 clipboard session containing `CF_UNICODETEXT`.
+    unsafe {
+        let byte_size = GlobalSize(h);
+        if byte_size < 2 {
+            return 0;
+        }
+        let ptr = GlobalLock(h).cast::<u16>();
+        if ptr.is_null() {
+            return 0;
+        }
+        let units = std::slice::from_raw_parts(ptr, byte_size / 2);
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        let mut utf8_len = 0u64;
+        for decoded in std::char::decode_utf16(units[..end].iter().copied()) {
+            let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+            utf8_len += ch.len_utf8() as u64;
+        }
+        GlobalUnlock(h);
+        utf8_len
     }
 }
 
@@ -1491,7 +1607,11 @@ impl ClipboardBackend for WinClipboardBackend {
                 return Ok(None);
             }
             if OpenClipboard(ptr::null_mut()) == 0 {
-                return Ok(None);
+                // Distinguish temporary clipboard contention from an empty clipboard so the
+                // runtime never advances its offline-replay baseline on a failed read.
+                return Err(PlatformError::Clipboard(
+                    "clipboard temporarily locked by another process".into(),
+                ));
             }
             let mut mimes = Vec::new();
             let mut total_bytes = 0u64;
@@ -1505,8 +1625,11 @@ impl ClipboardBackend for WinClipboardBackend {
             if has_text {
                 let h = GetClipboardData(CF_UNICODETEXT);
                 if !h.is_null() {
-                    total_bytes = total_bytes.max(GlobalSize(h) as u64);
-                    mimes.push("text/plain".to_owned());
+                    let utf8_bytes = utf16_clipboard_utf8_len(h);
+                    if utf8_bytes > 0 {
+                        total_bytes = total_bytes.max(utf8_bytes);
+                        mimes.push("text/plain".to_owned());
+                    }
                 }
             }
             CloseClipboard();
@@ -1573,39 +1696,16 @@ impl ClipboardBackend for WinClipboardBackend {
             )));
         };
 
-        let mut cache = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: Allocates moveable Win32 global memory, writes payload, transfers ownership to clipboard.
-        unsafe {
-            if OpenClipboard(ptr::null_mut()) == 0 {
-                return Err(PlatformError::Clipboard("OpenClipboard failed".to_owned()));
-            }
-            EmptyClipboard();
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, raw_bytes.len());
-            if hmem.is_null() {
-                CloseClipboard();
-                return Err(PlatformError::Clipboard("GlobalAlloc failed".to_owned()));
-            }
-            let dst = GlobalLock(hmem).cast::<u8>();
-            if dst.is_null() {
-                CloseClipboard();
-                return Err(PlatformError::Clipboard("GlobalLock failed".to_owned()));
-            }
-            ptr::copy_nonoverlapping(raw_bytes.as_ptr(), dst, raw_bytes.len());
-            GlobalUnlock(hmem);
-            let set_ok = !SetClipboardData(fmt, hmem).is_null();
-            CloseClipboard();
-            let new_seq = u64::from(GetClipboardSequenceNumber());
-            cache.last_written_seq = Some(new_seq);
-            cache.last_seen_seq = Some(new_seq);
-            cache.last_meta = None;
-            if !set_ok {
-                return Err(PlatformError::Clipboard("SetClipboardData failed".to_owned()));
-            }
+        self.write_clipboard_inner(fmt, &raw_bytes, false)
+    }
+
+    fn write_local_text(&self, text: &str, sensitive: bool) -> Result<(), PlatformError> {
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut out = Vec::with_capacity(utf16.len() * 2);
+        for unit in utf16 {
+            out.extend_from_slice(&unit.to_ne_bytes());
         }
-        Ok(())
+        self.write_clipboard_inner(CF_UNICODETEXT, &out, sensitive)
     }
 }
 

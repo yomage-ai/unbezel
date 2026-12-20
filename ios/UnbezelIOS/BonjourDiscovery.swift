@@ -37,18 +37,18 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
         let b = NetServiceBrowser()
         b.includesPeerToPeer = true
         b.delegate = self
-        b.searchForServices(ofType: serviceType, inDomain: domain)
         self.browser = b
+        b.searchForServices(ofType: serviceType, inDomain: domain)
         onLog?("info", "Bonjour 局域网扫描已启动（_unbezel._udp）")
     }
 
     func stopBrowsing() {
-        browser?.stop()
         browser?.delegate = nil
+        browser?.stop()
         browser = nil
         for svc in resolvingServices {
-            svc.stop()
             svc.delegate = nil
+            svc.stop()
         }
         resolvingServices.removeAll()
     }
@@ -76,25 +76,27 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
         svc.setTXTRecord(NetService.data(fromTXTRecord: txtDict))
         svc.includesPeerToPeer = true
         svc.delegate = self
-        svc.publish()
         self.publishedService = svc
+        svc.publish()
     }
 
     func stopAdvertising() {
-        publishedService?.stop()
         publishedService?.delegate = nil
+        publishedService?.stop()
         publishedService = nil
     }
 
     // MARK: - NetServiceBrowserDelegate
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        guard browser === self.browser else { return }
         service.delegate = self
         resolvingServices.append(service)
         service.resolve(withTimeout: 5.0)
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
+        guard browser === self.browser else { return }
         resolvingServices.removeAll { candidate in
             guard candidate.name == service.name else { return false }
             candidate.delegate = nil
@@ -109,12 +111,14 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
+        guard browser === self.browser else { return }
         onLog?("warn", "Bonjour 扫描受限或未就绪（请确认已在系统设置允许「本地网络」权限）")
     }
 
     // MARK: - NetServiceDelegate
 
     func netServiceDidResolveAddress(_ sender: NetService) {
+        guard resolvingServices.contains(where: { $0 === sender }) else { return }
         guard let ip = extractPreferredIPv4(from: sender.addresses), sender.port > 0 else {
             return
         }
@@ -152,10 +156,12 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
     }
 
     func netServiceDidPublish(_ sender: NetService) {
+        guard sender === publishedService else { return }
         onLog?("ok", "Bonjour 广播已上线（\(sender.name) :\(sender.port)）")
     }
 
     func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
+        guard sender === publishedService else { return }
         onLog?("warn", "Bonjour 广播注册失败: \(errorDict)")
     }
 
@@ -163,9 +169,7 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
         let sorted = peersByKey.values.sorted { lhs, rhs in
             lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
-        DispatchQueue.main.async { [weak self] in
-            self?.onPeersChanged?(sorted)
-        }
+        onPeersChanged?(sorted)
     }
 
     private func extractPreferredIPv4(from addresses: [Data]?) -> String? {

@@ -220,6 +220,10 @@ impl PersonalSpace {
         self.state.borrow().report_revision
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn revision(&self) -> u64 {
         self.state.borrow().revision
     }

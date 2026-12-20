@@ -6,7 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -27,11 +27,16 @@ pub(crate) const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Upper bound on consecutive `PointerDelta` or `Scroll` events coalesced per loop wakeup.
 const MAX_COALESCE_BATCH: usize = 256;
 
+struct QueuedControl {
+    msg: ControlMessage,
+    expires_at: Option<Instant>,
+}
+
 /// Non-blocking handle to a peer's dedicated priority control writer task.
 #[derive(Debug, Clone)]
 pub(crate) struct PeerControlTx {
-    high_tx: mpsc::Sender<ControlMessage>,
-    normal_tx: mpsc::Sender<ControlMessage>,
+    high_tx: mpsc::Sender<QueuedControl>,
+    normal_tx: mpsc::Sender<QueuedControl>,
     disconnect_signaled: Arc<AtomicBool>,
 }
 
@@ -41,12 +46,25 @@ impl PeerControlTx {
     /// Returns `Err(reason)` if the peer's queue overflowed (slow peer backpressure) or
     /// the writer task already terminated.
     pub(crate) fn try_send(&self, msg: ControlMessage) -> Result<(), String> {
+        self.try_send_with_expiry(msg, None)
+    }
+
+    /// Enqueues `msg` with an optional wall-clock expiration deadline enforced right before
+    /// the control writer transmits it on the QUIC stream.
+    pub(crate) fn try_send_with_expiry(
+        &self,
+        msg: ControlMessage,
+        expires_at: Option<Instant>,
+    ) -> Result<(), String> {
+        if expires_at.is_some_and(|exp| Instant::now() >= exp) {
+            return Err("control message expired before enqueue".to_owned());
+        }
         let tx = if is_high_priority(&msg) {
             &self.high_tx
         } else {
             &self.normal_tx
         };
-        match tx.try_send(msg) {
+        match tx.try_send(QueuedControl { msg, expires_at }) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err("slow peer control backpressure".to_owned()),
             Err(TrySendError::Closed(_)) => Err("peer control writer closed".to_owned()),
@@ -92,22 +110,33 @@ pub(crate) fn spawn_peer_control_writer<F>(
 where
     F: FnOnce(String) + Send + 'static,
 {
-    let (high_tx, mut high_rx) = mpsc::channel::<ControlMessage>(HIGH_PRIORITY_CONTROL_CAP);
-    let (normal_tx, mut normal_rx) = mpsc::channel::<ControlMessage>(NORMAL_PRIORITY_CONTROL_CAP);
+    let (high_tx, mut high_rx) = mpsc::channel::<QueuedControl>(HIGH_PRIORITY_CONTROL_CAP);
+    let (normal_tx, mut normal_rx) = mpsc::channel::<QueuedControl>(NORMAL_PRIORITY_CONTROL_CAP);
     let disconnect_signaled = Arc::new(AtomicBool::new(false));
     let signaled_for_task = Arc::clone(&disconnect_signaled);
 
     let handle = tokio::spawn(async move {
         let mut on_disconnect = Some(on_disconnect);
         loop {
-            let msg = tokio::select! {
+            let queued = tokio::select! {
                 biased;
                 Some(m) = high_rx.recv() => m,
                 Some(m) = normal_rx.recv() => m,
                 else => break,
             };
+            let write_timeout = if let Some(exp) = queued.expires_at {
+                let Some(remaining) = exp.checked_duration_since(Instant::now()) else {
+                    // Drop expired time-sensitive control messages (e.g. timed-out OTPs)
+                    // without sending them to the peer.
+                    continue;
+                };
+                CONTROL_WRITE_TIMEOUT.min(remaining)
+            } else {
+                CONTROL_WRITE_TIMEOUT
+            };
+            let msg = queued.msg;
 
-            match tokio::time::timeout(CONTROL_WRITE_TIMEOUT, session.send_control(&msg)).await {
+            match tokio::time::timeout(write_timeout, session.send_control(&msg)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     let reason = format!("control write error: {e}");

@@ -2,6 +2,7 @@
 //! Windows, macOS, Linux, and Android with live 2D millimeter layout updates.
 
 mod heartbeat;
+pub(crate) use heartbeat::IDLE_TIMEOUT_MS;
 mod screens;
 mod table_metadata;
 mod mobile;
@@ -35,13 +36,13 @@ use unbezel_proto::{
     DatagramFrame, DenialReason, DeskLayoutSync, DeviceCapabilityReport, DeviceId, DeviceInfo,
     DeviceMode,
     DeviceRole, DeviceUpdateStatus, DisplaySpec, Edge, FileEntry, FileOpResponse, FileReadRequest,
-    FileWritePrepareRequest, FocusState, KeyCode, KeyState, MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT,
-    MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT, MODIFIER_META_LEFT, MODIFIER_META_RIGHT,
-    MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT, MouseButton, OverwritePolicy, PayloadId,
-    PayloadOffer, PeerAccessPolicy, PermissionPolicy, RemoteCommandRequest,
-    RemoteCommandResult, RemoteDiagnosticsResponse, ScreenCaptureRequest, SharedTableItem,
-    SharedTableKind, ShelfItem, SpaceSyncMessage, UnbezelLogEntry, UpdateTriggerRequest,
-    is_modifier_in_mask,
+    FileWritePrepareRequest, FocusState, InlineClipboard, KeyCode, KeyState, MODIFIER_ALT_LEFT,
+    MODIFIER_ALT_RIGHT, MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT, MODIFIER_META_LEFT,
+    MODIFIER_META_RIGHT, MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT, MouseButton, OverwritePolicy,
+    PayloadId, PayloadKind, PayloadOffer, PeerAccessPolicy, PermissionPolicy, Platform,
+    RemoteCommandRequest, RemoteCommandResult, RemoteDiagnosticsResponse, ScreenCaptureRequest,
+    SharedTableItem, SharedTableKind, ShelfItem, SpaceSyncMessage, UnbezelLogEntry,
+    UpdateTriggerRequest, is_modifier_in_mask,
 };
 use unbezel_transport::{PeerSession, ReceivedBulkPayload};
 
@@ -82,6 +83,17 @@ const DIAG_CAP_PROBE: &str = "__unbezel_cap_diag_v1__";
 const SPACE_SYNC_CAP_PROBE: &str = "__unbezel_cap_space_v1__";
 /// Backward-compatible v3 capability probe indicating support for `ControlMessage::DeskLayoutSync`.
 const LAYOUT_SYNC_CAP_PROBE: &str = "__unbezel_cap_layout_v1__";
+/// Backward-compatible v3 capability probe indicating support for `ControlMessage::ClipboardInline`.
+pub(crate) const CLIPBOARD_INLINE_CAP_PROBE: &str = "__unbezel_cap_clip_inline_v1__";
+/// Backward-compatible v3 application-level acknowledgment prefix correlated to `InlineClipboard.id`
+/// (`"<prefix><offer_id>:<0|1>"`).
+pub(crate) const CLIPBOARD_INLINE_ACK_PREFIX: &str = "__unbezel_ack_clip_inline_v1__:";
+/// Default byte ceiling for seamless desktop auto-materialization of remote clipboard payloads (8 MiB).
+pub const DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Default byte ceiling for seamless mobile auto-materialization of remote text clipboards (256 KiB).
+pub const DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES: u64 = 256 * 1024;
+/// Strict wire-size budget for 1-RTT inline clipboard pushes on the control lane.
+pub const MAX_INLINE_CLIPBOARD_BYTES: usize = 4096;
 /// Prefix used transiently while awaiting a newly connected peer's capability advertisement.
 const DIAG_NEGOTIATING_PREFIX: &str = "diagnostics_negotiating:";
 /// Bounded grace window after connection before concluding a peer is legacy v3 without diagnostics.
@@ -115,6 +127,8 @@ pub struct HubConfig {
     pub default_edge: Edge,
     pub inbox_dir: PathBuf,
     pub poll_local_clipboard: bool,
+    /// Automatically materialize incoming `Personal` clipboard offers up to this byte limit (`0` = manual/lazy only).
+    pub auto_materialize_clipboard_max_bytes: u64,
     pub allow_agent: bool,
     pub permission_policy: PermissionPolicy,
     pub local_fingerprint: String,
@@ -144,6 +158,7 @@ impl HubConfig {
             default_edge,
             inbox_dir,
             poll_local_clipboard: true,
+            auto_materialize_clipboard_max_bytes: 0,
             allow_agent: true,
             permission_policy: PermissionPolicy::from_allow_agent(true),
             local_fingerprint: String::new(),
@@ -280,6 +295,30 @@ pub enum HubCommand {
     FocusLocal,
     EmergencyEscape,
     PublishLocalClipboardNow,
+    /// Publishes local clipboard only if its current native/bridge sequence still matches `sequence`
+    /// (prevents a delayed ordinary mobile publish from rebroadcasting a newer OTP or remote write).
+    PublishLocalClipboardIfSequence {
+        sequence: u64,
+    },
+    /// Live-updates the byte ceiling for seamless personal clipboard auto-materialization (`0` = manual only).
+    SetAutoMaterializeClipboard {
+        max_bytes: u64,
+    },
+    /// Publishes short text (such as an SMS OTP) with 1-RTT inline delivery to capable personal peers,
+    /// falling back to a standard clipboard offer for older peers.
+    PublishInlineClipboard {
+        text: String,
+        sensitive: bool,
+        label: Option<String>,
+        /// Optional exact `(device_id, conn_gen, full_fingerprint_hex)` recipients captured when
+        /// the caller accepted the OTP; excludes replacement connections and newly joined peers.
+        targets: Option<Vec<(DeviceId, u64, String)>>,
+        /// Optional deadline after which a queued request is dropped instead of delivered.
+        expires_at: Option<Instant>,
+        /// Optional reply receiving full hex fingerprints of peers that acknowledged receipt
+        /// on the ordered control stream within the bounded ack window.
+        ack_reply: Option<oneshot::Sender<Vec<String>>>,
+    },
     RequestRemoteClipboardPaste {
         mime_type: String,
     },
@@ -412,6 +451,14 @@ pub enum HubNotification {
         bytes_len: usize,
         blake3_hex: String,
         elapsed: Duration,
+    },
+    ClipboardInlineReceived {
+        offer_id: PayloadId,
+        source: DeviceId,
+        text: String,
+        sensitive: bool,
+        label: Option<String>,
+        materialized: bool,
     },
     ShelfParked(ShelfItem),
     ShelfFileReceived {
@@ -1021,6 +1068,7 @@ struct ConnectedPeer {
     supports_gen_entry_warp: bool,
     supports_space_sync: bool,
     supports_layout_sync: bool,
+    supports_clipboard_inline: bool,
     table_drops: TableDrops,
     conn_gen: u64,
     connected_at: Instant,
@@ -1040,7 +1088,23 @@ impl ConnectedPeer {
         msg: ControlMessage,
         wire_tx: &mpsc::UnboundedSender<PeerWireEvent>,
     ) -> Result<(), String> {
-        if let Err(reason) = self.control.try_send(msg) {
+        self.enqueue_with_expiry(peer_id, msg, None, wire_tx)
+    }
+
+    fn enqueue_with_expiry(
+        &self,
+        peer_id: &DeviceId,
+        msg: ControlMessage,
+        expires_at: Option<Instant>,
+        wire_tx: &mpsc::UnboundedSender<PeerWireEvent>,
+    ) -> Result<(), String> {
+        if expires_at.is_some_and(|exp| Instant::now() >= exp) {
+            return Err("control message expired before enqueue".to_owned());
+        }
+        if let Err(reason) = self.control.try_send_with_expiry(msg, expires_at) {
+            if reason == "control message expired before enqueue" {
+                return Err(reason);
+            }
             if self.control.mark_disconnect_signaled() {
                 let _ = wire_tx.send(PeerWireEvent::Disconnected {
                     peer_id: peer_id.clone(),
@@ -1059,6 +1123,21 @@ impl ConnectedPeer {
             task.abort();
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardFetchOrigin {
+    Auto,
+    Manual,
+}
+
+struct PendingInlineClipboard {
+    offer_id: PayloadId,
+    source: DeviceId,
+    source_fp: String,
+    text: String,
+    sensitive: bool,
+    expires_at: Instant,
 }
 
 #[derive(Clone)]
@@ -1149,6 +1228,11 @@ pub struct DeskHubRuntime {
     clipboard_sampled_through: u64,
     last_clipboard_offer: Option<PayloadOffer>,
     clipboard_offer_recipients: HashMap<PayloadId, HashSet<DeviceId>>,
+    pending_clipboard_fetches: HashMap<(DeviceId, u64, PayloadId, String), ClipboardFetchOrigin>,
+    pending_inline_clipboard: Option<PendingInlineClipboard>,
+    local_inline_offers: HashMap<PayloadId, String>,
+    pending_inline_acks: HashMap<(DeviceId, u64, PayloadId), (Instant, oneshot::Sender<bool>)>,
+    pending_legacy_otp_acks: HashMap<(DeviceId, u64, PayloadId), (Instant, oneshot::Sender<bool>)>,
     shelf_count: usize,
     staged_files: HashMap<PayloadId, StagedOffer>,
     active_shelf_sends: Arc<Mutex<HashSet<(DeviceId, PayloadId)>>>,
@@ -1259,6 +1343,7 @@ fn near_drawer(edge: Edge, display: DisplaySpec, x: f32, y: f32, dragging: bool)
 
 impl DeskHubRuntime {
     /// Spawns a persistent multi-peer hub runtime onto the current Tokio runtime.
+    #[allow(clippy::too_many_lines)]
     pub fn spawn(
         local_device: DeviceInfo,
         services: PlatformServices,
@@ -1321,6 +1406,11 @@ impl DeskHubRuntime {
             clipboard_sampled_through: 0,
             last_clipboard_offer: None,
             clipboard_offer_recipients: HashMap::new(),
+            pending_clipboard_fetches: HashMap::new(),
+            pending_inline_clipboard: None,
+            local_inline_offers: HashMap::new(),
+            pending_inline_acks: HashMap::new(),
+            pending_legacy_otp_acks: HashMap::new(),
             shelf_count: 0,
             staged_files: HashMap::new(),
             active_shelf_sends: Arc::new(Mutex::new(HashSet::new())),
@@ -1377,7 +1467,7 @@ impl DeskHubRuntime {
         let mut hb_tick = time::interval(self.config.heartbeat_interval);
         hb_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-        let mut cb_tick = time::interval(Duration::from_millis(500));
+        let mut cb_tick = time::interval(Duration::from_millis(300));
         cb_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let (cb_tx, mut cb_rx) =
             mpsc::unbounded_channel::<(u64, u64, Option<unbezel_platform::LocalClipboardMeta>)>();
@@ -1424,13 +1514,13 @@ impl DeskHubRuntime {
                         && previous_seq == self.last_clipboard_seq
                         && !self.peers.is_empty()
                         && self.config.device_mode != DeviceMode::Shared
-                        && meta.sequence != self.last_clipboard_seq
                     {
-                        self.last_clipboard_seq = meta.sequence;
-                        self.dispatch_engine(EngineInput::LocalClipboardChanged {
-                            mime_types: meta.mime_types,
-                            total_bytes: meta.total_bytes,
-                        });
+                        self.publish_local_clipboard_change(
+                            meta.sequence,
+                            meta.mime_types,
+                            meta.total_bytes,
+                            false,
+                        );
                     }
                     self.clipboard_sampled_through = self.clipboard_sampled_through.max(observed_gen);
                 }
@@ -1605,6 +1695,7 @@ impl DeskHubRuntime {
                 supports_gen_entry_warp: false,
                 supports_space_sync: false,
                 supports_layout_sync: false,
+                supports_clipboard_inline: false,
                 table_drops,
                 conn_gen,
                 connected_at: now,
@@ -1656,6 +1747,12 @@ impl DeskHubRuntime {
             &peer_id,
             ControlMessage::TableSyncRequest {
                 circle_id: LAYOUT_SYNC_CAP_PROBE.to_owned(),
+            },
+        );
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: CLIPBOARD_INLINE_CAP_PROBE.to_owned(),
             },
         );
 
@@ -1750,6 +1847,12 @@ impl DeskHubRuntime {
             if self.controlling_peer.as_ref() == Some(peer_id) {
                 self.release_control_lease();
             }
+            // Always reset per-source clipboard freshness when a connection generation is replaced
+            // so a live session replacing an epoch-ms one-shot session is never rejected as stale.
+            self.engine.clipboard_mut().forget_source(peer_id);
+            self.pending_clipboard_fetches
+                .retain(|(id, _, _, _), _| id != peer_id);
+            self.fail_pending_inline_acks_for_peer(peer_id);
             self.fail_pending_rpcs_for_peer(peer_id, reason);
             if release_inputs && self.engine.focus().active_device == *peer_id {
                 self.dispatch_engine(EngineInput::PeerDisconnected {
@@ -1880,6 +1983,59 @@ impl DeskHubRuntime {
                     .send(Err("file pull request timed out (TTL expired)".to_owned()));
             }
         }
+
+        let expired_acks: Vec<(DeviceId, u64, PayloadId)> = self
+            .pending_inline_acks
+            .iter()
+            .filter_map(|(k, (deadline, _))| (*deadline <= now).then_some(k.clone()))
+            .collect();
+        for key in expired_acks {
+            if let Some((_, tx)) = self.pending_inline_acks.remove(&key) {
+                let _ = tx.send(false);
+            }
+        }
+        let expired_legacy: Vec<(DeviceId, u64, PayloadId)> = self
+            .pending_legacy_otp_acks
+            .iter()
+            .filter_map(|(k, (deadline, _))| (*deadline <= now).then_some(k.clone()))
+            .collect();
+        for key in expired_legacy {
+            if let Some((_, tx)) = self.pending_legacy_otp_acks.remove(&key) {
+                let _ = tx.send(false);
+            }
+        }
+        if self
+            .pending_inline_clipboard
+            .as_ref()
+            .is_some_and(|p| p.expires_at <= now)
+        {
+            self.pending_inline_clipboard = None;
+        }
+    }
+
+    fn fail_pending_inline_acks_for_peer(&mut self, peer_id: &DeviceId) {
+        let keys: Vec<(DeviceId, u64, PayloadId)> = self
+            .pending_inline_acks
+            .keys()
+            .filter(|(id, _, _)| id == peer_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some((_, tx)) = self.pending_inline_acks.remove(&key) {
+                let _ = tx.send(false);
+            }
+        }
+        let legacy_keys: Vec<(DeviceId, u64, PayloadId)> = self
+            .pending_legacy_otp_acks
+            .keys()
+            .filter(|(id, _, _)| id == peer_id)
+            .cloned()
+            .collect();
+        for key in legacy_keys {
+            if let Some((_, tx)) = self.pending_legacy_otp_acks.remove(&key) {
+                let _ = tx.send(false);
+            }
+        }
     }
 
     fn remove_peer_internal(&mut self, peer_id: &DeviceId, reason: &str, close_quic: bool) {
@@ -1894,6 +2050,9 @@ impl DeskHubRuntime {
 
         // A bystander disconnect must not release another peer's held keys.
         self.last_busy_sent_at.remove(peer_id);
+        self.pending_clipboard_fetches
+            .retain(|(id, _, _, _), _| id != peer_id);
+        self.fail_pending_inline_acks_for_peer(peer_id);
         if self.controlling_peer.as_ref() == Some(peer_id) {
             self.release_control_lease();
         }
@@ -2068,7 +2227,7 @@ impl DeskHubRuntime {
                 }
                 peer.last_activity = Instant::now();
                 peer.heartbeat.received(peer.last_activity, false);
-                self.handle_received_bulk(&peer_id, payload);
+                self.handle_received_bulk(&peer_id, conn_gen, payload);
             }
             PeerWireEvent::BulkError {
                 peer_id,
@@ -2265,15 +2424,18 @@ impl DeskHubRuntime {
                 self.broadcast_control(&msg);
             }
             PlatformEvent::ClipboardChanged {
+                sequence,
                 mime_types,
                 total_bytes,
             } => {
                 if !self.peers.is_empty() && self.config.device_mode != DeviceMode::Shared {
-                    self.clipboard_sampled_through = self.next_conn_gen;
-                    self.dispatch_engine(EngineInput::LocalClipboardChanged {
-                        mime_types,
-                        total_bytes,
-                    });
+                    // Only advance the baseline when polling is disabled; when polling is active,
+                    // `cb_rx` establishes the post-connect baseline so a busy/failed baseline read
+                    // on Windows cannot replay offline clipboard text to a newly connected peer.
+                    if !self.config.poll_local_clipboard {
+                        self.clipboard_sampled_through = self.next_conn_gen;
+                    }
+                    self.publish_local_clipboard_change(sequence, mime_types, total_bytes, false);
                 }
             }
             PlatformEvent::EdgeFilesDropped {
@@ -2311,12 +2473,25 @@ impl DeskHubRuntime {
         match cmd {
             HubCommand::IfCurrent { .. } => return false,
             HubCommand::PasteOffer { source, id } => {
+                if self.try_materialize_pending_inline(Some((&source, id)), "text/plain") {
+                    return false;
+                }
                 if self
                     .engine
                     .clipboard()
                     .active_offer()
                     .is_some_and(|o| o.source == source && o.id == id)
                 {
+                    if let Some(peer) = self.peers.get(&source) {
+                        let conn_gen = peer.conn_gen;
+                        self.record_pending_clipboard_fetch(
+                            source,
+                            conn_gen,
+                            id,
+                            "text/plain".to_owned(),
+                            ClipboardFetchOrigin::Manual,
+                        );
+                    }
                     self.dispatch_engine(EngineInput::RequestClipboardPaste {
                         requester: self.local_device.id.clone(),
                         mime_type: "text/plain".to_owned(),
@@ -2425,7 +2600,16 @@ impl DeskHubRuntime {
                     .is_none_or(|p| p.input_control);
                 let new_input = policy.input_control;
                 let shared_table = policy.shared_table;
+                let allows_clip_fetch = policy.allows_clipboard_fetch();
                 self.peer_policies.insert(device_id.clone(), policy);
+                if !allows_clip_fetch
+                    && self
+                        .pending_inline_clipboard
+                        .as_ref()
+                        .is_some_and(|p| p.source == device_id)
+                {
+                    self.pending_inline_clipboard = None;
+                }
 
                 if !new_input && self.controlling_peer.as_ref() == Some(&device_id) {
                     self.release_control_lease();
@@ -2642,7 +2826,52 @@ impl DeskHubRuntime {
                 self.clipboard_sampled_through = self.next_conn_gen;
                 self.poll_and_publish_clipboard(true);
             }
+            HubCommand::PublishLocalClipboardIfSequence { sequence } => {
+                self.clipboard_sampled_through = self.next_conn_gen;
+                if let Ok(Some(meta)) = self.clipboard.read_local_meta()
+                    && meta.sequence == sequence
+                {
+                    self.publish_local_clipboard_change(
+                        meta.sequence,
+                        meta.mime_types,
+                        meta.total_bytes,
+                        true,
+                    );
+                }
+            }
+            HubCommand::SetAutoMaterializeClipboard { max_bytes } => {
+                self.config.auto_materialize_clipboard_max_bytes = max_bytes;
+            }
+            HubCommand::PublishInlineClipboard {
+                text,
+                sensitive,
+                label,
+                targets,
+                expires_at,
+                ack_reply,
+            } => {
+                self.publish_inline_clipboard(text, sensitive, label, targets, expires_at, ack_reply);
+            }
             HubCommand::RequestRemoteClipboardPaste { mime_type } => {
+                if self.try_materialize_pending_inline(None, &mime_type) {
+                    return false;
+                }
+                if let Some(offer) = self
+                    .engine
+                    .clipboard()
+                    .resolve_paste(&self.local_device.id, &mime_type)
+                    .cloned()
+                    && let Some(peer) = self.peers.get(&offer.source)
+                {
+                    let conn_gen = peer.conn_gen;
+                    self.record_pending_clipboard_fetch(
+                        offer.source,
+                        conn_gen,
+                        offer.id,
+                        mime_type.clone(),
+                        ClipboardFetchOrigin::Manual,
+                    );
+                }
                 let requester = self.local_device.id.clone();
                 self.dispatch_engine(EngineInput::RequestClipboardPaste {
                     requester,
@@ -3321,18 +3550,48 @@ impl DeskHubRuntime {
                 {
                     return;
                 }
+                self.pending_inline_clipboard = None;
                 self.last_clipboard_offer = Some(offer.clone());
                 let _ = self.clipboard.advertise_remote_lazy(&offer);
                 let _ = self
                     .notify_tx
                     .send(HubNotification::ClipboardOfferReceived(offer.clone()));
+                let offer_id = offer.id;
+                let auto_mime = if self.config.auto_materialize_clipboard_max_bytes > 0
+                    && offer.total_bytes > 0
+                    && offer.total_bytes <= self.config.auto_materialize_clipboard_max_bytes
+                {
+                    match &offer.kind {
+                        PayloadKind::Clipboard { mime_types } => {
+                            preferred_auto_clipboard_mime(self.local_device.platform, mime_types)
+                                .map(str::to_owned)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 self.dispatch_engine(EngineInput::RemoteClipboardOffer(offer));
+                if let Some(mime_type) = auto_mime {
+                    self.record_pending_clipboard_fetch(
+                        peer_id.clone(),
+                        conn_gen,
+                        offer_id,
+                        mime_type.clone(),
+                        ClipboardFetchOrigin::Auto,
+                    );
+                    let requester = self.local_device.id.clone();
+                    self.dispatch_engine(EngineInput::RequestClipboardPaste {
+                        requester,
+                        mime_type,
+                    });
+                }
             }
             ControlMessage::ClipboardFetchRequest {
                 offer_id,
                 mime_type,
             } => {
-                self.serve_clipboard_fetch(peer_id, offer_id, mime_type);
+                self.serve_clipboard_fetch(peer_id, conn_gen, offer_id, mime_type);
             }
             ControlMessage::ShelfPark(item) => {
                 self.shelf_count = self.shelf_count.saturating_add(1);
@@ -3575,6 +3834,25 @@ impl DeskHubRuntime {
                     }
                     return;
                 }
+                if circle_id == CLIPBOARD_INLINE_CAP_PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.supports_clipboard_inline = true;
+                    }
+                    return;
+                }
+                if let Some(rest) = circle_id.strip_prefix(CLIPBOARD_INLINE_ACK_PREFIX) {
+                    if let Some((id_str, ok_str)) = rest.split_once(':')
+                        && let Ok(offer_id) = id_str.parse::<u64>()
+                        && let Some((_, tx)) = self.pending_inline_acks.remove(&(
+                            peer_id.clone(),
+                            conn_gen,
+                            PayloadId(offer_id),
+                        ))
+                    {
+                        let _ = tx.send(ok_str == "1");
+                    }
+                    return;
+                }
                 if self.peer_shares_active_circle(peer_id, &circle_id) {
                     let now = now_epoch_ms();
                     let items: Vec<SharedTableItem> = self
@@ -3753,6 +4031,9 @@ impl DeskHubRuntime {
                     payload,
                 });
             }
+            ControlMessage::ClipboardInline(inline) => {
+                self.handle_clipboard_inline(peer_id, *inline);
+            }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
             | ControlMessage::StreamRouteUpdate(_)
@@ -3761,7 +4042,7 @@ impl DeskHubRuntime {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn handle_received_bulk(&mut self, peer_id: &DeviceId, bulk: ReceivedBulkPayload) {
+    fn handle_received_bulk(&mut self, peer_id: &DeviceId, conn_gen: u64, bulk: ReceivedBulkPayload) {
         let now_ms = self.now_ms();
         match bulk {
             ReceivedBulkPayload::Clipboard {
@@ -3771,11 +4052,12 @@ impl DeskHubRuntime {
                 blake3_hex,
                 elapsed,
             } => {
+                let is_personal_link = self
+                    .peers
+                    .get(peer_id)
+                    .is_some_and(|p| p.session.personal_link().is_some());
                 if !self.effective_peer_policy(peer_id).allows_clipboard_fetch()
-                    || (self
-                        .peers
-                        .get(peer_id)
-                        .is_some_and(|p| p.session.personal_link().is_some())
+                    || (is_personal_link
                         && self
                             .engine
                             .clipboard()
@@ -3784,16 +4066,46 @@ impl DeskHubRuntime {
                 {
                     return;
                 }
+                let fetch_origin = self.pending_clipboard_fetches.remove(&(
+                    peer_id.clone(),
+                    conn_gen,
+                    offer_id,
+                    mime_type.clone(),
+                ));
+                match fetch_origin {
+                    Some(ClipboardFetchOrigin::Auto) => {
+                        let max_bytes = self.config.auto_materialize_clipboard_max_bytes;
+                        if max_bytes == 0 || (bytes.len() as u64) > max_bytes {
+                            return;
+                        }
+                    }
+                    Some(ClipboardFetchOrigin::Manual) => {}
+                    None => {
+                        // Personal-space peers must match an explicit pending Auto or Manual fetch.
+                        if is_personal_link {
+                            return;
+                        }
+                    }
+                }
+                let auto_sync = matches!(fetch_origin, Some(ClipboardFetchOrigin::Auto));
                 self.flight.record_bulk_rx(
                     now_ms,
                     peer_id.as_str(),
                     bytes.len() as u64,
                     "clipboard",
                 );
-                if let Err(e) = self.clipboard.write_local_bytes(&mime_type, &bytes) {
+                if let Err(e) = self.clipboard.write_remote_clipboard(
+                    peer_id,
+                    offer_id,
+                    &mime_type,
+                    &bytes,
+                    false,
+                    auto_sync,
+                ) {
                     let _ = self.notify_tx.send(HubNotification::Warning(format!(
                         "write clipboard failed: {e}"
                     )));
+                    return;
                 }
                 if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
                     self.last_clipboard_seq = meta.sequence;
@@ -4288,16 +4600,410 @@ impl DeskHubRuntime {
         self.log_store.record("perf", "input", summary);
     }
 
-    fn poll_and_publish_clipboard(&mut self, force: bool) {
-        if let Ok(Some(meta)) = self.clipboard.read_local_meta()
-            && (force || meta.sequence != self.last_clipboard_seq)
+    fn record_pending_clipboard_fetch(
+        &mut self,
+        peer_id: DeviceId,
+        conn_gen: u64,
+        offer_id: PayloadId,
+        mime_type: String,
+        origin: ClipboardFetchOrigin,
+    ) {
+        let key = (peer_id, conn_gen, offer_id, mime_type);
+        if let Some(existing) = self.pending_clipboard_fetches.get_mut(&key) {
+            if origin == ClipboardFetchOrigin::Manual {
+                *existing = ClipboardFetchOrigin::Manual;
+            }
+            return;
+        }
+        if self.pending_clipboard_fetches.len() >= 64
+            && let Some(oldest) = self
+                .pending_clipboard_fetches
+                .keys()
+                .min_by_key(|(_, _, id, _)| *id)
+                .cloned()
         {
+            self.pending_clipboard_fetches.remove(&oldest);
+        }
+        self.pending_clipboard_fetches.insert(key, origin);
+    }
+
+    fn try_materialize_pending_inline(
+        &mut self,
+        filter: Option<(&DeviceId, PayloadId)>,
+        mime_type: &str,
+    ) -> bool {
+        let Some(pending) = self.pending_inline_clipboard.as_ref() else {
+            return false;
+        };
+        if Instant::now() >= pending.expires_at {
+            self.pending_inline_clipboard = None;
+            return false;
+        }
+        if mime_type != "text/plain" {
+            return false;
+        }
+        if let Some((source, id)) = filter
+            && (pending.source != *source || pending.offer_id != id)
+        {
+            return false;
+        }
+        if let Some(space) = self.config.personal_space.as_ref()
+            && !space.allows(&pending.source_fp)
+        {
+            self.pending_inline_clipboard = None;
+            return false;
+        }
+        if !self
+            .effective_peer_policy(&pending.source)
+            .allows_clipboard_fetch()
+        {
+            self.pending_inline_clipboard = None;
+            return false;
+        }
+        let (offer_id, source, text, sensitive) = {
+            let Some(pending) = self.pending_inline_clipboard.as_ref() else {
+                return false;
+            };
+            (
+                pending.offer_id,
+                pending.source.clone(),
+                pending.text.clone(),
+                pending.sensitive,
+            )
+        };
+        if let Err(e) = self.clipboard.write_remote_clipboard(
+            &source,
+            offer_id,
+            "text/plain",
+            text.as_bytes(),
+            sensitive,
+            false,
+        ) {
+            // Retain `pending_inline_clipboard` across transient OS clipboard lock failures so
+            // the user can retry manual retrieval within its original TTL.
+            let _ = self.notify_tx.send(HubNotification::Warning(format!(
+                "write clipboard failed: {e}"
+            )));
+            return true;
+        }
+        self.pending_inline_clipboard = None;
+        if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
             self.last_clipboard_seq = meta.sequence;
-            self.dispatch_engine(EngineInput::LocalClipboardChanged {
-                mime_types: meta.mime_types,
-                total_bytes: meta.total_bytes,
+        }
+        let _ = self
+            .notify_tx
+            .send(HubNotification::ClipboardMaterialized {
+                offer_id,
+                mime_type: "text/plain".to_owned(),
+                bytes_len: text.len(),
+                blake3_hex: String::new(),
+                elapsed: Duration::ZERO,
+            });
+        true
+    }
+
+    fn publish_local_clipboard_change(
+        &mut self,
+        sequence: u64,
+        mime_types: Vec<String>,
+        total_bytes: u64,
+        force: bool,
+    ) {
+        if !force && sequence == self.last_clipboard_seq {
+            return;
+        }
+        self.pending_inline_clipboard = None;
+        self.last_clipboard_seq = sequence;
+        self.dispatch_engine(EngineInput::LocalClipboardChanged {
+            mime_types,
+            total_bytes,
+        });
+    }
+
+    fn poll_and_publish_clipboard(&mut self, force: bool) {
+        if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
+            self.publish_local_clipboard_change(
+                meta.sequence,
+                meta.mime_types,
+                meta.total_bytes,
+                force,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn publish_inline_clipboard(
+        &mut self,
+        text: String,
+        sensitive: bool,
+        label: Option<String>,
+        targets: Option<Vec<(DeviceId, u64, String)>>,
+        expires_at: Option<Instant>,
+        ack_reply: Option<oneshot::Sender<Vec<String>>>,
+    ) {
+        let now = Instant::now();
+        if self.config.device_mode == DeviceMode::Shared
+            || text.is_empty()
+            || text.len() > MAX_INLINE_CLIPBOARD_BYTES
+            || expires_at.is_some_and(|exp| now >= exp)
+            || ack_reply.as_ref().is_some_and(oneshot::Sender::is_closed)
+        {
+            if let Some(reply) = ack_reply {
+                let _ = reply.send(Vec::new());
+            }
+            return;
+        }
+        let eligible: Vec<(DeviceId, u64, String, bool)> = if let Some(pinned) = targets {
+            pinned
+                .into_iter()
+                .filter_map(|(id, expected_gen, expected_fp)| {
+                    let peer = self.peers.get(&id)?;
+                    if peer.conn_gen != expected_gen || peer.session.is_closed() {
+                        return None;
+                    }
+                    let actual_fp = peer.session.remote_fingerprint().full_hex();
+                    if !actual_fp.eq_ignore_ascii_case(&expected_fp)
+                        || !self.effective_peer_policy(&id).allows_clipboard_auto_sync()
+                    {
+                        return None;
+                    }
+                    Some((id, peer.conn_gen, actual_fp, peer.supports_clipboard_inline))
+                })
+                .collect()
+        } else {
+            self.peers
+                .iter()
+                .filter(|(id, peer)| {
+                    !peer.session.is_closed()
+                        && self.effective_peer_policy(id).allows_clipboard_auto_sync()
+                })
+                .map(|(id, peer)| {
+                    (
+                        id.clone(),
+                        peer.conn_gen,
+                        peer.session.remote_fingerprint().full_hex(),
+                        peer.supports_clipboard_inline,
+                    )
+                })
+                .collect()
+        };
+        if eligible.is_empty() {
+            if let Some(reply) = ack_reply {
+                let _ = reply.send(Vec::new());
+            }
+            return;
+        }
+
+        self.pending_inline_clipboard = None;
+        self.clipboard_sampled_through = self.next_conn_gen;
+        if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
+            self.last_clipboard_seq = meta.sequence;
+        }
+        let offer = self.engine.clipboard_mut().publish_local(
+            self.local_device.id.clone(),
+            vec!["text/plain".to_owned()],
+            text.len() as u64,
+        );
+
+        let clean_label = label
+            .map(|s| s.trim().chars().take(48).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let inline_msg = ControlMessage::ClipboardInline(Box::new(InlineClipboard {
+            id: offer.id,
+            source: offer.source.clone(),
+            generation: offer.generation,
+            text: text.clone(),
+            sensitive,
+            label: clean_label,
+        }));
+
+        let want_ack = ack_reply.is_some();
+        let ack_deadline = expires_at.map_or_else(
+            || now + Duration::from_millis(1200),
+            |exp| exp.min(now + Duration::from_millis(1200)),
+        );
+        let mut waiters: Vec<(String, oneshot::Receiver<bool>)> = Vec::new();
+        let mut legacy_recipients = HashSet::new();
+        for (peer_id, conn_gen, fp, supports_inline) in eligible {
+            if supports_inline {
+                if self
+                    .enqueue_control_with_expiry(&peer_id, inline_msg.clone(), expires_at)
+                    .is_ok()
+                    && want_ack
+                {
+                    let (tx, rx) = oneshot::channel();
+                    self.pending_inline_acks
+                        .insert((peer_id, conn_gen, offer.id), (ack_deadline, tx));
+                    waiters.push((fp, rx));
+                }
+            } else {
+                legacy_recipients.insert(peer_id.clone());
+                if self
+                    .enqueue_control_with_expiry(
+                        &peer_id,
+                        ControlMessage::ClipboardOffer(offer.clone()),
+                        expires_at,
+                    )
+                    .is_ok()
+                    && want_ack
+                {
+                    // Legacy confirmation completes only when the peer fetches and finishes reading
+                    // the bulk clipboard stream in `serve_clipboard_fetch`.
+                    let (tx, rx) = oneshot::channel();
+                    self.pending_legacy_otp_acks
+                        .insert((peer_id, conn_gen, offer.id), (ack_deadline, tx));
+                    waiters.push((fp, rx));
+                }
+            }
+        }
+        if !legacy_recipients.is_empty() {
+            if self.clipboard_offer_recipients.len() >= 32
+                && let Some(oldest) = self.clipboard_offer_recipients.keys().min().copied()
+            {
+                self.clipboard_offer_recipients.remove(&oldest);
+            }
+            self.clipboard_offer_recipients
+                .insert(offer.id, legacy_recipients);
+            if self.local_inline_offers.len() >= 8
+                && let Some(oldest) = self.local_inline_offers.keys().min().copied()
+            {
+                self.local_inline_offers.remove(&oldest);
+            }
+            self.local_inline_offers.insert(offer.id, text);
+        }
+        if let Some(reply) = ack_reply {
+            if waiters.is_empty() {
+                let _ = reply.send(Vec::new());
+            } else {
+                tokio::spawn(async move {
+                    let mut confirmed = Vec::with_capacity(waiters.len());
+                    let mut set = tokio::task::JoinSet::new();
+                    for (fp, rx) in waiters {
+                        set.spawn(async move { matches!(rx.await, Ok(true)).then_some(fp) });
+                    }
+                    while let Ok(Some(res)) = tokio::time::timeout(
+                        ack_deadline.saturating_duration_since(Instant::now()),
+                        set.join_next(),
+                    )
+                    .await
+                    {
+                        if let Ok(Some(fp)) = res {
+                            confirmed.push(fp);
+                        }
+                    }
+                    set.abort_all();
+                    let _ = reply.send(confirmed);
+                });
+            }
+        }
+    }
+
+    fn send_clipboard_inline_ack(&self, peer_id: &DeviceId, offer_id: PayloadId, accepted: bool) {
+        let _ = self.enqueue_control(
+            peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: format!(
+                    "{CLIPBOARD_INLINE_ACK_PREFIX}{}:{}",
+                    offer_id.0,
+                    u8::from(accepted)
+                ),
+            },
+        );
+    }
+
+    fn handle_clipboard_inline(&mut self, peer_id: &DeviceId, inline: InlineClipboard) {
+        let policy_allows = self.effective_peer_policy(peer_id).allows_clipboard_auto_sync();
+        if inline.source != *peer_id || !policy_allows {
+            return;
+        }
+        if self.config.device_mode == DeviceMode::Shared
+            || inline.text.is_empty()
+            || inline.text.len() > MAX_INLINE_CLIPBOARD_BYTES
+        {
+            self.send_clipboard_inline_ack(peer_id, inline.id, false);
+            return;
+        }
+        let offer = PayloadOffer {
+            id: inline.id,
+            source: inline.source.clone(),
+            generation: inline.generation,
+            kind: PayloadKind::Clipboard {
+                mime_types: vec!["text/plain".to_owned()],
+            },
+            total_bytes: inline.text.len() as u64,
+            lazy: false,
+        };
+        if !self.engine.clipboard().is_fresh(&offer) {
+            self.send_clipboard_inline_ack(peer_id, inline.id, false);
+            return;
+        }
+        let source_fp = self
+            .peers
+            .get(peer_id)
+            .map_or_default(|p| p.session.remote_fingerprint().full_hex());
+        self.last_clipboard_offer = Some(offer.clone());
+        let _ = self.clipboard.advertise_remote_lazy(&offer);
+        self.dispatch_engine(EngineInput::RemoteClipboardOffer(offer));
+
+        let now_ms = self.now_ms();
+        self.flight.record_bulk_rx(
+            now_ms,
+            peer_id.as_str(),
+            inline.text.len() as u64,
+            "clipboard_inline",
+        );
+
+        let mut materialized = false;
+        if self.config.auto_materialize_clipboard_max_bytes > 0 {
+            match self.clipboard.write_remote_clipboard(
+                peer_id,
+                inline.id,
+                "text/plain",
+                inline.text.as_bytes(),
+                inline.sensitive,
+                true,
+            ) {
+                Ok(()) => {
+                    materialized = true;
+                    self.pending_inline_clipboard = None;
+                    if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
+                        self.last_clipboard_seq = meta.sequence;
+                    }
+                }
+                Err(e) => {
+                    let _ = self.notify_tx.send(HubNotification::Warning(format!(
+                        "write clipboard failed: {e}"
+                    )));
+                }
+            }
+        }
+        if !materialized {
+            let ttl = Duration::from_secs(if inline.sensitive { 120 } else { 300 });
+            self.pending_inline_clipboard = Some(PendingInlineClipboard {
+                offer_id: inline.id,
+                source: inline.source.clone(),
+                source_fp,
+                text: inline.text.clone(),
+                sensitive: inline.sensitive,
+                expires_at: Instant::now() + ttl,
             });
         }
+        self.send_clipboard_inline_ack(peer_id, inline.id, true);
+
+        let clean_label = inline
+            .label
+            .map(|s| s.trim().chars().take(48).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let _ = self
+            .notify_tx
+            .send(HubNotification::ClipboardInlineReceived {
+                offer_id: inline.id,
+                source: inline.source,
+                text: inline.text,
+                sensitive: inline.sensitive,
+                label: clean_label,
+                materialized,
+            });
     }
 
     async fn stage_and_park_files(&mut self, edge: Edge, paths: Vec<PathBuf>, now_ms: u64) {
@@ -4438,7 +5144,14 @@ impl DeskHubRuntime {
         Ok(count)
     }
 
-    fn serve_clipboard_fetch(&self, peer_id: &DeviceId, offer_id: PayloadId, mime_type: String) {
+    #[allow(clippy::too_many_lines)]
+    fn serve_clipboard_fetch(
+        &mut self,
+        peer_id: &DeviceId,
+        conn_gen: u64,
+        offer_id: PayloadId,
+        mime_type: String,
+    ) {
         // Gate 3 (Fetch): strictly enforce per-peer clipboard isolation & offer recipient allowlist.
         if !self.effective_peer_policy(peer_id).allows_clipboard_fetch() {
             return;
@@ -4462,50 +5175,83 @@ impl DeskHubRuntime {
         {
             return;
         }
+        let inline_payload = if mime_type == "text/plain" {
+            self.local_inline_offers
+                .get(&offer_id)
+                .map(|s| s.as_bytes().to_vec())
+        } else {
+            None
+        };
+        let legacy_ack = self
+            .pending_legacy_otp_acks
+            .remove(&(peer_id.clone(), conn_gen, offer_id))
+            .map(|(_, tx)| tx);
         let expected_sequence = self.last_clipboard_seq;
         let clipboard = Arc::clone(&self.clipboard);
         let session = peer.session.clone();
         let notify = self.notify_tx.clone();
         let bulk_tx_counter = self.flight.bulk_bytes_tx_counter();
         tokio::spawn(async move {
-            let bytes = match tokio::task::spawn_blocking(move || {
-                if signed
-                    && clipboard
-                        .read_local_meta()?
-                        .is_some_and(|m| m.sequence != expected_sequence)
+            let bytes = if let Some(inline_bytes) = inline_payload {
+                (mime_type, inline_bytes)
+            } else {
+                match tokio::task::spawn_blocking(move || {
+                    if signed
+                        && clipboard
+                            .read_local_meta()?
+                            .is_some_and(|m| m.sequence != expected_sequence)
+                    {
+                        return Err(unbezel_platform::PlatformError::Clipboard(
+                            "剪贴板已更新".into(),
+                        ));
+                    }
+                    clipboard.read_local_bytes(&mime_type).map(|b| (mime_type, b))
+                })
+                .await
                 {
-                    return Err(unbezel_platform::PlatformError::Clipboard(
-                        "剪贴板已更新".into(),
-                    ));
-                }
-                clipboard.read_local_bytes(&mime_type).map(|b| (mime_type, b))
-            })
-            .await
-            {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(e)) => {
-                    let _ = notify.send(HubNotification::Warning(format!(
-                        "read local clipboard failed: {e}"
-                    )));
-                    return;
-                }
-                Err(e) => {
-                    let _ = notify.send(HubNotification::Warning(format!(
-                        "clipboard worker join failed: {e}"
-                    )));
-                    return;
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => {
+                        if let Some(tx) = legacy_ack {
+                            let _ = tx.send(false);
+                        }
+                        let _ = notify.send(HubNotification::Warning(format!(
+                            "read local clipboard failed: {e}"
+                        )));
+                        return;
+                    }
+                    Err(e) => {
+                        if let Some(tx) = legacy_ack {
+                            let _ = tx.send(false);
+                        }
+                        let _ = notify.send(HubNotification::Warning(format!(
+                            "clipboard worker join failed: {e}"
+                        )));
+                        return;
+                    }
                 }
             };
             let byte_len = bytes.1.len() as u64;
-            if let Err(e) = session
-                .send_clipboard_bulk(offer_id, bytes.0, &bytes.1)
-                .await
-            {
+            let send_res = if legacy_ack.is_some() {
+                session
+                    .send_clipboard_bulk_confirmed(offer_id, bytes.0, &bytes.1)
+                    .await
+            } else {
+                session
+                    .send_clipboard_bulk(offer_id, bytes.0, &bytes.1)
+                    .await
+            };
+            if let Err(e) = send_res {
+                if let Some(tx) = legacy_ack {
+                    let _ = tx.send(false);
+                }
                 let _ = notify.send(HubNotification::Warning(format!(
                     "clipboard bulk send failed: {e}"
                 )));
             } else {
                 bulk_tx_counter.fetch_add(byte_len, Ordering::Relaxed);
+                if let Some(tx) = legacy_ack {
+                    let _ = tx.send(true);
+                }
             }
         });
     }
@@ -4554,10 +5300,19 @@ impl DeskHubRuntime {
     }
 
     fn enqueue_control(&self, peer_id: &DeviceId, msg: ControlMessage) -> Result<(), String> {
+        self.enqueue_control_with_expiry(peer_id, msg, None)
+    }
+
+    fn enqueue_control_with_expiry(
+        &self,
+        peer_id: &DeviceId,
+        msg: ControlMessage,
+        expires_at: Option<Instant>,
+    ) -> Result<(), String> {
         let Some(peer) = self.peers.get(peer_id) else {
             return Err(format!("peer `{peer_id}` is not connected"));
         };
-        peer.enqueue(peer_id, msg, &self.wire_tx)
+        peer.enqueue_with_expiry(peer_id, msg, expires_at, &self.wire_tx)
     }
 
     fn broadcast_control(&self, msg: &ControlMessage) {
@@ -5297,6 +6052,14 @@ impl DeskHubRuntime {
         for (_, entry) in self.pending_diagnostics.drain() {
             let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
+        for (_, (_, tx)) in self.pending_inline_acks.drain() {
+            let _ = tx.send(false);
+        }
+        for (_, (_, tx)) in self.pending_legacy_otp_acks.drain() {
+            let _ = tx.send(false);
+        }
+        self.pending_clipboard_fetches.clear();
+        self.pending_inline_clipboard = None;
         for (_, entry) in self.peers.drain() {
             entry.abort_all();
             entry.session.close("hub shutdown");
@@ -5344,6 +6107,18 @@ fn sweep_expired_rpc_map<T>(
                 .send(Err(format!("{label} request timed out (TTL expired)")));
         }
     }
+}
+
+fn preferred_auto_clipboard_mime(platform: Platform, mime_types: &[String]) -> Option<&str> {
+    if mime_types.iter().any(|m| m == "text/plain") {
+        return Some("text/plain");
+    }
+    if !matches!(platform, Platform::Android | Platform::Ios)
+        && mime_types.iter().any(|m| m == "image/png")
+    {
+        return Some("image/png");
+    }
+    None
 }
 
 fn now_epoch_ms() -> u64 {

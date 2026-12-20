@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
+mod ios_udp;
+
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
@@ -469,7 +472,7 @@ impl QuicNode {
             .map_err(|e| TransportError::Tls(format!("invalid max_udp_payload_size: {e}")))?;
 
         let primary_socket = bind_tuned_udp_socket(bind_addr)?;
-        let mut endpoint = Endpoint::new(
+        let mut endpoint = make_endpoint(
             endpoint_cfg.clone(),
             Some(server_cfg.clone()),
             primary_socket,
@@ -483,7 +486,7 @@ impl QuicNode {
         let bulk_bind_addr = SocketAddr::new(bind_addr.ip(), 0);
         let bulk_socket = bind_tuned_udp_socket(bulk_bind_addr)?;
         let mut bulk_endpoint =
-            Endpoint::new(endpoint_cfg.clone(), None, bulk_socket, Arc::clone(&runtime))?;
+            make_endpoint(endpoint_cfg.clone(), None, bulk_socket, Arc::clone(&runtime))?;
         bulk_endpoint.set_default_client_config(bulk_client_cfg.clone());
 
         // Three additional dedicated OS UDP sockets for 4-lane parallel striping across CPU cores.
@@ -493,7 +496,7 @@ impl QuicNode {
         let mut stripe_tasks_vec = Vec::with_capacity(EXTRA_STRIPE_LANES);
         for port_slot in &mut stripe_ports {
             let sock = bind_tuned_udp_socket(bulk_bind_addr)?;
-            let mut ep = Endpoint::new(
+            let mut ep = make_endpoint(
                 endpoint_cfg.clone(),
                 Some(server_cfg.clone()),
                 sock,
@@ -2359,6 +2362,28 @@ impl PeerSession {
         write_clipboard_bulk(&mut send, offer_id, mime_type, bytes).await
     }
 
+    /// Streams clipboard bytes and awaits QUIC transport delivery confirmation (`stopped()`)
+    /// so ephemeral one-shot callers do not tear down the connection before bytes are acked.
+    pub async fn send_clipboard_bulk_confirmed(
+        &self,
+        offer_id: PayloadId,
+        mime_type: String,
+        bytes: &[u8],
+    ) -> Result<SentBulkSummary, TransportError> {
+        let mut send = self.bulk_conn().open_uni().await?;
+        let _ = send.set_priority(self.interactive_bulk_priority());
+        let summary = write_clipboard_bulk(&mut send, offer_id, mime_type, bytes).await?;
+        match send.stopped().await {
+            Ok(None) => Ok(summary),
+            Ok(Some(code)) => Err(TransportError::Handshake(format!(
+                "clipboard bulk stream reset by peer (code={code})"
+            ))),
+            Err(e) => Err(TransportError::Handshake(format!(
+                "clipboard bulk confirmation failed: {e}"
+            ))),
+        }
+    }
+
     /// Lane 3 (M3/Wave-2): Streams a local file from disk with adaptive LZ4 compression, parallel
     /// 4-stream striping for files `>= 16 MiB`, and end-to-end uncompressed BLAKE3 verification.
     pub async fn send_shelf_file_bulk(
@@ -2778,6 +2803,20 @@ fn build_bulk_client_config(
     let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
     client_cfg.transport_config(build_bulk_transport_config(cfg, false)?);
     Ok(client_cfg)
+}
+
+fn make_endpoint(
+    config: EndpointConfig,
+    server: Option<ServerConfig>,
+    socket: std::net::UdpSocket,
+    runtime: Arc<dyn quinn::Runtime>,
+) -> std::io::Result<Endpoint> {
+    // Also run the transport suite with the iOS adapter on macOS.
+    #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
+    let socket = ios_udp::wrap(socket)?;
+    #[cfg(not(any(target_os = "ios", all(test, target_os = "macos"))))]
+    let socket = runtime.wrap_udp_socket(socket)?;
+    Endpoint::new_with_abstract_socket(config, server, socket, runtime)
 }
 
 fn bind_tuned_udp_socket(addr: SocketAddr) -> Result<std::net::UdpSocket, TransportError> {

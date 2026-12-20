@@ -2254,6 +2254,20 @@ unsafe fn objc_send_id_isize(receiver: ObjcId, sel: ObjcSel, arg1: isize) -> Obj
     }
 }
 
+unsafe fn objc_send_isize_id_id(
+    receiver: ObjcId,
+    sel: ObjcSel,
+    arg1: ObjcId,
+    arg2: ObjcId,
+) -> isize {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, id, id) -> NSInteger`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId) -> isize =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1, arg2)
+    }
+}
+
 unsafe fn objc_send_void_id(receiver: ObjcId, sel: ObjcSel, arg1: ObjcId) {
     // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, id) -> void`.
     unsafe {
@@ -2681,6 +2695,109 @@ impl ClipboardBackend for MacClipboardBackend {
             write_result.map_err(|msg| PlatformError::Clipboard(msg.to_owned()))
         }
     }
+
+    fn write_local_text(&self, text: &str, sensitive: bool) -> Result<(), PlatformError> {
+        if !sensitive {
+            return self.write_local_bytes("text/plain", text.as_bytes());
+        }
+        let objc = PasteboardObjc::get()?;
+        let _lock = self
+            .pasteboard_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _pool = AutoreleasePool::push();
+
+        // SAFETY: Validated AppKit NSPasteboard Objective-C runtime selectors inside an autorelease pool.
+        unsafe {
+            let pb = self.pasteboard_handle(objc)?;
+            let _ = objc_send_isize(pb, objc.sel_clear_contents.0);
+
+            let raw = text.as_bytes();
+            let alloc_str = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
+            if alloc_str.is_null() {
+                return Err(PlatformError::Clipboard("NSString alloc returned null".to_owned()));
+            }
+            let ptr = if raw.is_empty() {
+                b"".as_ptr().cast::<c_void>()
+            } else {
+                raw.as_ptr().cast::<c_void>()
+            };
+            let ns_str = objc_send_id_ptr_usize_usize(
+                alloc_str,
+                objc.sel_init_with_bytes_length_encoding.0,
+                ptr,
+                raw.len(),
+                NS_UTF8_STRING_ENCODING,
+            );
+            if ns_str.is_null() {
+                return Err(PlatformError::Clipboard(
+                    "NSString initWithBytes:length:encoding: returned null".to_owned(),
+                ));
+            }
+            let ok = objc_send_bool_id_id(
+                pb,
+                objc.sel_set_string_for_type.0,
+                ns_str,
+                NSPasteboardTypeString,
+            );
+            objc_send_void(ns_str, objc.sel_release.0);
+
+            if ok {
+                let cls_array = objc_getClass(c"NSArray".as_ptr());
+                let sel_array_with_obj = sel_registerName(c"arrayWithObject:".as_ptr());
+                let sel_add_types = sel_registerName(c"addTypes:owner:".as_ptr());
+                let empty_data = objc_send_id_ptr_usize(
+                    objc.cls_data.0,
+                    objc.sel_data_with_bytes_length.0,
+                    ptr::null(),
+                    0,
+                );
+                if !cls_array.is_null() && !empty_data.is_null() {
+                    for marker in [
+                        "org.nspasteboard.TransientType",
+                        "org.nspasteboard.ConcealedType",
+                    ] {
+                        let alloc_m = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
+                        if alloc_m.is_null() {
+                            continue;
+                        }
+                        let ns_marker = objc_send_id_ptr_usize_usize(
+                            alloc_m,
+                            objc.sel_init_with_bytes_length_encoding.0,
+                            marker.as_ptr().cast::<c_void>(),
+                            marker.len(),
+                            NS_UTF8_STRING_ENCODING,
+                        );
+                        if ns_marker.is_null() {
+                            continue;
+                        }
+                        let arr = objc_send_id_id(cls_array, sel_array_with_obj, ns_marker);
+                        if !arr.is_null() {
+                            let _ = objc_send_isize_id_id(pb, sel_add_types, arr, ptr::null_mut());
+                            let _ = objc_send_bool_id_id(
+                                pb,
+                                objc.sel_set_data_for_type.0,
+                                empty_data,
+                                ns_marker,
+                            );
+                        }
+                        objc_send_void(ns_marker, objc.sel_release.0);
+                    }
+                }
+            }
+
+            let new_count = objc_send_isize(pb, objc.sel_change_count.0);
+            self.last_change_count.store(new_count, Ordering::Release);
+
+            if ok {
+                Ok(())
+            } else {
+                Err(PlatformError::Clipboard(
+                    "NSPasteboard setString:forType: returned NO".to_owned(),
+                ))
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -3061,6 +3178,51 @@ mod tests {
             png
         );
         assert!(reader.read_local_bytes("text/plain").is_err());
+    }
+
+    #[test]
+    fn clipboard_sensitive_text_sets_transient_and_concealed_markers_without_echo() {
+        let writer = MacClipboardBackend::new_unique_for_test().expect("unique pasteboard");
+        let reader = writer.attach_test_peer().expect("attach reader");
+
+        writer
+            .write_local_text("482910", true)
+            .expect("write sensitive otp");
+        assert_eq!(
+            writer.read_local_meta().expect("writer echo check"),
+            None,
+            "sensitive write must suppress echo"
+        );
+        assert_eq!(
+            reader
+                .read_local_bytes("text/plain")
+                .expect("read sensitive text"),
+            b"482910"
+        );
+
+        let objc = PasteboardObjc::get().expect("objc");
+        let _pool = AutoreleasePool::push();
+        unsafe {
+            let pb = reader.pasteboard_handle(objc).expect("pb");
+            let types = objc_send_id(pb, objc.sel_types.0);
+            assert!(!types.is_null());
+            for marker in [
+                "org.nspasteboard.TransientType",
+                "org.nspasteboard.ConcealedType",
+            ] {
+                let alloc_m = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
+                let ns_marker = objc_send_id_ptr_usize_usize(
+                    alloc_m,
+                    objc.sel_init_with_bytes_length_encoding.0,
+                    marker.as_ptr().cast::<c_void>(),
+                    marker.len(),
+                    NS_UTF8_STRING_ENCODING,
+                );
+                let present = objc_send_bool_id(types, objc.sel_contains_object.0, ns_marker);
+                objc_send_void(ns_marker, objc.sel_release.0);
+                assert!(present, "expected pasteboard marker {marker}");
+            }
+        }
     }
 
     #[test]

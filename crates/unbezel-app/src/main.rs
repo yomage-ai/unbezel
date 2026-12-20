@@ -1458,6 +1458,7 @@ impl UnbezelApp {
         self.render_incoming_files(ui);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_clipboard(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         ui.separator();
@@ -1479,17 +1480,26 @@ impl UnbezelApp {
                 .text_sm()
                 .truncate();
             } else {
-                ui.text("在「我的设备」间复制和粘贴文本或图片。加入茶几不会自动共享个人剪贴板。")
-                    .text_sm()
-                    .muted();
+                ui.text(if self.snap.auto_sync_clipboard {
+                    "已自动同步「我的设备」间的文本、图片（≤ 8 MB）与短信验证码，可直接粘贴。加入茶几不会共享个人剪贴板。"
+                } else {
+                    "已在设置中关闭自动同步，可展开下方手动拉取。加入茶几不会共享个人剪贴板。"
+                })
+                .text_sm()
+                .muted();
             }
             ui.collapsible("手动同步与读写").children(|ui| {
+                let has_retained_inline = self
+                    .snap
+                    .last_offer
+                    .as_ref()
+                    .is_some_and(|offer| offer.retained_inline);
                 ui.row().gap(8).children(|ui| {
                     if ui
                         .button("手动拉取远端剪贴板")
                         .outline()
                         .small()
-                        .disabled(self.snap.connected_peers.is_empty())
+                        .disabled(self.snap.connected_peers.is_empty() && !has_retained_inline)
                         .clicked()
                     {
                         self.send(UiCommand::PasteRemoteClipboard);
@@ -2615,6 +2625,19 @@ impl UnbezelApp {
                             }
                         });
                     });
+
+                ui.separator();
+
+                let mut auto_clip = self.snap.auto_sync_clipboard;
+                if render_pref_switch(
+                    ui,
+                    "我的设备间自动同步剪贴板",
+                    "自动写入在线个人设备复制的文本、截图（≤ 8 MB）与短信验证码，可直接粘贴；不影响共享茶几。",
+                    &mut auto_clip,
+                ) {
+                    self.snap.auto_sync_clipboard = auto_clip;
+                    self.send(UiCommand::SetAutoSyncClipboard { enabled: auto_clip });
+                }
 
                 ui.separator();
 

@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -17,6 +18,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PersistableBundle
 import android.os.SystemClock
 import android.util.Base64
 import androidx.core.app.NotificationCompat
@@ -62,6 +64,45 @@ class UnbezelService : Service(), UnbezelCallback {
         private const val CHANNEL_ID = "unbezel_live"
         private const val NOTIF_ID = 1001
         private const val SHELF_TIMEOUT_MS = 60_000L
+
+        internal const val EXTRA_UNBEZEL_WRITE_ORIGIN = "com.yomage.unbezel.clipboard_write_origin"
+        internal const val EXTRA_UNBEZEL_WRITE_ID = "com.yomage.unbezel.clipboard_write_id"
+        private val processOriginToken: String = java.util.UUID.randomUUID().toString()
+        private val nextWriteSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
+        internal fun buildOwnClip(label: String, text: String, sensitive: Boolean): ClipData {
+            val clip = ClipData.newPlainText(label, text)
+            val writeId = nextWriteSeq.incrementAndGet()
+            val extras = PersistableBundle().apply {
+                putString(EXTRA_UNBEZEL_WRITE_ORIGIN, processOriginToken)
+                putLong(EXTRA_UNBEZEL_WRITE_ID, writeId)
+                if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+            clip.description.extras = extras
+            return clip
+        }
+
+        internal fun isOwnClipboardDescription(desc: ClipDescription?): Boolean {
+            val extras = desc?.extras ?: return false
+            return extras.getString(EXTRA_UNBEZEL_WRITE_ORIGIN) == processOriginToken &&
+                extras.getLong(EXTRA_UNBEZEL_WRITE_ID, 0L) > 0L
+        }
+
+        internal fun extractPublishableLocalClipboard(
+            context: Context,
+            cm: ClipboardManager,
+            connected: Boolean
+        ): String? {
+            if (!connected) return null
+            if (isOwnClipboardDescription(cm.primaryClipDescription)) return null
+            val clip = cm.primaryClip ?: return null
+            if (isOwnClipboardDescription(clip.description)) return null
+            if (clip.itemCount == 0) return null
+            val text = clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
+            return text.ifEmpty { null }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -69,7 +110,6 @@ class UnbezelService : Service(), UnbezelCallback {
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var initializedRole: String? = null
     @Volatile private var engineGeneration = 0L
-    private var lastWrittenClip: String = ""
     @Volatile
     private var lastAccessibilityWarnAtMs: Long = 0L
     private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
@@ -107,10 +147,9 @@ class UnbezelService : Service(), UnbezelCallback {
     }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        val text = readLocalClipboardText()
-        val echo = text == lastWrittenClip
-        lastWrittenClip = ""
-        if (!echo && text.isNotEmpty() && PersonalDevices.connected) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val text = extractPublishableLocalClipboard(this, cm, PersonalDevices.connected)
+        if (text != null) {
             UnbezelNative.nativePushClipboard(text)
         }
     }
@@ -510,6 +549,18 @@ class UnbezelService : Service(), UnbezelCallback {
             "input" -> if (obj.optString("route") == PersonalDevices.viewTarget) onRemoteActionResultJson(obj.toString())
             "sent" -> if (obj.optBoolean("ok")) UnbezelState.emitNotice("ok", "文件已发出，等待对方接收")
                 else UnbezelState.emitNotice("error", obj.optString("message"))
+            "clipboard_inline" -> {
+                val src = obj.optString("source", "设备")
+                val sensitive = obj.optBoolean("sensitive", false)
+                val len = obj.optInt("len", 0)
+                val label = obj.optString("label", "").trim()
+                val origin = if (label.isNotEmpty()) "$src · $label" else src
+                if (sensitive) {
+                    UnbezelState.appendLog("ok", "已自动复制来自 $origin 的验证码（$len 位）")
+                } else {
+                    UnbezelState.appendLog("ok", "已自动同步来自 $origin 的剪贴板（$len 字）")
+                }
+            }
             "error" -> UnbezelState.emitNotice("error", obj.getString("message"))
         }
     }
@@ -563,14 +614,35 @@ class UnbezelService : Service(), UnbezelCallback {
         UnbezelAccessibilityService.instance?.handleTypeText(text)
     }
 
-    override fun onClipboardWrite(text: String) {
+    override fun onClipboardWrite(text: String, sensitive: Boolean, autoSync: Boolean) {
         mainHandler.post {
-            lastWrittenClip = text
-            UnbezelState.lastRemoteClipboard = text
-            UnbezelState.clipboardStatus = "已写入本机剪贴板（${text.length} 字）"
+            UnbezelState.lastRemoteClipboard = if (sensitive) {
+                "验证码已复制到本机剪贴板（${text.length} 位）"
+            } else {
+                text
+            }
+            UnbezelState.clipboardStatus = when {
+                sensitive && autoSync -> "已自动同步验证码到本机剪贴板（${text.length} 位）"
+                sensitive -> "已手动拉取验证码到本机剪贴板（${text.length} 位）"
+                autoSync -> "已自动同步到本机剪贴板（${text.length} 字）"
+                else -> "已手动拉取到本机剪贴板（${text.length} 字）"
+            }
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("Unbezel", text))
-            UnbezelState.emitNotice("ok", "已写入本机剪贴板（${text.length} 字）")
+            val clip = buildOwnClip(
+                label = if (sensitive) "Unbezel 验证码" else "Unbezel",
+                text = text,
+                sensitive = sensitive
+            )
+            cm.setPrimaryClip(clip)
+            UnbezelState.emitNotice(
+                "ok",
+                when {
+                    sensitive && autoSync -> "已同步验证码到本机剪贴板"
+                    sensitive -> "已拉取验证码到本机剪贴板"
+                    autoSync -> "已自动同步剪贴板（${text.length} 字）"
+                    else -> "已拉取剪贴板到本机（${text.length} 字）"
+                }
+            )
             UnbezelState.notifyChanged()
         }
     }

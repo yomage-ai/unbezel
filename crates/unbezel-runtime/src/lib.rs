@@ -28,8 +28,9 @@ pub mod telemetry;
 pub use agent_exec::execute_agent_action;
 pub use audit::{AuditAndCallerState, CallerRecord};
 pub use hub::{
-    DeskHubClient, DeskHubHandle, DeskHubRuntime, DrawerPlacement, HubCommand, HubConfig, HubNotification,
-    HubPeerSnapshot,
+    DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES,
+    DeskHubClient, DeskHubHandle, DeskHubRuntime, DrawerPlacement, HubCommand, HubConfig,
+    HubNotification, HubPeerSnapshot, MAX_INLINE_CLIPBOARD_BYTES,
 };
 pub use ipc::{
     AppIpcRequest, ControlEndpointInfo, DaemonControlState, IpcCommand, IpcServerGuard,
@@ -53,5 +54,6 @@ pub use telemetry::{
     FlightRecorder, PeerRttStats, TelemetryCounters,
 };
 pub use unbezel_core::{
-    Alignment, SEAM_EPSILON_MM, default_alignment_for_edge, screens_can_cross,
+    Alignment, ExtractedOtp, SEAM_EPSILON_MM, default_alignment_for_edge, extract_sms_otp,
+    screens_can_cross,
 };

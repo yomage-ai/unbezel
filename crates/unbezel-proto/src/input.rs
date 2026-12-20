@@ -11,7 +11,7 @@ use crate::{
         DeviceCapabilityReport, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
         RemoteCommandRequest, RemoteCommandResult,
     },
-    payload::{PayloadId, PayloadOffer, ShelfItem},
+    payload::{InlineClipboard, PayloadId, PayloadOffer, ShelfItem},
     stream::StreamRoute,
     update::{DeviceUpdateStatus, UpdateTriggerRequest},
 };
@@ -386,4 +386,6 @@ pub enum ControlMessage {
     SpaceSync(Box<crate::SpaceSyncMessage>),
     /// Synchronized physical screen layout across a user's Personal devices (negotiated via probe).
     DeskLayoutSync(Box<crate::DeskLayoutSync>),
+    /// Instant 1-RTT inline text clipboard push (negotiated via probe; used for OTP / short sensitive text).
+    ClipboardInline(Box<InlineClipboard>),
 }

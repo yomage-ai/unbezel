@@ -46,7 +46,7 @@ pub use ops::{
     DenialReason, DeviceCapabilityReport, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
     OverwritePolicy, PermissionPolicy, RemoteCommandRequest, RemoteCommandResult,
 };
-pub use payload::{FileEntry, PayloadId, PayloadKind, PayloadOffer, ShelfItem};
+pub use payload::{FileEntry, InlineClipboard, PayloadId, PayloadKind, PayloadOffer, ShelfItem};
 pub use stream::{ChannelClass, StreamKind, StreamRoute};
 pub use update::{DeviceUpdateStatus, UpdateStage, UpdateTriggerRequest};
 

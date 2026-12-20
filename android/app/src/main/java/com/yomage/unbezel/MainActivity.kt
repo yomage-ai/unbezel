@@ -549,7 +549,7 @@ class MainActivity : AppCompatActivity() {
         val connected = PersonalDevices.connected
         tvClipboardStatus.text = UnbezelState.clipboardStatus
         btnPushClipboard.isEnabled = connected
-        btnPullClipboard.isEnabled = connected && PersonalDevices.clipboard != null
+        btnPullClipboard.isEnabled = connected && PersonalDevices.clipboard != null && PersonalDevices.clipboardCanPullText
 
         if (UnbezelState.lastRemoteClipboard.isNotEmpty()) {
             llLastClipboardBox.visibility = View.VISIBLE

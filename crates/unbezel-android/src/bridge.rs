@@ -79,12 +79,11 @@ impl AndroidPlatformBridge {
         (bridge, bundle)
     }
 
-    pub(crate) fn update_local_clipboard(&self, text: String) {
+    pub(crate) fn update_local_clipboard(&self, text: String) -> u64 {
         let mut guard = self.clipboard.lock().expect("clipboard lock");
-        if guard.1 != text {
-            guard.0 = guard.0.saturating_add(1);
-            guard.1 = text;
-        }
+        guard.0 = guard.0.saturating_add(1);
+        guard.1 = text;
+        guard.0
     }
 
     pub(crate) fn complete_screenshot(
@@ -107,30 +106,35 @@ impl AndroidPlatformBridge {
     }
 
     pub(crate) fn emit_log(&self, level: &str, message: &str) {
-        if let Ok(mut env) = self.jvm.attach_current_thread_permanently()
-            && let (Ok(j_lvl), Ok(j_msg)) = (env.new_string(level), env.new_string(message))
-        {
-            let _ = env.call_method(
-                self.callback.as_obj(),
-                "onLog",
-                "(Ljava/lang/String;Ljava/lang/String;)V",
-                &[JValue::Object(&j_lvl), JValue::Object(&j_msg)],
-            );
-            clear_exc(&mut env);
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
+            let _ = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+                let j_lvl = env.new_string(level)?;
+                let j_msg = env.new_string(message)?;
+                let _ = env.call_method(
+                    self.callback.as_obj(),
+                    "onLog",
+                    "(Ljava/lang/String;Ljava/lang/String;)V",
+                    &[JValue::Object(&j_lvl), JValue::Object(&j_msg)],
+                );
+                clear_exc(env);
+                Ok(())
+            });
         }
     }
 
     fn call_void_str(&self, method: &str, arg: &str) {
-        if let Ok(mut env) = self.jvm.attach_current_thread_permanently()
-            && let Ok(j_arg) = env.new_string(arg)
-        {
-            let _ = env.call_method(
-                self.callback.as_obj(),
-                method,
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&j_arg)],
-            );
-            clear_exc(&mut env);
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
+            let _ = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+                let j_arg = env.new_string(arg)?;
+                let _ = env.call_method(
+                    self.callback.as_obj(),
+                    method,
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&j_arg)],
+                );
+                clear_exc(env);
+                Ok(())
+            });
         }
     }
 
@@ -193,16 +197,38 @@ impl AndroidPlatformBridge {
 
     fn call_key(&self, code: KeyCode, down: bool) {
         let name = format!("{code:?}");
-        if let Ok(mut env) = self.jvm.attach_current_thread_permanently()
-            && let Ok(j_name) = env.new_string(&name)
-        {
-            let _ = env.call_method(
-                self.callback.as_obj(),
-                "onKey",
-                "(Ljava/lang/String;Z)V",
-                &[JValue::Object(&j_name), JValue::Bool(u8::from(down))],
-            );
-            clear_exc(&mut env);
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
+            let _ = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+                let j_name = env.new_string(&name)?;
+                let _ = env.call_method(
+                    self.callback.as_obj(),
+                    "onKey",
+                    "(Ljava/lang/String;Z)V",
+                    &[JValue::Object(&j_name), JValue::Bool(u8::from(down))],
+                );
+                clear_exc(env);
+                Ok(())
+            });
+        }
+    }
+
+    fn call_clipboard_write(&self, text: &str, sensitive: bool, auto_sync: bool) {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
+            let _ = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+                let j_text = env.new_string(text)?;
+                let _ = env.call_method(
+                    self.callback.as_obj(),
+                    "onClipboardWrite",
+                    "(Ljava/lang/String;ZZ)V",
+                    &[
+                        JValue::Object(&j_text),
+                        JValue::Bool(u8::from(sensitive)),
+                        JValue::Bool(u8::from(auto_sync)),
+                    ],
+                );
+                clear_exc(env);
+                Ok(())
+            });
         }
     }
 
@@ -386,8 +412,32 @@ impl ClipboardBackend for AndroidPlatformBridge {
             )));
         }
         let text = String::from_utf8_lossy(bytes).into_owned();
-        self.update_local_clipboard(text.clone());
-        self.call_void_str("onClipboardWrite", &text);
+        self.write_local_text(&text, false)
+    }
+
+    fn write_local_text(&self, text: &str, sensitive: bool) -> Result<(), PlatformError> {
+        let _ = self.update_local_clipboard(text.to_owned());
+        self.call_clipboard_write(text, sensitive, true);
+        Ok(())
+    }
+
+    fn write_remote_clipboard(
+        &self,
+        _source: &unbezel_proto::DeviceId,
+        _offer_id: unbezel_proto::PayloadId,
+        mime_type: &str,
+        bytes: &[u8],
+        sensitive: bool,
+        auto_sync: bool,
+    ) -> Result<(), PlatformError> {
+        if mime_type != "text/plain" {
+            return Err(PlatformError::Clipboard(format!(
+                "Android clipboard bridge supports text/plain (got {mime_type})"
+            )));
+        }
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        let _ = self.update_local_clipboard(text.clone());
+        self.call_clipboard_write(&text, sensitive, auto_sync);
         Ok(())
     }
 }

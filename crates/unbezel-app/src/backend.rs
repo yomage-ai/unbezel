@@ -42,7 +42,8 @@ use unbezel_proto::{
     ScreenCaptureRequest, UpdateStage, UpdateTriggerRequest,
 };
 use unbezel_runtime::{
-    AppIpcRequest, DaemonControlState, DeskHubClient, DeskHubRuntime, DiagnosticsSnapshot,
+    AppIpcRequest, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState, DeskHubClient,
+    DeskHubRuntime, DiagnosticsSnapshot,
     HubCommand, HubConfig, HubNotification, HubPeerSnapshot, IpcCommand, IpcServerGuard,
     UnbezelLogStore, default_alignment_for_edge, default_control_path, default_log_file_path,
     execute_agent_action, list_ssh_hosts, run_ssh_command, split_platform_bundle, start_ipc_server,
@@ -203,6 +204,9 @@ pub(crate) enum UiCommand {
         kind: String,
     },
     SetWinElevatedInput {
+        enabled: bool,
+    },
+    SetAutoSyncClipboard {
         enabled: bool,
     },
     ReconnectWinElevatedInput,
@@ -511,6 +515,8 @@ struct ClipboardOfferDto {
     total_bytes: u64,
     mime_types: Vec<String>,
     ts_ms: u64,
+    retained_inline: bool,
+    expires_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -964,6 +970,11 @@ impl BackendState {
                     let default_inbox = default_inbox_dir();
                     let mut cfg = HubConfig::new(self.peer_side, default_inbox.clone());
                     cfg.personal_space = Some(self.personal.clone());
+                    cfg.auto_materialize_clipboard_max_bytes = if self.config.auto_sync_clipboard {
+                        DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES
+                    } else {
+                        0
+                    };
                     cfg.allow_agent = self.allow_agent;
                     cfg.permission_policy = self.config.permission_policy.clone();
                     cfg.local_fingerprint.clone_from(&self.fingerprint);
@@ -1395,6 +1406,7 @@ impl BackendState {
             "edge_dwell_ms": self.edge_dwell_ms,
             "auto_listen": self.config.auto_listen,
             "minimize_to_tray": self.config.minimize_to_tray,
+            "auto_sync_clipboard": self.config.auto_sync_clipboard,
             "ctl_port": self.ctl_port,
             "control_file": default_control_path().display().to_string(),
             "cli_path": self.cli_path,
@@ -1824,6 +1836,27 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     result,
                 });
             });
+        }
+        UiCommand::SetAutoSyncClipboard { enabled } => {
+            st.config.auto_sync_clipboard = enabled;
+            st.persist_config();
+            let max_bytes = if enabled {
+                DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES
+            } else {
+                0
+            };
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::SetAutoMaterializeClipboard { max_bytes });
+            }
+            st.push_log(
+                "info",
+                if enabled {
+                    "已开启「我的设备间自动同步剪贴板」"
+                } else {
+                    "已关闭「我的设备间自动同步剪贴板」（改为手动拉取）"
+                },
+            );
+            st.push_state();
         }
         UiCommand::ReconnectWinElevatedInput => {
             if !cfg!(target_os = "windows") {
@@ -2762,10 +2795,35 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             }
         }
         UiCommand::PasteRemoteClipboard => {
-            if let Some(ref hub) = st.hub_client {
-                let _ = hub.send(HubCommand::RequestRemoteClipboardPaste {
-                    mime_type: "text/plain".to_owned(),
-                });
+            if let Some(offer) = st.last_offer.as_ref()
+                && offer.retained_inline
+                && offer
+                    .expires_at_ms
+                    .is_some_and(|exp| now_epoch_ms() >= exp)
+            {
+                st.last_offer = None;
+                st.push_toast(
+                    "warn",
+                    "剪贴板暂存已过期",
+                    "该验证码或临时内容已超过保留期限，请重新发送。",
+                    None,
+                );
+                st.push_state();
+            } else if let Some(ref hub) = st.hub_client {
+                let mime_type = st
+                    .last_offer
+                    .as_ref()
+                    .and_then(|offer| {
+                        offer
+                            .mime_types
+                            .iter()
+                            .find(|m| m.as_str() == "text/plain")
+                            .or_else(|| offer.mime_types.iter().find(|m| m.as_str() == "image/png"))
+                            .or_else(|| offer.mime_types.first())
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| "text/plain".to_owned());
+                let _ = hub.send(HubCommand::RequestRemoteClipboardPaste { mime_type });
                 st.push_log("info", "正在拉取远端剪贴板内容...");
             } else {
                 st.push_log("warn", "桌面引擎尚未就绪");
@@ -4021,11 +4079,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 }
             }
             HubNotification::PeerDisconnected { device_id, reason } => {
-                if st
-                    .last_offer
-                    .as_ref()
-                    .is_some_and(|offer| offer.source == device_id.as_str())
-                {
+                if st.last_offer.as_ref().is_some_and(|offer| {
+                    offer.source == device_id.as_str() && !offer.retained_inline
+                }) {
                     st.last_offer = None;
                 }
                 st.peer_fingerprints.remove(device_id.as_str());
@@ -4091,23 +4147,39 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     total_bytes: offer.total_bytes,
                     mime_types,
                     ts_ms: now_epoch_ms(),
+                    retained_inline: false,
+                    expires_at_ms: None,
                 };
+                let will_auto = st.config.auto_sync_clipboard
+                    && dto.total_bytes > 0
+                    && dto.total_bytes <= DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES;
                 st.push_log(
                     "info",
                     &format!(
-                        "收到来自 {} 的共享剪贴板（{} B，按需拉取）",
-                        dto.source, dto.total_bytes
+                        "收到来自 {} 的共享剪贴板（{} B，{}）",
+                        dto.source,
+                        dto.total_bytes,
+                        if will_auto { "自动同步" } else { "按需拉取" }
                     ),
                 );
                 st.last_offer = Some(dto);
                 st.push_state();
             }
             HubNotification::ClipboardMaterialized {
+                offer_id,
                 mime_type,
                 bytes_len,
                 elapsed,
                 ..
             } => {
+                if let Some(offer) = st.last_offer.as_mut()
+                    && offer.id == offer_id.0
+                    && offer.retained_inline
+                {
+                    offer.retained_inline = false;
+                    offer.expires_at_ms = None;
+                    st.push_state();
+                }
                 st.push_log(
                     "ok",
                     &format!(
@@ -4121,6 +4193,87 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     &format!("可直接粘贴（{}）", format_bytes(bytes_len as u64)),
                     None,
                 );
+            }
+            HubNotification::ClipboardInlineReceived {
+                offer_id,
+                source,
+                text,
+                sensitive,
+                label,
+                materialized,
+            } => {
+                let source_name = source.as_str().to_owned();
+                let byte_len = text.len() as u64;
+                let char_len = text.chars().count();
+                let now_ms = now_epoch_ms();
+                let ttl_ms = if sensitive { 120_000 } else { 300_000 };
+                st.last_offer = Some(ClipboardOfferDto {
+                    id: offer_id.0,
+                    source: source_name.clone(),
+                    total_bytes: byte_len,
+                    mime_types: vec!["text/plain".to_owned()],
+                    ts_ms: now_ms,
+                    retained_inline: !materialized,
+                    expires_at_ms: (!materialized).then(|| now_ms.saturating_add(ttl_ms)),
+                });
+                let paste_hint = if cfg!(target_os = "macos") {
+                    "⌘V"
+                } else {
+                    "Ctrl+V"
+                };
+                if sensitive {
+                    // Never interpolate raw OTP digits OR untrusted SMS-derived sender labels
+                    // into logs, toasts, or osascript command-line arguments.
+                    if materialized {
+                        st.push_log(
+                            "ok",
+                            &format!("已自动复制来自 {source_name} 的验证码（{char_len} 位）"),
+                        );
+                        let title = "已复制短信验证码".to_owned();
+                        let body =
+                            format!("来自 {source_name}（{char_len} 位），可直接 {paste_hint} 粘贴");
+                        st.push_toast("ok", &title, &body, None);
+                        notify_desktop_banner(title, body);
+                    } else {
+                        st.push_log(
+                            "info",
+                            &format!(
+                                "收到来自 {source_name} 的验证码（{char_len} 位，未自动写入剪贴板，可手动拉取）"
+                            ),
+                        );
+                        st.push_toast(
+                            "info",
+                            "收到短信验证码",
+                            &format!("来自 {source_name}（{char_len} 位），可手动拉取到剪贴板"),
+                            None,
+                        );
+                    }
+                } else {
+                    let origin = match label.as_deref() {
+                        Some(tag) if !tag.is_empty() => format!("{source_name} · {tag}"),
+                        _ => source_name.clone(),
+                    };
+                    if materialized {
+                        st.push_log(
+                            "ok",
+                            &format!("远端剪贴板已同步到本机（text/plain，{byte_len} B）"),
+                        );
+                        st.push_toast(
+                            "ok",
+                            "剪贴板已同步到本机",
+                            &format!("来自 {origin}，可直接 {paste_hint} 粘贴"),
+                            None,
+                        );
+                    } else {
+                        st.push_log(
+                            "info",
+                            &format!(
+                                "收到来自 {origin} 的剪贴板（text/plain，{byte_len} B，可手动拉取）"
+                            ),
+                        );
+                    }
+                }
+                st.push_state();
             }
             HubNotification::ShelfParked(item) => {
                 let files = match item.offer.kind {
@@ -4904,6 +5057,31 @@ const fn focus_reason_label(reason: FocusReason) -> &'static str {
         FocusReason::EmergencyEscape => "紧急收回",
         FocusReason::PeerDisconnected => "对端断开自动收回",
         FocusReason::HeartbeatTimeout => "连接超时自动收回",
+    }
+}
+
+fn notify_desktop_banner(title: String, body: String) {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        tokio::task::spawn_blocking(move || {
+            let _ = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display notification (item 1 of argv) with title (item 2 of argv)",
+                    "-e",
+                    "end run",
+                    "--",
+                    &body,
+                    &title,
+                ])
+                .output();
+        });
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
+        let _ = (title, body);
     }
 }
 

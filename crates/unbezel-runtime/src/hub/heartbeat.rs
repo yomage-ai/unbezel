@@ -7,7 +7,7 @@ const IDLE: Duration = Duration::from_secs(3);
 const QUIET_AFTER: Duration = Duration::from_secs(60);
 const QUIET: Duration = Duration::from_secs(15);
 const FALLBACK: Duration = Duration::from_secs(1);
-pub(super) const IDLE_TIMEOUT_MS: u64 = 35_000;
+pub(crate) const IDLE_TIMEOUT_MS: u64 = 35_000;
 
 pub(super) struct Heartbeat {
     pub(super) negotiated: bool,

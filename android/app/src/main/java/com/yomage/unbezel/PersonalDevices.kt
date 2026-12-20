@@ -32,6 +32,9 @@ object PersonalDevices {
         }
     var screenRequest = 0L
     var clipboard: String? = null
+    var clipboardAuto = false
+    var clipboardMaterialized = false
+    var clipboardCanPullText = false
     val offers = mutableMapOf<Long, String>()
     val online get() = members.filter { it.route != null }
     val count get() = "共 ${members.size + 1} 台，${online.size + 1} 台在线"
@@ -88,14 +91,35 @@ object PersonalDevices {
             route !in active
         }
         val token = if (obj.isNull("clipboard")) null else obj.getString("clipboard")
-        if (previous != connected || clipboard != token) {
+        val autoSync = obj.optBoolean("clipboard_auto", false)
+        val materialized = obj.optBoolean("clipboard_materialized", false)
+        val mimesJson = obj.optJSONArray("clipboard_mimes")
+        val hasPlainText = if (mimesJson == null) {
+            token != null
+        } else {
+            (0 until mimesJson.length()).any { mimesJson.optString(it) == "text/plain" }
+        }
+        val canPullText = token != null && hasPlainText
+        val changed = previous != connected
+            || clipboard != token
+            || clipboardAuto != autoSync
+            || clipboardMaterialized != materialized
+            || clipboardCanPullText != canPullText
+        if (changed) {
             UnbezelState.clipboardStatus = when {
                 !connected -> "等待设备上线"
-                token == null -> "可同步到在线的个人设备"
-                else -> "有新的剪贴板内容，可复制到本机"
+                token == null -> "已连接，自动同步在线个人设备剪贴板"
+                materialized && autoSync -> "已自动同步到本机剪贴板"
+                materialized -> "已复制到本机剪贴板"
+                autoSync -> "已收到新剪贴板，正自动同步到本机"
+                canPullText -> "远端文本较大，可手动拉取到本机"
+                else -> "远端复制了非文本内容（暂不支持自动同步到手机）"
             }
         }
         clipboard = token
+        clipboardAuto = autoSync
+        clipboardMaterialized = materialized
+        clipboardCanPullText = canPullText
     }
 
     fun stop() {
@@ -105,6 +129,9 @@ object PersonalDevices {
         members = emptyList()
         pending = null
         clipboard = null
+        clipboardAuto = false
+        clipboardMaterialized = false
+        clipboardCanPullText = false
         offers.clear()
         UnbezelState.clearParkedShelf()
         UnbezelState.clearRemotePreview()

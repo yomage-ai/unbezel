@@ -34,6 +34,9 @@ pub(crate) struct AppConfig {
     pub(crate) edge_dwell_ms: u64,
     pub(crate) auto_listen: bool,
     pub(crate) minimize_to_tray: bool,
+    /// Automatically write incoming text, screenshots (<= 8 MiB), and SMS OTPs from `Personal`
+    /// peers into the local OS clipboard so Cmd+V / Ctrl+V works seamlessly.
+    pub(crate) auto_sync_clipboard: bool,
     /// Optional custom directory for received files (defaults to `~/Downloads/Unbezel`).
     pub(crate) inbox_dir: Option<String>,
     /// When true, only explicitly trusted fingerprints can complete the QUIC TLS handshake.
@@ -74,6 +77,7 @@ impl Default for AppConfig {
             // Discoverable & ready to accept pairings on LAN out of the box (no manual "Start Listen" hurdle).
             auto_listen: true,
             minimize_to_tray: true,
+            auto_sync_clipboard: true,
             inbox_dir: None,
             require_trusted_pairing: false,
             table_drawer_edge: "top".to_owned(),

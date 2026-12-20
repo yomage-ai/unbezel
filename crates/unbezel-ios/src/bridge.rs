@@ -105,19 +105,29 @@ impl IosPlatformBridge {
         }));
     }
 
-    pub(crate) fn emit_clipboard_write(&self, text: &str) {
+    pub(crate) fn emit_clipboard_write(
+        &self,
+        source: Option<&str>,
+        offer_id: Option<u64>,
+        text: &str,
+        sensitive: bool,
+        auto_sync: bool,
+    ) {
         self.emit_event(&json!({
             "type": "clipboard_write",
+            "source": source,
+            "offer_id": offer_id,
             "text": text,
+            "sensitive": sensitive,
+            "auto_sync": auto_sync,
         }));
     }
 
-    pub(crate) fn update_local_clipboard(&self, text: String) {
+    pub(crate) fn update_local_clipboard(&self, text: String) -> u64 {
         let mut guard = self.clipboard.lock().expect("clipboard lock");
-        if guard.1 != text {
-            guard.0 = guard.0.saturating_add(1);
-            guard.1 = text;
-        }
+        guard.0 = guard.0.saturating_add(1);
+        guard.1 = text;
+        guard.0
     }
 
     pub(crate) fn complete_screenshot(
@@ -266,8 +276,38 @@ impl ClipboardBackend for IosPlatformBridge {
             )));
         }
         let text = String::from_utf8_lossy(bytes).into_owned();
-        self.update_local_clipboard(text.clone());
-        self.emit_clipboard_write(&text);
+        self.write_local_text(&text, false)
+    }
+
+    fn write_local_text(&self, text: &str, sensitive: bool) -> Result<(), PlatformError> {
+        let _ = self.update_local_clipboard(text.to_owned());
+        self.emit_clipboard_write(None, None, text, sensitive, true);
+        Ok(())
+    }
+
+    fn write_remote_clipboard(
+        &self,
+        source: &unbezel_proto::DeviceId,
+        offer_id: unbezel_proto::PayloadId,
+        mime_type: &str,
+        bytes: &[u8],
+        sensitive: bool,
+        auto_sync: bool,
+    ) -> Result<(), PlatformError> {
+        if mime_type != "text/plain" {
+            return Err(PlatformError::Clipboard(format!(
+                "iOS clipboard bridge supports text/plain (got {mime_type})"
+            )));
+        }
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        let _ = self.update_local_clipboard(text.clone());
+        self.emit_clipboard_write(
+            Some(source.as_str()),
+            Some(offer_id.0),
+            &text,
+            sensitive,
+            auto_sync,
+        );
         Ok(())
     }
 }

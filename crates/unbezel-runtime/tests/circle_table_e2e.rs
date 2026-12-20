@@ -276,6 +276,221 @@ async fn clipboard_isolation_between_personal_family_and_shared_devices() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
+async fn auto_clipboard_and_inline_otp_strictly_isolated_from_circle_and_shared_devices() {
+    let base = std::env::temp_dir().join(format!(
+        "unbezel-inline-iso-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    for name in ["me-mac", "me-win", "family-pc", "shared-mini"] {
+        std::fs::create_dir_all(base.join(name)).unwrap();
+    }
+
+    let me_mac_info = make_dev("me-mac", Platform::MacOs);
+    let me_win_info = make_dev("me-win", Platform::Windows);
+    let family_info = make_dev("family-pc", Platform::Windows);
+    let shared_info = make_dev("shared-mini", Platform::MacOs);
+
+    let me_mac_node = bind_node(&me_mac_info);
+    let me_win_node = bind_node(&me_win_info);
+    let family_node = bind_node(&family_info);
+    let shared_node = bind_node(&shared_info);
+
+    let (mac_mock, mac_bundle) = MockPlatform::create();
+    let (win_mock, win_bundle) = MockPlatform::create();
+    let (fam_mock, fam_bundle) = MockPlatform::create();
+    let (shr_mock, shr_bundle) = MockPlatform::create();
+
+    let (mac_svcs, mac_rx) = split_platform_bundle(mac_bundle).unwrap();
+    let (win_svcs, win_rx) = split_platform_bundle(win_bundle).unwrap();
+    let (fam_svcs, fam_rx) = split_platform_bundle(fam_bundle).unwrap();
+    let (shr_svcs, shr_rx) = split_platform_bundle(shr_bundle).unwrap();
+
+    let mut mac_cfg = HubConfig::new(Edge::Right, base.join("me-mac"));
+    mac_cfg.poll_local_clipboard = false;
+    mac_cfg.auto_materialize_clipboard_max_bytes =
+        unbezel_runtime::DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES;
+    let mut win_cfg = HubConfig::new(Edge::Left, base.join("me-win"));
+    win_cfg.poll_local_clipboard = false;
+    win_cfg.auto_materialize_clipboard_max_bytes =
+        unbezel_runtime::DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES;
+    let mut fam_cfg = HubConfig::new(Edge::Left, base.join("family-pc"));
+    fam_cfg.poll_local_clipboard = false;
+    fam_cfg.auto_materialize_clipboard_max_bytes =
+        unbezel_runtime::DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES;
+    let mut shr_cfg = HubConfig::new(Edge::Left, base.join("shared-mini"));
+    shr_cfg.poll_local_clipboard = false;
+    shr_cfg.device_mode = DeviceMode::Shared;
+    shr_cfg.auto_materialize_clipboard_max_bytes =
+        unbezel_runtime::DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES;
+
+    let mut mac_hub = DeskHubRuntime::spawn(me_mac_info.clone(), mac_svcs, mac_rx, mac_cfg).unwrap();
+    let mut win_hub = DeskHubRuntime::spawn(me_win_info.clone(), win_svcs, win_rx, win_cfg).unwrap();
+    let mut fam_hub = DeskHubRuntime::spawn(family_info.clone(), fam_svcs, fam_rx, fam_cfg).unwrap();
+    let mut shr_hub = DeskHubRuntime::spawn(shared_info.clone(), shr_svcs, shr_rx, shr_cfg).unwrap();
+
+    mac_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("me-win"),
+            PeerAccessPolicy::for_relation(PeerRelation::Personal),
+        )
+        .unwrap();
+    mac_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("family-pc"),
+            PeerAccessPolicy::for_relation(PeerRelation::CircleMember),
+        )
+        .unwrap();
+    mac_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("shared-mini"),
+            PeerAccessPolicy::for_relation(PeerRelation::SharedDevice),
+        )
+        .unwrap();
+    win_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("me-mac"),
+            PeerAccessPolicy::for_relation(PeerRelation::Personal),
+        )
+        .unwrap();
+    fam_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("me-mac"),
+            PeerAccessPolicy::for_relation(PeerRelation::CircleMember),
+        )
+        .unwrap();
+    shr_hub
+        .client()
+        .set_peer_policy(
+            DeviceId::new("me-mac"),
+            PeerAccessPolicy::for_relation(PeerRelation::SharedDevice),
+        )
+        .unwrap();
+
+    let (mac_to_win, win_from_mac) = connect_pair(&me_mac_node, &me_win_node).await;
+    let (mac_to_fam, fam_from_mac) = connect_pair(&me_mac_node, &family_node).await;
+    let (mac_to_shr, shr_from_mac) = connect_pair(&me_mac_node, &shared_node).await;
+
+    for (hub, sess) in [
+        (&mac_hub, mac_to_win),
+        (&win_hub, win_from_mac),
+        (&mac_hub, mac_to_fam),
+        (&fam_hub, fam_from_mac),
+        (&mac_hub, mac_to_shr),
+        (&shr_hub, shr_from_mac),
+    ] {
+        hub.client()
+            .send(HubCommand::AddPeer {
+                session: sess,
+                preferred_edge: None,
+                origin_mm: None,
+            })
+            .unwrap();
+    }
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // 1. Personal inline OTP from me-mac auto-materializes on me-win ONLY; never leaks to family/shared.
+    mac_hub
+        .client()
+        .send(HubCommand::PublishInlineClipboard {
+            text: "731905".to_owned(),
+            sensitive: true,
+            label: Some("招商银行".to_owned()),
+            targets: None,
+            expires_at: None,
+            ack_reply: None,
+        })
+        .unwrap();
+
+    let win_inline = recv_until(&mut win_hub, Duration::from_secs(2), |n| {
+        matches!(
+            n,
+            HubNotification::ClipboardInlineReceived {
+                sensitive: true,
+                materialized: true,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(win_inline.is_some(), "me-win must receive and materialize personal inline OTP");
+    assert_eq!(
+        win_mock.get_clipboard_bytes("text/plain").as_deref(),
+        Some(b"731905".as_slice())
+    );
+
+    let fam_leaked = recv_until(&mut fam_hub, Duration::from_millis(200), |n| {
+        matches!(
+            n,
+            HubNotification::ClipboardInlineReceived { .. }
+                | HubNotification::ClipboardOfferReceived(_)
+        )
+    })
+    .await;
+    assert!(fam_leaked.is_none(), "family-pc must never receive inline OTP");
+    assert!(fam_mock.get_clipboard_bytes("text/plain").is_none());
+
+    let shr_leaked = recv_until(&mut shr_hub, Duration::from_millis(200), |n| {
+        matches!(
+            n,
+            HubNotification::ClipboardInlineReceived { .. }
+                | HubNotification::ClipboardOfferReceived(_)
+        )
+    })
+    .await;
+    assert!(shr_leaked.is_none(), "shared-mini must never receive inline OTP");
+    assert!(shr_mock.get_clipboard_bytes("text/plain").is_none());
+
+    // 2. Reverse direction: inline OTP published by family-pc or shared-mini must never enter me-mac.
+    fam_hub
+        .client()
+        .send(HubCommand::PublishInlineClipboard {
+            text: "999888".to_owned(),
+            sensitive: true,
+            label: Some("family".to_owned()),
+            targets: None,
+            expires_at: None,
+            ack_reply: None,
+        })
+        .unwrap();
+    shr_hub
+        .client()
+        .send(HubCommand::PublishInlineClipboard {
+            text: "777666".to_owned(),
+            sensitive: true,
+            label: Some("shared".to_owned()),
+            targets: None,
+            expires_at: None,
+            ack_reply: None,
+        })
+        .unwrap();
+    let mac_leaked = recv_until(&mut mac_hub, Duration::from_millis(250), |n| {
+        matches!(
+            n,
+            HubNotification::ClipboardInlineReceived { .. }
+                | HubNotification::ClipboardOfferReceived(_)
+        )
+    })
+    .await;
+    assert!(mac_leaked.is_none(), "me-mac must reject inline clipboards from circle/shared peers");
+    assert!(mac_mock.get_clipboard_bytes("text/plain").is_none());
+
+    let _ = mac_hub.shutdown().await;
+    let _ = win_hub.shutdown().await;
+    let _ = fam_hub.shutdown().await;
+    let _ = shr_hub.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
     let base = std::env::temp_dir().join(format!(
         "unbezel-lease-e2e-{}",

@@ -1,5 +1,6 @@
 package com.yomage.unbezel
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -14,6 +15,7 @@ import android.view.View
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
@@ -30,8 +32,13 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var coordinator: View
     private lateinit var swControlRole: MaterialSwitch
     private lateinit var swAllowAgent: MaterialSwitch
+    private lateinit var swOtpAutoSync: MaterialSwitch
     private lateinit var tvAccessibilityStatus: TextView
     private lateinit var btnOpenAccessibility: MaterialButton
+    private lateinit var tvSmsPermissionStatus: TextView
+    private lateinit var btnRequestSmsPermission: MaterialButton
+    private lateinit var tvNotifListenerStatus: TextView
+    private lateinit var btnOpenNotifListener: MaterialButton
     private lateinit var tvAppVersion: TextView
     private lateinit var tvUpdateStatus: TextView
     private lateinit var btnUpdateAction: MaterialButton
@@ -43,6 +50,15 @@ class SettingsActivity : AppCompatActivity() {
     private var deviceInfoExpanded = false
 
     private val stateListener: () -> Unit = { renderState() }
+    private val smsPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            renderState()
+            if (granted) {
+                showFeedback("已获得短信读取权限，收到验证码将自动同步")
+            } else {
+                showFeedback("未授予短信权限，你也可以开启下方的通知监听作为兜底")
+            }
+        }
     private val updateListener: (AppUpdateState) -> Unit = { st ->
         renderUpdateState(st)
         updateHelper.onUpdateStateChanged(st)
@@ -55,8 +71,13 @@ class SettingsActivity : AppCompatActivity() {
         coordinator = findViewById(R.id.settingsCoordinator)
         swControlRole = findViewById(R.id.swControlRole)
         swAllowAgent = findViewById(R.id.swAllowAgent)
+        swOtpAutoSync = findViewById(R.id.swOtpAutoSync)
         tvAccessibilityStatus = findViewById(R.id.tvAccessibilityStatus)
         btnOpenAccessibility = findViewById(R.id.btnOpenAccessibility)
+        tvSmsPermissionStatus = findViewById(R.id.tvSmsPermissionStatus)
+        btnRequestSmsPermission = findViewById(R.id.btnRequestSmsPermission)
+        tvNotifListenerStatus = findViewById(R.id.tvNotifListenerStatus)
+        btnOpenNotifListener = findViewById(R.id.btnOpenNotifListener)
         tvAppVersion = findViewById(R.id.tvAppVersion)
         tvUpdateStatus = findViewById(R.id.tvUpdateStatus)
         btnUpdateAction = findViewById(R.id.btnUpdateAction)
@@ -75,11 +96,26 @@ class SettingsActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnBatterySettings).setOnClickListener {
             openBatteryOptimizationSettings()
         }
+        btnRequestSmsPermission.setOnClickListener {
+            if (OtpSyncManager.isSmsPermissionGranted(this)) {
+                openAppDetailsSettings()
+            } else {
+                smsPermLauncher.launch(Manifest.permission.RECEIVE_SMS)
+            }
+        }
+        btnOpenNotifListener.setOnClickListener {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }.onFailure {
+                openAppDetailsSettings()
+            }
+        }
 
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         suppressSwitchCallbacks = true
         swControlRole.isChecked = prefs.getBoolean(KEY_CONTROL_ROLE, true)
         swAllowAgent.isChecked = prefs.getBoolean(KEY_ALLOW_AGENT, false)
+        swOtpAutoSync.isChecked = OtpSyncManager.isEnabled(this)
         suppressSwitchCallbacks = false
 
         swControlRole.setOnCheckedChangeListener { _, checked ->
@@ -103,6 +139,23 @@ class SettingsActivity : AppCompatActivity() {
             prefs.edit().putBoolean(KEY_ALLOW_AGENT, checked).apply()
             sendServiceAction(UnbezelService.ACTION_SET_ALLOW_AGENT)
             showFeedback(if (checked) "已开启远端截屏与操控" else "已关闭远端截屏与操控")
+        }
+
+        swOtpAutoSync.setOnCheckedChangeListener { _, checked ->
+            if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
+            OtpSyncManager.setEnabled(this, checked)
+            renderState()
+            if (checked) {
+                if (!OtpSyncManager.isSmsPermissionGranted(this) &&
+                    !OtpSyncManager.isNotificationListenerEnabled(this)
+                ) {
+                    smsPermLauncher.launch(Manifest.permission.RECEIVE_SMS)
+                } else {
+                    showFeedback("已开启短信验证码自动同步")
+                }
+            } else {
+                showFeedback("已关闭短信验证码自动同步")
+            }
         }
 
         findViewById<View>(R.id.llDeviceInfoHeader).setOnClickListener {
@@ -142,6 +195,36 @@ class SettingsActivity : AppCompatActivity() {
             ContextCompat.getColor(this, if (accOn) R.color.unbezel_ok_text else R.color.unbezel_warn_text)
         )
         btnOpenAccessibility.text = if (accOn) "系统设置" else "去开启"
+
+        val otpOn = OtpSyncManager.isEnabled(this)
+        val smsOk = OtpSyncManager.isSmsPermissionGranted(this)
+        val notifOk = OtpSyncManager.isNotificationListenerEnabled(this)
+        tvSmsPermissionStatus.text = when {
+            smsOk -> "已授权 · 收到短信验证码时自动提取并同步"
+            otpOn && !notifOk -> "未授权 · 请授权短信权限或开启下方通知监听"
+            else -> "未授权 · 开启后支持后台接收短信广播"
+        }
+        tvSmsPermissionStatus.setTextColor(
+            ContextCompat.getColor(
+                this,
+                when {
+                    smsOk -> R.color.unbezel_ok_text
+                    otpOn && !notifOk -> R.color.unbezel_warn_text
+                    else -> R.color.unbezel_muted
+                }
+            )
+        )
+        btnRequestSmsPermission.text = if (smsOk) "应用权限" else "去授权"
+
+        tvNotifListenerStatus.text = if (notifOk) {
+            "已开启 · 兼容国产系统拦截通知类短信的场景"
+        } else {
+            "未开启 · 国产系统拦截验证码短信时可开启"
+        }
+        tvNotifListenerStatus.setTextColor(
+            ContextCompat.getColor(this, if (notifOk) R.color.unbezel_ok_text else R.color.unbezel_muted)
+        )
+        btnOpenNotifListener.text = if (notifOk) "系统设置" else "去开启"
 
         renderDeviceInfo()
     }
@@ -261,11 +344,15 @@ class SettingsActivity : AppCompatActivity() {
         try {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         } catch (_: Throwable) {
-            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.fromParts("package", packageName, null)
-            }
-            startActivity(fallback)
+            openAppDetailsSettings()
         }
+    }
+
+    private fun openAppDetailsSettings() {
+        val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", packageName, null)
+        }
+        startActivity(fallback)
     }
 
     private fun showFeedback(msg: String) {

@@ -42,7 +42,7 @@ impl Phone {
             },
         )
         .unwrap();
-        let address = json!({"code":code,"addr":format!("127.0.0.1:{}",client.port)});
+        let address = json!({"code":code,"addr":format!("127.0.0.1:{}",client.info()["port"])});
         Self {
             client,
             rx,
@@ -182,6 +182,60 @@ fn discover(group: &[&Phone]) {
             .collect();
         device.send(&json!({"action":"nearby", "peers":peers}));
     }
+}
+
+#[tokio::test]
+async fn ipad_recovers_a_closed_listener_before_the_next_foreground_event() {
+    let mut pad = Phone::new("pad", Platform::Ios);
+    let mut mac = Phone::new("mac", Platform::MacOs);
+    mac.pair(&mut pad).await;
+    mac.route(&pad).await;
+    let old_port = pad.client.info()["port"].clone();
+    pad.client.initial_node.stop_accepting();
+    let port = pad.wait("listener", |_| true).await["port"].clone();
+    assert_ne!(port, old_port);
+    // Only the iPad rediscovers the Mac this time.
+    pad.send(&json!({"action":"nearby","peers":[mac.address]}));
+    pad.route(&mac).await;
+    mac.route(&pad).await;
+}
+
+#[tokio::test]
+async fn ipad_wake_renews_the_listener_and_rejoins_three_peers_without_pairing() {
+    let mut pad = Phone::new("pad", Platform::Ios);
+    let mut mac = Phone::new("mac", Platform::MacOs);
+    let mut win = Phone::new("win", Platform::Windows);
+    let mut phone = Phone::new("phone", Platform::Android);
+    for peer in [&mut mac, &mut win, &mut phone] {
+        peer.pair(&mut pad).await;
+        peer.route(&pad).await;
+    }
+    discover(&[&pad, &mac, &win, &phone]);
+    for peer in [&mut pad, &mut mac, &mut win, &mut phone] {
+        peer.online(3).await;
+    }
+    let old_port = pad.client.info()["port"].clone();
+    let route = pad.route(&mac).await;
+    pad.send(&json!({"action":"wake","background_ms":500}));
+    assert_eq!(pad.wait("listener", |_| true).await["port"], old_port);
+    assert_eq!(pad.route(&mac).await, route);
+
+    // Keep the iPad process and its member record alive across suspension.
+    // Only the other devices can see the new Bonjour announcement.
+    discover(&[&mac, &win, &phone]);
+    pad.send(&json!({"action":"wake","background_ms":90_000}));
+    let port = pad.wait("listener", |_| true).await["port"].clone();
+    assert_ne!(port, old_port);
+    assert_eq!(port, pad.client.info()["port"]);
+    pad.address["addr"] = json!(format!("127.0.0.1:{port}"));
+    pad.online(0).await;
+    for peer in [&mut mac, &mut win, &mut phone] {
+        peer.online(2).await;
+        peer.send(&json!({"action":"nearby","peers":[pad.address]}));
+        peer.online(3).await;
+    }
+    pad.online(3).await;
+    assert_ne!(pad.route(&mac).await, route);
 }
 
 #[tokio::test]
@@ -702,4 +756,266 @@ async fn nearby_table_sleeps_and_wakes_for_download_publish_and_removal() {
     parked(&a, &b).await;
     a.table(&json!({"action":"leave","circle":circle,"party":party["id"]}));
     b.tea("catalog", |p| p["circles"] == json!([])).await;
+}
+
+#[tokio::test]
+async fn seamless_clipboard_and_oneshot_otp_deliver_without_echo() {
+    let mut mac = Phone::new("mac-dev", Platform::MacOs);
+    let mut iphone = Phone::new("iphone-dev", Platform::Ios);
+    let mut android = Phone::new("android-dev", Platform::Android);
+
+    iphone.pair(&mut mac).await;
+    iphone.route(&mac).await;
+    android.pair(&mut mac).await;
+    android.route(&mac).await;
+    discover(&[&mac, &iphone, &android]);
+    for peer in [&mut mac, &mut iphone, &mut android] {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                peer.send(&json!({"action":"refresh"}));
+                let v = peer.wait("roster", |_| true).await;
+                let online = v["members"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["route"].is_string())
+                    .count();
+                if online == 2 {
+                    break;
+                }
+                time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("all three devices online");
+    }
+
+    // 1. Seamless clipboard: Mac copies text -> Android & iPhone materialize automatically without manual paste.
+    mac.mock
+        .set_local_clipboard("text/plain", b"seamless-hello".to_vec());
+    mac.send(&json!({"action":"publish"}));
+    timeout(Duration::from_secs(3), async {
+        while android.mock.get_clipboard_bytes("text/plain").as_deref() != Some(b"seamless-hello")
+            || iphone.mock.get_clipboard_bytes("text/plain").as_deref() != Some(b"seamless-hello")
+        {
+            time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("both mobile devices auto-materialize Mac clipboard");
+    time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        mac.mock.remote_lazy_offers().is_empty(),
+        "auto-materializing remote clipboard must not echo back"
+    );
+
+    // 2. Live 1-RTT OTP push from Android -> Mac immediately updates Mac clipboard.
+    let sent = android
+        .client
+        .push_otp("839201".to_owned(), Some("招商银行".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(sent, 2);
+    let inline = mac
+        .wait("clipboard_inline", |v| v["sensitive"] == true)
+        .await;
+    assert_eq!(inline["label"], "招商银行");
+    assert_eq!(
+        mac.mock.get_clipboard_bytes("text/plain").as_deref(),
+        Some(b"839201".as_slice())
+    );
+
+    // 3. Cold-start one-shot OTP push (simulating iOS Shortcuts waking a suspended iPhone).
+    let iphone_dir = iphone.dir;
+    drop(iphone.client);
+    // Give Mac a moment to observe disconnect if needed; even if still tearing down, glare/replacement handles it.
+    time::sleep(Duration::from_millis(120)).await;
+    let iphone_device = DeviceInfo::new(
+        "iphone-dev".into(),
+        "iphone-dev",
+        Platform::Ios,
+        DeviceRole::Pocket,
+        DisplaySpec::from_diagonal_inches(1179, 2556, 6.1, 3.0),
+        DeviceCapabilities::mobile_pocket(),
+    );
+    let delivered = push_otp_oneshot(
+        &iphone_dir.path().join("identity.json"),
+        iphone_device,
+        "482910".to_owned(),
+        Some("阿里云".to_owned()),
+        Vec::new(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(
+        delivered >= 1,
+        "oneshot OTP must deliver using cached peer addresses"
+    );
+    timeout(Duration::from_secs(3), async {
+        while mac.mock.get_clipboard_bytes("text/plain").as_deref() != Some(b"482910") {
+            time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("Mac clipboard updated by cold-start iOS oneshot OTP");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn oneshot_otp_fails_closed_when_blocked_and_confirms_legacy_bulk_receipt() {
+    let mut mac = Phone::new("mac-blocked", Platform::MacOs);
+    let mut iphone = Phone::new("iphone-blocked", Platform::Ios);
+    iphone.pair(&mut mac).await;
+    iphone.route(&mac).await;
+
+    // 1. Force a persistence failure during remove() so the live PersonalSpace enters blocked state
+    //    even though the older on-disk roster still lists Mac as a member.
+    let space = iphone.client.space();
+    let roster_path = space.path().to_path_buf();
+    let roster_dir = roster_path.parent().unwrap().to_path_buf();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&roster_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let remove_res = space.remove(&mac.fp);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&roster_dir, std::fs::Permissions::from_mode(0o755));
+    }
+    assert!(remove_res.is_err(), "remove must fail while roster dir is read-only");
+    assert!(space.is_blocked(), "failed roster persistence must block live space");
+
+    // Live push_otp_confirmed and shared-space oneshot must both fail closed (0 delivered).
+    let live_report = iphone
+        .client
+        .push_otp_confirmed("112233".to_owned(), None)
+        .await
+        .unwrap();
+    assert!(live_report.confirmed_fps.is_empty());
+
+    let local = DeviceInfo::new(
+        "iphone-blocked".into(),
+        "iphone-blocked",
+        Platform::Ios,
+        DeviceRole::Pocket,
+        DisplaySpec::from_diagonal_inches(1179, 2556, 6.1, 3.0),
+        DeviceCapabilities::mobile_pocket(),
+    );
+    let oneshot_report = push_otp_oneshot_with_space(
+        iphone.client.identity(),
+        space.clone(),
+        local.clone(),
+        "112233".to_owned(),
+        None,
+        Vec::new(),
+        HashSet::new(),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert!(
+        oneshot_report.confirmed_fps.is_empty(),
+        "blocked live space must never bypass revocation via on-disk roster"
+    );
+    time::sleep(Duration::from_millis(120)).await;
+    assert!(mac.mock.get_clipboard_bytes("text/plain").is_none());
+
+    // 2. Legacy one-shot responder: does NOT echo CLIPBOARD_INLINE_CAP_PROBE, requests the offer,
+    //    and verifies send_clipboard_bulk_confirmed completes cleanly before socket close.
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let (legacy_id, legacy_space) =
+        MobileSpace::load(&legacy_dir.path().join("identity.json"), "legacy-mac").unwrap();
+    let legacy_info = DeviceInfo::new(
+        "legacy-mac".into(),
+        "legacy-mac",
+        Platform::MacOs,
+        DeviceRole::Control,
+        DisplaySpec::from_diagonal_inches(1920, 1080, 14.0, 2.0),
+        DeviceCapabilities::desktop_full(),
+    );
+    let (legacy_node, legacy_port) = listen(&legacy_info, &legacy_id).unwrap();
+
+    let sender_dir = tempfile::tempdir().unwrap();
+    let (sender_id, sender_space) =
+        MobileSpace::load(&sender_dir.path().join("identity.json"), "ios-sender").unwrap();
+    let sender_info = DeviceInfo::new(
+        "ios-sender".into(),
+        "ios-sender",
+        Platform::Ios,
+        DeviceRole::Pocket,
+        DisplaySpec::from_diagonal_inches(1179, 2556, 6.1, 3.0),
+        DeviceCapabilities::mobile_pocket(),
+    );
+    let (sender_node, _) = listen(&sender_info, &sender_id).unwrap();
+    let legacy_addr: SocketAddr = format!("127.0.0.1:{legacy_port}").parse().unwrap();
+
+    // Pair legacy_space <-> sender_space once so PersonalLink::Resume is admitted.
+    let (s_pair, l_pair) = tokio::join!(
+        sender_node.connect_personal(legacy_addr, PersonalLink::Pair),
+        legacy_node.accept()
+    );
+    let s_pair = s_pair.unwrap();
+    let l_pair = l_pair.unwrap().unwrap();
+    let (r1, r2) = tokio::join!(
+        sender_space.admit(&s_pair, &sender_info),
+        legacy_space.admit(&l_pair, &legacy_info)
+    );
+    r1.unwrap();
+    r2.unwrap();
+    s_pair.close("pair done");
+    l_pair.close("pair done");
+    sender_node.close("pair done");
+
+    let legacy_code = legacy_id.fingerprint().short_code();
+    let legacy_inbox = legacy_dir.path().to_path_buf();
+    let legacy_task = tokio::spawn(async move {
+        let sess = legacy_node.accept().await.unwrap().unwrap();
+        legacy_space.admit(&sess, &legacy_info).await.unwrap();
+        // Deliberately ignore CLIPBOARD_INLINE_CAP_PROBE to force legacy offer fallback.
+        let offer = loop {
+            match sess.recv_control().await.unwrap() {
+                Some(ControlMessage::ClipboardOffer(offer)) => break offer,
+                Some(ControlMessage::ClipboardInline(_)) => {
+                    panic!("legacy peer must not receive ClipboardInline")
+                }
+                _ => {}
+            }
+        };
+        sess.send_control(&ControlMessage::ClipboardFetchRequest {
+            offer_id: offer.id,
+            mime_type: "text/plain".to_owned(),
+        })
+        .await
+        .unwrap();
+        let bulk = sess
+            .accept_typed_bulk(&legacy_inbox)
+            .await
+            .expect("confirmed clipboard bulk payload");
+        match bulk {
+            unbezel_transport::ReceivedBulkPayload::Clipboard { bytes, .. } => bytes,
+            other => panic!("expected Clipboard bulk, got {other:?}"),
+        }
+    });
+
+    let report = push_otp_oneshot_with_space(
+        sender_id,
+        sender_space,
+        sender_info,
+        "654321".to_owned(),
+        Some("旧版Mac".to_owned()),
+        vec![(legacy_code, legacy_addr)],
+        HashSet::new(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.confirmed_fps.len(), 1);
+    let received_bytes = timeout(Duration::from_secs(3), legacy_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received_bytes, b"654321");
 }

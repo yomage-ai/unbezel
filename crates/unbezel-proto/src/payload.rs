@@ -41,3 +41,16 @@ pub struct ShelfItem {
     pub parked_at_ms: u64,
     pub origin_edge: Edge,
 }
+
+/// Compact inline text clipboard payload for instant 1-RTT delivery (e.g. SMS OTP codes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineClipboard {
+    pub id: PayloadId,
+    pub source: DeviceId,
+    pub generation: u64,
+    pub text: String,
+    /// When true, receivers mark the OS clipboard entry as transient/concealed so history tools skip it.
+    pub sensitive: bool,
+    /// Optional human-readable origin label (e.g. SMS sender tag such as `"招商银行"`).
+    pub label: Option<String>,
+}

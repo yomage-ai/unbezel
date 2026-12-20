@@ -4,8 +4,8 @@ use std::{
 };
 
 use unbezel_proto::{
-    ButtonState, CapturedScreen, Edge, KeyCode, KeyState, MouseButton, PayloadOffer,
-    ScreenCaptureRequest,
+    ButtonState, CapturedScreen, DeviceId, Edge, KeyCode, KeyState, MouseButton, PayloadId,
+    PayloadOffer, ScreenCaptureRequest,
 };
 
 use crate::{
@@ -47,6 +47,7 @@ pub enum PlatformEvent {
         fullscreen: bool,
     },
     ClipboardChanged {
+        sequence: u64,
         mime_types: Vec<String>,
         total_bytes: u64,
     },
@@ -133,6 +134,34 @@ pub trait ClipboardBackend: Send + Sync + std::fmt::Debug {
     fn read_local_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError>;
     fn advertise_remote_lazy(&self, offer: &PayloadOffer) -> Result<(), PlatformError>;
     fn write_local_bytes(&self, mime_type: &str, bytes: &[u8]) -> Result<(), PlatformError>;
+
+    /// Writes plain text to the local clipboard with an optional OS sensitive/transient hint
+    /// so third-party clipboard history managers avoid archiving one-time passcodes.
+    fn write_local_text(&self, text: &str, sensitive: bool) -> Result<(), PlatformError> {
+        let _ = sensitive;
+        self.write_local_bytes("text/plain", text.as_bytes())
+    }
+
+    /// Writes a remote clipboard payload along with its authenticated source device ID, offer ID,
+    /// sensitivity flag, and whether it arrived from automatic sync (`true`) or manual pull (`false`).
+    fn write_remote_clipboard(
+        &self,
+        source: &DeviceId,
+        offer_id: PayloadId,
+        mime_type: &str,
+        bytes: &[u8],
+        sensitive: bool,
+        auto_sync: bool,
+    ) -> Result<(), PlatformError> {
+        let _ = (source, offer_id, auto_sync);
+        if sensitive && mime_type == "text/plain" {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| PlatformError::Clipboard(format!("invalid utf8: {e}")))?;
+            self.write_local_text(text, true)
+        } else {
+            self.write_local_bytes(mime_type, bytes)
+        }
+    }
 }
 
 /// Transparent screen-edge file-drop catcher backing the Spatial Shelf.

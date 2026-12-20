@@ -4,27 +4,32 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time::{self, Instant, timeout},
 };
 use unbezel_proto::{
-    DeviceId, DeviceInfo, Edge, ImageFormat, PROTOCOL_VERSION, PayloadId, PayloadKind,
-    PermissionPolicy, ScreenCaptureRequest,
+    ControlMessage, DeviceId, DeviceInfo, Edge, ImageFormat, InlineClipboard, PROTOCOL_VERSION,
+    PayloadId, PayloadKind, PayloadOffer, PermissionPolicy, ScreenCaptureRequest,
 };
 use unbezel_transport::{
     NodeIdentity, PeerSession, PersonalLink, QuicConfig, QuicNode, TrustStore,
 };
 
 use crate::{
-    DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig, HubNotification, PlatformServices,
+    DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES, DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig,
+    HubNotification, MAX_INLINE_CLIPBOARD_BYTES, PlatformServices, UnbezelLogStore,
+    hub::{CLIPBOARD_INLINE_ACK_PREFIX, CLIPBOARD_INLINE_CAP_PROBE},
     mobile_link,
     personal::{
         PersonalSpace,
@@ -58,6 +63,9 @@ enum Request {
         peers: Vec<Address>,
     },
     Refresh,
+    Wake {
+        background_ms: u64,
+    },
     Pair {
         code: String,
         addr: SocketAddr,
@@ -78,7 +86,10 @@ enum Request {
     Permission {
         allow: bool,
     },
-    Publish,
+    Publish {
+        #[serde(default)]
+        sequence: Option<u64>,
+    },
     Paste {
         token: String,
     },
@@ -111,13 +122,39 @@ enum Request {
     },
 }
 
+enum ActorCmd {
+    Json(Request),
+    PushOtp {
+        code: String,
+        sender: Option<String>,
+        targets: Vec<(DeviceId, u64, String)>,
+        expires_at: Instant,
+        reply: oneshot::Sender<Vec<String>>,
+    },
+}
+
+/// Outcome of a live or one-shot SMS OTP push across Personal Space peers.
+#[derive(Debug, Clone, Default)]
+pub struct OtpDeliveryReport {
+    /// Lowercase full hex fingerprints of peers whose receipt was confirmed.
+    pub confirmed_fps: Vec<String>,
+    /// Eligible (non-paused) Personal Space members not yet confirmed.
+    pub remaining_eligible: usize,
+}
+
+type LiveTargets = Arc<Mutex<Vec<(DeviceId, u64, String)>>>;
+
 #[derive(Clone)]
 pub struct MobileSpace {
     #[cfg(test)]
     tables: Tables,
+    #[cfg(test)]
+    initial_node: QuicNode,
+    identity: NodeIdentity,
     space: PersonalSpace,
-    tx: mpsc::UnboundedSender<Request>,
-    port: u16,
+    live_targets: LiveTargets,
+    tx: mpsc::UnboundedSender<ActorCmd>,
+    port: Arc<AtomicU16>,
 }
 
 impl std::fmt::Debug for MobileSpace {
@@ -126,6 +163,19 @@ impl std::fmt::Debug for MobileSpace {
             .field("port", &self.port)
             .finish_non_exhaustive()
     }
+}
+
+fn listen(local: &DeviceInfo, identity: &NodeIdentity) -> Result<(QuicNode, u16)> {
+    let node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        local.clone(),
+        identity.clone(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::app_listener(),
+    )
+    .map_err(|e| e.to_string())?;
+    let port = node.local_addr().map_err(|e| e.to_string())?.port();
+    Ok((node, port))
 }
 
 impl MobileSpace {
@@ -168,36 +218,45 @@ impl MobileSpace {
             }),
         );
         let local_fp = identity.fingerprint().full_hex();
-        let node = QuicNode::bind(
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            local.clone(),
-            identity,
-            TrustStore::allow_pairing_tofu(),
-            QuicConfig::app_listener(),
-        )
-        .map_err(|e| e.to_string())?;
-        let port = node.local_addr().map_err(|e| e.to_string())?.port();
+        let (node, port) = listen(&local, &identity)?;
+        let port = Arc::new(AtomicU16::new(port));
+        let logs = Arc::new(UnbezelLogStore::in_memory_only());
         let mut config = HubConfig::new(Edge::Top, inbox);
+        config.log_store = Some(logs.clone());
         config.personal_space = Some(space.clone());
         config.allow_agent = false;
         config.permission_policy = PermissionPolicy::default();
         // Native clipboard callbacks publish explicit changes. Polling on foreground
         // would replay copies made offline and trigger system paste prompts.
         config.poll_local_clipboard = false;
+        config.auto_materialize_clipboard_max_bytes = DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES;
         let hub =
             DeskHubRuntime::spawn(local.clone(), services, mpsc::unbounded_channel().1, config)?;
         let (tx, rx) = mpsc::unbounded_channel();
         #[cfg(test)]
         let test_tables = tables.clone();
+        #[cfg(test)]
+        let initial_node = node.clone();
+        let peer_addrs_path = space.path().with_file_name("personal-peer-addrs-v1.json");
+        let peer_addrs = load_peer_addrs(&peer_addrs_path);
+        let live_targets: LiveTargets = Arc::new(Mutex::new(Vec::new()));
         let actor = Actor {
             local_fp,
             space: space.clone(),
             node,
+            identity: identity.clone(),
+            port: port.clone(),
+            logs,
+            retry_listener: None,
+            admissions: JoinSet::new(),
             hub,
             local,
             emit,
             tables,
             peers: HashMap::new(),
+            live_targets: Arc::clone(&live_targets),
+            peer_addrs_path,
+            peer_addrs,
             pending: None,
             next: u64::from_le_bytes(seed) >> 12,
             offers: HashMap::new(),
@@ -220,8 +279,22 @@ impl MobileSpace {
         Ok(Self {
             #[cfg(test)]
             tables: test_tables,
-            space, tx, port,
+            #[cfg(test)]
+            initial_node,
+            identity,
+            space,
+            live_targets,
+            tx,
+            port,
         })
+    }
+
+    pub fn space(&self) -> PersonalSpace {
+        self.space.clone()
+    }
+
+    pub fn identity(&self) -> NodeIdentity {
+        self.identity.clone()
     }
 
     pub fn has_history(&self) -> bool {
@@ -230,14 +303,93 @@ impl MobileSpace {
 
     pub fn info(&self) -> Value {
         json!({
-            "port": self.port, "protocol": PROTOCOL_VERSION, "history": self.has_history(),
+            "port": self.port.load(Ordering::Relaxed),
+            "protocol": PROTOCOL_VERSION, "history": self.has_history(),
         })
     }
 
     pub fn request(&self, raw: &str) -> Result<Value> {
         let command: Request = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        self.tx.send(command).map_err(|_| "个人空间已停止")?;
+        self.tx
+            .send(ActorCmd::Json(command))
+            .map_err(|_| "个人空间已停止")?;
         Ok(json!({"ok":true}))
+    }
+
+    /// Sends an SMS verification code to currently connected Personal peers using pinned
+    /// connection generations and bounded ordered-stream delivery acknowledgments.
+    pub async fn push_otp_confirmed(
+        &self,
+        code: String,
+        sender: Option<String>,
+    ) -> Result<OtpDeliveryReport> {
+        if code.is_empty() || code.len() > MAX_INLINE_CLIPBOARD_BYTES {
+            return Err("验证码长度无效".into());
+        }
+        if !self.space.joined() || self.space.is_blocked() {
+            return Ok(OtpDeliveryReport::default());
+        }
+        // Snapshot exact eligible `(device_id, conn_gen, fingerprint)` targets at request
+        // acceptance time so a connection that replaces a peer while this command waits in
+        // the actor queue cannot receive an earlier OTP.
+        let targets: Vec<(DeviceId, u64, String)> = self
+            .live_targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, _, fp)| self.space.allows(fp))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            let remaining_eligible = self
+                .space
+                .devices()
+                .into_iter()
+                .filter(|m| !m.paused)
+                .count();
+            return Ok(OtpDeliveryReport {
+                confirmed_fps: Vec::new(),
+                remaining_eligible,
+            });
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let expires_at = Instant::now() + Duration::from_secs(3);
+        self.tx
+            .send(ActorCmd::PushOtp {
+                code,
+                sender,
+                targets,
+                expires_at,
+                reply: reply_tx,
+            })
+            .map_err(|_| "个人空间已停止")?;
+        let confirmed_fps = timeout(Duration::from_millis(2200), reply_rx)
+            .await
+            .map_err(|_| "推送验证码超时".to_owned())?
+            .map_err(|_| "个人空间已停止".to_owned())?
+            .into_iter()
+            .map(|fp| fp.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let confirmed_set: HashSet<&str> = confirmed_fps.iter().map(String::as_str).collect();
+        let remaining_eligible = self
+            .space
+            .devices()
+            .into_iter()
+            .filter(|m| {
+                !m.paused && !confirmed_set.contains(m.fingerprint.to_ascii_lowercase().as_str())
+            })
+            .count();
+        Ok(OtpDeliveryReport {
+            confirmed_fps,
+            remaining_eligible,
+        })
+    }
+
+    /// Sends an SMS verification code to all currently connected Personal peers using 1-RTT
+    /// inline clipboard delivery (falling back to lazy offer for older peers).
+    /// Returns the number of online Personal peers that confirmed receipt.
+    pub async fn push_otp(&self, code: String, sender: Option<String>) -> Result<usize> {
+        Ok(self.push_otp_confirmed(code, sender).await?.confirmed_fps.len())
     }
 }
 
@@ -262,10 +414,19 @@ struct Offer {
     route: String,
     id: PayloadId,
 }
+struct ClipboardOfferState {
+    route: String,
+    id: PayloadId,
+    auto_sync: bool,
+    materialized: bool,
+    bytes: u64,
+    mimes: Vec<String>,
+}
 enum Job {
     Admission {
         manual: bool,
         dial: Option<String>,
+        dial_addr: Option<SocketAddr>,
         result: Box<Result<PeerSession>>,
     },
     Reply {
@@ -278,10 +439,18 @@ struct Actor {
     local: DeviceInfo,
     space: PersonalSpace,
     node: QuicNode,
+    identity: NodeIdentity,
+    port: Arc<AtomicU16>,
+    logs: Arc<UnbezelLogStore>,
+    retry_listener: Option<Instant>,
+    admissions: JoinSet<Job>,
     hub: DeskHubHandle,
     emit: Emit,
     tables: Tables,
     peers: HashMap<String, Route>,
+    live_targets: LiveTargets,
+    peer_addrs_path: PathBuf,
+    peer_addrs: HashMap<String, Vec<SocketAddr>>,
     pending: Option<Approval>,
     next: u64,
     nearby: Vec<Address>,
@@ -289,13 +458,13 @@ struct Actor {
     jobs: JoinSet<Job>,
     pairing: bool,
     offers: HashMap<u64, (Offer, usize)>,
-    clipboard: Option<Offer>,
+    clipboard: Option<ClipboardOfferState>,
     update: UpdateInfo,
     last: Value,
 }
 
 impl Actor {
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Request>) {
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ActorCmd>) {
         let mut tick = time::interval(Duration::from_millis(400));
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut revision = self.space.revision();
@@ -307,18 +476,68 @@ impl Actor {
         self.snapshot();
         loop {
             tokio::select! {
-                request = rx.recv() => {
-                    let Some(request) = request else { break };
-                    if let Err(error) = self.command(request) {
-                        self.error(&error);
+                cmd = rx.recv() => {
+                    let Some(cmd) = cmd else { break };
+                    match cmd {
+                        ActorCmd::Json(request) => {
+                            if let Err(error) = self.command(request) {
+                                self.error(&error);
+                            }
+                        }
+                        ActorCmd::PushOtp {
+                            code,
+                            sender,
+                            targets,
+                            expires_at,
+                            reply,
+                        } => {
+                            if reply.is_closed()
+                                || Instant::now() >= expires_at
+                                || !self.space.joined()
+                                || self.space.is_blocked()
+                            {
+                                let _ = reply.send(Vec::new());
+                            } else {
+                                let valid_targets: Vec<(DeviceId, u64, String)> = targets
+                                    .into_iter()
+                                    .filter(|(id, generation, fp)| {
+                                        self.space.allows(fp)
+                                            && self.peers.get(fp).is_some_and(|route| {
+                                                route.id == *id && route.generation == *generation
+                                            })
+                                    })
+                                    .collect();
+                                if valid_targets.is_empty() {
+                                    let _ = reply.send(Vec::new());
+                                } else {
+                                    self.clipboard = None;
+                                    let _ = self.hub.send(HubCommand::PublishInlineClipboard {
+                                        text: code,
+                                        sensitive: true,
+                                        label: sender,
+                                        targets: Some(valid_targets),
+                                        expires_at: Some(expires_at.into_std()),
+                                        ack_reply: Some(reply),
+                                    });
+                                    self.snapshot();
+                                }
+                            }
+                        }
                     }
                 }
-                incoming = self.node.accept() => match incoming {
+                incoming = self.node.accept(), if self.retry_listener.is_none() => match incoming {
                     Ok(Some(session)) => self.accept(session),
+                    Ok(None) if self.local.platform == unbezel_proto::Platform::Ios => {
+                        // A closed socket must not terminate the actor that receives the next wake.
+                        self.retry_listener = Some(Instant::now());
+                    }
                     Ok(None) => break,
                     Err(_) => continue,
                 },
                 Some(note) = self.hub.notifications.recv() => self.note(note),
+                Some(Ok(job)) = self.admissions.join_next(), if !self.admissions.is_empty() => {
+                    self.complete(job);
+                }
                 Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
                     if let Ok(job) = result {
                         self.complete(job);
@@ -337,6 +556,7 @@ impl Actor {
                 self.snapshot();
             }
         }
+        self.admissions.abort_all();
         self.jobs.abort_all();
         self.node.close("mobile service stopped");
         let _ = self.hub.shutdown().await;
@@ -344,6 +564,63 @@ impl Actor {
 
     fn error(&self, message: &str) {
         (self.emit)(json!({"type":"personal","event":"error","message":message}));
+    }
+
+    fn announce_listener(&self) {
+        (self.emit)(json!({
+            "type":"personal","event":"listener","port":self.port.load(Ordering::Relaxed)
+        }));
+    }
+
+    fn wake(&mut self, background_ms: u64) {
+        // Swift measures wall time, including time for which the process
+        // was frozen. A brief app switch should not interrupt a live transfer.
+        self.nearby.clear();
+        if self.retry_listener.is_some()
+            || background_ms >= crate::hub::IDLE_TIMEOUT_MS
+            || (self.peers.is_empty() && self.pending.is_none() && !self.pairing)
+        {
+            self.renew_listener();
+        } else {
+            self.announce_listener();
+        }
+    }
+
+    fn renew_listener(&mut self) {
+        // Bind first. The previous port must not be published if iOS invalidated
+        // the sockets during suspension. Keep the hub, signed roster and tables.
+        let (node, port) = match listen(&self.local, &self.identity) {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.retry_listener = Some(Instant::now() + Duration::from_secs(3));
+                self.logs.record(
+                    "warn",
+                    "network",
+                    format!("重新监听失败，稍后重试：{error}"),
+                );
+                return;
+            }
+        };
+        self.node.close("mobile network resumed");
+        self.node = node;
+        self.retry_listener = None;
+        self.port.store(port, Ordering::Relaxed);
+        // Discard completed as well as pending handshakes from the old sockets.
+        // File and screen requests still complete against their original routes.
+        self.admissions = JoinSet::new();
+        self.pending = None;
+        self.pairing = false;
+        self.retries.clear();
+        for (_, route) in self.peers.drain() {
+            let _ = self.hub.send(HubCommand::RemovePeer {
+                device_id: route.id,
+            });
+        }
+        self.prune();
+        self.logs
+            .record("info", "network", format!("已重新监听 QUIC 端口 {port}"));
+        self.announce_listener();
+        self.snapshot();
     }
 
     fn report_update(&self) {
@@ -411,6 +688,11 @@ impl Actor {
             .clipboard
             .as_ref()
             .map(|o| format!("{}:{}", o.route, o.id.0));
+        let clip_route = self.clipboard.as_ref().map(|o| &o.route);
+        let clip_auto = self.clipboard.as_ref().is_some_and(|o| o.auto_sync);
+        let clip_materialized = self.clipboard.as_ref().is_some_and(|o| o.materialized);
+        let clip_bytes = self.clipboard.as_ref().map(|o| o.bytes);
+        let clip_mimes = self.clipboard.as_ref().map(|o| &o.mimes);
         let updates = self.updates();
         let details = updates
             .devices
@@ -434,7 +716,13 @@ impl Actor {
                          "found": updates.found, "ready": updates.ready }, "members": devices,
             "joined": self.space.joined(), "history": self.space.has_history(),
             "blocked": self.space.is_blocked(), "pending": pending, "pairing": self.pairing,
-            "remaining": self.space.pending_receipts().len(), "clipboard": clip,
+            "remaining": self.space.pending_receipts().len(),
+            "clipboard": clip,
+            "clipboard_route": clip_route,
+            "clipboard_auto": clip_auto,
+            "clipboard_materialized": clip_materialized,
+            "clipboard_bytes": clip_bytes,
+            "clipboard_mimes": clip_mimes,
         });
         if value != self.last {
             (self.emit)(value.clone());
@@ -468,11 +756,12 @@ impl Actor {
         let space = self.space.clone();
         let local = self.local.clone();
         self.pairing |= manual;
-        self.jobs.spawn(async move {
+        self.admissions.spawn(async move {
             let result = admit(&local, &space, session).await;
             Job::Admission {
                 manual,
                 dial: None,
+                dial_addr: None,
                 result: Box::new(result),
             }
         });
@@ -481,7 +770,7 @@ impl Actor {
     fn dial(&mut self, addr: SocketAddr, expected: String, manual: bool) {
         let (node, local, space) = (self.node.clone(), self.local.clone(), self.space.clone());
         self.pairing |= manual;
-        self.jobs.spawn(async move {
+        self.admissions.spawn(async move {
             let mode = if manual {
                 PersonalLink::Pair
             } else {
@@ -509,6 +798,7 @@ impl Actor {
             Job::Admission {
                 manual,
                 dial: (!manual).then_some(expected),
+                dial_addr: Some(addr),
                 result: Box::new(result),
             }
         });
@@ -519,6 +809,7 @@ impl Actor {
             Job::Admission {
                 manual,
                 dial,
+                dial_addr,
                 result,
             } => {
                 if manual {
@@ -527,6 +818,15 @@ impl Actor {
                 if let Some(fp) = dial
                     && let Some(retry) = self.retries.get_mut(&fp)
                 {
+                    if let Err(error) = &*result
+                        && matches!(retry.failures, 0 | 4)
+                    {
+                        self.logs.record(
+                            "warn",
+                            "network",
+                            format!("自动重连 {} 失败：{error}", retry.addr),
+                        );
+                    }
                     let delay = (1_u64 << retry.failures.min(5)).min(30);
                     retry.next = Some(Instant::now() + Duration::from_secs(delay));
                     retry.failures = retry.failures.saturating_add(1);
@@ -535,6 +835,10 @@ impl Actor {
                     Ok(session)
                         if self.space.allows(&session.peer_key()) && !session.is_closed() =>
                     {
+                        if let Some(addr) = dial_addr {
+                            let peer_fp = session.peer_key();
+                            self.record_peer_addr(&peer_fp, addr);
+                        }
                         self.tables.attach(session.clone());
                         let _ = self.hub.send(HubCommand::AddPeer {
                             session,
@@ -559,6 +863,15 @@ impl Actor {
     }
 
     fn tick(&mut self) {
+        if let Some(next) = self.retry_listener {
+            if Instant::now() < next {
+                return;
+            }
+            self.renew_listener();
+            if self.retry_listener.is_some() {
+                return;
+            }
+        }
         self.tables.tick(
             Some(&self.node),
             self.nearby.iter().map(|a| (a.code.as_str(), a.addr)),
@@ -628,15 +941,52 @@ impl Actor {
             }
             false
         });
+        self.prune_peer_addrs();
         self.prune();
         self.snapshot();
         self.tick();
     }
 
+    fn record_peer_addr(&mut self, fp: &str, addr: SocketAddr) {
+        if !self.space.allows(fp) {
+            return;
+        }
+        let list = self.peer_addrs.entry(fp.to_owned()).or_default();
+        if list.first() == Some(&addr) {
+            return;
+        }
+        list.retain(|a| *a != addr);
+        list.insert(0, addr);
+        list.truncate(3);
+        save_peer_addrs(&self.peer_addrs_path, &self.peer_addrs);
+    }
+
+    fn prune_peer_addrs(&mut self) {
+        let before = self.peer_addrs.len();
+        if self.space.joined() {
+            self.peer_addrs.retain(|fp, _| self.space.allows(fp));
+        } else {
+            self.peer_addrs.clear();
+        }
+        if self.peer_addrs.len() != before {
+            save_peer_addrs(&self.peer_addrs_path, &self.peer_addrs);
+        }
+    }
+
     fn prune(&mut self) {
-        let online = |offer: &Offer| self.peers.values().any(|r| r.key == offer.route);
-        self.offers.retain(|_, (offer, _)| online(offer));
-        self.clipboard = self.clipboard.take().filter(online);
+        let online_route = |route: &str| self.peers.values().any(|r| r.key == route);
+        self.offers.retain(|_, (offer, _)| online_route(&offer.route));
+        self.clipboard = self.clipboard.take().filter(|c| online_route(&c.route));
+        let snapshot: Vec<(DeviceId, u64, String)> = self
+            .peers
+            .iter()
+            .filter(|(fp, _)| self.space.allows(fp))
+            .map(|(fp, route)| (route.id.clone(), route.generation, fp.clone()))
+            .collect();
+        *self
+            .live_targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
     }
 
     fn route(&self, key: &str) -> Result<&Route> {
@@ -667,6 +1017,7 @@ impl Actor {
         self.prune();
     }
 
+    #[allow(clippy::too_many_lines)]
     fn note(&mut self, note: HubNotification) {
         match note {
             HubNotification::PersonalConnected { peer, generation } => {
@@ -680,10 +1031,53 @@ impl Actor {
                 let Some(route) = self.peers.values().find(|r| r.id == offer.source) else {
                     return;
                 };
-                self.clipboard = Some(Offer {
+                let mimes = match &offer.kind {
+                    PayloadKind::Clipboard { mime_types } => mime_types.clone(),
+                    _ => Vec::new(),
+                };
+                let auto_sync = offer.total_bytes > 0
+                    && offer.total_bytes <= DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES
+                    && mimes.iter().any(|m| m == "text/plain");
+                self.clipboard = Some(ClipboardOfferState {
                     route: route.key.clone(),
                     id: offer.id,
+                    auto_sync,
+                    materialized: false,
+                    bytes: offer.total_bytes,
+                    mimes,
                 });
+            }
+            HubNotification::ClipboardMaterialized { offer_id, .. } => {
+                if let Some(clip) = self.clipboard.as_mut()
+                    && clip.id == offer_id
+                {
+                    clip.materialized = true;
+                }
+            }
+            HubNotification::ClipboardInlineReceived {
+                source,
+                text,
+                sensitive,
+                label,
+                materialized,
+                ..
+            } => {
+                let Some(route) = self.peers.values().find(|r| r.id == source) else {
+                    return;
+                };
+                let route_key = route.key.clone();
+                // Inline delivery supersedes any earlier ordinary offer token.
+                self.clipboard = None;
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "clipboard_inline",
+                    "route": route_key,
+                    "source": source,
+                    "len": text.chars().count(),
+                    "sensitive": sensitive,
+                    "label": label,
+                    "materialized": materialized,
+                }));
             }
             HubNotification::ShelfParked(item) => {
                 let Some(route) = self.peers.values().find(|r| r.id == item.offer.source) else {
@@ -758,6 +1152,7 @@ impl Actor {
         self.snapshot();
     }
 
+    #[allow(clippy::too_many_lines)]
     fn command(&mut self, req: Request) -> Result<()> {
         match req {
             Request::ReportUpdate { mut info } => {
@@ -770,9 +1165,19 @@ impl Actor {
             Request::InstallUpdates { targets } => self.install_updates(&targets)?,
             Request::Table { request } => self.tables.command(request, Some(self.node.clone())),
             Request::Nearby { peers } => {
+                let mut known = Vec::new();
+                for candidate in &peers {
+                    if let Some(fp) = self.space.reconnect_candidate(&candidate.code) {
+                        known.push((fp, candidate.addr));
+                    }
+                }
+                for (fp, addr) in known {
+                    self.record_peer_addr(&fp, addr);
+                }
                 self.nearby = peers;
                 self.tick();
             }
+            Request::Wake { background_ms } => self.wake(background_ms),
             Request::Refresh => {
                 self.tables.snapshot();
                 self.retries
@@ -813,8 +1218,14 @@ impl Actor {
                     self.retries.remove(&fingerprint);
                 }
             }
-            Request::Remove { fingerprint } => self.space.remove(&fingerprint)?,
-            Request::Leave => self.space.leave()?,
+            Request::Remove { fingerprint } => {
+                self.space.remove(&fingerprint)?;
+                self.prune_peer_addrs();
+            }
+            Request::Leave => {
+                self.space.leave()?;
+                self.prune_peer_addrs();
+            }
             Request::Retry => self.space.retry_save()?,
             Request::Permission { allow } => {
                 let policy = PermissionPolicy {
@@ -825,9 +1236,14 @@ impl Actor {
                 };
                 self.hub.send(HubCommand::SetPermissionPolicy { policy })?;
             }
-            Request::Publish => {
+            Request::Publish { sequence } => {
                 self.clipboard = None;
-                self.hub.send(HubCommand::PublishLocalClipboardNow)?;
+                match sequence {
+                    Some(seq) => self
+                        .hub
+                        .send(HubCommand::PublishLocalClipboardIfSequence { sequence: seq })?,
+                    None => self.hub.send(HubCommand::PublishLocalClipboardNow)?,
+                }
             }
             Request::Paste { token } => {
                 let offer = self
@@ -937,6 +1353,395 @@ async fn admit(
     }
     space.admit(&session, local).await?;
     Ok(session)
+}
+
+fn load_peer_addrs(path: &Path) -> HashMap<String, Vec<SocketAddr>> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_peer_addrs(path: &Path, addrs: &HashMap<String, Vec<SocketAddr>>) {
+    let Ok(bytes) = serde_json::to_vec(addrs) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
+            use std::io::Write;
+            if tmp.write_all(&bytes).is_ok() {
+                let _ = tmp.persist(path);
+            }
+        }
+    }
+}
+
+/// Ephemeral one-shot QUIC OTP pusher reusing an existing live `PersonalSpace` instance so
+/// in-memory revocations, blocked states, and roster mutations are never bypassed or overwritten.
+#[allow(clippy::too_many_arguments)]
+pub async fn push_otp_oneshot_with_space<S: std::hash::BuildHasher>(
+    identity: NodeIdentity,
+    space: PersonalSpace,
+    local: DeviceInfo,
+    code: String,
+    sender: Option<String>,
+    extra_nearby: Vec<(String, SocketAddr)>,
+    exclude_fps: HashSet<String, S>,
+    overall_timeout: Duration,
+) -> Result<OtpDeliveryReport> {
+    if code.is_empty() || code.len() > MAX_INLINE_CLIPBOARD_BYTES {
+        return Err("验证码长度无效".into());
+    }
+    if !space.joined() || space.is_blocked() {
+        return Ok(OtpDeliveryReport::default());
+    }
+
+    let excluded: HashSet<String> = exclude_fps
+        .into_iter()
+        .map(|fp| fp.to_ascii_lowercase())
+        .collect();
+    let addr_cache_path = space.path().with_file_name("personal-peer-addrs-v1.json");
+    let mut cached = load_peer_addrs(&addr_cache_path);
+    let mut cache_dirty = false;
+
+    for (short_code, addr) in extra_nearby {
+        if let Some(fp) = space.reconnect_candidate(&short_code)
+            && space.allows(&fp)
+        {
+            let list = cached.entry(fp).or_default();
+            if list.first() != Some(&addr) {
+                list.retain(|a| *a != addr);
+                list.insert(0, addr);
+                list.truncate(3);
+                cache_dirty = true;
+            }
+        }
+    }
+    if cache_dirty {
+        save_peer_addrs(&addr_cache_path, &cached);
+    }
+
+    let targets: Vec<(String, Vec<SocketAddr>)> = cached
+        .into_iter()
+        .filter(|(fp, addrs)| {
+            space.allows(fp)
+                && !excluded.contains(&fp.to_ascii_lowercase())
+                && !addrs.is_empty()
+        })
+        .collect();
+
+    let mut confirmed_fps = Vec::new();
+    if !targets.is_empty() {
+        let (node, _) = listen(&local, &identity)?;
+        let deadline = Instant::now() + overall_timeout;
+        let mut tasks = JoinSet::new();
+        for (fp, addrs) in targets {
+            let node = node.clone();
+            let local = local.clone();
+            let space = space.clone();
+            let code = code.clone();
+            let sender = sender.clone();
+            tasks.spawn(async move {
+                deliver_otp_to_member(node, local, space, fp, addrs, code, sender, deadline).await
+            });
+        }
+
+        while let Ok(Some(res)) = timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            tasks.join_next(),
+        )
+        .await
+        {
+            if let Ok(Some(fp)) = res {
+                confirmed_fps.push(fp.to_ascii_lowercase());
+            }
+        }
+        tasks.abort_all();
+        node.close("otp oneshot done");
+    }
+
+    let confirmed_set: HashSet<&str> = confirmed_fps.iter().map(String::as_str).collect();
+    let remaining_eligible = space
+        .devices()
+        .into_iter()
+        .filter(|m| {
+            let fp = m.fingerprint.to_ascii_lowercase();
+            !m.paused && !excluded.contains(&fp) && !confirmed_set.contains(fp.as_str())
+        })
+        .count();
+    Ok(OtpDeliveryReport {
+        confirmed_fps,
+        remaining_eligible,
+    })
+}
+
+/// Cold-start variant of [`push_otp_oneshot_with_space`] that opens the persisted identity and
+/// roster when no live `MobileSpace` engine is running in this process.
+pub async fn push_otp_oneshot_detailed<S: std::hash::BuildHasher>(
+    identity_path: &Path,
+    local: DeviceInfo,
+    code: String,
+    sender: Option<String>,
+    extra_nearby: Vec<(String, SocketAddr)>,
+    exclude_fps: HashSet<String, S>,
+    overall_timeout: Duration,
+) -> Result<OtpDeliveryReport> {
+    if code.is_empty() || code.len() > MAX_INLINE_CLIPBOARD_BYTES {
+        return Err("验证码长度无效".into());
+    }
+    let roster_path = identity_path.with_file_name("personal-space-v1.json");
+    if !roster_path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(OtpDeliveryReport::default());
+    }
+    let identity = NodeIdentity::load_from_file(identity_path).map_err(|e| e.to_string())?;
+    let space = PersonalSpace::open(roster_path, identity.clone())?;
+    push_otp_oneshot_with_space(
+        identity,
+        space,
+        local,
+        code,
+        sender,
+        extra_nearby,
+        exclude_fps,
+        overall_timeout,
+    )
+    .await
+}
+
+/// Ephemeral one-shot QUIC OTP pusher used when a mobile app wakes briefly in the background
+/// (such as an iOS 17+ Shortcuts `AppIntent` automation) and has no live long-lived connections.
+///
+/// Reuses the device's existing signed `PersonalSpace` identity and mTLS admission; never creates
+/// a new identity, never sends to non-personal or paused devices, and never queues offline OTPs.
+pub async fn push_otp_oneshot(
+    identity_path: &Path,
+    local: DeviceInfo,
+    code: String,
+    sender: Option<String>,
+    extra_nearby: Vec<(String, SocketAddr)>,
+    overall_timeout: Duration,
+) -> Result<usize> {
+    Ok(push_otp_oneshot_detailed(
+        identity_path,
+        local,
+        code,
+        sender,
+        extra_nearby,
+        HashSet::new(),
+        overall_timeout,
+    )
+    .await?
+    .confirmed_fps
+    .len())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_otp_to_member(
+    node: QuicNode,
+    local: DeviceInfo,
+    space: PersonalSpace,
+    expected_fp: String,
+    addrs: Vec<SocketAddr>,
+    code: String,
+    sender: Option<String>,
+    deadline: Instant,
+) -> Option<String> {
+    for addr in addrs.into_iter().take(3) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(200) {
+            return None;
+        }
+        let dial_budget = remaining.min(Duration::from_secs(2));
+        let Ok(Ok(session)) = timeout(
+            dial_budget,
+            node.connect_personal(addr, PersonalLink::Resume),
+        )
+        .await
+        else {
+            continue;
+        };
+        if !session
+            .remote_fingerprint()
+            .full_hex()
+            .eq_ignore_ascii_case(&expected_fp)
+            || session.personal_link() != Some(PersonalLink::Resume)
+        {
+            session.close("identity mismatch");
+            continue;
+        }
+        let Ok(Ok(session)) = timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            admit(&local, &space, session),
+        )
+        .await
+        else {
+            continue;
+        };
+        let delivered =
+            send_otp_on_session(&session, &local, &code, sender.as_deref(), deadline).await;
+        session.close("otp oneshot done");
+        return delivered.then_some(expected_fp);
+    }
+    None
+}
+
+async fn send_otp_on_session(
+    session: &PeerSession,
+    local: &DeviceInfo,
+    code: &str,
+    sender: Option<&str>,
+    deadline: Instant,
+) -> bool {
+    let supports_inline = negotiate_inline_clipboard(session, deadline).await;
+    let generation = now_ms().max(1);
+    let offer_id = PayloadId(generation);
+    if supports_inline {
+        send_otp_inline(session, local, offer_id, generation, code, sender, deadline).await
+    } else {
+        send_otp_legacy(session, local, offer_id, generation, code, deadline).await
+    }
+}
+
+async fn negotiate_inline_clipboard(session: &PeerSession, deadline: Instant) -> bool {
+    let _ = session
+        .send_control(&ControlMessage::TableSyncRequest {
+            circle_id: CLIPBOARD_INLINE_CAP_PROBE.to_owned(),
+        })
+        .await;
+
+    let probe_deadline = (Instant::now() + Duration::from_millis(800)).min(deadline);
+    while Instant::now() < probe_deadline {
+        let rem = probe_deadline.saturating_duration_since(Instant::now());
+        match timeout(rem, session.recv_control()).await {
+            Ok(Ok(Some(ControlMessage::TableSyncRequest { circle_id })))
+                if circle_id == CLIPBOARD_INLINE_CAP_PROBE =>
+            {
+                return true;
+            }
+            Ok(Ok(Some(ControlMessage::Heartbeat { sent_at_ms }))) => {
+                let _ = session
+                    .send_control(&ControlMessage::HeartbeatAck { sent_at_ms })
+                    .await;
+            }
+            Ok(Ok(Some(_))) => {}
+            _ => break,
+        }
+    }
+    false
+}
+
+async fn send_otp_inline(
+    session: &PeerSession,
+    local: &DeviceInfo,
+    offer_id: PayloadId,
+    generation: u64,
+    code: &str,
+    sender: Option<&str>,
+    deadline: Instant,
+) -> bool {
+    let inline = InlineClipboard {
+        id: offer_id,
+        source: local.id.clone(),
+        generation,
+        text: code.to_owned(),
+        sensitive: true,
+        label: sender
+            .map(|s| s.trim().chars().take(48).collect::<String>())
+            .filter(|s| !s.is_empty()),
+    };
+    if session
+        .send_control(&ControlMessage::ClipboardInline(Box::new(inline)))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    // Wait for explicit application-level inline clipboard ACK correlated to `offer_id`
+    // so stale-generation rejections or dropped streams cannot falsely confirm delivery.
+    let expected_accept = format!("{CLIPBOARD_INLINE_ACK_PREFIX}{}:1", offer_id.0);
+    let expected_reject = format!("{CLIPBOARD_INLINE_ACK_PREFIX}{}:0", offer_id.0);
+    let ack_deadline = (Instant::now() + Duration::from_millis(1500)).min(deadline);
+    while Instant::now() < ack_deadline {
+        let rem = ack_deadline.saturating_duration_since(Instant::now());
+        match timeout(rem, session.recv_control()).await {
+            Ok(Ok(Some(ControlMessage::TableSyncRequest { circle_id })))
+                if circle_id == expected_accept =>
+            {
+                return true;
+            }
+            Ok(Ok(Some(ControlMessage::TableSyncRequest { circle_id })))
+                if circle_id == expected_reject =>
+            {
+                return false;
+            }
+            Ok(Ok(Some(ControlMessage::Heartbeat { sent_at_ms }))) => {
+                let _ = session
+                    .send_control(&ControlMessage::HeartbeatAck { sent_at_ms })
+                    .await;
+            }
+            Ok(Ok(Some(_))) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+async fn send_otp_legacy(
+    session: &PeerSession,
+    local: &DeviceInfo,
+    offer_id: PayloadId,
+    generation: u64,
+    code: &str,
+    deadline: Instant,
+) -> bool {
+    let offer = PayloadOffer {
+        id: offer_id,
+        source: local.id.clone(),
+        generation,
+        kind: PayloadKind::Clipboard {
+            mime_types: vec!["text/plain".to_owned()],
+        },
+        total_bytes: code.len() as u64,
+        lazy: true,
+    };
+    if session
+        .send_control(&ControlMessage::ClipboardOffer(offer))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match timeout(rem, session.recv_control()).await {
+            Ok(Ok(Some(ControlMessage::ClipboardFetchRequest {
+                offer_id: req_id,
+                mime_type,
+            }))) if req_id == offer_id && mime_type == "text/plain" => {
+                let send_rem = deadline.saturating_duration_since(Instant::now());
+                if send_rem.is_zero() {
+                    return false;
+                }
+                return matches!(
+                    timeout(
+                        send_rem,
+                        session.send_clipboard_bulk_confirmed(req_id, mime_type, code.as_bytes()),
+                    )
+                    .await,
+                    Ok(Ok(_))
+                );
+            }
+            Ok(Ok(Some(ControlMessage::Heartbeat { sent_at_ms }))) => {
+                let _ = session
+                    .send_control(&ControlMessage::HeartbeatAck { sent_at_ms })
+                    .await;
+            }
+            Ok(Ok(Some(_))) => {}
+            _ => break,
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -3,4 +3,5 @@
     <string name="app_name">Unbezel</string>
     <string name="accessibility_service_label">Unbezel 跨屏键鼠与截屏</string>
     <string name="accessibility_service_desc">允许 Mac/Windows 通过局域网加密 QUIC 通道在 Android 屏幕上显示光标、执行点击/滑动/输入，以及在显式授权后远程截屏。</string>
+    <string name="notification_listener_label">Unbezel 短信验证码监听</string>
 </resources>

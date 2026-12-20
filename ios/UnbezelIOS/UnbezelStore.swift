@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import UniformTypeIdentifiers
 
 struct ShelfParkedItem: Identifiable, Equatable {
     let payloadId: UInt64
@@ -46,8 +47,14 @@ struct PersonalMember: Identifiable, Decodable, Equatable {
     let fingerprint, name, platform, code: String
     let paused, input: Bool
     let route: String?
+    let peerId: String?
     var id: String { fingerprint }
     var status: String { paused ? "已暂停" : route == nil ? "离线" : "在线" }
+
+    enum CodingKeys: String, CodingKey {
+        case fingerprint, name, platform, code, paused, input, route
+        case peerId = "id"
+    }
 }
 
 struct PersonalRoster: Decodable {
@@ -72,7 +79,75 @@ struct PersonalRoster: Decodable {
     var remaining = 0
     var pending: Invitation?
     var clipboard: String?
+    var clipboard_route: String?
+    var clipboard_auto: Bool?
+    var clipboard_materialized: Bool?
+    var clipboard_mimes: [String]?
     var online: [PersonalMember] { members.filter { $0.route != nil } }
+    var canPullClipboardText: Bool {
+        guard clipboard != nil else { return false }
+        if let mimes = clipboard_mimes {
+            return mimes.contains("text/plain")
+        }
+        return true
+    }
+}
+
+/// Shared pasteboard coordinator used by both `UnbezelStore` and `SyncSmsCodeIntent` so
+/// app-initiated writes (including sensitive OTP copies) are never echoed back as ordinary offers.
+@MainActor
+final class PasteboardCoordinator {
+    static let shared = PasteboardCoordinator()
+
+    private(set) var isWriting = false
+    private(set) var lastObservedChangeCount: Int = UIPasteboard.general.changeCount
+
+    func writeLocal(text: String, sensitive: Bool, expirationDate: Date? = nil) {
+        isWriting = true
+        if sensitive {
+            let expiry = expirationDate ?? Date().addingTimeInterval(120)
+            UIPasteboard.general.setItems(
+                [[UTType.plainText.identifier: text]],
+                options: [
+                    .localOnly: true,
+                    .expirationDate: expiry,
+                ]
+            )
+        } else {
+            UIPasteboard.general.string = text
+        }
+        lastObservedChangeCount = UIPasteboard.general.changeCount
+        isWriting = false
+    }
+
+    @discardableResult
+    func syncChangeCount() -> Int {
+        let current = UIPasteboard.general.changeCount
+        lastObservedChangeCount = current
+        return current
+    }
+
+    func consumeExternalChange() -> String? {
+        let board = UIPasteboard.general
+        guard !isWriting, board.changeCount != lastObservedChangeCount else {
+            return nil
+        }
+        lastObservedChangeCount = board.changeCount
+        guard let text = board.string, !text.isEmpty else { return nil }
+        return text
+    }
+}
+
+private struct PendingPasteboardWrite {
+    let text: String
+    let sensitive: Bool
+    let receivedAt: Date
+    let expiresAt: Date
+    let sourceDeviceId: String
+    let offerId: UInt64
+    let sourceRoute: String
+    let allowedFingerprints: Set<String>
+    let baselineChangeCount: Int
 }
 
 @MainActor
@@ -87,8 +162,7 @@ final class UnbezelStore: ObservableObject {
     private var personalProtocol = 0
     private var screenRequest: UInt64 = 0
     private var offerRoutes: [UInt64: String] = [:]
-    private var pasteboardChange = UIPasteboard.general.changeCount
-    private var writingPasteboard = false
+    private var pendingPasteboardWrite: PendingPasteboardWrite?
 
     var canShare: Bool { !roster.online.isEmpty }
     var fileRecipient: String? { fileTarget }
@@ -110,6 +184,7 @@ final class UnbezelStore: ObservableObject {
     // Clipboard & Shelf
     @Published var lastRemoteClipboard: String = ""
     @Published var clipboardStatus: String = "等待连接后同步"
+    @Published var lastOtpSyncSummary: String = ""
     @Published var parkedItems: [ShelfParkedItem] = []
     @Published var receivedFiles: [ReceivedShelfFile] = []
 
@@ -144,8 +219,10 @@ final class UnbezelStore: ObservableObject {
     private let discovery = BonjourDiscovery()
     private let defaults = UserDefaults.standard
     private var foreground = true
+    private var backgroundedAt: Date?
     private let deviceIdKey = "unbezel.ios.device_id"
     private let skippedUpdateVersionKey = "unbezel.ios.skipped_update_version"
+    static let lastOtpSyncSummaryKey = "unbezel.ios.last_otp_sync_summary"
     private static let manifestURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest/download/latest.json")!
     private static let releasePageURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest")!
     private static let testFlightURL = URL(string: "itms-beta://")!
@@ -191,8 +268,52 @@ final class UnbezelStore: ObservableObject {
 
         setupCallbacks()
         bootEngine()
+        ensureBackgroundReadableStorage()
         loadExistingInboxFiles()
+        refreshOtpSyncSummary()
         scheduleInitialUpdateCheck()
+    }
+
+    static func resolvedDeviceIdentity() -> (inboxDir: String, deviceId: String, deviceName: String) {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let inbox = docs.appendingPathComponent("UnbezelInbox", isDirectory: true)
+        let defaults = UserDefaults.standard
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let fallbackForm = isPad ? "iPad" : "iPhone"
+        let deviceName = UIDevice.current.name.isEmpty ? fallbackForm : UIDevice.current.name
+        let deviceId: String
+        if let saved = defaults.string(forKey: "unbezel.ios.device_id"), !saved.isEmpty {
+            deviceId = saved
+        } else {
+            let prefix = isPad ? "ipad" : "iphone"
+            let generated = "\(prefix)-\(UUID().uuidString.prefix(6).lowercased())"
+            defaults.set(generated, forKey: "unbezel.ios.device_id")
+            deviceId = generated
+        }
+        return (inbox.path, deviceId, deviceName)
+    }
+
+    func refreshOtpSyncSummary() {
+        lastOtpSyncSummary = defaults.string(forKey: Self.lastOtpSyncSummaryKey) ?? ""
+    }
+
+    /// Ensures identity, personal roster, and peer address cache stay readable while locked
+    /// after first unlock so iOS 17+ Shortcuts automations can deliver SMS OTPs seamlessly.
+    private func ensureBackgroundReadableStorage() {
+        let docs = inboxDirURL.deletingLastPathComponent()
+        let urls = [
+            docs,
+            docs.appendingPathComponent("unbezel-identity.json"),
+            docs.appendingPathComponent("personal-space-v1.json"),
+            docs.appendingPathComponent("personal-peer-addrs-v1.json"),
+        ]
+        for url in urls where FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path
+            )
+        }
     }
 
     private func setupCallbacks() {
@@ -261,7 +382,7 @@ final class UnbezelStore: ObservableObject {
     }
 
     private func advertisePersonal() {
-        guard personalPort > 0 else { return }
+        guard foreground, personalPort > 0 else { return }
         discovery.startAdvertising(deviceId: localDeviceId, deviceName: localDeviceName,
                                    fingerprint: fingerprint, port: personalPort, version: personalProtocol)
     }
@@ -301,17 +422,59 @@ final class UnbezelStore: ObservableObject {
         offerRoutes = offerRoutes.filter { live.contains($0.value) }
         parkedItems.removeAll { offerRoutes[$0.payloadId] == nil }
         if roster.members != next.members { personalMessage = "" }
-        if next.clipboard != roster.clipboard || next.online.isEmpty != roster.online.isEmpty {
-            clipboardStatus = next.online.isEmpty ? "等待设备上线" :
-                next.clipboard == nil ? "可同步到在线的个人设备" : "有新的剪贴板内容，可复制到本机"
+        validatePendingPasteboardWrite(against: next)
+        let statusChanged = next.clipboard != roster.clipboard
+            || next.clipboard_auto != roster.clipboard_auto
+            || next.clipboard_materialized != roster.clipboard_materialized
+            || next.canPullClipboardText != roster.canPullClipboardText
+            || next.online.isEmpty != roster.online.isEmpty
+        if statusChanged {
+            if next.online.isEmpty {
+                clipboardStatus = "等待设备上线"
+            } else if next.clipboard == nil {
+                clipboardStatus = "已连接，自动同步在线个人设备剪贴板"
+            } else if next.clipboard_materialized == true {
+                clipboardStatus = "已自动同步到本机剪贴板"
+            } else if next.clipboard_auto == true {
+                clipboardStatus = "已收到新剪贴板，正自动同步到本机"
+            } else if next.canPullClipboardText {
+                clipboardStatus = "远端文本较大，可手动拉取到本机"
+            } else {
+                clipboardStatus = "远端复制了非文本内容（暂不支持自动同步到手机）"
+            }
         }
         roster = next
+    }
+
+    private func validatePendingPasteboardWrite(against currentRoster: PersonalRoster) {
+        guard let pending = pendingPasteboardWrite else { return }
+        let now = Date()
+        if now >= pending.expiresAt || currentRoster.blocked || !currentRoster.joined {
+            pendingPasteboardWrite = nil
+            return
+        }
+        let nextAllowed = Set(currentRoster.members.filter { !$0.paused }.map(\.fingerprint))
+        if !pending.allowedFingerprints.isSubset(of: nextAllowed) {
+            pendingPasteboardWrite = nil
+            return
+        }
+        let sourceStillConnected = currentRoster.online.contains {
+            $0.route == pending.sourceRoute && $0.peerId == pending.sourceDeviceId
+        }
+        if !sourceStillConnected {
+            pendingPasteboardWrite = nil
+        }
     }
 
     private func handlePersonal(_ obj: [String: Any]) {
         let route = obj["route"] as? String
         let token = (obj["token"] as? NSNumber)?.uint64Value
         switch obj["event"] as? String {
+        case "listener":
+            guard let port = obj["port"] as? Int, (1...65535).contains(port) else { return }
+            personalPort = port
+            advertisePersonal()
+            appendLog(level: "info", message: "局域网监听已恢复，端口 \(port)")
         case "table":
             guard let data = obj["payload"] as? [String: Any] else { return }
             switch data["event"] as? String {
@@ -343,6 +506,17 @@ final class UnbezelStore: ObservableObject {
             appendLog(level: "warn", message: personalMessage)
         case "sent":
             personalMessage = obj["ok"] as? Bool == true ? "文件已发出，等待对方接收" : obj["message"] as? String ?? "发送失败"
+        case "clipboard_inline":
+            let src = obj["source"] as? String ?? "设备"
+            let sensitive = (obj["sensitive"] as? Bool) ?? false
+            let len = (obj["len"] as? NSNumber)?.intValue ?? 0
+            if sensitive {
+                appendLog(level: "ok", message: "已自动复制来自 \(src) 的验证码（\(len) 位）")
+            } else {
+                let label = (obj["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let origin = label.isEmpty ? src : "\(src) · \(label)"
+                appendLog(level: "ok", message: "已自动同步来自 \(origin) 的剪贴板（\(len) 字）")
+            }
         case "screen":
             guard let route, route == viewTarget,
                   (obj["request_id"] as? NSNumber)?.uint64Value == screenRequest else { return }
@@ -392,11 +566,10 @@ final class UnbezelStore: ObservableObject {
     // MARK: - Clipboard
 
     func pasteboardDidChange() {
-        let board = UIPasteboard.general
-        guard !writingPasteboard, foreground, UIApplication.shared.applicationState == .active, canShare,
-              board.changeCount != pasteboardChange else { return }
-        pasteboardChange = board.changeCount
-        if let text = board.string, !text.isEmpty { bridge.pushClipboard(text) }
+        guard foreground, UIApplication.shared.applicationState == .active, canShare else { return }
+        if let text = PasteboardCoordinator.shared.consumeExternalChange() {
+            bridge.pushClipboard(text)
+        }
     }
 
     func pushLocalClipboard() {
@@ -415,12 +588,40 @@ final class UnbezelStore: ObservableObject {
     }
 
     func onAppEnteredBackground() {
+        guard foreground else { return }
         foreground = false
+        backgroundedAt = Date()
+        ensureBackgroundReadableStorage()
+        discovery.stopAdvertising()
+        discovery.stopBrowsing()
     }
 
     func onAppBecameActive() {
-        pasteboardChange = UIPasteboard.general.changeCount
+        let currentCount = UIPasteboard.general.changeCount
         foreground = true
+        validatePendingPasteboardWrite(against: roster)
+        if let pending = pendingPasteboardWrite {
+            pendingPasteboardWrite = nil
+            if Date() < pending.expiresAt && currentCount == pending.baselineChangeCount {
+                PasteboardCoordinator.shared.writeLocal(
+                    text: pending.text,
+                    sensitive: pending.sensitive,
+                    expirationDate: pending.expiresAt
+                )
+            } else {
+                PasteboardCoordinator.shared.syncChangeCount()
+            }
+        } else {
+            PasteboardCoordinator.shared.syncChangeCount()
+        }
+        refreshOtpSyncSummary()
+        if let since = backgroundedAt {
+            backgroundedAt = nil
+            let elapsed = max(0, Int(Date().timeIntervalSince(since) * 1000))
+            if personalPort > 0 {
+                personal("wake", ["background_ms": elapsed])
+            }
+        }
         refreshDiscovery()
     }
 
@@ -665,12 +866,42 @@ final class UnbezelStore: ObservableObject {
             appendLog(level: level, message: message)
         case "clipboard_write":
             if let text = obj["text"] as? String {
-                lastRemoteClipboard = text
-                writingPasteboard = true
-                UIPasteboard.general.string = text
-                pasteboardChange = UIPasteboard.general.changeCount
-                writingPasteboard = false
-                clipboardStatus = "已写入本机剪贴板（\(text.count) 字）"
+                let sensitive = (obj["sensitive"] as? Bool) ?? false
+                let autoSync = (obj["auto_sync"] as? Bool) ?? true
+                let source = obj["source"] as? String
+                let offerId = (obj["offer_id"] as? NSNumber)?.uint64Value ?? 0
+                lastRemoteClipboard = sensitive
+                    ? "验证码已复制到本机剪贴板（\(text.count) 位）"
+                    : text
+                if foreground && UIApplication.shared.applicationState == .active {
+                    pendingPasteboardWrite = nil
+                    PasteboardCoordinator.shared.writeLocal(text: text, sensitive: sensitive)
+                } else if roster.joined && !roster.blocked,
+                          let source,
+                          let matchedRoute = roster.online.first(where: { $0.peerId == source })?.route {
+                    let now = Date()
+                    let ttl: TimeInterval = sensitive ? 120 : 300
+                    pendingPasteboardWrite = PendingPasteboardWrite(
+                        text: text,
+                        sensitive: sensitive,
+                        receivedAt: now,
+                        expiresAt: now.addingTimeInterval(ttl),
+                        sourceDeviceId: source,
+                        offerId: offerId,
+                        sourceRoute: matchedRoute,
+                        allowedFingerprints: Set(roster.members.filter { !$0.paused }.map(\.fingerprint)),
+                        baselineChangeCount: UIPasteboard.general.changeCount
+                    )
+                }
+                if sensitive {
+                    clipboardStatus = autoSync
+                        ? "已自动同步验证码到本机剪贴板（\(text.count) 位）"
+                        : "已手动拉取验证码到本机剪贴板（\(text.count) 位）"
+                } else {
+                    clipboardStatus = autoSync
+                        ? "已自动同步到本机剪贴板（\(text.count) 字）"
+                        : "已手动拉取到本机剪贴板（\(text.count) 字）"
+                }
             }
         case "file_received":
             let rel = (obj["relative_path"] as? String) ?? "file"

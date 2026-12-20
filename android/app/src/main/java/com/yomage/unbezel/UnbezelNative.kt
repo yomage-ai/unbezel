@@ -8,7 +8,7 @@ interface UnbezelCallback {
     fun onScroll(xPx: Float, yPx: Float, dx: Float, dy: Float)
     fun onKey(keyName: String, down: Boolean)
     fun onTypeText(text: String)
-    fun onClipboardWrite(text: String)
+    fun onClipboardWrite(text: String, sensitive: Boolean, autoSync: Boolean)
     fun onFocusLost()
     fun onScreenshotRequest(requestId: Long, maxWidth: Int)
 }
@@ -34,6 +34,8 @@ object UnbezelNative {
     external fun nativeShutdown()
     external fun nativeSetAllowAgent(allowAgent: Boolean)
     external fun nativePushClipboard(text: String)
+    external fun nativeExtractOtp(rawText: String): String
+    external fun nativePushOtp(code: String, sender: String): String
     external fun nativeCompleteScreenshot(
         requestId: Long,
         pngBytes: ByteArray?,
