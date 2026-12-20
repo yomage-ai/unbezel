@@ -28,18 +28,30 @@ private actor OtpDedupGate {
 struct SyncSmsCodeIntent: AppIntent {
     static var title: LocalizedStringResource = "同步短信验证码"
     static var description = IntentDescription(
-        "从短信正文提取验证码，自动复制到本机并加密同步到局域网内在线的「我的设备」。"
+        "从短信正文提取验证码，自动复制到本机并加密同步到局域网内在线的「我的设备」。",
+        categoryName: "剪贴板",
+        searchKeywords: ["验证码", "短信", "OTP", "SMS", "剪贴板", "Unbezel"]
     )
     static var openAppWhenRun: Bool = false
 
     @Parameter(
         title: "短信内容",
-        description: "在快捷指令自动化中选择「快捷指令输入」以传入收到的短信正文。"
+        description: "自动接收快捷指令自动化传入的短信正文。",
+        requestValueDialog: IntentDialog("请粘贴包含验证码的短信正文"),
+        inputConnectionBehavior: .connectToPreviousIntentResult
     )
     var message: String
 
+    static var parameterSummary: some ParameterSummary {
+        Summary("从 \(\.$message) 同步短信验证码")
+    }
+
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        guard let otp = UnbezelCoreBridge.shared.extractOtp(message) else {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .result(dialog: "未收到短信内容，请在自动化中确认参数已设为「快捷指令输入」")
+        }
+        guard let otp = UnbezelCoreBridge.shared.extractOtp(trimmed) else {
             return .result(dialog: "未在内容中识别到验证码")
         }
         guard await OtpDedupGate.shared.shouldProcess(otp.code) else {
@@ -133,6 +145,8 @@ private final class BoxedPeers: @unchecked Sendable {
 
 @available(iOS 16.0, *)
 struct UnbezelAppShortcuts: AppShortcutsProvider {
+    static var shortcutTileColor: ShortcutTileColor = .blue
+
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
             intent: SyncSmsCodeIntent(),

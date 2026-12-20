@@ -301,6 +301,8 @@ private struct PersonalDevicesCard: View {
 private struct ConnectTabView: View {
     @EnvironmentObject private var store: UnbezelStore
     @State private var pairing: DiscoveredLanPeer?
+    @State private var showSmsOtpSetup = false
+    @State private var shortcutsLaunchError: String?
 
     var body: some View {
         ScrollView {
@@ -356,6 +358,11 @@ private struct ConnectTabView: View {
                     }
                     .background(Color(.systemGroupedBackground))
                     .navigationTitle("设置")
+                    .sheet(isPresented: $showSmsOtpSetup) {
+                        SmsOtpSetupSheet()
+                            .environmentObject(store)
+                            .presentationDetents([.large])
+                    }
                 } label: {
                     Image(systemName: "gearshape")
                         .overlay(alignment: .topTrailing) {
@@ -451,24 +458,25 @@ private struct ConnectTabView: View {
 
     private var smsOtpGuideCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("短信验证码自动同步", systemImage: "key.radiowaves.forward")
-                .font(.headline)
+            HStack(spacing: 8) {
+                Label("短信验证码自动同步", systemImage: "key.radiowaves.forward")
+                    .font(.headline)
+                Spacer(minLength: 8)
+                Text(store.lastOtpSyncSummary.isEmpty ? "快捷指令" : "已启用")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(store.lastOtpSyncSummary.isEmpty ? Color.secondary : Color.green)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        (store.lastOtpSyncSummary.isEmpty ? Color(.secondarySystemGroupedBackground) : Color.green.opacity(0.12)),
+                        in: Capsule()
+                    )
+            }
 
-            Text("由于 iOS 系统限制，第三方应用无法直接后台读取短信。在「快捷指令」中配置一条个人自动化即可在收到短信时自动复制并同步到 Mac 等在线个人设备：")
+            Text("导入官方模板「Unbezel 同步短信验证码」并打开其中的「自动化」开关后，收到验证码短信将自动复制并同步给在线个人设备。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("1. 打开「快捷指令 → 自动化 → 新建」，选择「信息」")
-                Text("2. 条件填写「信息包含：验证码」，勾选「立即运行」（iOS 17+）")
-                Text("3. 添加操作「Unbezel：同步短信验证码」，内容选「快捷指令输入」")
-            }
-            .font(.caption)
-            .foregroundStyle(.primary)
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
 
             if !store.lastOtpSyncSummary.isEmpty {
                 Text(store.lastOtpSyncSummary)
@@ -476,16 +484,38 @@ private struct ConnectTabView: View {
                     .foregroundStyle(unbezelCobalt)
             }
 
-            Button {
-                if let url = URL(string: "shortcuts://") {
-                    UIApplication.shared.open(url)
-                }
-            } label: {
-                Label("打开「快捷指令」配置自动化", systemImage: "arrow.up.forward.app")
-                    .frame(maxWidth: .infinity)
+            if let shortcutsLaunchError {
+                Text(shortcutsLaunchError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+
+            HStack(spacing: 10) {
+                Button {
+                    shortcutsLaunchError = nil
+                    showSmsOtpSetup = true
+                } label: {
+                    Label("快速配置", systemImage: "wand.and.stars")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button {
+                    shortcutsLaunchError = nil
+                    Task {
+                        let opened = await store.openSmsOtpShortcutEditor()
+                        if !opened {
+                            shortcutsLaunchError = "未检测到系统「快捷指令」App，请先在 App Store 恢复安装。"
+                        }
+                    }
+                } label: {
+                    Label("打开模板", systemImage: "arrow.up.forward.app")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
         }
         .padding()
         .background(Color(.systemBackground))
@@ -1033,6 +1063,326 @@ private struct UpdatePromptSheet: View {
                 }
             }
         }
+    }
+}
+
+private struct SmsOtpSetupSheet: View {
+    @EnvironmentObject private var store: UnbezelStore
+    @Environment(\.dismiss) private var dismiss
+
+    private struct KeywordPreset: Identifiable {
+        let id: String
+        let keyword: String
+        let tag: String
+    }
+
+    private static let presets: [KeywordPreset] = [
+        KeywordPreset(id: "zh-otp", keyword: "验证码", tag: "推荐"),
+        KeywordPreset(id: "en-code", keyword: "code", tag: "英文"),
+        KeywordPreset(id: "zh-verify", keyword: "校验码", tag: "金融"),
+        KeywordPreset(id: "zh-dynamic", keyword: "动态码", tag: "银行"),
+    ]
+    private static let shortcutsAppStoreURL = URL(string: "https://apps.apple.com/app/id1462947752")!
+
+    @State private var selectedKeyword: String = "验证码"
+    @State private var showManualFallback = false
+    @State private var jumpNotice: String?
+    @State private var jumpError: String?
+    @State private var isTesting = false
+    @State private var testFeedback: (ok: Bool, message: String)?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    introHeader
+                    templateStepsCard
+                    selfTestCard
+                    manualFallbackCard
+                }
+                .padding()
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("快速配置短信同步")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                bottomActionBar
+            }
+        }
+        .tint(unbezelCobalt)
+    }
+
+    private var introHeader: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "key.radiowaves.forward")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(unbezelCobalt)
+                .frame(width: 40, height: 40)
+                .background(unbezelCobalt.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 3) {
+                Text("2 步完成配置")
+                    .font(.subheadline.weight(.semibold))
+                Text("一键导入官方模板「Unbezel 同步短信验证码」，再打开卡片里的「自动化」开关即可生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding()
+        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var templateStepsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("推荐方式：使用官方模板")
+                .font(.subheadline.weight(.semibold))
+
+            stepRow(
+                number: 1,
+                title: "一键添加「Unbezel 同步短信验证码」",
+                detail: "点击底部蓝色按钮，在系统弹出的快捷指令页面中点「添加快捷指令」。"
+            )
+            Divider()
+            stepRow(
+                number: 2,
+                title: "打开卡片里的「自动化」开关",
+                detail: "系统安全策略会让导入后的模板默认处于「自动化已关闭」。点下方按钮直接打开该快捷指令编辑页，把第一张卡片底部的「自动化」开关打开即可。"
+            )
+
+            Button {
+                jumpError = nil
+                Task {
+                    let opened = await store.openSmsOtpShortcutEditor()
+                    if opened {
+                        jumpNotice = "已打开「Unbezel 同步短信验证码」，把第一张卡片里的「自动化」开关打开即可。"
+                    } else {
+                        jumpNotice = nil
+                        jumpError = "未检测到系统「快捷指令」App，请先在 App Store 恢复安装。"
+                    }
+                }
+            } label: {
+                Label("打开模板并开启「自动化」开关", systemImage: "switch.2")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+        }
+        .padding()
+        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func stepRow(number: Int, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text("\(number)")
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(unbezelCobalt, in: Circle())
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var selfTestCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("验证同步链路")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(store.canShare ? Color.green : Color.secondary)
+                        .frame(width: 7, height: 7)
+                    Text(store.canShare ? "\(store.roster.online.count) 台个人设备在线" : "暂无在线设备")
+                        .font(.caption)
+                        .foregroundStyle(store.canShare ? .primary : .secondary)
+                }
+            }
+
+            Text("无需等待真实短信，可立即发送一条模拟验证码到在线电脑，按 ⌘V / Ctrl+V 验证是否同步成功。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                guard !isTesting else { return }
+                isTesting = true
+                testFeedback = nil
+                Task {
+                    let result = await store.sendTestOtp()
+                    isTesting = false
+                    testFeedback = (result.ok, result.message)
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if isTesting {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在发送测试验证码…")
+                    } else {
+                        Label("发送测试验证码到在线设备", systemImage: "paperplane.fill")
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(isTesting)
+
+            if let feedback = testFeedback {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: feedback.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(feedback.ok ? Color.green : Color.orange)
+                        .font(.caption)
+                        .padding(.top, 1)
+                    Text(feedback.message)
+                        .font(.caption)
+                        .foregroundStyle(feedback.ok ? Color.primary : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    (feedback.ok ? Color.green.opacity(0.08) : Color.orange.opacity(0.1)),
+                    in: RoundedRectangle(cornerRadius: 10)
+                )
+            }
+
+            if !store.lastOtpSyncSummary.isEmpty {
+                Text(store.lastOtpSyncSummary)
+                    .font(.caption)
+                    .foregroundStyle(unbezelCobalt)
+            }
+        }
+        .padding()
+        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var manualFallbackCard: some View {
+        DisclosureGroup("旧版 iOS 或需要手动配置其他关键词", isExpanded: $showManualFallback) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("如果当前 iOS 版本导入模板后未自动带出触发条件，或需要额外监听英文短信，可按下面方式手动新建：")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 80), spacing: 8)], spacing: 8) {
+                    ForEach(Self.presets) { preset in
+                        let isSelected = selectedKeyword == preset.keyword
+                        Button {
+                            selectedKeyword = preset.keyword
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(preset.keyword)
+                                    .font(.caption.weight(.semibold))
+                                Text(preset.tag)
+                                    .font(.caption2)
+                                    .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .padding(.horizontal, 6)
+                            .background(
+                                isSelected ? unbezelCobalt : Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("1. 点下方按钮直达「新建自动化」，选择「信息」")
+                    Text("2. 点「信息包含」粘贴「\(selectedKeyword)」，勾选「立即运行」→「下一步」")
+                    Text("3. 选择已导入的「Unbezel 同步短信验证码」，或「新建空白自动化」添加「同步短信验证码」并传入「快捷指令输入」")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                Button {
+                    jumpError = nil
+                    store.copyLocalOnly(selectedKeyword)
+                    jumpNotice = "已复制「\(selectedKeyword)」（仅本机生效，不会覆盖电脑剪贴板）"
+                    Task {
+                        let opened = await store.openShortcutsCreateAutomation()
+                        if !opened {
+                            jumpNotice = nil
+                            jumpError = "未检测到系统「快捷指令」App，请先在 App Store 恢复安装。"
+                        }
+                    }
+                } label: {
+                    Label("复制「\(selectedKeyword)」并前往新建自动化", systemImage: "arrow.up.forward.app")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .font(.subheadline.weight(.semibold))
+        .padding()
+        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var bottomActionBar: some View {
+        VStack(spacing: 8) {
+            if let jumpError {
+                VStack(spacing: 6) {
+                    Text(jumpError)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.center)
+                    Button("前往 App Store 安装「快捷指令」") {
+                        UIApplication.shared.open(Self.shortcutsAppStoreURL)
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+            } else if let jumpNotice {
+                Text(jumpNotice)
+                    .font(.caption)
+                    .foregroundStyle(unbezelCobalt)
+                    .multilineTextAlignment(.center)
+            }
+
+            Button {
+                jumpError = nil
+                Task {
+                    let opened = await store.openSmsOtpShortcutTemplate()
+                    if opened {
+                        jumpNotice = "已跳转导入模板；添加完成后，回到这里点第 2 步直达编辑页把「自动化」开关打开。"
+                    } else {
+                        jumpNotice = nil
+                        jumpError = "无法打开快捷指令模板，请确认系统已安装「快捷指令」并保持网络连接。"
+                    }
+                }
+            } label: {
+                Label("一键添加快捷指令模板", systemImage: "arrow.down.app.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        }
+        .padding(.horizontal)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) { Divider() }
     }
 }
 

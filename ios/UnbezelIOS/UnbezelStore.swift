@@ -226,6 +226,8 @@ final class UnbezelStore: ObservableObject {
     private static let manifestURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest/download/latest.json")!
     private static let releasePageURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest")!
     private static let testFlightURL = URL(string: "itms-beta://")!
+    static let smsOtpShortcutTemplateName = "Unbezel 同步短信验证码"
+    static let smsOtpShortcutTemplateURL = URL(string: "https://www.icloud.com/shortcuts/33a509ca12844f6ca61deee35b3a258a")!
     private var inboxDirURL: URL
     private var isInitialized = false
     private var hasAutoCheckedUpdate = false
@@ -585,6 +587,91 @@ final class UnbezelStore: ObservableObject {
 
     func pullRemoteClipboard() {
         if let token = roster.clipboard, personal("paste", ["token": token]) { clipboardStatus = "正在复制…" }
+    }
+
+    // MARK: - SMS OTP Quick Setup
+
+    func copyLocalOnly(_ text: String, expiresAfter seconds: TimeInterval = 60) {
+        PasteboardCoordinator.shared.writeLocal(
+            text: text,
+            sensitive: true,
+            expirationDate: Date().addingTimeInterval(seconds)
+        )
+    }
+
+    func openSmsOtpShortcutTemplate() async -> Bool {
+        await UIApplication.shared.open(Self.smsOtpShortcutTemplateURL)
+    }
+
+    func openSmsOtpShortcutEditor() async -> Bool {
+        var components = URLComponents()
+        components.scheme = "shortcuts"
+        components.host = "open-shortcut"
+        components.queryItems = [
+            URLQueryItem(name: "name", value: Self.smsOtpShortcutTemplateName),
+        ]
+        var candidates: [URL] = []
+        if let editorURL = components.url {
+            candidates.append(editorURL)
+        }
+        for raw in ["shortcuts://automations", "shortcuts://"] {
+            if let url = URL(string: raw) {
+                candidates.append(url)
+            }
+        }
+        for url in candidates {
+            if await UIApplication.shared.open(url) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func openShortcutsCreateAutomation() async -> Bool {
+        let candidates = [
+            "shortcuts://create-automation",
+            "shortcuts://automations",
+            "shortcuts://",
+        ].compactMap(URL.init(string:))
+        for url in candidates {
+            if await UIApplication.shared.open(url) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func sendTestOtp() async -> (ok: Bool, code: String?, message: String) {
+        if roster.blocked {
+            return (false, nil, "名册未能保存，请先回到「连接」页点击「重新保存」")
+        }
+        if !roster.joined {
+            return (false, nil, "请先在「连接」页添加一台个人设备后再测试")
+        }
+        if roster.online.isEmpty {
+            return (false, nil, "当前没有在线的个人设备，请先在电脑或其他设备上打开 Unbezel")
+        }
+
+        let synthetic = String(format: "%06d", Int.random(in: 100_000...999_999))
+        let sampleMessage = "【Unbezel 测试】您的验证码为 \(synthetic)，5分钟内有效"
+        let extracted = await Task.detached(priority: .userInitiated) {
+            UnbezelCoreBridge.shared.extractOtp(sampleMessage)
+        }.value
+
+        guard let otp = extracted else {
+            return (false, nil, "验证码识别自检失败，请稍后重试")
+        }
+
+        PasteboardCoordinator.shared.writeLocal(text: otp.code, sensitive: true)
+        let sent = await Task.detached(priority: .userInitiated) {
+            UnbezelCoreBridge.shared.pushOtp(code: otp.code, sender: nil)
+        }.value
+
+        if sent > 0 {
+            appendLog(level: "ok", message: "已发送测试验证码到 \(sent) 台在线设备")
+            return (true, otp.code, "已发送测试验证码 \(otp.code) 到 \(sent) 台在线设备，现在去电脑按 ⌘V / Ctrl+V 即可验证。")
+        }
+        return (false, nil, "暂未送到在线设备，请确认两台设备在同一局域网且保持连接。")
     }
 
     func onAppEnteredBackground() {
