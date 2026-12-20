@@ -72,6 +72,15 @@ pub trait InputCapture: Send + Sync + std::fmt::Debug {
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError>;
     fn hook_latency_snapshot(&self) -> HookLatencySnapshot;
 
+    /// Read the native drag pasteboard only from the runtime, never the input hook.
+    fn drag_pasteboard_token(&self) -> Option<u64> {
+        crate::os_drag_pasteboard_token()
+    }
+
+    fn drag_has_files(&self) -> bool {
+        crate::os_drag_has_files()
+    }
+
     /// Returns detailed capture telemetry (backend, hook latency, tap timeouts, recenter warps).
     fn capture_diagnostics(&self) -> CaptureDiagnostics {
         CaptureDiagnostics {

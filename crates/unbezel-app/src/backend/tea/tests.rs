@@ -154,6 +154,82 @@ impl Peers {
 }
 
 #[tokio::test]
+async fn finder_shake_opens_a_signed_table_without_legacy_circles() {
+    use unbezel_platform::PlatformEvent;
+    use unbezel_proto::{ButtonState, Edge, MouseButton};
+    use unbezel_runtime::{DeskHubRuntime, DrawerPlacement, HubConfig, HubNotification};
+
+    let mut p = Peers::new(Platform::MacOs, Platform::Ios);
+    let mut prefs = crate::config::AppConfig {
+        table_drawer_mode: crate::config::DrawerMode::Minimal,
+        ..Default::default()
+    };
+    assert_eq!(p.tea.drawer_edge(&prefs), None);
+    p.tea.request(json!({"action":"create","name":"共享茶几"}));
+    let catalog = p.wait(false, "catalog", |ev| ev["circles"][0][0].is_string()).await;
+    assert_eq!(p.tea.drawer_edge(&prefs), Some(Edge::Top));
+    // On cold start the hub may be ready before the signed catalog arrives.
+    p.tea.catalog(&json!({"circles":[]}));
+    let (input, bundle) = MockPlatform::create();
+    let (services, rx) = unbezel_runtime::split_platform_bundle(bundle).unwrap();
+    let mut config = HubConfig::new(Edge::Right, p.root.path().join("desk/inbox"));
+    config.table_drawer_edge = p.tea.drawer_edge(&prefs);
+    assert_eq!(config.table_drawer_edge, None);
+    assert!(config.circle_ids.is_empty());
+    let mut hub = DeskHubRuntime::spawn(p.local.clone(), services, rx, config).unwrap();
+    let client = hub.client();
+    p.tea.update_catalog(&catalog, &prefs, Some(&client));
+    client.list_peers().await.unwrap(); // Wait for the edge command before the pointer events.
+    input.emit_event(PlatformEvent::MouseButton {
+        button: MouseButton::Left,
+        state: ButtonState::Down,
+    });
+    input.begin_drag(true);
+    for (step, x) in [500., 580., 420., 580., 420., 580.].into_iter().enumerate() {
+        input.emit_event(PlatformEvent::PointerMove {
+            x_px: x,
+            y_px: 600.,
+            dx_px: 0.,
+            dy_px: 0.,
+            now_ms: step as u64 * 90,
+        });
+    }
+    input.emit_event(PlatformEvent::MouseButton {
+        button: MouseButton::Left,
+        state: ButtonState::Up,
+    });
+    let placements = timeout(Duration::from_secs(2), async {
+        let mut placements = vec![];
+        let mut drawer = crate::table_drawer::TableDrawerState::default();
+        while let Some(note) = hub.notifications.recv().await {
+            if let HubNotification::TableDrawerRequested { active, edge, placement } = note {
+                assert_eq!(edge, Edge::Top);
+                drawer.on_drag_signal(active, edge, placement);
+                if !active {
+                    assert!(drawer.auto_collapse_at.is_some());
+                    break;
+                }
+                if placement.is_some() {
+                    assert!(drawer.expanded);
+                }
+                placements.extend(placement);
+            }
+        }
+        placements
+    }).await.expect("shake should open the drawer and mouse-up should end the drag");
+    assert_eq!(placements, [DrawerPlacement::Pointer((420., 600.))]);
+    hub.shutdown().await.unwrap();
+
+    prefs.table_drawer_mode = crate::config::DrawerMode::Off;
+    assert_eq!(p.tea.drawer_edge(&prefs), None);
+    prefs.table_drawer_mode = crate::config::DrawerMode::Smart;
+    prefs.table_drawer_edge = "left".into();
+    assert_eq!(p.tea.drawer_edge(&prefs), Some(Edge::Left));
+    p.tea.catalog(&json!({"circles":[]}));
+    assert_eq!(p.tea.drawer_edge(&prefs), None);
+}
+
+#[tokio::test]
 async fn desktop_folder_is_one_card_with_verified_files_and_a_stable_drag_copy() {
     let mut p = Peers::new(Platform::MacOs, Platform::Android);
     p.tea.request(json!({"action":"create","name":"旅行"}));

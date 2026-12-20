@@ -466,13 +466,11 @@ impl AppSnapshot {
     }
 
     pub(crate) fn automatic_drawer_edge(&self) -> Option<unbezel_proto::Edge> {
-        if self.local_device.is_none()
-            || self.circles.is_empty()
-            || self.table_drawer_mode == crate::config::DrawerMode::Off
-        {
-            return None;
-        }
-        crate::table_drawer::parse_drawer_edge(&self.table_drawer_edge)
+        crate::table_drawer::automatic_edge(
+            self.table_drawer_mode,
+            &self.table_drawer_edge,
+            self.local_device.is_some() && !self.circles.is_empty(),
+        )
     }
 
     pub(crate) fn local_id(&self) -> &str {

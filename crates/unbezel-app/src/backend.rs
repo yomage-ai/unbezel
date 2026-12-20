@@ -58,7 +58,7 @@ use unbezel_transport::{
 use crate::{
     config::{AppConfig, DrawerMode, default_inbox_dir},
     state::init_local_tz_offset,
-    table_drawer::{drawer_edge_label, drawer_edge_to_str, parse_drawer_edge},
+    table_drawer::{drawer_edge_label, drawer_edge_to_str},
     updater::{
         self, AvailableRelease, CheckOutcome, StagedPayload, current_platform_enum,
         current_platform_key, resolve_manifest_url, self_update_supported,
@@ -979,10 +979,7 @@ impl BackendState {
                     cfg.permission_policy = self.config.permission_policy.clone();
                     cfg.local_fingerprint.clone_from(&self.fingerprint);
                     cfg.owner_label.clone_from(&self.config.owner_label);
-                    cfg.table_drawer_edge = match self.config.table_drawer_mode {
-                        DrawerMode::Off => None,
-                        _ => parse_drawer_edge(&self.config.table_drawer_edge),
-                    };
+                    cfg.table_drawer_edge = self.tea.drawer_edge(&self.config);
                     cfg.engine_config.resistance.dwell_ms = self.edge_dwell_ms;
                     cfg.log_store = Some(Arc::clone(&self.log_store));
                     match DeskHubRuntime::spawn(self.local_device.clone(), services, rx, cfg) {
@@ -2510,7 +2507,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             let _ = st.persist_config();
             let active = (mode != DrawerMode::Off).then_some(edge);
             if let Some(ref hub) = st.hub_client {
-                let _ = hub.set_table_drawer_edge(active);
+                let _ = hub.set_table_drawer_edge(st.tea.drawer_edge(&st.config));
             }
             st.push_log(
                 "info",

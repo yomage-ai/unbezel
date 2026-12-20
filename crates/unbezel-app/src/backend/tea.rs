@@ -67,6 +67,15 @@ impl Tea {
         self.engine.command(body, None);
     }
 
+    // Only pass the effective edge to the input hub. Signed table IDs stay here.
+    pub(super) fn drawer_edge(&self, config: &super::AppConfig) -> Option<unbezel_proto::Edge> {
+        crate::table_drawer::automatic_edge(
+            config.table_drawer_mode,
+            &config.table_drawer_edge,
+            !self.circles.is_empty(),
+        )
+    }
+
     pub(super) fn add_to(&self, snapshot: &mut Value) {
         if let Some(circles) = snapshot["circles"].as_array_mut() {
             circles.extend_from_slice(&self.circles);
@@ -152,6 +161,21 @@ impl Tea {
             }
             engine.command(request, None);
         });
+    }
+
+    fn update_catalog(
+        &mut self,
+        event: &Value,
+        config: &super::AppConfig,
+        hub: Option<&super::DeskHubClient>,
+    ) -> Vec<String> {
+        let previous = self.drawer_edge(config);
+        let added = self.catalog(event);
+        let edge = self.drawer_edge(config);
+        if edge != previous && let Some(hub) = hub {
+            let _ = hub.set_table_drawer_edge(edge);
+        }
+        added
     }
 
     fn catalog(&mut self, event: &Value) -> Vec<String> {
@@ -342,7 +366,7 @@ impl BackendState {
             "catalog" => {
                 self.trust_store
                     .sync_table_peers(self.tea.engine.authorized_peers());
-                let added = self.tea.catalog(ev);
+                let added = self.tea.update_catalog(ev, &self.config, self.hub_client.as_ref());
                 self.push_state();
                 self.table_arrivals(ev, added);
                 return;

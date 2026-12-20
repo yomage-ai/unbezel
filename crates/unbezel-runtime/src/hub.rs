@@ -136,6 +136,8 @@ pub struct HubConfig {
     pub owner_label: String,
     pub circle_ids: Vec<String>,
     pub circle_names: HashMap<String,String>,
+    /// Effective automatic drawer edge supplied by the desktop's current table catalog.
+    /// Independent of legacy circle IDs, which are only for the old transfer protocol.
     pub table_drawer_edge: Option<Edge>,
     pub control_lease_idle_timeout: Duration,
     pub heartbeat_interval: Duration,
@@ -166,7 +168,7 @@ impl HubConfig {
             owner_label: "我".to_owned(),
             circle_ids: Vec::new(),
             circle_names: HashMap::new(),
-            table_drawer_edge: Some(Edge::Top),
+            table_drawer_edge: None,
             control_lease_idle_timeout: Duration::from_secs(10),
             heartbeat_interval: Duration::from_millis(100),
             engine_config,
@@ -1377,6 +1379,7 @@ impl DeskHubRuntime {
             .log_store
             .clone()
             .unwrap_or_else(|| Arc::new(UnbezelLogStore::in_memory_only()));
+        let drag_baseline_token = services.capture.drag_pasteboard_token();
         let runtime = Self {
             personal_desk: config.personal_space.clone().map(|space| screens::Desk::start(space, notify_tx.clone())),
             drawer_screen: unbezel_platform::DrawerScreen::query(local_device.display),
@@ -1425,7 +1428,7 @@ impl DeskHubRuntime {
             #[cfg(windows)]
             drag_monitors: None,
             drawer_gesture: DrawerGesture::default(),
-            drag_baseline_token: unbezel_platform::os_drag_pasteboard_token(),
+            drag_baseline_token,
             drag_last_probe_at: now,
             drag_confirmed_os_drag: false,
             table_drawer_open: false,
@@ -2282,7 +2285,6 @@ impl DeskHubRuntime {
                     return;
                 }
                 if !self.engine.focus().is_remote()
-                    && !self.config.circle_ids.is_empty()
                     && let Some(edge) = self.config.table_drawer_edge
                 {
                     let (x, y) = self.drawer_screen.local(x_px, y_px);
@@ -2660,11 +2662,6 @@ impl DeskHubRuntime {
                 self.config.device_mode = mode;
                 if !owner_label.trim().is_empty() {
                     owner_label.trim().clone_into(&mut self.config.owner_label);
-                }
-                if circle_ids.is_empty() {
-                    self.set_drawer_inside(false);
-                    self.finish_drawer_drag();
-                    self.drawer_gesture = DrawerGesture::default();
                 }
                 self.config.circle_ids = circle_ids;
                 let peer_ids: Vec<DeviceId> = self.peers.keys().cloned().collect();
@@ -5493,7 +5490,7 @@ impl DeskHubRuntime {
                 self.finish_drawer_drag();
                 if was_open || had_drag_move || was_outbound {
                     // Refresh baseline AFTER drag completes (never on MouseButton::Down).
-                    self.drag_baseline_token = unbezel_platform::os_drag_pasteboard_token();
+                    self.drag_baseline_token = self.capture.drag_pasteboard_token();
                 }
             }
         }
@@ -5516,16 +5513,13 @@ impl DeskHubRuntime {
         let Some(edge) = self.config.table_drawer_edge else {
             return;
         };
-        if self.config.circle_ids.is_empty()
-            || self.drawer_gesture.cancelled
-            || self.drawer_gesture.invoked
-        {
+        if self.drawer_gesture.cancelled || self.drawer_gesture.invoked {
             return;
         }
         if unbezel_platform::os_outbound_drag_active() {
             // Unbezel itself initiated an outbound drag-out from the Coffee Table; never re-open
             // or hold the drawer open while the user is dropping files onto Desktop/Finder.
-            if let Some(cur) = unbezel_platform::os_drag_pasteboard_token() {
+            if let Some(cur) = self.capture.drag_pasteboard_token() {
                 self.drag_baseline_token = Some(cur);
             }
             return;
@@ -5569,13 +5563,13 @@ impl DeskHubRuntime {
                     return;
                 }
                 self.drag_last_probe_at = now;
-                let Some(cur) = unbezel_platform::os_drag_pasteboard_token() else {
+                let Some(cur) = self.capture.drag_pasteboard_token() else {
                     return;
                 };
                 if cur == base {
                     return;
                 }
-                if unbezel_platform::os_drag_has_files() {
+                if self.capture.drag_has_files() {
                     self.drag_confirmed_os_drag = true;
                 } else {
                     // Non-file OS drag (e.g. selected text or browser tab): advance baseline so we

@@ -52,6 +52,15 @@ pub(crate) fn drawer_window() -> Window {
     Window::named("unbezel_table_drawer")
 }
 
+/// The signed catalog determines availability for both the UI and the input hub.
+pub(crate) fn automatic_edge(mode: DrawerMode, edge: &str, has_tables: bool) -> Option<Edge> {
+    if has_tables && mode != DrawerMode::Off {
+        parse_drawer_edge(edge)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn parse_drawer_edge(raw: &str) -> Option<Edge> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "disabled" => None,
