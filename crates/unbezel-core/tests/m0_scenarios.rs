@@ -384,3 +384,26 @@ fn m0_lazy_clipboard_spatial_shelf_and_stream_lanes() {
     let route_effects = engine.handle(EngineInput::SetStreamRoute(audio_route));
     assert_eq!(route_effects.len(), 1);
 }
+
+#[test]
+fn idle_timeout_is_per_peer_and_focus_rearms_the_fast_watchdog_once() {
+    let mut engine = build_win_mac_engine();
+    let mac = DeviceId::new("mac");
+    engine.set_idle_timeout(&mac, Some(35_000));
+    engine.handle(EngineInput::Tick { now_ms: 14_000 });
+    assert!(engine.peer_state(&mac).unwrap().connected);
+    assert!(!engine.peer_state(&DeviceId::new("phone")).unwrap().connected);
+    engine.handle(EngineInput::FocusDevice {
+        target: mac.clone(),
+        now_ms: 14_001,
+    });
+    engine.handle(EngineInput::Tick { now_ms: 14_200 });
+    assert_eq!(engine.focus().active_device, mac);
+    engine.handle(EngineInput::FocusDevice {
+        target: mac,
+        now_ms: 14_250,
+    });
+    engine.handle(EngineInput::Tick { now_ms: 14_302 });
+    assert_eq!(engine.focus().reason, FocusReason::HeartbeatTimeout);
+    assert!(!engine.focus().is_remote());
+}

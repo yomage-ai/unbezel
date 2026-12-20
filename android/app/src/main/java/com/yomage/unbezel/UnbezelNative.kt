@@ -11,13 +11,6 @@ interface UnbezelCallback {
     fun onClipboardWrite(text: String)
     fun onFocusLost()
     fun onScreenshotRequest(requestId: Long, maxWidth: Int)
-    fun onMobileTable(json: String)
-    fun onRemoteScreenshotJson(json: String)
-    fun onRemoteActionResultJson(json: String)
-    fun onShelfParked(payloadId: Long, source: String, fileSummary: String, totalBytes: Long, fileCount: Int)
-    fun onFileReceived(payloadId: Long, relativePath: String, savedPath: String, bytes: Long, blake3: String)
-    fun onInboundPending(reqId: Long, deviceId: String, platform: String, fingerprint: String, remoteAddr: String)
-    fun onInboundCleared(reqId: Long)
 }
 
 object UnbezelNative {
@@ -37,19 +30,10 @@ object UnbezelNative {
         callback: UnbezelCallback
     ): String
 
-    external fun nativeStartListen(port: Int, side: String, allowAgent: Boolean, trustedFps: String): String
-    external fun nativeCheckConnection()
-    external fun nativeConnect(target: String, side: String, allowAgent: Boolean, expectedFp: String, expectedId: String, attemptId: Long): String
-    external fun nativeRespondInbound(reqId: Long, approve: Boolean, remember: Boolean)
     external fun nativePersonal(request: String): String
     external fun nativeShutdown()
-    external fun nativeStop()
     external fun nativeSetAllowAgent(allowAgent: Boolean)
     external fun nativePushClipboard(text: String)
-    external fun nativeRequestRemotePaste()
-    external fun nativeSendFile(path: String): String
-    external fun nativeMobileTable(request: String)
-    external fun nativeTakeShelfItem(payloadId: Long)
     external fun nativeCompleteScreenshot(
         requestId: Long,
         pngBytes: ByteArray?,
@@ -57,9 +41,5 @@ object UnbezelNative {
         height: Int,
         error: String
     )
-    external fun nativeRequestRemoteScreenshot(maxWidth: Int): String
-    external fun nativeRemoteClick(xPx: Float, yPx: Float, button: Int, count: Int): String
-    external fun nativeRemoteScroll(dx: Float, dy: Float): String
-    external fun nativeRemoteTypeText(text: String): String
     external fun nativeDetectLanIp(): String
 }

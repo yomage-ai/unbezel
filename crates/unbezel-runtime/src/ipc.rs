@@ -1,5 +1,5 @@
 //! Shared local loopback JSON-RPC IPC server and client for controlling a running `unbezel` daemon
-//! (either `unbezel-cli run` or the desktop GUI `unbezel-app`).
+//! (the desktop GUI).
 //!
 //! Uses `127.0.0.1:<port>` with a per-session random bearer token persisted to
 //! `~/.unbezel/control.json`, working identically across macOS, Windows, and Linux.
@@ -131,9 +131,6 @@ pub enum IpcCommand {
     StartListen {
         port: Option<u16>,
     },
-    Connect {
-        target: String,
-    },
     Disconnect {
         device_id: String,
     },
@@ -183,13 +180,6 @@ pub enum IpcCommand {
         local_path: String,
         #[serde(default)]
         overwrite: OverwritePolicy,
-    },
-    TrustPeer {
-        fingerprint: String,
-        device_id: Option<String>,
-    },
-    RevokePeer {
-        fingerprint: String,
     },
     Diagnostics,
     Logs {
@@ -315,7 +305,7 @@ pub async fn call_daemon_as(
     let path = control_path.map_or_else(default_control_path, Path::to_path_buf);
     let raw = tokio::fs::read_to_string(&path).await.map_err(|e| {
         format!(
-            "cannot read daemon control file `{}` ({e}); start Unbezel app or `unbezel-cli run --allow-agent` first",
+            "cannot read daemon control file `{}` ({e}); start Unbezel app first",
             path.display()
         )
     })?;
@@ -438,7 +428,6 @@ fn command_op_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::Status => "status",
         IpcCommand::Discovered => "discovered",
         IpcCommand::StartListen { .. } => "start_listen",
-        IpcCommand::Connect { .. } => "connect",
         IpcCommand::Disconnect { .. } => "disconnect",
         IpcCommand::SetLayout { .. } => "set_layout",
         IpcCommand::Capabilities { .. } => "capabilities",
@@ -451,8 +440,6 @@ fn command_op_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::ExecCommand { .. } => "exec_command",
         IpcCommand::FilePush { .. } => "file_push",
         IpcCommand::FilePull { .. } => "file_pull",
-        IpcCommand::TrustPeer { .. } => "trust_peer",
-        IpcCommand::RevokePeer { .. } => "revoke_peer",
         IpcCommand::Diagnostics => "diagnostics",
         IpcCommand::Logs { .. } => "logs",
     }
@@ -1222,11 +1209,8 @@ async fn dispatch_ipc(
         app_cmd @ (IpcCommand::Status
         | IpcCommand::Discovered
         | IpcCommand::StartListen { .. }
-        | IpcCommand::Connect { .. }
         | IpcCommand::Disconnect { .. }
-        | IpcCommand::SetLayout { .. }
-        | IpcCommand::TrustPeer { .. }
-        | IpcCommand::RevokePeer { .. }) => {
+        | IpcCommand::SetLayout { .. }) => {
             let app_tx = state
                 .app_ipc
                 .read()

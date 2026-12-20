@@ -191,6 +191,8 @@ fn server_session_storage_for(fp: PeerFingerprint) -> Arc<dyn StoresServerSessio
 /// Transport tuning parameters implementing `unbezel`'s 3-lane isolation.
 #[derive(Debug, Clone)]
 pub struct QuicConfig {
+    /// Production apps only negotiate signed personal or isolated table links.
+    pub require_signed_links: bool,
     /// Only listeners that gate Hub admission on the signed roster opt in.
     pub accept_personal_links: bool,
     /// Allow the isolated table protocol. It never enters a desk session.
@@ -205,6 +207,7 @@ pub struct QuicConfig {
 impl Default for QuicConfig {
     fn default() -> Self {
         Self {
+            require_signed_links: false,
             accept_personal_links: false,
             accept_table_links: false,
             heartbeat_interval: Duration::from_millis(250),
@@ -212,6 +215,28 @@ impl Default for QuicConfig {
             datagram_buffer_bytes: 64 * 1024,
             control_stream_priority: 100,
             bulk_stream_priority: -100,
+        }
+    }
+}
+
+impl QuicConfig {
+    pub fn app_listener() -> Self {
+        Self {
+            require_signed_links: true,
+            accept_personal_links: true,
+            accept_table_links: true,
+            ..Self::mesh()
+        }
+    }
+
+    /// App endpoints multiplex an interactive connection and several bulk lanes.
+    /// Let the application probe first. QUIC only needs a fallback for quiet
+    /// lanes, including during pairing. Keep standalone clients' defaults.
+    pub fn mesh() -> Self {
+        Self {
+            heartbeat_interval: Duration::from_secs(20),
+            idle_timeout: Duration::from_secs(45),
+            ..Self::default()
         }
     }
 }
@@ -576,6 +601,9 @@ impl QuicNode {
     /// and completes the `Hello` handshake. Always enforces post-handshake [`TrustStore`]
     /// verification and falls back seamlessly to 1-RTT if early data is rejected.
     pub async fn connect(&self, addr: SocketAddr) -> Result<PeerSession, TransportError> {
+        if self.inner.config.require_signed_links {
+            return Err(TransportError::Handshake("signed link required".into()));
+        }
         let server_name = "unbezel.local";
         let primary_connecting = self.inner.endpoint.connect(addr, server_name)?;
         let bulk_connecting = self.inner.bulk_endpoint.connect(addr, server_name).ok();
@@ -613,6 +641,9 @@ impl QuicNode {
         addr: SocketAddr,
         offer: CircleInviteOffer,
     ) -> Result<PeerSession, TransportError> {
+        if self.inner.config.require_signed_links {
+            return Err(TransportError::Handshake("signed link required".into()));
+        }
         let server_name = "unbezel.local";
         let primary_connecting = self.inner.endpoint.connect(addr, server_name)?;
         let bulk_connecting = self.inner.bulk_endpoint.connect(addr, server_name).ok();
@@ -734,6 +765,9 @@ impl QuicNode {
         addr: SocketAddr,
         attestation: SpaceAttestation,
     ) -> Result<PeerSession, TransportError> {
+        if self.inner.config.require_signed_links {
+            return Err(TransportError::Handshake("signed link required".into()));
+        }
         self.connect_tagged(addr, InitialHandshakePayload::SpaceAttest(&attestation))
             .await
     }
@@ -1534,6 +1568,10 @@ async fn handle_incoming_primary(
         RESUME | RESUME_DUAL => Some(PersonalLink::Resume),
         _ => None,
     };
+    if config.require_signed_links && personal_link.is_none() && tag[0] != TABLE_ONLY {
+        connection.close(VarInt::from_u32(0), b"signed link required");
+        return Err(TransportError::Handshake("signed link required".into()));
+    }
     if personal_link.is_some() && !config.accept_personal_links {
         return Err(TransportError::Handshake("personal links disabled".into()));
     }
@@ -2087,6 +2125,28 @@ impl PeerSession {
 
     pub fn rtt(&self) -> Duration {
         self.connection.rtt()
+    }
+
+    /// Application streams on the primary connection, excluding QUIC keepalives.
+    pub fn stream_frames(&self) -> u64 {
+        let stats = self.connection.stats();
+        stats.frame_rx.stream.wrapping_add(stats.frame_tx.stream)
+    }
+
+    pub fn remote_closed_with(&self, reason: &[u8]) -> bool {
+        matches!(self.connection.close_reason(),
+            Some(quinn::ConnectionError::ApplicationClosed(close)) if close.reason.as_ref() == reason)
+    }
+
+    /// Sample only when an idle probe is due. ACKs and transport keepalives
+    /// are deliberately excluded from the count.
+    pub fn bulk_stream_frames(&self) -> u64 {
+        self.bulk_lanes.read().map_or(0, |lanes| {
+            lanes.iter().fold(0u64, |count, lane| {
+                let stats = lane.stats();
+                count.wrapping_add(stats.frame_rx.stream).wrapping_add(stats.frame_tx.stream)
+            })
+        })
     }
 
     /// Returns `true` when this session was initiated locally via [`QuicNode::connect`]
@@ -2758,6 +2818,57 @@ mod tests {
             DisplaySpec::from_diagonal_inches(1080, 2400, 6.5, 2.0),
             DeviceCapabilities::mobile_pocket(),
         )
+    }
+
+    #[tokio::test]
+    async fn app_endpoints_reject_legacy_sessions_even_for_previously_trusted_peers() {
+        use crate::space::SpaceIdentity;
+        use unbezel_proto::{CirclePreset, DeviceMode};
+
+        let client_id = NodeIdentity::generate("client").unwrap();
+        let trust = TrustStore::allow_pairing_tofu();
+        trust.trust(client_id.fingerprint());
+        let server = QuicNode::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            sample_dev("host"),
+            NodeIdentity::generate("host").unwrap(),
+            trust,
+            QuicConfig::app_listener(),
+        )
+        .unwrap();
+        let client = QuicNode::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            sample_dev("client"),
+            client_id,
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let invite = CircleInviteOffer {
+            invite_id: 1,
+            circle_id: "CR-HOME-OLD".into(),
+            name: "Old table".into(),
+            preset: CirclePreset::Home,
+            inviter_owner: "old".into(),
+            expires_at_ms: None,
+        };
+        let proof = SpaceIdentity::generate("old", DeviceMode::Personal)
+            .unwrap()
+            .sign_device_attestation(&client.fingerprint().full_hex())
+            .unwrap();
+        timeout(Duration::from_secs(10), async {
+            assert!(client.connect(addr).await.is_err());
+            assert!(client.connect_with_circle_invite(addr, invite).await.is_err());
+            assert!(client.connect_with_space_attestation(addr, proof).await.is_err());
+            assert!(server.connect(client.local_addr().unwrap()).await.is_err());
+            let paired = client.connect_personal(addr, PersonalLink::Pair).await.unwrap();
+            let received = server.accept().await.unwrap().unwrap();
+            assert_eq!(received.personal_link(), Some(PersonalLink::Pair));
+            assert_eq!(paired.personal_link(), received.personal_link());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

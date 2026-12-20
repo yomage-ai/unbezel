@@ -17,6 +17,7 @@ use cpui::{
     Style, Theme, Ui, Window,
 };
 use unbezel_proto::{DisplaySpec, Edge};
+use unbezel_runtime::DrawerPlacement;
 
 use crate::backend::UiCommand;
 use crate::config::DrawerMode;
@@ -128,8 +129,20 @@ fn floating_bounds(point: (f32, f32), area: Rect) -> Rect {
 
 #[derive(Debug, Clone, Copy)]
 enum FloatingPlacement {
-    Pending((f32, f32)),
+    Pending(DrawerPlacement),
     Placed,
+}
+
+/// A drop near the middle uses the normal top dock. At the outer ends
+/// of the screen keep the pointer over the same panel without clipping it.
+fn top_drop_bounds(area: Rect, fraction: f32) -> Rect {
+    let (width, height) = horizontal_drawer_size(area.w, area.h);
+    let left = (area.w * fraction - width * 0.5).clamp(0.0, (area.w - width).max(0.0));
+    Rect::new(area.x + left, area.y, width, height)
+}
+
+fn horizontal_drawer_size(width: f32, height: f32) -> (f32, f32) {
+    ((width - 32.0).clamp(1.0, 680.0), (height - 88.0).clamp(1.0, 408.0))
 }
 
 fn drawer_window_bounds(
@@ -202,13 +215,11 @@ fn docked_bounds(
             (8.0, ((sh - h) * 0.5).max(40.0), w, h)
         }
         Edge::Bottom => {
-            let w = 680.0_f32.min(sw - 32.0);
-            let h = 408.0_f32.min(sh - 88.0);
+            let (w, h) = horizontal_drawer_size(sw, sh);
             (((sw - w) * 0.5).max(8.0), (sh - h - bottom).max(40.0), w, h)
         }
         Edge::Top => {
-            let w = 680.0_f32.min(sw - 32.0);
-            let h = 408.0_f32.min(sh - 88.0);
+            let (w, h) = horizontal_drawer_size(sw, sh);
             (((sw - w) * 0.5).max(8.0), top, w, h)
         }
     }
@@ -442,6 +453,13 @@ impl TableDrawerState {
         valid
     }
 
+    // Windows can pass completely transparent pixels through to the window below.
+    // Include the top padding in the drop target while a file is at y = 0.
+    fn top_drop_background(&self) -> Option<Color> {
+        (cfg!(windows) && self.edge == Edge::Top && self.os_drag_active && self.expanded)
+            .then(|| Color::hex(0x000000).alpha(1.0 / 255.0))
+    }
+
     fn target_frame(&self, mode: DrawerMode) -> DrawerFrame {
         if self.expanded || self.anim_t > 0.002 {
             DrawerFrame::Expanded
@@ -497,17 +515,22 @@ impl TableDrawerState {
         }
     }
 
-    pub(crate) fn summon_at_pointer(&mut self, point: (f32, f32)) {
+    fn summon(&mut self, placement: DrawerPlacement) {
         if !self.os_drag_active || self.pinned || self.board.is_dragging() {
             return;
         }
         self.begin_expand_transient(Instant::now());
-        self.floating = Some(FloatingPlacement::Pending(point));
+        self.floating = Some(FloatingPlacement::Pending(placement));
         self.board.last_canvas_rect = Rect::default();
         self.anim_t = 0.0;
     }
 
-    pub(crate) fn on_drag_signal(&mut self, active: bool, edge: Edge) -> bool {
+    pub(crate) fn on_drag_signal(
+        &mut self,
+        active: bool,
+        edge: Edge,
+        placement: Option<DrawerPlacement>,
+    ) -> bool {
         self.edge = edge;
         self.os_drag_active = active;
         self.clear_hover();
@@ -516,6 +539,9 @@ impl TableDrawerState {
             self.auto_collapse_at = None;
             self.drop_hold_until = None;
             self.notice = None;
+            if let Some(placement) = placement {
+                self.summon(placement);
+            }
         } else if !self.pinned && self.expanded {
             let target = Instant::now() + AUTO_COLLAPSE_AFTER_MOUSE_UP;
             self.auto_collapse_at = Some(self.auto_collapse_at.map_or(target, |t| t.max(target)));
@@ -2260,6 +2286,9 @@ fn render_sliding_drawer_frame(ui: &mut Ui<'_>, state: &TableDrawerState, item_c
         }
 
         let theme = *p.theme();
+        if let Some(color) = state.top_drop_background() {
+            p.rect(Rect::new(0.0, 0.0, w, h), color);
+        }
         let start = if state.floating.is_some() {
             Rect::new((w - 166.0) * 0.5, (h - 32.0) * 0.5, 166.0, 32.0)
         } else {
@@ -2357,21 +2386,29 @@ pub(crate) fn render_table_drawer(
         *close_drawer = true;
         return;
     }
-    if let Some(FloatingPlacement::Pending(point)) = state.floating
+    if let Some(FloatingPlacement::Pending(placement)) = state.floating
         && frame == DrawerFrame::Expanded
     {
         let (sw, sh) = logical_screen_size(display);
-        #[cfg(windows)]
-        let point = drawer_pointer(ui).unwrap_or(point);
-        let area = ui
-            .monitors()
-            .iter()
-            .find(|monitor| monitor.bounds.contains(point.0, point.1))
-            .map_or(Rect::new(0.0, 0.0, sw, sh), |monitor| monitor.work_area);
-        let rect = floating_bounds(point, area);
+        let fallback = Rect::new(0.0, 0.0, sw, sh);
+        let rect = match placement {
+            DrawerPlacement::Pointer(point) => {
+                #[cfg(windows)]
+                let point = drawer_pointer(ui).unwrap_or(point);
+                let area = ui.monitors().iter()
+                    .find(|monitor| monitor.bounds.contains(point.0, point.1))
+                    .map_or(fallback, |monitor| monitor.work_area);
+                state.floating = Some(FloatingPlacement::Placed);
+                floating_bounds(point, area)
+            }
+            DrawerPlacement::Top { monitor, fraction } => {
+                let area = ui.monitors().get(monitor).map_or(fallback, |m| m.work_area);
+                state.floating = None;
+                top_drop_bounds(area, fraction)
+            }
+        };
         ui.set_window_position(rect.x, rect.y);
         ui.set_window_size(rect.w, rect.h);
-        state.floating = Some(FloatingPlacement::Placed);
         state.frame = frame;
         state.last_frame_at = now;
         ui.request_repaint();
@@ -2499,7 +2536,11 @@ pub(crate) fn render_table_drawer(
     let mut board_feedback: Option<String> = None;
     let canvas_h = (win_h - 106.0).max(168.0);
 
-    ui.column().w_fill().h_fill().p(4).children(|ui| {
+    let mut panel = ui.column().w_fill().h_fill().p(4);
+    if let Some(color) = state.top_drop_background() {
+        panel = panel.bg(color);
+    }
+    panel.children(|ui| {
         ui.column()
             .w_fill()
             .h_fill()
@@ -2876,16 +2917,16 @@ mod tests {
     #[test]
     fn drag_only_expands_near_target_and_preserves_pinning() {
         let mut st = TableDrawerState::default();
-        assert!(st.on_drag_signal(true, Edge::Right));
+        assert!(st.on_drag_signal(true, Edge::Right, None));
         assert_eq!(st.target_frame(DrawerMode::Smart), DrawerFrame::Drag);
         assert!(!st.expanded);
         st.approach(true);
         assert!(st.expanded);
-        assert!(!st.on_drag_signal(false, Edge::Right));
+        assert!(!st.on_drag_signal(false, Edge::Right, None));
         assert!(st.auto_collapse_at.is_some());
         st.open_expanded_pinned(Edge::Top, "home");
-        st.on_drag_signal(true, Edge::Top);
-        st.on_drag_signal(false, Edge::Top);
+        st.on_drag_signal(true, Edge::Top, None);
+        st.on_drag_signal(false, Edge::Top, None);
         assert!(st.pinned && st.expanded);
         assert!(st.auto_collapse_at.is_none());
     }
@@ -3126,11 +3167,57 @@ mod tests {
     }
 
     #[test]
+    fn top_file_drag_expands_in_one_event_from_a_hidden_handle() {
+        let mut app = drawer_test_app();
+        let placement = DrawerPlacement::Top { monitor: 0, fraction: 0.5 };
+        let mut ctx = cpui::Context::new(crate::unbezel_theme());
+        let mut surface = cpui::Offscreen::new(58.0, 10.0, 1.0).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.drawer.on_drag_signal(true, Edge::Top, Some(placement)));
+        assert!(app.drawer.expanded && app.drawer.os_drag_active);
+        let output = ctx.frame(&mut surface, &mut app);
+        assert_eq!(output.window_size, Some((680.0, 408.0)));
+        assert_eq!(output.window_position, Some((380.0, 0.0)));
+        assert_eq!(output.click_through, Some(false));
+
+        // No further move, hover or shake events after reaching top center.
+        let mut surface = cpui::Offscreen::new(680.0, 408.0, 1.0).unwrap();
+        for _ in 0..8 {
+            app.drawer.last_frame_at = Instant::now()
+                .checked_sub(Duration::from_millis(50))
+                .unwrap();
+            ctx.frame(&mut surface, &mut app);
+        }
+        assert_eq!(app.drawer.anim_t, 1.0);
+        assert!(app.drawer.expanded && app.drawer.auto_collapse_at.is_none());
+        assert!(app.commands.is_empty());
+        app.drawer.on_drag_signal(false, Edge::Top, None);
+        assert!(app.drawer.auto_collapse_at.is_some());
+        ctx.input.pointer = Some((340.0, 0.0));
+        ctx.input.dropped.push("top.pdf".into());
+        ctx.frame(&mut surface, &mut app);
+        ctx.frame(&mut surface, &mut app);
+        assert!(matches!(app.commands.as_slice(),
+            [UiCommand::PublishTableFiles { circle_id, paths, .. }]
+            if circle_id == "home" && paths == &["top.pdf"]));
+    }
+
+    #[test]
+    fn top_drag_lands_on_the_selected_screen_away_from_its_taskbar() {
+        let area = Rect::new(-1920.0, -100.0, 1920.0, 1000.0);
+        for fraction in [0.0, 0.03, 0.5, 0.95, 0.999] {
+            let rect = top_drop_bounds(area, fraction);
+            assert!(rect.x >= area.x && rect.x + rect.w <= area.x + area.w);
+            assert!(rect.contains(area.x + area.w * fraction, area.y + 1.0));
+        }
+    }
+
+    #[test]
     fn floating_drag_stays_put_publishes_once_and_returns_to_the_dock() {
         let mut app = drawer_test_app();
         app.drawer.circle_id = "team".into();
-        app.drawer.on_drag_signal(true, Edge::Right);
-        app.drawer.summon_at_pointer((700.0, 400.0));
+        app.drawer.on_drag_signal(true, Edge::Right, None);
+        app.drawer.summon(DrawerPlacement::Pointer((700.0, 400.0)));
         let mut ctx = cpui::Context::new(crate::unbezel_theme());
         let mut surface = cpui::Offscreen::new(500.0, 332.0, 1.0).unwrap();
         let opened = ctx.frame(&mut surface, &mut app);
@@ -3143,7 +3230,7 @@ mod tests {
         assert!(moved.window_position.is_none());
         assert!(app.commands.is_empty());
 
-        app.drawer.on_drag_signal(false, Edge::Right);
+        app.drawer.on_drag_signal(false, Edge::Right, None);
         ctx.input.file_hover = false;
         ctx.input.dropped.push("sample.pdf".into());
         ctx.frame(&mut surface, &mut app);
@@ -3176,12 +3263,12 @@ mod tests {
     #[test]
     fn cancelled_drag_waits_for_mouse_leave_and_pinned_drawer_does_not_move() {
         let mut st = TableDrawerState::default();
-        st.summon_at_pointer((450.0, 300.0));
+        st.summon(DrawerPlacement::Pointer((450.0, 300.0)));
         assert!(!st.expanded);
-        st.on_drag_signal(true, Edge::Top);
-        st.summon_at_pointer((450.0, 300.0));
+        st.on_drag_signal(true, Edge::Top, None);
+        st.summon(DrawerPlacement::Pointer((450.0, 300.0)));
         assert!(st.expanded);
-        st.on_drag_signal(false, Edge::Top);
+        st.on_drag_signal(false, Edge::Top, None);
         let now = Instant::now() + AUTO_COLLAPSE_AFTER_MOUSE_UP;
         st.evaluate_auto_collapse(now, true, false);
         assert!(st.expanded && st.auto_collapse_at.is_none());
@@ -3190,8 +3277,8 @@ mod tests {
         assert!(!st.expanded);
         st.reset_window();
         st.open_expanded_pinned(Edge::Left, "home");
-        st.on_drag_signal(true, Edge::Left);
-        st.summon_at_pointer((800.0, 600.0));
+        st.on_drag_signal(true, Edge::Left, None);
+        st.summon(DrawerPlacement::Pointer((800.0, 600.0)));
         assert!(st.pinned && st.floating.is_none());
     }
 

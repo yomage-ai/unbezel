@@ -1,9 +1,9 @@
 //! Only an explicit, two-sided pairing can create membership. Discovery is a
 //! source of candidate addresses and cannot grant any access.
 use super::{
-    AppConfig, BackendState, DeviceId, Duration, HubCommand, InternalEvent, NodeIdentity, Path,
-    PeerSession, PersonalLink, PersonalSpace, QuicNode, SocketAddr, SpaceIdentity,
-    default_identity_path, default_space_path, time, timeout,
+    AppConfig, BackendState, DeviceId, Duration, HubCommand, InternalEvent, NodeIdentity,
+    PeerSession, PersonalLink, PersonalSpace, QuicNode, SocketAddr, default_identity_path, time,
+    timeout,
 };
 
 pub(super) struct Retry {
@@ -11,9 +11,7 @@ pub(super) struct Retry {
     failures: u32,
 }
 
-pub(super) fn open(
-    config: &AppConfig,
-) -> Result<(NodeIdentity, PersonalSpace, SpaceIdentity), String> {
+pub(super) fn open(config: &AppConfig) -> Result<(NodeIdentity, PersonalSpace), String> {
     let path = AppConfig::path().with_file_name("personal-space-v1.json");
     let identity = if path.try_exists().map_err(|e| e.to_string())? {
         NodeIdentity::load_from_file(&default_identity_path())
@@ -28,24 +26,7 @@ pub(super) fn open(
     if config.personal_space_migrated && !personal.has_history() {
         return Err("个人空间名册为空，已停止自动连接".into());
     }
-    let legacy = SpaceIdentity::load_or_create(&default_space_path()).map_err(|e| e.to_string())?;
-    Ok((identity, personal, legacy))
-}
-
-fn backup(path: &Path) -> std::io::Result<()> {
-    let dest = path.with_file_name("before-personal-space-v1.json");
-    if !path.try_exists()? || dest.try_exists()? {
-        return Ok(());
-    }
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
-    std::io::copy(&mut std::fs::File::open(path)?, &mut tmp)?;
-    tmp.as_file().sync_all()?;
-    match tmp.persist_noclobber(dest) {
-        Ok(_) => Ok(()),
-        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(err.error),
-    }
+    Ok((identity, personal))
 }
 
 async fn connect(
@@ -82,17 +63,11 @@ async fn connect(
 
 impl BackendState {
     pub(super) fn approved_codes(&self) -> Vec<String> {
-        self.config
-            .trusted_fingerprints
-            .keys()
-            .cloned()
-            .chain(
-                self.personal
-                    .devices()
-                    .into_iter()
-                    .filter(|d| !d.paused)
-                    .map(|d| d.fingerprint),
-            )
+        self.personal
+            .devices()
+            .into_iter()
+            .filter(|d| !d.paused)
+            .map(|d| d.fingerprint)
             .collect()
     }
 
@@ -112,26 +87,8 @@ impl BackendState {
         self.publish_personal_update();
         self.tea.engine.reconcile();
         if self.personal.has_history() {
-            // Drop old grants and address retries even when an admission was
-            // already revoked while this device was offline.
             let personal = self.personal.clone();
-            let before = self.config.trusted_fingerprints.len() + self.config.peer_profiles.len();
-            self.config
-                .trusted_fingerprints
-                .retain(|fp, _| !personal.has_code(fp));
-            self.config
-                .peer_profiles
-                .retain(|fp, _| !personal.has_code(fp));
-            self.reconnect_targets.retain(|_, t| {
-                t.expected_fingerprint
-                    .as_ref()
-                    .is_none_or(|fp| !personal.has_code(fp))
-            });
-            if !personal.is_blocked()
-                && (!self.config.personal_space_migrated
-                    || before
-                        != self.config.trusted_fingerprints.len() + self.config.peer_profiles.len())
-            {
+            if !personal.is_blocked() && !self.config.personal_space_migrated {
                 self.config.personal_space_migrated = true;
                 self.persist_config();
             }
@@ -140,7 +97,7 @@ impl BackendState {
                 let signed = fp.to_ascii_lowercase();
                 let stop_signed = personal.has_seen(&signed)
                     && (personal.is_blocked() || (personal.joined() && !personal.allows(&signed)));
-                if !stop_signed && !personal.has_code(fp) {
+                if !stop_signed {
                     return true;
                 }
                 if let Some(hub) = &self.hub_client {
@@ -246,10 +203,6 @@ impl BackendState {
         let manual = mode == PersonalLink::Pair;
         tokio::spawn(async move {
             let result = async {
-                if manual && !space.has_history() {
-                    backup(&AppConfig::path())
-                        .map_err(|e| format!("未能备份旧配置，已停止加入。{e}"))?;
-                }
                 let session = connection.await?;
                 if session.remote_device().id == device.id {
                     session.close("duplicate device name");
@@ -267,22 +220,5 @@ impl BackendState {
                 result,
             });
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn backup_preserves_the_pre_migration_config_across_retries() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::fs::write(&path, b"old").unwrap();
-        super::backup(&path).unwrap();
-        std::fs::write(&path, b"new").unwrap();
-        super::backup(&path).unwrap();
-        assert_eq!(
-            std::fs::read(dir.path().join("before-personal-space-v1.json")).unwrap(),
-            b"old"
-        );
     }
 }

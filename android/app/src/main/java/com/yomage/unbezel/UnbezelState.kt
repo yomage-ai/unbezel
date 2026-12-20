@@ -31,14 +31,6 @@ data class ParkedShelfItem(
     val error: String? = null
 )
 
-data class PendingInboundRequest(
-    val reqId: Long,
-    val deviceId: String,
-    val platform: String,
-    val fingerprint: String,
-    val remoteAddr: String
-)
-
 data class ReceivedFileItem(
     val name: String,
     val savedPath: String,
@@ -60,29 +52,18 @@ data class UiNotice(
 )
 
 object UnbezelState {
-    @Volatile var computer: SavedComputer? = null
-    @Volatile var recovering = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val noticeListeners = CopyOnWriteArrayList<(UiNotice) -> Unit>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val noticeSeq = AtomicLong(0)
 
-    @Volatile var mode: String = "idle"
     @Volatile var localDeviceId: String = ""
     @Volatile var localDeviceName: String = ""
     @Volatile var lanIp: String = ""
     @Volatile var displaySummary: String = ""
     @Volatile var fingerprint: String = ""
-    @Volatile var listenAddr: String = ""
-    @Volatile var peerId: String = ""
-    @Volatile var peerName: String = ""
-    @Volatile var peerPlatform: String = ""
-    @Volatile var peerLabel: String = ""
-    @Volatile var connectionHint: String = ""
-    @Volatile var rttMs: Double? = null
     @Volatile var accessibilityConnected: Boolean = false
-    @Volatile var pendingInbound: PendingInboundRequest? = null
 
     // Clipboard state (aligned with iOS WorkspaceTabView)
     @Volatile var clipboardStatus: String = "等待连接后同步"
@@ -135,6 +116,10 @@ object UnbezelState {
     }
 
     fun upsertPeer(peer: DiscoveredDesktopPeer) {
+        if (!peer.supportsTables || peer.fingerprint.isBlank() || peer.fingerprint.equals("unknown", ignoreCase = true)) {
+            removePeer(peer.id)
+            return
+        }
         synchronized(discoveredPeers) {
             discoveredPeers[peer.id] = peer
         }
@@ -142,10 +127,8 @@ object UnbezelState {
     }
 
     fun removePeer(id: String) {
-        synchronized(discoveredPeers) {
-            discoveredPeers.remove(id)
-        }
-        notifyChanged()
+        val removed = synchronized(discoveredPeers) { discoveredPeers.remove(id) }
+        if (removed != null) notifyChanged()
     }
 
     fun addParkedShelf(item: ParkedShelfItem) {

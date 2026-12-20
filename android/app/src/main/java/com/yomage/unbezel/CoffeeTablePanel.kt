@@ -71,7 +71,6 @@ class CoffeeTablePanel(
 
     private var circle = ""
     private var targetCircle = ""
-    private var targetPeer = ""
     private var spatial = false
     private var selecting = false
     private var zoom = 1f
@@ -89,9 +88,7 @@ class CoffeeTablePanel(
 
     private val dp get() = activity.resources.displayMetrics.density
     private fun px(n: Int) = (n * dp).roundToInt()
-    private val board get() = MobileBoard.current
-    private val local get() = MobileBoard.usesLocal
-    private val tablePeer get() = if (local) "local-table" else UnbezelState.peerId
+    private val board get() = MobileBoard.local
     private val members get() = board.members.filter { it.circle == circle }
     private var inviteDialog: androidx.appcompat.app.AlertDialog? = null
     private var inviteToken: String? = null
@@ -101,7 +98,7 @@ class CoffeeTablePanel(
     private val rows get() = board.cards.filter { it.circle == circle }
 
     private val picker = activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) upload(uri, targetCircle, targetPeer)
+        if (uri != null) upload(uri, targetCircle)
     }
 
     private val saver = activity.registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
@@ -140,7 +137,7 @@ class CoffeeTablePanel(
             selected.clear()
             render()
         }
-        btnTopAdd.setOnClickListener { if (local) tableOptions() else addItem() }
+        btnTopAdd.setOnClickListener { tableOptions() }
 
         tvCircle.setOnClickListener {
             val circles = board.circles
@@ -203,7 +200,7 @@ class CoffeeTablePanel(
     }
 
     private fun post(body: JSONObject) {
-        if (local) localPost(body) else UnbezelNative.nativeMobileTable(body.toString())
+        localPost(body)
     }
 
     private fun refresh() = post(JSONObject().put("action", "refresh"))
@@ -223,7 +220,6 @@ class CoffeeTablePanel(
         circle = id
         selecting = false
         selected.clear()
-        targetPeer = ""
         targetCircle = ""
         draftDialog?.dismiss()
         previewDialog?.dismiss()
@@ -242,7 +238,7 @@ class CoffeeTablePanel(
         btnTopRefresh.visibility = if (activeTabVisible && ready) View.VISIBLE else View.GONE
         btnTopSelect.visibility = if (activeTabVisible && ready && hasFiles) View.VISIBLE else View.GONE
         btnTopSelect.text = if (selecting) "取消" else "选择"
-        btnTopAdd.visibility = if (activeTabVisible && (local || ready && board.gateway) && !selecting) View.VISIBLE else View.GONE
+        btnTopAdd.visibility = if (activeTabVisible && !selecting) View.VISIBLE else View.GONE
 
         // Controls row
         llControls.visibility = if (ready) View.VISIBLE else View.GONE
@@ -276,13 +272,7 @@ class CoffeeTablePanel(
             btnBatchDownload.visibility = View.GONE
             if (ready) {
                 tvFooterHint.visibility = View.VISIBLE
-                tvFooterHint.text = if (local) {
-                    "茶几成员可见 · 原件由发布设备提供"
-                } else if (board.gateway) {
-                    "手机上传的内容由电脑临时保管，退出电脑端后清除"
-                } else {
-                    "当前仅显示直连电脑的内容，更新电脑端可使用完整茶几"
-                }
+                tvFooterHint.text = "茶几成员可见 · 原件由发布设备提供"
             } else {
                 tvFooterHint.visibility = View.GONE
             }
@@ -295,7 +285,7 @@ class CoffeeTablePanel(
 
         val currentRows = rows
         val bodySignature = buildString {
-            append(local).append('|').append(ready).append('|')
+            append(ready).append('|')
             append(circle).append('|').append(spatial).append('|')
             append(selecting).append('|').append(board.version).append('|')
             append(selected.sorted().joinToString(","))
@@ -503,10 +493,8 @@ class CoffeeTablePanel(
         })
         box.addView(TextView(activity).apply {
             text = when {
-                !ready && local -> "点右上角加号新建茶几，或接受附近的邀请"
-                !ready -> "请在电脑上创建茶几并允许这台设备使用"
-                board.gateway -> "点击右上角的加号，放一张照片或一份文件"
-                else -> "等待电脑分享文件"
+                !ready -> "点右上角加号新建茶几，或接受附近的邀请"
+                else -> "点击右上角的加号，放一张照片或一份文件"
             }
             textSize = 14f
             setTextColor(ContextCompat.getColor(activity, R.color.unbezel_muted))
@@ -864,7 +852,7 @@ class CoffeeTablePanel(
         if (nearby.isEmpty()) return toast("附近没有可邀请的设备")
         options("邀请附近的人", nearby.map { "${peerTitle(it.name)} · ${it.fingerprint}" }) { index ->
             val peer = nearby[index]
-            if (id == circle && local) localPost(JSONObject().put("action", "invite").put("circle", id)
+            if (id == circle) localPost(JSONObject().put("action", "invite").put("circle", id)
                 .put("addr", peer.addr).put("code", peer.fingerprint))
         }
     }
@@ -889,7 +877,7 @@ class CoffeeTablePanel(
             actions.add(title to { removeParty(mine, title) })
         }
         options(board.circles.first { it.first == id }.second, actions.map { it.first }) { index ->
-            if (id == circle && local) actions[index].second()
+            if (id == circle) actions[index].second()
         }
     }
 
@@ -903,7 +891,6 @@ class CoffeeTablePanel(
 
     private fun addItem(index: Int? = null) {
         targetCircle = circle
-        targetPeer = tablePeer
         fun pick(idx: Int) {
             if (idx < 2) {
                 picker.launch(arrayOf(if (idx == 0) "image/*" else "*/*"))
@@ -918,7 +905,7 @@ class CoffeeTablePanel(
                     .setNegativeButton("取消", null)
                     .setPositiveButton("放到茶几") { _, _ ->
                         val text = field.text.toString()
-                        if (text.isNotBlank() && targetPeer == tablePeer && circle == targetCircle) {
+                        if (text.isNotBlank() && circle == targetCircle) {
                             post(JSONObject().put("action", "post").put("circle", targetCircle).put("text", text))
                         }
                     }
@@ -928,7 +915,7 @@ class CoffeeTablePanel(
         if (index == null) options("放到共享茶几", listOf("照片", "文件", "便签"), ::pick) else pick(index)
     }
 
-    private fun upload(uri: Uri, destination: String, source: String) = thread {
+    private fun upload(uri: Uri, destination: String) = thread {
         val request = runCatching {
             val name = activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "file"
@@ -962,7 +949,7 @@ class CoffeeTablePanel(
             body
         }
         activity.runOnUiThread {
-            if (source == tablePeer && destination == circle) {
+            if (destination == circle) {
                 request.fold({ post(it) }, { toast("读取文件失败") })
             }
         }

@@ -1,4 +1,4 @@
-//! Scriptable CLI control client (`unbezel-cli ctl ...`) talking to the local `unbezel-cli run` daemon.
+//! Scriptable CLI control client (`unbezel-cli ctl ...`) talking to the running desktop app.
 
 use std::path::PathBuf;
 
@@ -33,7 +33,6 @@ pub(crate) fn run_ctl_command(args: &[String]) {
         "logs" => rt.block_on(cmd_logs(&args[1..])),
         "discovered" => rt.block_on(cmd_discovered(&args[1..])),
         "listen" => rt.block_on(cmd_listen(&args[1..])),
-        "connect" => rt.block_on(cmd_connect(&args[1..])),
         "disconnect" => rt.block_on(cmd_disconnect(&args[1..])),
         "layout" => rt.block_on(cmd_layout(&args[1..])),
         "capabilities" => rt.block_on(cmd_capabilities(&args[1..])),
@@ -46,8 +45,6 @@ pub(crate) fn run_ctl_command(args: &[String]) {
         "exec" => rt.block_on(cmd_exec(&args[1..])),
         "push-file" => rt.block_on(cmd_push_file(&args[1..])),
         "pull-file" => rt.block_on(cmd_pull_file(&args[1..])),
-        "trust-peer" => rt.block_on(cmd_trust_peer(&args[1..])),
-        "revoke-peer" => rt.block_on(cmd_revoke_peer(&args[1..])),
         "state" => rt.block_on(cmd_state(&args[1..])),
         "screenshot" => rt.block_on(cmd_screenshot(&args[1..])),
         "pointer" => rt.block_on(cmd_pointer(&args[1..])),
@@ -87,10 +84,7 @@ fn print_ctl_help() {
          \x20 exec --target <id|ssh:host> --cmd <shell_cmd> [--cwd <dir>] [--timeout-ms <ms>]\n\
          \x20 push-file --target <id|ssh:host> --local <src> --remote <dst> [--overwrite]\n\
          \x20 pull-file --target <id|ssh:host> --remote <src> --local <dst> [--overwrite]\n\
-         \x20 trust-peer --fp <XXXX-XXXX-XXXX> [--id <name>]  Trust a peer fingerprint\n\
-         \x20 revoke-peer --fp <XXXX-XXXX-XXXX>               Revoke trust and disconnect active peer\n\
          \x20 listen [--port <n>]                             Start multi-peer listener in Unbezel desktop app\n\
-         \x20 connect --target <ip:port>                      Connect Unbezel desktop app to another peer\n\
          \x20 disconnect --target <device_id>                 Disconnect a specific peer\n\
          \x20 layout --target <id> [--edge left|right|top|bottom] [--x-mm <f> --y-mm <f>]\n\
          \x20 state [--target local|peer|<id>]                Query live state snapshot (JSON)\n\
@@ -165,15 +159,6 @@ async fn cmd_listen(args: &[String]) -> Result<(), String> {
         .map(|s| s.parse::<u16>().map_err(|e| format!("invalid --port: {e}")))
         .transpose()?;
     let val = call_daemon(IpcCommand::StartListen { port }, None).await?;
-    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
-    Ok(())
-}
-
-async fn cmd_connect(args: &[String]) -> Result<(), String> {
-    let target = parse_flag(args, "--target")
-        .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
-        .ok_or_else(|| "missing --target <ip:port>".to_owned())?;
-    let val = call_daemon(IpcCommand::Connect { target }, None).await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
 }
@@ -612,33 +597,6 @@ async fn cmd_pull_file(args: &[String]) -> Result<(), String> {
         None,
     )
     .await?;
-    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
-    Ok(())
-}
-
-async fn cmd_trust_peer(args: &[String]) -> Result<(), String> {
-    let fingerprint = parse_flag(args, "--fp")
-        .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
-        .ok_or_else(|| "missing --fp <XXXX-XXXX-XXXX>".to_owned())?;
-    let device_id = parse_flag(args, "--id");
-    let val = call_daemon_as(
-        IpcCommand::TrustPeer {
-            fingerprint,
-            device_id,
-        },
-        cli_caller(args),
-        None,
-    )
-    .await?;
-    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
-    Ok(())
-}
-
-async fn cmd_revoke_peer(args: &[String]) -> Result<(), String> {
-    let fingerprint = parse_flag(args, "--fp")
-        .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
-        .ok_or_else(|| "missing --fp <XXXX-XXXX-XXXX>".to_owned())?;
-    let val = call_daemon_as(IpcCommand::RevokePeer { fingerprint }, cli_caller(args), None).await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
 }

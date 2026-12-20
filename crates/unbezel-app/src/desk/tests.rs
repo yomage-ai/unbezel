@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    UiEventSink, UiTarget,
-    state::{CircleInfo, PeerProfileInfo},
+    NavTab, UiEventSink, UiTarget,
+    state::{AppSnapshot, CircleInfo},
     tokio_mpsc, unbezel_theme,
 };
 use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceRole, DisplaySpec, Platform};
@@ -45,6 +45,13 @@ impl Desk {
         app.apply_snapshot(AppSnapshot {
             local_device: Some(local),
             active_focus: "Mac".into(),
+            personal_joined: true,
+            personal_devices: vec![unbezel_runtime::personal::PersonalDevice {
+                name: "Studio".into(),
+                fingerprint: "A123".into(),
+                platform: Platform::Windows,
+                paused: false,
+            }],
             connected_peers: vec![remote],
             ..Default::default()
         });
@@ -202,94 +209,22 @@ fn overlapping_screen_waits_for_confirmation_and_stale_drags_are_discarded() {
 }
 
 #[test]
-fn pairing_binds_grants_to_the_reviewed_request() {
+fn expired_request_cannot_approve_the_next_peer() {
     let mut desk = Desk::new();
     let snap = &mut desk.app.snap;
     snap.pending_inbound.push(PendingInboundInfo {
         device_id: "工作室电脑".repeat(12),
         pending_id: "first".into(),
-        suggested_relation: PeerRelation::CircleMember,
-        suggested_circles: vec!["removed".into()],
-        ..Default::default()
-    });
-    snap.circles.push(CircleInfo {
-        circle_id: "friends".into(),
-        name: "朋友".into(),
         ..Default::default()
     });
     desk.render();
     desk.click(desk.center("查看请求"));
     desk.render();
-    assert!(
-        desk.app
-            .inbound_review
-            .as_ref()
-            .unwrap()
-            .approve(&desk.app.snap)
-            .is_none()
-    );
-    desk.click(desk.center("互传文件 · 不共享键鼠和剪贴板"));
-    desk.render();
-    let (x, y) = desk.center("朋友");
-    desk.click((x + 32., y));
-    assert!(
-        desk.app
-            .inbound_review
-            .as_ref()
-            .unwrap()
-            .circles
-            .contains(&"friends".into())
-    );
+    assert_eq!(desk.app.inbound_review.as_ref().unwrap().id, "first");
     desk.app.snap.pending_inbound[0].pending_id = "second".into();
     desk.render();
     assert!(desk.app.inbound_review.is_none());
     assert!(desk.commands.try_recv().is_err());
-    desk.click(desk.center("查看请求"));
-    desk.render();
-    desk.click(desk.center("允许并记住"));
-    assert!(desk.commands.try_recv().is_err());
-    desk.click(desk.center("互传文件 · 不共享键鼠和剪贴板"));
-    desk.click(desk.center("允许并记住"));
-    let UiCommand::ApprovePendingInbound {
-        pending_id,
-        relation,
-        circle_ids,
-        remember,
-    } = desk.commands.try_recv().unwrap()
-    else {
-        panic!("expected pairing approval")
-    };
-    assert_eq!(pending_id, "second");
-    assert_eq!(relation, PeerRelation::CircleMember);
-    assert!(remember);
-    assert!(circle_ids.is_empty());
-}
-
-#[test]
-fn sharing_only_shortcut_uses_an_authorized_circle() {
-    let mut desk = Desk::new();
-    let mut snap = desk.app.snap.clone();
-    snap.circles = ["private", "shared"]
-        .map(|id| CircleInfo {
-            circle_id: id.into(),
-            name: id.into(),
-            ..Default::default()
-        })
-        .to_vec();
-    let mut profile = PeerProfileInfo {
-        relation: PeerRelation::CircleMember,
-        ..Default::default()
-    };
-    profile.policy.circle_ids = vec!["shared".into()];
-    snap.peer_profiles.insert("A123".into(), profile);
-    desk.app.selected_peer_id = Some("Studio".into());
-    desk.app.apply_snapshot(snap);
-    assert!(desk.app.selected_peer_id.is_none());
-    assert!(desk.app.snap.screen_peers().next().is_none());
-    desk.render();
-    desk.click(desk.center("打开茶几"));
-    assert_eq!(desk.app.table_circle_choice, "shared");
-    assert_eq!(desk.app.active_tab, NavTab::Table);
 }
 
 #[test]
@@ -337,7 +272,7 @@ fn canvas_menu_remains_open_when_pointer_moves_into_it() {
 }
 
 #[test]
-fn untrusted_nearby_device_waits_for_code_confirmation() {
+fn ignores_legacy_discovery_and_rechecks_the_selected_identity() {
     let mut desk = Desk::new();
     let snap = &mut desk.app.snap;
     snap.connected_peers.clear();
@@ -352,48 +287,20 @@ fn untrusted_nearby_device_waits_for_code_confirmation() {
             ..Default::default()
         });
     desk.render();
-    desk.click(desk.center("连接"));
-    desk.render();
-    assert!(desk.commands.try_recv().is_err());
-    desk.click(desk.center("确认连接"));
-    assert!(
-        matches!(desk.commands.try_recv(), Ok(UiCommand::ConnectPeer { expected_fingerprint: Some(fp), .. }) if fp == "AABB-CCDD-EEFF-0011")
-    );
-}
-
-#[test]
-fn no_common_circle_opens_the_right_permissions_in_a_long_list() {
-    let mut desk = Desk::new();
-    let snap = &mut desk.app.snap;
-    snap.trusted_fingerprints
-        .insert("A123".into(), "Studio".into());
-    snap.peer_profiles.insert(
-        "A123".into(),
-        PeerProfileInfo {
-            relation: PeerRelation::CircleMember,
-            ..Default::default()
-        },
-    );
-    snap.circles = (0..12)
-        .map(|i| CircleInfo {
-            circle_id: i.to_string(),
-            name: format!("Shared {i}"),
-            ..Default::default()
-        })
-        .collect();
-    desk.render();
     assert!(
         !desk
             .ctx
             .accessibility()
             .nodes
             .iter()
-            .any(|(_, n)| n.label() == Some("打开茶几"))
+            .any(|(_, n)| n.label() == Some("加入我的设备"))
     );
-    desk.click(desk.center("查看权限"));
+    desk.app.snap.discovered_peers[0].supports_tables = true;
     desk.render();
-    assert_eq!(desk.app.active_tab, NavTab::Security);
-    desk.center("断开");
+    desk.click(desk.center("加入我的设备"));
+    desk.render();
+    desk.app.snap.discovered_peers[0].fingerprint = "FFFF-EEEE-AAAA".into();
+    desk.click(desk.center("确认加入"));
     assert!(desk.commands.try_recv().is_err());
 }
 
@@ -577,7 +484,6 @@ fn no_implicit_recipient_on_other_pages_or_empty_table() {
     for tab in [
         NavTab::Table,
         NavTab::Settings,
-        NavTab::Security,
         NavTab::Share,
         NavTab::Terminal,
     ] {
@@ -597,6 +503,15 @@ fn drop_on_phone_pins_its_identity_and_drop_on_blank_requires_choice() {
     phone.device.id = DeviceId::new("Phone");
     phone.fingerprint = "B456".into();
     desk.app.snap.connected_peers.push(phone);
+    desk.app
+        .snap
+        .personal_devices
+        .push(unbezel_runtime::personal::PersonalDevice {
+            name: "Phone".into(),
+            fingerprint: "B456".into(),
+            platform: Platform::Android,
+            paused: false,
+        });
     desk.surface = cpui::Offscreen::new(920., 620., 1.).unwrap();
     desk.render();
     let pos = desk.center("Phone");
@@ -640,14 +555,14 @@ fn changing_recipient_during_drag_never_reroutes_files() {
     assert!(desk.commands.try_recv().is_err());
 
     desk.app.active_tab = NavTab::Table;
-    desk.app.snap.circles = ["family", "team"]
+    desk.app.snap.circles = ["tea:family", "tea:team"]
         .map(|id| CircleInfo {
             circle_id: id.into(),
             name: id.into(),
             ..Default::default()
         })
         .to_vec();
-    desk.app.select_table("family");
+    desk.app.select_table("tea:family");
     desk.ctx.input.file_hover = true;
     desk.render();
     let mut next = desk.app.snap.clone();
@@ -662,7 +577,7 @@ fn changing_recipient_during_drag_never_reroutes_files() {
     desk.ctx.input.dropped.push("team.txt".into());
     desk.render();
     assert!(
-        matches!(desk.commands.try_recv(),Ok(UiCommand::PublishTableFiles{circle_id,..}) if circle_id=="team")
+        matches!(desk.commands.try_recv(),Ok(UiCommand::PublishTableFiles{circle_id,..}) if circle_id=="tea:team")
     );
 }
 
@@ -685,7 +600,7 @@ fn table_invitation_does_not_grant_input_or_change_device_mode() {
     desk.click(desk.center("加入茶几"));
     assert!(
         matches!(desk.commands.try_recv(),Ok(UiCommand::RespondCircleInvite{
-        pending_invite_id,accept:true,as_shared_device:false
+        pending_invite_id,accept:true
     }) if pending_invite_id=="inv")
     );
 }
@@ -694,10 +609,8 @@ fn table_invitation_does_not_grant_input_or_change_device_mode() {
 fn permission_changes_are_explicit_and_secondary_pages_have_a_way_back() {
     let mut desk = Desk::new();
     desk.render();
-    desk.click(desk.center("设备权限"));
-    desk.render();
-    assert_eq!(desk.app.active_tab, NavTab::Security);
-    desk.click(desk.center("本机远程访问"));
+    desk.app.active_tab = NavTab::Settings;
+    desk.app.settings_tab = crate::SettingsTab::Access;
     desk.render();
     assert_eq!(desk.app.settings_tab, crate::SettingsTab::Access);
     desk.click(desk.center("查看画面与截屏"));
@@ -722,9 +635,9 @@ fn losing_the_selected_peer_stops_live_view_and_clears_outgoing_drafts() {
     app.viewer.select_target(UiTarget::Peer("Studio".into()));
     app.viewer.refresh_rate = crate::LiveRefreshRate::Fps5;
     app.viewer.type_input = "private".into();
-    app.open_device_access("Studio");
     app.exec_target_choice = "Studio".into();
     app.exec_cmd_input = "hostname".into();
+    app.clip_target_choice = Some(UiTarget::Peer("Studio".into()));
     app.clip_text_input = "private".into();
     let mut next = app.snap.clone();
     next.connected_peers[0].device.id = DeviceId::new("Other");
@@ -741,11 +654,12 @@ fn table_actions_stay_with_the_current_table() {
     let mut desk = Desk::new();
     desk.app.active_tab = NavTab::Table;
     desk.app.snap.circles.push(CircleInfo {
-        circle_id: "family".into(),
+        circle_id: "tea:family".into(),
+        party: Some("family".into()),
         name: "我家".into(),
         ..Default::default()
     });
-    desk.app.select_table("family");
+    desk.app.select_table("tea:family");
     desk.render();
     assert!(matches!(
         desk.commands.try_recv(),
@@ -759,7 +673,7 @@ fn table_actions_stay_with_the_current_table() {
     desk.app.table_note_input = "private".into();
     desk.click(desk.center("放文件"));
     assert!(
-        matches!(desk.commands.try_recv(),Ok(UiCommand::PickTableFiles { circle_id, note, pick_folder:false }) if circle_id=="family" && note.as_deref()==Some("private"))
+        matches!(desk.commands.try_recv(),Ok(UiCommand::PickTableFiles { circle_id, note, pick_folder:false }) if circle_id=="tea:family" && note.as_deref()==Some("private"))
     );
     desk.app.select_table("work");
     assert!(desk.app.table_note().is_none() && !desk.app.show_table_note);
@@ -807,6 +721,7 @@ fn personal_pair_is_explicit_for_both_devices() {
             addr: "192.168.1.20:54467".into(),
             fingerprint: "AABB-CCDD-EEFF".into(),
             platform: "Windows".into(),
+            supports_tables: true,
             ..Default::default()
         });
     desk.render();
@@ -820,7 +735,6 @@ fn personal_pair_is_explicit_for_both_devices() {
 
     let mut desk = Desk::new();
     desk.app.snap.pending_inbound.push(PendingInboundInfo {
-        personal_pair: true,
         device_id: "工作室".repeat(20),
         pending_id: "signed".into(),
         ..Default::default()
@@ -832,8 +746,8 @@ fn personal_pair_is_explicit_for_both_devices() {
     desk.click(desk.center("加入我的设备"));
     assert!(
         matches!(desk.commands.try_recv(), Ok(UiCommand::ApprovePendingInbound {
-        pending_id, remember: true, relation: PeerRelation::Personal, circle_ids
-    }) if pending_id == "signed" && circle_ids.is_empty())
+            pending_id
+        }) if pending_id == "signed")
     );
 }
 
@@ -841,7 +755,7 @@ fn personal_pair_is_explicit_for_both_devices() {
 fn roster_counts_local_and_skips_unrelated_peers_and_resumes_by_identity() {
     let mut desk = Desk::new();
     let snap = &mut desk.app.snap;
-    snap.personal_joined = true;
+    snap.personal_devices.clear();
     let fp = "ab".repeat(32);
     snap.personal_devices
         .push(unbezel_runtime::personal::PersonalDevice {

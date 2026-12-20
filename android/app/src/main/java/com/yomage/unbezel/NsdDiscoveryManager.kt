@@ -58,7 +58,7 @@ class NsdDiscoveryManager(context: Context, private val localDeviceId: String) {
 
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {
-                UnbezelState.appendLog("info", "正在扫描局域网桌面设备（mDNS + UDP 广播）...")
+                UnbezelState.appendLog("info", "正在扫描局域网设备（mDNS + UDP 广播）...")
             }
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
@@ -138,7 +138,7 @@ class NsdDiscoveryManager(context: Context, private val localDeviceId: String) {
         }
     }
 
-    fun registerService(deviceId: String, fingerprint: String, port: Int, protocol: Int = 2, tables: Boolean = false) {
+    fun registerService(deviceId: String, fingerprint: String, port: Int, protocol: Int) {
         unregisterService()
         val ip = detectLocalIpv4() ?: "0.0.0.0"
         val json = JSONObject().apply {
@@ -149,7 +149,7 @@ class NsdDiscoveryManager(context: Context, private val localDeviceId: String) {
             put("platform", "Android")
             put("fp", fingerprint)
             put("proto", protocol)
-            if (tables) put("tea", 1)
+            put("tea", 1)
             put("port", port)
             put("ip", ip)
         }
@@ -164,7 +164,7 @@ class NsdDiscoveryManager(context: Context, private val localDeviceId: String) {
             setAttribute("platform", "Android")
             setAttribute("fp", fingerprint)
             setAttribute("proto", protocol.toString())
-            if (tables) setAttribute("tea", "1")
+            setAttribute("tea", "1")
         }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(nsdServiceInfo: NsdServiceInfo) {
@@ -172,7 +172,7 @@ class NsdDiscoveryManager(context: Context, private val localDeviceId: String) {
             }
 
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                UnbezelState.appendLog("warn", "mDNS 注册失败 (code=$errorCode)，UDP 广播与 IP 直连仍可用")
+                UnbezelState.appendLog("warn", "mDNS 注册失败 (code=$errorCode)，仍可通过 UDP 广播发现设备")
             }
 
             override fun onServiceUnregistered(arg0: NsdServiceInfo) {}

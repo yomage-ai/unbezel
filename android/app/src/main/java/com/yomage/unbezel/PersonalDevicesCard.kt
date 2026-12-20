@@ -59,7 +59,7 @@ internal class PersonalDevicesCard(private val box: LinearLayout) {
             }
             invitation != null -> {
                 box.addView(label("「${invitation.name}」请求加入我的设备", true))
-                box.addView(label("请核对对方配对码  ${invitation.code}\n加入后将同步剪贴板，可互传文件并使用支持的画面和键鼠功能。旧版连接将停止，原茶几暂不迁移。"))
+                box.addView(label("请核对对方配对码  ${invitation.code}\n加入后将同步剪贴板，可互传文件并使用支持的画面和键鼠功能。请仅添加自己的设备。"))
                 val row = LinearLayout(context)
                 row.addView(action("拒绝") { devices.command("respond", "token" to invitation.token, "accept" to false) })
                 row.addView(action("加入我的设备") { devices.command("respond", "token" to invitation.token, "accept" to true) })
@@ -107,15 +107,21 @@ internal class PersonalDevicesCard(private val box: LinearLayout) {
         }
     }
 
-    fun confirm(peer: DiscoveredDesktopPeer, legacy: (() -> Unit)?) {
+    fun confirm(peer: DiscoveredDesktopPeer) {
         val dialog = MaterialAlertDialogBuilder(context)
             .setTitle("加入我的设备？")
-            .setMessage("请在「${peer.name}」上核对配对码 ${peer.fingerprint}。加入后将同步剪贴板，可互传文件并使用支持的画面和键鼠功能。旧版连接将停止，原茶几暂不迁移。")
+            .setMessage("请在「${peer.name}」上核对配对码 ${peer.fingerprint}。加入后将同步剪贴板，可互传文件并使用支持的画面和键鼠功能。请仅添加自己的设备。")
             .setNegativeButton("取消", null)
             .setPositiveButton("加入我的设备") { _, _ ->
-                devices.command("pair", "code" to peer.fingerprint, "addr" to peer.addr)
+                val found = UnbezelState.snapshotPeers().any {
+                    it.id == peer.id && it.addr == peer.addr && it.fingerprint == peer.fingerprint
+                }
+                if (found) {
+                    devices.command("pair", "code" to peer.fingerprint, "addr" to peer.addr)
+                } else {
+                    UnbezelState.emitNotice("warn", "附近设备已变化，请重新选择并核对配对码")
+                }
             }
-        if (!devices.history && legacy != null) dialog.setNeutralButton("旧版连接") { _, _ -> legacy() }
         dialog.show()
     }
 

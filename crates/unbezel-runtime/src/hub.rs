@@ -1,6 +1,7 @@
 //! Multi-peer live Desk Space hub runtime supporting simultaneous connections across
 //! Windows, macOS, Linux, and Android with live 2D millimeter layout updates.
 
+mod heartbeat;
 mod screens;
 mod table_metadata;
 mod mobile;
@@ -383,6 +384,13 @@ pub enum HubCommand {
     Shutdown,
 }
 
+/// An explicit drag placement travels with activation, independent of hover state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DrawerPlacement {
+    Pointer((f32, f32)),
+    Top { monitor: usize, fraction: f32 },
+}
+
 /// Notifications emitted by [`DeskHubRuntime`] for GUI / CLI / telemetry consumers.
 #[derive(Debug, Clone)]
 pub enum HubNotification {
@@ -443,10 +451,7 @@ pub enum HubNotification {
     TableDrawerRequested {
         active: bool,
         edge: Edge,
-    },
-    TableDrawerAtPointer {
-        edge: Edge,
-        point: (f32, f32),
+        placement: Option<DrawerPlacement>,
     },
     TableDrawerToggleRequested {
         edge: Edge,
@@ -1009,6 +1014,7 @@ enum PeerWireEvent {
 }
 
 struct ConnectedPeer {
+    heartbeat: heartbeat::Heartbeat,
     mobile: Option<mobile::Subscription>,
     table_metadata: bool,
     supports_diagnostics: bool,
@@ -1028,6 +1034,26 @@ struct ConnectedPeer {
 }
 
 impl ConnectedPeer {
+    fn enqueue(
+        &self,
+        peer_id: &DeviceId,
+        msg: ControlMessage,
+        wire_tx: &mpsc::UnboundedSender<PeerWireEvent>,
+    ) -> Result<(), String> {
+        if let Err(reason) = self.control.try_send(msg) {
+            if self.control.mark_disconnect_signaled() {
+                let _ = wire_tx.send(PeerWireEvent::Disconnected {
+                    peer_id: peer_id.clone(),
+                    conn_gen: self.conn_gen,
+                    reason: reason.clone(),
+                });
+            }
+            self.session.close(&reason);
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     fn abort_all(&self) {
         for task in &self.tasks {
             task.abort();
@@ -1135,6 +1161,8 @@ pub struct DeskHubRuntime {
     drawer_screen: unbezel_platform::DrawerScreen,
     local_left_down: bool,
     drag_start_px: Option<(f32, f32)>,
+    #[cfg(windows)]
+    drag_monitors: Option<Vec<unbezel_platform::win::DragMonitor>>,
     drawer_gesture: DrawerGesture,
     drag_baseline_token: Option<u64>,
     drag_last_probe_at: Instant,
@@ -1170,6 +1198,29 @@ impl std::fmt::Debug for DeskHubRuntime {
     }
 }
 
+/// The deep central target stays aligned with the docked panel. A shallow
+/// strip additionally catches a file dragged straight up on a wide screen.
+#[cfg(any(windows, test))]
+fn top_drop_fraction(size: (f32, f32), point: (f32, f32), scale: f32) -> Option<f32> {
+    let (w, h) = size;
+    let (x, y) = point;
+    if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
+        return None;
+    }
+    if in_drag_zone(w, h, x - w * 0.5, y, 300.0, scale) {
+        Some(0.5)
+    } else if y <= 32.0 * scale {
+        Some(x / w)
+    } else {
+        None
+    }
+}
+
+fn in_drag_zone(span: f32, perpendicular: f32, offset: f32, depth: f32, half_span: f32, scale: f32) -> bool {
+    offset.abs() <= (half_span * scale).min(span * 0.30)
+        && depth <= (200.0 * scale).min(perpendicular * 0.25)
+}
+
 // Pointer coordinates on macOS are already in points, as are the display bounds.
 fn near_drawer(edge: Edge, display: DisplaySpec, x: f32, y: f32, dragging: bool) -> bool {
     let w = display.pixel_width as f32;
@@ -1203,9 +1254,7 @@ fn near_drawer(edge: Edge, display: DisplaySpec, x: f32, y: f32, dragging: bool)
         Edge::Top | Edge::Bottom => (w, h, 300.0),
         Edge::Left | Edge::Right => (h, w, 240.0),
     };
-    let along = (half_span * scale).min(span * 0.30);
-    let reach = (200.0 * scale).min(perpendicular * 0.25);
-    offset.abs() <= along && depth <= inset * scale + reach
+    in_drag_zone(span, perpendicular, offset, depth - inset * scale, half_span, scale)
 }
 
 impl DeskHubRuntime {
@@ -1283,6 +1332,8 @@ impl DeskHubRuntime {
             last_table_sweep_at: now,
             local_left_down: false,
             drag_start_px: None,
+            #[cfg(windows)]
+            drag_monitors: None,
             drawer_gesture: DrawerGesture::default(),
             drag_baseline_token: unbezel_platform::os_drag_pasteboard_token(),
             drag_last_probe_at: now,
@@ -1485,6 +1536,7 @@ impl DeskHubRuntime {
         }
 
         self.next_conn_gen = self.next_conn_gen.wrapping_add(1);
+        self.engine.set_idle_timeout(&peer_id, None);
         let conn_gen = self.next_conn_gen;
 
         let table_drops = TableDrops::default();
@@ -1546,6 +1598,7 @@ impl DeskHubRuntime {
         self.peers.insert(
             peer_id.clone(),
             ConnectedPeer {
+                heartbeat: heartbeat::Heartbeat::new(now),
                 mobile: None,
                 table_metadata: false,
                 supports_diagnostics: false,
@@ -1572,8 +1625,13 @@ impl DeskHubRuntime {
             snap.layout_conflict = self.screen_conflict(&peer_id);
         }
 
-        // Advertise remote diagnostics & generation-aware entry-warp capabilities safely over
-        // existing v3 control frames so older v3 peers ignore them without disconnects.
+        // Existing v3 peers ignore unknown capability probes.
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: heartbeat::PROBE.to_owned(),
+            },
+        );
         let _ = self.enqueue_control(
             &peer_id,
             ControlMessage::TableSyncRequest {
@@ -1988,6 +2046,13 @@ impl DeskHubRuntime {
                     return;
                 }
                 peer.last_activity = Instant::now();
+                peer.heartbeat.received(
+                    peer.last_activity,
+                    matches!(
+                        msg,
+                        ControlMessage::Heartbeat { .. } | ControlMessage::HeartbeatAck { .. }
+                    ),
+                );
                 self.handle_incoming_control(&peer_id, conn_gen, msg).await;
             }
             PeerWireEvent::Bulk {
@@ -2002,6 +2067,7 @@ impl DeskHubRuntime {
                     return;
                 }
                 peer.last_activity = Instant::now();
+                peer.heartbeat.received(peer.last_activity, false);
                 self.handle_received_bulk(&peer_id, payload);
             }
             PeerWireEvent::BulkError {
@@ -2049,6 +2115,9 @@ impl DeskHubRuntime {
                 now_ms,
             } => {
                 if self.local_left_down && !self.engine.focus().is_remote() {
+                    // A single coalesced mouse move can already end at the screen edge.
+                    #[cfg(windows)]
+                    self.drag_start_px.get_or_insert((x_px - dx_px, y_px - dy_px));
                     self.handle_drag_drawer_move(x_px, y_px, now_ms, false);
                     // Never trigger cross-screen focus switch while dragging locally (e.g. Finder).
                     return;
@@ -3460,6 +3529,14 @@ impl DeskHubRuntime {
                     }
                     return;
                 }
+                if circle_id == heartbeat::PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.heartbeat.negotiated = true;
+                        self.engine
+                            .set_idle_timeout(peer_id, Some(heartbeat::IDLE_TIMEOUT_MS));
+                    }
+                    return;
+                }
                 if circle_id == DIAG_CAP_PROBE {
                     if let Some(peer) = self.peers.get_mut(peer_id) {
                         peer.supports_diagnostics = true;
@@ -4034,16 +4111,29 @@ impl DeskHubRuntime {
         self.poll_mobile();
         let now_ms = self.now_ms();
         let now = Instant::now();
-        self.broadcast_control(&ControlMessage::Heartbeat { sent_at_ms: now_ms });
         if self.engine.focus().is_remote() {
             let active = self.engine.focus().active_device.clone();
             let mask = self.engine.remote_modifier_mask();
             let _ = self.enqueue_control(&active, ControlMessage::ModifierSync { mask });
         }
-        for (peer_id, peer) in &self.peers {
-            peer.table_drops.sweep(now);
-            self.flight
-                .observe_peer_rtt(peer_id.as_str(), peer.session.rtt().as_secs_f64() * 1000.0);
+        let sweep = now.saturating_duration_since(self.last_table_sweep_at) >= TABLE_SWEEP_INTERVAL;
+        for (peer_id, peer) in &mut self.peers {
+            let input = self.engine.focus().active_device == *peer_id
+                || self.controlling_peer.as_ref() == Some(peer_id);
+            if peer.heartbeat.due(now, peer.is_outbound, input, || {
+                peer.session.bulk_stream_frames()
+            }) {
+                let _ = peer.enqueue(
+                    peer_id,
+                    ControlMessage::Heartbeat { sent_at_ms: now_ms },
+                    &self.wire_tx,
+                );
+            }
+            if input || !peer.heartbeat.negotiated || sweep {
+                peer.table_drops.sweep(now);
+                self.flight
+                    .observe_peer_rtt(peer_id.as_str(), peer.session.rtt().as_secs_f64() * 1000.0);
+            }
         }
         self.sweep_expired_pending_rpcs(now);
 
@@ -4089,7 +4179,7 @@ impl DeskHubRuntime {
         }
 
         // Periodically expire TTL-bound Shared Coffee Table items.
-        if now.saturating_duration_since(self.last_table_sweep_at) >= TABLE_SWEEP_INTERVAL {
+        if sweep {
             self.last_table_sweep_at = now;
             self.sweep_expired_table_items();
         }
@@ -4467,32 +4557,12 @@ impl DeskHubRuntime {
         let Some(peer) = self.peers.get(peer_id) else {
             return Err(format!("peer `{peer_id}` is not connected"));
         };
-        if let Err(reason) = peer.control.try_send(msg) {
-            if peer.control.mark_disconnect_signaled() {
-                let _ = self.wire_tx.send(PeerWireEvent::Disconnected {
-                    peer_id: peer_id.clone(),
-                    conn_gen: peer.conn_gen,
-                    reason: reason.clone(),
-                });
-            }
-            peer.session.close(&reason);
-            return Err(reason);
-        }
-        Ok(())
+        peer.enqueue(peer_id, msg, &self.wire_tx)
     }
 
     fn broadcast_control(&self, msg: &ControlMessage) {
         for (peer_id, peer) in &self.peers {
-            if let Err(reason) = peer.control.try_send(msg.clone()) {
-                if peer.control.mark_disconnect_signaled() {
-                    let _ = self.wire_tx.send(PeerWireEvent::Disconnected {
-                        peer_id: peer_id.clone(),
-                        conn_gen: peer.conn_gen,
-                        reason: reason.clone(),
-                    });
-                }
-                peer.session.close(&reason);
-            }
+            let _ = peer.enqueue(peer_id, msg.clone(), &self.wire_tx);
         }
     }
 
@@ -4648,6 +4718,10 @@ impl DeskHubRuntime {
                 self.set_drawer_inside(false);
                 self.local_left_down = true;
                 self.drag_start_px = None;
+                #[cfg(windows)]
+                {
+                    self.drag_monitors = None;
+                }
                 self.drag_confirmed_os_drag = false;
                 self.drag_last_probe_at = Instant::now();
             }
@@ -4677,6 +4751,7 @@ impl DeskHubRuntime {
                 let _ = self.notify_tx.send(HubNotification::TableDrawerRequested {
                     active: false,
                     edge,
+                    placement: None,
                 });
             }
         }
@@ -4716,6 +4791,16 @@ impl DeskHubRuntime {
 
         let (x, y) = self.drawer_screen.local(x_px, y_px);
         let near_target = near_drawer(edge, self.drawer_screen.display, x, y, true);
+        let placement = if summon {
+            Some(DrawerPlacement::Pointer((x_px / scale, y_px / scale)))
+        } else {
+            #[cfg(windows)]
+            {
+                self.top_drag_placement(edge, x_px, y_px)
+            }
+            #[cfg(not(windows))]
+            None
+        };
         if !self.drag_confirmed_os_drag {
             if let Some(base) = self.drag_baseline_token {
                 // On macOS, `NSPasteboardNameDrag` lets us detect real file drags anywhere on
@@ -4746,7 +4831,7 @@ impl DeskHubRuntime {
             } else {
                 // Only the actual Windows drop target receives the OLE data object.
                 // Use the same scaled target as the drawer and ignore our own presses.
-                if !near_target && !summon {
+                if !near_target && placement.is_none() {
                     return;
                 }
                 #[cfg(windows)]
@@ -4756,21 +4841,32 @@ impl DeskHubRuntime {
                 self.drag_confirmed_os_drag = true;
             }
         }
-        if !self.table_drawer_open {
+        if !self.table_drawer_open || placement.is_some() {
             self.table_drawer_open = true;
-            let _ = self
-                .notify_tx
-                .send(HubNotification::TableDrawerRequested { active: true, edge });
-        }
-        if summon {
-            self.drawer_gesture.invoked = true;
-            let _ = self.notify_tx.send(HubNotification::TableDrawerAtPointer {
+            let _ = self.notify_tx.send(HubNotification::TableDrawerRequested {
+                active: true,
                 edge,
-                point: (x_px / scale, y_px / scale),
+                placement,
             });
+        }
+        if placement.is_some() {
+            self.drawer_gesture.invoked = true;
         } else {
             self.set_drawer_inside(near_target);
         }
+    }
+
+    #[cfg(windows)]
+    fn top_drag_placement(&mut self, edge: Edge, x: f32, y: f32) -> Option<DrawerPlacement> {
+        if edge != Edge::Top {
+            return None;
+        }
+        let screens = self.drag_monitors.get_or_insert_with(unbezel_platform::win::drag_monitors);
+        screens.iter().enumerate().find_map(|(monitor, screen)| {
+            let point = screen.local(x, y)?;
+            let fraction = top_drop_fraction(screen.size, point, screen.scale)?;
+            Some(DrawerPlacement::Top { monitor, fraction })
+        })
     }
 
     fn sync_tables_with_peer(&self, peer_id: &DeviceId) {
@@ -5608,6 +5704,22 @@ mod tests {
     use crate::split_platform_bundle;
 
     #[test]
+    fn top_drag_keeps_the_deep_center_and_accepts_the_whole_top_edge() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let size = (1920.0 * scale, 1080.0 * scale);
+            let hit = |x, y| top_drop_fraction(size, (x * scale, y * scale), scale);
+            assert_eq!(hit(960.0, 0.0), Some(0.5));
+            assert_eq!(hit(680.0, 199.0), Some(0.5));
+            assert_eq!(hit(960.0, 201.0), None);
+            assert_eq!(hit(120.0, 32.0), Some(0.0625));
+            assert_eq!(hit(120.0, 33.0), None);
+            assert!(hit(1919.0, 0.0).is_some());
+            assert!(hit(1920.0, 0.0).is_none());
+            assert!(hit(-1.0, 0.0).is_none());
+        }
+    }
+
+    #[test]
     fn drawer_hover_is_narrower_than_the_file_drop_zone() {
         let display = DisplaySpec::from_diagonal_inches(1440, 900, 14.0, 1.0);
         assert!(near_drawer(Edge::Top, display, 720.0, 2.0, false));
@@ -6221,6 +6333,8 @@ mod tests {
         )
         .unwrap()
     }
+
+    mod mesh;
 
     #[tokio::test]
     async fn host_heartbeat_modifier_sync_and_flight_recorder_counters_work_end_to_end() {

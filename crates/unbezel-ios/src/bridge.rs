@@ -105,51 +105,10 @@ impl IosPlatformBridge {
         }));
     }
 
-    pub(crate) fn emit_state(&self, value: serde_json::Value) {
-        let mut obj = match value {
-            serde_json::Value::Object(map) => map,
-            _ => serde_json::Map::new(),
-        };
-        obj.insert("type".to_owned(), serde_json::Value::String("state".to_owned()));
-        self.emit_event(&serde_json::Value::Object(obj));
-    }
-
     pub(crate) fn emit_clipboard_write(&self, text: &str) {
         self.emit_event(&json!({
             "type": "clipboard_write",
             "text": text,
-        }));
-    }
-
-    pub(crate) fn emit_shelf_parked(
-        &self,
-        payload_id: u64,
-        source: &str,
-        summary: &str,
-        total_bytes: u64,
-    ) {
-        self.emit_event(&json!({
-            "type": "shelf_parked",
-            "payload_id": payload_id,
-            "source": source,
-            "summary": summary,
-            "total_bytes": total_bytes,
-        }));
-    }
-
-    pub(crate) fn emit_file_received(
-        &self,
-        relative_path: &str,
-        saved_path: &str,
-        bytes: u64,
-        blake3: &str,
-    ) {
-        self.emit_event(&json!({
-            "type": "file_received",
-            "relative_path": relative_path,
-            "saved_path": saved_path,
-            "bytes": bytes,
-            "blake3": blake3,
         }));
     }
 
@@ -207,7 +166,8 @@ impl InputInjector for IosPlatformBridge {
     fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         let max_x = (self.display.pixel_width.saturating_sub(1)) as f32;
         let max_y = (self.display.pixel_height.saturating_sub(1)) as f32;
-        *self.cursor.lock().expect("cursor lock") = (x_px.clamp(0.0, max_x), y_px.clamp(0.0, max_y));
+        *self.cursor.lock().expect("cursor lock") =
+            (x_px.clamp(0.0, max_x), y_px.clamp(0.0, max_y));
         Ok(())
     }
 
@@ -285,7 +245,13 @@ impl ClipboardBackend for IosPlatformBridge {
                 "iOS clipboard bridge supports text/plain (got {mime_type})"
             )));
         }
-        Ok(self.clipboard.lock().expect("clipboard lock").1.as_bytes().to_vec())
+        Ok(self
+            .clipboard
+            .lock()
+            .expect("clipboard lock")
+            .1
+            .as_bytes()
+            .to_vec())
     }
 
     fn advertise_remote_lazy(&self, _offer: &PayloadOffer) -> Result<(), PlatformError> {
@@ -317,10 +283,7 @@ impl EdgeCatcher for IosPlatformBridge {
 }
 
 impl ScreenCapture for IosPlatformBridge {
-    fn capture_screen(
-        &self,
-        req: &ScreenCaptureRequest,
-    ) -> Result<CapturedScreen, PlatformError> {
+    fn capture_screen(&self, req: &ScreenCaptureRequest) -> Result<CapturedScreen, PlatformError> {
         let internal_id = self.next_shot_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
         self.pending_shots
@@ -356,7 +319,8 @@ impl ScreenCapture for IosPlatformBridge {
             }
             Ok(Err(err)) => Err(PlatformError::Os(err)),
             Err(_) => Err(PlatformError::Os(
-                "iOS in-app screenshot timed out (keep Unbezel in foreground to capture)".to_owned(),
+                "iOS in-app screenshot timed out (keep Unbezel in foreground to capture)"
+                    .to_owned(),
             )),
         }
     }

@@ -291,13 +291,13 @@ fn new_card(c: &Value, circle: &str, key: &str) -> Value {
 impl BackendState {
     pub(super) fn drive_tables(&mut self) {
         let reconnect = !self.reconnect_paused
-            && !self.tea.circles.is_empty()
+            && (!self.tea.circles.is_empty() || self.tea.engine.has_pending_sync())
             && self.discovered.values().any(|peer| peer.supports_tables);
         let node = reconnect.then(|| self.ensure_client_node().ok()).flatten();
         let nearby = self
             .discovered
             .values()
-            .filter(|d| d.supports_tables)
+            .filter(|d| !self.reconnect_paused && d.supports_tables)
             .filter_map(|d| Some((d.fingerprint.as_str(), d.addr.parse().ok()?)));
         self.tea.engine.tick(node.as_ref(), nearby);
     }

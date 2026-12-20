@@ -244,7 +244,7 @@ impl UnbezelApp {
                 .top(y)
                 .rounded(8)
                 .bg_surface()
-                .children(|ui| self.render_device_menu(ui, id, self.snap.peer_relation(id)))
+                .children(|ui| self.render_device_menu(ui, id))
         });
         self.stage_drag.menu = Some(ScreenMenu {
             id: id.to_owned(),

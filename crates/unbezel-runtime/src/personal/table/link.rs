@@ -6,7 +6,7 @@ use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -29,6 +29,60 @@ enum Hello {
 struct Delta {
     circle: String,
     records: Records,
+    // Optional inventory is an optimization only. An old receiver sees an
+    // empty delta, and a peer without a return route sends ordinary records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    have: Option<Vec<String>>,
+}
+
+const IDLE_CLOSE: &str = "table idle";
+#[cfg(not(test))]
+const IDLE: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const IDLE: Duration = Duration::from_millis(750);
+
+#[derive(Default)]
+pub(super) struct Routes {
+    nearby: HashMap<String, SocketAddr>,
+    pub(super) parked: HashMap<String, SocketAddr>,
+    demand: HashMap<String, String>,
+    connecting: HashSet<String>,
+    retries: HashMap<String, Instant>,
+}
+
+impl Routes {
+    fn discover(&mut self, nearby: HashMap<String, SocketAddr>) {
+        if self.nearby == nearby {
+            return;
+        }
+        self.nearby = nearby;
+        let address = |fp: &str| {
+            let f = PeerFingerprint::from_hex(fp)?;
+            self.nearby.get(&f.short_code().to_ascii_lowercase())
+        };
+        // A peer that disappears or moves networks must synchronize again.
+        self.parked.retain(|fp, old| address(fp) == Some(old));
+        self.demand.retain(|fp, _| self.parked.contains_key(fp));
+        self.retries.retain(|fp, _| address(fp).is_some());
+    }
+
+    fn addr(&self, fp: &str) -> Option<SocketAddr> {
+        let code = PeerFingerprint::from_hex(fp)?.short_code();
+        self.nearby.get(&code.to_ascii_lowercase()).copied()
+    }
+
+    pub(super) fn wake(&mut self, fp: &str, circle: &str) -> bool {
+        if !self.parked.contains_key(fp) {
+            return false;
+        }
+        if self.connecting.contains(fp) {
+            return true;
+        }
+        self.demand
+            .entry(fp.to_owned())
+            .or_insert_with(|| circle.to_owned());
+        true
+    }
 }
 
 pub(super) async fn send(tx: &mut SendStream, data: &impl Serialize) -> Result<()> {
@@ -218,6 +272,7 @@ impl Tables {
                 &Delta {
                     circle: circle.clone(),
                     records: self.board(&circle)?.records.clone(),
+                    have: None,
                 },
             )
             .await?;
@@ -247,12 +302,22 @@ impl Tables {
             return Err("设备已断开".into());
         }
         let fp = session.remote_fingerprint().full_hex();
-        let Delta { circle, records } = delta;
+        let Delta {
+            circle, records, ..
+        } = delta;
         self.edit(|db| {
             let previous = db.get(&circle);
             let denied = "未授权的茶几同步";
             if session.table_only() && previous.is_none() && accepted.is_none() {
                 return Err(denied.into());
+            }
+            if accepted.is_none()
+                && let Some(board) = previous
+                && board.knows(&fp)
+                && board.knows(self.me())
+                && records.keys().all(|id| board.records.contains_key(id))
+            {
+                return Ok(false);
             }
             let mut board = previous.cloned().unwrap_or_default();
             let changed = Arc::make_mut(&mut board).merge(&circle, records, self.me())?;
@@ -282,17 +347,61 @@ impl Tables {
         })
     }
 
-    async fn write_catalog(&self, session: &PeerSession, mut tx: SendStream) -> Result<()> {
+    // Only independent guest connections may sleep. Both sides must know a
+    // discovery route, and the inventory is limited to a currently shared table.
+    async fn inventory(
+        &self,
+        session: &PeerSession,
+        tx: &mut SendStream,
+        rx: &mut RecvStream,
+    ) -> Result<Option<HashSet<String>>> {
+        let fp = session.remote_fingerprint().full_hex();
+        if !session.table_only() || self.0.routes.lock().unwrap().addr(&fp).is_none() {
+            return Ok(None);
+        }
+        let db = self.0.db.borrow().clone();
+        let Some((circle, b)) = db.iter().find(|(_, b)| b.live(self.me()) && b.live(&fp)) else {
+            return Ok(None);
+        };
+        let inventory = Delta {
+            circle: circle.clone(),
+            records: Records::new(),
+            have: Some(b.records.keys().cloned().collect()),
+        };
+        let ((), mut first) = tokio::try_join!(send(tx, &inventory), read::<Delta>(rx, MAX_BYTES))?;
+        let known = first.have.take().and_then(|ids| {
+            let board = db.get(&first.circle)?;
+            (board.live(self.me()) && board.live(&fp)).then(|| {
+                ids.into_iter()
+                    .filter(|id| board.records.contains_key(id))
+                    .collect()
+            })
+        });
+        self.merge(session, first, None)?;
+        Ok(known)
+    }
+
+    async fn write_catalog(
+        &self,
+        session: &PeerSession,
+        tx: &mut SendStream,
+        mut sent: HashSet<String>,
+        published: &mut Option<Arc<super::Replica>>,
+    ) -> Result<()> {
         let fp = session.remote_fingerprint().full_hex();
         let mut updates = self.0.db.subscribe();
-        let mut sent = HashSet::new();
         loop {
             if !self.allowed(session) {
                 return Err("设备已断开".into());
             }
             let snapshot = updates.borrow_and_update().clone();
             for (id, b) in snapshot.iter() {
-                if !b.knows(&fp) {
+                if published
+                    .as_ref()
+                    .and_then(|db| db.get(id))
+                    .is_some_and(|old| Arc::ptr_eq(old, b))
+                    || !b.knows(&fp)
+                {
                     continue;
                 }
                 let content = b.live(self.me()) && b.live(&fp);
@@ -305,20 +414,29 @@ impl Tables {
                 };
                 let records: Records = entries
                     .iter()
-                    .filter(|(key, _)| sent.insert((*key).clone()))
+                    .filter(|(key, _)| !sent.contains(*key) && sent.insert((*key).clone()))
                     .map(|(k, r)| (k.clone(), r.clone()))
                     .collect();
                 if !records.is_empty() {
                     send(
-                        &mut tx,
+                        tx,
                         &Delta {
                             circle: id.clone(),
                             records,
+                            have: None,
                         },
                     )
                     .await?;
                 }
             }
+            if session.table_only() && !snapshot.values().any(|b| b.live(self.me()) && b.live(&fp))
+            {
+                // Deliver a final removal without leaving an orphan connection.
+                let _ = tx.finish();
+                let _ = timeout(Duration::from_secs(2), tx.stopped()).await;
+                return Ok(());
+            }
+            *published = Some(snapshot);
             updates.changed().await.map_err(|e| e.to_string())?;
         }
     }
@@ -330,38 +448,144 @@ impl Tables {
         }
     }
 
-    async fn run(&self, session: PeerSession, tx: SendStream, mut rx: RecvStream) {
+    async fn idle(session: &Arc<PeerSession>) {
+        let mut last = session.stream_frames();
+        loop {
+            tokio::time::sleep(IDLE).await;
+            let current = session.stream_frames();
+            // The registry and run() each hold one reference. Both sides of
+            // a transfer keep their own reference until delivery completes.
+            if last == current && Arc::strong_count(session) == 2 {
+                return;
+            }
+            last = current;
+        }
+    }
+
+    async fn run(&self, session: PeerSession, mut tx: SendStream, mut rx: RecvStream) {
         if !self.allowed(&session) {
             return;
         }
         let fp = session.remote_fingerprint().full_hex();
+        let Ok(Ok(known)) = timeout(
+            Duration::from_secs(7),
+            self.inventory(&session, &mut tx, &mut rx),
+        )
+        .await
+        else {
+            session.close("table negotiation failed");
+            self.wake_failed(&fp);
+            return;
+        };
+        if !self.allowed(&session) {
+            return;
+        }
+        let can_sleep = known.is_some();
         let session = Arc::new(session);
-        let old = self
-            .0
-            .peers
-            .lock()
-            .unwrap()
-            .insert(fp.clone(), session.clone());
+        let old = {
+            let mut peers = self.0.peers.lock().unwrap();
+            // If both sides woke simultaneously, retain the same physical
+            // connection at both ends regardless of completion order.
+            if session.table_only()
+                && let Some(other) = peers.get(&fp)
+                && other.table_only()
+                && !other.is_closed()
+                && other.is_outbound() != session.is_outbound()
+                && other.is_outbound() == (self.me() < fp.as_str())
+            {
+                session.close("duplicate table connection");
+                return;
+            }
+            let mut routes = self.0.routes.lock().unwrap();
+            routes.parked.remove(&fp);
+            routes.demand.remove(&fp);
+            peers.insert(fp.clone(), session.clone())
+        };
         if let Some(old) = old
             && old.table_only()
         {
             old.close("table reconnected");
         }
+        self.0.connected.notify_waiters();
         self.snapshot();
-        tokio::select! {
-            _=self.write_catalog(&session,tx)=>{},
-            _=self.read_catalog(&session, &mut rx)=>{},
-            _=self.serve(&session)=>{},
-        }
-        if session.table_only() {
-            session.close("table disconnected");
-        }
+        let mut published = None;
+        let idle = tokio::select! {
+            _ = self.write_catalog(&session, &mut tx, known.unwrap_or_default(), &mut published) => false,
+            _ = self.read_catalog(&session, &mut rx) => false,
+            _ = self.serve(&session) => false,
+            () = Self::idle(&session), if can_sleep => true,
+        };
         let mut peers = self.0.peers.lock().unwrap();
         if peers.get(&fp).is_some_and(|s| Arc::ptr_eq(s, &session)) {
             peers.remove(&fp);
+            let mut routes = self.0.routes.lock().unwrap();
+            if can_sleep
+                && (idle || session.remote_closed_with(IDLE_CLOSE.as_bytes()))
+                && published.is_some_and(|last| Arc::ptr_eq(&last, &self.0.db.borrow()))
+                && let Some(addr) = routes.addr(&fp)
+            {
+                routes.parked.insert(fp.clone(), addr);
+            }
         }
         drop(peers);
+        if session.table_only() {
+            session.close(if idle {
+                IDLE_CLOSE
+            } else {
+                "table disconnected"
+            });
+        }
         self.snapshot();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parked(&self, fp: &str) -> bool {
+        self.0.routes.lock().unwrap().parked.contains_key(fp)
+    }
+
+    fn wake_failed(&self, fp: &str) {
+        if self.0.routes.lock().unwrap().parked.remove(fp).is_some() {
+            self.0.connected.notify_waiters();
+            self.snapshot();
+        }
+    }
+
+    pub fn has_pending_sync(&self) -> bool {
+        !self.0.routes.lock().unwrap().demand.is_empty()
+    }
+
+    pub fn refresh(&self, circle: Option<&str>) {
+        let db = self.0.db.borrow().clone();
+        let mut routes = self.0.routes.lock().unwrap();
+        for (id, b) in db.iter() {
+            if circle.is_none_or(|c| c == id) && b.live(self.me()) {
+                for fp in b.active.keys() {
+                    routes.wake(fp, id);
+                }
+            }
+        }
+        drop(routes);
+        self.snapshot();
+    }
+
+    pub(super) async fn source_session(&self, fp: &str, circle: &str) -> Result<Arc<PeerSession>> {
+        timeout(Duration::from_secs(9), async {
+            loop {
+                let ready = self.0.connected.notified();
+                {
+                    let peers = self.0.peers.lock().unwrap();
+                    if let Some(s) = peers.get(fp).filter(|s| !s.is_closed()) {
+                        return Ok(s.clone());
+                    }
+                    if !self.0.routes.lock().unwrap().wake(fp, circle) {
+                        return Err("来源设备离线".into());
+                    }
+                }
+                ready.await;
+            }
+        })
+        .await
+        .map_err(|_| "来源设备连接超时")?
     }
 
     async fn resume(
@@ -372,29 +596,52 @@ impl Tables {
         circle: String,
     ) -> Result<()> {
         let session = node.connect_table(addr).await.map_err(|e| e.to_string())?;
-        if !self.allowed(&session)
-            || session.remote_fingerprint().full_hex() != fp
-            || self.0.peers.lock().unwrap().contains_key(&fp)
-        {
+        if !self.allowed(&session) || session.remote_fingerprint().full_hex() != fp {
+            return Err("设备身份不匹配".into());
+        }
+        if self.0.peers.lock().unwrap().contains_key(&fp) {
             return Ok(());
         }
-        let board = self.board(&circle)?;
-        if !board.live(&fp) {
-            return Ok(());
+        let board = self
+            .0
+            .db
+            .borrow()
+            .get(&circle)
+            .cloned()
+            .ok_or("茶几不可用")?;
+        let records: Records = if board.live(self.me()) && board.live(&fp) {
+            board
+                .records
+                .iter()
+                .filter(|(_, r)| !r.content())
+                .map(|(k, r)| (k.clone(), r.clone()))
+                .collect()
+        } else {
+            board.revocations(self.me(), &fp)
+        };
+        if records.is_empty() {
+            return Err("茶几已不可用".into());
         }
-        let mut records = board.records.clone();
-        records.retain(|_, r| !r.content());
         let (mut tx, mut rx) = session
             .table_stream(true)
             .await
             .map_err(|e| e.to_string())?;
-        send(&mut tx, &Hello::Resume(Delta { circle, records })).await?;
-        if read::<bool>(&mut rx, 32).await? {
-            let this = self.clone();
-            tokio::spawn(async move {
-                this.run(session, tx, rx).await;
-            });
+        send(
+            &mut tx,
+            &Hello::Resume(Delta {
+                circle,
+                records,
+                have: None,
+            }),
+        )
+        .await?;
+        if !read::<bool>(&mut rx, 32).await? {
+            return Err("茶几连接被拒绝".into());
         }
+        let this = self.clone();
+        tokio::spawn(async move {
+            this.run(session, tx, rx).await;
+        });
         Ok(())
     }
 
@@ -425,51 +672,78 @@ impl Tables {
                 self.message(&e);
             }
         }
-        let Some(node) = node else { return };
-        if db.is_empty() || self.0.space.is_blocked() {
-            return;
-        }
         let peers = self.0.peers.lock().unwrap();
-        let mut retries = self.0.retries.lock().unwrap();
-        let instant = Instant::now();
-        for (code, addr) in nearby {
-            let found = db
-                .iter()
-                .filter(|(_, b)| b.live(self.me()))
-                .find_map(|(circle, b)| {
-                    b.active
-                        .keys()
-                        .find(|fp| {
-                            *fp != self.me()
-                                && !self.0.space.has_seen(fp)
-                                && PeerFingerprint::from_hex(fp)
-                                    .is_some_and(|f| f.short_code().eq_ignore_ascii_case(code))
-                        })
-                        .map(|fp| (circle.clone(), fp.clone()))
+        let mut routes = self.0.routes.lock().unwrap();
+        let was_parked = routes.parked.len();
+        let enabled = !self.0.space.is_blocked();
+        let discovered: HashMap<_, _> = if enabled {
+            nearby
+                .map(|(code, addr)| (code.to_ascii_lowercase(), addr))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        routes.discover(discovered);
+        if let Some(node) = node.filter(|_| enabled && !routes.nearby.is_empty()) {
+            let instant = Instant::now();
+            let mut due = std::mem::take(&mut routes.demand);
+            for (circle, b) in db.iter().filter(|(_, b)| b.live(self.me())) {
+                for fp in b.active.keys() {
+                    if fp == self.me()
+                        || peers.contains_key(fp)
+                        || routes.parked.contains_key(fp)
+                        || due.contains_key(fp)
+                    {
+                        continue;
+                    }
+                    let next = *routes.retries.entry(fp.clone()).or_insert_with(|| {
+                        instant
+                            + if self.me() < fp.as_str() {
+                                Duration::ZERO
+                            } else {
+                                Duration::from_millis(900)
+                            }
+                    });
+                    if next <= instant {
+                        due.insert(fp.clone(), circle.clone());
+                    }
+                }
+            }
+            for (fp, circle) in due {
+                if peers.contains_key(&fp) || self.0.space.has_seen(&fp) {
+                    routes.parked.remove(&fp);
+                    continue;
+                }
+                let Some(addr) = routes.addr(&fp) else {
+                    continue;
+                };
+                if !routes.connecting.insert(fp.clone()) {
+                    continue;
+                }
+                routes
+                    .retries
+                    .insert(fp.clone(), instant + Duration::from_secs(8));
+                let this = self.clone();
+                let node = node.clone();
+                tokio::spawn(async move {
+                    let result = timeout(
+                        Duration::from_secs(7),
+                        this.resume(node, addr, fp.clone(), circle),
+                    )
+                    .await;
+                    this.0.routes.lock().unwrap().connecting.remove(&fp);
+                    if !matches!(result, Ok(Ok(()))) {
+                        this.wake_failed(&fp);
+                    }
                 });
-            let Some((circle, fp)) = found else {
-                continue;
-            };
-            if peers.contains_key(&fp) {
-                continue;
             }
-            let next = retries.entry(fp.clone()).or_insert(
-                instant
-                    + if self.me() < fp.as_str() {
-                        Duration::ZERO
-                    } else {
-                        Duration::from_millis(900)
-                    },
-            );
-            if *next > instant {
-                continue;
-            }
-            *next = instant + Duration::from_secs(8);
-            let this = self.clone();
-            let node = node.clone();
-            tokio::spawn(async move {
-                let _ = timeout(Duration::from_secs(7), this.resume(node, addr, fp, circle)).await;
-            });
+        }
+        let changed = routes.parked.len() != was_parked;
+        drop(routes);
+        drop(peers);
+        if changed {
+            self.0.connected.notify_waiters();
+            self.snapshot();
         }
     }
 }

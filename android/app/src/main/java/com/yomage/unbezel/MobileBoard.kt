@@ -35,12 +35,8 @@ internal class MobileCard(row: JSONObject) {
 
 internal data class TableParty(val id: String, val circle: String, val label: String, val mine: Boolean)
 
-// Legacy events are scoped to one connection. Local replicas survive peer changes.
 internal object MobileBoard {
     val local = TableReplica()
-    val legacy = TableReplica()
-    val usesLocal get() = PersonalDevices.history || UnbezelState.mode != "connected"
-    val current get() = if (usesLocal) local else legacy
     var changed: (() -> Unit)? = null
 }
 
@@ -49,24 +45,12 @@ internal class TableReplica {
     var memberCodes = emptyMap<String, Set<String>>()
     var invitation: JSONObject? = null
     var created: String? = null
-    var gateway = false
     var circles = emptyList<Pair<String,String>>()
     var cards = emptyList<MobileCard>()
     var messageCircle: String? = null
     var message = ""
         set(value) { field = value; messageCircle = null }
     var version = 0L
-
-    fun clear() {
-        gateway = false
-        members = emptyList()
-        memberCodes = emptyMap()
-        circles = emptyList()
-        cards = emptyList()
-        message = ""
-        version++
-        MobileBoard.changed?.invoke()
-    }
 
     fun applyEvent(data: JSONObject) {
         val event = data.optString("event")
@@ -81,7 +65,6 @@ internal class TableReplica {
                         TableParty(row.getString("id"), row.getString("circle"), peerTitle(row.getString("label")), row.getBoolean("mine"))
                     }
                 }.orEmpty()
-                gateway = data.optBoolean("gateway")
                 val pairs = data.getJSONArray("circles")
                 circles = (0 until pairs.length()).map {
                     val c = pairs.getJSONArray(it)

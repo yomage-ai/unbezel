@@ -108,21 +108,14 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(store.canShare ? Color.green : statusColor(store.mode))
+                    .fill(store.canShare ? Color.green : Color.secondary)
                     .frame(width: 8, height: 8)
-                Text(store.roster.history ? store.deviceCount : store.mode.label)
+                Text(store.deviceCount)
                     .font(.caption.weight(.semibold))
             }
-            if let peer = store.peer {
-                Text("\(peerTitle(peer.name)) (\(platformName(peer.platform)))")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            } else {
-                Text("\(store.deviceFormFactor) · v\(store.currentAppVersion)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            Text("\(store.deviceFormFactor) · v\(store.currentAppVersion)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             if store.hasUpdateNotice, let release = store.availableRelease {
                 Button {
                     store.showUpdateSheet = true
@@ -145,15 +138,6 @@ private func platformName(_ value: String) -> String {
     case "macos": return "macOS"
     case "ios": return "iOS"
     default: return value
-    }
-}
-
-private func statusColor(_ mode: ConnectionMode) -> Color {
-    switch mode {
-    case .connected: return .green
-    case .listening: return unbezelCobalt
-    case .connecting: return .orange
-    case .idle: return .secondary
     }
 }
 
@@ -259,7 +243,7 @@ private struct PersonalDevicesCard: View {
                 Divider()
                 Text("「\(invitation.name)」请求加入我的设备").font(.subheadline.bold())
                 Text("对方配对码  \(invitation.code)").monospacedDigit()
-                Text("请核对两端配对码。加入后将同步剪贴板，可互传文件并使用设备支持的画面和键鼠功能。旧版连接将停止，原茶几暂不迁移。")
+                Text("请核对两端配对码。加入后将同步剪贴板，可互传文件并使用设备支持的画面和键鼠功能。请仅添加自己的设备。")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button("拒绝", role: .cancel) { store.personal("respond", ["token": invitation.token, "accept": false]) }
@@ -316,40 +300,30 @@ private struct PersonalDevicesCard: View {
 
 private struct ConnectTabView: View {
     @EnvironmentObject private var store: UnbezelStore
-    @FocusState private var addressFocused: Bool
-    @State private var nearbyExpanded = false
-    @State private var manualExpanded = false
-    @State private var forgetPrompt = false
-    @State private var copiedAddress = false
     @State private var pairing: DiscoveredLanPeer?
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
                 PersonalDevicesCard()
-                if !store.roster.history && (store.computer != nil || store.isBusyOrConnected) { heroStatusCard }
                 discoveredPeersCard
-                if !store.roster.history && !store.roster.pairing && store.roster.pending == nil { manualAndListenCard }
             }
             .padding()
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("Unbezel")
         .alert("加入我的设备？", isPresented: Binding(get: { pairing != nil }, set: { if !$0 { pairing = nil } }), presenting: pairing) { device in
-            Button("加入我的设备") { store.personal("pair", ["code": device.fingerprint, "addr": device.addr]) }
+            Button("加入我的设备") {
+                guard store.discoveredPeers.contains(device) else {
+                    store.personalMessage = "附近设备已变化，请重新选择并核对配对码"
+                    return
+                }
+                store.personal("pair", ["code": device.fingerprint, "addr": device.addr])
+            }
             Button("取消", role: .cancel) {}
         } message: { device in
-            Text("请在「\(device.name)」上核对配对码 \(device.fingerprint)。加入后将同步剪贴板，可互传文件并使用受支持的画面和键鼠功能。旧版连接将停止，原茶几暂不迁移。")
+            Text("请在「\(device.name)」上核对配对码 \(device.fingerprint)。加入后将同步剪贴板，可互传文件并使用受支持的画面和键鼠功能。请仅添加自己的设备。")
         }
-        .onChange(of: store.mode) { _ in
-            nearbyExpanded = false
-            addressFocused = false
-            if store.mode == .connected { manualExpanded = false }
-        }
-        .confirmationDialog("取消与“" + peerTitle(store.computer?.name ?? "") + "”的配对？", isPresented: $forgetPrompt, titleVisibility: .visible) {
-            Button("断开并取消配对", role: .destructive) { store.forgetComputer() }
-            Button("取消", role: .cancel) {}
-        } message: { Text("将删除本机保存的设备身份和连接地址。再次连接时需要重新配对。") }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink {
@@ -395,260 +369,55 @@ private struct ConnectTabView: View {
         }
     }
 
-    private var connectionTitle: String {
-        if store.recovering { return "等待电脑上线" }
-        guard store.mode == .idle, let saved = store.computer else { return store.mode.label }
-        if saved.identityChanged { return "请重新配对" }
-        return saved.paused ? "已断开" : "设备离线"
-    }
-
-    private var heroStatusCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(statusColor(store.mode))
-                        .frame(width: 10, height: 10)
-                    Text(connectionTitle)
-                        .font(.headline)
-                }
-                Spacer()
-                if store.allowAgent {
-                    Label("允许截屏", systemImage: "eye")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if let peer = store.peer {
-                HStack(spacing: 12) {
-                    Image(systemName: peer.platform.lowercased().contains("win") ? "desktopcomputer" : "laptopcomputer")
-                        .font(.title2)
-                        .foregroundStyle(unbezelCobalt)
-                        .frame(width: 40, height: 40)
-                        .background(unbezelCobalt.opacity(0.1))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(peerTitle(peer.name))
-                            .font(.subheadline.weight(.semibold))
-                        Text(platformName(peer.platform))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("断开", role: .destructive) {
-                        store.stopSession()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                }
-                .padding(12)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            } else if store.showsComputer, let saved = store.computer {
-                HStack(spacing: 12) {
-                    Image(systemName: saved.platform.lowercased().contains("win") ? "desktopcomputer" : "laptopcomputer")
-                        .font(.title2).foregroundStyle(.secondary)
-                        .frame(width: 40, height: 40)
-                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 9))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(peerTitle(saved.name)).font(.subheadline.weight(.semibold)).lineLimit(1)
-                        Text(store.mode == .connecting ? "正在验证设备身份" :
-                            saved.identityChanged ? "请核对设备身份" :
-                            saved.paused ? "已暂停自动连接" : saved.automatic ? "等待设备上线后自动连接" : "自动连接已关闭")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if store.mode == .connecting {
-                        Button("停止") { store.stopSession() }.buttonStyle(.bordered)
-                    } else if !saved.identityChanged {
-                        Button("立即重试") { store.retrySaved() }.buttonStyle(.bordered)
-                    }
-                }.padding(12)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-            } else if store.mode == .listening || store.mode == .connecting {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(store.mode == .listening ? "电脑可连接以下地址" : "正在连接电脑…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if !store.listenAddr.isEmpty {
-                            Text(store.listenAddr)
-                                .font(.subheadline.monospaced().weight(.semibold))
-                        }
-                    }
-                    Spacer()
-                    if !store.listenAddr.isEmpty {
-                        Button(copiedAddress ? "已复制" : "复制") {
-                            UIPasteboard.general.string = store.listenAddr
-                            copiedAddress = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                copiedAddress = false
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    Button("停止", role: .destructive) {
-                        store.stopSession()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                }
-                .padding(12)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            }
-
-            if store.showsComputer, let saved = store.computer {
-                HStack {
-                    Toggle("自动连接", isOn: Binding(get: { saved.automatic }, set: store.setAutoConnect))
-                        .font(.subheadline).disabled(saved.identityChanged)
-                    Menu {
-                        Button("取消配对", role: .destructive) { forgetPrompt = true }
-                    } label: {
-                        Image(systemName: "ellipsis.circle").font(.title3).frame(width: 36, height: 36)
-                    }.accessibilityLabel("设备选项")
-                }
-            }
-            if !store.connectionHint.isEmpty {
-                Text(store.connectionHint).font(.footnote).foregroundStyle(.secondary)
-            }
-
-            if store.mode != .connected {
-                LabeledContent("本机配对码", value: store.fingerprint.isEmpty ? "生成中…" : store.fingerprint)
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-            }
-        }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-
     private var discoveredPeersCard: some View {
-        let connected = !store.roster.history && store.mode == .connected
         let peers = store.discoveredPeers.filter { peer in
             !store.roster.members.contains { $0.code.caseInsensitiveCompare(peer.fingerprint) == .orderedSame }
         }
-        let expanded = !connected || nearbyExpanded
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { nearbyExpanded.toggle() }
-                } label: {
-                    HStack {
-                        Label("附近设备", systemImage: "dot.radiowaves.left.and.right")
-                            .font(.headline)
-                        if connected {
-                            Text("\(peers.count)").foregroundStyle(.secondary)
-                            Spacer()
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(!connected)
-                Spacer(minLength: 0)
-                if expanded {
-                    Button("重新扫描") { store.refreshDiscovery() }
-                        .font(.caption.weight(.medium))
-                }
+                Label("附近设备", systemImage: "dot.radiowaves.left.and.right").font(.headline)
+                Spacer()
+                Button("重新扫描") { store.refreshDiscovery() }.font(.caption.weight(.medium))
             }
-            if expanded {
-                if connected && !peers.isEmpty {
-                    Text("加入我的设备后会停止旧版连接").font(.caption).foregroundStyle(.secondary)
+            if peers.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("正在查找附近设备…")
+                            .font(.subheadline)
+                        Text("请在另一台设备上打开 Unbezel，并连接同一网络")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                if peers.isEmpty && connected {
-                    Text("暂未发现其他设备").foregroundStyle(.secondary).font(.subheadline)
-                } else if peers.isEmpty {
-                    HStack(spacing: 10) {
-                        ProgressView()
+                .padding(.vertical, 8)
+            } else {
+                ForEach(peers) { discovered in
+                    HStack(spacing: 12) {
+                        Image(systemName: iconForPlatform(discovered.platform))
+                            .font(.title3)
+                            .foregroundStyle(unbezelCobalt)
+                            .frame(width: 36, height: 36)
+                            .background(unbezelCobalt.opacity(0.1))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("正在查找附近设备…")
-                                .font(.subheadline)
-                            Text("请在另一台设备上打开 Unbezel，并连接同一网络")
+                            Text(peerTitle(discovered.name))
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(2)
+                            let duplicateName = peers.contains { $0.id != discovered.id && peerTitle($0.name) == peerTitle(discovered.name) }
+                            Text(duplicateName ? "\(platformName(discovered.platform)) · \(discovered.addr)" : platformName(discovered.platform))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                        Spacer()
+                        Button("加入我的设备") { pairing = discovered }
+                            .font(.subheadline).buttonStyle(.borderedProminent)
+                            .disabled(store.roster.pairing || store.roster.blocked || store.roster.pending != nil)
                     }
-                    .padding(.vertical, 8)
-                } else {
-                    ForEach(peers) { discovered in
-                        HStack(spacing: 12) {
-                            Image(systemName: iconForPlatform(discovered.platform))
-                                .font(.title3)
-                                .foregroundStyle(unbezelCobalt)
-                                .frame(width: 36, height: 36)
-                                .background(unbezelCobalt.opacity(0.1))
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(peerTitle(discovered.name))
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(2)
-                                let duplicateName = peers.contains { $0.id != discovered.id && peerTitle($0.name) == peerTitle(discovered.name) }
-                                Text(duplicateName ? "\(platformName(discovered.platform)) · \(discovered.addr)" : platformName(discovered.platform))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            VStack {
-                                Button("加入我的设备") { pairing = discovered }
-                                    .font(.subheadline).buttonStyle(.borderedProminent)
-                                    .disabled(discovered.fingerprint.isEmpty || store.roster.pairing || store.roster.blocked || store.roster.pending != nil)
-                                if !store.roster.history && !store.isBusyOrConnected && !store.roster.pairing && store.roster.pending == nil {
-                                    Button("旧版连接") { store.connect(to: discovered) }.font(.caption)
-                                }
-                            }
-                        }
-                        .padding(10)
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
+                    .padding(10)
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
-            }
-        }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-
-    private var manualAndListenCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            DisclosureGroup(isExpanded: $manualExpanded) {
-                HStack(spacing: 8) {
-                    TextField("输入电脑地址，例如 192.168.2.100:54467", text: $store.targetInput)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($addressFocused)
-                        .submitLabel(.go)
-                        .onSubmit { addressFocused = false; store.connect() }
-                        .disabled(store.isBusyOrConnected)
-                        .keyboardType(.asciiCapable)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    Button("直连") {
-                        addressFocused = false
-                        store.connect()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(store.isBusyOrConnected || store.targetInput.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        store.startListen()
-                    } label: {
-                        Label(
-                            store.mode == .connected ? "已连接（如需切换请先断开）" : "等待电脑连接",
-                            systemImage: "antenna.radiowaves.left.and.right"
-                        )
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(store.isBusyOrConnected)
-                }
-            } label: {
-                Label("其他连接方式", systemImage: "network")
-                    .font(.headline).foregroundStyle(.primary)
             }
         }
         .padding()
@@ -827,7 +596,7 @@ private struct WorkspaceTabView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .disabled(!store.canShare || (store.roster.history && store.roster.clipboard == nil))
+                .disabled(!store.canShare || store.roster.clipboard == nil)
             }
 
             if !store.lastRemoteClipboard.isEmpty {
@@ -856,13 +625,8 @@ private struct WorkspaceTabView: View {
             Label("发文件", systemImage: "tray.and.arrow.up.fill")
                 .font(.headline)
 
-            if store.roster.history {
-                DeviceTargetPicker(target: $store.fileTarget, label: "接收设备")
-                if !store.personalMessage.isEmpty { Text(store.personalMessage).font(.caption).foregroundStyle(.secondary) }
-            } else {
-                Text(store.peer.map { "发送给「\(peerTitle($0.name))」" } ?? "请先在「连接」页连接设备。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            DeviceTargetPicker(target: $store.fileTarget, label: "接收设备")
+            if !store.personalMessage.isEmpty { Text(store.personalMessage).font(.caption).foregroundStyle(.secondary) }
 
             Button {
                 fileRecipient = store.fileRecipient
@@ -972,11 +736,7 @@ private struct RemotePreviewTabView: View {
 
     private var controlHeaderCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if store.roster.history {
-                DeviceTargetPicker(target: $store.viewTarget, label: "查看设备")
-            } else {
-                Text(store.peer.map { "目标  \(peerTitle($0.name))" } ?? "尚未连接设备").font(.headline)
-            }
+            DeviceTargetPicker(target: $store.viewTarget, label: "查看设备")
             HStack(spacing: 12) {
                 Text(store.viewOnly ? "此设备仅支持查看画面。" : "对方允许远端操控后，可轻点画面进行操作。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -1250,7 +1010,6 @@ private struct CoffeeTableView: View {
     @State private var note = ""
     @State private var photo: PhotosPickerItem?
     @State private var target = ""
-    @State private var targetPeer: String?
     @State private var zoom: CGFloat = 1
     @GestureState private var pinch: CGFloat = 1
 
@@ -1268,7 +1027,7 @@ private struct CoffeeTableView: View {
                 !members.contains(code) && !store.roster.members.contains { $0.code.uppercased() == code }
         }
     }
-    private func targetNow() { target = circle; targetPeer = store.tablePeer }
+    private func targetNow() { target = circle }
     private func take(_ row: MobileCard) {
         if !row.text.isEmpty { UIPasteboard.general.string = row.text; store.table.message = "已复制便签" }
         else if row.online && row.progress == nil { store.tableRequest("take", key: row.id, circle: row.circle) }
@@ -1304,10 +1063,10 @@ private struct CoffeeTableView: View {
             .font(.system(size: 36)).foregroundStyle(unbezelCobalt)
         Text(circle.isEmpty ? "暂无茶几" : "茶几上还没有内容")
             .font(.headline)
-        Text(circle.isEmpty ? (store.usesLocalTable ? "在本机新建茶几，或接受附近的邀请" : "请在已连接的电脑上创建茶几") :
-            store.table.gateway ? "点击右上角的加号，放一张照片或一份文件" : "等待电脑分享文件")
+        Text(circle.isEmpty ? "在本机新建茶几，或接受附近的邀请" :
+            "点击右上角的加号，放一张照片或一份文件")
             .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
-        if circle.isEmpty && store.usesLocalTable {
+        if circle.isEmpty {
             Button("新建茶几") { creating = true }.buttonStyle(.borderedProminent)
         }
         Spacer()
@@ -1335,7 +1094,7 @@ private struct CoffeeTableView: View {
                 selected.removeAll(); selecting = false
             }.buttonStyle(.borderedProminent).disabled(selected.isEmpty).padding(.bottom, 8)
         } else if !circle.isEmpty {
-            Text(store.usesLocalTable ? "茶几成员可见 · 原件由发布设备提供" : store.table.gateway ? "手机上传的内容由电脑临时保管，退出电脑端后清除" : "当前仅显示直连电脑的内容，更新电脑端可使用完整茶几")
+            Text("茶几成员可见 · 原件由发布设备提供")
                 .font(.caption).foregroundStyle(.secondary).padding(.horizontal).padding(.bottom, 6)
         }
     }
@@ -1375,7 +1134,6 @@ private struct CoffeeTableView: View {
                             Button("文件", systemImage: "folder") { targetNow(); pickingFile = true }
                             Button("便签", systemImage: "note.text") { targetNow(); showingNote = true }
                         } label: { Image(systemName: "plus.circle.fill") }
-                        .disabled(!store.table.gateway)
                         .accessibilityLabel("放到茶几")
                         tableOptions
                     }
@@ -1394,7 +1152,6 @@ private struct CoffeeTableView: View {
             selected.removeAll()
             previewID = nil
             target = ""
-            targetPeer = nil
             showingNote = false
             note = ""
             removal = nil
@@ -1450,12 +1207,12 @@ private struct CoffeeTableView: View {
                 previewContent
             }
             .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.item]) { result in
-                if case .success(let url) = result { store.postFile(url, circle: target, peerID: targetPeer) }
+                if case .success(let url) = result { store.postFile(url, circle: target) }
             }
             .photosPicker(isPresented: $pickingPhoto, selection: $photo, matching: .images)
             .onChange(of: photo) { item in
                 guard let item else { return }
-                let peer = targetPeer, destination = target
+                let destination = target
                 Task {
                     defer { photo = nil }
                     do {
@@ -1463,7 +1220,7 @@ private struct CoffeeTableView: View {
                         let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
                         let url = FileManager.default.temporaryDirectory.appendingPathComponent("IMG-\(UUID().uuidString.prefix(8)).\(ext)")
                         try data.write(to: url)
-                        store.postFile(url, circle: destination, peerID: peer, temporary: true)
+                        store.postFile(url, circle: destination, temporary: true)
                     } catch { store.table.message = "无法读取照片" }
                 }
             }
@@ -1471,7 +1228,7 @@ private struct CoffeeTableView: View {
                 TextField("输入或粘贴文字、链接", text: $note)
                 Button("取消", role: .cancel) {}
                 Button("放到茶几") {
-                    if store.tablePeer == targetPeer && circle == target { store.tableRequest("post", circle: target, text: note) }
+                    if circle == target { store.tableRequest("post", circle: target, text: note) }
                     note = ""
                 }.disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -1489,29 +1246,27 @@ private struct CoffeeTableView: View {
                 Button("选择文件", systemImage: "checkmark.circle") { selected.removeAll(); selecting = true }
             }
             Button("刷新", systemImage: "arrow.clockwise") { store.tableRequest("refresh") }
-            if store.usesLocalTable {
-                Divider()
-                if manages {
-                    Menu("邀请附近的人", systemImage: "person.badge.plus") {
-                        if candidates.isEmpty { Text("附近没有可邀请的设备") }
-                        ForEach(candidates) { device in
-                            Button("\(peerTitle(device.name)) · \(device.fingerprint)") {
-                                store.tableCommand(["action": "invite", "circle": circle,
-                                                    "code": device.fingerprint, "addr": device.addr])
-                            }
+            Divider()
+            if manages {
+                Menu("邀请附近的人", systemImage: "person.badge.plus") {
+                    if candidates.isEmpty { Text("附近没有可邀请的设备") }
+                    ForEach(candidates) { device in
+                        Button("\(peerTitle(device.name)) · \(device.fingerprint)") {
+                            store.tableCommand(["action": "invite", "circle": circle,
+                                                "code": device.fingerprint, "addr": device.addr])
                         }
                     }
                 }
-                Menu("茶几成员", systemImage: "person.2") {
-                    ForEach(parties) { member in
-                        if !member.mine && manages {
-                            Button("移出 " + member.label, role: .destructive) { removal = member }
-                        } else { Text(member.mine ? "我的设备" : member.label) }
-                    }
-                }
-                Button("新建茶几", systemImage: "plus") { creating = true }
-                Button(manages ? "解散茶几" : "退出茶几", role: .destructive) { removal = parties.first { $0.mine } }
             }
+            Menu("茶几成员", systemImage: "person.2") {
+                ForEach(parties) { member in
+                    if !member.mine && manages {
+                        Button("移出 " + member.label, role: .destructive) { removal = member }
+                    } else { Text(member.mine ? "我的设备" : member.label) }
+                }
+            }
+            Button("新建茶几", systemImage: "plus") { creating = true }
+            Button(manages ? "解散茶几" : "退出茶几", role: .destructive) { removal = parties.first { $0.mine } }
         } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("茶几选项")
     }
 

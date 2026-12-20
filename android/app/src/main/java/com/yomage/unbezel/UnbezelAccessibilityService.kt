@@ -18,7 +18,6 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
 import kotlin.math.max
 
@@ -36,39 +35,38 @@ class UnbezelAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var wm: WindowManager? = null
+    @Volatile
     private var overlayContainer: FrameLayout? = null
     private var cursorView: CursorOverlayView? = null
 
-    @Volatile
+    private val cursorLock = Any()
     private var pendingCursorX: Float = -100f
-    @Volatile
     private var pendingCursorY: Float = -100f
-    @Volatile
     private var pendingCursorVisible: Boolean = false
-    private val frameScheduled = AtomicBoolean(false)
+    private var frameScheduled = false
     private var lastOverlayAttachAttemptMs: Long = 0L
 
     private val applyCursorFrame = Runnable {
-        frameScheduled.set(false)
+        val x: Float
+        val y: Float
+        val visible: Boolean
+        synchronized(cursorLock) {
+            frameScheduled = false
+            x = pendingCursorX
+            y = pendingCursorY
+            visible = pendingCursorVisible
+        }
         val cv = cursorView
         if (cv == null) {
-            if (pendingCursorVisible) {
+            if (visible) {
                 attachCursorOverlay()
             }
             return@Runnable
         }
-        if (!pendingCursorVisible) {
-            if (cv.visibility != View.INVISIBLE) {
-                cv.visibility = View.INVISIBLE
-            }
-            return@Runnable
+        if (visible) {
+            cv.moveToScreen(x, y)
         }
-        if (cv.visibility != View.VISIBLE) {
-            cv.visibility = View.VISIBLE
-        }
-        val offset = cv.hotspotOffsetPx
-        cv.translationX = pendingCursorX - offset
-        cv.translationY = pendingCursorY - offset
+        cv.visibility = if (visible) View.VISIBLE else View.INVISIBLE
     }
 
     private var dragActive = false
@@ -131,17 +129,18 @@ class UnbezelAccessibilityService : AccessibilityService() {
                     PixelFormat.TRANSLUCENT
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        setFitInsetsTypes(0)
+                        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    } else if (Build.VERSION.SDK_INT >= 28) {
+                        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
                 }
                 manager.addView(container, params)
                 wm = manager
                 overlayContainer = container
                 cursorView = view
-                if (pendingCursorVisible) {
-                    view.visibility = View.VISIBLE
-                    val offset = view.hotspotOffsetPx
-                    view.translationX = pendingCursorX - offset
-                    view.translationY = pendingCursorY - offset
-                }
+                applyCursorFrame.run()
             } catch (t: Throwable) {
                 UnbezelState.appendLog("warn", "光标悬浮层初始化失败: ${t.message}")
             }
@@ -161,16 +160,19 @@ class UnbezelAccessibilityService : AccessibilityService() {
     }
 
     fun movePointer(xPx: Float, yPx: Float, visible: Boolean) {
-        pendingCursorX = xPx
-        pendingCursorY = yPx
-        pendingCursorVisible = visible
-        if (frameScheduled.compareAndSet(false, true)) {
-            val container = overlayContainer
-            if (container != null && container.isAttachedToWindow) {
-                container.postOnAnimation(applyCursorFrame)
-            } else {
-                mainHandler.post(applyCursorFrame)
-            }
+        // Keep both axes and visibility from the same native pointer event.
+        synchronized(cursorLock) {
+            pendingCursorX = xPx
+            pendingCursorY = yPx
+            pendingCursorVisible = visible
+            if (frameScheduled) return
+            frameScheduled = true
+        }
+        val container = overlayContainer
+        if (container != null && container.isAttachedToWindow) {
+            container.postOnAnimation(applyCursorFrame)
+        } else {
+            mainHandler.post(applyCursorFrame)
         }
     }
 

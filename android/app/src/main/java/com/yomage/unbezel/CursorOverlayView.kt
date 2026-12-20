@@ -7,13 +7,15 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
+import androidx.core.view.isVisible
 
 /**
  * Crisp Cobalt Blue (#284EF5) pointer arrow sprite backed by a hardware layer, with a subtle
  * cobalt press/click ripple ring centered on the hotspot for immediate tactile feedback.
  */
-class CursorOverlayView(context: Context) : View(context) {
+class CursorOverlayView(context: Context) : View(context), ViewTreeObserver.OnPreDrawListener {
     private val density = resources.displayMetrics.density
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#284EF5")
@@ -38,6 +40,9 @@ class CursorOverlayView(context: Context) : View(context) {
     // Reserve padding around the hotspot so the click ripple never clips.
     val hotspotOffsetPx: Float = 14f * density
     val spriteSizePx: Int = (46f * density).toInt()
+    private val overlayOrigin = IntArray(2)
+    private var screenX = 0f
+    private var screenY = 0f
 
     private val arrowPath = Path().apply {
         val s = density
@@ -59,6 +64,38 @@ class CursorOverlayView(context: Context) : View(context) {
     init {
         setLayerType(LAYER_TYPE_HARDWARE, null)
         visibility = INVISIBLE
+    }
+
+    fun moveToScreen(xPx: Float, yPx: Float) {
+        screenX = xPx
+        screenY = yPx
+        alignHotspot()
+    }
+
+    private fun alignHotspot() {
+        val overlay = parent as? View ?: return
+        // GestureDescription takes screen pixels. The overlay may start below a
+        // system bar or beside a cutout. View.x/y also account for the child's
+        // layout position (e.g. an RTL FrameLayout).
+        overlay.getLocationOnScreen(overlayOrigin)
+        x = screenX - overlayOrigin[0] - hotspotOffsetPx
+        y = screenY - overlayOrigin[1] - hotspotOffsetPx
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        viewTreeObserver.addOnPreDrawListener(this)
+    }
+
+    override fun onDetachedFromWindow() {
+        viewTreeObserver.removeOnPreDrawListener(this)
+        super.onDetachedFromWindow()
+    }
+
+    override fun onPreDraw(): Boolean {
+        // Insets and the window origin can change while the mouse is stationary.
+        if (isVisible) alignHotspot()
+        return true
     }
 
     fun setPressedFeedback(isDown: Boolean) {

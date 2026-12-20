@@ -113,6 +113,8 @@ enum Request {
 
 #[derive(Clone)]
 pub struct MobileSpace {
+    #[cfg(test)]
+    tables: Tables,
     space: PersonalSpace,
     tx: mpsc::UnboundedSender<Request>,
     port: u16,
@@ -128,7 +130,7 @@ impl std::fmt::Debug for MobileSpace {
 
 impl MobileSpace {
     /// Keep the original device identity on upgrades. Losing an enrolled
-    /// identity must not silently replace it or permit legacy reconnection.
+    /// identity must not silently replace it.
     pub fn load(path: &std::path::Path, id: &str) -> Result<(NodeIdentity, PersonalSpace)> {
         let roster = path.with_file_name("personal-space-v1.json");
         let identity = if roster.try_exists().map_err(|e| e.to_string())? {
@@ -171,11 +173,7 @@ impl MobileSpace {
             local.clone(),
             identity,
             TrustStore::allow_pairing_tofu(),
-            QuicConfig {
-                accept_personal_links: true,
-                accept_table_links: true,
-                ..Default::default()
-            },
+            QuicConfig::app_listener(),
         )
         .map_err(|e| e.to_string())?;
         let port = node.local_addr().map_err(|e| e.to_string())?.port();
@@ -189,6 +187,8 @@ impl MobileSpace {
         let hub =
             DeskHubRuntime::spawn(local.clone(), services, mpsc::unbounded_channel().1, config)?;
         let (tx, rx) = mpsc::unbounded_channel();
+        #[cfg(test)]
+        let test_tables = tables.clone();
         let actor = Actor {
             local_fp,
             space: space.clone(),
@@ -217,32 +217,25 @@ impl MobileSpace {
             last: Value::Null,
         };
         tokio::spawn(actor.run(rx));
-        Ok(Self { space, tx, port })
+        Ok(Self {
+            #[cfg(test)]
+            tables: test_tables,
+            space, tx, port,
+        })
     }
 
-    pub fn migrated(&self) -> bool {
+    pub fn has_history(&self) -> bool {
         self.space.has_history()
     }
 
     pub fn info(&self) -> Value {
         json!({
-            "port": self.port, "protocol": PROTOCOL_VERSION, "history": self.migrated(),
+            "port": self.port, "protocol": PROTOCOL_VERSION, "history": self.has_history(),
         })
     }
 
     pub fn request(&self, raw: &str) -> Result<Value> {
-        self.submit(raw, || {})
-    }
-
-    /// Stop a legacy session only when the user opts in on this device.
-    pub fn submit(&self, raw: &str, stop_legacy: impl FnOnce()) -> Result<Value> {
         let command: Request = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        if matches!(
-            command,
-            Request::Pair { .. } | Request::Respond { accept: true, .. }
-        ) {
-            stop_legacy();
-        }
         self.tx.send(command).map_err(|_| "个人空间已停止")?;
         Ok(json!({"ok":true}))
     }

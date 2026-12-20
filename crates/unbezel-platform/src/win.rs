@@ -318,35 +318,69 @@ pub(crate) fn drawer_screen(mut display: DisplaySpec) -> Option<crate::DrawerScr
     }
 }
 
-/// Monitor ordinal and pointer offset, in physical pixels. Winit and CPUI
-/// preserve `EnumDisplayMonitors` order, including monitors with mixed DPI.
-pub fn pointer_on_monitor() -> Option<(usize, f32, f32)> {
-    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR};
+/// Physical monitor bounds relative to the same virtual origin as the input
+/// hook. Keep enumeration order so the UI can select the matching CPUI monitor.
+#[derive(Clone, Copy, Debug)]
+pub struct DragMonitor {
+    pub origin: (f32, f32),
+    pub size: (f32, f32),
+    pub scale: f32,
+}
 
-    struct Search {
-        point: POINT,
-        ordinal: usize,
-        found: Option<(usize, f32, f32)>,
+impl DragMonitor {
+    pub fn local(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (x, y) = (x - self.origin.0, y - self.origin.1);
+        ((0.0..self.size.0).contains(&x) && (0.0..self.size.1).contains(&y)).then_some((x, y))
     }
-    unsafe extern "system" fn visit(_: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> i32 {
-        // SAFETY: EnumDisplayMonitors synchronously passes the Search and a live RECT.
-        let (search, area) = unsafe { (&mut *(data as *mut Search), &*rect) };
-        let POINT { x, y } = search.point;
-        if (area.left..area.right).contains(&x) && (area.top..area.bottom).contains(&y) {
-            search.found = Some((search.ordinal, (x - area.left) as f32, (y - area.top) as f32));
-            return 0;
-        }
-        search.ordinal += 1;
+}
+
+/// Called once per drag, outside the low-level hook. Use the physical screen
+/// edge for activation even when the taskbar occupies the top of a monitor.
+pub fn drag_monitors() -> Vec<DragMonitor> {
+    use windows_sys::Win32::{
+        Graphics::Gdi::{EnumDisplayMonitors, HMONITOR},
+        UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+    };
+
+    unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> i32 {
+        // SAFETY: EnumDisplayMonitors supplies live handles and calls us synchronously.
+        let (screens, area) = unsafe { (&mut *(data as *mut Vec<DragMonitor>), &*rect) };
+        let (mut dx, mut dy) = (96, 96);
+        // SAFETY: both DPI outputs are writable for the duration of the query.
+        let status = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dx, &raw mut dy) };
+        screens.push(DragMonitor {
+            origin: (area.left as f32, area.top as f32),
+            size: ((area.right - area.left) as f32, (area.bottom - area.top) as f32),
+            scale: if status < 0 { 1.0 } else { (dx as f32 / 96.0).max(1.0) },
+        });
         1
     }
 
-    let mut search = Search { point: POINT { x: 0, y: 0 }, ordinal: 0, found: None };
-    // SAFETY: the stack value outlives this synchronous enumeration.
+    let mut screens: Vec<DragMonitor> = Vec::new();
+    // SAFETY: screens outlives the synchronous enumeration. Metrics are read-only.
     unsafe {
-        if GetCursorPos(&raw mut search.point) == 0 { return None; }
-        EnumDisplayMonitors(ptr::null_mut(), ptr::null(), Some(visit), (&raw mut search) as LPARAM);
+        EnumDisplayMonitors(ptr::null_mut(), ptr::null(), Some(visit), (&raw mut screens) as LPARAM);
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as f32;
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as f32;
+        for screen in &mut screens {
+            screen.origin.0 -= vx;
+            screen.origin.1 -= vy;
+        }
     }
-    search.found
+    screens
+}
+
+pub fn pointer_on_monitor() -> Option<(usize, f32, f32)> {
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: the output is a live POINT and the metrics are read-only.
+    unsafe {
+        if GetCursorPos(&raw mut point) == 0 { return None; }
+        point.x -= GetSystemMetrics(SM_XVIRTUALSCREEN);
+        point.y -= GetSystemMetrics(SM_YVIRTUALSCREEN);
+    }
+    drag_monitors().iter().enumerate().find_map(|(i, screen)| {
+        screen.local(point.x as f32, point.y as f32).map(|(x, y)| (i, x, y))
+    })
 }
 
 /// Windows exposes the data object only to the actual drop target. Exclude
@@ -651,6 +685,15 @@ unsafe extern "system" fn low_level_mouse_proc(
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
                 | WM_MBUTTONUP => {
+                    // Anchor the first delta at the press, even when there was no
+                    // preceding WM_MOUSEMOVE (or the first move reaches the edge).
+                    if msg == WM_LBUTTONDOWN && !locked {
+                        let x = info.pt.x - g.virt_x.load(Ordering::Relaxed);
+                        let y = info.pt.y - g.virt_y.load(Ordering::Relaxed);
+                        g.last_x.store(x, Ordering::Relaxed);
+                        g.last_y.store(y, Ordering::Relaxed);
+                        g.has_last.store(true, Ordering::Relaxed);
+                    }
                     let (button, state) = match msg {
                         WM_LBUTTONDOWN => (MouseButton::Left, ButtonState::Down),
                         WM_LBUTTONUP => (MouseButton::Left, ButtonState::Up),

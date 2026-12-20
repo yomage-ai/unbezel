@@ -88,6 +88,8 @@ impl Default for EngineConfig {
 pub struct PeerState {
     pub connected: bool,
     pub last_heartbeat_ms: u64,
+    /// Negotiated per connection. Never extends the watchdog on a focused screen.
+    pub idle_timeout_ms: Option<u64>,
     pub foreground_app: Option<String>,
     pub fullscreen_active: bool,
 }
@@ -245,6 +247,7 @@ impl DeskEngine {
                 PeerState {
                     connected: is_local,
                     last_heartbeat_ms: 0,
+                    idle_timeout_ms: None,
                     foreground_app: None,
                     fullscreen_active: false,
                 },
@@ -297,6 +300,12 @@ impl DeskEngine {
 
     pub fn peer_state(&self, id: &DeviceId) -> Option<&PeerState> {
         self.peers.get(id)
+    }
+
+    pub fn set_idle_timeout(&mut self, id: &DeviceId, timeout_ms: Option<u64>) {
+        if let Some(peer) = self.peers.get_mut(id) {
+            peer.idle_timeout_ms = timeout_ms;
+        }
     }
 
     pub fn remote_held_keys(&self) -> &[KeyCode] {
@@ -553,10 +562,14 @@ impl DeskEngine {
             .peers
             .iter()
             .filter(|(id, peer)| {
+                let timeout = if **id == self.focus.active_device {
+                    self.config.heartbeat_timeout_ms
+                } else {
+                    peer.idle_timeout_ms.unwrap_or(self.config.heartbeat_timeout_ms)
+                };
                 **id != self.local_device
                     && peer.connected
-                    && now_ms.saturating_sub(peer.last_heartbeat_ms)
-                        > self.config.heartbeat_timeout_ms
+                    && now_ms.saturating_sub(peer.last_heartbeat_ms) > timeout
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -659,6 +672,7 @@ impl DeskEngine {
                 crossing.entry_x_px,
                 crossing.entry_y_px,
                 FocusReason::EdgeCross(edge),
+                now_ms,
                 effects,
             );
         }
@@ -722,6 +736,7 @@ impl DeskEngine {
                     crossing.entry_x_px,
                     crossing.entry_y_px,
                     FocusReason::EdgeCross(edge),
+                    now_ms,
                     effects,
                 );
                 return;
@@ -873,6 +888,7 @@ impl DeskEngine {
             center_x,
             center_y,
             FocusReason::ExplicitCommand,
+            now_ms,
             effects,
         );
     }
@@ -898,6 +914,7 @@ impl DeskEngine {
             center_x,
             center_y,
             reason,
+            now_ms,
             effects,
         );
     }
@@ -908,6 +925,7 @@ impl DeskEngine {
         entry_x_px: f32,
         entry_y_px: f32,
         reason: FocusReason,
+        now_ms: u64,
         effects: &mut Vec<EngineEffect>,
     ) {
         if self.focus.active_device == next_target {
@@ -917,6 +935,14 @@ impl DeskEngine {
         let prev_target = self.focus.active_device.clone();
         let leaving_remote = prev_target != self.local_device;
         let entering_remote = next_target != self.local_device;
+        // The last idle probe can be older than the entire active watchdog.
+        // Give the first fast probe a full window, exactly once on entry.
+        if entering_remote
+            && let Some(peer) = self.peers.get_mut(&next_target)
+            && peer.idle_timeout_ms.is_some()
+        {
+            peer.last_heartbeat_ms = now_ms;
+        }
 
         if leaving_remote {
             self.release_remote_inputs(&prev_target, effects);

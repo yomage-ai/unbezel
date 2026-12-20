@@ -16,7 +16,6 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Instant,
 };
 use tokio::sync::{oneshot, watch};
 use unbezel_proto::DeviceInfo;
@@ -56,7 +55,8 @@ struct Inner {
     rendering: Mutex<()>,
     peers: Mutex<HashMap<String, Arc<PeerSession>>>,
     pending: Mutex<Option<(String, oneshot::Sender<bool>)>>,
-    retries: Mutex<HashMap<String, Instant>>,
+    routes: Mutex<link::Routes>,
+    connected: tokio::sync::Notify,
     downloads: Mutex<HashSet<String>>,
 }
 
@@ -128,7 +128,8 @@ impl Tables {
             rendering: Mutex::default(),
             peers: Mutex::default(),
             pending: Mutex::default(),
-            retries: Mutex::default(),
+            routes: Mutex::default(),
+            connected: tokio::sync::Notify::new(),
             downloads: Mutex::default(),
         }));
         tables.reconcile();
@@ -196,6 +197,7 @@ impl Tables {
         let _guard = self.0.rendering.lock().unwrap();
         let db = self.0.db.borrow().clone();
         let peers = self.0.peers.lock().unwrap();
+        let routes = self.0.routes.lock().unwrap();
         let mut circles = vec![];
         let mut members = vec![];
         let mut details = BTreeMap::new();
@@ -219,7 +221,9 @@ impl Tables {
             let slots = b.slots();
             for (key, (source, author, c)) in &b.cards {
                 let mine = source == self.me();
-                let online = mine || peers.get(source).is_some_and(|s| !s.is_closed());
+                let online = mine
+                    || peers.get(source).is_some_and(|s| !s.is_closed())
+                    || (b.live(source) && routes.parked.contains_key(source));
                 let place = b.layout.get(key);
                 let files: Vec<_> = c.files.iter().map(|(name, _)| name).collect();
                 cards.push(json!({
@@ -231,6 +235,7 @@ impl Tables {
                 }));
             }
         }
+        drop(routes);
         drop(peers);
         cards.sort_by_key(|c| std::cmp::Reverse(c["time"].as_u64()));
         self.event(&json!({"event":"catalog","gateway":true,"details":details,"circles":circles,"members":members,"cards":cards}));
@@ -278,7 +283,19 @@ impl Tables {
                 }
             }
         }
+        let mut routes = self.0.routes.lock().unwrap();
+        for (id, b) in &next {
+            if let Some(previous) = old.get(id)
+                && !Arc::ptr_eq(previous, b)
+            {
+                // Include previous members so a sleeping peer gets its removal.
+                for fp in previous.active.keys() {
+                    routes.wake(fp, id);
+                }
+            }
+        }
         self.0.db.send_replace(Arc::new(next));
+        drop(routes);
         drop(guard);
         self.snapshot();
         Ok(())
@@ -426,7 +443,7 @@ impl Tables {
 
     async fn handle(&self, request: Value, node: Option<QuicNode>) -> Result<()> {
         match serde_json::from_value(request).map_err(|e| e.to_string())? {
-            Command::Refresh => self.snapshot(),
+            Command::Refresh => self.refresh(None),
             Command::Create { name, expires } => {
                 let name = name.trim().to_owned();
                 if expires.is_some_and(|t| t <= now()) {

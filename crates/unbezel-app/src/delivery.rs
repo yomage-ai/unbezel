@@ -75,9 +75,6 @@ impl UnbezelApp {
                         .parties
                         .iter()
                         .any(|member| ui.is_dialog_open(("移出", format!("{id}:{}", member.id))))
-                    || table.member_spaces.iter().any(|member| {
-                        ui.is_dialog_open(("移出", format!("{id}:{}", member.space_fp)))
-                    })
                 {
                     return Destination::Blocked;
                 }

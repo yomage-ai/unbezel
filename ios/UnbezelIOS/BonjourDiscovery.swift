@@ -60,7 +60,7 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
         startBrowsing(localDeviceId: localDeviceId)
     }
 
-    func startAdvertising(deviceId: String, deviceName: String, fingerprint: String, port: Int, version: Int = 2, tables: Bool = false) {
+    func startAdvertising(deviceId: String, deviceName: String, fingerprint: String, port: Int, version: Int) {
         stopAdvertising()
         guard port > 0, port <= 65535 else { return }
 
@@ -71,7 +71,7 @@ final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
             "platform": Data("Ios".utf8),
             "fp": Data(fingerprint.utf8),
             "proto": Data(String(version).utf8),
-            "tea": Data((tables ? "1" : "0").utf8),
+            "tea": Data("1".utf8),
         ]
         svc.setTXTRecord(NetService.data(fromTXTRecord: txtDict))
         svc.includesPeerToPeer = true

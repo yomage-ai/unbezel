@@ -14,7 +14,6 @@ data class PersonalInvitation(val token: Long, val name: String, val code: Strin
 
 /** Updated on the main thread. A route belongs to one authenticated connection. */
 object PersonalDevices {
-    var history = false
     var joined = false
     var pairing = false
     var blocked = false
@@ -36,10 +35,10 @@ object PersonalDevices {
     val offers = mutableMapOf<Long, String>()
     val online get() = members.filter { it.route != null }
     val count get() = "共 ${members.size + 1} 台，${online.size + 1} 台在线"
-    val connected get() = if (history) online.isNotEmpty() else UnbezelState.mode == "connected"
-    val recipient get() = if (history) fileTarget else UnbezelState.peerId.takeIf { connected }
-    val viewOnly get() = history && viewTarget != null && online.none { it.route == viewTarget && it.input }
-    val preview get() = if (history) viewTarget != null else connected
+    val connected get() = online.isNotEmpty()
+    val recipient get() = fileTarget
+    val viewOnly get() = viewTarget != null && online.none { it.route == viewTarget && it.input }
+    val preview get() = viewTarget != null
 
     fun command(action: String, vararg fields: Pair<String, Any>): Boolean {
         val request = JSONObject().put("action", action)
@@ -61,7 +60,7 @@ object PersonalDevices {
     }
 
     fun isCurrentScreen(obj: JSONObject): Boolean {
-        if (obj.optString("type") != "personal") return !history
+        if (obj.optString("type") != "personal") return false
         return obj.optString("route") == viewTarget && obj.optLong("request_id") == screenRequest
     }
 
@@ -74,7 +73,6 @@ object PersonalDevices {
                 entry.getBoolean("paused"), entry.getBoolean("input"), if (entry.isNull("route")) null else entry.getString("route"))
         }
         joined = obj.getBoolean("joined")
-        history = obj.getBoolean("history")
         blocked = obj.getBoolean("blocked")
         remaining = obj.getInt("remaining")
         updates = obj.optJSONObject("updates")
@@ -82,7 +80,6 @@ object PersonalDevices {
         pending = obj.optJSONObject("pending")?.let {
             PersonalInvitation(it.getLong("token"), it.getString("name"), it.getString("code"))
         }
-        if (!history) return
         val active = members.mapNotNull { it.route }.toSet()
         if (fileTarget !in active) fileTarget = null
         if (viewTarget !in active) viewTarget = null

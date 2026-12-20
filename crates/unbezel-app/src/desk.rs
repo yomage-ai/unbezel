@@ -1,25 +1,21 @@
 //! Device page and inbound pairing. Control focus, layout selection and file delivery are independent.
 use cpui::{Color, CursorIcon, IconName, Theme, Ui};
-use unbezel_proto::{DeviceInfo, PeerRelation};
+use unbezel_proto::DeviceInfo;
 #[cfg(test)]
 use unbezel_runtime::HubPeerSnapshot;
 
 use crate::{
-    NavTab, UiCommand, UnbezelApp, brand_ink, brand_wash, device_icon, platform_enum_label,
-    relation_label,
-    state::{AppSnapshot, PendingInboundInfo},
+    UiCommand, UnbezelApp, brand_ink, brand_wash, device_icon, platform_enum_label,
+    state::PendingInboundInfo,
 };
 
 pub(super) const INBOUND_DIALOG: &str = "review_inbound";
 
 pub(super) fn personal_notice(ui: &mut Ui<'_>) {
     ui.text(
-        "仅加入自己的设备。成员可添加和移除设备，自动同步剪贴板，并可使用文件、键鼠、画面和茶几。",
+        "仅加入自己的设备。成员会同步设备列表和剪贴板，可添加或移除设备，并使用文件、键鼠、画面和茶几。",
     )
     .text_sm();
-    ui.text("首次加入前会备份旧配置。加入后停用这台设备的旧版配对。")
-        .text_sm()
-        .muted();
 }
 
 struct DeskRow<'a> {
@@ -141,14 +137,17 @@ impl UnbezelApp {
             .discovered_peers
             .iter()
             .filter(|d| {
-                !self.snap.personal_devices.iter().any(|m| {
-                    unbezel_transport::PeerFingerprint::from_hex(&m.fingerprint)
-                        .is_some_and(|fp| fp.short_code().eq_ignore_ascii_case(&d.fingerprint))
-                }) && !self
-                    .snap
-                    .connected_peers
-                    .iter()
-                    .any(|p| p.connected && p.device.id.as_str() == d.id)
+                d.supports_tables
+                    && !d.fingerprint.is_empty()
+                    && !self.snap.personal_devices.iter().any(|m| {
+                        unbezel_transport::PeerFingerprint::from_hex(&m.fingerprint)
+                            .is_some_and(|fp| fp.short_code().eq_ignore_ascii_case(&d.fingerprint))
+                    })
+                    && !self
+                        .snap
+                        .connected_peers
+                        .iter()
+                        .any(|p| p.connected && p.device.id.as_str() == d.id)
             })
             .cloned()
             .collect();
@@ -171,7 +170,7 @@ impl UnbezelApp {
                     self.render_discovered_peer_row(ui, &peer);
                 }
                 if !connected {
-                    ui.text("找不到设备？在另一台设备打开 Unbezel，或点「添加设备」输入地址。")
+                    ui.text("找不到设备？请在两台设备上打开新版 Unbezel，确保连接同一网络。")
                         .muted()
                         .text_sm();
                 }
@@ -264,7 +263,7 @@ impl UnbezelApp {
             if (has_screens || self.snap.personal_joined)
                 && let Some(local) = self.snap.local_device.clone()
             {
-                reveal |= self.desk_row(ui, &local, "本机".into(), None);
+                reveal |= self.desk_row(ui, &local, "本机".into());
             }
             if self.snap.personal_joined {
                 for member in self.snap.personal_devices.clone() {
@@ -279,52 +278,11 @@ impl UnbezelApp {
                         })
                         .cloned()
                     {
-                        reveal |= self.desk_row(
-                            ui,
-                            &peer.device,
-                            "在线".into(),
-                            Some(PeerRelation::Personal),
-                        );
+                        reveal |= self.desk_row(ui, &peer.device, "在线".into());
                     } else {
                         self.offline_member(ui, &member);
                     }
                 }
-                if self.snap.connected_peers.iter().any(|p| {
-                    p.connected
-                        && self
-                            .snap
-                            .personal_fingerprint(p.device.id.as_str())
-                            .is_none()
-                }) {
-                    ui.text("其他连接").text_size(16).font_semibold();
-                }
-            }
-            for peer in self
-                .snap
-                .connected_peers
-                .clone()
-                .into_iter()
-                .filter(|p| p.connected)
-            {
-                if self
-                    .snap
-                    .personal_fingerprint(peer.device.id.as_str())
-                    .is_some()
-                {
-                    continue;
-                }
-                let relation = self
-                    .snap
-                    .profile_for_peer(&peer)
-                    .map_or(PeerRelation::Personal, |p| p.relation);
-                let detail = if self.snap.is_screen_peer(&peer) {
-                    relation_label(relation).to_owned()
-                } else if relation == PeerRelation::CircleMember {
-                    "键鼠和剪贴板已隔离".to_owned()
-                } else {
-                    "已连接".to_owned()
-                };
-                reveal |= self.desk_row(ui, &peer.device, detail, Some(relation));
             }
         });
         reveal
@@ -382,18 +340,12 @@ impl UnbezelApp {
         }
     }
 
-    fn desk_row(
-        &mut self,
-        ui: &mut Ui<'_>,
-        device: &DeviceInfo,
-        detail: String,
-        relation: Option<PeerRelation>,
-    ) -> bool {
+    fn desk_row(&mut self, ui: &mut Ui<'_>, device: &DeviceInfo, detail: String) -> bool {
         let id = device.id.as_str();
         let theme = ui.theme();
         let receiving = self.delivery.highlights(id);
-        let can_cross =
-            relation.is_none() || self.snap.screen_peers().any(|p| p.device.id.as_str() == id);
+        let remote = id != self.snap.local_id();
+        let can_cross = !remote || self.snap.screen_peers().any(|p| p.device.id.as_str() == id);
         let recipient = self.snap.file_recipient(id);
         let selected = if ui.files_hovering() {
             receiving
@@ -431,20 +383,9 @@ impl UnbezelApp {
                 .items_center()
                 .children_with_response(|ui| {
                     row.label(ui);
-                    if let Some(relation) = relation {
-                        if can_cross {
-                            if ui.button("看画面").ghost().small().clicked() {
-                                self.open_remote_viewer(id);
-                            }
-                        } else if let Some(table_id) = self.common_table(id) {
-                            if ui.button("打开茶几").ghost().small().clicked() {
-                                self.select_table(&table_id);
-                                self.active_tab = NavTab::Table;
-                            }
-                        } else if self.snap.personal_fingerprint(id).is_none()
-                            && ui.button("查看权限").ghost().small().clicked()
-                        {
-                            self.open_device_access(id);
+                    if remote {
+                        if ui.button("看画面").ghost().small().clicked() {
+                            self.open_remote_viewer(id);
                         }
                         if let Some(target) = &recipient
                             && ui.button("发文件").outline().small().clicked()
@@ -456,7 +397,7 @@ impl UnbezelApp {
                         if let Some(fp) = self.snap.personal_fingerprint(id) {
                             self.remove_personal_button(ui, fp, id);
                         }
-                        self.render_device_menu(ui, id, relation);
+                        self.render_device_menu(ui, id);
                     }
                 });
             if let Some(recipient) = recipient {
@@ -476,130 +417,16 @@ impl UnbezelApp {
     }
 }
 
-impl UnbezelApp {
-    fn common_table(&self, id: &str) -> Option<String> {
-        let peer = self
-            .snap
-            .connected_peers
-            .iter()
-            .find(|p| p.device.id.as_str() == id)?;
-        let profile = self.snap.profile_for_peer(peer)?;
-        self.snap
-            .circles
-            .iter()
-            .filter(|c| profile.policy.shares_circle(&c.circle_id))
-            .min_by_key(|c| c.circle_id != self.table_circle_choice)
-            .map(|c| c.circle_id.clone())
-    }
-}
-
 #[derive(Debug)]
 pub(super) struct InboundReview {
     id: String,
-    relation: Option<PeerRelation>,
-    circles: Vec<String>,
 }
 
 impl InboundReview {
     fn new(request: &PendingInboundInfo) -> Self {
         Self {
             id: request.pending_id.clone(),
-            relation: None,
-            circles: Vec::new(),
         }
-    }
-
-    fn render_grants(
-        &mut self,
-        ui: &mut Ui<'_>,
-        snap: &AppSnapshot,
-        platform: Option<unbezel_proto::Platform>,
-    ) {
-        let phone = matches!(platform, Some(unbezel_proto::Platform::Ios));
-        ui.text("允许这台设备做什么？").font_semibold();
-        ui.radio(
-            &mut self.relation,
-            Some(PeerRelation::Personal),
-            if phone {
-                "我的设备 · 共享剪贴板和全部茶几"
-            } else {
-                "我的设备 · 共用键鼠、剪贴板和全部茶几"
-            },
-        );
-        ui.radio(
-            &mut self.relation,
-            Some(PeerRelation::CircleMember),
-            "互传文件 · 不共享键鼠和剪贴板",
-        );
-        if !phone {
-            ui.radio(
-                &mut self.relation,
-                Some(PeerRelation::SharedDevice),
-                "允许跨屏 · 不共享剪贴板",
-            );
-        }
-        ui.text("共享茶几成员无法查看设备诊断和日志。")
-            .text_sm()
-            .muted();
-        if self.relation == Some(PeerRelation::Personal) {
-            ui.text("仅限你自己的设备。新版共享茶几请通过「加入我的设备」同步。")
-                .muted()
-                .text_sm();
-        } else if self.relation.is_some() && snap.circles.iter().any(|c| c.party.is_none()) {
-            ui.text("同时共享这些茶几（可选）").font_semibold();
-            ui.scroll()
-                .w_fill()
-                .h((snap.circles.len() as f32 * 32.).min(96.))
-                .children(|ui| {
-                    for c in snap.circles.iter().filter(|c| c.party.is_none()) {
-                        ui.key(&c.circle_id, |ui| {
-                            let mut checked = self.circles.contains(&c.circle_id);
-                            let (changed, row) = ui
-                                .row()
-                                .w_fill()
-                                .h(32)
-                                .items_center()
-                                .children_with_response(|ui| {
-                                    let changed =
-                                        ui.checkbox(&mut checked, "").aria_label(&c.name).changed();
-                                    ui.text(&c.name).w_fill().truncate();
-                                    changed
-                                });
-                            ui.tooltip(&row, &c.name);
-                            if row.clicked() && !changed {
-                                checked = !checked;
-                            }
-                            if changed || row.clicked() {
-                                if checked {
-                                    self.circles.push(c.circle_id.clone());
-                                } else {
-                                    self.circles.retain(|id| id != &c.circle_id);
-                                }
-                            }
-                        });
-                    }
-                });
-        }
-    }
-
-    fn approve(&self, snap: &AppSnapshot) -> Option<UiCommand> {
-        let relation = self.relation?;
-        let circle_ids = snap
-            .circles
-            .iter()
-            .filter(|c| {
-                c.party.is_none()
-                    && relation != PeerRelation::Personal
-                    && self.circles.contains(&c.circle_id)
-            })
-            .map(|c| c.circle_id.clone())
-            .collect();
-        Some(UiCommand::ApprovePendingInbound {
-            pending_id: self.id.clone(),
-            remember: true,
-            relation,
-            circle_ids,
-        })
     }
 }
 
@@ -644,7 +471,7 @@ impl UnbezelApp {
     }
 
     pub(super) fn render_inbound_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(mut review) = self.inbound_review.take() else {
+        let Some(review) = self.inbound_review.take() else {
             return;
         };
         // If the original request expires, never transfer this approval to the next request.
@@ -670,7 +497,6 @@ impl UnbezelApp {
                         .tooltip(&request.device_id);
                     let info = [
                         platform_enum_label(request.platform),
-                        request.owner_label.trim(),
                         request.remote_addr.trim(),
                     ]
                     .into_iter()
@@ -698,12 +524,7 @@ impl UnbezelApp {
                                 .text_size(17)
                                 .selectable();
                         });
-                    if request.personal_pair {
-                        review.relation = Some(PeerRelation::Personal);
-                        personal_notice(ui);
-                    } else {
-                        review.render_grants(ui, &self.snap, request.platform);
-                    }
+                    personal_notice(ui);
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         if ui.button("拒绝").ghost().clicked() {
                             self.send(UiCommand::RejectPendingInbound {
@@ -715,18 +536,10 @@ impl UnbezelApp {
                         if ui.button("稍后").outline().clicked() {
                             close = true;
                         }
-                        if ui
-                            .button(if request.personal_pair {
-                                "加入我的设备"
-                            } else {
-                                "允许并记住"
-                            })
-                            .primary()
-                            .disabled(review.relation.is_none())
-                            .clicked()
-                            && let Some(command) = review.approve(&self.snap)
-                        {
-                            self.send(command);
+                        if ui.button("加入我的设备").primary().clicked() {
+                            self.send(UiCommand::ApprovePendingInbound {
+                                pending_id: review.id.clone(),
+                            });
                             close = true;
                         }
                     });

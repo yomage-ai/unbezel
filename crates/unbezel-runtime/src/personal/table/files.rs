@@ -308,7 +308,13 @@ impl Tables {
                 .map_err(|_| "传输超时")?
                 .map_err(|e| e.to_string())?;
         }
-        tx.finish().map_err(|e| e.to_string())
+        tx.finish().map_err(|e| e.to_string())?;
+        // Hold the upload slot until QUIC has delivered the last buffered bytes.
+        timeout(STALL, tx.stopped())
+            .await
+            .map_err(|_| "传输超时")?
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub(super) async fn take(&self, circle: String, key: String) {
@@ -425,7 +431,13 @@ impl Tables {
         tmp: &NamedTempFile,
     ) -> Result<String> {
         let mut file = tokio::fs::File::from_std(tmp.reopen().map_err(|e| e.to_string())?);
-        let mut stream = self.open_source(r, fp).await?;
+        // Pin just this source until EOF, even if disk I/O pauses the reader.
+        let source = if fp == self.me() {
+            None
+        } else {
+            Some(self.source_session(fp, &r.circle).await?)
+        };
+        let mut stream = self.open_source(r, source.as_deref()).await?;
         let mut buf = vec![0; CHUNK];
         let mut hasher = blake3::Hasher::new();
         let mut total = 0u64;
@@ -465,47 +477,37 @@ impl Tables {
     async fn open_source(
         &self,
         r: &Request,
-        fp: &str,
+        source: Option<&PeerSession>,
     ) -> Result<Box<dyn tokio::io::AsyncRead + Send + Unpin>> {
-        let stream: Box<dyn tokio::io::AsyncRead + Send + Unpin> = if fp == self.me() {
-            Box::new(
+        let Some(session) = source else {
+            return Ok(Box::new(
                 tokio::fs::File::open(self.original(&r.key))
                     .await
                     .map_err(|_| "找不到本机原件")?,
-            )
-        } else {
-            let session = self
-                .0
-                .peers
-                .lock()
-                .unwrap()
-                .get(fp)
-                .cloned()
-                .ok_or("来源设备离线")?;
-            if !self.allowed(&session) {
-                return Err("来源设备离线".into());
-            }
-            let mut rx = timeout(STALL, async {
-                let (mut tx, rx) = session
-                    .table_stream(true)
-                    .await
-                    .map_err(|_| "来源设备离线")?;
-                send(&mut tx, r).await?;
-                tx.finish().map_err(|e| e.to_string())?;
-                Ok::<_, String>(rx)
-            })
-            .await
-            .map_err(|_| "连接超时")??;
-            let receipt: Request = timeout(STALL, read(&mut rx, 1024))
-                .await
-                .map_err(|_| "请求超时")?
-                .map_err(|_| "无法获取原件，请重试")?;
-            if receipt != *r {
-                return Err("文件与请求不符".into());
-            }
-            Box::new(rx)
+            ));
         };
-        Ok(stream)
+        if !self.allowed(session) {
+            return Err("来源设备离线".into());
+        }
+        let mut rx = timeout(STALL, async {
+            let (mut tx, rx) = session
+                .table_stream(true)
+                .await
+                .map_err(|_| "来源设备离线")?;
+            send(&mut tx, r).await?;
+            tx.finish().map_err(|e| e.to_string())?;
+            Ok::<_, String>(rx)
+        })
+        .await
+        .map_err(|_| "连接超时")??;
+        let receipt: Request = timeout(STALL, read(&mut rx, 1024))
+            .await
+            .map_err(|_| "请求超时")?
+            .map_err(|_| "无法获取原件，请重试")?;
+        if receipt != *r {
+            return Err("文件与请求不符".into());
+        }
+        Ok(Box::new(rx))
     }
 }
 

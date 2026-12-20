@@ -267,8 +267,8 @@ async fn refused_and_stale_confirmations_cannot_admit_an_untrusted_phone() {
     pad.send(&json!({"action":"respond","token":token,"accept":true}));
     pad.wait("error", |v| v["message"].as_str().unwrap().contains("失效"))
         .await;
-    assert!(!phone.client.migrated());
-    assert!(!pad.client.migrated());
+    assert!(!phone.client.has_history());
+    assert!(!pad.client.has_history());
     pad.send(&json!({"action":"respond","token":current["pending"]["token"],"accept":true}));
     phone.route(&pad).await;
     pad.route(&phone).await;
@@ -317,7 +317,7 @@ async fn table_guest_gets_only_one_table_and_the_original_on_request() {
     let joined = b.tea("catalog", |p| p["circles"][0][0] == circle).await;
     assert_eq!(joined["circles"].as_array().unwrap().len(), 1);
     assert_eq!(joined["cards"], json!([]));
-    assert!(!a.client.migrated() && !b.client.migrated());
+    assert!(!a.client.has_history() && !b.client.has_history());
     let path = a.dir.path().join("original.bin");
     let data = vec![75u8; 512_000];
     std::fs::write(&path, &data).unwrap();
@@ -655,4 +655,51 @@ async fn mobile_confirmation_is_bound_to_the_desktop_report_and_connection() {
         .wait("error", |v| v["message"].as_str().unwrap().contains("跳过"))
         .await;
     let _ = hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn nearby_table_sleeps_and_wakes_for_download_publish_and_removal() {
+    async fn parked(a: &Phone, b: &Phone) {
+        timeout(Duration::from_secs(5), async {
+            while !a.client.tables.parked(&b.fp) || !b.client.tables.parked(&a.fp) {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("both guests should release the idle transport");
+    }
+    let mut a = Phone::new("Android", Platform::Android);
+    let mut b = Phone::new("iPad", Platform::Ios);
+    a.send(&json!({"action":"nearby","peers":[b.address]}));
+    b.send(&json!({"action":"nearby","peers":[a.address]}));
+    let circle = a.create("family").await;
+    let path = a.dir.path().join("source.bin");
+    let data = vec![72; 512_000];
+    std::fs::write(&path, &data).unwrap();
+    a.table(&json!({"action":"post","circle":circle,"path":path}));
+    a.tea("catalog", |p| p["cards"][0]["name"] == "source.bin").await;
+    a.invite(&mut b, &circle, true).await;
+    let joined = b.tea("catalog", |p| p["cards"][0]["online"] == true).await;
+    let key = &joined["cards"][0]["key"];
+    let party = joined["members"].as_array().unwrap().iter()
+        .find(|m| m["mine"] == true).unwrap();
+    parked(&a, &b).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(a.client.tables.parked(&b.fp) && b.client.tables.parked(&a.fp));
+    b.table(&json!({"action":"take","circle":circle,"key":key}));
+    let saved = b.tea("saved", |p| p["key"] == *key).await;
+    assert_eq!(std::fs::read(saved["paths"][0].as_str().unwrap()).unwrap(), data);
+    parked(&a, &b).await;
+    while b.rx.try_recv().is_ok() {}
+    b.send(&json!({"action":"nearby","peers":[]}));
+    b.tea("catalog", |p| p["cards"][0]["online"] == false).await;
+    assert!(!b.client.tables.parked(&a.fp));
+    b.send(&json!({"action":"nearby","peers":[a.address]}));
+    b.tea("catalog", |p| p["cards"][0]["online"] == true).await;
+    parked(&a, &b).await;
+    a.table(&json!({"action":"post","circle":circle,"text":"after sleep"}));
+    b.tea("catalog", |p| p["cards"][0]["text"] == "after sleep").await;
+    parked(&a, &b).await;
+    a.table(&json!({"action":"leave","circle":circle,"party":party["id"]}));
+    b.tea("catalog", |p| p["circles"] == json!([])).await;
 }

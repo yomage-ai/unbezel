@@ -1,48 +1,6 @@
 import Foundation
 import UIKit
 
-enum ConnectionMode: String {
-    case idle
-    case listening
-    case connecting
-    case connected
-
-    var label: String {
-        switch self {
-        case .idle: return "未连接"
-        case .listening: return "等待电脑连接"
-        case .connecting: return "正在连接..."
-        case .connected: return "已连接"
-        }
-    }
-}
-
-struct SavedComputer: Codable {
-    let id: String
-    let name: String
-    let platform: String
-    let pin: String
-    let address: String
-    var automatic = true
-    var paused = false
-    var identityChanged = false
-
-    func matches(_ computer: DiscoveredLanPeer) -> Bool {
-        let code = computer.fingerprint.replacingOccurrences(of: "-", with: "").lowercased()
-        return id == computer.id && (code.isEmpty || code == pin.lowercased() || code == pin.prefix(12).lowercased())
-    }
-}
-
-struct ConnectedPeerInfo: Equatable {
-    let id: String
-    let name: String
-    let platform: String
-    let pixelWidth: Int
-    let pixelHeight: Int
-    let physicalWidthMm: Double
-    let physicalHeightMm: Double
-}
-
 struct ShelfParkedItem: Identifiable, Equatable {
     let payloadId: UInt64
     let source: String
@@ -108,7 +66,6 @@ struct PersonalRoster: Decodable {
         let name, code: String
     }
     var members: [PersonalMember] = []
-    var history = false
     var joined = false
     var blocked = false
     var pairing = false
@@ -133,25 +90,20 @@ final class UnbezelStore: ObservableObject {
     private var pasteboardChange = UIPasteboard.general.changeCount
     private var writingPasteboard = false
 
-    var canShare: Bool { roster.history ? !roster.online.isEmpty : mode == .connected }
-    var fileRecipient: String? { roster.history ? fileTarget : mode == .connected ? peer?.id : nil }
-    var canPreview: Bool { roster.history ? viewTarget != nil : mode == .connected }
+    var canShare: Bool { !roster.online.isEmpty }
+    var fileRecipient: String? { fileTarget }
+    var canPreview: Bool { viewTarget != nil }
     var viewOnly: Bool {
-        guard roster.history, let viewTarget else { return false }
+        guard let viewTarget else { return false }
         return !roster.online.contains { $0.route == viewTarget && $0.input }
     }
 
-    @Published var mode: ConnectionMode = .idle
     @Published var localDeviceId: String = ""
     @Published var localDeviceName: String = ""
     @Published var deviceFormFactor: String = "iOS"
     @Published var displaySummary: String = ""
     @Published var fingerprint: String = "----"
     @Published var lanIp: String = ""
-    @Published var listenAddr: String = ""
-    @Published var targetInput: String = ""
-    @Published var peer: ConnectedPeerInfo?
-    @Published var rttMs: Double?
     @Published var allowAgent: Bool = false
     @Published var discoveredPeers: [DiscoveredLanPeer] = []
 
@@ -186,37 +138,12 @@ final class UnbezelStore: ObservableObject {
     let currentAppVersion: String
     let currentBuildNumber: String
 
-    @Published private var localTable = MobileBoard()
-    @Published private var legacyTable = MobileBoard()
+    @Published var table = MobileBoard()
     @Published var tableInvitation: TableInvitation?
-    var usesLocalTable: Bool { roster.history || mode != .connected }
-    var tablePeer: String? { usesLocalTable ? "local-table" : peer?.id }
-    var table: MobileBoard {
-        get { usesLocalTable ? localTable : legacyTable }
-        set { if usesLocalTable { localTable = newValue } else { legacyTable = newValue } }
-    }
     private let bridge = UnbezelCoreBridge.shared
     private let discovery = BonjourDiscovery()
     private let defaults = UserDefaults.standard
-    private let computerKey = "unbezel.ios.savedComputer"
-    @Published private(set) var computer: SavedComputer? {
-        didSet {
-            if let computer { defaults.set(try? JSONEncoder().encode(computer), forKey: computerKey) }
-            else { defaults.removeObject(forKey: computerKey) }
-        }
-    }
-    @Published var connectionHint = ""
-    private var retryTask: Task<Void, Never>?
-    private var retryCount = 0
-    private var attempt: Int64 = 0
-    private var attemptingAddress = ""
-    private var attemptStarted: Date?
     private var foreground = true
-    private var listening = false
-    private var reconnectAllowed = true
-    private var autoAttempt = false
-    private var lastDiscoveryRefresh = Date.distantPast
-    private let lastTargetKey = "unbezel.ios.last_target"
     private let deviceIdKey = "unbezel.ios.device_id"
     private let skippedUpdateVersionKey = "unbezel.ios.skipped_update_version"
     private static let manifestURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest/download/latest.json")!
@@ -245,13 +172,8 @@ final class UnbezelStore: ObservableObject {
         self.inboxDirURL = docs.appendingPathComponent("UnbezelInbox", isDirectory: true)
         try? FileManager.default.createDirectory(at: inboxDirURL, withIntermediateDirectories: true)
 
-        if let data = defaults.data(forKey: computerKey),
-           let saved = try? JSONDecoder().decode(SavedComputer.self, from: data),
-           saved.pin.count == 64, !saved.id.isEmpty {
-            self.computer = saved
-            if saved.identityChanged { connectionHint = "请核对配对码，取消配对后重新连接。" }
-        }
-        self.targetInput = computer?.address ?? defaults.string(forKey: lastTargetKey) ?? ""
+        defaults.removeObject(forKey: "unbezel.ios.savedComputer")
+        defaults.removeObject(forKey: "unbezel.ios.last_target")
 
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         self.deviceFormFactor = isPad ? "iPad" : "iPhone"
@@ -269,13 +191,8 @@ final class UnbezelStore: ObservableObject {
 
         setupCallbacks()
         bootEngine()
-        scheduleReconnect(after: 0.9)
         loadExistingInboxFiles()
         scheduleInitialUpdateCheck()
-    }
-
-    var isBusyOrConnected: Bool {
-        mode != .idle
     }
 
     private func setupCallbacks() {
@@ -333,14 +250,12 @@ final class UnbezelStore: ObservableObject {
         }
 
         if let info = res["personal"] as? [String: Any] {
-            roster.history = info["history"] as? Bool ?? false
             personalPort = info["port"] as? Int ?? 0
             personalProtocol = info["protocol"] as? Int ?? 0
             reportUpdate()
             advertisePersonal()
         } else {
             personalMessage = res["error"] as? String ?? "设备身份初始化失败"
-            reconnectAllowed = false
         }
         discovery.startBrowsing(localDeviceId: localDeviceId)
     }
@@ -348,7 +263,7 @@ final class UnbezelStore: ObservableObject {
     private func advertisePersonal() {
         guard personalPort > 0 else { return }
         discovery.startAdvertising(deviceId: localDeviceId, deviceName: localDeviceName,
-                                   fingerprint: fingerprint, port: personalPort, version: personalProtocol, tables: true)
+                                   fingerprint: fingerprint, port: personalPort, version: personalProtocol)
     }
 
     @discardableResult
@@ -357,8 +272,6 @@ final class UnbezelStore: ObservableObject {
         request["action"] = action
         if action == "file" { personalMessage = "" }
         if action == "pair" || (action == "respond" && fields["accept"] as? Bool == true) {
-            retryTask?.cancel()
-            if mode != .idle || listening { stopSession() }
             personalMessage = ""
         }
         let result = bridge.personal(request)
@@ -382,25 +295,15 @@ final class UnbezelStore: ObservableObject {
             personalMessage = "无法读取设备名册"
             return
         }
-        if next.history && !roster.history {
-            retryTask?.cancel()
-            peer = nil
-            mode = .idle
-            legacyTable = MobileBoard()
-            parkedItems.removeAll()
-            resetPreview()
-        }
-        if next.history {
-            let live = Set(next.online.compactMap(\.route))
-            if let fileTarget, !live.contains(fileTarget) { self.fileTarget = nil }
-            if let viewTarget, !live.contains(viewTarget) { self.viewTarget = nil }
-            offerRoutes = offerRoutes.filter { live.contains($0.value) }
-            parkedItems.removeAll { offerRoutes[$0.payloadId] == nil }
-            if roster.members != next.members { personalMessage = "" }
-            if next.clipboard != roster.clipboard || next.online.isEmpty != roster.online.isEmpty {
-                clipboardStatus = next.online.isEmpty ? "等待设备上线" :
-                    next.clipboard == nil ? "可同步到在线的个人设备" : "有新的剪贴板内容，可复制到本机"
-            }
+        let live = Set(next.online.compactMap(\.route))
+        if let fileTarget, !live.contains(fileTarget) { self.fileTarget = nil }
+        if let viewTarget, !live.contains(viewTarget) { self.viewTarget = nil }
+        offerRoutes = offerRoutes.filter { live.contains($0.value) }
+        parkedItems.removeAll { offerRoutes[$0.payloadId] == nil }
+        if roster.members != next.members { personalMessage = "" }
+        if next.clipboard != roster.clipboard || next.online.isEmpty != roster.online.isEmpty {
+            clipboardStatus = next.online.isEmpty ? "等待设备上线" :
+                next.clipboard == nil ? "可同步到在线的个人设备" : "有新的剪贴板内容，可复制到本机"
         }
         roster = next
     }
@@ -429,9 +332,9 @@ final class UnbezelStore: ObservableObject {
             case "dismiss":
                 if data["token"] as? String == tableInvitation?.id { tableInvitation = nil }
             case "saved":
-                localTable.apply(data)
+                table.apply(data)
                 loadExistingInboxFiles()
-            default: localTable.apply(data)
+            default: table.apply(data)
             }
         case "roster": updateRoster(obj)
         case "check_update": Task { await checkForUpdates(manual: false) }
@@ -465,181 +368,14 @@ final class UnbezelStore: ObservableObject {
 
     // MARK: - Connection Controls
 
-    func startListen() {
-        guard mode == .idle else { return }
-        retryTask?.cancel()
-        reconnectAllowed = false
-        listening = true
-        let res = bridge.startListen(port: 0, side: "bottom", allowAgent: allowAgent)
-        if let ok = res["ok"] as? Bool, ok {
-            let addr = (res["addr"] as? String) ?? ""
-            let port = (res["port"] as? Int) ?? 0
-            self.listenAddr = addr
-            self.lanIp = bridge.detectLanIp() ?? self.lanIp
-            discovery.startAdvertising(
-                deviceId: localDeviceId,
-                deviceName: localDeviceName,
-                fingerprint: fingerprint,
-                port: port
-            )
-        } else {
-            listening = false
-            reconnectAllowed = true
-            scheduleReconnect()
-            let err = res["error"] as? String ?? "请重试"
-            appendLog(level: "error", message: "启动监听失败: \(err)")
-        }
-    }
-
-    var showsComputer: Bool {
-        guard let computer, !listening else { return false }
-        if let peer { return peer.id == computer.id }
-        return mode == .idle || autoAttempt
-    }
-
-    var recovering: Bool { autoAttempt && mode == .connecting && retryCount > 0 }
-
-    private var shouldRetry: Bool {
-        guard let computer else { return false }
-        return !roster.history && !roster.pairing && foreground && reconnectAllowed && computer.automatic && !computer.paused
-            && !computer.identityChanged && !listening
-    }
-
-    private func scheduleReconnect(after delay: Double? = nil) {
-        retryTask?.cancel()
-        guard shouldRetry, mode == .idle else { return }
-        let seconds = delay ?? [2.0, 5, 10, 20, 30][min(retryCount, 4)]
-        retryTask = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
-            catch { return }
-            guard let self, self.shouldRetry, self.mode == .idle else { return }
-            self.dialSaved()
-        }
-    }
-
     private func discoveryChanged(_ peers: [DiscoveredLanPeer]) {
-        let oldAddress = discoveredPeers.first { $0.id == computer?.id }?.addr
+        let peers = peers.filter { $0.supportsTables && !$0.fingerprint.isEmpty && $0.fingerprint.uppercased() != "UNKNOWN" }
         discoveredPeers = peers
         if personalPort > 0 {
-            personal("nearby", ["peers": peers.filter { !$0.fingerprint.isEmpty }.map {
+            personal("nearby", ["peers": peers.map {
                 ["code": $0.fingerprint, "addr": $0.addr]
             }])
         }
-        guard shouldRetry, let computer, let found = peers.first(where: { $0.id == computer.id }),
-              mode != .connected else { return }
-        guard computer.matches(found) else {
-            if mode == .connecting && autoAttempt { cancelAttempt() }
-            if mode == .idle { identityMismatch() }
-            return
-        }
-        if mode == .connecting && autoAttempt && attemptingAddress != found.addr { cancelAttempt() }
-        if mode == .idle && found.addr != oldAddress && (found.addr != attemptingAddress || retryCount == 0) {
-            scheduleReconnect(after: 0.15)
-        }
-    }
-
-    private func identityMismatch() {
-        retryTask?.cancel()
-        computer?.identityChanged = true
-        connectionHint = "设备身份已变化。请核对配对码，取消配对后重新连接。"
-    }
-
-    private func dialSaved() {
-        guard let computer, mode == .idle, !computer.identityChanged else { return }
-        let found = discoveredPeers.first { $0.id == computer.id }
-        if let found, !computer.matches(found) { identityMismatch(); return }
-        dial(found?.addr ?? computer.address, id: computer.id, pin: computer.pin, automatic: true)
-    }
-
-    func retrySaved() {
-        guard mode == .idle else { return }
-        computer?.paused = false
-        reconnectAllowed = true
-        retryCount = 0
-        // Keep the current Bonjour result while resolving newer announcements.
-        dialSaved()
-        refreshDiscovery()
-    }
-
-    func setAutoConnect(_ enabled: Bool) {
-        computer?.automatic = enabled
-        reconnectAllowed = enabled
-        retryTask?.cancel()
-        if enabled {
-            computer?.paused = false
-            scheduleReconnect(after: 0.2)
-        } else if autoAttempt && mode == .connecting {
-            cancelAttempt()
-        }
-    }
-
-    func forgetComputer() {
-        stopSession()
-        computer = nil
-        targetInput = ""
-        defaults.removeObject(forKey: lastTargetKey)
-        connectionHint = ""
-    }
-
-    func connect(to discovered: DiscoveredLanPeer? = nil) {
-        guard mode == .idle else { return }
-        let addr = (discovered?.addr ?? targetInput).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !addr.isEmpty else { return }
-        let found = discovered ?? discoveredPeers.first { $0.addr == addr }
-        if let saved = computer, found?.id == saved.id || (found == nil && addr == saved.address) {
-            if let found, !saved.matches(found) { identityMismatch(); return }
-            guard !saved.identityChanged else { identityMismatch(); return }
-            computer?.paused = false
-            reconnectAllowed = true
-            dial(addr, id: saved.id, pin: saved.pin, automatic: true)
-        } else {
-            // Never turn the old, address-only preference into a trusted pairing.
-            reconnectAllowed = false
-            dial(addr, id: found?.id ?? "", pin: found?.fingerprint ?? "", automatic: false)
-        }
-    }
-
-    private func dial(_ address: String, id: String, pin: String, automatic: Bool) {
-        retryTask?.cancel()
-        attempt += 1
-        autoAttempt = automatic
-        attemptingAddress = address
-        attemptStarted = Date()
-        connectionHint = ""
-        mode = .connecting
-        targetInput = address
-        advertisePersonal()
-        let result = bridge.connect(targetAddr: address, expectedID: id, fingerprint: pin,
-                                    attempt: attempt, allowAgent: allowAgent)
-        if let error = result["error"] as? String {
-            mode = .idle
-            connectionHint = error
-            scheduleReconnect()
-        }
-    }
-
-    private func cancelAttempt() {
-        attempt += 1
-        retryTask?.cancel()
-        bridge.stop()
-        mode = .idle
-        attemptStarted = nil
-        autoAttempt = false
-    }
-
-    func stopSession() {
-        if showsComputer { computer?.paused = true }
-        reconnectAllowed = false
-        listening = false
-        advertisePersonal()
-        cancelAttempt()
-        connectionHint = ""
-        legacyTable = MobileBoard()
-        peer = nil
-        rttMs = nil
-        listenAddr = ""
-        remoteScreenshot = nil
-        UIApplication.shared.isIdleTimerDisabled = false
     }
 
     func refreshDiscovery() {
@@ -657,7 +393,7 @@ final class UnbezelStore: ObservableObject {
 
     func pasteboardDidChange() {
         let board = UIPasteboard.general
-        guard !writingPasteboard, foreground, UIApplication.shared.applicationState == .active, roster.history, canShare,
+        guard !writingPasteboard, foreground, UIApplication.shared.applicationState == .active, canShare,
               board.changeCount != pasteboardChange else { return }
         pasteboardChange = board.changeCount
         if let text = board.string, !text.isEmpty { bridge.pushClipboard(text) }
@@ -675,32 +411,17 @@ final class UnbezelStore: ObservableObject {
     }
 
     func pullRemoteClipboard() {
-        if roster.history {
-            if let token = roster.clipboard, personal("paste", ["token": token]) { clipboardStatus = "正在复制…" }
-            return
-        }
-        bridge.requestRemotePaste()
-        clipboardStatus = "正在从电脑复制…"
+        if let token = roster.clipboard, personal("paste", ["token": token]) { clipboardStatus = "正在复制…" }
     }
 
     func onAppEnteredBackground() {
         foreground = false
-        retryTask?.cancel()
     }
 
     func onAppBecameActive() {
         pasteboardChange = UIPasteboard.general.changeCount
         foreground = true
         refreshDiscovery()
-        if roster.history { return }
-        if mode == .connecting, let start = attemptStarted, Date().timeIntervalSince(start) > 6 {
-            cancelAttempt()
-        }
-        if mode == .connected { bridge.checkConnection() }
-        else if mode == .idle { scheduleReconnect(after: 0.8) }
-        if mode == .connected, let text = UIPasteboard.general.string, !text.isEmpty, text != lastRemoteClipboard {
-            bridge.pushClipboard(text)
-        }
     }
 
     // MARK: - Spatial Shelf
@@ -722,27 +443,16 @@ final class UnbezelStore: ObservableObject {
                 try FileManager.default.removeItem(at: dest)
             }
             try FileManager.default.copyItem(at: url, to: dest)
-            if roster.history {
-                guard let fileTarget else { personalMessage = "请重新选择接收设备"; return }
-                personal("file", ["target": fileTarget, "path": dest.path])
-                return
-            }
-            let res = bridge.sendFile(path: dest.path)
-            if let ok = res["ok"] as? Bool, ok {
-                appendLog(level: "info", message: "已将「\(url.lastPathComponent)」发送给电脑")
-            } else if let err = res["error"] as? String {
-                appendLog(level: "error", message: "发送文件失败: \(err)")
-            }
+            guard let fileTarget else { personalMessage = "请重新选择接收设备"; return }
+            personal("file", ["target": fileTarget, "path": dest.path])
         } catch {
             appendLog(level: "error", message: "读取所选文件失败: \(error.localizedDescription)")
         }
     }
 
     func takeShelfItem(_ item: ShelfParkedItem) {
-        if roster.history {
-            guard offerRoutes[item.payloadId] != nil else { return }
-            personal("take", ["token": item.payloadId])
-        } else { bridge.takeShelfItem(payloadId: item.payloadId) }
+        guard offerRoutes[item.payloadId] != nil else { return }
+        personal("take", ["token": item.payloadId])
         parkedItems.removeAll { $0.payloadId == item.payloadId }
         appendLog(level: "info", message: "正在接收「\(item.summary)」...")
     }
@@ -750,57 +460,35 @@ final class UnbezelStore: ObservableObject {
     // MARK: - Remote Desktop Preview & Control
 
     func refreshRemoteScreenshot() {
-        guard canPreview else {
+        guard let viewTarget else {
             remoteError = "请先选择在线设备"
             return
         }
         isLoadingScreenshot = true
         remoteError = nil
-        if let viewTarget, roster.history {
-            screenRequest &+= 1
-            if !personal("screen", ["target": viewTarget, "request": screenRequest]) { isLoadingScreenshot = false }
-            return
-        }
-        let res = bridge.requestRemoteScreenshot(maxWidth: 1280)
-        if let ok = res["ok"] as? Bool, !ok {
-            isLoadingScreenshot = false
-            remoteError = (res["error"] as? String) ?? "截图请求失败"
-        }
+        screenRequest &+= 1
+        if !personal("screen", ["target": viewTarget, "request": screenRequest]) { isLoadingScreenshot = false }
     }
 
     func sendRemoteClick(normalizedX: CGFloat, normalizedY: CGFloat, button: UInt8 = 0, count: UInt8 = 1) {
         guard remoteLogicalWidth > 0, remoteLogicalHeight > 0 else { return }
         let x = Float(max(0, min(1, normalizedX)) * remoteLogicalWidth)
         let y = Float(max(0, min(1, normalizedY)) * remoteLogicalHeight)
-        if roster.history {
-            guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
-            personal("click", ["target": viewTarget, "x": x, "y": y, "button": button, "count": count])
-            return
-        }
-        _ = bridge.remoteClick(x: x, y: y, button: button, count: count)
+        guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
+        personal("click", ["target": viewTarget, "x": x, "y": y, "button": button, "count": count])
     }
 
     func sendRemoteScroll(dx: Float, dy: Float) {
-        if roster.history {
-            guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
-            personal("scroll", ["target": viewTarget, "dx": dx, "dy": dy])
-            return
-        }
-        _ = bridge.remoteScroll(dx: dx, dy: dy)
+        guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
+        personal("scroll", ["target": viewTarget, "dx": dx, "dy": dy])
     }
 
     func sendRemoteText() {
         let text = remoteTypeInput
         guard !text.isEmpty else { return }
-        if roster.history {
-            guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
-            personal("text", ["target": viewTarget, "text": text])
-            remoteTypeInput = ""
-            return
-        }
-        _ = bridge.remoteTypeText(text)
+        guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
+        personal("text", ["target": viewTarget, "text": text])
         remoteTypeInput = ""
-        appendLog(level: "info", message: "已向电脑发送文本输入（\(text.count) 字）")
     }
 
     func exportLogsText() -> String {
@@ -966,16 +654,11 @@ final class UnbezelStore: ObservableObject {
         guard let type = obj["type"] as? String else { return }
 
         if type == "personal" { handlePersonal(obj); return }
-        if roster.history && !["log", "clipboard_write", "screenshot_request"].contains(type) { return }
         applyCoreEvent(type, obj)
     }
 
     private func applyCoreEvent(_ type: String, _ obj: [String: Any]) {
         switch type {
-        case "mobile_table":
-            if mode == .connected, let payload = obj["payload"] as? [String: Any] { table.apply(payload) }
-        case "state":
-            handleStateEvent(obj)
         case "log":
             let level = (obj["level"] as? String) ?? "info"
             let message = (obj["message"] as? String) ?? ""
@@ -989,14 +672,6 @@ final class UnbezelStore: ObservableObject {
                 writingPasteboard = false
                 clipboardStatus = "已写入本机剪贴板（\(text.count) 字）"
             }
-        case "shelf_parked":
-            let payloadId = (obj["payload_id"] as? NSNumber)?.uint64Value ?? 0
-            let source = (obj["source"] as? String) ?? "peer"
-            let summary = (obj["summary"] as? String) ?? "共享文件"
-            let totalBytes = (obj["total_bytes"] as? NSNumber)?.uint64Value ?? 0
-            let item = ShelfParkedItem(payloadId: payloadId, source: source, summary: summary, totalBytes: totalBytes)
-            parkedItems.removeAll { $0.payloadId == payloadId }
-            parkedItems.insert(item, at: 0)
         case "file_received":
             let rel = (obj["relative_path"] as? String) ?? "file"
             let saved = (obj["saved_path"] as? String) ?? ""
@@ -1036,63 +711,6 @@ final class UnbezelStore: ObservableObject {
             }
         default:
             break
-        }
-    }
-
-    private func handleStateEvent(_ obj: [String: Any]) {
-        if let generation = (obj["attempt_id"] as? NSNumber)?.int64Value {
-            guard generation == attempt, !listening else { return }
-        } else if !listening { return }
-        let modeStr = (obj["mode"] as? String) ?? "idle"
-        let next = ConnectionMode(rawValue: modeStr) ?? .idle
-        if mode == .connected && next != .connected { legacyTable = MobileBoard() }
-        mode = next
-        if let addr = obj["listen_addr"] as? String, !addr.isEmpty {
-            listenAddr = addr
-        }
-        rttMs = (obj["rtt_ms"] as? NSNumber)?.doubleValue
-
-        if let peerDict = obj["peer"] as? [String: Any] {
-            let disp = peerDict["display"] as? [String: Any]
-            peer = ConnectedPeerInfo(
-                id: (peerDict["id"] as? String) ?? "peer",
-                name: (peerDict["name"] as? String) ?? "Peer",
-                platform: (peerDict["platform"] as? String) ?? "Desktop",
-                pixelWidth: (disp?["pixel_width"] as? Int) ?? 0,
-                pixelHeight: (disp?["pixel_height"] as? Int) ?? 0,
-                physicalWidthMm: (disp?["physical_width_mm"] as? Double) ?? 0,
-                physicalHeightMm: (disp?["physical_height_mm"] as? Double) ?? 0
-            )
-            if !listening, let peer, let pin = obj["peer_pin"] as? String, pin.count == 64 {
-                let automatic = computer?.id == peer.id ? (computer?.automatic ?? true) : true
-                computer = SavedComputer(id: peer.id, name: peer.name, platform: peer.platform,
-                                         pin: pin, address: attemptingAddress, automatic: automatic)
-                defaults.set(attemptingAddress, forKey: lastTargetKey)
-                retryCount = 0
-                reconnectAllowed = true
-                autoAttempt = false
-                connectionHint = ""
-                attemptStarted = nil
-            }
-            UIApplication.shared.isIdleTimerDisabled = true
-        } else {
-            peer = nil
-            if mode == .idle {
-                if listening { listening = false; advertisePersonal() }
-                remoteScreenshot = nil
-                if obj["mismatch"] as? Bool == true {
-                    if autoAttempt { identityMismatch() }
-                    else { connectionHint = "设备身份校验失败，请重新扫描并核对配对码。" }
-                } else if shouldRetry {
-                    if Date().timeIntervalSince(lastDiscoveryRefresh) > 8 {
-                        lastDiscoveryRefresh = Date()
-                        refreshDiscovery()
-                    }
-                    scheduleReconnect()
-                    retryCount = min(4, retryCount + 1)
-                } else if let error = obj["error"] as? String { connectionHint = error }
-                UIApplication.shared.isIdleTimerDisabled = false
-            }
         }
     }
 
@@ -1213,7 +831,6 @@ struct MobileBoard {
     var created: String?
     var circles: [[String]] = []
     var cards: [MobileCard] = []
-    var gateway = false
     var messageCircle: String?
     var message = "" { didSet { messageCircle = nil } }
 
@@ -1230,7 +847,6 @@ struct MobileBoard {
                       let circle = row["circle"] as? String else { return nil }
                 return TableParty(id: id, label: peerTitle(label), circle: circle, mine: row["mine"] as? Bool ?? false)
             }
-            gateway = obj["gateway"] as? Bool ?? false
             circles = (obj["circles"] as? [[String]] ?? []).filter { $0.count == 2 }
             let old = cards
             cards = (obj["cards"] as? [[String: Any]] ?? []).compactMap { row in
@@ -1291,21 +907,21 @@ struct MobileBoard {
 extension UnbezelStore {
     func tableRequest(_ action: String, key: String = "", circle: String = "", text: String = "") {
         let request = ["action": action, "key": key, "circle": circle, "text": text]
-        if usesLocalTable { tableCommand(request) } else { bridge.mobileTable(request) }
+        tableCommand(request)
     }
 
     func tableCommand(_ request: [String: Any]) {
         var body = request
         if body["action"] as? String == "post", body["request_id"] == nil { body["request_id"] = UUID().uuidString }
-        if !personal("table", ["request": body]) { localTable.message = personalMessage }
+        if !personal("table", ["request": body]) { table.message = personalMessage }
     }
 
     func respondToTable(_ invitation: TableInvitation, accept: Bool) {
         tableCommand(["action": "respond", "token": invitation.id, "accept": accept])
     }
 
-    func postFile(_ url: URL, circle: String, peerID: String?, temporary: Bool = false) {
-        guard let peerID, tablePeer == peerID, table.circles.contains(where: { $0.first == circle }) else { return }
+    func postFile(_ url: URL, circle: String, temporary: Bool = false) {
+        guard table.circles.contains(where: { $0.first == circle }) else { return }
         Task {
             do {
                 let request = try await Task.detached(priority: .userInitiated) {
@@ -1334,8 +950,8 @@ extension UnbezelStore {
                     }
                     return body
                 }.value
-                guard tablePeer == peerID, table.circles.contains(where: { $0.first == circle }) else { return }
-                if usesLocalTable { tableCommand(request) } else { bridge.mobileTable(request) }
+                guard table.circles.contains(where: { $0.first == circle }) else { return }
+                tableCommand(request)
             } catch { table.message = "读取文件失败，" + error.localizedDescription }
         }
     }

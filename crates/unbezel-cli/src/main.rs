@@ -1,5 +1,4 @@
 mod ctl;
-mod live;
 mod mcp;
 mod net;
 
@@ -21,7 +20,6 @@ fn main() {
         Some("demo") => run_demo(),
         Some("repl") => run_repl(),
         Some("net") => net::run_net_command(&args[1..]),
-        Some("run") => live::run_live_command(&args[1..]),
         Some("ctl") => ctl::run_ctl_command(&args[1..]),
         Some("mcp") => mcp::run_mcp_server(),
         Some(other) => {
@@ -38,8 +36,7 @@ fn print_root_help() {
          Usage:\n\
          \x20 unbezel-cli <command> [options]\n\n\
          Commands:\n\
-         \x20 run        启动命令行双端跨屏会话（支持 --help 查看参数）\n\
-         \x20 ctl        控制本机正在运行的桌面端或 run 会话（设备列表/状态/截屏/键鼠/命令/文件）\n\
+         \x20 ctl        控制本机正在运行的桌面端（设备列表/状态/截屏/键鼠/命令/文件）\n\
          \x20 mcp        以 stdio 启动标准 MCP Server（供 T3 Code / Claude / Cursor 等 AI 客户端调用）\n\
          \x20 net        局域网连通性诊断与传输测试（doctor / listen / discover / connect）\n\
          \x20 demo       运行离线桌面空间状态机演示\n\
@@ -47,8 +44,7 @@ fn print_root_help() {
          Examples:\n\
          \x20 unbezel-cli net doctor\n\
          \x20 unbezel-cli ctl peers\n\
-         \x20 unbezel-cli ctl exec --target win --cmd \"hostname\"\n\
-         \x20 unbezel-cli run --mode listen --id mac --side right"
+         \x20 unbezel-cli ctl exec --target win --cmd \"hostname\""
     );
 }
 

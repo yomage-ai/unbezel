@@ -58,9 +58,8 @@ fn detect_local_tz_offset_secs() -> Option<i64> {
 use serde::Deserialize;
 use unbezel_platform::WindowsElevatedInputStatus;
 use unbezel_proto::{
-    APP_VERSION, ActivityRecord, CirclePreset, ControlLeaseInfo, DeviceInfo, DeviceMode,
-    DeviceUpdateStatus, PROTOCOL_VERSION, PeerAccessPolicy, PeerRelation, PermissionPolicy,
-    Platform, UpdateStage,
+    APP_VERSION, ActivityRecord, CirclePreset, DeviceInfo, DeviceUpdateStatus, PROTOCOL_VERSION,
+    PermissionPolicy, Platform, UpdateStage,
 };
 use unbezel_runtime::{CallerRecord, HubPeerSnapshot, SshHostEntry};
 
@@ -89,9 +88,6 @@ pub(crate) struct DiscoveredPeerInfo {
     pub(crate) protocol_version: u16,
     pub(crate) app_version: String,
     pub(crate) owner_label: String,
-    pub(crate) space_fp: String,
-    pub(crate) device_mode: DeviceMode,
-    pub(crate) circle_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -107,16 +103,12 @@ pub(crate) struct VersionMismatchNotice {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct PendingInboundInfo {
-    pub(crate) personal_pair: bool,
     pub(crate) pending_id: String,
     pub(crate) device_id: String,
     pub(crate) platform: Option<Platform>,
     pub(crate) fingerprint: String,
     pub(crate) remote_addr: String,
     pub(crate) received_at_ms: u64,
-    pub(crate) owner_label: String,
-    pub(crate) suggested_relation: PeerRelation,
-    pub(crate) suggested_circles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -164,7 +156,6 @@ pub(crate) struct CircleInfo {
     pub(crate) preset: CirclePreset,
     pub(crate) created_at_ms: u64,
     pub(crate) expires_at_ms: Option<u64>,
-    pub(crate) member_spaces: Vec<unbezel_proto::AuthorizedSpace>,
 }
 
 impl CircleInfo {
@@ -175,19 +166,8 @@ impl CircleInfo {
     }
 
     pub(crate) fn can_invite(&self) -> bool {
-        self.party.is_none() || self.manages()
+        self.manages()
     }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub(crate) struct PeerProfileInfo {
-    pub(crate) device_id: String,
-    pub(crate) relation: PeerRelation,
-    pub(crate) owner_label: String,
-    pub(crate) space_fp: String,
-    pub(crate) granted_circles: Vec<String>,
-    pub(crate) policy: PeerAccessPolicy,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -301,11 +281,7 @@ pub(crate) struct AppSnapshot {
     pub(crate) local_device: Option<DeviceInfo>,
     pub(crate) fingerprint: String,
     pub(crate) owner_label: String,
-    pub(crate) space_fp: String,
-    pub(crate) device_mode: DeviceMode,
     pub(crate) circles: Vec<CircleInfo>,
-    pub(crate) peer_profiles: HashMap<String, PeerProfileInfo>,
-    pub(crate) control_lease: ControlLeaseInfo,
     pub(crate) shared_table_items: Vec<SharedTableItemInfo>,
     pub(crate) table_drawer_edge: String,
     pub(crate) table_drawer_mode: crate::config::DrawerMode,
@@ -324,16 +300,12 @@ pub(crate) struct AppSnapshot {
     pub(crate) listening: bool,
     pub(crate) listen_addr: Option<String>,
     pub(crate) listen_error: Option<String>,
-    pub(crate) connecting_count: usize,
     pub(crate) personal_devices: Vec<unbezel_runtime::personal::PersonalDevice>,
     pub(crate) personal_joined: bool,
     pub(crate) personal_blocked: bool,
     pub(crate) pending_removals: usize,
     pub(crate) connected_peers: Vec<HubPeerSnapshot>,
-    pub(crate) connected_rtt_ms: Option<f64>,
     pub(crate) peer_fingerprints: HashMap<String, String>,
-    pub(crate) trusted_fingerprints: HashMap<String, String>,
-    pub(crate) revoked_fingerprints: Vec<String>,
     pub(crate) require_trusted_pairing: bool,
     pub(crate) temp_pairing_remaining_secs: u64,
     pub(crate) permission_policy: PermissionPolicy,
@@ -403,11 +375,7 @@ impl Default for AppSnapshot {
             local_device: None,
             fingerprint: String::new(),
             owner_label: "我".to_owned(),
-            space_fp: String::new(),
-            device_mode: DeviceMode::Personal,
             circles: Vec::new(),
-            peer_profiles: HashMap::new(),
-            control_lease: ControlLeaseInfo::default(),
             shared_table_items: Vec::new(),
             table_drawer_edge: "top".to_owned(),
             table_drawer_mode: crate::config::DrawerMode::default(),
@@ -430,16 +398,12 @@ impl Default for AppSnapshot {
             listening: false,
             listen_addr: None,
             listen_error: None,
-            connecting_count: 0,
             personal_devices: Vec::new(),
             personal_joined: false,
             personal_blocked: false,
             pending_removals: 0,
             connected_peers: Vec::new(),
-            connected_rtt_ms: None,
             peer_fingerprints: HashMap::new(),
-            trusted_fingerprints: HashMap::new(),
-            revoked_fingerprints: Vec::new(),
             require_trusted_pairing: false,
             temp_pairing_remaining_secs: 0,
             permission_policy: PermissionPolicy::default(),
@@ -477,19 +441,25 @@ pub(crate) struct FileRecipient {
 }
 
 impl AppSnapshot {
-    pub(crate) fn can_invite_to_table(&self, table: &CircleInfo, peer: &DiscoveredPeerInfo) -> bool {
+    pub(crate) fn can_invite_to_table(
+        &self,
+        table: &CircleInfo,
+        peer: &DiscoveredPeerInfo,
+    ) -> bool {
         let code = &peer.fingerprint;
         table.manages()
             && peer.supports_tables
             && !code.is_empty()
             && !code.eq_ignore_ascii_case("unknown")
-            && !table.table_codes.iter().any(|fp| fp.eq_ignore_ascii_case(code))
+            && !table
+                .table_codes
+                .iter()
+                .any(|fp| fp.eq_ignore_ascii_case(code))
             && !self.personal_devices.iter().any(|member| {
                 unbezel_transport::PeerFingerprint::from_hex(&member.fingerprint)
                     .is_some_and(|fp| fp.short_code().eq_ignore_ascii_case(code))
             })
     }
-
 
     pub(crate) fn automatic_drawer_edge(&self) -> Option<unbezel_proto::Edge> {
         if self.local_device.is_none()
@@ -535,8 +505,7 @@ impl AppSnapshot {
         })
     }
 
-    /// Only input-capable peers belong to the physical desk. File targets and the
-    /// security panel still use the complete list of authenticated connections.
+    /// Only online personal devices with input support belong to the desk.
     pub(crate) fn screen_peers(&self) -> impl Iterator<Item = &HubPeerSnapshot> {
         self.connected_peers
             .iter()
@@ -553,24 +522,19 @@ impl AppSnapshot {
         layout_position_overlaps(local, &visible, moving_id, pos)
     }
 
-    pub(crate) fn profile_for_peer(&self, peer: &HubPeerSnapshot) -> Option<&PeerProfileInfo> {
-        let fp = self
-            .peer_fingerprints
-            .get(peer.device.id.as_str())
-            .map_or(peer.fingerprint.as_str(), String::as_str);
-        self.peer_profiles.get(&fp.to_ascii_uppercase())
-    }
-
     pub(crate) fn screen_generation(&self, id: &str) -> Option<u64> {
-        self.screen_peers().find(|p| p.device.id.as_str() == id).map(|p| p.generation)
+        self.screen_peers()
+            .find(|p| p.device.id.as_str() == id)
+            .map(|p| p.generation)
     }
 
     pub(crate) fn is_screen_peer(&self, peer: &HubPeerSnapshot) -> bool {
         peer.connected
             && peer.device.role.accepts_edge_crossing()
-            && self.profile_for_peer(peer).is_none_or(|profile| {
-                profile.relation != PeerRelation::CircleMember && profile.policy.input_control
-            })
+            && self
+                .personal_devices
+                .iter()
+                .any(|d| !d.paused && d.fingerprint.eq_ignore_ascii_case(&peer.fingerprint))
     }
 
     pub(crate) fn personal_fingerprint(&self, id: &str) -> Option<&str> {
@@ -582,40 +546,6 @@ impl AppSnapshot {
             .iter()
             .find(|d| !d.paused && d.fingerprint.eq_ignore_ascii_case(&peer.fingerprint))
             .map(|d| d.fingerprint.as_str())
-    }
-
-    pub(crate) fn peer_relation(&self, device_id: &str) -> PeerRelation {
-        if self.personal_fingerprint(device_id).is_some() {
-            return PeerRelation::Personal;
-        }
-        let fp = self
-            .peer_fingerprints
-            .get(device_id)
-            .map(String::as_str)
-            .or_else(|| {
-                self.connected_peers
-                    .iter()
-                    .find(|p| p.device.id.as_str() == device_id)
-                    .map(|p| p.fingerprint.as_str())
-            })
-            .map(|raw| raw.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty());
-        let Some(fp) = fp else {
-            return PeerRelation::CircleMember;
-        };
-        if let Some(profile) = self.peer_profiles.get(&fp) {
-            return profile.relation;
-        }
-        if self
-            .trusted_fingerprints
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case(&fp))
-            || self.peer_profiles.is_empty()
-        {
-            PeerRelation::Personal
-        } else {
-            PeerRelation::CircleMember
-        }
     }
 
     pub(crate) fn any_update_installing(&self) -> bool {
@@ -756,42 +686,33 @@ pub(crate) fn platform_enum_label(platform: Option<Platform>) -> &'static str {
     }
 }
 
-pub(crate) const fn relation_label(rel: PeerRelation) -> &'static str {
-    match rel {
-        PeerRelation::Personal => "我的设备",
-        PeerRelation::SharedDevice => "允许跨屏",
-        PeerRelation::CircleMember => "不共享键鼠",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn screen_layout_excludes_pocket_table_only_disconnected_and_input_disabled_peers() {
+    fn screen_layout_excludes_pocket_unpaired_disconnected_and_paused_peers() {
         use unbezel_proto::{
             DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
         };
         let mut snap = AppSnapshot::default();
-        for (id, role, relation) in [
-            ("desktop", DeviceRole::Control, PeerRelation::Personal),
-            ("android", DeviceRole::Control, PeerRelation::SharedDevice),
-            ("phone", DeviceRole::Pocket, PeerRelation::Personal),
-            ("table", DeviceRole::Control, PeerRelation::CircleMember),
-            ("restricted", DeviceRole::Control, PeerRelation::Personal),
-            ("offline", DeviceRole::Control, PeerRelation::Personal),
+        for (id, role) in [
+            ("desktop", DeviceRole::Control),
+            ("android", DeviceRole::Control),
+            ("phone", DeviceRole::Pocket),
+            ("table", DeviceRole::Control),
+            ("restricted", DeviceRole::Control),
+            ("offline", DeviceRole::Control),
         ] {
-            let mut policy = PeerAccessPolicy::for_relation(relation);
-            policy.input_control = id != "restricted";
-            snap.peer_profiles.insert(
-                id.to_ascii_uppercase(),
-                PeerProfileInfo {
-                    relation,
-                    policy,
-                    ..Default::default()
-                },
-            );
+            if id != "table" {
+                snap.personal_devices
+                    .push(unbezel_runtime::personal::PersonalDevice {
+                        name: id.into(),
+                        fingerprint: id.into(),
+                        platform: Platform::Android,
+                        paused: id == "restricted",
+                    });
+            }
             snap.connected_peers.push(HubPeerSnapshot {
                 generation: 0,
                 layout_conflict: false,
@@ -839,22 +760,55 @@ mod tests {
             ..AppSnapshot::default()
         };
         let specs = [
-            ("superbia", "78CE-BA6D-5136", Platform::Windows, DeviceRole::Control, PeerRelation::Personal, 810.0, 350.0, -810.0, -127.0),
-            ("win", "4F7A-78F5-747D", Platform::Windows, DeviceRole::Pocket, PeerRelation::CircleMember, 797.0, 334.0, 344.24, -111.48),
-            ("mac", "1189-F2B1-9EE7", Platform::MacOs, DeviceRole::Pocket, PeerRelation::CircleMember, 301.21, 195.63, 43.0, -196.0),
-            ("android", "69BE-7719-F14B", Platform::Android, DeviceRole::Control, PeerRelation::Personal, 72.7, 158.0, 100.0, 222.52),
+            (
+                "superbia",
+                "78CE-BA6D-5136",
+                Platform::Windows,
+                DeviceRole::Control,
+                810.0,
+                350.0,
+                -810.0,
+                -127.0,
+            ),
+            (
+                "win",
+                "4F7A-78F5-747D",
+                Platform::Windows,
+                DeviceRole::Pocket,
+                797.0,
+                334.0,
+                344.24,
+                -111.48,
+            ),
+            (
+                "mac",
+                "1189-F2B1-9EE7",
+                Platform::MacOs,
+                DeviceRole::Pocket,
+                301.21,
+                195.63,
+                43.0,
+                -196.0,
+            ),
+            (
+                "android",
+                "69BE-7719-F14B",
+                Platform::Android,
+                DeviceRole::Control,
+                72.7,
+                158.0,
+                100.0,
+                222.52,
+            ),
         ];
-        for (id, fp, platform, role, relation, w, h, ox, oy) in specs {
-            let policy = PeerAccessPolicy::for_relation(relation);
-            snap.peer_fingerprints.insert(id.to_owned(), fp.to_owned());
-            snap.peer_profiles.insert(
-                fp.to_owned(),
-                PeerProfileInfo {
-                    relation,
-                    policy,
-                    ..Default::default()
-                },
-            );
+        for (id, fp, platform, role, w, h, ox, oy) in specs {
+            snap.personal_devices
+                .push(unbezel_runtime::personal::PersonalDevice {
+                    name: id.into(),
+                    fingerprint: fp.into(),
+                    platform,
+                    paused: false,
+                });
             snap.connected_peers.push(HubPeerSnapshot {
                 generation: 0,
                 layout_conflict: false,
@@ -890,59 +844,14 @@ mod tests {
     }
 
     #[test]
-    fn peer_relation_ignores_circle_members_even_when_peer_fingerprints_missing() {
-        use unbezel_proto::{
-            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
-        };
-        let mut snap = AppSnapshot {
-            local_update: DeviceUpdateStatus {
-                device: DeviceId::new("小丁"),
-                current_version: "0.2.5".into(),
-                available_version: Some("0.2.7".into()),
-                self_update_supported: true,
-                ..Default::default()
-            },
-            ..AppSnapshot::default()
-        };
-
-        for (id, fp, relation, include_in_fp_map) in [
-            ("superbia", "78CE-BA6D-5136", PeerRelation::Personal, true),
-            ("mac", "1189-F2B1-9EE7", PeerRelation::CircleMember, false),
-            ("win", "4F7A-78F5-747D", PeerRelation::CircleMember, false),
-        ] {
-            if include_in_fp_map {
-                snap.peer_fingerprints.insert(id.to_owned(), fp.to_owned());
-            }
-            snap.peer_profiles.insert(
-                fp.to_owned(),
-                PeerProfileInfo {
-                    relation,
-                    policy: PeerAccessPolicy::for_relation(relation),
-                    ..Default::default()
-                },
-            );
-            snap.connected_peers.push(HubPeerSnapshot {
-                generation: 0,
-                layout_conflict: false,
-                device: DeviceInfo::new(
-                    DeviceId::new(id),
-                    id,
-                    Platform::Windows,
-                    DeviceRole::Control,
-                    DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
-                    DeviceCapabilities::desktop_full(),
-                ),
-                fingerprint: fp.to_owned(),
-                origin_x_mm: 0.0,
-                origin_y_mm: 0.0,
-                rtt_ms: 3.0,
-                remote_addr: String::new(),
-                connected: true,
-            });
-        }
-        assert_eq!(snap.peer_relation("superbia"), PeerRelation::Personal);
-        assert_eq!(snap.peer_relation("mac"), PeerRelation::CircleMember);
-        assert_eq!(snap.peer_relation("win"), PeerRelation::CircleMember);
+    fn legacy_snapshot_cannot_authorize_a_screen_or_restore_grants() {
+        let snap: AppSnapshot = serde_json::from_value(serde_json::json!({
+            "trusted_fingerprints":{"old":"win"},
+            "peer_profiles":{"old":{"relation":"personal"}}
+        }))
+        .unwrap();
+        assert!(snap.personal_devices.is_empty());
+        assert!(snap.personal_fingerprint("win").is_none());
     }
 
     #[test]

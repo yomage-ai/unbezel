@@ -1,5 +1,5 @@
 //! Personal membership survives disconnection. A member's name, LAN address
-//! and legacy pairing code are never an authentication decision.
+//! and pairing code are never an authentication decision.
 pub(crate) mod layout;
 mod link;
 mod roster;
@@ -35,7 +35,6 @@ struct State {
     report_revision: u64,
     layout: layout::Layout,
     layout_revision: u64,
-    migrated_codes: Ids,
     paused: BTreeMap<String, String>,
     receipts: Receipts,
     failed: bool,
@@ -53,8 +52,6 @@ struct Stored {
     #[serde(default)]
     layout_clock: u64,
     records: Records,
-    #[serde(default)]
-    migrated_codes: Ids,
     paused: BTreeMap<String, String>,
     receipts: Receipts,
 }
@@ -131,12 +128,6 @@ impl State {
     fn reconcile(&mut self, owner: &str, identity: &NodeIdentity) -> Result<()> {
         self.reconcile_reports(owner);
         self.layout.reconcile(&self.roster, owner, identity)?;
-        self.migrated_codes.extend(
-            self.roster
-                .identities
-                .iter()
-                .filter_map(|fp| PeerFingerprint::from_hex(fp).map(|id| id.short_code())),
-        );
         let members = &self.roster.members;
         self.paused
             .retain(|fp, id| members.get(fp).is_some_and(|m| m.admission == *id));
@@ -174,7 +165,6 @@ impl State {
             positions: self.layout.positions.values().cloned().collect(),
             layout_clock: self.layout.clock,
             records: self.roster.records.clone(),
-            migrated_codes: self.migrated_codes.clone(),
             paused: self.paused.clone(),
             receipts: self.receipts.clone(),
         })?;
@@ -213,7 +203,6 @@ impl PersonalSpace {
             state.apply_reports(stored.reports)?;
             state.layout.clock = stored.layout_clock;
             state.apply_positions(stored.positions)?;
-            state.migrated_codes = stored.migrated_codes;
             state.paused = stored.paused;
             state.apply_receipts(stored.receipts)?;
             state.reconcile(&owner, &identity)?;
@@ -252,12 +241,13 @@ impl PersonalSpace {
         s.active(&self.owner) && s.allows(fp)
     }
 
-    /// Only used to disable legacy connections, never to authorise a peer.
+    /// Exclude personal identities from table invitations. A short code
+    /// cannot authorize a session.
     pub fn has_code(&self, code: &str) -> bool {
-        self.state
-            .borrow()
-            .migrated_codes
-            .contains(&code.to_ascii_uppercase())
+        self.state.borrow().roster.identities.iter().any(|fp| {
+            PeerFingerprint::from_hex(fp)
+                .is_some_and(|id| id.short_code().eq_ignore_ascii_case(code))
+        })
     }
 
     pub fn has_seen(&self, fp: &str) -> bool {
@@ -357,8 +347,6 @@ impl PersonalSpace {
         }
         let mut next = (*current).clone();
         change(&mut next)?;
-        next.migrated_codes
-            .extend(current.migrated_codes.iter().cloned());
         next.reconcile(&self.owner, &self.identity)?;
         let roster_changed = next.roster.records.len() != current.roster.records.len()
             || next.paused != current.paused

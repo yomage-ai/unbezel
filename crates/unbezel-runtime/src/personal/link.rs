@@ -2,16 +2,16 @@
 //! consumed here. The caller may add a session to the Hub only after `admit()`.
 use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 use unbezel_proto::DeviceInfo;
 use unbezel_transport::{PeerSession, PersonalLink};
 
 use super::{
     MAX_BYTES, PersonalSpace, Receipts, Result, State,
-    layout::{Position, ScreenId},
+    layout::Position,
     roster::{Device, Ids, Record, Records, Roster, encode},
-    updates::{Report, Reports},
+    updates::Report,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -30,7 +30,7 @@ struct Saved {
     receipts: Receipts,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Delta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reports: Vec<Report>,
@@ -40,10 +40,12 @@ struct Delta {
     receipts: Receipts,
 }
 
-#[derive(Default)]
+// Peers can share the same immutable state instead of cloning all receipts,
+// screen positions and update reports on every change.
 struct Published {
-    positions: Option<BTreeMap<ScreenId, Position>>,
-    reports: Option<Reports>,
+    roster: Arc<State>,
+    positions: Option<Arc<State>>,
+    reports: Option<Arc<State>>,
 }
 
 async fn send(tx: &mut SendStream, value: &impl Serialize) -> Result<()> {
@@ -130,12 +132,12 @@ impl PersonalSpace {
             PersonalLink::Resume => {}
         }
 
-        let (sent, layouts, reports) = self.synchronize(&fp, &mut tx, &mut rx).await?;
+        let (sent, layouts, reports, roster) = self.synchronize(&fp, &mut tx, &mut rx).await?;
         // The initial membership exchange may carry a revocation. Never send
         // layout until *both* sides have confirmed current membership.
         let positions = if layouts {
-            let snapshot = self.state.borrow().layout.positions.clone();
-            let ours: Vec<_> = snapshot.values().collect();
+            let snapshot = self.state.borrow().clone();
+            let ours: Vec<_> = snapshot.layout.positions.values().collect();
             let ((), positions) = tokio::try_join!(send(&mut tx, &ours), read(&mut rx))?;
             self.ingest(Delta {
                 reports: Vec::new(),
@@ -151,8 +153,9 @@ impl PersonalSpace {
             None
         };
         let published = Published {
+            roster,
             positions,
-            reports: reports.then(Reports::new),
+            reports: reports.then(Arc::default),
         };
         let admitted = self.state.borrow().clone();
         let space = self.clone();
@@ -239,7 +242,7 @@ impl PersonalSpace {
         fp: &str,
         tx: &mut SendStream,
         rx: &mut RecvStream,
-    ) -> Result<(Ids, bool, bool)> {
+    ) -> Result<(Ids, bool, bool, Arc<State>)> {
         // A newcomer can introduce itself to a device that has not yet
         // received its admission. Unknown peers never receive our roster.
         let before = self.state.borrow().clone();
@@ -251,7 +254,7 @@ impl PersonalSpace {
         }
         let mut sent = remote.unwrap_or_default();
         let incoming = if known {
-            let delta = before.delta(&mut sent);
+            let delta = before.delta(&mut sent, &Receipts::new());
             tokio::try_join!(send(tx, &delta), read::<Delta>(rx))?.1
         } else {
             read::<Delta>(rx).await?
@@ -265,7 +268,7 @@ impl PersonalSpace {
         let accepted = self.allows(fp);
         if !known {
             let reply = if accepted {
-                current.delta(&mut sent)
+                current.delta(&mut sent, &Receipts::new())
             } else {
                 Delta {
                     reports: Vec::new(),
@@ -311,10 +314,19 @@ impl PersonalSpace {
             let _ = timeout(Duration::from_secs(1), tx.stopped()).await;
             return Err("成员资格已失效或需要重新确认".into());
         }
-        Ok((sent, reply.layouts, reply.reports))
+        sent.extend(received);
+        Ok((
+            sent,
+            reply.layouts,
+            reply.reports,
+            if known { before } else { current },
+        ))
     }
 
     async fn ingest(&self, delta: Delta) -> Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
         let space = self.clone();
         tokio::task::spawn_blocking(move || {
             space.commit(|s| {
@@ -358,33 +370,12 @@ impl PersonalSpace {
                 {
                     return Err::<(), String>("设备已暂停或移除".into());
                 }
-                let mut delta = state.delta(&mut sent);
-                if state.active(&self.owner)
-                    && let Some(published) = &mut published.positions
-                {
-                    delta.positions = state
-                        .layout
-                        .positions
-                        .iter()
-                        .filter(|(id, p)| published.get(*id) != Some(*p))
-                        .map(|(_, p)| p.clone())
-                        .collect();
-                    published.clone_from(&state.layout.positions);
+                let delta = published.changes(&state, &mut sent, state.active(&self.owner));
+                if !delta.is_empty() {
+                    timeout(Duration::from_secs(10), send(&mut tx, &delta))
+                        .await
+                        .map_err(|_| "发送名册超时")??;
                 }
-                if state.active(&self.owner)
-                    && let Some(sent_reports) = &mut published.reports
-                {
-                    delta.reports = state
-                        .reports
-                        .iter()
-                        .filter(|(fp, r)| sent_reports.get(*fp) != Some(*r))
-                        .map(|(_, r)| r.clone())
-                        .collect();
-                    sent_reports.clone_from(&state.reports);
-                }
-                timeout(Duration::from_secs(10), send(&mut tx, &delta))
-                    .await
-                    .map_err(|_| "发送名册超时")??;
                 if !state.active(&self.owner) {
                     // An exit statement is the last thing this connection may send.
                     let _ = tx.finish();
@@ -412,25 +403,138 @@ impl PersonalSpace {
                 self.ingest(delta).await?;
             }
         };
-        // Never cancel a partial read just because another local edit arrived.
-        tokio::select! { r = writer => r, r = reader => r }
+        // A receipt can arrive immediately after we leave. The reader must
+        // reject it, but must not cancel the writer's final withdrawal.
+        tokio::pin!(writer);
+        tokio::select! {
+            result = &mut writer => result,
+            result = reader => {
+                if self.state.borrow().active(&self.owner) {
+                    result
+                } else {
+                    writer.await
+                }
+            }
+        }
+    }
+}
+
+impl Delta {
+    fn is_empty(&self) -> bool {
+        self.records.is_empty()
+            && self.receipts.is_empty()
+            && self.positions.is_empty()
+            && self.reports.is_empty()
+    }
+}
+
+impl Published {
+    fn changes(&mut self, state: &Arc<State>, sent: &mut Ids, active: bool) -> Delta {
+        let mut delta = if self.roster.revision == state.revision {
+            Delta::default()
+        } else {
+            state.delta(sent, &self.roster.receipts)
+        };
+        self.roster = state.clone();
+        if !active {
+            return delta;
+        }
+        if let Some(previous) = &mut self.positions {
+            if previous.layout_revision != state.layout_revision {
+                delta.positions = state
+                    .layout
+                    .positions
+                    .iter()
+                    .filter(|(id, p)| previous.layout.positions.get(*id) != Some(*p))
+                    .map(|(_, p)| p.clone())
+                    .collect();
+            }
+            *previous = state.clone();
+        }
+        if let Some(previous) = &mut self.reports {
+            // Persisted reports also need an initial send after restart,
+            // when the in-memory revision is still zero.
+            if previous.report_revision != state.report_revision
+                || previous.reports.len() != state.reports.len()
+            {
+                delta.reports = state
+                    .reports
+                    .iter()
+                    .filter(|(fp, r)| previous.reports.get(*fp) != Some(*r))
+                    .map(|(_, r)| r.clone())
+                    .collect();
+            }
+            *previous = state.clone();
+        }
+        delta
     }
 }
 
 impl State {
-    fn delta(&self, sent: &mut Ids) -> Delta {
+    fn delta(&self, sent: &mut Ids, published: &Receipts) -> Delta {
         let records = self
             .roster
             .records
             .iter()
-            .filter(|(id, _)| sent.insert((*id).clone()))
+            .filter(|(id, _)| !sent.contains(*id) && sent.insert((*id).clone()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        // A layout drag or report change must not resend the entire
+        // withdrawal history to every live peer.
+        let mut receipts = Receipts::new();
+        if self.receipts != *published {
+            for (id, acks) in &self.receipts {
+                for (fp, ack) in acks {
+                    if published.get(id).and_then(|sent| sent.get(fp)) != Some(ack) {
+                        receipts
+                            .entry(id.clone())
+                            .or_default()
+                            .insert(fp.clone(), ack.clone());
+                    }
+                }
+            }
+        }
         Delta {
             reports: Vec::new(),
             positions: Vec::new(),
             records,
-            receipts: self.receipts.clone(),
+            receipts,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::personal::Receipt;
+
+    #[test]
+    fn unrelated_changes_do_not_replay_withdrawal_receipts() {
+        let mut state = Arc::new(State::default());
+        let ack = Receipt {
+            admission: "member".into(),
+            signature: "saved".into(),
+        };
+        Arc::make_mut(&mut state)
+            .receipts
+            .insert("withdrawal".into(), [("a".into(), ack.clone())].into());
+        let mut published = Published {
+            roster: state.clone(),
+            positions: Some(state.clone()),
+            reports: Some(state.clone()),
+        };
+        let mut sent = Ids::new();
+        Arc::make_mut(&mut state).layout_revision += 1;
+        assert!(published.changes(&state, &mut sent, true).is_empty());
+        let next = Arc::make_mut(&mut state);
+        next.revision += 1;
+        next.receipts
+            .get_mut("withdrawal")
+            .unwrap()
+            .insert("b".into(), ack);
+        let delta = published.changes(&state, &mut sent, true);
+        let receipts = &delta.receipts["withdrawal"];
+        assert!(receipts.contains_key("b") && !receipts.contains_key("a"));
+        assert!(published.changes(&state, &mut sent, true).is_empty());
     }
 }

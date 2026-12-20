@@ -28,7 +28,7 @@ pub mod telemetry;
 pub use agent_exec::execute_agent_action;
 pub use audit::{AuditAndCallerState, CallerRecord};
 pub use hub::{
-    DeskHubClient, DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig, HubNotification,
+    DeskHubClient, DeskHubHandle, DeskHubRuntime, DrawerPlacement, HubCommand, HubConfig, HubNotification,
     HubPeerSnapshot,
 };
 pub use ipc::{

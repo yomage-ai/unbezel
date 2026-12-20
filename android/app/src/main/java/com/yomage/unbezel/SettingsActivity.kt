@@ -85,7 +85,7 @@ class SettingsActivity : AppCompatActivity() {
         swControlRole.setOnCheckedChangeListener { _, checked ->
             if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(KEY_CONTROL_ROLE, checked).apply()
-            if (UnbezelState.mode == "idle") {
+            if (!PersonalDevices.pairing && PersonalDevices.pending == null) {
                 val reconnecting = PersonalDevices.online.isNotEmpty()
                 sendServiceAction(null)
                 showFeedback(when {

@@ -24,8 +24,7 @@ use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
 use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
 use unbezel_proto::{
-    CirclePreset, DeviceMode, DeviceUpdateStatus, Edge, PeerRelation, PermissionPolicy, Platform,
-    UpdateStage,
+    CirclePreset, DeviceUpdateStatus, Edge, PermissionPolicy, Platform, UpdateStage,
 };
 
 use crate::backend::{
@@ -40,7 +39,7 @@ use crate::stage::StageDragState;
 use crate::state::{
     AppSnapshot, CommandResultInfo, DiscoveredPeerInfo, LogEntryInfo, NetDoctorReport,
     PermissionsSnapshot, ToastPayload, command_outcome_label, format_bytes, format_time_hms,
-    mime_types_label, parked_status_label, platform_enum_label, platform_label, relation_label,
+    mime_types_label, parked_status_label, platform_enum_label, platform_label,
 };
 use crate::table_drawer::{
     CoffeeTableBoardState, TableDrawerState, drawer_edge_to_str, drawer_window,
@@ -73,7 +72,6 @@ cpui::actions! {
         Table = "toast-nav-table",
         Share = "toast-nav-share",
         Agent = "toast-nav-agent",
-        Security = "toast-nav-security",
         Settings = "toast-nav-settings",
         Permissions = "toast-nav-permissions",
     }
@@ -85,7 +83,6 @@ enum NavTab {
     Table,
     Share,
     Terminal,
-    Security,
     Settings,
 }
 
@@ -113,12 +110,33 @@ enum LogFilter {
 
 #[derive(Debug, Clone)]
 struct PendingPairModal {
-    personal: bool,
     peer_id: String,
     platform: String,
     addr: String,
     fingerprint: String,
-    remember: bool,
+}
+
+impl PendingPairModal {
+    fn new(peer: &DiscoveredPeerInfo) -> Self {
+        Self {
+            peer_id: peer.id.clone(),
+            platform: platform_label(&peer.platform).to_owned(),
+            addr: peer.addr.clone(),
+            fingerprint: peer.fingerprint.clone(),
+        }
+    }
+
+    fn still_nearby(&self, snap: &AppSnapshot) -> bool {
+        !snap.personal_blocked
+            && snap.discovered_peers.iter().any(|peer| {
+                peer.supports_tables
+                    && peer.id == self.peer_id
+                    && peer.addr == self.addr
+                    && peer.fingerprint.eq_ignore_ascii_case(&self.fingerprint)
+                    && (snap.protocol_version == 0
+                        || peer.protocol_version == snap.protocol_version)
+            })
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -149,7 +167,6 @@ struct UnbezelApp {
     settings_tab: SettingsTab,
     show_table_members: bool,
     selected_peer_id: Option<String>,
-    reveal_security_peer: Option<String>,
     stage_drag: StageDragState,
     visibility_choice: String,
 
@@ -157,7 +174,6 @@ struct UnbezelApp {
     viewer: RemoteViewerState,
 
     // Form inputs & transient UI states
-    manual_target_input: String,
     device_id_input: String,
     device_id_synced: String,
     owner_label_input: String,
@@ -243,11 +259,9 @@ impl UnbezelApp {
             settings_tab: SettingsTab::General,
             show_table_members: false,
             selected_peer_id: None,
-            reveal_security_peer: None,
             stage_drag: StageDragState::default(),
             visibility_choice: "discoverable".to_owned(),
             viewer: RemoteViewerState::default(),
-            manual_target_input: String::new(),
             device_id_input: String::new(),
             device_id_synced: String::new(),
             owner_label_input: String::new(),
@@ -323,18 +337,13 @@ impl UnbezelApp {
                         }
                     }
                 }
-                UiPushEvent::TableDrawer { active, edge } => {
+                UiPushEvent::TableDrawer { active, edge, placement } => {
                     if self.snap.automatic_drawer_edge() != Some(edge) {
                         continue;
                     }
-                    if self.drawer.on_drag_signal(active, edge) {
+                    if self.drawer.on_drag_signal(active, edge, placement) {
                         self.open_drawer_requested = true;
                         self.close_drawer_requested = false;
-                    }
-                }
-                UiPushEvent::TableDrawerAtPointer { edge, point } => {
-                    if self.snap.automatic_drawer_edge() == Some(edge) {
-                        self.drawer.summon_at_pointer(point);
                     }
                 }
                 UiPushEvent::TableDrawerToggle { edge } => {
@@ -741,8 +750,6 @@ impl UnbezelApp {
             self.active_tab = NavTab::Share;
         } else if ui.action(ToastNav::Agent) {
             self.active_tab = NavTab::Terminal;
-        } else if ui.action(ToastNav::Security) {
-            self.active_tab = NavTab::Security;
         } else if ui.action(ToastNav::Settings) {
             self.active_tab = NavTab::Settings;
             self.settings_tab = SettingsTab::General;
@@ -764,7 +771,6 @@ impl UnbezelApp {
                     "table" | "share_table" => ("去共享茶几", ToastNav::Table),
                     "share" => ("去查看", ToastNav::Share),
                     "agent" => ("查看终端", ToastNav::Agent),
-                    "security" => ("查看设备权限", ToastNav::Security),
                     "perms" => ("查看权限", ToastNav::Permissions),
                     "settings" => ("去设置", ToastNav::Settings),
                     _ => ("去查看", ToastNav::Desk),
@@ -833,7 +839,6 @@ impl UnbezelApp {
                                             NavTab::Table => self.render_shared_table_card(ui),
                                             NavTab::Share => self.render_tab_share(ui),
                                             NavTab::Terminal => self.render_agent_shell_card(ui),
-                                            NavTab::Security => self.render_tab_security(ui),
                                             NavTab::Settings => self.render_tab_settings(ui),
                                         },
                                     );
@@ -962,7 +967,7 @@ impl UnbezelApp {
                     ui.separator();
                 }
                 let mut current = match self.active_tab {
-                    NavTab::Terminal | NavTab::Security => NavTab::Desk,
+                    NavTab::Terminal => NavTab::Desk,
                     tab => tab,
                 };
                 let selected = current == tab;
@@ -1012,7 +1017,6 @@ impl UnbezelApp {
             NavTab::Table => "共享茶几",
             NavTab::Share => "传输记录",
             NavTab::Terminal => "终端",
-            NavTab::Security => "设备权限",
             NavTab::Settings => "设置",
         };
         ui.row()
@@ -1033,7 +1037,7 @@ impl UnbezelApp {
                     });
                     return;
                 }
-                if matches!(self.active_tab, NavTab::Security | NavTab::Terminal)
+                if matches!(self.active_tab, NavTab::Terminal)
                     && ui.button("返回设备").ghost().small().clicked()
                 {
                     self.active_tab = NavTab::Desk;
@@ -1054,10 +1058,6 @@ impl UnbezelApp {
                                 .clicked()
                         {
                             self.send(UiCommand::EmergencyEscape);
-                        }
-                        if ui.button("设备权限").ghost().small().clicked() {
-                            self.active_tab = NavTab::Security;
-                            self.reveal_security_peer = None;
                         }
                         if ui
                             .button("添加设备")
@@ -1089,12 +1089,6 @@ impl UnbezelApp {
                             .clicked()
                         {
                             self.open_pinned_table_drawer();
-                        }
-                    }
-                    NavTab::Security => {
-                        if ui.button("本机远程访问").outline().clicked() {
-                            self.settings_tab = SettingsTab::Access;
-                            self.active_tab = NavTab::Settings;
                         }
                     }
                     NavTab::Settings => self.render_settings_actions(ui),
@@ -1260,14 +1254,12 @@ impl UnbezelApp {
                                 respond_cmd = Some(UiCommand::RespondCircleInvite {
                                     pending_invite_id: inv.pending_invite_id.clone(),
                                     accept: true,
-                                    as_shared_device: false,
                                 });
                             }
                             if ui.button("拒绝").danger().small().clicked() {
                                 respond_cmd = Some(UiCommand::RespondCircleInvite {
                                     pending_invite_id: inv.pending_invite_id.clone(),
                                     accept: false,
-                                    as_shared_device: false,
                                 });
                             }
                         });
@@ -1280,43 +1272,6 @@ impl UnbezelApp {
         }
 
         self.render_inbound_request(ui);
-
-        // Shared Device active remote control lease banner
-        if self.snap.device_mode == DeviceMode::Shared
-            && let Some(ref holder) = self.snap.control_lease.holder
-        {
-            let label = self
-                .snap
-                .control_lease
-                .holder_label
-                .as_deref()
-                .unwrap_or(holder.as_str());
-            ui.row()
-                .w_fill()
-                .px(20)
-                .pt(10)
-                .children(|ui| {
-                    ui.row()
-                        .w_fill()
-                        .p(10)
-                        .gap(10)
-                        .rounded(10)
-                        .bg(theme.warning.alpha(0.14))
-                        .border(1, theme.warning.alpha(0.4))
-                        .items_center()
-                        .justify_between()
-                        .children(|ui| {
-                            ui.text(format!(
-                                "公共设备模式：当前正由「{label}」（{holder}）操控本机键鼠（剪贴板已隔离）"
-                            ))
-                            .text_sm()
-                            .font_semibold();
-                            if ui.button("立即收回控制权").outline().small().clicked() {
-                                self.send(UiCommand::ReleaseControlLease);
-                            }
-                        });
-                });
-        }
 
         // On the desk the fixed header owns the emergency action.
         if self.active_tab != NavTab::Desk && self.remote_focus_active() {
@@ -1348,29 +1303,12 @@ impl UnbezelApp {
         }
     }
 
-    fn open_device_access(&mut self, id: &str) {
-        self.reveal_security_peer = Some(id.to_owned());
-        let target = UiTarget::Peer(id.to_owned());
-        if self.clip_target_choice.as_ref() != Some(&target) {
-            self.clip_text_input.clear();
-            self.clip_target_choice = Some(target);
-        }
-        self.active_tab = NavTab::Security;
-    }
-
-    fn review_pair(&mut self, peer: &DiscoveredPeerInfo, personal: bool) {
-        self.pending_pair = Some(PendingPairModal {
-            personal,
-            peer_id: peer.id.clone(),
-            platform: platform_label(&peer.platform).to_owned(),
-            addr: peer.addr.clone(),
-            fingerprint: peer.fingerprint.clone(),
-            remember: true,
-        });
+    fn review_pair(&mut self, pair: PendingPairModal) {
+        self.pending_pair = Some(pair);
         self.open_pair_dialog = true;
     }
 
-    fn render_device_menu(&mut self, ui: &mut Ui<'_>, id: &str, relation: PeerRelation) -> bool {
+    fn render_device_menu(&mut self, ui: &mut Ui<'_>, id: &str) -> bool {
         let more = ui
             .button("更多操作")
             .icon(IconName::More)
@@ -1381,29 +1319,6 @@ impl UnbezelApp {
             .response();
         ui.dropdown_menu(&more)
             .children(|ui| {
-                let personal = self.snap.personal_fingerprint(id).is_some();
-                if !personal {
-                    if relation == PeerRelation::Personal
-                        && let Some(peer) = self
-                            .snap
-                            .discovered_peers
-                            .iter()
-                            .find(|d| {
-                                d.id == id
-                                    && self.snap.connected_peers.iter().any(|p| {
-                                        p.device.id.as_str() == id
-                                            && p.fingerprint.eq_ignore_ascii_case(&d.fingerprint)
-                                    })
-                            })
-                            .cloned()
-                        && ui.menu_item("加入我的设备").clicked()
-                    {
-                        self.review_pair(&peer, true);
-                    }
-                    if ui.menu_item("设备权限").clicked() {
-                        self.open_device_access(id);
-                    }
-                }
                 if ui.menu_item("打开终端").clicked() {
                     if !self.exec_running && self.exec_target_choice != id {
                         self.exec_cmd_input.clear();
@@ -1413,9 +1328,7 @@ impl UnbezelApp {
                     self.active_tab = NavTab::Terminal;
                 }
                 if self.snap.screen_peers().any(|p| p.device.id.as_str() == id) {
-                    if relation != PeerRelation::CircleMember
-                        && ui.menu_item("切换键鼠焦点").clicked()
-                    {
+                    if ui.menu_item("切换键鼠焦点").clicked() {
                         self.send(UiCommand::FocusDevice {
                             device_id: id.to_owned(),
                         });
@@ -1441,15 +1354,7 @@ impl UnbezelApp {
                     self.open_remote_viewer(id);
                 }
                 ui.menu_separator();
-                if ui
-                    .menu_item(if personal {
-                        "暂停连接"
-                    } else {
-                        "断开连接"
-                    })
-                    .danger()
-                    .clicked()
-                {
+                if ui.menu_item("暂停连接").danger().clicked() {
                     self.send(UiCommand::DisconnectPeer {
                         device_id: id.to_owned(),
                     });
@@ -1461,12 +1366,6 @@ impl UnbezelApp {
     #[allow(clippy::too_many_lines)]
     fn render_discovered_peer_row(&mut self, ui: &mut Ui<'_>, peer: &DiscoveredPeerInfo) {
         let theme = ui.theme();
-        let is_trusted = !peer.fingerprint.is_empty()
-            && self
-                .snap
-                .trusted_fingerprints
-                .contains_key(&peer.fingerprint);
-
         let local_proto = self.snap.protocol_version;
         let peer_proto = if peer.protocol_version == 0 {
             1
@@ -1499,14 +1398,6 @@ impl UnbezelApp {
                                 } else {
                                     ui.badge("需升级本机").danger();
                                 }
-                            } else if let Some(prof) = self
-                                .snap
-                                .peer_profiles
-                                .get(&peer.fingerprint.to_ascii_uppercase())
-                            {
-                                ui.badge(relation_label(prof.relation)).success();
-                            } else if is_trusted {
-                                ui.badge("已配对").success();
                             }
                         });
                         if version_incompatible {
@@ -1529,23 +1420,7 @@ impl UnbezelApp {
                                 .disabled(peer.fingerprint.is_empty() || self.snap.personal_blocked)
                                 .clicked()
                             {
-                                self.review_pair(peer, true);
-                            }
-                            if ui
-                                .button("连接")
-                                .outline()
-                                .tooltip("使用旧版配对方式连接")
-                                .clicked()
-                            {
-                                if is_trusted {
-                                    self.send(UiCommand::ConnectPeer {
-                                        target: peer.addr.clone(),
-                                        expected_fingerprint: Some(peer.fingerprint.clone()),
-                                        remember_trust: true,
-                                    });
-                                } else {
-                                    self.review_pair(peer, false);
-                                }
+                                self.review_pair(PendingPairModal::new(peer));
                             }
                         });
                     }
@@ -1579,6 +1454,7 @@ impl UnbezelApp {
                 }
             });
         }
+        self.render_clipboard(ui);
         self.render_incoming_files(ui);
     }
 
@@ -1879,9 +1755,11 @@ impl UnbezelApp {
             .iter()
             .map(|c| (c.circle_id.clone(), c.name.clone()))
             .collect();
-        let can_invite = self.snap.circles.iter().any(|c| {
-            c.circle_id == self.table_circle_choice && c.can_invite()
-        });
+        let can_invite = self
+            .snap
+            .circles
+            .iter()
+            .any(|c| c.circle_id == self.table_circle_choice && c.can_invite());
         ui.row().w_fill().items_center().gap(8).children(|ui| {
             if opts.len() == 1 {
                 ui.text(&opts[0].1)
@@ -1908,12 +1786,13 @@ impl UnbezelApp {
             {
                 self.show_table_members = !self.show_table_members;
             }
-            if can_invite && ui
-                .button("邀请")
-                .icon(IconName::UserPlus)
-                .ghost()
-                .small()
-                .clicked()
+            if can_invite
+                && ui
+                    .button("邀请")
+                    .icon(IconName::UserPlus)
+                    .ghost()
+                    .small()
+                    .clicked()
             {
                 self.open_invite_circle_modal(self.table_circle_choice.clone());
             }
@@ -1973,34 +1852,9 @@ impl UnbezelApp {
         else {
             return 0.;
         };
-        let profiles: Vec<_> = self
-            .snap
-            .peer_profiles
-            .values()
-            .filter(|p| p.policy.shares_circle(&circle.circle_id))
-            .collect();
-        let separate: Vec<_> = profiles
-            .iter()
-            .filter(|p| {
-                p.relation != PeerRelation::Personal
-                    && !circle
-                        .member_spaces
-                        .iter()
-                        .any(|m| m.space_fp.eq_ignore_ascii_case(&p.space_fp))
-            })
-            .collect();
         let mut audience = vec!["我的设备".to_owned()];
         audience.extend(circle.parties.iter().map(|member| member.label.clone()));
-        for member in &circle.member_spaces {
-            audience.push(member_name(member, &profiles).to_owned());
-        }
-        audience.extend(separate.iter().map(|p| p.device_id.clone()));
-        let scope = if circle.party.is_some() {
-            "可见范围"
-        } else {
-            "旧版茶几 · 可见范围"
-        };
-        let summary = format!("{scope}  ·  {}", audience.join("、"));
+        let summary = format!("可见范围 · {}", audience.join("、"));
         ui.row().w_fill().items_center().gap(10).children(|ui| {
             ui.text(&summary)
                 .w_fill()
@@ -2049,18 +1903,6 @@ impl UnbezelApp {
                     for member in &circle.parties {
                         self.render_table_party(ui, circle, member);
                     }
-                    for member in &circle.member_spaces {
-                        self.render_table_member(ui, circle, member, &profiles);
-                    }
-                    for p in separate {
-                        ui.row().w_fill().items_center().gap(8).children(|ui| {
-                            ui.text(&p.device_id)
-                                .w_fill()
-                                .truncate()
-                                .tooltip(&p.device_id);
-                            ui.text("单独授权 · 在设备权限中管理").text_sm().muted();
-                        });
-                    }
                 });
             });
         panel.rect().h + 14.
@@ -2091,48 +1933,6 @@ impl UnbezelApp {
                     self.send(UiCommand::RemoveTableParty {
                         circle_id: circle.circle_id.clone(),
                         party: member.id.clone(),
-                    });
-                }
-            });
-        });
-    }
-
-    fn render_table_member(
-        &self,
-        ui: &mut Ui<'_>,
-        circle: &state::CircleInfo,
-        member: &unbezel_proto::AuthorizedSpace,
-        profiles: &[&state::PeerProfileInfo],
-    ) {
-        let name = member_name(member, profiles);
-        let devices: Vec<_> = profiles
-            .iter()
-            .filter(|p| p.space_fp.eq_ignore_ascii_case(&member.space_fp))
-            .map(|p| p.device_id.as_str())
-            .collect();
-        ui.key(&member.space_pubkey_b64, |ui| {
-            ui.row().w_fill().items_center().gap(12).children(|ui| {
-                ui.text(name)
-                    .w_fill()
-                    .font_semibold()
-                    .truncate()
-                    .tooltip(format!("{name} · {}", member.space_fp));
-                if !devices.is_empty() {
-                    ui.text(format!("{} 台设备", devices.len()))
-                        .text_sm()
-                        .muted()
-                        .tooltip(devices.join("、"));
-                }
-                if confirm_removal(
-                    ui,
-                    "移出",
-                    &format!("{}:{}", circle.circle_id, member.space_fp),
-                    name,
-                    &format!("该成员的所有个人设备将失去「{}」的访问权限。", circle.name),
-                ) {
-                    self.send(UiCommand::RemoveCircleMemberSpace {
-                        circle_id: circle.circle_id.clone(),
-                        space_pubkey_b64: member.space_pubkey_b64.clone(),
                     });
                 }
             });
@@ -2517,216 +2317,6 @@ impl UnbezelApp {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_tab_security(&mut self, ui: &mut Ui<'_>) {
-        let theme = ui.theme();
-        let reveal = self.reveal_security_peer.take();
-
-        // Keep device order stable while changing permissions.
-        let trusted: Vec<(String, String)> = {
-            let mut v: Vec<_> = self
-                .snap
-                .trusted_fingerprints
-                .iter()
-                .map(|(fp, id)| (fp.clone(), id.clone()))
-                .collect();
-            v.sort_by(|a, b| a.1.cmp(&b.1));
-            v
-        };
-        let rel_options = [
-            (PeerRelation::Personal, "我的设备 · 键鼠和剪贴板"),
-            (PeerRelation::SharedDevice, "允许跨屏 · 隔离剪贴板"),
-            (PeerRelation::CircleMember, "不共享键鼠和剪贴板"),
-        ];
-
-        let phone_options = [
-            (PeerRelation::Personal, "我的设备 · 剪贴板和全部茶几"),
-            (PeerRelation::CircleMember, "不共享键鼠和剪贴板"),
-        ];
-        ui.column().w_fill().gap(10).children(|ui| {
-            ui.column().gap(2).children(|ui| {
-                ui.text("已配对设备").text_size(16).font_semibold();
-                ui.text(
-                    "更改立即生效。「我的设备」会同步全部茶几。已连接设备可查看 Unbezel 诊断日志。",
-                )
-                .text_sm()
-                .muted();
-            });
-
-            if trusted.is_empty() {
-                ui.text("暂无已配对设备，在「设备」连接并信任设备后会显示在此。")
-                    .text_sm()
-                    .muted();
-            }
-            for (fp, dev_id) in &trusted {
-                let norm_fp = fp.to_ascii_uppercase();
-                let profile_opt = self.snap.peer_profiles.get(&norm_fp).cloned();
-                let live = self.snap.connected_peers.iter().find(|peer| {
-                    peer.connected
-                        && self
-                            .snap
-                            .peer_fingerprints
-                            .get(peer.device.id.as_str())
-                            .map_or(peer.fingerprint.as_str(), String::as_str)
-                            .eq_ignore_ascii_case(fp)
-                });
-                let online_id = live.map(|peer| peer.device.id.to_string());
-                let status = match live {
-                    None => "离线",
-                    Some(peer) if peer.device.role == unbezel_proto::DeviceRole::Pocket => {
-                        "在线 · 不支持跨屏"
-                    }
-                    Some(_) => "在线",
-                };
-                let mut current_rel = profile_opt
-                    .as_ref()
-                    .map_or(PeerRelation::Personal, |p| p.relation);
-                let choices = if live
-                    .is_some_and(|p| p.device.role == unbezel_proto::DeviceRole::Pocket)
-                    && current_rel != PeerRelation::SharedDevice
-                {
-                    &phone_options[..]
-                } else {
-                    &rel_options[..]
-                };
-                let granted_circles = profile_opt
-                    .as_ref()
-                    .map_or_default(|p| p.granted_circles.clone());
-                let local_circles: Vec<_> = self
-                    .snap
-                    .circles
-                    .iter()
-                    .filter(|c| c.party.is_none())
-                    .collect();
-                ui.key(fp, |ui| {
-                    let ((), panel) = ui
-                        .column()
-                        .w_fill()
-                        .p(10)
-                        .gap(8)
-                        .bg(theme.muted)
-                        .rounded(8)
-                        .children_with_response(|ui| {
-                            ui.row()
-                                .w_fill()
-                                .gap(10)
-                                .items_center()
-                                .justify_between()
-                                .children(|ui| {
-                                    ui.column().gap(2).w(Sizing::FILL).children(|ui| {
-                                        ui.text(dev_id).font_semibold().truncate().tooltip(dev_id);
-                                        ui.text(status)
-                                            .text_sm()
-                                            .muted()
-                                            .tooltip(format!("配对码 {fp}"));
-                                    });
-                                    ui.row().gap(8).items_center().children(|ui| {
-                                        if ui
-                                            .select(&mut current_rel, choices)
-                                            .small()
-                                            .w(196)
-                                            .changed()
-                                        {
-                                            self.send(UiCommand::SetPeerRelation {
-                                                fingerprint: fp.clone(),
-                                                device_id: dev_id.clone(),
-                                                relation: current_rel,
-                                            });
-                                        }
-                                        if let Some(id) = &online_id
-                                            && ui.button("断开").small().ghost().clicked()
-                                        {
-                                            self.send(UiCommand::DisconnectPeer {
-                                                device_id: id.clone(),
-                                            });
-                                        }
-                                        if confirm_removal(
-                                            ui,
-                                            "撤销配对",
-                                            fp,
-                                            dev_id,
-                                            "再次连接此设备时需要重新配对。",
-                                        ) {
-                                            self.send(UiCommand::RevokeTrustedPeer {
-                                                fingerprint: fp.clone(),
-                                            });
-                                        }
-                                    });
-                                });
-                            if current_rel != PeerRelation::Personal && !local_circles.is_empty() {
-                                ui.collapsible(format!(
-                                    "单独授权的茶几 · {}",
-                                    granted_circles.len()
-                                ))
-                                .children(|ui| {
-                                    for c in local_circles {
-                                        let mut allowed = granted_circles.contains(&c.circle_id);
-                                        if ui.checkbox(&mut allowed, &c.name).changed() {
-                                            let mut next_circles = granted_circles.clone();
-                                            if allowed {
-                                                if !next_circles.contains(&c.circle_id) {
-                                                    next_circles.push(c.circle_id.clone());
-                                                }
-                                            } else {
-                                                next_circles.retain(|x| x != &c.circle_id);
-                                            }
-                                            self.send(UiCommand::SetPeerCircles {
-                                                fingerprint: fp.clone(),
-                                                circle_ids: next_circles,
-                                            });
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    if reveal.is_some() && reveal == online_id {
-                        ui.scroll_into_view(&panel);
-                    }
-                });
-            }
-            let guests: Vec<_> = self
-                .snap
-                .connected_peers
-                .iter()
-                .filter(|p| {
-                    let fp = self
-                        .snap
-                        .peer_fingerprints
-                        .get(p.device.id.as_str())
-                        .map_or(p.fingerprint.as_str(), String::as_str);
-                    !trusted
-                        .iter()
-                        .any(|(saved, _)| saved.eq_ignore_ascii_case(fp))
-                })
-                .cloned()
-                .collect();
-            if !guests.is_empty() {
-                ui.text("本次连接").text_sm().font_semibold().muted();
-                for peer in guests {
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        let detail = if peer.device.role == unbezel_proto::DeviceRole::Pocket {
-                            "在线 · 不支持跨屏"
-                        } else {
-                            "在线"
-                        };
-                        device_label(ui, &peer.device, detail, false);
-                        let disconnect = ui.button("断开").small().ghost().response();
-                        if reveal.as_deref() == Some(peer.device.id.as_str()) {
-                            ui.scroll_into_view(&disconnect);
-                        }
-                        if disconnect.clicked() {
-                            self.send(UiCommand::DisconnectPeer {
-                                device_id: peer.device.id.to_string(),
-                            });
-                        }
-                    });
-                }
-            }
-        });
-
-        self.render_clipboard(ui);
-    }
-
-    #[allow(clippy::too_many_lines)]
     fn render_access(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         ui.column().w_fill().gap(10).children(|ui| {
@@ -2892,11 +2482,6 @@ impl UnbezelApp {
     fn render_crossing(&mut self, ui: &mut Ui<'_>) {
         ui.row().w_fill().items_center().children(|ui| {
             ui.text("跨屏手感").text_size(16).font_semibold();
-            ui.spacer();
-            if ui.button("管理设备跨屏权限").outline().small().clicked() {
-                self.active_tab = NavTab::Security;
-                self.reveal_security_peer = None;
-            }
         });
         let mut edge_resist = self.snap.edge_dwell_ms > 0;
         if render_pref_switch(
@@ -2995,7 +2580,6 @@ impl UnbezelApp {
                                 {
                                     self.send(UiCommand::SetLocalProfile {
                                         owner_label: Some(self.owner_label_input.trim().to_owned()),
-                                        device_mode: None,
                                     });
                                 }
                             });
@@ -3050,25 +2634,6 @@ impl UnbezelApp {
                         target_device_id: None,
                         auto_listen: None,
                         minimize_to_tray: Some(min_tray),
-                    });
-                }
-
-                let mut is_shared = self.snap.device_mode == DeviceMode::Shared;
-                if render_pref_switch(
-                    ui,
-                    "设为公用电脑",
-                    "已授权成员可以依次跨屏控制这台电脑，个人剪贴板保持隔离。",
-                    &mut is_shared,
-                ) {
-                    let next_mode = if is_shared {
-                        DeviceMode::Shared
-                    } else {
-                        DeviceMode::Personal
-                    };
-                    self.snap.device_mode = next_mode;
-                    self.send(UiCommand::SetLocalProfile {
-                        owner_label: None,
-                        device_mode: Some(next_mode),
                     });
                 }
             });
@@ -3388,36 +2953,18 @@ impl UnbezelApp {
     #[allow(clippy::too_many_lines)]
     fn render_add_device_dialog(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        let listen_addr = self.snap.listen_addr.clone();
         let usable_addr = self.snap.has_usable_listen_addr();
         let fp = self.snap.fingerprint.clone();
-        let mut close_add = false;
 
         ui.dialog(DIALOG_ADD_DEVICE)
             .title("添加设备")
             .children(|ui| {
                 ui.column().w_fill().gap(12).children(|ui| {
-                    // Section 1: Local direct LAN address & pairing code
-                    ui.text("让另一台设备连接本机").font_semibold();
-                    ui.text("在另一台设备的「添加设备」中输入本机地址。")
+                    ui.text("在另一台设备的「附近设备」中找到本机，选择「加入我的设备」，并在两端核对配对码。")
                         .text_sm()
                         .muted();
-                    if usable_addr && let Some(addr) = &listen_addr {
+                    if usable_addr {
                         ui.column().w_fill().gap(8).children(|ui| {
-                            ui.row()
-                                .w_fill()
-                                .p(8)
-                                .bg(theme.muted)
-                                .rounded(8)
-                                .items_center()
-                                .justify_between()
-                                .children(|ui| {
-                                    ui.text(addr).w_fill().text_sm().mono().truncate().tooltip(addr);
-                                    if ui.button("复制地址").outline().small().clicked() {
-                                        ui.copy_text(addr);
-                                        ui.toast("已复制本机直连地址").success();
-                                    }
-                                });
                             ui.row()
                                 .w_fill()
                                 .p(8)
@@ -3479,7 +3026,7 @@ impl UnbezelApp {
                                     .items_center()
                                     .justify_between()
                                     .children(|ui| {
-                                        ui.text("当前为「仅允许已配对设备」模式，新设备直连请求会被拦截；可临时开放 5 分钟配对窗口。")
+                                        ui.text("当前为「仅允许已配对设备」模式，可临时开放 5 分钟，接收新设备配对请求。")
                                             .text_sm()
                                             .w(Sizing::FILL);
                                         if ui.button("临时开放 5 分钟").outline().small().clicked() {
@@ -3491,7 +3038,7 @@ impl UnbezelApp {
                             }
                         }
                     } else if self.snap.listening {
-                        ui.alert("未检测到可用局域网 IP（请先连接 Wi-Fi 或以太网，恢复联网后将自动显示本机直连地址）。")
+                        ui.alert("请先连接 Wi-Fi 或以太网。")
                             .warning();
                     } else if let Some(err) = self
                         .snap
@@ -3538,49 +3085,13 @@ impl UnbezelApp {
                                 }
                             });
                     }
-
-                    ui.separator();
-
-                    // Section 2: Manual IP:port fallback
-                    ui.text("输入另一台设备的地址").font_semibold();
-                    ui.text("仅连接自己的设备，连接后可共享键鼠、剪贴板和全部茶几。").text_sm().muted();
-                    let input_resp = ui
-                        .text_input(&mut self.manual_target_input)
-                        .placeholder("192.168.x.x:端口")
-                        .w_fill()
-                        .small()
-                        .response();
-                    let trimmed_input = self.manual_target_input.trim().to_owned();
-                    ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                        if ui.button("取消").ghost().clicked() {
-                            close_add = true;
-                        }
-                        let clicked = ui
-                            .button("连接")
-                            .primary()
-                            .disabled(trimmed_input.is_empty())
-                            .clicked();
-                        if (input_resp.submitted() || clicked) && !trimmed_input.is_empty() {
-                            self.manual_target_input.clear();
-                            self.send(UiCommand::ConnectPeer {
-                                target: trimmed_input,
-                                expected_fingerprint: None,
-                                remember_trust: false,
-                            });
-                            close_add = true;
-                        }
-                    });
                 });
             });
-
-        if close_add {
-            ui.close_dialog(DIALOG_ADD_DEVICE);
-        }
     }
 
     fn render_pair_confirm_dialog(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        let mut confirm_connect: Option<(String, String, bool, bool)> = None;
+        let mut confirm_connect: Option<(String, String)> = None;
         let mut close_pair = false;
 
         ui.dialog(DIALOG_PAIR)
@@ -3614,38 +3125,21 @@ impl UnbezelApp {
                                     .mono()
                                     .selectable();
                             });
-                        if pair.personal {
-                            desk::personal_notice(ui);
-                        } else {
-                            ui.text("仅连接自己的设备，连接后可共享键鼠、剪贴板和全部茶几。")
-                                .text_sm();
-                        }
+                        desk::personal_notice(ui);
                         ui.text("如果要与他人分享文件，请在「共享茶几」中邀请对方。")
                             .text_sm()
                             .muted();
-                        if !pair.personal {
-                            ui.checkbox(&mut pair.remember, "记住此设备，下次自动重连");
-                        }
                         ui.row().w_fill().justify_end().gap(8).children(|ui| {
                             if ui.button("取消").outline().small().clicked() {
                                 close_pair = true;
                             }
-                            if ui
-                                .button(if pair.personal {
-                                    "确认加入"
+                            if ui.button("确认加入").primary().small().clicked() {
+                                if pair.still_nearby(&self.snap) {
+                                    confirm_connect =
+                                        Some((pair.addr.clone(), pair.fingerprint.clone()));
                                 } else {
-                                    "确认连接"
-                                })
-                                .primary()
-                                .small()
-                                .clicked()
-                            {
-                                confirm_connect = Some((
-                                    pair.addr.clone(),
-                                    pair.fingerprint.clone(),
-                                    pair.remember,
-                                    pair.personal,
-                                ));
+                                    ui.toast("连接已变化，请重新选择设备并核对配对码").warning();
+                                }
                                 close_pair = true;
                             }
                         });
@@ -3657,16 +3151,8 @@ impl UnbezelApp {
             ui.close_dialog(DIALOG_PAIR);
             self.pending_pair = None;
         }
-        if let Some((addr, fp, remember, personal)) = confirm_connect {
-            if personal {
-                self.send(UiCommand::JoinPersonal { addr, code: fp });
-                return;
-            }
-            self.send(UiCommand::ConnectPeer {
-                target: addr,
-                expected_fingerprint: Some(fp),
-                remember_trust: remember,
-            });
+        if let Some((addr, code)) = confirm_connect {
+            self.send(UiCommand::JoinPersonal { addr, code });
         }
     }
 
@@ -3727,36 +3213,14 @@ impl UnbezelApp {
                                 .text_sm()
                                 .muted();
 
-                            let connected = if c.party.is_some() {
-                                Vec::new()
-                            } else {
-                                self.snap.connected_peers.clone()
-                            };
                             let nearby: Vec<_> = self
                                 .snap
                                 .discovered_peers
                                 .iter()
-                                .filter(|d| {
-                                    if c.party.is_some() {
-                                        return self.snap.can_invite_to_table(&c, d);
-                                    }
-                                    !connected.iter().any(|p| {
-                                        p.device.id.as_str() == d.id
-                                            || (!d.fingerprint.is_empty()
-                                                && self
-                                                    .snap
-                                                    .peer_fingerprints
-                                                    .get(p.device.id.as_str())
-                                                    .is_some_and(|fp| {
-                                                        fp.eq_ignore_ascii_case(&d.fingerprint)
-                                                    }))
-                                    })
-                                })
+                                .filter(|d| self.snap.can_invite_to_table(&c, d))
                                 .cloned()
                                 .collect();
-                            let local_proto = self.snap.protocol_version;
-
-                            if connected.is_empty() && nearby.is_empty() {
+                            if nearby.is_empty() {
                                 ui.column()
                                     .w_fill()
                                     .p(16)
@@ -3765,133 +3229,17 @@ impl UnbezelApp {
                                     .rounded(8)
                                     .items_center()
                                     .children(|ui| {
-                                        ui.text(if c.party.is_some() { "附近没有可邀请的设备" } else { "暂未发现同一局域网内的其他设备" })
+                                        ui.text("附近没有可邀请的设备")
                                             .font_semibold()
                                             .text_sm();
                                         ui.text("请对方在同一局域网打开新版 Unbezel，自己的设备会自动加入。")
                                             .text_sm()
                                             .muted();
-                                        if ui.button("手动添加设备").outline().small().clicked() {
-                                            close_circle = true;
-                                            self.open_add_device_dialog = true;
-                                        }
                                     });
                             } else {
                                 ui.scroll().w_fill().max_h(270).children(|ui| {
                                     ui.column().w_fill().gap(8).children(|ui| {
-                                        for peer in &connected {
-                                            let dev_id = peer.device.id.as_str();
-                                            let fp = self
-                                                .snap
-                                                .peer_fingerprints
-                                                .get(dev_id)
-                                                .cloned()
-                                                .unwrap_or_default();
-                                            let relation = self.snap.peer_relation(dev_id);
-                                            let already_in = relation != PeerRelation::Personal
-                                                && !fp.is_empty()
-                                                && self
-                                                    .snap
-                                                    .peer_profiles
-                                                    .get(&fp.to_ascii_uppercase())
-                                                    .is_some_and(|p| {
-                                                        p.policy.circle_ids.contains(&c.circle_id)
-                                                    });
-                                            let is_pending = self
-                                                .snap
-                                                .pending_outbound_circle_invites
-                                                .iter()
-                                                .any(|inv| {
-                                                    inv.circle_id == c.circle_id
-                                                        && (inv.target_device_id == dev_id
-                                                            || (!fp.is_empty()
-                                                                && inv
-                                                                    .target_fingerprint
-                                                                    .eq_ignore_ascii_case(&fp)))
-                                                });
-                                            ui.key(("conn", dev_id), |ui| {
-                                                ui.row()
-                                                    .w_fill()
-                                                    .p(10)
-                                                    .gap(8)
-                                                    .bg(theme.muted)
-                                                    .rounded(8)
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .children(|ui| {
-                                                        ui.column()
-                                                            .gap(2)
-                                                            .w(Sizing::FILL)
-                                                            .children(|ui| {
-                                                                ui.row()
-                                                                    .w_fill()
-                                                                    .gap(6)
-                                                                    .items_center()
-                                                                    .children(|ui| {
-                                                                        ui.text(dev_id)
-                                                                            .font_semibold()
-                                                                            .truncate()
-                                                                            .tooltip(dev_id);
-                                                                        ui.badge("已连接").success();
-                                                                        ui.badge(relation_label(
-                                                                            relation,
-                                                                        ));
-                                                                    });
-                                                                if !fp.is_empty() {
-                                                                    ui.text(format!(
-                                                                        "配对码 {fp}"
-                                                                    ))
-                                                                    .text_sm()
-                                                                    .mono()
-                                                                    .muted()
-                                                                    .truncate();
-                                                                }
-                                                            });
-                                                        if already_in {
-                                                            ui.badge("已加入").success();
-                                                        } else if is_pending {
-                                                            let _ = ui
-                                                                .button("等待确认…")
-                                                                .outline()
-                                                                .small()
-                                                                .disabled(true);
-                                                        } else if ui
-                                                            .button("发送邀请")
-                                                            .primary()
-                                                            .small()
-                                                            .clicked()
-                                                        {
-                                                            self.send(
-                                                                UiCommand::InvitePeerToCircle {
-                                                                    circle_id: c.circle_id.clone(),
-                                                                    device_id: dev_id.to_owned(),
-                                                                    addr: None,
-                                                                    fingerprint: (!fp.is_empty())
-                                                                        .then_some(fp),
-                                                                },
-                                                            );
-                                                        }
-                                                    });
-                                            });
-                                        }
-
                                         for peer in &nearby {
-                                            let peer_proto = if peer.protocol_version == 0 {
-                                                1
-                                            } else {
-                                                peer.protocol_version
-                                            };
-                                            let version_incompatible =
-                                                c.party.is_none() && local_proto > 0 && peer_proto != local_proto;
-                                            let already_in = !peer.fingerprint.is_empty()
-                                                && peer.circle_ids.contains(&c.circle_id)
-                                                && self
-                                                    .snap
-                                                    .peer_profiles
-                                                    .get(&peer.fingerprint.to_ascii_uppercase())
-                                                    .is_some_and(|p| {
-                                                        p.policy.circle_ids.contains(&c.circle_id)
-                                                    });
                                             let is_pending = self
                                                 .snap
                                                 .pending_outbound_circle_invites
@@ -3943,15 +3291,7 @@ impl UnbezelApp {
                                                                 .muted()
                                                                 .truncate();
                                                             });
-                                                        if version_incompatible {
-                                                            let _ = ui
-                                                                .button("版本不兼容")
-                                                                .outline()
-                                                                .small()
-                                                                .disabled(true);
-                                                        } else if already_in {
-                                                            ui.badge("已加入").success();
-                                                        } else if is_pending {
+                                                    if is_pending {
                                                             let _ = ui
                                                                 .button("等待确认…")
                                                                 .outline()
@@ -4601,19 +3941,6 @@ fn build_exec_target_options(snap: &AppSnapshot) -> Vec<(String, String)> {
     out
 }
 
-fn member_name<'a>(
-    member: &'a unbezel_proto::AuthorizedSpace,
-    profiles: &[&'a state::PeerProfileInfo],
-) -> &'a str {
-    if !member.owner_label.trim().is_empty() {
-        return &member.owner_label;
-    }
-    profiles
-        .iter()
-        .find(|p| !p.device_id.is_empty() && p.space_fp.eq_ignore_ascii_case(&member.space_fp))
-        .map_or("未命名成员", |p| p.device_id.as_str())
-}
-
 fn confirm_removal(ui: &mut Ui<'_>, action: &str, id: &str, name: &str, description: &str) -> bool {
     let key = (action, id);
     if ui.button(action).small().ghost().clicked() {
@@ -4682,7 +4009,7 @@ fn device_icon(platform: Platform) -> IconName {
 
 fn discovered_device_label(ui: &mut Ui<'_>, peer: &DiscoveredPeerInfo) {
     let owner = peer.owner_label.trim();
-    let name = if peer.device_mode == DeviceMode::Shared || owner.is_empty() {
+    let name = if owner.is_empty() {
         peer.id.clone()
     } else {
         format!("{} · {owner}", peer.id)
@@ -4692,48 +4019,6 @@ fn discovered_device_label(ui: &mut Ui<'_>, peer: &DiscoveredPeerInfo) {
         .truncate()
         .tooltip(format!("{name} · {}", peer.addr));
     ui.badge(platform_label(&peer.platform));
-    if peer.device_mode == DeviceMode::Shared {
-        ui.badge("公用电脑").warning();
-    }
-}
-
-fn device_label(ui: &mut Ui<'_>, device: &unbezel_proto::DeviceInfo, detail: &str, focus: bool) {
-    let theme = ui.theme();
-    ui.row()
-        .p(10)
-        .rounded(12)
-        .bg(theme.background)
-        .children(|ui| {
-            ui.icon(device_icon(device.platform))
-                .size(22)
-                .text_color(theme.foreground);
-        });
-    ui.column().w(Sizing::FILL).gap(4).children(|ui| {
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(device.id.as_str())
-                .font_semibold()
-                .truncate()
-                .tooltip(device.id.as_str());
-            if focus {
-                ui.icon(IconName::Keyboard)
-                    .size(16)
-                    .text_color(brand_ink(&theme));
-                ui.text("键鼠在此")
-                    .w(50)
-                    .text_sm()
-                    .text_color(brand_ink(&theme));
-            }
-        });
-        ui.text(format!(
-            "{} · {} × {} · {detail}",
-            platform_enum_label(Some(device.platform)),
-            device.display.pixel_width,
-            device.display.pixel_height
-        ))
-        .text_sm()
-        .muted()
-        .truncate();
-    });
 }
 
 fn unbezel_theme() -> Theme {
@@ -4944,7 +4229,10 @@ struct SingleInstanceGuard {
 fn single_instance_lock_path() -> std::path::PathBuf {
     config::AppConfig::path()
         .parent()
-        .map_or_else(|| std::path::PathBuf::from(".unbezel"), std::path::Path::to_path_buf)
+        .map_or_else(
+            || std::path::PathBuf::from(".unbezel"),
+            std::path::Path::to_path_buf,
+        )
         .join("unbezel-app.lock")
 }
 
@@ -4997,17 +4285,18 @@ fn main() {
     } else {
         Duration::from_millis(400)
     };
-    let _instance_guard = match acquire_single_instance_lock_at(&single_instance_lock_path(), lock_wait) {
-        Ok(Some(guard)) => Some(guard),
-        Ok(None) => {
-            eprintln!("Unbezel is already running; skipping duplicate instance launch.");
-            std::process::exit(0);
-        }
-        Err(err) => {
-            eprintln!("Warning: could not acquire single-instance lock: {err}");
-            None
-        }
-    };
+    let _instance_guard =
+        match acquire_single_instance_lock_at(&single_instance_lock_path(), lock_wait) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                eprintln!("Unbezel is already running; skipping duplicate instance launch.");
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("Warning: could not acquire single-instance lock: {err}");
+                None
+            }
+        };
     let launch_opts = parse_launch_options();
     let (event_sink, event_rx) = UiEventSink::new();
     let backend_tx = spawn_backend(event_sink.clone(), launch_opts);
@@ -5139,7 +4428,8 @@ mod tests {
         let (tx, _commands) = tokio_mpsc::unbounded_channel();
         let mut app = UnbezelApp::new(tx, rx, sink);
         app.snap.circles.push(state::CircleInfo {
-            circle_id: "test".into(),
+            circle_id: "tea:test".into(),
+            party: Some("test".into()),
             name: "长名称".repeat(30),
             ..Default::default()
         });
@@ -5148,9 +4438,11 @@ mod tests {
             owner_label: "归属人".repeat(30),
             platform: "Windows".into(),
             protocol_version: app.snap.protocol_version,
+            fingerprint: "BEEF-ABCD-1234".into(),
+            supports_tables: true,
             ..Default::default()
         });
-        app.open_invite_circle_modal("test".into());
+        app.open_invite_circle_modal("tea:test".into());
         check_dialog_layout(&mut app, &["发送邀请", "完成"]);
     }
 
@@ -5216,9 +4508,15 @@ mod tests {
             let (tx, _commands) = tokio_mpsc::unbounded_channel();
             let mut app = UnbezelApp::new(tx, rx, sink);
             let name = "Pocket 测试手机".repeat(8);
+            app.snap.personal_joined = true;
             app.snap
-                .trusted_fingerprints
-                .insert("1234-1234-1234".into(), name.clone());
+                .personal_devices
+                .push(unbezel_runtime::personal::PersonalDevice {
+                    name: "phone".into(),
+                    fingerprint: "1234-1234-1234".into(),
+                    platform: Platform::Ios,
+                    paused: false,
+                });
             app.snap
                 .connected_peers
                 .push(unbezel_runtime::HubPeerSnapshot {
@@ -5239,7 +4537,7 @@ mod tests {
                     remote_addr: String::new(),
                     connected: true,
                 });
-            for (tab, label) in [(NavTab::Desk, "发文件"), (NavTab::Security, "断开")] {
+            for (tab, label) in [(NavTab::Desk, "发文件"), (NavTab::Desk, "移除设备")] {
                 app.active_tab = tab;
                 let mut ctx = cpui::Context::new(theme);
                 let mut surface = cpui::Offscreen::new(w, h, 1.0).unwrap();
@@ -5359,16 +4657,15 @@ mod tests {
                 let (tx, _commands) = tokio_mpsc::unbounded_channel();
                 let mut app = UnbezelApp::new(tx, rx, sink);
                 app.active_tab = NavTab::Table;
-                app.table_circle_choice = "CR-HOME-1234".into();
+                app.table_circle_choice = "tea:home".into();
                 app.show_table_members = true;
                 app.snap.circles.push(state::CircleInfo {
-                    circle_id: "CR-HOME-1234".into(),
+                    circle_id: "tea:home".into(),
                     name: "我家（非常长的测试茶几名称）".into(),
-                    member_spaces: vec![unbezel_proto::AuthorizedSpace {
-                        space_fp: "SP-AAAA-1111".into(),
-                        space_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
-                        owner_label: "家人（包含 Mac 与 Windows 多设备）".into(),
-                        added_at_ms: 1_000,
+                    party: Some("home".into()),
+                    parties: vec![state::TableParty {
+                        id: "other".into(),
+                        label: "家人（包含 Mac 与 Windows 多设备）".into(),
                     }],
                     ..Default::default()
                 });
@@ -5379,7 +4676,7 @@ mod tests {
                     ctx.frame(&mut surface, &mut app);
                 }
                 let nodes = ctx.accessibility().nodes;
-                for label in ["收起成员", "邀请", "退出", "移出", "放文件", "放便签"]
+                for label in ["收起成员", "邀请", "解散", "移出", "放文件", "放便签"]
                 {
                     let bounds = nodes
                         .iter()
@@ -5462,7 +4759,10 @@ mod tests {
             .expect("first holder must acquire lock");
         let second =
             acquire_single_instance_lock_at(&lock_path, Duration::from_millis(50)).unwrap();
-        assert!(second.is_none(), "second holder must be blocked while first is alive");
+        assert!(
+            second.is_none(),
+            "second holder must be blocked while first is alive"
+        );
         drop(first);
         let third = acquire_single_instance_lock_at(&lock_path, Duration::from_millis(50))
             .unwrap()

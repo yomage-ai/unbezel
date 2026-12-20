@@ -6,55 +6,21 @@
 
 mod bridge;
 
-use std::{
-    ffi::{CStr, CString, c_char, c_void},
-    net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-};
-
-use serde_json::json;
-use tokio::{
-    runtime::Runtime,
-    sync::{mpsc, watch},
-};
-use unbezel_platform::PlatformEvent;
-use unbezel_proto::{
-    AgentAction, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge,
-    PayloadId, PayloadKind, Platform,
-};
-use unbezel_runtime::mobile_space::MobileSpace;
-use unbezel_runtime::{
-    LiveControlClient, LivePeerRuntime, PlatformServices, RuntimeCommand, RuntimeConfig,
-    RuntimeNotification, mobile_link, split_platform_bundle,
-};
-use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
-
 use crate::bridge::{IosPlatformBridge, UnbezelEventCallback};
-
-struct ActiveSession {
-    stop_tx: watch::Sender<bool>,
-    join: tokio::task::JoinHandle<mpsc::UnboundedReceiver<PlatformEvent>>,
-}
+use serde_json::json;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
+use tokio::runtime::Runtime;
+use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
+use unbezel_runtime::{mobile_link, mobile_space::MobileSpace, split_platform_bundle};
 
 struct IosEngine {
     personal: MobileSpace,
-    rt: Runtime,
-    local_device: DeviceInfo,
-    identity: NodeIdentity,
-    fingerprint: String,
-    inbox_dir: PathBuf,
     bridge: Arc<IosPlatformBridge>,
-    services: PlatformServices,
-    plat_rx: Option<mpsc::UnboundedReceiver<PlatformEvent>>,
-    active_peer: Arc<tokio::sync::RwLock<Option<LiveControlClient>>>,
-    allow_agent: Arc<AtomicBool>,
-    has_remote_offer: Arc<AtomicBool>,
-    next_remote_shot_id: AtomicU64,
-    session: Option<ActiveSession>,
+    _rt: Runtime,
 }
 
 static ENGINE: OnceLock<Mutex<Option<IosEngine>>> = OnceLock::new();
@@ -207,12 +173,10 @@ fn init_inner(
         .map_err(|e| format!("build tokio runtime: {e}"))?;
 
     let (bridge, bundle) = IosPlatformBridge::new(callback, user_data, display);
-    let (services, plat_rx) = split_platform_bundle(bundle)?;
+    let (services, _) = split_platform_bundle(bundle)?;
 
     let mut guard = engine_cell().lock().expect("engine lock");
-    if let Some(mut prev) = guard.take() {
-        stop_active(&mut prev);
-    }
+    drop(guard.take());
 
     bridge.emit_log(
         "ok",
@@ -229,30 +193,19 @@ fn init_inner(
         let _enter = rt.enter();
         let output = Arc::clone(&bridge);
         MobileSpace::start(
-            local_device.clone(),
-            identity.clone(),
+            local_device,
+            identity,
             space,
-            services.clone(),
-            inbox.clone(),
+            services,
+            inbox,
             move |event| output.emit_event(&event),
         )?
     };
     let personal_info = personal.info();
     *guard = Some(IosEngine {
         personal,
-        rt,
-        local_device,
-        identity,
-        fingerprint: fingerprint.clone(),
-        inbox_dir: inbox,
         bridge,
-        services,
-        plat_rx: Some(plat_rx),
-        active_peer: Arc::new(tokio::sync::RwLock::new(None)),
-        allow_agent: Arc::new(AtomicBool::new(false)),
-        has_remote_offer: Arc::new(AtomicBool::new(false)),
-        next_remote_shot_id: AtomicU64::new(1),
-        session: None,
+        _rt: rt,
     });
 
     Ok(json!({
@@ -261,303 +214,6 @@ fn init_inner(
         "personal": personal_info,
         "role": format!("{dev_role:?}"),
     }))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_start_listen(
-    port: u16,
-    side: *const c_char,
-    allow_agent: bool,
-) -> *mut c_char {
-    let edge = parse_edge(&read_c_str(side));
-    json_result(start_listen_inner(port, edge, allow_agent))
-}
-
-#[allow(clippy::too_many_lines)]
-fn start_listen_inner(
-    port: u16,
-    side: Edge,
-    allow_agent: bool,
-) -> Result<serde_json::Value, String> {
-    let mut guard = engine_cell().lock().expect("engine lock");
-    let eng = guard
-        .as_mut()
-        .ok_or_else(|| "Unbezel iOS engine not initialized".to_owned())?;
-    if eng.personal.migrated() {
-        return Err("此设备已升级，请从我的设备连接".into());
-    }
-    stop_active(eng);
-
-    let plat_rx = eng
-        .plat_rx
-        .take()
-        .ok_or_else(|| "platform event stream unavailable".to_owned())?;
-
-    let node = {
-        let _enter = eng.rt.enter();
-        QuicNode::bind(
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-            eng.local_device.clone(),
-            eng.identity.clone(),
-            TrustStore::allow_pairing_tofu(),
-            QuicConfig::default(),
-        )
-        .map_err(|e| e.to_string())?
-    };
-    let bound_port = node.local_addr().map_err(|e| e.to_string())?.port();
-    let lan_ip = unbezel_transport::discovery::detect_local_lan_ipv4()
-        .unwrap_or(Ipv4Addr::LOCALHOST);
-    let listen_addr = format!("{lan_ip}:{bound_port}");
-    let fp = eng.fingerprint.clone();
-
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let local_device = eng.local_device.clone();
-    let inbox_dir = eng.inbox_dir.clone();
-    let services = eng.services.clone();
-    let bridge = Arc::clone(&eng.bridge);
-    let active_peer = Arc::clone(&eng.active_peer);
-    let has_remote_offer = Arc::clone(&eng.has_remote_offer);
-    eng.allow_agent.store(allow_agent, Ordering::Relaxed);
-    let allow_flag = Arc::clone(&eng.allow_agent);
-    let addr_copy = listen_addr.clone();
-    let fp_for_task = fp.clone();
-
-    let join = eng.rt.spawn(async move {
-        let mut rx = plat_rx;
-        loop {
-            bridge.emit_state(json!({
-                "mode": "listening",
-                "listen_addr": addr_copy,
-                "port": bound_port,
-                "peer": serde_json::Value::Null,
-            }));
-            bridge.emit_log("info", &format!("正在监听 {addr_copy}，等待 Mac/Windows 连接..."));
-
-            let session = tokio::select! {
-                _ = stop_rx.changed() => break,
-                accepted = node.accept() => match accepted {
-                    Ok(Some(s)) => s,
-                    Ok(None) => break,
-                    Err(e) => {
-                        bridge.emit_log("warn", &format!("接受连接失败: {e}"));
-                        continue;
-                    }
-                }
-            };
-
-            let peer = session.remote_device().clone();
-            let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
-            bridge.emit_state(json!({
-                "mode": "connected",
-                "listen_addr": addr_copy,
-                "port": bound_port,
-                "peer": peer,
-                "rtt_ms": rtt_ms,
-            }));
-            bridge.emit_log(
-                "ok",
-                &format!("已连接 {} ({:?}) | RTT {:.2}ms", peer.id, peer.platform, rtt_ms),
-            );
-
-            let mut cfg = RuntimeConfig::new(side, inbox_dir.clone());
-            cfg.allow_agent = allow_flag.load(Ordering::Relaxed);
-            cfg.permission_policy =
-                unbezel_proto::PermissionPolicy::from_allow_agent(cfg.allow_agent);
-            cfg.local_fingerprint.clone_from(&fp_for_task);
-            cfg.engine_config.heartbeat_timeout_ms = 4_000;
-            let mut handle = match LivePeerRuntime::spawn_reusable(
-                local_device.clone(),
-                session,
-                services.clone(),
-                rx,
-                cfg,
-            ) {
-                Ok(h) => h,
-                Err(e) => {
-                    bridge.emit_log("error", &format!("启动运行时失败: {e}"));
-                    return mpsc::unbounded_channel().1;
-                }
-            };
-            *active_peer.write().await = Some(handle.control());
-            has_remote_offer.store(false, Ordering::Relaxed);
-
-            let mut stopped = false;
-            loop {
-                tokio::select! {
-                    _ = stop_rx.changed() => {
-                        stopped = true;
-                        break;
-                    }
-                    Some(note) = handle.notifications.recv() => {
-                        if handle_note(&bridge, &has_remote_offer, note) {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            *active_peer.write().await = None;
-            has_remote_offer.store(false, Ordering::Relaxed);
-            rx = handle
-                .shutdown_reusable()
-                .await
-                .unwrap_or_else(|_| mpsc::unbounded_channel().1);
-            if stopped {
-                break;
-            }
-        }
-        node.close("stopped");
-        bridge.emit_state(json!({
-            "mode": "idle",
-            "peer": serde_json::Value::Null,
-        }));
-        rx
-    });
-
-    eng.session = Some(ActiveSession { stop_tx, join });
-    Ok(json!({
-        "ok": true,
-        "addr": listen_addr,
-        "port": bound_port,
-        "fingerprint": fp,
-    }))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_connect(
-    target_addr: *const c_char,
-    side: *const c_char,
-    allow_agent: bool,
-) -> *mut c_char {
-    let target = read_c_str(target_addr);
-    let edge = parse_edge(&read_c_str(side));
-    json_result(connect_inner(&target, edge, allow_agent, String::new(), String::new(), 0))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_connect_verified(
-    target: *const c_char, side: *const c_char, allow_agent: bool,
-    expected_id: *const c_char, expected_fp: *const c_char, attempt_id: i64,
-) -> *mut c_char {
-    json_result(connect_inner(&read_c_str(target), parse_edge(&read_c_str(side)), allow_agent,
-        read_c_str(expected_id), read_c_str(expected_fp), attempt_id))
-}
-
-#[allow(clippy::too_many_lines)]
-fn connect_inner(
-    target_str: &str,
-    side: Edge,
-    allow_agent: bool,
-    expected_id: String,
-    expected_fp: String,
-    attempt_id: i64,
-) -> Result<serde_json::Value, String> {
-    let addr: SocketAddr = target_str
-        .trim()
-        .parse()
-        .map_err(|e| format!("无效地址 `{target_str}`: {e}"))?;
-
-    let mut guard = engine_cell().lock().expect("engine lock");
-    let eng = guard
-        .as_mut()
-        .ok_or_else(|| "Unbezel iOS engine not initialized".to_owned())?;
-    if eng.personal.migrated() {
-        return Err("此设备已升级，请从我的设备连接".into());
-    }
-    stop_active(eng);
-
-    let plat_rx = eng
-        .plat_rx
-        .take()
-        .ok_or_else(|| "platform event stream unavailable".to_owned())?;
-
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let local_device = eng.local_device.clone();
-    let identity = eng.identity.clone();
-    let fp_for_task = eng.fingerprint.clone();
-    let inbox_dir = eng.inbox_dir.clone();
-    let services = eng.services.clone();
-    let bridge = Arc::clone(&eng.bridge);
-    let active_peer = Arc::clone(&eng.active_peer);
-    let has_remote_offer = Arc::clone(&eng.has_remote_offer);
-    eng.allow_agent.store(allow_agent, Ordering::Relaxed);
-    let allow_flag = Arc::clone(&eng.allow_agent);
-
-    let join = eng.rt.spawn(async move {
-        let emit = |mut state: serde_json::Value| {
-            state["attempt_id"] = json!(attempt_id);
-            state["target"] = json!(addr.to_string());
-            bridge.emit_state(state);
-        };
-        emit(json!({"mode": "connecting"}));
-        let result = tokio::select! {
-            _ = stop_rx.changed() => {
-                emit(json!({"mode":"idle"}));
-                return plat_rx;
-            }
-            result = unbezel_runtime::mobile_link::dial(local_device.clone(), identity, addr,
-                &expected_id, &expected_fp) => result,
-        };
-        let (node, session) = match result {
-            Ok(pair) => pair,
-            Err(e) => {
-                let mismatch = matches!(e, unbezel_runtime::mobile_link::DialError::IdentityChanged);
-                bridge.emit_log("warn", e.message());
-                emit(json!({"mode":"idle","mismatch":mismatch,"error":e.message()}));
-                return plat_rx;
-            }
-        };
-        let peer = session.remote_device().clone();
-        let fp = session.remote_fingerprint();
-        let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
-        let mut cfg = RuntimeConfig::new(side, inbox_dir);
-        cfg.allow_agent = allow_flag.load(Ordering::Acquire);
-        cfg.permission_policy = unbezel_proto::PermissionPolicy::from_allow_agent(cfg.allow_agent);
-        cfg.local_fingerprint = fp_for_task;
-        cfg.allow_agent_flag = Some(Arc::clone(&allow_flag));
-        cfg.engine_config.heartbeat_timeout_ms = 4_000;
-        let mut handle = match LivePeerRuntime::spawn_reusable(local_device, session, services, plat_rx, cfg) {
-            Ok(h) => h,
-            Err(e) => {
-                bridge.emit_log("error", &format!("启动运行时失败: {e}"));
-                emit(json!({"mode":"idle","error":e}));
-                return mpsc::unbounded_channel().1;
-            }
-        };
-        *active_peer.write().await = Some(handle.control());
-        has_remote_offer.store(false, Ordering::Relaxed);
-        emit(json!({"mode":"connected", "peer":peer, "peer_fp":fp.short_code(),
-            "peer_pin":fp.full_hex(), "rtt_ms":rtt_ms}));
-        bridge.emit_log("ok", &format!("已连接 {} | RTT {:.2}ms", peer.id, rtt_ms));
-        loop {
-            tokio::select! {
-                _ = stop_rx.changed() => break,
-                note = handle.notifications.recv() => {
-                    let Some(note) = note else { break; };
-                    if handle_note(&bridge, &has_remote_offer, note) { break; }
-                }
-            }
-        }
-        *active_peer.write().await = None;
-        has_remote_offer.store(false, Ordering::Relaxed);
-        let rx = handle.shutdown_reusable().await.unwrap_or_else(|_| mpsc::unbounded_channel().1);
-        node.close("done");
-        emit(json!({"mode":"idle"}));
-        rx
-    });
-
-    eng.session = Some(ActiveSession { stop_tx, join });
-    Ok(json!({ "ok": true }))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_stop() {
-    if let Ok(mut guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_mut()
-    {
-        stop_active(eng);
-        eng.bridge.emit_log("info", "已停止当前连接");
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -570,127 +226,7 @@ pub extern "C" fn unbezel_ios_push_clipboard(text: *const c_char) {
         && let Some(eng) = guard.as_ref()
     {
         eng.bridge.update_local_clipboard(val);
-        if eng.personal.migrated() {
-            let _ = eng.personal.request(r#"{"action":"publish"}"#);
-            return;
-        }
-        let peer_lock = Arc::clone(&eng.active_peer);
-        eng.rt.spawn(async move {
-            if let Some(peer) = peer_lock.read().await.clone() {
-                let _ = peer.send(RuntimeCommand::PublishLocalClipboardNow);
-            }
-        });
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_request_remote_paste() {
-    if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        let peer_lock = Arc::clone(&eng.active_peer);
-        let bridge = Arc::clone(&eng.bridge);
-        let has_offer = eng.has_remote_offer.load(Ordering::Relaxed);
-        eng.rt.spawn(async move {
-            let Some(peer) = peer_lock.read().await.clone() else {
-                bridge.emit_log("warn", "尚未连接电脑设备，无法拉取剪贴板");
-                return;
-            };
-            if has_offer {
-                let _ = peer.send(RuntimeCommand::RequestRemoteClipboardPaste {
-                    mime_type: "text/plain".to_owned(),
-                });
-                return;
-            }
-            // No fresh clipboard change advertised since connect; read current remote clipboard directly.
-            match peer
-                .exec_remote_action(AgentAction::ClipboardRead {
-                    mime_type: "text/plain".to_owned(),
-                })
-                .await
-            {
-                Ok(resp) if resp.ok => {
-                    let bytes = resp.clipboard_bytes.unwrap_or_default();
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    if text.is_empty() {
-                        bridge.emit_log("info", "对端剪贴板当前为空（在电脑复制文字后可自动同步）");
-                    } else {
-                        bridge.update_local_clipboard(text.clone());
-                        bridge.emit_clipboard_write(&text);
-                        bridge.emit_log(
-                            "ok",
-                            &format!("已拉取对端当前剪贴板（{} B）", bytes.len()),
-                        );
-                    }
-                }
-                Ok(resp) => {
-                    bridge.emit_log(
-                        "warn",
-                        &format!(
-                            "暂无新剪贴板推送（{}）；请在电脑上复制一次文字后再拉取",
-                            resp.error.as_deref().unwrap_or("未开启远端读取")
-                        ),
-                    );
-                }
-                Err(e) => {
-                    bridge.emit_log("warn", &format!("拉取对端剪贴板失败: {e}"));
-                }
-            }
-        });
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_send_file(path: *const c_char) -> *mut c_char {
-    let path_str = read_c_str(path);
-    let res = if path_str.is_empty() {
-        Err("empty file path".to_owned())
-    } else if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        let peer_lock = Arc::clone(&eng.active_peer);
-        let p = PathBuf::from(path_str);
-        eng.rt.spawn(async move {
-            if let Some(peer) = peer_lock.read().await.clone() {
-                let _ = peer.send(RuntimeCommand::DropFilesToEdge {
-                    edge: Edge::Top,
-                    paths: vec![p],
-                });
-            }
-        });
-        Ok(json!({ "ok": true }))
-    } else {
-        Err("engine not initialized".to_owned())
-    };
-    json_result(res)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_mobile_table(request: *const c_char) {
-    let request = read_c_str(request);
-    if let Ok(guard) = engine_cell().lock() && let Some(eng) = guard.as_ref() {
-        let active = Arc::clone(&eng.active_peer);
-        eng.rt.spawn(async move {
-            if let Some(peer) = active.read().await.clone() {
-                let _ = peer.send(RuntimeCommand::MobileTable(request));
-            }
-        });
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_take_shelf_item(payload_id: u64) {
-    if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        let peer_lock = Arc::clone(&eng.active_peer);
-        eng.rt.spawn(async move {
-            if let Some(peer) = peer_lock.read().await.clone() {
-                let _ = peer.send(RuntimeCommand::TakeShelfItem {
-                    payload_id: PayloadId(payload_id),
-                });
-            }
-        });
+        let _ = eng.personal.request(r#"{"action":"publish"}"#);
     }
 }
 
@@ -702,13 +238,6 @@ pub extern "C" fn unbezel_ios_set_allow_agent(allow_agent: bool) {
         let _ = eng
             .personal
             .request(&json!({"action":"permission", "allow":allow_agent}).to_string());
-        eng.allow_agent.store(allow_agent, Ordering::Relaxed);
-        let peer_lock = Arc::clone(&eng.active_peer);
-        eng.rt.spawn(async move {
-            if let Some(peer) = peer_lock.read().await.clone() {
-                let _ = peer.send(RuntimeCommand::SetAllowAgent { allow: allow_agent });
-            }
-        });
         eng.bridge.emit_log(
             if allow_agent { "warn" } else { "info" },
             if allow_agent {
@@ -753,223 +282,20 @@ pub unsafe extern "C" fn unbezel_ios_complete_screenshot(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_request_remote_screenshot(max_width: u32) -> *mut c_char {
-    let res = if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        let req_id = eng.next_remote_shot_id.fetch_add(1, Ordering::Relaxed);
-        let peer_lock = Arc::clone(&eng.active_peer);
-        let bridge = Arc::clone(&eng.bridge);
-        eng.rt.spawn(async move {
-            let peer = peer_lock.read().await.clone();
-            let ev = mobile_link::request_remote_screenshot_event(peer, req_id, max_width).await;
-            bridge.emit_event(&ev);
-        });
-        Ok(json!({ "ok": true, "request_id": req_id }))
-    } else {
-        Err("engine not initialized".to_owned())
-    };
-    json_result(res)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_remote_move(x_px: f32, y_px: f32) -> *mut c_char {
-    dispatch_remote_action(mobile_link::pointer_move_action(x_px, y_px))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_remote_click(
-    x_px: f32,
-    y_px: f32,
-    button: u8,
-    count: u8,
-) -> *mut c_char {
-    dispatch_remote_action(mobile_link::pointer_click_action(x_px, y_px, button, count))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_remote_scroll(dx: f32, dy: f32) -> *mut c_char {
-    dispatch_remote_action(mobile_link::pointer_scroll_action(dx, dy))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_remote_type_text(text: *const c_char) -> *mut c_char {
-    let s = read_c_str(text);
-    if s.is_empty() {
-        return json_result(Err("empty text".to_owned()));
-    }
-    dispatch_remote_action(mobile_link::keyboard_type_text_action(s))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_send_remote_action_json(action_json: *const c_char) -> *mut c_char {
-    let raw = read_c_str(action_json);
-    match serde_json::from_str::<AgentAction>(&raw) {
-        Ok(action) => dispatch_remote_action(action),
-        Err(e) => json_result(Err(format!("invalid AgentAction JSON: {e}"))),
-    }
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_detect_lan_ip() -> *mut c_char {
     let ip = mobile_link::detect_lan_ip();
     into_c_string(&json!({ "ip": ip }).to_string())
 }
 
-fn dispatch_remote_action(action: AgentAction) -> *mut c_char {
-    let res = if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        let peer_lock = Arc::clone(&eng.active_peer);
-        let bridge = Arc::clone(&eng.bridge);
-        eng.rt.spawn(async move {
-            let peer = peer_lock.read().await.clone();
-            let ev = mobile_link::exec_remote_action_event(peer, action).await;
-            bridge.emit_event(&ev);
-        });
-        Ok(json!({ "ok": true }))
-    } else {
-        Err("engine not initialized".to_owned())
-    };
-    json_result(res)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_check_connection() {
-    if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        let active_peer = Arc::clone(&eng.active_peer);
-        eng.rt.spawn(async move {
-            if let Some(peer) = active_peer.read().await.as_ref() {
-                let _ = peer.send(RuntimeCommand::CheckConnection);
-            }
-        });
-    }
-}
-
 fn personal_request(raw: &str) -> Result<serde_json::Value, String> {
-    let mut guard = engine_cell().lock().map_err(|_| "engine lock")?;
-    let eng = guard.as_mut().ok_or("engine not initialized")?;
-    eng.personal.clone().submit(raw, || stop_active(eng))
+    let guard = engine_cell().lock().map_err(|_| "engine lock")?;
+    let eng = guard.as_ref().ok_or("engine not initialized")?;
+    eng.personal.request(raw)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_personal(request: *const c_char) -> *mut c_char {
     json_result(personal_request(&read_c_str(request)))
-}
-
-fn stop_active(eng: &mut IosEngine) {
-    if let Some(active) = eng.session.take() {
-        let _ = active.stop_tx.send(true);
-        if let Ok(rx) = eng.rt.block_on(active.join) {
-            eng.plat_rx = Some(rx);
-        }
-    }
-}
-
-fn handle_note(
-    bridge: &IosPlatformBridge,
-    has_remote_offer: &AtomicBool,
-    note: RuntimeNotification,
-) -> bool {
-    match note {
-        RuntimeNotification::FocusChanged(s) => {
-            bridge.emit_log("info", &format!("焦点 -> {} ({:?})", s.active_device, s.reason));
-            false
-        }
-        RuntimeNotification::ClipboardOfferReceived(offer) => {
-            has_remote_offer.store(true, Ordering::Relaxed);
-            bridge.emit_log(
-                "info",
-                &format!(
-                    "收到来自 {} 的惰性剪贴板 #{} ({} B)",
-                    offer.source, offer.id.0, offer.total_bytes
-                ),
-            );
-            false
-        }
-        RuntimeNotification::ClipboardMaterialized {
-            mime_type,
-            bytes_len,
-            elapsed,
-            ..
-        } => {
-            bridge.emit_log(
-                "ok",
-                &format!(
-                    "已同步对端剪贴板（{mime_type}, {bytes_len} B, {:.1}ms）",
-                    elapsed.as_secs_f64() * 1000.0
-                ),
-            );
-            false
-        }
-        RuntimeNotification::MobileTable(value) => {
-            bridge.emit_event(&json!({"type":"mobile_table","payload":value}));
-            false
-        }
-        RuntimeNotification::ShelfParked(item) => {
-            let summary = match &item.offer.kind {
-                PayloadKind::Files { entries } if entries.len() == 1 => {
-                    entries[0].relative_path.clone()
-                }
-                PayloadKind::Files { entries } if !entries.is_empty() => {
-                    format!("{} 等 {} 个文件", entries[0].relative_path, entries.len())
-                }
-                _ => "共享文件".to_owned(),
-            };
-            bridge.emit_shelf_parked(
-                item.offer.id.0,
-                item.offer.source.as_str(),
-                &summary,
-                item.offer.total_bytes,
-            );
-            bridge.emit_log(
-                "info",
-                &format!(
-                    "收到 {} 发来的文件「{summary}」（{} B）",
-                    item.offer.source, item.offer.total_bytes
-                ),
-            );
-            false
-        }
-        RuntimeNotification::ShelfFileReceived {
-            relative_path,
-            saved_path,
-            bytes_transferred,
-            blake3_hex,
-            ..
-        } => {
-            bridge.emit_file_received(
-                &relative_path,
-                &saved_path.display().to_string(),
-                bytes_transferred,
-                &blake3_hex[..12.min(blake3_hex.len())],
-            );
-            bridge.emit_log(
-                "ok",
-                &format!("已接收文件：{relative_path} ({bytes_transferred} B, BLAKE3 OK)"),
-            );
-            false
-        }
-        RuntimeNotification::Warning(w) => {
-            bridge.emit_log("warn", &w);
-            false
-        }
-        RuntimeNotification::Disconnected(r) => {
-            bridge.emit_log("warn", &format!("连接断开：{r}"));
-            true
-        }
-    }
-}
-
-fn parse_edge(raw: &str) -> Edge {
-    match raw.to_ascii_lowercase().as_str() {
-        "left" => Edge::Left,
-        "right" => Edge::Right,
-        "bottom" => Edge::Bottom,
-        _ => Edge::Top,
-    }
 }
 
 #[cfg(test)]
@@ -983,14 +309,20 @@ mod tests {
     }
 
     #[test]
-    fn c_abi_init_listen_stop_and_lan_ip_roundtrip() {
+    fn c_abi_init_starts_personal_listener_and_returns_lan_ip() {
         let collected = Box::new(Mutex::new(Vec::<String>::new()));
         let user_ptr = std::ptr::from_ref(&*collected).cast_mut().cast::<c_void>();
 
         let id = CString::new("ipad-test").unwrap();
         let name = CString::new("iPad Air M4").unwrap();
         let role = CString::new("pocket").unwrap();
-        let inbox = CString::new(std::env::temp_dir().join("unbezel-ios-test").to_string_lossy().as_ref()).unwrap();
+        let inbox = CString::new(
+            std::env::temp_dir()
+                .join("unbezel-ios-test")
+                .to_string_lossy()
+                .as_ref(),
+        )
+        .unwrap();
 
         let init_ptr = unbezel_ios_init(
             id.as_ptr(),
@@ -1011,15 +343,7 @@ mod tests {
         assert_eq!(init_json["ok"], true);
         assert_eq!(init_json["role"], "Pocket");
 
-        let side = CString::new("bottom").unwrap();
-        let listen_ptr = unbezel_ios_start_listen(0, side.as_ptr(), false);
-        let listen_json: serde_json::Value =
-            serde_json::from_str(&read_c_str(listen_ptr)).expect("valid listen json");
-        unsafe { unbezel_ios_free_string(listen_ptr) };
-        assert_eq!(listen_json["ok"], true);
-        assert!(listen_json["port"].as_u64().unwrap_or(0) > 0);
-
-        unbezel_ios_stop();
+        assert!(init_json["personal"]["port"].as_u64().unwrap_or(0) > 0);
 
         let ip_ptr = unbezel_ios_detect_lan_ip();
         let ip_json: serde_json::Value =

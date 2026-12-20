@@ -1,6 +1,6 @@
 //! The UI and IPC clients see the same set that will be rechecked on dispatch.
 use super::{
-    BackendState, DeviceId, HubCommand, HubPeerSnapshot, PeerRelation, UpdateStage, UpdateTarget,
+    BackendState, DeviceId, HubCommand, HubPeerSnapshot, UpdateStage, UpdateTarget,
     UpdateTriggerRequest, now_epoch_ms, start_local_download_and_install, start_local_update_check,
 };
 use unbezel_runtime::personal::updates::{UpdateInfo, Updates};
@@ -18,12 +18,7 @@ impl BackendState {
     }
 
     fn is_update_peer(&self, p: &HubPeerSnapshot) -> bool {
-        p.connected
-            && if self.personal.has_history() {
-                self.personal.allows(&p.fingerprint.to_ascii_lowercase())
-            } else {
-                self.peer_relation_for_device(p.device.id.as_str()) == PeerRelation::Personal
-            }
+        p.connected && self.personal.allows(&p.fingerprint.to_ascii_lowercase())
     }
 
     fn current_requester(&self, sender: &Requester) -> bool {
@@ -37,7 +32,7 @@ impl BackendState {
 
     pub(super) fn updates(&self) -> Updates {
         let now = now_epoch_ms();
-        let mut view = self.personal.updates(
+        self.personal.updates(
             self.local_device.id.as_str(),
             self.local_device.platform,
             &self.update_info(),
@@ -48,34 +43,7 @@ impl BackendState {
                     .find(|p| p.connected && p.fingerprint.eq_ignore_ascii_case(fp))
                     .map(|p| p.generation)
             },
-        );
-        if !self.personal.has_history() {
-            for p in self
-                .connected_peers
-                .iter()
-                .filter(|p| self.is_update_peer(p))
-            {
-                let id = p.device.id.as_str();
-                let info = self
-                    .peer_updates
-                    .get(id)
-                    .filter(|s| s.platform == p.device.platform)
-                    .map(|s| UpdateInfo::desktop(s, "stable"));
-                view.add(
-                    &p.fingerprint,
-                    "",
-                    info.as_ref().map_or(0, |s| s.at_ms),
-                    id,
-                    p.device.platform,
-                    false,
-                    false,
-                    Some(p.generation),
-                    info.as_ref(),
-                    now,
-                );
-            }
-        }
-        view
+        )
     }
 
     pub(super) fn tray_update_summary(&self) -> (Option<String>, usize, bool) {
@@ -97,24 +65,7 @@ impl BackendState {
     }
 
     pub(super) fn broadcast_local_update_status(&self) {
-        if self.personal.has_history() {
-            self.publish_personal_update();
-        } else if let Some(hub) = &self.hub_client {
-            for peer in self
-                .connected_peers
-                .iter()
-                .filter(|p| self.is_update_peer(p))
-            {
-                let _ = hub.send(HubCommand::IfCurrent {
-                    device: peer.device.id.clone(),
-                    generation: peer.generation,
-                    command: Box::new(HubCommand::SendUpdateStatus {
-                        target: peer.device.id.clone(),
-                        status: self.local_update.clone(),
-                    }),
-                });
-            }
-        }
+        self.publish_personal_update();
     }
 
     fn send_update(&self, peer: &HubPeerSnapshot, request: UpdateTriggerRequest) -> bool {
@@ -204,14 +155,7 @@ impl BackendState {
             && request.target_version == self.local_update.available_version
             && request.channel == self.update_channel
             && request.manifest_url.is_none()
-            && if self.personal.has_history() {
-                self.personal.accepts_update(request, now)
-            } else {
-                self.updates()
-                    .devices
-                    .first()
-                    .is_some_and(|r| r.target.is_some())
-            };
+            && self.personal.accepts_update(request, now);
         if !valid {
             self.push_log(
                 "warn",

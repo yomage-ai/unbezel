@@ -29,10 +29,7 @@ impl Peer {
             info.clone(),
             identity,
             TrustStore::allow_pairing_tofu(),
-            QuicConfig {
-                accept_personal_links: true,
-                ..Default::default()
-            },
+            QuicConfig::app_listener(),
         )
         .unwrap();
         Self {
@@ -78,6 +75,37 @@ impl Peer {
         .await
         .unwrap_or_else(|_| panic!("{}: {:?}", self.info.id, self.space.devices()));
     }
+}
+
+#[tokio::test]
+async fn old_connections_are_rejected_and_each_device_joins_once() {
+    use PersonalLink::{Pair, Resume};
+    let win = Peer::new("windows", Platform::Windows);
+    let mac = Peer::new("mac", Platform::MacOs);
+    let phone = Peer::new("android", Platform::Android);
+    let win_code = win.node.fingerprint().short_code();
+    let phone_code = phone.node.fingerprint().short_code();
+    let addr = mac.node.local_addr().unwrap();
+    for client in [&win, &phone] {
+        assert!(client.node.connect(addr).await.is_err());
+    }
+    assert!(mac.space.devices().is_empty());
+    assert!(win.space.reconnect_candidate(&phone_code).is_none());
+
+    let _desktop = win.connect(&mac, Pair).await.unwrap();
+    assert!(mac.space.has_code(&win_code));
+    assert!(!mac.space.has_code(&phone_code));
+    assert_eq!(win.space.devices().len(), 1);
+
+    let _mobile = mac.connect(&phone, Pair).await.unwrap();
+    win.wait(2).await;
+    assert!(mac.space.has_code(&phone_code));
+    assert_eq!(
+        win.space.reconnect_candidate(&phone_code),
+        Some(phone.space.owner.clone())
+    );
+    assert_eq!(win.reload().devices().len(), 2);
+    let _automatic = win.connect(&phone, Resume).await.unwrap();
 }
 
 #[tokio::test]
