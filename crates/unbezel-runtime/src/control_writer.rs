@@ -303,11 +303,13 @@ impl EntryWarpTracker {
 /// Maximum per-axis displacement folded into one receiver-side `PointerDelta` batch so OS
 /// pointer acceleration (e.g. Windows Enhanced Pointer Precision) is not distorted.
 const MAX_COALESCED_RX_DELTA_PX: f32 = 128.0;
+/// Maximum per-axis scroll units folded into one receiver-side `Scroll` batch.
+const MAX_COALESCED_RX_SCROLL_UNITS: f32 = 16.0;
 
 /// Returns `true` only when `(ndx, ndy)` can be folded into `(total_dx, total_dy)` without
 /// collapsing an edge-sensitive direction reversal or exceeding [`MAX_COALESCED_RX_DELTA_PX`].
 pub(crate) fn can_coalesce_rx_delta(total_dx: f32, total_dy: f32, ndx: f32, ndy: f32) -> bool {
-    if !ndx.is_finite() || !ndy.is_finite() {
+    if !total_dx.is_finite() || !total_dy.is_finite() || !ndx.is_finite() || !ndy.is_finite() {
         return false;
     }
     if (total_dx * ndx) < 0.0 || (total_dy * ndy) < 0.0 {
@@ -315,6 +317,19 @@ pub(crate) fn can_coalesce_rx_delta(total_dx: f32, total_dy: f32, ndx: f32, ndy:
     }
     (total_dx + ndx).abs() <= MAX_COALESCED_RX_DELTA_PX
         && (total_dy + ndy).abs() <= MAX_COALESCED_RX_DELTA_PX
+}
+
+/// Returns `true` only when consecutive receiver-side `Scroll` deltas can be folded together
+/// without collapsing a direction reversal or exceeding [`MAX_COALESCED_RX_SCROLL_UNITS`].
+pub(crate) fn can_coalesce_rx_scroll(total_dx: f32, total_dy: f32, ndx: f32, ndy: f32) -> bool {
+    if !total_dx.is_finite() || !total_dy.is_finite() || !ndx.is_finite() || !ndy.is_finite() {
+        return false;
+    }
+    if (total_dx * ndx) < 0.0 || (total_dy * ndy) < 0.0 {
+        return false;
+    }
+    (total_dx + ndx).abs() <= MAX_COALESCED_RX_SCROLL_UNITS
+        && (total_dy + ndy).abs() <= MAX_COALESCED_RX_SCROLL_UNITS
 }
 
 /// Drains immediately queued consecutive `PointerDelta` or `Scroll` events from `rx` into a
@@ -540,5 +555,19 @@ mod tests {
         assert!(!can_coalesce_rx_delta(0.0, -12.0, 0.0, 4.0));
         // Oversized single-axis sum must split to preserve OS acceleration curves:
         assert!(!can_coalesce_rx_delta(80.0, 0.0, 80.0, 0.0));
+    }
+
+    #[test]
+    fn rx_scroll_coalescing_preserves_direction_reversals_and_unit_cap() {
+        assert!(can_coalesce_rx_scroll(0.0, -0.3, 0.0, -0.4));
+        assert!(can_coalesce_rx_scroll(0.2, -0.5, 0.3, 0.0));
+        // Direction reversal on Y or X must split:
+        assert!(!can_coalesce_rx_scroll(0.0, -0.5, 0.0, 0.2));
+        assert!(!can_coalesce_rx_scroll(0.5, 0.0, -0.2, 0.0));
+        // Oversized scroll sum must split:
+        assert!(!can_coalesce_rx_scroll(0.0, -10.0, 0.0, -8.0));
+        // Non-finite inputs must never coalesce:
+        assert!(!can_coalesce_rx_scroll(0.0, f32::NAN, 0.0, -1.0));
+        assert!(!can_coalesce_rx_scroll(0.0, -1.0, 0.0, f32::INFINITY));
     }
 }

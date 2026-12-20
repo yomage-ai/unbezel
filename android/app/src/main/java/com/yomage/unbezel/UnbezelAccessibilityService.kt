@@ -13,13 +13,16 @@ import android.os.SystemClock
 import android.view.Display
 import android.view.Gravity
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import java.io.ByteArrayOutputStream
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Rootless Android input & screen-capture engine powered by AccessibilityService.
@@ -31,6 +34,39 @@ class UnbezelAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: UnbezelAccessibilityService? = null
             private set
+
+        private const val SCROLL_DP_PER_UNIT = 24f
+        private const val SCROLL_MIN_PX_PER_UNIT = 36f
+        private const val SCROLL_MAX_PX_PER_UNIT = 120f
+        private const val SCROLL_MIN_MOVE_PX = 2f
+        private const val SCROLL_MAX_SEGMENT_PX = 240f
+        private const val SCROLL_MAX_PENDING_PX = 900f
+        private const val SCROLL_SEGMENT_MIN_MS = 16L
+        private const val SCROLL_SEGMENT_MAX_MS = 32L
+        private const val SCROLL_LIFT_DURATION_MS = 16L
+        private const val SCROLL_IDLE_LIFT_MS = 90L
+        private const val SCROLL_PENDING_EXPIRE_MS = 250L
+        private const val SCROLL_CALLBACK_TIMEOUT_MS = 1_000L
+        private const val SCROLL_REANCHOR_DISTANCE_PX = 120f
+        private const val MAX_PENDING_POINTER_GESTURES = 8
+    }
+
+    private data class ScrollBounds(
+        val minX: Float,
+        val maxX: Float,
+        val minY: Float,
+        val maxY: Float,
+    )
+
+    private sealed class PendingPointerGesture {
+        data class Tap(val x: Float, val y: Float) : PendingPointerGesture()
+        data class Drag(
+            val x1: Float,
+            val y1: Float,
+            val x2: Float,
+            val y2: Float,
+            val durationMs: Long,
+        ) : PendingPointerGesture()
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -73,6 +109,134 @@ class UnbezelAccessibilityService : AccessibilityService() {
     private var dragStartX = 0f
     private var dragStartY = 0f
 
+    // Cross-thread coalescing mailbox for incoming scroll events (written on JNI thread, drained on mainHandler).
+    private val scrollLock = Any()
+    private var scrollMailboxEpoch = 0L
+    private var queuedScrollEpoch = 0L
+    private var queuedScrollX = 0f
+    private var queuedScrollY = 0f
+    private var queuedScrollDx = 0f
+    private var queuedScrollDy = 0f
+    private var queuedScrollResetPending = false
+    private var scrollDrainScheduled = false
+    private var scrollDrainScheduledEpoch = -1L
+
+    // Main-thread serialized gesture & continuous scroll state (uses API 26+ continueStroke to avoid ACTION_CANCEL churn).
+    private var scrollActiveStroke: GestureDescription.StrokeDescription? = null
+    private var scrollActiveSessionEpoch = 0L
+    private var scrollPendingEpoch = 0L
+    private var gestureInFlight = false
+    private var gestureDispatching = false
+    private var gestureRecoveryAttempted = false
+    private var gestureToken = 0L
+    private var scrollAnchorX = 0f
+    private var scrollAnchorY = 0f
+    private var scrollAnchorValid = false
+    private var scrollFingerX = 0f
+    private var scrollFingerY = 0f
+    private var scrollPendingDxPx = 0f
+    private var scrollPendingDyPx = 0f
+    private var scrollFinishRequested = false
+    private val pendingPointerGestures = ArrayDeque<PendingPointerGesture>()
+
+    private fun drainScrollOnMain(expectedEpoch: Long) {
+        val xPx: Float
+        val yPx: Float
+        val dx: Float
+        val dy: Float
+        val resetPending: Boolean
+        val epoch: Long
+        synchronized(scrollLock) {
+            if (queuedScrollEpoch != expectedEpoch) return
+            scrollDrainScheduled = false
+            scrollDrainScheduledEpoch = -1L
+            xPx = queuedScrollX
+            yPx = queuedScrollY
+            dx = queuedScrollDx
+            dy = queuedScrollDy
+            resetPending = queuedScrollResetPending
+            epoch = queuedScrollEpoch
+            queuedScrollDx = 0f
+            queuedScrollDy = 0f
+            queuedScrollResetPending = false
+        }
+        if (dragActive || (dx == 0f && dy == 0f)) return
+
+        val epochChanged = epoch > scrollPendingEpoch
+        val movedToNewTarget = epochChanged || resetPending || (
+            scrollAnchorValid &&
+                hypot(xPx - scrollAnchorX, yPx - scrollAnchorY) > SCROLL_REANCHOR_DISTANCE_PX
+            )
+        if (movedToNewTarget) {
+            // Never transfer pending movement from the previous pane or session to the new target.
+            scrollPendingDxPx = 0f
+            scrollPendingDyPx = 0f
+            mainHandler.removeCallbacks(expirePendingScrollRunnable)
+            if (scrollActiveStroke != null) {
+                scrollFinishRequested = true
+            }
+        }
+        scrollPendingEpoch = max(scrollPendingEpoch, epoch)
+        if (!scrollAnchorValid || movedToNewTarget || scrollActiveStroke == null || scrollFinishRequested) {
+            scrollAnchorX = xPx
+            scrollAnchorY = yPx
+            scrollAnchorValid = true
+        }
+
+        val pxPerUnit = (resources.displayMetrics.density * SCROLL_DP_PER_UNIT)
+            .coerceIn(SCROLL_MIN_PX_PER_UNIT, SCROLL_MAX_PX_PER_UNIT)
+        scrollPendingDxPx = (scrollPendingDxPx + dx * pxPerUnit)
+            .coerceIn(-SCROLL_MAX_PENDING_PX, SCROLL_MAX_PENDING_PX)
+        scrollPendingDyPx = (scrollPendingDyPx + dy * pxPerUnit)
+            .coerceIn(-SCROLL_MAX_PENDING_PX, SCROLL_MAX_PENDING_PX)
+        mainHandler.removeCallbacks(idleScrollLiftRunnable)
+        stepGestureDispatcher()
+    }
+
+    private val continueGestureRunnable = Runnable {
+        stepGestureDispatcher()
+    }
+
+    private val idleScrollLiftRunnable = Runnable {
+        val active = scrollActiveStroke
+        if (active != null && !gestureInFlight) {
+            scrollPendingDxPx = 0f
+            scrollPendingDyPx = 0f
+            dispatchScrollLift(active)
+        }
+    }
+
+    private val expirePendingScrollRunnable = Runnable {
+        if (scrollActiveStroke == null && !gestureInFlight) {
+            scrollPendingDxPx = 0f
+            scrollPendingDyPx = 0f
+            scrollAnchorValid = false
+        }
+    }
+
+    private val gestureCallbackTimeoutRunnable = Runnable {
+        if (!gestureInFlight) return@Runnable
+        val staleActive = scrollActiveStroke
+        gestureToken++
+        gestureInFlight = false
+        scrollActiveStroke = null
+        scrollPendingDxPx = 0f
+        scrollPendingDyPx = 0f
+        scrollFinishRequested = false
+        mainHandler.removeCallbacks(idleScrollLiftRunnable)
+        mainHandler.removeCallbacks(expirePendingScrollRunnable)
+
+        if (staleActive != null && !gestureRecoveryAttempted) {
+            // Attempt one bounded lift so an accepted continuing stroke does not stay stuck down.
+            gestureRecoveryAttempted = true
+            dispatchScrollLift(staleActive)
+            return@Runnable
+        }
+
+        gestureRecoveryAttempted = false
+        stepGestureDispatcher()
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -91,6 +255,7 @@ class UnbezelAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        resetAllGestureState()
         detachCursorOverlay()
         instance = null
         UnbezelState.accessibilityConnected = false
@@ -177,13 +342,24 @@ class UnbezelAccessibilityService : AccessibilityService() {
     }
 
     fun hideCursor() {
-        dragActive = false
-        mainHandler.post { cursorView?.setPressedFeedback(false) }
+        val boundaryEpoch = advanceScrollMailboxBoundary()
+        mainHandler.post {
+            dragActive = false
+            cursorView?.setPressedFeedback(false)
+            finishScrollSessionOnMain(boundaryEpoch = boundaryEpoch, clearPendingPointers = true)
+        }
         movePointer(-100f, -100f, false)
     }
 
     fun handleMouseButton(xPx: Float, yPx: Float, button: Int, down: Boolean) {
+        val boundaryEpoch = if (down) advanceScrollMailboxBoundary() else -1L
         mainHandler.post {
+            if (down) {
+                finishScrollSessionOnMain(
+                    boundaryEpoch = boundaryEpoch,
+                    clearPendingPointers = (button != 0),
+                )
+            }
             when (button) {
                 0 -> { // Left button: tap or drag
                     cursorView?.setPressedFeedback(down)
@@ -202,41 +378,83 @@ class UnbezelAccessibilityService : AccessibilityService() {
                     }
                 }
                 1 -> { // Right button -> Android Back
-                    if (down) performGlobalAction(GLOBAL_ACTION_BACK)
+                    if (down) {
+                        dragActive = false
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                    }
                 }
                 2 -> { // Middle button -> Android Home
-                    if (down) performGlobalAction(GLOBAL_ACTION_HOME)
+                    if (down) {
+                        dragActive = false
+                        performGlobalAction(GLOBAL_ACTION_HOME)
+                    }
                 }
                 3 -> { // Back button -> Back
-                    if (down) performGlobalAction(GLOBAL_ACTION_BACK)
+                    if (down) {
+                        dragActive = false
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                    }
                 }
                 4 -> { // Forward button -> Recents
-                    if (down) performGlobalAction(GLOBAL_ACTION_RECENTS)
+                    if (down) {
+                        dragActive = false
+                        performGlobalAction(GLOBAL_ACTION_RECENTS)
+                    }
                 }
             }
         }
     }
 
     fun handleScroll(xPx: Float, yPx: Float, dx: Float, dy: Float) {
-        mainHandler.post {
-            val dm = resources.displayMetrics
-            val cx = xPx.coerceIn(40f, dm.widthPixels - 40f)
-            val cy = yPx.coerceIn(120f, dm.heightPixels - 120f)
-            val stepY = (dy * 65f).coerceIn(-360f, 360f)
-            val stepX = (dx * 65f).coerceIn(-360f, 360f)
-            if (hypot(stepX, stepY) < 4f) return@post
-            val endX = (cx + stepX).coerceIn(20f, dm.widthPixels - 20f)
-            val endY = (cy + stepY).coerceIn(40f, dm.heightPixels - 40f)
-            dispatchDrag(cx, cy, endX, endY, 120L)
+        if (!dx.isFinite() || !dy.isFinite() || (dx == 0f && dy == 0f)) return
+        val postEpoch: Long?
+        synchronized(scrollLock) {
+            val sameEpoch = queuedScrollEpoch == scrollMailboxEpoch
+            val hasQueued = sameEpoch && (queuedScrollDx != 0f || queuedScrollDy != 0f)
+            if (hasQueued && hypot(xPx - queuedScrollX, yPx - queuedScrollY) > SCROLL_REANCHOR_DISTANCE_PX) {
+                queuedScrollDx = dx
+                queuedScrollDy = dy
+                queuedScrollResetPending = true
+            } else if (sameEpoch) {
+                queuedScrollDx += dx
+                queuedScrollDy += dy
+            } else {
+                queuedScrollDx = dx
+                queuedScrollDy = dy
+                queuedScrollResetPending = false
+            }
+            queuedScrollEpoch = scrollMailboxEpoch
+            queuedScrollX = xPx
+            queuedScrollY = yPx
+            if (scrollDrainScheduled && scrollDrainScheduledEpoch == scrollMailboxEpoch) {
+                postEpoch = null
+            } else {
+                scrollDrainScheduled = true
+                scrollDrainScheduledEpoch = scrollMailboxEpoch
+                postEpoch = scrollMailboxEpoch
+            }
+        }
+        if (postEpoch != null) {
+            mainHandler.post { drainScrollOnMain(postEpoch) }
         }
     }
 
     fun handleKey(keyName: String, down: Boolean) {
         if (!down) return
+        val isNavKey = keyName == "Escape" || keyName == "Home" || keyName == "MetaLeft" || keyName == "MetaRight"
+        val boundaryEpoch = if (isNavKey) advanceScrollMailboxBoundary() else -1L
         mainHandler.post {
             when (keyName) {
-                "Escape" -> performGlobalAction(GLOBAL_ACTION_BACK)
-                "Home", "MetaLeft", "MetaRight" -> performGlobalAction(GLOBAL_ACTION_HOME)
+                "Escape" -> {
+                    dragActive = false
+                    finishScrollSessionOnMain(boundaryEpoch = boundaryEpoch, clearPendingPointers = true)
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+                "Home", "MetaLeft", "MetaRight" -> {
+                    dragActive = false
+                    finishScrollSessionOnMain(boundaryEpoch = boundaryEpoch, clearPendingPointers = true)
+                    performGlobalAction(GLOBAL_ACTION_HOME)
+                }
                 "Backspace" -> mutateFocusedText { existing ->
                     if (existing.isNotEmpty()) existing.dropLast(1) else existing
                 }
@@ -359,19 +577,354 @@ class UnbezelAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun computeScrollBounds(): ScrollBounds {
+        val dm = resources.displayMetrics
+        val width = dm.widthPixels.coerceAtLeast(100).toFloat()
+        val height = dm.heightPixels.coerceAtLeast(100).toFloat()
+        val marginX = max(48f, width * 0.08f).coerceAtMost(width * 0.25f)
+        val topMargin = max(120f, height * 0.10f).coerceAtMost(height * 0.25f)
+        val bottomMargin = max(140f, height * 0.12f).coerceAtMost(height * 0.25f)
+        val minX = marginX
+        val maxX = (width - marginX).coerceAtLeast(minX + 1f)
+        val minY = topMargin
+        val maxY = (height - bottomMargin).coerceAtLeast(minY + 1f)
+        return ScrollBounds(minX, maxX, minY, maxY)
+    }
+
+    private fun clampSegmentDelta(dxPx: Float, dyPx: Float, bounds: ScrollBounds): Pair<Float, Float> {
+        val maxSpan = min(
+            SCROLL_MAX_SEGMENT_PX,
+            min(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) * 0.45f,
+        ).coerceAtLeast(SCROLL_MIN_MOVE_PX)
+        val dist = hypot(dxPx, dyPx)
+        if (dist <= maxSpan || dist <= 0f) {
+            return dxPx to dyPx
+        }
+        val scale = maxSpan / dist
+        return (dxPx * scale) to (dyPx * scale)
+    }
+
+    private fun pickScrollStart(
+        anchorX: Float,
+        anchorY: Float,
+        dxPx: Float,
+        dyPx: Float,
+        bounds: ScrollBounds,
+        minRunwayPx: Float,
+    ): Pair<Float, Float> {
+        var startX = anchorX.coerceIn(bounds.minX, bounds.maxX)
+        var startY = anchorY.coerceIn(bounds.minY, bounds.maxY)
+
+        // Keep the cursor coordinate on each axis whenever the intended segment fits.
+        // Only shift along a genuinely constrained axis, by the minimum needed to fit.
+        val needX = abs(dxPx)
+        val needY = abs(dyPx)
+        if (dxPx < 0f && startX - bounds.minX < needX) {
+            val targetRunway = if (needX >= needY) max(needX, minRunwayPx) else needX
+            startX = (bounds.minX + targetRunway).coerceIn(bounds.minX, bounds.maxX)
+        } else if (dxPx > 0f && bounds.maxX - startX < needX) {
+            val targetRunway = if (needX >= needY) max(needX, minRunwayPx) else needX
+            startX = (bounds.maxX - targetRunway).coerceIn(bounds.minX, bounds.maxX)
+        }
+
+        if (dyPx < 0f && startY - bounds.minY < needY) {
+            val targetRunway = if (needY >= needX) max(needY, minRunwayPx) else needY
+            startY = (bounds.minY + targetRunway).coerceIn(bounds.minY, bounds.maxY)
+        } else if (dyPx > 0f && bounds.maxY - startY < needY) {
+            val targetRunway = if (needY >= needX) max(needY, minRunwayPx) else needY
+            startY = (bounds.maxY - targetRunway).coerceIn(bounds.minY, bounds.maxY)
+        }
+        return startX to startY
+    }
+
+    private fun computeSegmentDurationMs(distancePx: Float): Long =
+        (SCROLL_SEGMENT_MIN_MS + (distancePx / 20f).toLong())
+            .coerceIn(SCROLL_SEGMENT_MIN_MS, SCROLL_SEGMENT_MAX_MS)
+
+    private fun consumePendingScroll(actualDx: Float, actualDy: Float) {
+        scrollPendingDxPx -= actualDx
+        scrollPendingDyPx -= actualDy
+        if (abs(scrollPendingDxPx) < 0.01f) scrollPendingDxPx = 0f
+        if (abs(scrollPendingDyPx) < 0.01f) scrollPendingDyPx = 0f
+    }
+
+    private fun scheduleIdleScrollLift() {
+        mainHandler.removeCallbacks(idleScrollLiftRunnable)
+        mainHandler.postDelayed(idleScrollLiftRunnable, SCROLL_IDLE_LIFT_MS)
+    }
+
+    private fun stepGestureDispatcher() {
+        if (gestureInFlight) return
+
+        val active = scrollActiveStroke
+        if (active != null && (scrollFinishRequested || pendingPointerGestures.isNotEmpty())) {
+            scrollFinishRequested = false
+            dispatchScrollLift(active)
+            return
+        }
+
+        val nextPointer = pendingPointerGestures.removeFirstOrNull()
+        if (nextPointer != null) {
+            mainHandler.removeCallbacks(idleScrollLiftRunnable)
+            mainHandler.removeCallbacks(expirePendingScrollRunnable)
+            val stroke = when (nextPointer) {
+                is PendingPointerGesture.Tap -> {
+                    val path = Path().apply { moveTo(nextPointer.x, nextPointer.y) }
+                    GestureDescription.StrokeDescription(path, 0L, 40L)
+                }
+                is PendingPointerGesture.Drag -> {
+                    val path = Path().apply {
+                        moveTo(nextPointer.x1, nextPointer.y1)
+                        lineTo(nextPointer.x2, nextPointer.y2)
+                    }
+                    GestureDescription.StrokeDescription(path, 0L, nextPointer.durationMs)
+                }
+            }
+            dispatchTrackedGesture(stroke, willContinue = false, isScrollGesture = false)
+            return
+        }
+
+        stepScrollSession()
+    }
+
+    private fun stepScrollSession() {
+        if (gestureInFlight) return
+
+        val active = scrollActiveStroke
+        val pendingDist = hypot(scrollPendingDxPx, scrollPendingDyPx)
+        val dominantPending = max(abs(scrollPendingDxPx), abs(scrollPendingDyPx))
+        val bounds = computeScrollBounds()
+        val safeSpan = min(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY)
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop.toFloat().coerceAtLeast(8f)
+        val startThreshold = (touchSlop + 4f).coerceAtMost((safeSpan * 0.4f).coerceAtLeast(SCROLL_MIN_MOVE_PX))
+
+        if (active == null) {
+            // Require the dominant axis itself to exceed touchSlop so diagonal sub-slop motion
+            // cannot fall through to a clickable child inside a single-axis ScrollView.
+            if (dominantPending < startThreshold) {
+                mainHandler.removeCallbacks(expirePendingScrollRunnable)
+                if (pendingDist > 0f) {
+                    mainHandler.postDelayed(expirePendingScrollRunnable, SCROLL_PENDING_EXPIRE_MS)
+                }
+                return
+            }
+            mainHandler.removeCallbacks(expirePendingScrollRunnable)
+            val (segDx, segDy) = clampSegmentDelta(scrollPendingDxPx, scrollPendingDyPx, bounds)
+            val (startX, startY) = pickScrollStart(
+                scrollAnchorX,
+                scrollAnchorY,
+                segDx,
+                segDy,
+                bounds,
+                startThreshold,
+            )
+            val targetX = (startX + segDx).coerceIn(bounds.minX, bounds.maxX)
+            val targetY = (startY + segDy).coerceIn(bounds.minY, bounds.maxY)
+            val actualDx = targetX - startX
+            val actualDy = targetY - startY
+            val dominantActual = max(abs(actualDx), abs(actualDy))
+            if (dominantActual < startThreshold - 0.5f) {
+                scrollPendingDxPx = 0f
+                scrollPendingDyPx = 0f
+                return
+            }
+            consumePendingScroll(actualDx, actualDy)
+            val durationMs = computeSegmentDurationMs(hypot(actualDx, actualDy))
+            val path = Path().apply {
+                moveTo(startX, startY)
+                lineTo(targetX, targetY)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs, true)
+            scrollActiveSessionEpoch = scrollPendingEpoch
+            scrollFingerX = targetX
+            scrollFingerY = targetY
+            dispatchTrackedGesture(stroke, willContinue = true, isScrollGesture = true)
+            return
+        }
+
+        if (pendingDist < SCROLL_MIN_MOVE_PX) {
+            scheduleIdleScrollLift()
+            return
+        }
+
+        mainHandler.removeCallbacks(idleScrollLiftRunnable)
+        val (segDx, segDy) = clampSegmentDelta(scrollPendingDxPx, scrollPendingDyPx, bounds)
+        val targetX = (scrollFingerX + segDx).coerceIn(bounds.minX, bounds.maxX)
+        val targetY = (scrollFingerY + segDy).coerceIn(bounds.minY, bounds.maxY)
+        val actualDx = targetX - scrollFingerX
+        val actualDy = targetY - scrollFingerY
+        val actualDist = hypot(actualDx, actualDy)
+        val clippedOnDominantAxis = if (abs(segDy) >= abs(segDx)) {
+            abs(segDy) - abs(actualDy) > 0.5f && abs(actualDy) < SCROLL_MIN_MOVE_PX
+        } else {
+            abs(segDx) - abs(actualDx) > 0.5f && abs(actualDx) < SCROLL_MIN_MOVE_PX
+        }
+        if (actualDist < SCROLL_MIN_MOVE_PX || clippedOnDominantAxis) {
+            // Reached screen boundary along the scroll axis: lift cleanly while keeping
+            // remaining pending deltas so the next stroke resumes with fresh runway.
+            dispatchScrollLift(active)
+            return
+        }
+
+        consumePendingScroll(actualDx, actualDy)
+        val durationMs = computeSegmentDurationMs(actualDist)
+        val path = Path().apply {
+            moveTo(scrollFingerX, scrollFingerY)
+            lineTo(targetX, targetY)
+        }
+        val nextStroke = active.continueStroke(path, 0L, durationMs, true)
+        scrollFingerX = targetX
+        scrollFingerY = targetY
+        dispatchTrackedGesture(nextStroke, willContinue = true, isScrollGesture = true)
+    }
+
+    private fun dispatchScrollLift(active: GestureDescription.StrokeDescription) {
+        mainHandler.removeCallbacks(idleScrollLiftRunnable)
+        val liftPath = Path().apply { moveTo(scrollFingerX, scrollFingerY) }
+        val liftStroke = active.continueStroke(liftPath, 0L, SCROLL_LIFT_DURATION_MS, false)
+        dispatchTrackedGesture(liftStroke, willContinue = false, isScrollGesture = true)
+    }
+
+    private fun dispatchTrackedGesture(
+        stroke: GestureDescription.StrokeDescription,
+        willContinue: Boolean,
+        isScrollGesture: Boolean,
+    ) {
+        val token = ++gestureToken
+        gestureInFlight = true
+        scrollActiveStroke = if (isScrollGesture && willContinue) stroke else null
+        mainHandler.removeCallbacks(gestureCallbackTimeoutRunnable)
+        mainHandler.postDelayed(gestureCallbackTimeoutRunnable, SCROLL_CALLBACK_TIMEOUT_MS)
+
+        val callback = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                if (token != gestureToken) return
+                gestureInFlight = false
+                gestureRecoveryAttempted = false
+                mainHandler.removeCallbacks(gestureCallbackTimeoutRunnable)
+                if (gestureDispatching) {
+                    mainHandler.post(continueGestureRunnable)
+                } else {
+                    stepGestureDispatcher()
+                }
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                if (token != gestureToken) return
+                gestureInFlight = false
+                gestureRecoveryAttempted = false
+                mainHandler.removeCallbacks(gestureCallbackTimeoutRunnable)
+                if (isScrollGesture) {
+                    clearScrollPendingAndStroke()
+                }
+                val hasWork = pendingPointerGestures.isNotEmpty() ||
+                    (!isScrollGesture && (scrollPendingDxPx != 0f || scrollPendingDyPx != 0f))
+                if (hasWork) {
+                    if (gestureDispatching) {
+                        mainHandler.post(continueGestureRunnable)
+                    } else {
+                        stepGestureDispatcher()
+                    }
+                }
+            }
+        }
+
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        gestureDispatching = true
+        val dispatched = try {
+            dispatchGesture(gesture, callback, mainHandler)
+        } finally {
+            gestureDispatching = false
+        }
+        if (!dispatched && token == gestureToken) {
+            gestureInFlight = false
+            gestureRecoveryAttempted = false
+            mainHandler.removeCallbacks(gestureCallbackTimeoutRunnable)
+            if (isScrollGesture) {
+                clearScrollPendingAndStroke()
+            }
+            val hasWork = pendingPointerGestures.isNotEmpty() ||
+                (!isScrollGesture && (scrollPendingDxPx != 0f || scrollPendingDyPx != 0f))
+            if (hasWork) {
+                mainHandler.post(continueGestureRunnable)
+            }
+        }
+    }
+
+    private fun advanceScrollMailboxBoundary(): Long = synchronized(scrollLock) {
+        scrollMailboxEpoch++
+        queuedScrollEpoch = scrollMailboxEpoch
+        queuedScrollDx = 0f
+        queuedScrollDy = 0f
+        queuedScrollResetPending = false
+        scrollDrainScheduled = false
+        scrollDrainScheduledEpoch = -1L
+        scrollMailboxEpoch
+    }
+
+    private fun clearScrollPendingAndStroke() {
+        val boundaryEpoch = advanceScrollMailboxBoundary()
+        scrollActiveStroke = null
+        scrollPendingDxPx = 0f
+        scrollPendingDyPx = 0f
+        scrollPendingEpoch = boundaryEpoch
+        scrollFinishRequested = false
+        scrollAnchorValid = false
+        mainHandler.removeCallbacks(idleScrollLiftRunnable)
+        mainHandler.removeCallbacks(expirePendingScrollRunnable)
+    }
+
+    private fun resetAllGestureState() {
+        clearScrollPendingAndStroke()
+        pendingPointerGestures.clear()
+        gestureToken++
+        gestureInFlight = false
+        gestureRecoveryAttempted = false
+        mainHandler.removeCallbacks(gestureCallbackTimeoutRunnable)
+        mainHandler.removeCallbacks(continueGestureRunnable)
+    }
+
+    private fun finishScrollSessionOnMain(
+        boundaryEpoch: Long,
+        clearPendingPointers: Boolean,
+    ) {
+        if (clearPendingPointers) {
+            pendingPointerGestures.clear()
+        }
+        if (scrollPendingEpoch < boundaryEpoch) {
+            scrollPendingDxPx = 0f
+            scrollPendingDyPx = 0f
+            scrollAnchorValid = false
+            scrollPendingEpoch = boundaryEpoch
+            mainHandler.removeCallbacks(expirePendingScrollRunnable)
+        }
+        mainHandler.removeCallbacks(idleScrollLiftRunnable)
+        val active = scrollActiveStroke
+        if (active == null || scrollActiveSessionEpoch >= boundaryEpoch) {
+            return
+        }
+        if (gestureInFlight) {
+            scrollFinishRequested = true
+        } else {
+            scrollFinishRequested = false
+            dispatchScrollLift(active)
+        }
+    }
+
+    private fun enqueuePointerGesture(gesture: PendingPointerGesture) {
+        if (pendingPointerGestures.size >= MAX_PENDING_POINTER_GESTURES) {
+            pendingPointerGestures.removeFirst()
+        }
+        pendingPointerGestures.addLast(gesture)
+        stepGestureDispatcher()
+    }
+
     private fun dispatchTap(x: Float, y: Float) {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 40L)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        enqueuePointerGesture(PendingPointerGesture.Tap(x, y))
     }
 
     private fun dispatchDrag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
-        val path = Path().apply {
-            moveTo(x1, y1)
-            lineTo(x2, y2)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        enqueuePointerGesture(PendingPointerGesture.Drag(x1, y1, x2, y2, durationMs))
     }
 
     private fun findFocusedEditable(): AccessibilityNodeInfo? {

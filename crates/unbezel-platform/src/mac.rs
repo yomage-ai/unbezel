@@ -111,6 +111,14 @@ const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1: u32 = 11;
 const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2: u32 = 12;
+const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
+const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1: u32 = 93;
+const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2: u32 = 94;
+const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
+const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
+const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+/// CoreGraphics default scale between line-based and pixel-based scrolling (~10 pt/line).
+const MAC_TRACKPAD_POINTS_PER_UNIT: f32 = 10.0;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const UNBEZEL_EVENT_TAG: i64 = 0x554E_425A;
 
@@ -151,6 +159,7 @@ unsafe extern "C" {
     fn CGEventGetFlags(event: CGEventRef) -> u64;
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventCreateMouseEvent(
         source: *mut c_void,
@@ -168,12 +177,13 @@ unsafe extern "C" {
         string_length: usize,
         unicode_string: *const u16,
     );
-    fn CGEventCreateScrollWheelEvent(
+    fn CGEventCreateScrollWheelEvent2(
         source: *mut c_void,
         units: u32,
         wheel_count: u32,
         wheel1: i32,
         wheel2: i32,
+        wheel3: i32,
     ) -> CGEventRef;
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGPreflightScreenCaptureAccess() -> bool;
@@ -1169,6 +1179,102 @@ unsafe extern "C" fn mac_passive_tap_callback(
     event
 }
 
+/// Normalizes a single macOS scroll axis independently into canonical Unbezel scroll units
+/// (`1.0` ≈ one discrete line / ~10 macOS trackpad points).
+fn normalize_mac_scroll_axis(
+    is_continuous: bool,
+    line_delta: i64,
+    point_delta: i64,
+    fixed_delta: f64,
+) -> f32 {
+    let raw = if is_continuous {
+        if point_delta != 0 {
+            (point_delta as f32) / MAC_TRACKPAD_POINTS_PER_UNIT
+        } else if fixed_delta.is_finite() && fixed_delta.abs() >= 1e-3 {
+            fixed_delta as f32
+        } else {
+            0.0
+        }
+    } else if line_delta != 0 {
+        line_delta as f32
+    } else if fixed_delta.is_finite() && fixed_delta.abs() >= 1e-3 {
+        fixed_delta as f32
+    } else {
+        0.0
+    };
+    if raw.is_finite() { raw } else { 0.0 }
+}
+
+/// Normalizes a macOS `kCGEventScrollWheel` event into canonical Unbezel scroll units
+/// (`1.0` ≈ one discrete line / ~10 macOS trackpad points) while preserving smooth sub-line
+/// trackpad pixel deltas independently per axis and dropping zero-delta gesture boundary frames.
+fn normalize_mac_scroll_delta(
+    is_continuous: bool,
+    line_dx: i64,
+    line_dy: i64,
+    point_dx: i64,
+    point_dy: i64,
+    fixed_dx: f64,
+    fixed_dy: f64,
+) -> Option<(f32, f32)> {
+    let dx = normalize_mac_scroll_axis(is_continuous, line_dx, point_dx, fixed_dx);
+    let dy = normalize_mac_scroll_axis(is_continuous, line_dy, point_dy, fixed_dy);
+    if dx == 0.0 && dy == 0.0 {
+        return None;
+    }
+    Some((dx, dy))
+}
+
+/// Accumulates fractional macOS scroll pixels across consecutive `scroll()` calls so sub-pixel
+/// trackpad deltas neither drop to 0 nor over-scroll via independent per-event rounding.
+#[derive(Debug, Default)]
+struct MacScrollAccumulator {
+    rem_x: f64,
+    rem_y: f64,
+}
+
+impl MacScrollAccumulator {
+    fn step_axis(rem: &mut f64, delta_units: f32) -> i32 {
+        let delta = f64::from(delta_units);
+        if (*rem * delta) < 0.0 {
+            *rem = 0.0;
+        }
+        let total = *rem + delta * f64::from(MAC_TRACKPAD_POINTS_PER_UNIT);
+        let biased = if total >= 0.0 {
+            total + 1e-5
+        } else {
+            total - 1e-5
+        };
+        let px = biased
+            .trunc()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i32;
+        let next_rem = total - f64::from(px);
+        *rem = if next_rem.abs() < 1e-4 {
+            0.0
+        } else {
+            next_rem.clamp(-1.0, 1.0)
+        };
+        px
+    }
+
+    fn accumulate(&mut self, dx: f32, dy: f32) -> Option<(i32, i32)> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        let px_x = Self::step_axis(&mut self.rem_x, dx);
+        let px_y = Self::step_axis(&mut self.rem_y, dy);
+        if px_x == 0 && px_y == 0 {
+            return None;
+        }
+        Some((px_x, px_y))
+    }
+
+    fn reset(&mut self) {
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 unsafe extern "C" fn mac_active_tap_callback(
     _proxy: CGEventTapProxy,
@@ -1328,16 +1434,46 @@ unsafe extern "C" fn mac_active_tap_callback(
                     }
                 }
                 K_CG_EVENT_SCROLL_WHEEL => {
-                    let dy = CGEventGetIntegerValueField(
+                    let is_continuous = CGEventGetIntegerValueField(
+                        event,
+                        K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
+                    ) != 0;
+                    let line_dy = CGEventGetIntegerValueField(
                         event,
                         K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
-                    ) as f32;
-                    let dx = CGEventGetIntegerValueField(
+                    );
+                    let line_dx = CGEventGetIntegerValueField(
                         event,
                         K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
-                    ) as f32;
-                    g.dispatcher
-                        .dispatch_unmeasured(PlatformEvent::Scroll { dx, dy, now_ms });
+                    );
+                    let point_dy = CGEventGetIntegerValueField(
+                        event,
+                        K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
+                    );
+                    let point_dx = CGEventGetIntegerValueField(
+                        event,
+                        K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
+                    );
+                    let fixed_dy = CGEventGetDoubleValueField(
+                        event,
+                        K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
+                    );
+                    let fixed_dx = CGEventGetDoubleValueField(
+                        event,
+                        K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
+                    );
+                    if let Some((dx, dy)) = normalize_mac_scroll_delta(
+                        is_continuous,
+                        line_dx,
+                        line_dy,
+                        point_dx,
+                        point_dy,
+                        fixed_dx,
+                        fixed_dy,
+                    ) {
+                        g.dispatcher
+                            .dispatch_unmeasured(PlatformEvent::Scroll { dx, dy, now_ms });
+                    }
                     if locked {
                         return ptr::null_mut();
                     }
@@ -1515,6 +1651,7 @@ struct MacInputInjector {
     held_buttons_mask: AtomicU8,
     held_keys: Mutex<Vec<KeyCode>>,
     held_buttons: Mutex<Vec<MouseButton>>,
+    scroll_accum: Mutex<MacScrollAccumulator>,
     move_delta_calls: AtomicU64,
     warp_calls: AtomicU64,
     inject_latency: HookLatencyTracker,
@@ -1533,6 +1670,7 @@ impl MacInputInjector {
             held_buttons_mask: AtomicU8::new(0),
             held_keys: Mutex::new(Vec::with_capacity(16)),
             held_buttons: Mutex::new(Vec::with_capacity(8)),
+            scroll_accum: Mutex::new(MacScrollAccumulator::default()),
             move_delta_calls: AtomicU64::new(0),
             warp_calls: AtomicU64::new(0),
             inject_latency: HookLatencyTracker::new(),
@@ -1769,15 +1907,24 @@ impl InputInjector for MacInputInjector {
     }
 
     fn scroll(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
+        let Some((px_x, px_y)) = self
+            .scroll_accum
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .accumulate(dx, dy)
+        else {
+            return Ok(());
+        };
         let flags = self.modifier_flags_cache.load(Ordering::Acquire);
-        // SAFETY: Posts synthetic 2-axis CoreGraphics scroll event and releases CF object.
+        // SAFETY: Posts synthetic 2-axis CoreGraphics pixel-unit scroll event and releases CF object.
         unsafe {
-            let ev = CGEventCreateScrollWheelEvent(
+            let ev = CGEventCreateScrollWheelEvent2(
                 ptr::null_mut(),
-                1,
+                K_CG_SCROLL_EVENT_UNIT_PIXEL,
                 2,
-                dy.round() as i32,
-                dx.round() as i32,
+                px_y,
+                px_x,
+                0,
             );
             if !ev.is_null() {
                 CGEventSetFlags(ev, flags);
@@ -1828,6 +1975,10 @@ impl InputInjector for MacInputInjector {
     }
 
     fn release_all(&self) -> Result<(), PlatformError> {
+        self.scroll_accum
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reset();
         let (keys, buttons) = self.drain_held_state();
         for code in keys {
             Self::post_key_raw(code, KeyState::Up, 0);
@@ -3436,5 +3587,67 @@ mod tests {
                 panic!("unexpected local screen capture error: {other}");
             }
         }
+    }
+
+    #[test]
+    fn mac_scroll_normalization_preserves_trackpad_pixel_deltas_and_drops_empty_frames() {
+        // Gentle trackpad movement often reports 0 in integer DeltaAxis1 while PointDeltaAxis1 is non-zero.
+        let (dx, dy) = normalize_mac_scroll_delta(true, 0, 0, 0, -3, 0.0, -0.3)
+            .expect("continuous trackpad pixel delta must not be dropped");
+        assert!((dx - 0.0).abs() < 1e-5);
+        assert!((dy - (-0.3)).abs() < 1e-5);
+
+        // Two-axis continuous trackpad scroll scales 10 points -> 1.0 canonical scroll unit.
+        let (dx, dy) = normalize_mac_scroll_delta(true, 0, -1, 5, -15, 0.5, -1.5)
+            .expect("two-axis continuous delta");
+        assert!((dx - 0.5).abs() < 1e-5);
+        assert!((dy - (-1.5)).abs() < 1e-5);
+
+        // Mixed-axis continuous fallback preserves sub-point movement on the zero-point axis.
+        let (dx, dy) = normalize_mac_scroll_delta(true, 0, 0, 0, -3, 0.04, -0.3)
+            .expect("mixed-axis continuous delta must preserve both axes");
+        assert!((dx - 0.04).abs() < 1e-5);
+        assert!((dy - (-0.3)).abs() < 1e-5);
+
+        // Sub-point continuous fallback uses fixed-point field when point deltas are zero.
+        let (dx, dy) = normalize_mac_scroll_delta(true, 0, 0, 0, 0, 0.0, 0.05)
+            .expect("fixed-point fallback");
+        assert!((dx - 0.0).abs() < 1e-5);
+        assert!((dy - 0.05).abs() < 1e-5);
+
+        // Phase-boundary frames (MayBegin / Ended / MomentumEnd) with zero deltas are dropped.
+        assert!(normalize_mac_scroll_delta(true, 0, 0, 0, 0, 0.0, 0.0).is_none());
+        assert!(normalize_mac_scroll_delta(false, 0, 0, 0, 0, 0.0, 0.0).is_none());
+
+        // Discrete mouse wheel keeps line-based deltas per axis.
+        let (dx, dy) = normalize_mac_scroll_delta(false, 0, 3, 0, 30, 0.25, 3.0)
+            .expect("discrete mouse wheel delta");
+        assert!((dx - 0.25).abs() < 1e-5);
+        assert!((dy - 3.0).abs() < 1e-5);
+
+        // Mac pixel accumulator preserves cumulative fractional displacement without rounding bias.
+        let mut accum = MacScrollAccumulator::default();
+        let mut total_004 = 0;
+        for _ in 0..5 {
+            if let Some((_, py)) = accum.accumulate(0.0, 0.04) {
+                total_004 += py;
+            }
+        }
+        assert_eq!(total_004, 2, "5 * 0.04 units (= 2.0 px) must emit 2 px total");
+
+        let mut accum_half = MacScrollAccumulator::default();
+        let mut total_005 = 0;
+        for _ in 0..10 {
+            if let Some((_, py)) = accum_half.accumulate(0.0, 0.05) {
+                total_005 += py;
+            }
+        }
+        assert_eq!(total_005, 5, "10 * 0.05 units (= 5.0 px) must emit 5 px total without 2x overshoot");
+
+        // Reversing direction clears opposite-sign fractional carry immediately.
+        let mut accum_rev = MacScrollAccumulator::default();
+        assert_eq!(accum_rev.accumulate(0.0, 0.08), None);
+        assert_eq!(accum_rev.accumulate(0.0, -0.1), Some((0, -1)));
+        assert_eq!(accum_rev.accumulate(f32::NAN, 1.0), None);
     }
 }

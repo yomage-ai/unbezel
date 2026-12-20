@@ -50,7 +50,7 @@ use crate::{
     agent_exec::execute_agent_action,
     control_writer::{
         ENTRY_WARP_CAP_PROBE, EntryWarpTracker, PeerControlTx, WarpDecision, can_coalesce_rx_delta,
-        coalesce_platform_event_with_count, spawn_peer_control_writer,
+        can_coalesce_rx_scroll, coalesce_platform_event_with_count, spawn_peer_control_writer,
     },
     drawer_gesture::DrawerGesture,
     log_store::UnbezelLogStore,
@@ -1344,14 +1344,21 @@ fn near_drawer(edge: Edge, display: DisplaySpec, x: f32, y: f32, dragging: bool)
 }
 
 impl DeskHubRuntime {
-    /// Spawns a persistent multi-peer hub runtime onto the current Tokio runtime.
-    #[allow(clippy::too_many_lines)]
-    pub fn spawn(
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn build(
         local_device: DeviceInfo,
         services: PlatformServices,
-        plat_rx: mpsc::UnboundedReceiver<PlatformEvent>,
         config: HubConfig,
-    ) -> Result<DeskHubHandle, String> {
+    ) -> Result<
+        (
+            Self,
+            DeskHubClient,
+            mpsc::UnboundedReceiver<HubCommand>,
+            mpsc::UnboundedReceiver<PeerWireEvent>,
+            mpsc::UnboundedReceiver<HubNotification>,
+        ),
+        String,
+    > {
         let mut layout = SpaceLayout::new();
         layout
             .add_device(PlacedDevice::new(local_device.clone(), 0.0, 0.0))
@@ -1451,6 +1458,18 @@ impl DeskHubRuntime {
             perf_state: PerfLogState::new(now),
             notify_tx,
         };
+        Ok((runtime, client, cmd_rx, wire_rx, notify_rx))
+    }
+
+    /// Spawns a persistent multi-peer hub runtime onto the current Tokio runtime.
+    pub fn spawn(
+        local_device: DeviceInfo,
+        services: PlatformServices,
+        plat_rx: mpsc::UnboundedReceiver<PlatformEvent>,
+        config: HubConfig,
+    ) -> Result<DeskHubHandle, String> {
+        let (runtime, client, cmd_rx, wire_rx, notify_rx) =
+            Self::build(local_device, services, config)?;
 
         let task = tokio::spawn(runtime.run_loop(plat_rx, cmd_rx, wire_rx));
 
@@ -2110,42 +2129,106 @@ impl DeskHubRuntime {
         ev: PeerWireEvent,
         wire_rx: &mut mpsc::UnboundedReceiver<PeerWireEvent>,
     ) -> Option<PeerWireEvent> {
-        if let PeerWireEvent::Datagram {
-            peer_id,
-            conn_gen,
-            frame: DatagramFrame::PointerDelta { dx, dy, .. },
-        } = ev
-        {
-            let mut total_dx = dx;
-            let mut total_dy = dy;
-            let mut merged = 1usize;
-            let mut next_event = None;
-            while merged < MAX_COALESCED_RX_DELTAS {
-                match wire_rx.try_recv() {
-                    Ok(PeerWireEvent::Datagram {
-                        peer_id: next_id,
-                        conn_gen: next_gen,
-                        frame: DatagramFrame::PointerDelta { dx: ndx, dy: ndy, .. },
-                    }) if next_id == peer_id
-                        && next_gen == conn_gen
-                        && can_coalesce_rx_delta(total_dx, total_dy, ndx, ndy) =>
-                    {
-                        total_dx += ndx;
-                        total_dy += ndy;
-                        merged += 1;
+        match ev {
+            PeerWireEvent::Datagram {
+                peer_id,
+                conn_gen,
+                frame: DatagramFrame::PointerDelta { dx, dy, .. },
+            } => {
+                let mut total_dx = dx;
+                let mut total_dy = dy;
+                let mut merged = 1usize;
+                let mut next_event = None;
+                while merged < MAX_COALESCED_RX_DELTAS {
+                    match wire_rx.try_recv() {
+                        Ok(PeerWireEvent::Datagram {
+                            peer_id: next_id,
+                            conn_gen: next_gen,
+                            frame: DatagramFrame::PointerDelta { dx: ndx, dy: ndy, .. },
+                        }) if next_id == peer_id
+                            && next_gen == conn_gen
+                            && can_coalesce_rx_delta(total_dx, total_dy, ndx, ndy) =>
+                        {
+                            total_dx += ndx;
+                            total_dy += ndy;
+                            merged += 1;
+                        }
+                        Ok(other) => {
+                            next_event = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
                     }
-                    Ok(other) => {
-                        next_event = Some(other);
-                        break;
-                    }
-                    Err(_) => break,
                 }
+                self.handle_incoming_pointer_delta(&peer_id, conn_gen, total_dx, total_dy, merged);
+                next_event
             }
-            self.handle_incoming_pointer_delta(&peer_id, conn_gen, total_dx, total_dy, merged);
-            return next_event;
+            PeerWireEvent::Datagram {
+                peer_id,
+                conn_gen,
+                frame: DatagramFrame::Scroll { dx, dy, .. },
+            } => {
+                let mut total_dx = dx;
+                let mut total_dy = dy;
+                let mut merged = 1usize;
+                let mut next_event = None;
+                while merged < MAX_COALESCED_RX_DELTAS {
+                    match wire_rx.try_recv() {
+                        Ok(PeerWireEvent::Datagram {
+                            peer_id: next_id,
+                            conn_gen: next_gen,
+                            frame: DatagramFrame::Scroll { dx: ndx, dy: ndy, .. },
+                        }) if next_id == peer_id
+                            && next_gen == conn_gen
+                            && can_coalesce_rx_scroll(total_dx, total_dy, ndx, ndy) =>
+                        {
+                            total_dx += ndx;
+                            total_dy += ndy;
+                            merged += 1;
+                        }
+                        Ok(other) => {
+                            next_event = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                self.handle_incoming_scroll(&peer_id, conn_gen, total_dx, total_dy, merged);
+                next_event
+            }
+            other => {
+                self.handle_wire_event(other).await;
+                None
+            }
         }
-        self.handle_wire_event(ev).await;
-        None
+    }
+
+    fn handle_incoming_scroll(
+        &mut self,
+        peer_id: &DeviceId,
+        conn_gen: u64,
+        dx: f32,
+        dy: f32,
+        merged: usize,
+    ) {
+        let allows_motion = {
+            let Some(peer) = self.peers.get_mut(peer_id) else {
+                return;
+            };
+            if peer.conn_gen != conn_gen {
+                return;
+            }
+            peer.last_activity = Instant::now();
+            peer.entry_warp.allows_motion()
+        };
+        self.flight.inc_datagrams_rx_by(merged as u64);
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
+        if !allows_motion || !self.authorize_input_event(peer_id, true) {
+            return;
+        }
+        let _ = self.injector.scroll(dx, dy);
     }
 
     fn handle_incoming_pointer_delta(
@@ -3437,6 +3520,9 @@ impl DeskHubRuntime {
                 }
             }
             DatagramFrame::Scroll { dx, dy, .. } => {
+                if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+                    return;
+                }
                 let allows_motion = self
                     .peers
                     .get(peer_id)
@@ -7777,6 +7863,13 @@ mod tests {
             (x3 - 60.0).abs() < 1.0 && (y3 - 200.0).abs() < 1.0,
             "delayed warp/motion after FocusLeave(gen=5) must be ignored, got ({x3}, {y3})"
         );
+        assert!(
+            !mock_b
+                .injected_actions()
+                .iter()
+                .any(|a| matches!(a, unbezel_platform::mock::InjectedAction::Scroll(..))),
+            "delayed Scroll after FocusLeave(gen=5) must never be injected"
+        );
 
         // 4. Rapid re-entry where newer PointerWarp(seq=7) arrives BEFORE obsolete FocusLeave(gen=5):
         //    stale FocusLeave(5) must NOT release gen-7's held key or active lease!
@@ -7997,5 +8090,127 @@ mod tests {
         node_legacy.close("done");
         let _ = hub_a.shutdown().await;
         let _ = hub_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn incoming_scroll_coalescing_enforces_ordering_caps_conn_gen_and_auth() {
+        use unbezel_platform::mock::InjectedAction;
+        use unbezel_proto::{ButtonState, MouseButton};
+
+        let local_dev = make_device("scroll-rx-android", Platform::Android, 1080, 2400, 6.5);
+        let peer_a = make_device("scroll-tx-mac-a", Platform::MacOs, 1440, 900, 14.0);
+        let peer_b = make_device("scroll-tx-mac-b", Platform::MacOs, 1440, 900, 14.0);
+
+        let local_node = bind_test_node(&local_dev);
+        let local_addr = local_node.local_addr().unwrap();
+        let node_a = bind_test_node(&peer_a);
+        let node_b = bind_test_node(&peer_b);
+
+        let (s_local_a, _s_a) = tokio::join!(local_node.accept(), node_a.connect(local_addr));
+        let (s_local_b, _s_b) = tokio::join!(local_node.accept(), node_b.connect(local_addr));
+        let s_local_a = s_local_a.unwrap().unwrap();
+        let s_local_b = s_local_b.unwrap().unwrap();
+
+        let (mock, bundle) = MockPlatform::create();
+        let (services, _plat_rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let (mut runtime, _client, _cmd_rx, mut wire_rx, _notify_rx) =
+            DeskHubRuntime::build(local_dev.clone(), services, cfg).unwrap();
+
+        runtime.add_peer(s_local_a, Some(Edge::Left), None);
+        runtime.add_peer(s_local_b, Some(Edge::Right), None);
+        let gen_a = runtime.peers.get(&peer_a.id).unwrap().conn_gen;
+        let gen_b = runtime.peers.get(&peer_b.id).unwrap().conn_gen;
+        let mut denied_policy = runtime.effective_peer_policy(&peer_b.id);
+        denied_policy.input_control = false;
+        runtime.peer_policies.insert(peer_b.id.clone(), denied_policy);
+
+        // Drain any background probe wire events and feed a deterministic sequence directly.
+        while wire_rx.try_recv().is_ok() {}
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let send_scroll = |id: &DeviceId, conn_gen: u64, seq: u32, dx: f32, dy: f32| {
+            tx.send(PeerWireEvent::Datagram {
+                peer_id: id.clone(),
+                conn_gen,
+                frame: DatagramFrame::Scroll { seq, dx, dy },
+            })
+            .unwrap();
+        };
+
+        // 1. Consecutive same-direction scrolls from peer_a merge into one Scroll(0.2, -1.2).
+        send_scroll(&peer_a.id, gen_a, 1, 0.0, -0.3);
+        send_scroll(&peer_a.id, gen_a, 2, 0.0, -0.4);
+        send_scroll(&peer_a.id, gen_a, 3, 0.2, -0.5);
+        // 2. Direction reversal splits into a separate Scroll(0.0, 0.4).
+        send_scroll(&peer_a.id, gen_a, 4, 0.0, 0.4);
+        // 3. Magnitude cap (> 16.0 units) splits (-10.0) and (-8.0).
+        send_scroll(&peer_a.id, gen_a, 5, 0.0, -10.0);
+        send_scroll(&peer_a.id, gen_a, 6, 0.0, -8.0);
+        // 4. Intervening ControlMessage::MouseButton preserves exact order between scrolls.
+        tx.send(PeerWireEvent::Control {
+            peer_id: peer_a.id.clone(),
+            conn_gen: gen_a,
+            msg: ControlMessage::MouseButton {
+                button: MouseButton::Left,
+                state: ButtonState::Down,
+            },
+        })
+        .unwrap();
+        send_scroll(&peer_a.id, gen_a, 7, 0.0, -1.0);
+        // 5. Stale conn_gen from peer_a must be dropped and must not merge into gen_a.
+        send_scroll(&peer_a.id, gen_a.wrapping_sub(1), 8, 0.0, -5.0);
+        // 6. Unauthorized peer_b scroll must be dropped and must not merge with peer_a.
+        send_scroll(&peer_b.id, gen_b, 9, 0.0, -3.0);
+        // 7. FocusLeave blocks subsequent scroll from peer_a.
+        tx.send(PeerWireEvent::Control {
+            peer_id: peer_a.id.clone(),
+            conn_gen: gen_a,
+            msg: ControlMessage::FocusLeave {
+                target: local_dev.id.clone(),
+                generation: 1,
+            },
+        })
+        .unwrap();
+        send_scroll(&peer_a.id, gen_a, 10, 0.0, -4.0);
+
+        while let Ok(ev) = rx.try_recv() {
+            let mut current = Some(ev);
+            while let Some(item) = current.take() {
+                current = runtime.handle_wire_event_coalesced(item, &mut rx).await;
+            }
+        }
+
+        let actions = mock.injected_actions();
+        let assert_scroll = |idx: usize, expected_dx: f32, expected_dy: f32| match actions.get(idx) {
+            Some(InjectedAction::Scroll(dx, dy)) => {
+                assert!(
+                    (dx - expected_dx).abs() < 1e-4 && (dy - expected_dy).abs() < 1e-4,
+                    "action[{idx}] expected Scroll({expected_dx}, {expected_dy}), got Scroll({dx}, {dy})"
+                );
+            }
+            other => panic!("action[{idx}] expected Scroll, got {other:?} (all: {actions:?})"),
+        };
+
+        assert_eq!(actions.len(), 8, "unexpected injected action sequence: {actions:?}");
+        assert_scroll(0, 0.2, -1.2);
+        assert_scroll(1, 0.0, 0.4);
+        assert_scroll(2, 0.0, -10.0);
+        assert_scroll(3, 0.0, -8.0);
+        assert_eq!(
+            actions[4],
+            InjectedAction::MouseButton(MouseButton::Left, ButtonState::Down)
+        );
+        assert_scroll(5, 0.0, -1.0);
+        assert_eq!(
+            actions[6],
+            InjectedAction::MouseButton(MouseButton::Left, ButtonState::Up)
+        );
+        assert_eq!(actions[7], InjectedAction::ReleaseAll);
+
+        local_node.close("done");
+        node_a.close("done");
+        node_b.close("done");
     }
 }
