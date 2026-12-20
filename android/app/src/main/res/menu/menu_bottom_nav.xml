@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/nav_connect"
+        android:icon="@drawable/ic_tab_connect"
+        android:title="连接" />
+    <item
+        android:id="@+id/nav_table"
+        android:icon="@drawable/ic_tab_table"
+        android:title="共享茶几" />
+    <item
+        android:id="@+id/nav_workspace"
+        android:icon="@drawable/ic_tab_workspace"
+        android:title="剪贴板与文件" />
+    <item
+        android:id="@+id/nav_remote"
+        android:icon="@drawable/ic_tab_remote"
+        android:title="电脑画面" />
+</menu>

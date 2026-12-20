@@ -15,6 +15,7 @@ mod updater;
 
 use std::collections::HashMap;
 use std::sync::mpsc as std_mpsc;
+use std::time::{Duration, Instant};
 
 use cpui::{
     App, AppControl, Appearance, Bitmap, Color, IconName, Options, Sizing, Theme, Ui, Window,
@@ -382,6 +383,9 @@ impl UnbezelApp {
                             slot.push(bmp);
                         }
                     }
+                }
+                UiPushEvent::OpenUpdateDialog => {
+                    self.open_update_dialog = true;
                 }
                 UiPushEvent::QuitForUpdate => {
                     self.quit_requested = true;
@@ -3965,7 +3969,7 @@ impl UnbezelApp {
                                     )
                                     .outline()
                                     .small()
-                                    .disabled(busy)
+                                    .disabled(self.snap.local_update.stage.is_busy())
                                     .clicked()
                                 {
                                     self.send(UiCommand::CheckForUpdates {
@@ -4023,49 +4027,74 @@ impl UnbezelApp {
     }
 
     fn render_sidebar_update_footer(&mut self, ui: &mut Ui<'_>) {
-        ui.row().w_fill().h(30).px(4).items_center().children(|ui| {
-            if self.snap.any_update_installing() {
-                let progress = if self.snap.local_update.stage.is_busy() {
-                    format!(
-                        "更新中 · {}",
-                        format_update_status_brief(&self.snap.local_update)
-                    )
+        let checking = self.snap.local_update.stage == UpdateStage::Checking;
+        ui.row()
+            .w_fill()
+            .h(30)
+            .px(4)
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .children(|ui| {
+                if self.snap.any_update_installing() {
+                    let progress = if self.snap.local_update.stage.is_busy() {
+                        format!(
+                            "更新中 · {}",
+                            format_update_status_brief(&self.snap.local_update)
+                        )
+                    } else {
+                        "正在同步更新…".to_owned()
+                    };
+                    if ui.button(progress).primary().small().w_fill().clicked() {
+                        self.open_update_dialog = true;
+                    }
+                } else if let Some((ver, count)) = self.snap.sidebar_update() {
+                    let label = if count > 1 {
+                        format!("更新 {count} 台设备")
+                    } else if ver.len() <= 12 {
+                        format!("更新至 v{ver}")
+                    } else {
+                        "查看版本更新".to_owned()
+                    };
+                    if ui
+                        .button(label)
+                        .primary()
+                        .small()
+                        .w_fill()
+                        .tooltip(format!("可更新至 v{ver}"))
+                        .clicked()
+                    {
+                        self.open_update_dialog = true;
+                    }
                 } else {
-                    "正在同步更新…".to_owned()
-                };
-                if ui.button(progress).primary().small().w_fill().clicked() {
-                    self.open_update_dialog = true;
+                    ui.text(format!("v{}", self.snap.app_version))
+                        .truncate()
+                        .text_sm()
+                        .mono()
+                        .muted()
+                        .tooltip(format!(
+                            "Unbezel v{} · 协议 v{}",
+                            self.snap.app_version, self.snap.protocol_version
+                        ));
+                    let btn_label = if checking {
+                        "检查中…"
+                    } else {
+                        "检查更新"
+                    };
+                    if ui
+                        .button(btn_label)
+                        .ghost()
+                        .small()
+                        .disabled(checking)
+                        .clicked()
+                    {
+                        self.send(UiCommand::CheckForUpdates {
+                            manual: true,
+                            include_peers: true,
+                        });
+                    }
                 }
-            } else if let Some((ver, count)) = self.snap.sidebar_update() {
-                let label = if count > 1 {
-                    format!("更新 {count} 台设备")
-                } else if ver.len() <= 12 {
-                    format!("更新至 v{ver}")
-                } else {
-                    "查看版本更新".to_owned()
-                };
-                if ui
-                    .button(label)
-                    .primary()
-                    .small()
-                    .w_fill()
-                    .tooltip(format!("可更新至 v{ver}"))
-                    .clicked()
-                {
-                    self.open_update_dialog = true;
-                }
-            } else {
-                ui.text(format!("v{}", self.snap.app_version))
-                    .truncate()
-                    .text_sm()
-                    .mono()
-                    .muted()
-                    .tooltip(format!(
-                        "Unbezel v{} · 协议 v{}",
-                        self.snap.app_version, self.snap.protocol_version
-                    ));
-            }
-        });
+            });
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4073,7 +4102,7 @@ impl UnbezelApp {
         let theme = ui.theme();
         let latest_ver = self.snap.latest_available_version();
         let upgradable = self.snap.upgradable_device_count();
-        let busy = self.snap.any_update_busy();
+        let local_busy = self.snap.local_update.stage.is_busy();
         let has_personal_peers = self
             .snap
             .connected_peers
@@ -4120,7 +4149,7 @@ impl UnbezelApp {
                                 })
                                 .outline()
                                 .small()
-                                .disabled(busy)
+                                .disabled(local_busy)
                                 .clicked()
                             {
                                 self.send(UiCommand::CheckForUpdates {
@@ -4152,6 +4181,17 @@ impl UnbezelApp {
                             }
                         });
                     });
+
+                if matches!(
+                    self.snap.local_update.stage,
+                    UpdateStage::Failed | UpdateStage::Unsupported
+                ) && let Some(ref msg) = self.snap.local_update.message
+                {
+                    ui.text(msg)
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .w_fill();
+                }
 
                 if has_personal_peers || upgradable > 0 || self.snap.any_update_installing() {
                     self.render_space_update_device_rows(ui, upgradable > 1);
@@ -4844,6 +4884,53 @@ fn parse_launch_options() -> LaunchOptions {
     LaunchOptions { auto_listen, port }
 }
 
+struct SingleInstanceGuard {
+    _lock_file: std::fs::File,
+}
+
+fn single_instance_lock_path() -> std::path::PathBuf {
+    config::AppConfig::path()
+        .parent()
+        .map_or_else(|| std::path::PathBuf::from(".unbezel"), std::path::Path::to_path_buf)
+        .join("unbezel-app.lock")
+}
+
+fn acquire_single_instance_lock_at(
+    path: &std::path::Path,
+    max_wait: Duration,
+) -> Result<Option<SingleInstanceGuard>, std::io::Error> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                use std::io::{Seek, SeekFrom, Write};
+                let mut f = file;
+                let _ = f.set_len(0);
+                let _ = f.seek(SeekFrom::Start(0));
+                let _ = writeln!(f, "{}", std::process::id());
+                let _ = f.flush();
+                return Ok(Some(SingleInstanceGuard { _lock_file: f }));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
+}
+
 fn main() {
     if let Some(code) = updater::maybe_run_cli_mode() {
         std::process::exit(code);
@@ -4851,6 +4938,23 @@ fn main() {
     if let Some(code) = unbezel_platform::maybe_run_windows_helper_cli() {
         std::process::exit(code);
     }
+    let post_update_relaunch = std::env::args().any(|a| a == "--cleanup-old");
+    let lock_wait = if post_update_relaunch {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_millis(400)
+    };
+    let _instance_guard = match acquire_single_instance_lock_at(&single_instance_lock_path(), lock_wait) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            eprintln!("Unbezel is already running; skipping duplicate instance launch.");
+            std::process::exit(0);
+        }
+        Err(err) => {
+            eprintln!("Warning: could not acquire single-instance lock: {err}");
+            None
+        }
+    };
     let launch_opts = parse_launch_options();
     let (event_sink, event_rx) = UiEventSink::new();
     let backend_tx = spawn_backend(event_sink.clone(), launch_opts);
@@ -5180,5 +5284,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn single_instance_lock_blocks_second_holder_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("unbezel-app.lock");
+        let first = acquire_single_instance_lock_at(&lock_path, Duration::from_millis(50))
+            .unwrap()
+            .expect("first holder must acquire lock");
+        let second =
+            acquire_single_instance_lock_at(&lock_path, Duration::from_millis(50)).unwrap();
+        assert!(second.is_none(), "second holder must be blocked while first is alive");
+        drop(first);
+        let third = acquire_single_instance_lock_at(&lock_path, Duration::from_millis(50))
+            .unwrap()
+            .expect("lock must be re-acquirable after first exits");
+        drop(third);
     }
 }

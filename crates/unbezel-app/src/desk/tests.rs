@@ -388,8 +388,7 @@ fn file_drag_previews_and_uses_the_same_target_without_changing_selection() {
 }
 
 #[test]
-fn sidebar_update_is_silent_until_a_release_is_available_and_waits_for_confirmation() {
-    use cpui::accesskit::Role;
+fn sidebar_update_exposes_manual_check_and_waits_for_confirmation() {
     use unbezel_proto::UpdateStage;
 
     let mut desk = Desk::new();
@@ -397,19 +396,25 @@ fn sidebar_update_is_silent_until_a_release_is_available_and_waits_for_confirmat
     desk.app.snap.app_version = "1.0.0".into();
     desk.app.snap.local_update.current_version = "1.0.0".into();
     desk.app.snap.local_update.self_update_supported = true;
-    for stage in [
-        UpdateStage::Checking,
-        UpdateStage::UpToDate,
-        UpdateStage::Failed,
-    ] {
+
+    desk.app.snap.local_update.stage = UpdateStage::Checking;
+    desk.render();
+    desk.center("v1.0.0");
+    desk.center("检查中…");
+
+    for stage in [UpdateStage::UpToDate, UpdateStage::Failed] {
         desk.app.snap.local_update.stage = stage;
         desk.render();
         desk.center("v1.0.0");
-        assert!(!desk.ctx.accessibility().nodes.iter().any(|(_, n)| {
-            n.role() == Role::Button
-                && n.label()
-                    .is_some_and(|s| s.contains("更新") || s.contains("检查中"))
-        }));
+        let check_btn = desk.center("检查更新");
+        desk.click(check_btn);
+        assert!(matches!(
+            desk.commands.try_recv().ok(),
+            Some(UiCommand::CheckForUpdates {
+                manual: true,
+                include_peers: true,
+            })
+        ));
     }
 
     desk.app.snap.local_update.stage = UpdateStage::Available;
@@ -417,6 +422,7 @@ fn sidebar_update_is_silent_until_a_release_is_available_and_waits_for_confirmat
     desk.app.snap.skipped_update_version = Some("1.1.0".into());
     desk.render();
     desk.center("v1.0.0");
+    desk.center("检查更新");
     assert!(desk.app.snap.sidebar_update().is_none());
 
     desk.app.snap.local_update.available_version = Some("1.2.0".into());

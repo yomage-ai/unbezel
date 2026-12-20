@@ -1,0 +1,268 @@
+package com.yomage.unbezel
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Typeface
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.snackbar.Snackbar
+
+class SettingsActivity : AppCompatActivity() {
+    companion object {
+        private const val PREFS_NAME = "unbezel_prefs"
+        private const val KEY_CONTROL_ROLE = "control_role"
+        private const val KEY_ALLOW_AGENT = "allow_agent"
+    }
+
+    private lateinit var coordinator: View
+    private lateinit var swControlRole: MaterialSwitch
+    private lateinit var swAllowAgent: MaterialSwitch
+    private lateinit var tvAccessibilityStatus: TextView
+    private lateinit var btnOpenAccessibility: MaterialButton
+    private lateinit var tvAppVersion: TextView
+    private lateinit var tvUpdateStatus: TextView
+    private lateinit var btnUpdateAction: MaterialButton
+    private lateinit var llDeviceInfoBody: LinearLayout
+    private lateinit var tvDeviceInfoChevron: TextView
+
+    private lateinit var updateHelper: UpdateDialogHelper
+    private var suppressSwitchCallbacks = false
+    private var deviceInfoExpanded = false
+
+    private val stateListener: () -> Unit = { renderState() }
+    private val updateListener: (AppUpdateState) -> Unit = { st ->
+        renderUpdateState(st)
+        updateHelper.onUpdateStateChanged(st)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_settings)
+
+        coordinator = findViewById(R.id.settingsCoordinator)
+        swControlRole = findViewById(R.id.swControlRole)
+        swAllowAgent = findViewById(R.id.swAllowAgent)
+        tvAccessibilityStatus = findViewById(R.id.tvAccessibilityStatus)
+        btnOpenAccessibility = findViewById(R.id.btnOpenAccessibility)
+        tvAppVersion = findViewById(R.id.tvAppVersion)
+        tvUpdateStatus = findViewById(R.id.tvUpdateStatus)
+        btnUpdateAction = findViewById(R.id.btnUpdateAction)
+        llDeviceInfoBody = findViewById(R.id.llDeviceInfoBody)
+        tvDeviceInfoChevron = findViewById(R.id.tvDeviceInfoChevron)
+
+        updateHelper = UpdateDialogHelper(this) { coordinator }
+
+        findViewById<ImageButton>(R.id.btnSettingsBack).setOnClickListener { finish() }
+        tvAppVersion.text = "Unbezel v${AppUpdater.currentAppVersion(this)}"
+        btnUpdateAction.setOnClickListener { updateHelper.handleActionClick() }
+
+        btnOpenAccessibility.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+        findViewById<MaterialButton>(R.id.btnBatterySettings).setOnClickListener {
+            openBatteryOptimizationSettings()
+        }
+
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        suppressSwitchCallbacks = true
+        swControlRole.isChecked = prefs.getBoolean(KEY_CONTROL_ROLE, true)
+        swAllowAgent.isChecked = prefs.getBoolean(KEY_ALLOW_AGENT, false)
+        suppressSwitchCallbacks = false
+
+        swControlRole.setOnCheckedChangeListener { _, checked ->
+            if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(KEY_CONTROL_ROLE, checked).apply()
+            if (UnbezelState.mode == "idle") {
+                sendServiceAction(null)
+                showFeedback(if (checked) "已开启跨屏鼠标控制" else "已关闭跨屏鼠标控制")
+            } else {
+                showFeedback("已保存，重新连接后生效")
+            }
+        }
+
+        swAllowAgent.setOnCheckedChangeListener { _, checked ->
+            if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(KEY_ALLOW_AGENT, checked).apply()
+            sendServiceAction(UnbezelService.ACTION_SET_ALLOW_AGENT)
+            showFeedback(if (checked) "已实时开启远端 AI 截屏与操控" else "已实时关闭远端 AI 截屏与操控")
+        }
+
+        findViewById<View>(R.id.llDeviceInfoHeader).setOnClickListener {
+            deviceInfoExpanded = !deviceInfoExpanded
+            llDeviceInfoBody.visibility = if (deviceInfoExpanded) View.VISIBLE else View.GONE
+            tvDeviceInfoChevron.text = if (deviceInfoExpanded) "⌄" else "›"
+        }
+
+        findViewById<View>(R.id.cardOpenLogs).setOnClickListener {
+            startActivity(Intent(this, LogsActivity::class.java))
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        UnbezelState.addListener(stateListener)
+        AppUpdater.addListener(updateListener)
+        renderState()
+    }
+
+    override fun onStop() {
+        UnbezelState.removeListener(stateListener)
+        AppUpdater.removeListener(updateListener)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        updateHelper.dismiss()
+        super.onDestroy()
+    }
+
+    private fun renderState() {
+        val accOn = UnbezelState.accessibilityConnected
+        tvAccessibilityStatus.text = if (accOn) "已开启 · 可接收电脑鼠标与键盘输入" else "未开启 · 开启后支持电脑跨屏操控"
+        tvAccessibilityStatus.setTextColor(
+            ContextCompat.getColor(this, if (accOn) R.color.unbezel_ok_text else R.color.unbezel_warn_text)
+        )
+        btnOpenAccessibility.text = if (accOn) "系统设置" else "去开启"
+
+        renderDeviceInfo()
+    }
+
+    private fun renderDeviceInfo() {
+        llDeviceInfoBody.removeAllViews()
+        val dp = resources.displayMetrics.density
+        val rows = listOf(
+            "设备名称" to UnbezelState.localDeviceName.ifBlank { Build.MODEL.orEmpty() },
+            "设备 ID" to UnbezelState.localDeviceId.ifBlank { "初始化中…" },
+            "本机配对码" to UnbezelState.fingerprint.ifBlank { "生成中…" },
+            "局域网 IP" to UnbezelState.lanIp.ifBlank { "未检测到局域网 IP" },
+            "屏幕规格" to UnbezelState.displaySummary.ifBlank { "${resources.displayMetrics.widthPixels}×${resources.displayMetrics.heightPixels}px" }
+        )
+        rows.forEachIndexed { idx, (label, value) ->
+            val line = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt())
+                if (label == "本机配对码" && UnbezelState.fingerprint.isNotBlank()) {
+                    setOnClickListener {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Unbezel 配对码", value))
+                        showFeedback("已复制本机配对码")
+                    }
+                }
+            }
+            line.addView(TextView(this).apply {
+                text = label
+                textSize = 13.5f
+                setTextColor(ContextCompat.getColor(context, R.color.unbezel_muted))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            line.addView(TextView(this).apply {
+                text = value
+                textSize = 13.5f
+                if (label == "本机配对码" || label == "局域网 IP") typeface = Typeface.MONOSPACE
+                setTextColor(ContextCompat.getColor(context, R.color.unbezel_ink))
+            })
+            llDeviceInfoBody.addView(line)
+            if (idx < rows.lastIndex) {
+                llDeviceInfoBody.addView(View(this).apply {
+                    setBackgroundColor(ContextCompat.getColor(context, R.color.unbezel_border))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        (1 * dp).toInt().coerceAtLeast(1)
+                    )
+                })
+            }
+        }
+    }
+
+    private fun renderUpdateState(state: AppUpdateState) {
+        when (state) {
+            is AppUpdateState.Idle -> {
+                tvUpdateStatus.text = "检查并下载应用内更新"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_muted))
+                btnUpdateAction.text = "检查更新"
+                btnUpdateAction.isEnabled = true
+            }
+            is AppUpdateState.Checking -> {
+                tvUpdateStatus.text = "正在检查新版本..."
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_muted))
+                btnUpdateAction.text = "检查中..."
+                btnUpdateAction.isEnabled = false
+            }
+            is AppUpdateState.UpToDate -> {
+                tvUpdateStatus.text = "当前已是最新版本"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_ok_text))
+                btnUpdateAction.text = "检查更新"
+                btnUpdateAction.isEnabled = true
+            }
+            is AppUpdateState.Available -> {
+                tvUpdateStatus.text = "发现新版本 v${state.release.version}"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_blue))
+                btnUpdateAction.text = "更新 v${state.release.version}"
+                btnUpdateAction.isEnabled = true
+            }
+            is AppUpdateState.Downloading -> {
+                val pct = if (state.totalBytes > 0L) {
+                    ((state.downloadedBytes * 100L) / state.totalBytes).coerceIn(0L, 100L).toInt()
+                } else -1
+                tvUpdateStatus.text = if (pct >= 0) {
+                    "正在下载 v${state.release.version}（$pct%）"
+                } else {
+                    "正在下载 v${state.release.version}（${formatByteSize(state.downloadedBytes)}）"
+                }
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_blue))
+                btnUpdateAction.text = if (pct >= 0) "下载 $pct%" else "下载中"
+                btnUpdateAction.isEnabled = true
+            }
+            is AppUpdateState.ReadyToInstall -> {
+                tvUpdateStatus.text = "v${state.release.version} 已就绪（校验通过）"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_ok_text))
+                btnUpdateAction.text = "立即安装"
+                btnUpdateAction.isEnabled = true
+            }
+            is AppUpdateState.Failed -> {
+                tvUpdateStatus.text = "检查失败：${state.message}"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.unbezel_warn_text))
+                btnUpdateAction.text = if (state.release != null) "重试更新" else "重试"
+                btnUpdateAction.isEnabled = true
+            }
+        }
+    }
+
+    private fun sendServiceAction(action: String?) {
+        val intent = Intent(this, UnbezelService::class.java).apply {
+            this.action = action
+            putExtra(UnbezelService.EXTRA_ROLE, if (swControlRole.isChecked) "control" else "pocket")
+            putExtra(UnbezelService.EXTRA_ALLOW_AGENT, swAllowAgent.isChecked)
+        }
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (_: Throwable) {
+            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", packageName, null)
+            }
+            startActivity(fallback)
+        }
+    }
+
+    private fun showFeedback(msg: String) {
+        Snackbar.make(coordinator, msg, Snackbar.LENGTH_SHORT).show()
+    }
+}

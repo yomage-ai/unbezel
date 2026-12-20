@@ -12,6 +12,8 @@ interface UnbezelCallback {
     fun onFocusLost()
     fun onScreenshotRequest(requestId: Long, maxWidth: Int)
     fun onMobileTable(json: String)
+    fun onRemoteScreenshotJson(json: String)
+    fun onRemoteActionResultJson(json: String)
     fun onShelfParked(payloadId: Long, source: String, fileSummary: String, totalBytes: Long, fileCount: Int)
     fun onFileReceived(payloadId: Long, relativePath: String, savedPath: String, bytes: Long, blake3: String)
     fun onInboundPending(reqId: Long, deviceId: String, platform: String, fingerprint: String, remoteAddr: String)
@@ -53,4 +55,9 @@ object UnbezelNative {
         height: Int,
         error: String
     )
+    external fun nativeRequestRemoteScreenshot(maxWidth: Int): String
+    external fun nativeRemoteClick(xPx: Float, yPx: Float, button: Int, count: Int): String
+    external fun nativeRemoteScroll(dx: Float, dy: Float): String
+    external fun nativeRemoteTypeText(text: String): String
+    external fun nativeDetectLanIp(): String
 }

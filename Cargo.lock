@@ -3519,7 +3519,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-android"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "jni 0.21.1",
  "serde_json",
@@ -3532,7 +3532,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-app"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "cpui",
@@ -3560,7 +3560,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-cli"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "thiserror 2.0.21",
  "unbezel-proto",
@@ -3582,7 +3582,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-ios"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -3596,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-perf"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "blake3",
  "serde",
@@ -3611,7 +3611,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-platform"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "png",
  "serde",
@@ -3623,7 +3623,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-proto"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "postcard",
  "serde",
@@ -3632,7 +3632,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-runtime"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3650,7 +3650,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-transport"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "blake3",

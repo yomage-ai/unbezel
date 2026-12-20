@@ -1,5 +1,6 @@
 package com.yomage.unbezel
 
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -45,6 +46,12 @@ data class ReceivedFileItem(
     val timeText: String
 )
 
+data class LogEntryItem(
+    val timestamp: String,
+    val level: String,
+    val message: String
+)
+
 data class UiNotice(
     val seq: Long,
     val level: String,
@@ -61,18 +68,36 @@ object UnbezelState {
     private val noticeSeq = AtomicLong(0)
 
     @Volatile var mode: String = "idle"
+    @Volatile var localDeviceId: String = ""
+    @Volatile var localDeviceName: String = ""
+    @Volatile var lanIp: String = ""
+    @Volatile var displaySummary: String = ""
     @Volatile var fingerprint: String = ""
     @Volatile var listenAddr: String = ""
-    @Volatile var peerId = ""
+    @Volatile var peerId: String = ""
+    @Volatile var peerName: String = ""
+    @Volatile var peerPlatform: String = ""
     @Volatile var peerLabel: String = ""
+    @Volatile var connectionHint: String = ""
     @Volatile var rttMs: Double? = null
     @Volatile var accessibilityConnected: Boolean = false
     @Volatile var pendingInbound: PendingInboundRequest? = null
 
+    // Clipboard state (aligned with iOS WorkspaceTabView)
+    @Volatile var clipboardStatus: String = "等待连接后同步"
+    @Volatile var lastRemoteClipboard: String = ""
+
+    // Remote desktop preview & touch control (aligned with iOS RemotePreviewTabView)
+    @Volatile var remoteScreenshot: Bitmap? = null
+    @Volatile var remoteLogicalWidth: Float = 0f
+    @Volatile var remoteLogicalHeight: Float = 0f
+    @Volatile var isLoadingScreenshot: Boolean = false
+    @Volatile var remoteError: String? = null
+
     val discoveredPeers = LinkedHashMap<String, DiscoveredDesktopPeer>()
     val parkedShelf = ArrayList<ParkedShelfItem>()
     val receivedFiles = ArrayList<ReceivedFileItem>()
-    val logs = ArrayDeque<String>(60)
+    val logs = ArrayDeque<LogEntryItem>(150)
 
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)
@@ -99,11 +124,11 @@ object UnbezelState {
 
     fun appendLog(level: String, msg: String) {
         val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
-        val line = "[$ts] [${level.uppercase(Locale.US)}] $msg"
-        Log.i("Unbezel", line)
+        val entry = LogEntryItem(ts, level, msg)
+        Log.i("Unbezel", "[$ts] [${level.uppercase(Locale.US)}] $msg")
         synchronized(logs) {
-            logs.addLast(line)
-            while (logs.size > 60) logs.removeFirst()
+            logs.addFirst(entry)
+            while (logs.size > 150) logs.removeLast()
         }
         notifyChanged()
     }
@@ -216,11 +241,19 @@ object UnbezelState {
         notifyChanged()
     }
 
+    fun clearRemotePreview() {
+        remoteScreenshot = null
+        remoteLogicalWidth = 0f
+        remoteLogicalHeight = 0f
+        isLoadingScreenshot = false
+        remoteError = null
+    }
+
     fun addReceivedFile(name: String, savedPath: String, bytes: Long, blake3: String) {
         val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
         synchronized(receivedFiles) {
             receivedFiles.add(0, ReceivedFileItem(name, savedPath, bytes, blake3, ts))
-            if (receivedFiles.size > 15) receivedFiles.removeAt(receivedFiles.lastIndex)
+            if (receivedFiles.size > 20) receivedFiles.removeAt(receivedFiles.lastIndex)
         }
         notifyChanged()
     }
@@ -237,8 +270,12 @@ object UnbezelState {
         receivedFiles.toList()
     }
 
-    fun snapshotLogs(): String = synchronized(logs) {
-        logs.joinToString("\n")
+    fun snapshotLogEntries(): List<LogEntryItem> = synchronized(logs) {
+        logs.toList()
+    }
+
+    fun exportLogsText(): String = synchronized(logs) {
+        logs.joinToString("\n") { "[${it.timestamp}] [${it.level.uppercase(Locale.US)}] ${it.message}" }
     }
 
     fun notifyChanged() {

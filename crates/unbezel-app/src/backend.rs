@@ -208,6 +208,7 @@ pub(crate) enum UiPushEvent {
         height: u32,
         rgba: Vec<u8>,
     },
+    OpenUpdateDialog,
     QuitForUpdate,
 }
 
@@ -1242,14 +1243,27 @@ impl BackendState {
 
         let mut kept = Vec::with_capacity(self.pending_inbound.len());
         let mut expired = Vec::new();
+        let mut disconnected = Vec::new();
         for item in self.pending_inbound.drain(..) {
-            if now.saturating_sub(item.received_at_ms) >= PENDING_INBOUND_TTL_MS {
+            if item.session.is_closed() {
+                disconnected.push(item);
+            } else if now.saturating_sub(item.received_at_ms) >= PENDING_INBOUND_TTL_MS {
                 expired.push(item);
             } else {
                 kept.push(item);
             }
         }
         self.pending_inbound = kept;
+        for item in disconnected {
+            self.push_log(
+                "info",
+                &format!(
+                    "待确认接入请求已由对端关闭：{}（配对码 {}）",
+                    item.device_id, item.fingerprint
+                ),
+            );
+            changed = true;
+        }
         for item in expired {
             item.session.close("inbound approval timed out");
             self.push_log(
@@ -2293,6 +2307,21 @@ impl BackendState {
         }
     }
 
+    fn clear_pending_inbound_for_fp(&mut self, fp: &str, close_reason: &str) -> usize {
+        let mut removed = 0usize;
+        let mut kept = Vec::with_capacity(self.pending_inbound.len());
+        for item in self.pending_inbound.drain(..) {
+            if item.fingerprint.eq_ignore_ascii_case(fp) {
+                item.session.close(close_reason);
+                removed += 1;
+            } else {
+                kept.push(item);
+            }
+        }
+        self.pending_inbound = kept;
+        removed
+    }
+
     fn activate_peer_session(
         &mut self,
         session: PeerSession,
@@ -2301,6 +2330,8 @@ impl BackendState {
     ) {
         let peer_id = session.remote_device().id.as_str().to_owned();
         let fp = session.remote_fingerprint().short_code();
+        // Drop any stale pending inbound entries for this peer now that a live session is active.
+        let _ = self.clear_pending_inbound_for_fp(&fp, "peer session activated");
         self.version_mismatches.retain(|m| m.peer_id != peer_id);
         self.peer_fingerprints.insert(peer_id.clone(), fp.clone());
         if let Some(lgen) = inbound_listener_gen {
@@ -2965,6 +2996,10 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     );
                     Some(policy)
                 };
+                let _ = st.clear_pending_inbound_for_fp(
+                    &pending.fingerprint,
+                    "superseded by approved inbound request",
+                );
                 st.activate_peer_session(
                     pending.session,
                     Some(pending.listener_gen),
@@ -2980,7 +3015,13 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 .position(|p| p.pending_id == pending_id)
             {
                 let pending = st.pending_inbound.remove(pos);
-                st.trust_store.unapprove_code(&pending.fingerprint);
+                let _ = st.clear_pending_inbound_for_fp(
+                    &pending.fingerprint,
+                    "rejected by local user",
+                );
+                if !st.config.trusted_fingerprints.contains_key(&pending.fingerprint) {
+                    st.trust_store.unapprove_code(&pending.fingerprint);
+                }
                 pending.session.close("rejected by local user");
                 st.push_log(
                     "warn",
@@ -5029,8 +5070,24 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 st.push_state();
             } else {
                 // Hold untrusted inbound sessions OUTSIDE DeskHubRuntime until user explicitly approves.
-                let pending_id = format!("p{}", st.next_pending_id);
-                st.next_pending_id = st.next_pending_id.saturating_add(1);
+                // Deduplicate by fingerprint so retries from the same peer replace the stale socket
+                // rather than stacking duplicate approval banners. Reuse `pending_id` ONLY when both
+                // fingerprint and device_id are identical so an open review modal stays attached to
+                // the live retry socket without ever transferring approval across identities.
+                let reusable_id = st
+                    .pending_inbound
+                    .iter()
+                    .find(|p| p.fingerprint.eq_ignore_ascii_case(&fp) && p.device_id == peer_id)
+                    .map(|p| p.pending_id.clone());
+                let replaced_existing = st.clear_pending_inbound_for_fp(
+                    &fp,
+                    "replaced by newer inbound request",
+                ) > 0;
+                let pending_id = reusable_id.unwrap_or_else(|| {
+                    let id = format!("p{}", st.next_pending_id);
+                    st.next_pending_id = st.next_pending_id.saturating_add(1);
+                    id
+                });
                 if st.pending_inbound.len() >= 8 {
                     let evicted = st.pending_inbound.remove(0);
                     evicted.session.close("too many pending inbound peers");
@@ -5051,7 +5108,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     suggested_circles,
                     session,
                 });
-                let _ = st.proxy.send_event(UiPushEvent::AttentionPendingInbound);
+                if !replaced_existing {
+                    let _ = st.proxy.send_event(UiPushEvent::AttentionPendingInbound);
+                }
                 if let Some(old_fp) = prior_fp_for_same_id {
                     st.push_log(
                         "error",
@@ -5059,23 +5118,27 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                             "警告：同名设备「{peer_id}」身份指纹发生变化（旧={old_fp} -> 新={fp}），已拦截自动信任，需人工重新核对"
                         ),
                     );
-                    st.push_toast(
-                        "error",
-                        &format!("同名设备「{peer_id}」指纹已变化"),
-                        &format!("旧指纹 {old_fp}，新指纹 {fp}。已拒绝沿用历史授权，请确认后决定是否允许。"),
-                        Some("desk"),
-                    );
+                    if !replaced_existing {
+                        st.push_toast(
+                            "error",
+                            &format!("同名设备「{peer_id}」指纹已变化"),
+                            &format!("旧指纹 {old_fp}，新指纹 {fp}。已拒绝沿用历史授权，请确认后决定是否允许。"),
+                            Some("desk"),
+                        );
+                    }
                 } else {
                     st.push_log(
                         "warn",
                         &format!("收到未知设备「{peer_id}」（配对码 {fp}）的接入请求，等待人工确认"),
                     );
-                    st.push_toast(
-                        "warn",
-                        &format!("新设备「{peer_id}」请求接入"),
-                        &format!("配对码 {fp} · 尚未激活会话，请在顶部横幅核对后点击允许。"),
-                        Some("desk"),
-                    );
+                    if !replaced_existing {
+                        st.push_toast(
+                            "warn",
+                            &format!("新设备「{peer_id}」请求接入"),
+                            &format!("配对码 {fp} · 尚未激活会话，请在顶部横幅核对后点击允许。"),
+                            Some("desk"),
+                        );
+                    }
                 }
                 st.push_state();
             }
@@ -5591,6 +5654,10 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     st.local_update.stage = UpdateStage::Available;
                     st.local_update.message = Some(format!("可更新至 v{version}"));
                     st.cached_release = Some(release.clone());
+                    if manual && st.config.skipped_update_version.is_some() {
+                        st.config.skipped_update_version = None;
+                        let _ = st.persist_config();
+                    }
                     st.broadcast_local_update_status();
                     st.push_log("ok", &format!("发现 Unbezel 新版本 v{version}"));
                     st.push_state();
@@ -5607,10 +5674,11 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     } else if auto_install {
                         start_local_download_and_install(st, release);
                     } else if manual {
+                        let _ = st.proxy.send_event(UiPushEvent::OpenUpdateDialog);
                         st.push_toast(
                             "info",
                             &format!("发现新版本 v{version}"),
-                            "点击左下角的版本号，可更新本机或全部个人设备。",
+                            "已在更新弹窗中展示详情，可更新本机或全部个人设备。",
                             None,
                         );
                     }

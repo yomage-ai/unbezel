@@ -600,12 +600,19 @@ impl AppSnapshot {
         count
     }
 
-    /// Returns `true` if local or any connected personal peer is actively checking/downloading/installing.
+    /// Returns `true` if local or any currently connected personal peer is actively checking/downloading/installing.
     pub(crate) fn any_update_busy(&self) -> bool {
         if self.local_update.stage.is_busy() {
             return true;
         }
-        self.peer_updates.values().any(|st| st.stage.is_busy())
+        self.connected_peers.iter().any(|peer| {
+            let id = peer.device.id.as_str();
+            self.is_peer_personal(id)
+                && self
+                    .peer_updates
+                    .get(id)
+                    .is_some_and(|st| st.stage.is_busy())
+        })
     }
 
     /// Returns `true` if any active update work beyond silent checking (download/verify/install/restart) is running.
@@ -622,9 +629,14 @@ impl AppSnapshot {
         if is_active_install(self.local_update.stage) {
             return true;
         }
-        self.peer_updates
-            .values()
-            .any(|st| is_active_install(st.stage))
+        self.connected_peers.iter().any(|peer| {
+            let id = peer.device.id.as_str();
+            self.is_peer_personal(id)
+                && self
+                    .peer_updates
+                    .get(id)
+                    .is_some_and(|st| is_active_install(st.stage))
+        })
     }
 
     /// The sidebar only advertises releases that can be installed and haven't been skipped.

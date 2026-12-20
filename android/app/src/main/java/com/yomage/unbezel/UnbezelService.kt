@@ -10,16 +10,19 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import kotlin.concurrent.thread
 
 /**
  * Foreground Service keeping the Rust QUIC 3-lane runtime, NSD discovery, and clipboard sync alive.
@@ -40,6 +43,11 @@ class UnbezelService : Service(), UnbezelCallback {
         const val ACTION_TAKE_SHELF = "com.yomage.unbezel.TAKE_SHELF"
         const val ACTION_DISMISS_SHELF = "com.yomage.unbezel.DISMISS_SHELF"
         const val ACTION_RESPOND_INBOUND = "com.yomage.unbezel.RESPOND_INBOUND"
+        const val ACTION_REFRESH_DISCOVERY = "com.yomage.unbezel.REFRESH_DISCOVERY"
+        const val ACTION_REQUEST_REMOTE_SCREENSHOT = "com.yomage.unbezel.REQUEST_REMOTE_SCREENSHOT"
+        const val ACTION_REMOTE_CLICK = "com.yomage.unbezel.REMOTE_CLICK"
+        const val ACTION_REMOTE_SCROLL = "com.yomage.unbezel.REMOTE_SCROLL"
+        const val ACTION_REMOTE_TYPE_TEXT = "com.yomage.unbezel.REMOTE_TYPE_TEXT"
 
         const val EXTRA_ROLE = "role"
         const val EXTRA_ALLOW_AGENT = "allow_agent"
@@ -50,6 +58,14 @@ class UnbezelService : Service(), UnbezelCallback {
         const val EXTRA_PAYLOAD_ID = "payload_id"
         const val EXTRA_REQ_ID = "req_id"
         const val EXTRA_APPROVE = "approve"
+        const val EXTRA_MAX_WIDTH = "max_width"
+        const val EXTRA_REMOTE_X = "remote_x"
+        const val EXTRA_REMOTE_Y = "remote_y"
+        const val EXTRA_REMOTE_BUTTON = "remote_button"
+        const val EXTRA_REMOTE_COUNT = "remote_count"
+        const val EXTRA_REMOTE_DX = "remote_dx"
+        const val EXTRA_REMOTE_DY = "remote_dy"
+        const val EXTRA_REMOTE_TEXT = "remote_text"
 
         private const val PREFS_NAME = "unbezel_prefs"
         private const val KEY_TRUSTED_FPS = "trusted_fingerprints"
@@ -296,7 +312,11 @@ class UnbezelService : Service(), UnbezelCallback {
                 UnbezelAccessibilityService.instance?.hideCursor()
                 UnbezelState.mode = "idle"
                 UnbezelState.peerLabel = ""
+                UnbezelState.peerName = ""
+                UnbezelState.peerPlatform = ""
                 UnbezelState.peerId = ""
+                UnbezelState.connectionHint = ""
+                UnbezelState.clearRemotePreview()
                 mainHandler.post { MobileBoard.clear() }
                 UnbezelState.listenAddr = ""
                 UnbezelState.rttMs = null
@@ -318,11 +338,15 @@ class UnbezelService : Service(), UnbezelCallback {
                 val text = readLocalClipboardText()
                 if (text.isNotEmpty()) {
                     UnbezelNative.nativePushClipboard(text)
-                    UnbezelState.appendLog("ok", "已推送本机剪贴板（${text.length} 字符）")
-                    UnbezelState.emitNotice("ok", "已推送剪贴板（${text.length} 字符）")
+                    UnbezelState.clipboardStatus = "已发送到电脑（${text.length} 字）"
+                    UnbezelState.appendLog("ok", "已推送本机剪贴板（${text.length} 字）")
+                    UnbezelState.emitNotice("ok", "已复制到电脑（${text.length} 字）")
+                    UnbezelState.notifyChanged()
                 } else {
+                    UnbezelState.clipboardStatus = "本机剪贴板为空（仅支持文本）"
                     UnbezelState.appendLog("warn", "当前 Android 剪贴板为空")
                     UnbezelState.emitNotice("warn", "当前手机剪贴板为空")
+                    UnbezelState.notifyChanged()
                 }
             }
             ACTION_PULL_CLIPBOARD -> {
@@ -331,8 +355,10 @@ class UnbezelService : Service(), UnbezelCallback {
                     return START_STICKY
                 }
                 UnbezelNative.nativeRequestRemotePaste()
+                UnbezelState.clipboardStatus = "正在从电脑复制…"
                 UnbezelState.appendLog("info", "已请求拉取桌面端剪贴板...")
-                UnbezelState.emitNotice("info", "正在拉取电脑端剪贴板...")
+                UnbezelState.emitNotice("info", "正在从电脑复制剪贴板...")
+                UnbezelState.notifyChanged()
             }
             ACTION_SEND_FILE -> {
                 if (UnbezelState.mode != "connected") {
@@ -371,6 +397,56 @@ class UnbezelService : Service(), UnbezelCallback {
                 if (payloadId >= 0L) {
                     cancelShelfTimeout(payloadId)
                     UnbezelState.removeParkedShelf(payloadId)
+                }
+            }
+            ACTION_REFRESH_DISCOVERY -> {
+                ensureNativeInit(role)
+                UnbezelState.lanIp = UnbezelNative.nativeDetectLanIp().ifBlank { UnbezelState.lanIp }
+                nsdManager?.stopAll()
+                nsdManager = NsdDiscoveryManager(this, deviceId).apply { startDiscovery() }
+                UnbezelState.notifyChanged()
+            }
+            ACTION_REQUEST_REMOTE_SCREENSHOT -> {
+                if (UnbezelState.mode != "connected") {
+                    UnbezelState.remoteError = "请先连接到 Mac 或 Windows"
+                    UnbezelState.isLoadingScreenshot = false
+                    UnbezelState.notifyChanged()
+                    return START_STICKY
+                }
+                val maxWidth = intent.getIntExtra(EXTRA_MAX_WIDTH, 1280)
+                UnbezelState.isLoadingScreenshot = true
+                UnbezelState.remoteError = null
+                UnbezelState.notifyChanged()
+                val res = JSONObject(UnbezelNative.nativeRequestRemoteScreenshot(maxWidth))
+                if (!res.optBoolean("ok")) {
+                    UnbezelState.isLoadingScreenshot = false
+                    UnbezelState.remoteError = res.optString("error", "截图请求失败")
+                    UnbezelState.notifyChanged()
+                }
+            }
+            ACTION_REMOTE_CLICK -> {
+                if (UnbezelState.mode == "connected") {
+                    val x = intent.getFloatExtra(EXTRA_REMOTE_X, 0f)
+                    val y = intent.getFloatExtra(EXTRA_REMOTE_Y, 0f)
+                    val button = intent.getIntExtra(EXTRA_REMOTE_BUTTON, 0)
+                    val count = intent.getIntExtra(EXTRA_REMOTE_COUNT, 1)
+                    UnbezelNative.nativeRemoteClick(x, y, button, count)
+                }
+            }
+            ACTION_REMOTE_SCROLL -> {
+                if (UnbezelState.mode == "connected") {
+                    val dx = intent.getFloatExtra(EXTRA_REMOTE_DX, 0f)
+                    val dy = intent.getFloatExtra(EXTRA_REMOTE_DY, 0f)
+                    UnbezelNative.nativeRemoteScroll(dx, dy)
+                }
+            }
+            ACTION_REMOTE_TYPE_TEXT -> {
+                if (UnbezelState.mode == "connected") {
+                    val text = intent.getStringExtra(EXTRA_REMOTE_TEXT).orEmpty()
+                    if (text.isNotEmpty()) {
+                        UnbezelNative.nativeRemoteTypeText(text)
+                        UnbezelState.appendLog("info", "已向电脑发送文本输入（${text.length} 字）")
+                    }
                 }
             }
             else -> ensureNativeInit(role)
@@ -485,6 +561,10 @@ class UnbezelService : Service(), UnbezelCallback {
         val obj = JSONObject(raw)
         if (obj.optBoolean("ok")) {
             initializedRole = role
+            UnbezelState.localDeviceId = deviceId
+            UnbezelState.localDeviceName = Build.MODEL.orEmpty().ifBlank { "Android" }
+            UnbezelState.displaySummary = "${widthPx}×${heightPx}px · ${physWMm.toInt()}×${physHMm.toInt()}mm"
+            UnbezelState.lanIp = UnbezelNative.nativeDetectLanIp().ifBlank { "未检测到局域网 IP" }
             UnbezelState.fingerprint = obj.optString("fingerprint", "")
             UnbezelState.notifyChanged()
         } else {
@@ -599,23 +679,37 @@ class UnbezelService : Service(), UnbezelCallback {
             }
             val peerObj = obj.optJSONObject("peer")
             UnbezelState.peerId = peerObj?.optString("id").orEmpty()
-            if (prevMode == "connected" && newMode != "connected") mainHandler.post { MobileBoard.clear() }
-            UnbezelState.peerLabel = if (peerObj != null) {
+            if (prevMode == "connected" && newMode != "connected") {
+                mainHandler.post { MobileBoard.clear() }
+                UnbezelState.clearRemotePreview()
+            }
+            if (peerObj != null) {
                 val name = peerTitle(peerObj.optString("name").ifBlank { UnbezelState.peerId })
-                "$name (${peerObj.optString("platform")})"
+                val plat = peerObj.optString("platform").let { if (it.equals("macos", ignoreCase = true)) "macOS" else it }
+                UnbezelState.peerName = name
+                UnbezelState.peerPlatform = plat
+                UnbezelState.peerLabel = "$name ($plat)"
             } else {
-                ""
+                UnbezelState.peerName = ""
+                UnbezelState.peerPlatform = ""
+                UnbezelState.peerLabel = ""
             }
             UnbezelState.rttMs = if (obj.has("rtt_ms")) obj.optDouble("rtt_ms") else null
             if (newMode == "connected" && prevMode != "connected") {
                 retryStep = 0
                 UnbezelState.recovering = false
+                UnbezelState.connectionHint = ""
                 val pin = obj.optString("peer_pin")
                 if (attemptId > 0L && rememberConnection && pin.length == 64 && UnbezelState.peerId.isNotBlank()) {
                     val old = UnbezelState.computer?.takeIf { it.pin == pin }
-                    val saved = SavedComputer(UnbezelState.peerId, peerTitle(peerObj?.optString("name")
-                        .orEmpty().ifBlank { UnbezelState.peerId }), obj.getString("target"), pin,
-                        automatic = old?.automatic ?: true)
+                    val saved = SavedComputer(
+                        id = UnbezelState.peerId,
+                        name = UnbezelState.peerName.ifBlank { UnbezelState.peerId },
+                        address = obj.getString("target"),
+                        pin = pin,
+                        platform = UnbezelState.peerPlatform.ifBlank { "Desktop" },
+                        automatic = old?.automatic ?: true
+                    )
                     persistTrustedFingerprint(saved.code)
                     resumeAllowed = true
                     saveComputer(saved)
@@ -624,8 +718,15 @@ class UnbezelService : Service(), UnbezelCallback {
                 if (attemptId == 0L) listening = false
                 if (obj.optBoolean("mismatch") && resumeAllowed) {
                     UnbezelState.computer?.let { saveComputer(it.copy(identityChanged = true)) }
+                    UnbezelState.connectionHint = "设备身份已变化。请核对配对码，取消配对后重新连接。"
                 }
-                if (!UnbezelState.recovering && obj.has("error")) UnbezelState.emitNotice("error", obj.getString("error"))
+                if (!UnbezelState.recovering && obj.has("error")) {
+                    val err = obj.optString("error")
+                    if (err.isNotBlank()) {
+                        UnbezelState.connectionHint = err
+                        UnbezelState.emitNotice("error", err)
+                    }
+                }
                 UnbezelState.recovering = false
                 scheduleRecovery()
                 cancelAllShelfTimeouts()
@@ -675,9 +776,70 @@ class UnbezelService : Service(), UnbezelCallback {
     override fun onClipboardWrite(text: String) {
         mainHandler.post {
             lastWrittenClip = text
+            UnbezelState.lastRemoteClipboard = text
+            UnbezelState.clipboardStatus = "已写入本机剪贴板（${text.length} 字）"
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("Unbezel", text))
-            UnbezelState.emitNotice("ok", "剪贴板已同步到手机（${text.length} 字符）")
+            UnbezelState.emitNotice("ok", "已写入本机剪贴板（${text.length} 字）")
+            UnbezelState.notifyChanged()
+        }
+    }
+
+    override fun onRemoteScreenshotJson(json: String) {
+        thread {
+            runCatching {
+                val obj = JSONObject(json)
+                val ok = obj.optBoolean("ok", false)
+                if (ok) {
+                    val b64 = obj.optString("png_base64", "")
+                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    val lw = obj.optDouble("logical_width", bmp?.width?.toDouble() ?: 0.0).toFloat()
+                    val lh = obj.optDouble("logical_height", bmp?.height?.toDouble() ?: 0.0).toFloat()
+                    mainHandler.post {
+                        UnbezelState.isLoadingScreenshot = false
+                        if (bmp != null) {
+                            UnbezelState.remoteScreenshot = bmp
+                            UnbezelState.remoteLogicalWidth = lw
+                            UnbezelState.remoteLogicalHeight = lh
+                            UnbezelState.remoteError = null
+                        } else {
+                            UnbezelState.remoteError = "解码远端画面失败"
+                        }
+                        UnbezelState.notifyChanged()
+                    }
+                } else {
+                    val err = obj.optString("error", "对端未开启允许远端截屏或获取失败")
+                    mainHandler.post {
+                        UnbezelState.isLoadingScreenshot = false
+                        UnbezelState.remoteError = err
+                        UnbezelState.notifyChanged()
+                    }
+                }
+            }.onFailure { t ->
+                mainHandler.post {
+                    UnbezelState.isLoadingScreenshot = false
+                    UnbezelState.remoteError = t.message ?: "处理远端画面失败"
+                    UnbezelState.notifyChanged()
+                }
+            }
+        }
+    }
+
+    override fun onRemoteActionResultJson(json: String) {
+        mainHandler.post {
+            runCatching {
+                val obj = JSONObject(json)
+                val ok = obj.optBoolean("ok", false)
+                if (!ok) {
+                    val err = obj.optString("error", "")
+                    if (err.isNotBlank()) {
+                        UnbezelState.remoteError = err
+                        UnbezelState.appendLog("warn", "远端操控被拒绝或失败: $err")
+                        UnbezelState.notifyChanged()
+                    }
+                }
+            }
         }
     }
 

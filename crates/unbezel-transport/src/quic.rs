@@ -2368,6 +2368,12 @@ impl PeerSession {
         }
     }
 
+    /// Returns `true` if this session has been closed locally or by the remote peer.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.connection.close_reason().is_some()
+    }
+
     /// Closes the primary interactive connection and all companion bulk connections cleanly.
     pub fn close(&self, reason: &str) {
         self.closed.store(true, Ordering::Release);

@@ -501,6 +501,7 @@ pub struct LivePeerRuntime {
     entry_warp: EntryWarpTracker,
     peer_supports_gen_entry_warp: bool,
     last_remote_activity: Instant,
+    has_received_remote_activity: bool,
     resume_probe: Option<(u64, Instant)>,
     capture: Arc<dyn InputCapture>,
     injector: Arc<dyn InputInjector>,
@@ -614,6 +615,7 @@ impl LivePeerRuntime {
             entry_warp: EntryWarpTracker::default(),
             peer_supports_gen_entry_warp: false,
             last_remote_activity: now,
+            has_received_remote_activity: false,
             resume_probe: None,
             capture: services.capture,
             injector: services.injector,
@@ -707,6 +709,7 @@ impl LivePeerRuntime {
                     match dg {
                         Ok(frame) => {
                             self.last_remote_activity = Instant::now();
+                            self.has_received_remote_activity = true;
                             self.handle_incoming_datagram(frame);
                         }
                         Err(e) => break format!("datagram channel closed: {e}"),
@@ -716,6 +719,7 @@ impl LivePeerRuntime {
                     match ctrl {
                         Ok(Some(msg)) => {
                             self.last_remote_activity = Instant::now();
+                            self.has_received_remote_activity = true;
                             self.handle_incoming_control(msg).await;
                         }
                         Ok(None) => break "peer closed control stream".to_owned(),
@@ -724,6 +728,7 @@ impl LivePeerRuntime {
                 }
                 Some(bulk) = bulk_rx.recv() => {
                     self.last_remote_activity = Instant::now();
+                    self.has_received_remote_activity = true;
                     self.handle_received_bulk(bulk);
                 }
                 Some(meta) = cb_rx.recv() => {
@@ -878,7 +883,9 @@ impl LivePeerRuntime {
             RuntimeCommand::CheckConnection => {
                 if self.is_mobile() && self.resume_probe.is_none() {
                     let token = u64::MAX - self.now_ms();
-                    self.resume_probe = Some((token, Instant::now()));
+                    if self.has_received_remote_activity {
+                        self.resume_probe = Some((token, Instant::now()));
+                    }
                     let _ = self.enqueue_control(ControlMessage::Heartbeat { sent_at_ms: token });
                 }
             }
@@ -1709,9 +1716,23 @@ impl LivePeerRuntime {
     }
 
     fn handle_heartbeat_tick(&mut self) -> Result<(), String> {
-        if self.is_mobile() && (self.resume_probe.is_some_and(|(_, start)| start.elapsed() > Duration::from_secs(3))
-            || self.last_remote_activity.elapsed() > Duration::from_secs(8)) {
-            return Err("电脑未响应，等待重新发现".into());
+        if self.is_mobile() {
+            // While waiting for the user on desktop to approve an untrusted inbound pairing
+            // request (PENDING_INBOUND_TTL_MS = 60s), desktop holds the session outside the
+            // control loop and does not answer Heartbeats yet. Use a 60s grace window until
+            // the first remote frame arrives, then enforce the tight 8s liveness threshold.
+            let idle_limit = if self.has_received_remote_activity {
+                Duration::from_secs(8)
+            } else {
+                Duration::from_secs(60)
+            };
+            let probe_timed_out = self.has_received_remote_activity
+                && self
+                    .resume_probe
+                    .is_some_and(|(_, start)| start.elapsed() > Duration::from_secs(3));
+            if probe_timed_out || self.last_remote_activity.elapsed() > idle_limit {
+                return Err("电脑未响应，等待重新发现".into());
+            }
         }
         let now_ms = self.now_ms();
         let now = Instant::now();

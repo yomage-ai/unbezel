@@ -29,12 +29,12 @@ use tokio::{
 };
 use unbezel_platform::PlatformEvent;
 use unbezel_proto::{
-    DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge, PayloadId,
-    PayloadKind, Platform,
+    AgentAction, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge,
+    PayloadId, PayloadKind, Platform,
 };
 use unbezel_runtime::{
     LiveControlClient, LivePeerRuntime, PlatformServices, RuntimeCommand, RuntimeConfig,
-    RuntimeNotification, split_platform_bundle,
+    RuntimeNotification, mobile_link, split_platform_bundle,
 };
 use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
 
@@ -65,6 +65,7 @@ struct AndroidEngine {
     trusted_fps: Arc<Mutex<HashSet<String>>>,
     pending_inbound: Arc<Mutex<Option<PendingInboundSlot>>>,
     next_pending_id: Arc<AtomicU64>,
+    next_remote_shot_id: AtomicU64,
     session: Option<ActiveSession>,
 }
 
@@ -215,6 +216,7 @@ fn init_inner(
         trusted_fps: Arc::new(Mutex::new(HashSet::new())),
         pending_inbound: Arc::new(Mutex::new(None)),
         next_pending_id: Arc::new(AtomicU64::new(1)),
+        next_remote_shot_id: AtomicU64::new(1),
         session: None,
     });
 
@@ -826,6 +828,108 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCheckConnecti
             }
         });
     }
+}
+
+fn jni_json_result(env: &mut JNIEnv<'_>, res: Result<serde_json::Value, String>) -> jstring {
+    let out = match res {
+        Ok(val) => val.to_string(),
+        Err(e) => json!({ "ok": false, "error": e }).to_string(),
+    };
+    env.new_string(out)
+        .map_or(std::ptr::null_mut(), JString::into_raw)
+}
+
+fn dispatch_remote_action(action: AgentAction) -> Result<serde_json::Value, String> {
+    if let Ok(guard) = engine_cell().lock()
+        && let Some(eng) = guard.as_ref()
+    {
+        let peer_lock = Arc::clone(&eng.active_peer);
+        let bridge = Arc::clone(&eng.bridge);
+        eng.rt.spawn(async move {
+            let peer = peer_lock.read().await.clone();
+            let ev = mobile_link::exec_remote_action_event(peer, action).await;
+            bridge.emit_remote_action_result(&ev.to_string());
+        });
+        Ok(json!({ "ok": true }))
+    } else {
+        Err("engine not initialized".to_owned())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeRequestRemoteScreenshot(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    max_width: jint,
+) -> jstring {
+    let res = if let Ok(guard) = engine_cell().lock()
+        && let Some(eng) = guard.as_ref()
+    {
+        let req_id = eng.next_remote_shot_id.fetch_add(1, Ordering::Relaxed);
+        let peer_lock = Arc::clone(&eng.active_peer);
+        let bridge = Arc::clone(&eng.bridge);
+        let cap_w = u32::try_from(max_width.max(0)).unwrap_or(1280);
+        eng.rt.spawn(async move {
+            let peer = peer_lock.read().await.clone();
+            let ev = mobile_link::request_remote_screenshot_event(peer, req_id, cap_w).await;
+            bridge.emit_remote_screenshot(&ev.to_string());
+        });
+        Ok(json!({ "ok": true, "request_id": req_id }))
+    } else {
+        Err("engine not initialized".to_owned())
+    };
+    jni_json_result(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeRemoteClick(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    x_px: jfloat,
+    y_px: jfloat,
+    button: jint,
+    count: jint,
+) -> jstring {
+    let btn = u8::try_from(button.clamp(0, 2)).unwrap_or(0);
+    let cnt = u8::try_from(count.clamp(1, 3)).unwrap_or(1);
+    let res = dispatch_remote_action(mobile_link::pointer_click_action(x_px, y_px, btn, cnt));
+    jni_json_result(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeRemoteScroll(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    dx: jfloat,
+    dy: jfloat,
+) -> jstring {
+    let res = dispatch_remote_action(mobile_link::pointer_scroll_action(dx, dy));
+    jni_json_result(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeRemoteTypeText(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    text: JString<'_>,
+) -> jstring {
+    let s: String = env.get_string(&text).map_or_default(Into::into);
+    let res = if s.is_empty() {
+        Err("empty text".to_owned())
+    } else {
+        dispatch_remote_action(mobile_link::keyboard_type_text_action(s))
+    };
+    jni_json_result(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeDetectLanIp(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    let ip = mobile_link::detect_lan_ip().unwrap_or_default();
+    env.new_string(ip)
+        .map_or(std::ptr::null_mut(), JString::into_raw)
 }
 
 fn stop_active(eng: &mut AndroidEngine) {

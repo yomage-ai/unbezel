@@ -104,6 +104,14 @@ impl AndroidPlatformBridge {
 
     pub(crate) fn emit_table(&self,json:&str) { self.call_void_str("onMobileTable",json); }
 
+    pub(crate) fn emit_remote_screenshot(&self, json: &str) {
+        self.call_void_str("onRemoteScreenshotJson", json);
+    }
+
+    pub(crate) fn emit_remote_action_result(&self, json: &str) {
+        self.call_void_str("onRemoteActionResultJson", json);
+    }
+
     pub(crate) fn emit_state_json(&self, json: &str) {
         self.call_void_str("onStateJson", json);
     }

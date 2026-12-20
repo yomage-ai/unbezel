@@ -2,14 +2,14 @@
 <resources>
     <color name="unbezel_blue">#284EF5</color>
     <color name="unbezel_blue_dark">#1D3FD9</color>
-    <color name="unbezel_blue_soft">#EEF2FF</color>
+    <color name="unbezel_blue_soft">#1A284EF5</color>
     <color name="unbezel_blue_border">#C7D7FE</color>
     <color name="unbezel_ink">#14161C</color>
-    <color name="unbezel_fog">#F5F7FB</color>
+    <color name="unbezel_fog">#F2F2F7</color>
     <color name="unbezel_surface">#FFFFFF</color>
-    <color name="unbezel_surface_alt">#F8F9FC</color>
+    <color name="unbezel_surface_alt">#F4F6FA</color>
     <color name="unbezel_muted">#667085</color>
-    <color name="unbezel_border">#E4E7EC</color>
+    <color name="unbezel_border">#E5E9F0</color>
     <color name="unbezel_ok">#12B76A</color>
     <color name="unbezel_ok_soft">#ECFDF3</color>
     <color name="unbezel_ok_text">#067647</color>
@@ -18,7 +18,7 @@
     <color name="unbezel_warn_text">#93370D</color>
     <color name="unbezel_err">#F04438</color>
     <color name="unbezel_err_soft">#FEF3F2</color>
-    <color name="unbezel_idle_soft">#ECEEF4</color>
+    <color name="unbezel_idle_soft">#E5E7EB</color>
     <color name="unbezel_log_bg">#11141C</color>
     <color name="white">#FFFFFF</color>
 </resources>

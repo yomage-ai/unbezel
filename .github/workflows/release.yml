@@ -212,7 +212,7 @@ jobs:
           python3 scripts/generate-update-manifest.py \
             --version "${VERSION}" \
             --base-url "${BASE_URL}" \
-            --notes "Unbezel v${VERSION} 正式版：修复 Windows 管理员窗口控制（任务管理器等提权窗口）的计划任务注册、高权限命名管道访问权限与精确报错诊断，提升跨屏控制稳定性。" \
+            --notes "Unbezel v${VERSION} 正式版：修复移动端入站配对重复弹窗与 8 秒超时断连、新增桌面端单实例锁防止双开闪烁、恢复桌面端侧栏手动「检查更新」入口，并全新对齐 Android 四标签界面与 iOS 体验（新增电脑画面远端操控并下沉 Rust 共享移动核心）。" \
             "${ARGS[@]}" \
             --out release-artifacts/latest.json
           cat release-artifacts/latest.json

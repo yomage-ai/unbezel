@@ -16,7 +16,6 @@ use std::{
     },
 };
 
-use base64::Engine as _;
 use serde_json::json;
 use tokio::{
     runtime::Runtime,
@@ -24,13 +23,12 @@ use tokio::{
 };
 use unbezel_platform::PlatformEvent;
 use unbezel_proto::{
-    AgentAction, AgentKeyboardAction, AgentPointerAction, DeviceCapabilities, DeviceId, DeviceInfo,
-    DeviceRole, DisplaySpec, Edge, ImageFormat, MouseButton, PayloadId, PayloadKind, Platform,
-    ScreenCaptureRequest,
+    AgentAction, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge,
+    PayloadId, PayloadKind, Platform,
 };
 use unbezel_runtime::{
     LiveControlClient, LivePeerRuntime, PlatformServices, RuntimeCommand, RuntimeConfig,
-    RuntimeNotification, split_platform_bundle,
+    RuntimeNotification, mobile_link, split_platform_bundle,
 };
 use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
 
@@ -736,52 +734,10 @@ pub extern "C" fn unbezel_ios_request_remote_screenshot(max_width: u32) -> *mut 
         let req_id = eng.next_remote_shot_id.fetch_add(1, Ordering::Relaxed);
         let peer_lock = Arc::clone(&eng.active_peer);
         let bridge = Arc::clone(&eng.bridge);
-        let cap_width = if max_width == 0 {
-            Some(1280)
-        } else {
-            Some(max_width)
-        };
         eng.rt.spawn(async move {
-            let Some(peer) = peer_lock.read().await.clone() else {
-                bridge.emit_event(&json!({
-                    "type": "remote_screenshot",
-                    "request_id": req_id,
-                    "ok": false,
-                    "error": "尚未连接电脑设备",
-                }));
-                return;
-            };
-            let req = ScreenCaptureRequest {
-                request_id: req_id,
-                region: None,
-                max_width: cap_width,
-                format: ImageFormat::Png,
-            };
-            match peer.capture_remote_screen(req).await {
-                Ok(shot) => {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.bytes);
-                    bridge.emit_event(&json!({
-                        "type": "remote_screenshot",
-                        "request_id": shot.request_id,
-                        "ok": true,
-                        "width": shot.width,
-                        "height": shot.height,
-                        "logical_width": shot.logical_width,
-                        "logical_height": shot.logical_height,
-                        "scale_factor": shot.scale_factor,
-                        "png_base64": b64,
-                        "error": serde_json::Value::Null,
-                    }));
-                }
-                Err(e) => {
-                    bridge.emit_event(&json!({
-                        "type": "remote_screenshot",
-                        "request_id": req_id,
-                        "ok": false,
-                        "error": e,
-                    }));
-                }
-            }
+            let peer = peer_lock.read().await.clone();
+            let ev = mobile_link::request_remote_screenshot_event(peer, req_id, max_width).await;
+            bridge.emit_event(&ev);
         });
         Ok(json!({ "ok": true, "request_id": req_id }))
     } else {
@@ -792,7 +748,7 @@ pub extern "C" fn unbezel_ios_request_remote_screenshot(max_width: u32) -> *mut 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_remote_move(x_px: f32, y_px: f32) -> *mut c_char {
-    dispatch_remote_action(AgentAction::Pointer(AgentPointerAction::Move { x_px, y_px }))
+    dispatch_remote_action(mobile_link::pointer_move_action(x_px, y_px))
 }
 
 #[unsafe(no_mangle)]
@@ -802,27 +758,12 @@ pub extern "C" fn unbezel_ios_remote_click(
     button: u8,
     count: u8,
 ) -> *mut c_char {
-    let btn = match button {
-        1 => MouseButton::Right,
-        2 => MouseButton::Middle,
-        _ => MouseButton::Left,
-    };
-    dispatch_remote_action(AgentAction::Pointer(AgentPointerAction::Click {
-        x_px,
-        y_px,
-        button: btn,
-        count: count.max(1),
-    }))
+    dispatch_remote_action(mobile_link::pointer_click_action(x_px, y_px, button, count))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_remote_scroll(dx: f32, dy: f32) -> *mut c_char {
-    dispatch_remote_action(AgentAction::Pointer(AgentPointerAction::Scroll {
-        x_px: None,
-        y_px: None,
-        dx,
-        dy,
-    }))
+    dispatch_remote_action(mobile_link::pointer_scroll_action(dx, dy))
 }
 
 #[unsafe(no_mangle)]
@@ -831,7 +772,7 @@ pub extern "C" fn unbezel_ios_remote_type_text(text: *const c_char) -> *mut c_ch
     if s.is_empty() {
         return json_result(Err("empty text".to_owned()));
     }
-    dispatch_remote_action(AgentAction::Keyboard(AgentKeyboardAction::TypeText { text: s }))
+    dispatch_remote_action(mobile_link::keyboard_type_text_action(s))
 }
 
 #[unsafe(no_mangle)]
@@ -845,7 +786,7 @@ pub extern "C" fn unbezel_ios_send_remote_action_json(action_json: *const c_char
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_detect_lan_ip() -> *mut c_char {
-    let ip = unbezel_transport::discovery::detect_local_lan_ipv4().map(|v| v.to_string());
+    let ip = mobile_link::detect_lan_ip();
     into_c_string(&json!({ "ip": ip }).to_string())
 }
 
@@ -856,30 +797,9 @@ fn dispatch_remote_action(action: AgentAction) -> *mut c_char {
         let peer_lock = Arc::clone(&eng.active_peer);
         let bridge = Arc::clone(&eng.bridge);
         eng.rt.spawn(async move {
-            let Some(peer) = peer_lock.read().await.clone() else {
-                bridge.emit_event(&json!({
-                    "type": "remote_action_result",
-                    "ok": false,
-                    "error": "尚未连接电脑设备",
-                }));
-                return;
-            };
-            match peer.exec_remote_action(action).await {
-                Ok(resp) => {
-                    bridge.emit_event(&json!({
-                        "type": "remote_action_result",
-                        "ok": resp.ok,
-                        "error": resp.error,
-                    }));
-                }
-                Err(e) => {
-                    bridge.emit_event(&json!({
-                        "type": "remote_action_result",
-                        "ok": false,
-                        "error": e,
-                    }));
-                }
-            }
+            let peer = peer_lock.read().await.clone();
+            let ev = mobile_link::exec_remote_action_event(peer, action).await;
+            bridge.emit_event(&ev);
         });
         Ok(json!({ "ok": true }))
     } else {

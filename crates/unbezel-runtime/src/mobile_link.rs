@@ -1,3 +1,5 @@
+//! Shared mobile runtime helpers used by both `unbezel-ios` and `unbezel-android`.
+//!
 //! A mobile dial is one bounded attempt. Native discovery owns retry timing and
 //! supplies the newest endpoint. Never retry a stale socket address in this loop.
 use std::{
@@ -5,8 +7,15 @@ use std::{
     time::Duration,
 };
 
-use unbezel_proto::DeviceInfo;
+use base64::Engine as _;
+use serde_json::{Value, json};
+use unbezel_proto::{
+    AgentAction, AgentKeyboardAction, AgentPointerAction, DeviceInfo, ImageFormat, MouseButton,
+    ScreenCaptureRequest,
+};
 use unbezel_transport::{NodeIdentity, PeerSession, QuicConfig, QuicNode, TrustStore};
+
+use crate::LiveControlClient;
 
 #[derive(Debug)]
 pub enum DialError {
@@ -68,4 +77,142 @@ pub async fn dial(
         return Err(DialError::IdentityChanged);
     }
     Ok((node, session))
+}
+
+/// Detects the primary local LAN IPv4 address for mobile info & diagnostics.
+#[must_use]
+pub fn detect_lan_ip() -> Option<String> {
+    unbezel_transport::discovery::detect_local_lan_ipv4().map(|v| v.to_string())
+}
+
+/// Constructs a remote pointer move action shared by iOS and Android viewers.
+#[must_use]
+pub fn pointer_move_action(x_px: f32, y_px: f32) -> AgentAction {
+    AgentAction::Pointer(AgentPointerAction::Move { x_px, y_px })
+}
+
+/// Constructs a remote pointer click action (`0=Left, 1=Right, 2=Middle`).
+#[must_use]
+pub fn pointer_click_action(x_px: f32, y_px: f32, button: u8, count: u8) -> AgentAction {
+    let btn = match button {
+        1 => MouseButton::Right,
+        2 => MouseButton::Middle,
+        _ => MouseButton::Left,
+    };
+    AgentAction::Pointer(AgentPointerAction::Click {
+        x_px,
+        y_px,
+        button: btn,
+        count: count.max(1),
+    })
+}
+
+/// Constructs a remote pointer scroll action shared by iOS and Android viewers.
+#[must_use]
+pub fn pointer_scroll_action(dx: f32, dy: f32) -> AgentAction {
+    AgentAction::Pointer(AgentPointerAction::Scroll {
+        x_px: None,
+        y_px: None,
+        dx,
+        dy,
+    })
+}
+
+/// Constructs a remote keyboard text input action shared by iOS and Android viewers.
+#[must_use]
+pub fn keyboard_type_text_action(text: String) -> AgentAction {
+    AgentAction::Keyboard(AgentKeyboardAction::TypeText { text })
+}
+
+/// Captures a PNG screenshot from the connected desktop peer and encodes the unified
+/// mobile `remote_screenshot` JSON event consumed by both iOS and Android.
+pub async fn request_remote_screenshot_event(
+    peer: Option<LiveControlClient>,
+    request_id: u64,
+    max_width: u32,
+) -> Value {
+    let Some(peer) = peer else {
+        return json!({
+            "type": "remote_screenshot",
+            "request_id": request_id,
+            "ok": false,
+            "error": "尚未连接电脑设备",
+        });
+    };
+    let cap_width = if max_width == 0 { 1280 } else { max_width };
+    let req = ScreenCaptureRequest {
+        request_id,
+        region: None,
+        max_width: Some(cap_width),
+        format: ImageFormat::Png,
+    };
+    match peer.capture_remote_screen(req).await {
+        Ok(shot) => {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.bytes);
+            json!({
+                "type": "remote_screenshot",
+                "request_id": shot.request_id,
+                "ok": true,
+                "width": shot.width,
+                "height": shot.height,
+                "logical_width": shot.logical_width,
+                "logical_height": shot.logical_height,
+                "scale_factor": shot.scale_factor,
+                "png_base64": b64,
+                "error": Value::Null,
+            })
+        }
+        Err(e) => json!({
+            "type": "remote_screenshot",
+            "request_id": request_id,
+            "ok": false,
+            "error": e,
+        }),
+    }
+}
+
+/// Dispatches a remote pointer/keyboard [`AgentAction`] to the connected desktop peer
+/// and encodes the unified mobile `remote_action_result` JSON event.
+pub async fn exec_remote_action_event(
+    peer: Option<LiveControlClient>,
+    action: AgentAction,
+) -> Value {
+    let Some(peer) = peer else {
+        return json!({
+            "type": "remote_action_result",
+            "ok": false,
+            "error": "尚未连接电脑设备",
+        });
+    };
+    match peer.exec_remote_action(action).await {
+        Ok(resp) => json!({
+            "type": "remote_action_result",
+            "ok": resp.ok,
+            "error": resp.error,
+        }),
+        Err(e) => json!({
+            "type": "remote_action_result",
+            "ok": false,
+            "error": e,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offline_remote_screenshot_and_action_return_unified_json_events() {
+        let shot = request_remote_screenshot_event(None, 7, 1280).await;
+        assert_eq!(shot["type"], "remote_screenshot");
+        assert_eq!(shot["request_id"], 7);
+        assert_eq!(shot["ok"], false);
+        assert!(shot["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let res = exec_remote_action_event(None, pointer_click_action(10.0, 20.0, 1, 0)).await;
+        assert_eq!(res["type"], "remote_action_result");
+        assert_eq!(res["ok"], false);
+        assert!(res["error"].as_str().is_some_and(|s| !s.is_empty()));
+    }
 }
