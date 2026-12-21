@@ -338,6 +338,7 @@ pub(crate) struct CoffeeTableBoardState {
     pending_withdrawal: Option<PendingWithdrawal>,
     hovered_key: Option<String>,
     menu_key: Option<String>,
+    pub(crate) context_menu_open: bool,
     synced_circle: String,
     grab_offset_px: (f32, f32),
     press_start_px: (f32, f32),
@@ -456,6 +457,12 @@ impl CoffeeTableBoardState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DrawerDragSession {
+    Target(String),
+    Blocked,
+}
+
 #[derive(Debug)]
 pub(crate) struct TableDrawerState {
     pub(crate) edge: Edge,
@@ -467,7 +474,7 @@ pub(crate) struct TableDrawerState {
     frame_since: Instant,
     floating: Option<FloatingPlacement>,
     pub(crate) os_drag_active: bool,
-    drag_circle: Option<String>,
+    drag_session: Option<DrawerDragSession>,
     pub(crate) last_frame_at: Instant,
     pub(crate) expanded_at: Instant,
     pub(crate) pointer_entered_expanded: bool,
@@ -480,6 +487,7 @@ pub(crate) struct TableDrawerState {
     unread: std::collections::HashSet<String>,
     drop_hold_until: Option<Instant>,
     pub(crate) last_drop_feedback: Option<(String, Instant)>,
+    circle_menu_open: bool,
     pub(crate) board: CoffeeTableBoardState,
 }
 
@@ -496,7 +504,7 @@ impl Default for TableDrawerState {
             frame_since: now,
             floating: None,
             os_drag_active: false,
-            drag_circle: None,
+            drag_session: None,
             last_frame_at: now,
             expanded_at: now,
             pointer_entered_expanded: false,
@@ -509,6 +517,7 @@ impl Default for TableDrawerState {
             unread: std::collections::HashSet::new(),
             drop_hold_until: None,
             last_drop_feedback: None,
+            circle_menu_open: false,
             board: CoffeeTableBoardState::default(),
         }
     }
@@ -531,15 +540,33 @@ impl TableDrawerState {
         self.board.sync_positions(snap);
     }
 
-    // Keep the audience seen on drag-enter even if a snapshot removes that table.
-    fn accepts_drop(&mut self, hovering: bool, dropped: bool) -> bool {
-        if hovering && self.drag_circle.is_none() {
-            self.drag_circle = Some(self.circle_id.clone());
+    // Latch the target circle (or blocked state) for the entire drag session so that an
+    // expiring circle or closing popup mid-drag can never silently retarget onto another table.
+    fn accepts_drop(&mut self, hovering: bool, dropped: bool, overlay_blocked: bool) -> bool {
+        if !hovering && !dropped {
+            self.drag_session = None;
+            return false;
         }
-        let valid = !self.circle_id.is_empty()
-            && self.drag_circle.as_ref().is_none_or(|id| id == &self.circle_id);
+        if self.drag_session.is_none() {
+            self.drag_session = Some(if overlay_blocked || self.circle_id.is_empty() {
+                DrawerDragSession::Blocked
+            } else {
+                DrawerDragSession::Target(self.circle_id.clone())
+            });
+        } else if overlay_blocked {
+            self.drag_session = Some(DrawerDragSession::Blocked);
+        }
+        let valid = !overlay_blocked
+            && !self.circle_id.is_empty()
+            && matches!(
+                &self.drag_session,
+                Some(DrawerDragSession::Target(id)) if id == &self.circle_id
+            );
+        if !valid && hovering && !dropped {
+            self.drag_session = Some(DrawerDragSession::Blocked);
+        }
         if !hovering || dropped {
-            self.drag_circle = None;
+            self.drag_session = None;
         }
         valid
     }
@@ -806,8 +833,12 @@ enum TileVisualKind {
 
 fn classify_item_visual(item: &SharedTableItemInfo) -> (TileVisualKind, String) {
     if item.is_text {
-        if item.preview.trim().starts_with("https://") || item.preview.trim().starts_with("http://")
-        {
+        let raw = if item.preview.trim().is_empty() {
+            item.text.trim()
+        } else {
+            item.preview.trim()
+        };
+        if raw.starts_with("https://") || raw.starts_with("http://") {
             return (TileVisualKind::Link, "链接".to_owned());
         }
         return (TileVisualKind::Note, "便签".to_owned());
@@ -867,7 +898,12 @@ fn type_icon(kind: TileVisualKind) -> IconName {
 
 fn item_display_title(item: &SharedTableItemInfo) -> String {
     if item.is_text {
-        return item.preview.trim().to_owned();
+        let preview = item.preview.trim();
+        return if preview.is_empty() {
+            item.text.trim().to_owned()
+        } else {
+            preview.to_owned()
+        };
     }
     if item.files.len() == 1
         && let Some(first) = item.files.first()
@@ -1357,6 +1393,183 @@ fn paint_macos_stack_fan(p: &mut Painter<'_>, card: Rect, theme: &Theme, count: 
 }
 
 #[allow(clippy::too_many_lines)]
+fn paint_compact_book_card(
+    p: &mut Painter<'_>,
+    item: &SharedTableItemInfo,
+    badge: &str,
+    inner: Rect,
+    inner_r: f32,
+    taken_recently: bool,
+) {
+    p.fill_gradient(
+        inner,
+        inner_r,
+        GradientShape::Linear(108.),
+        &[
+            ColorStop::new(Color::hex(0x1B4FD4), 0.0),
+            ColorStop::new(Color::hex(0x1646EA), 0.58),
+            ColorStop::new(Color::hex(0x173FCA), 1.0),
+        ],
+    );
+    // Miniature spine crease along left edge
+    p.rect(
+        Rect::new(inner.x, inner.y + 2.0, 3.0, (inner.h - 4.0).max(0.0)),
+        Color::hex(0x09185C).alpha(0.45),
+    );
+    p.rect(
+        Rect::new(inner.x + 3.0, inner.y + 1.0, 1.5, (inner.h - 2.0).max(0.0)),
+        Color::hex(0xFFFFFF).alpha(0.22),
+    );
+    // Tiny golden sun + 4 delicate cream wave strokes in lower-right corner
+    let sun_cx = inner.x + inner.w - 22.0;
+    let sun_cy = inner.y + 32.0;
+    p.rounded(
+        Rect::new(sun_cx - 9.0, sun_cy - 9.0, 18.0, 18.0),
+        9.0,
+        Color::hex(0xFFDC71).alpha(0.92),
+    );
+    for idx in 0..4usize {
+        let dy = idx as f32 * 4.2;
+        let wy = inner.y + inner.h - 28.0 + dy;
+        let mut wave = Path::new();
+        wave.move_to(inner.x + 5.0, wy)
+            .quad_to(inner.x + inner.w * 0.42, wy - 6.0, inner.x + inner.w - 1.0, wy + 2.0);
+        p.stroke_path(
+            &wave,
+            StrokeStyle::new(0.8),
+            Color::hex(0xFCF2D7).alpha(0.32),
+        );
+    }
+
+    let cream = Color::hex(0xFFF9E1);
+    let x = inner.x + 11.0;
+    let inner_w = (inner.w - 20.0).max(24.0);
+    let mono_f = Font::mono(9.5).bold();
+    p.text(mono_f, (x, inner.y + 9.0), badge, cream.alpha(0.88));
+    let size_txt = format_bytes(item.total_bytes);
+    let sw = p.measure(mono_f, &size_txt);
+    p.text(
+        mono_f,
+        (inner.x + inner.w - sw - 9.0, inner.y + 9.0),
+        size_txt,
+        cream.alpha(0.85),
+    );
+
+    let title_f = Font::ui(12.5).bold();
+    let stem = item_title_stem(item);
+    p.text(
+        title_f,
+        (x, inner.y + 31.0),
+        truncate_to_width(p, title_f, &stem, inner_w - 24.0),
+        cream,
+    );
+
+    let meta_f = Font::ui(10.5);
+    let (action, icon, col) = if taken_recently {
+        ("已拿取", IconName::Check, Color::hex(0x6EE7B7))
+    } else if item.is_local {
+        ("我放的", IconName::Monitor, cream.alpha(0.82))
+    } else if !item.source_online {
+        ("离线", IconName::Monitor, cream.alpha(0.68))
+    } else if item.files.len() > 1 {
+        ("全部拿取", IconName::Download, cream)
+    } else {
+        ("拿取", IconName::Download, cream)
+    };
+    let owner = if item.owner_label.is_empty() {
+        &item.source
+    } else {
+        &item.owner_label
+    };
+    let aw = p.measure(meta_f, action);
+    let ax = x + inner_w - aw;
+    let ay = inner.y + inner.h - 20.0;
+    let short_owner = truncate_to_width(p, meta_f, owner, (inner_w - aw - 20.0).max(24.0));
+    p.text(meta_f, (x, ay), short_owner, cream.alpha(0.82));
+    p.icon(icon, Rect::new(ax - 14.0, ay + 1.0, 11.0, 11.0), col);
+    p.text(meta_f, (ax, ay), action, col);
+}
+
+fn paint_compact_cassette_card(
+    p: &mut Painter<'_>,
+    item: &SharedTableItemInfo,
+    inner: Rect,
+    inner_r: f32,
+    taken_recently: bool,
+) {
+    // Charcoal shell matching full-tabletop cassette
+    p.fill_gradient(
+        inner,
+        inner_r,
+        GradientShape::Linear(162.),
+        &[
+            ColorStop::new(Color::hex(0x3B3937), 0.0),
+            ColorStop::new(Color::hex(0x272625), 0.55),
+            ColorStop::new(Color::hex(0x1D1C1B), 1.0),
+        ],
+    );
+    // Cream + sunset-orange label sticker inside shell
+    let lbl = Rect::new(inner.x + 6.0, inner.y + 6.0, inner.w - 12.0, inner.h - 28.0);
+    p.rounded(lbl, 4.5, Color::hex(0xF6F1DF));
+    let band_y = lbl.y + lbl.h * 0.48;
+    let band_h = (lbl.y + lbl.h - band_y).max(6.0);
+    p.fill_gradient(
+        Rect::new(lbl.x, band_y, lbl.w, band_h),
+        [0.0, 0.0, 4.0, 4.0],
+        GradientShape::Linear(180.),
+        &[
+            ColorStop::new(Color::hex(0xF26322), 0.0),
+            ColorStop::new(Color::hex(0xE03E1A), 1.0),
+        ],
+    );
+    // [A] badge + audio title on cream header strip
+    let badge_r = Rect::new(lbl.x + 5.0, lbl.y + 5.0, 14.0, 14.0);
+    p.rounded(badge_r, 2.5, Color::hex(0x1D1C1A));
+    p.text(
+        Font::mono(9.0).bold(),
+        (badge_r.x + 4.0, badge_r.y + 2.0),
+        "A",
+        Color::hex(0xF8F4E6),
+    );
+    let title_f = Font::ui(11.0).bold();
+    let title = truncate_to_width(p, title_f, &item_display_title(item), (lbl.w - 28.0).max(28.0));
+    p.text(title_f, (lbl.x + 23.0, lbl.y + 5.0), title, Color::hex(0x1E1C19));
+
+    // Recessed twin-reel window pill
+    let win_w = (lbl.w * 0.64).clamp(64.0, 96.0);
+    let win_r = Rect::new(lbl.x + (lbl.w - win_w) * 0.5, band_y + 4.0, win_w, 18.0);
+    p.rounded(win_r, 9.0, Color::hex(0x1C1A19));
+    for rx in [win_r.x + 12.0, win_r.x + win_r.w - 12.0] {
+        let ry = win_r.y + win_r.h * 0.5;
+        p.rounded(Rect::new(rx - 5.5, ry - 5.5, 11.0, 11.0), 5.5, Color::hex(0xF2EAD5));
+        p.rounded(Rect::new(rx - 2.0, ry - 2.0, 4.0, 4.0), 2.0, Color::hex(0x1C1A19));
+    }
+
+    // Bottom dark shell strip: owner left, action right
+    let meta_f = Font::ui(10.0);
+    let cream = Color::hex(0xECE6D8);
+    let (action, col) = if taken_recently {
+        ("✓ 已拿取", Color::hex(0x6EE7B7))
+    } else if item.is_local {
+        ("我放的", cream.alpha(0.75))
+    } else if !item.source_online {
+        ("离线", cream.alpha(0.6))
+    } else {
+        ("拿取", Color::hex(0xFDBA74))
+    };
+    let owner = if item.owner_label.is_empty() {
+        &item.source
+    } else {
+        &item.owner_label
+    };
+    let aw = p.measure(meta_f, action);
+    let ay = inner.y + inner.h - 17.0;
+    let short_owner = truncate_to_width(p, meta_f, owner, (inner.w - aw - 24.0).max(24.0));
+    p.text(meta_f, (inner.x + 9.0, ay), short_owner, cream.alpha(0.78));
+    p.text(meta_f, (inner.x + inner.w - aw - 9.0, ay), action, col);
+}
+
+#[allow(clippy::too_many_lines)]
 fn paint_non_photo_card(
     p: &mut Painter<'_>,
     item: &SharedTableItemInfo,
@@ -1410,6 +1623,10 @@ fn paint_non_photo_card(
         theme.border_strong
     } else if is_note {
         Color::hex(0xE6CF6C)
+    } else if is_book {
+        Color::hex(0x1335A8)
+    } else if is_audio {
+        Color::hex(0x1D1C1B)
     } else {
         Color::hex(0xDDD6C8)
     };
@@ -1421,6 +1638,15 @@ fn paint_non_photo_card(
     p.rounded(r, radius, border);
     let inner = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
     let inner_r = (radius - 1.0).max(2.0);
+
+    if is_book {
+        paint_compact_book_card(p, item, &badge, inner, inner_r, taken_recently);
+        return;
+    }
+    if is_audio {
+        paint_compact_cassette_card(p, item, inner, inner_r, taken_recently);
+        return;
+    }
 
     if is_note {
         let stops = if dark {
@@ -1474,33 +1700,7 @@ fn paint_non_photo_card(
         );
     }
 
-    // Editorial cobalt book-spine accent on PDFs & documents
-    if is_book {
-        p.fill_gradient(
-            Rect::new(inner.x, inner.y, 5.0, inner.h),
-            [inner_r, 0.0, 0.0, inner_r],
-            GradientShape::Linear(180.),
-            &[
-                ColorStop::new(Color::hex(0x284EF5), 0.0),
-                ColorStop::new(Color::hex(0x163AD1), 1.0),
-            ],
-        );
-    } else if is_audio {
-        // Retro cassette-inspired dual-tone header stripe on audio cards
-        let split = inner.w * 0.56;
-        p.rounded(
-            Rect::new(inner.x, inner.y, split, 4.0),
-            [inner_r, 0.0, 0.0, 0.0],
-            Color::hex(0x2B2A28),
-        );
-        p.rounded(
-            Rect::new(inner.x + split, inner.y, inner.w - split, 4.0),
-            [0.0, inner_r, 0.0, 0.0],
-            Color::hex(0xF05A28),
-        );
-    }
-
-    let left_pad = if is_book { 14.0 } else { 11.0 };
+    let left_pad = 11.0;
     let x = r.x + left_pad;
     let inner_w = r.w - left_pad - 11.0;
 
@@ -1526,7 +1726,7 @@ fn paint_non_photo_card(
     let title = item_display_title(item);
 
     if item.is_text {
-        let text_top = if is_note { 22.0 } else { 38.0 };
+        let text_top = if is_note { 21.0 } else { 38.0 };
         if !is_note {
             p.rounded(
                 Rect::new(x, r.y + 10.0, 26.0, 26.0),
@@ -1541,42 +1741,40 @@ fn paint_non_photo_card(
             p.text(badge_f, (x + 33.0, r.y + 15.0), short_badge, badge_ink);
         }
         let font = Font::ui(if is_note { 12.5 } else { 12.0 });
-        let text = title.trim();
-        let mut end = 0;
-        for (i, ch) in text.char_indices() {
-            if ch == '\n' || p.measure(font, &text[..i + ch.len_utf8()]) > inner_w {
-                break;
-            }
-            end = i + ch.len_utf8();
+        let lines = wrap_lines(p, font, title.trim(), inner_w, 2);
+        for (idx, line) in lines.iter().enumerate() {
+            p.text(
+                font,
+                (x, r.y + text_top + idx as f32 * 17.0),
+                truncate_to_width(p, font, line, inner_w),
+                ink,
+            );
         }
-        p.text(font, (x, r.y + text_top), &text[..end], ink);
-        let rest = text[end..].trim().replace(['\n', '\r'], " ");
-        p.text(
-            font,
-            (x, r.y + text_top + 17.0),
-            truncate_to_width(p, font, &rest, inner_w),
-            ink,
-        );
+        if is_note {
+            let line_y = r.y + text_top + (lines.len().max(1) as f32) * 17.0 + 3.0;
+            if line_y <= r.y + r.h - 26.0 {
+                let mut underline = Path::new();
+                underline.move_to(x + 1.0, line_y + 1.0).quad_to(
+                    x + 28.0,
+                    line_y - 2.0,
+                    x + 60.0_f32.min(inner_w - 6.0),
+                    line_y,
+                );
+                p.stroke_path(
+                    &underline,
+                    StrokeStyle::new(1.8).cap(LineCap::Round),
+                    Color::hex(0x2F4CA9).alpha(0.85),
+                );
+            }
+        }
     } else {
-        let icon_bg = if is_book {
-            Color::hex(0x284EF5).alpha(0.12)
-        } else if is_audio {
-            Color::hex(0xF05A28).alpha(0.13)
-        } else {
-            theme.accent.alpha(0.11)
-        };
-        let icon_fg = if is_audio {
-            Color::hex(0xD9481A)
-        } else {
-            blue
-        };
-        p.rounded(Rect::new(x, r.y + 11.0, 26.0, 26.0), 7.0, icon_bg);
+        p.rounded(Rect::new(x, r.y + 11.0, 26.0, 26.0), 7.0, theme.accent.alpha(0.11));
         p.icon(
             type_icon(kind),
             Rect::new(x + 5.0, r.y + 16.0, 16.0, 16.0),
-            icon_fg,
+            blue,
         );
-        p.text(badge_f, (x + 33.0, r.y + 11.0), short_badge, icon_fg);
+        p.text(badge_f, (x + 33.0, r.y + 11.0), short_badge, blue);
         p.text(
             meta_f,
             (x + 33.0, r.y + 25.0),
@@ -3081,45 +3279,65 @@ fn paint_board(
     };
     p.rounded(Rect::new(0.0, 0.0, width, height), 16.0, border);
     let inner = Rect::new(1.0, 1.0, (width - 2.0).max(0.0), (height - 2.0).max(0.0));
+    let (vy0, vy1) = match visible_y {
+        Some((a, b)) => {
+            let y0 = a.clamp(0.0, height);
+            let y1 = b.clamp(y0, height).min(y0 + 1600.0);
+            (y0, y1)
+        }
+        None => (0.0, height.min(1600.0)),
+    };
     if dark {
-        p.rounded(inner, 15.0, theme.background);
+        p.rounded(inner, 13.0, theme.background);
     } else {
         p.fill_gradient(
             inner,
-            15.0,
-            GradientShape::Linear(122.),
+            13.0,
+            GradientShape::Linear(118.),
             &[
-                ColorStop::new(Color::hex(0xF6F3EC), 0.0),
-                ColorStop::new(Color::hex(0xF2EEE6), 0.52),
-                ColorStop::new(Color::hex(0xEAE5DA), 1.0),
+                ColorStop::new(Color::hex(0xEFECE3), 0.0),
+                ColorStop::new(Color::hex(0xF6F3EB), 0.42),
+                ColorStop::new(Color::hex(0xEBE7DC), 1.0),
             ],
         );
-        let side = width.max(height) * 0.95;
+        let side = width.max(vy1 - vy0) * 0.95;
         p.fill_gradient(
-            Rect::new((width - side) * 0.5, -side * 0.28, side, side),
+            Rect::new((width - side) * 0.5, vy0 - side * 0.25, side, side),
             side * 0.5,
             GradientShape::Radial,
             &[
-                ColorStop::new(Color::hex(0xFFFDFA).alpha(0.58), 0.0),
-                ColorStop::new(Color::hex(0xFFFDFA).alpha(0.16), 0.55),
-                ColorStop::new(Color::hex(0xFFFDFA).alpha(0.0), 1.0),
+                ColorStop::new(Color::hex(0xFFFDF7).alpha(0.62), 0.0),
+                ColorStop::new(Color::hex(0xFFFDF7).alpha(0.18), 0.55),
+                ColorStop::new(Color::hex(0xFFFDF7).alpha(0.0), 1.0),
             ],
         );
-    }
-
-    let dot = if dark {
-        theme.muted_foreground.alpha(0.16)
-    } else {
-        Color::hex(0x6E5F47).alpha(0.14)
-    };
-    let mut gy = 18.0;
-    while gy < height - 10.0 {
-        let mut gx = 18.0;
-        while gx < width - 10.0 {
-            p.rounded(Rect::new(gx, gy, 1.5, 1.5), 0.75, dot);
-            gx += 24.0;
+        // Viewport-clipped warm linen paper grain matching the main sunlit tabletop
+        let row_start = ((vy0 - 12.0).max(0.0) / 22.0).floor() as u32;
+        let row_end = (((vy1 - 6.0).max(0.0) - 12.0).max(0.0) / 22.0).ceil() as u32;
+        for row_i in row_start..=row_end {
+            let gy = 12.0 + row_i as f32 * 22.0;
+            if gy >= height - 6.0 || gy > vy1 + 22.0 {
+                break;
+            }
+            let mut gx = 12.0;
+            let mut col_i = 0u32;
+            while gx < width - 6.0 {
+                let h = row_i
+                    .wrapping_mul(374_761_393)
+                    .wrapping_add(col_i.wrapping_mul(668_265_263))
+                    ^ 0x5BF0_3635;
+                let jx = (h & 7) as f32 * 1.2 - 4.2;
+                let jy = ((h >> 4) & 7) as f32 * 1.2 - 4.2;
+                let tint = if (h & 8) == 0 {
+                    Color::hex(0x5E4E36).alpha(0.036)
+                } else {
+                    Color::hex(0xFFFFFF).alpha(0.055)
+                };
+                p.rect(Rect::new(gx + jx, gy + jy, 1.3, 1.3), tint);
+                gx += 22.0;
+                col_i += 1;
+            }
         }
-        gy += 24.0;
     }
 }
 
@@ -3741,6 +3959,7 @@ fn render_coffee_table_canvas_inner(
         };
     }
     let blocked_secondary = resp.secondary_clicked() && overlay_blocked;
+    board.context_menu_open = false;
     if !blocked_secondary
         && let Some(idx) = card_rects
             .iter()
@@ -3748,85 +3967,98 @@ fn render_coffee_table_canvas_inner(
     {
         let (key, rect) = &card_rects[idx];
         let item = items[idx];
-        let _ = ui.context_menu(&resp).children(|ui| {
-            if item.is_text {
-                if ui.menu_item("复制全文").icon(IconName::Copy).clicked() {
-                    ui.copy_text(&item.text);
-                    board.taken_at.insert(key.clone(), now);
+        let mut menu_chosen = false;
+        let menu_open = ui
+            .context_menu(&resp)
+            .children(|ui| {
+                if item.is_text {
+                    if ui.menu_item("复制全文").icon(IconName::Copy).clicked() {
+                        menu_chosen = true;
+                        ui.copy_text(&item.text);
+                        board.taken_at.insert(key.clone(), now);
+                    }
+                } else {
+                    if item.files.len() == 1
+                        && (item.source_online || !item.local_paths.is_empty())
+                        && ui.menu_item("另存为…").icon(IconName::FolderOpen).clicked()
+                    {
+                        menu_chosen = true;
+                        crate::table_drag::save_as(item, backend_tx.clone());
+                    }
+                    if !item.is_local
+                        && ui
+                            .menu_item(if item.source_online {
+                                "下载到本机"
+                            } else {
+                                "来源离线"
+                            })
+                            .icon(IconName::Download)
+                            .disabled(!item.source_online)
+                            .clicked()
+                    {
+                        menu_chosen = true;
+                        commands.push(UiCommand::TakeTableItem {
+                            circle_id: item.circle_id.clone(),
+                            payload_id: item.id,
+                            from: item.source.clone(),
+                        });
+                    }
+                    if let Some(path) = item.local_paths.first() {
+                        if ui
+                            .menu_item(if cfg!(target_os = "macos") {
+                                "在访达中显示"
+                            } else {
+                                "打开所在位置"
+                            })
+                            .icon(IconName::FolderOpen)
+                            .clicked()
+                        {
+                            menu_chosen = true;
+                            commands.push(UiCommand::RevealTablePath(path.into()));
+                        }
+                        if ui.menu_item("复制本地路径").clicked() {
+                            menu_chosen = true;
+                            ui.copy_text(item.local_paths.join("\n"));
+                        }
+                    }
+                    if ui.menu_item("复制文件名").icon(IconName::Copy).clicked() {
+                        menu_chosen = true;
+                        ui.copy_text(item.files.join("\n"));
+                    }
                 }
-            } else {
-                if item.files.len() == 1
-                    && (item.source_online || !item.local_paths.is_empty())
-                    && ui.menu_item("另存为…").icon(IconName::FolderOpen).clicked()
-                {
-                    crate::table_drag::save_as(item, backend_tx.clone());
-                }
-                if !item.is_local
-                    && ui
-                        .menu_item(if item.source_online {
-                            "下载到本机"
-                        } else {
-                            "来源离线"
-                        })
-                        .icon(IconName::Download)
-                        .disabled(!item.source_online)
-                        .clicked()
-                {
-                    commands.push(UiCommand::TakeTableItem {
-                        circle_id: item.circle_id.clone(),
-                        payload_id: item.id,
-                        from: item.source.clone(),
+                ui.menu_separator();
+                if ui.menu_item("置于顶层").icon(IconName::Layers).clicked() {
+                    menu_chosen = true;
+                    let (x, y) = px_to_norm_in(
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        canvas_rect.w,
+                        canvas_rect.h,
+                        full_table,
+                    );
+                    board.stage_position(item, [x, y]);
+                    commands.push(UiCommand::SetTableItemPosition {
+                        key: key.clone(),
+                        x,
+                        y,
                     });
                 }
-                if let Some(path) = item.local_paths.first() {
-                    if ui
-                        .menu_item(if cfg!(target_os = "macos") {
-                            "在访达中显示"
-                        } else {
-                            "打开所在位置"
-                        })
-                        .icon(IconName::FolderOpen)
-                        .clicked()
-                    {
-                        commands.push(UiCommand::RevealTablePath(path.into()));
-                    }
-                    if ui.menu_item("复制本地路径").clicked() {
-                        ui.copy_text(item.local_paths.join("\n"));
-                    }
+                if item.is_local && ui.menu_item("从茶几撤回").danger().clicked() {
+                    menu_chosen = true;
+                    board.pending_withdrawal = Some(PendingWithdrawal {
+                        key: key.clone(),
+                        circle_id: item.circle_id.clone(),
+                        from: item.source.clone(),
+                        payload_id: item.id,
+                        title: item_display_title(item),
+                    });
+                    ui.open_dialog(DIALOG_WITHDRAW_ITEM);
                 }
-                if ui.menu_item("复制文件名").icon(IconName::Copy).clicked() {
-                    ui.copy_text(item.files.join("\n"));
-                }
-            }
-            ui.menu_separator();
-            if ui.menu_item("置于顶层").icon(IconName::Layers).clicked() {
-                let (x, y) = px_to_norm_in(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    canvas_rect.w,
-                    canvas_rect.h,
-                    full_table,
-                );
-                board.stage_position(item, [x, y]);
-                commands.push(UiCommand::SetTableItemPosition {
-                    key: key.clone(),
-                    x,
-                    y,
-                });
-            }
-            if item.is_local && ui.menu_item("从茶几撤回").danger().clicked() {
-                board.pending_withdrawal = Some(PendingWithdrawal {
-                    key: key.clone(),
-                    circle_id: item.circle_id.clone(),
-                    from: item.source.clone(),
-                    payload_id: item.id,
-                    title: item_display_title(item),
-                });
-                ui.open_dialog(DIALOG_WITHDRAW_ITEM);
-            }
-        });
+            })
+            .is_some();
+        board.context_menu_open |= menu_open && !menu_chosen;
     }
 
     if !blocked_secondary
@@ -3834,21 +4066,28 @@ fn render_coffee_table_canvas_inner(
         && !board.synced_circle.is_empty()
         && !overlay_blocked
     {
-        let _ = ui.context_menu(&resp).children(|ui| {
-            if ui.menu_item("重新同步茶几").clicked() {
-                commands.push(UiCommand::SyncTable(board.synced_circle.clone()));
-            }
-            if !items.is_empty()
-                && ui
-                    .menu_item("整理当前茶几")
-                    .icon(IconName::Layers)
-                    .clicked()
-            {
-                commands.push(UiCommand::ClearTableItemPositions {
-                    circle_id: board.synced_circle.clone(),
-                });
-            }
-        });
+        let mut menu_chosen = false;
+        let menu_open = ui
+            .context_menu(&resp)
+            .children(|ui| {
+                if ui.menu_item("重新同步茶几").clicked() {
+                    menu_chosen = true;
+                    commands.push(UiCommand::SyncTable(board.synced_circle.clone()));
+                }
+                if !items.is_empty()
+                    && ui
+                        .menu_item("整理当前茶几")
+                        .icon(IconName::Layers)
+                        .clicked()
+                {
+                    menu_chosen = true;
+                    commands.push(UiCommand::ClearTableItemPositions {
+                        circle_id: board.synced_circle.clone(),
+                    });
+                }
+            })
+            .is_some();
+        board.context_menu_open |= menu_open && !menu_chosen;
     }
     if board.dragging_key.is_some() {
         ui.set_cursor(CursorIcon::Grabbing);
@@ -4446,6 +4685,8 @@ pub(crate) fn render_table_drawer(
     // Handle native OS file/folder/text drops directly onto the floating drawer at the cursor spot.
     let withdraw_blocked =
         ui.is_dialog_open(DIALOG_WITHDRAW_ITEM) || state.board.pending_withdrawal.is_some();
+    let menu_open_now = state.circle_menu_open || state.board.context_menu_open;
+    let overlay_blocked = withdraw_blocked || menu_open_now;
     let drop_pos = (state.frame == DrawerFrame::Expanded && window_ready_for_expand)
         .then(|| state.board.resolved_drop_norm(ui.pointer()))
         .flatten();
@@ -4456,8 +4697,10 @@ pub(crate) fn render_table_drawer(
         .filter(|s| !s.is_empty())
         .collect();
     let dropped = !dropped_files.is_empty() || ui.dropped_text().is_some();
-    let valid_target = !withdraw_blocked
-        && state.accepts_drop(ui.files_hovering() || ui.text_hovering(), dropped);
+    let hovering_raw = ui.files_hovering() || ui.text_hovering();
+    let valid_target = state.accepts_drop(hovering_raw, dropped, overlay_blocked);
+    let show_drop_ready = hovering_raw && !dropped && valid_target;
+    let show_drop_blocked = hovering_raw && !dropped && !valid_target;
     if dropped && !valid_target {
         state.os_drag_active = false;
         state.last_drop_feedback = Some(("未分享，请重新选择茶几".to_owned(), now));
@@ -4520,7 +4763,11 @@ pub(crate) fn render_table_drawer(
         pointer_inside
     };
     let hovering_drop = hovering_files || ui.text_hovering();
-    if let Some(delay) = state.evaluate_auto_collapse(now, pointer_inside, hovering_drop) {
+    if let Some(delay) = state.evaluate_auto_collapse(
+        now,
+        pointer_inside || menu_open_now,
+        hovering_drop,
+    ) {
         if delay.is_zero() {
             ui.request_repaint();
         } else {
@@ -4530,12 +4777,16 @@ pub(crate) fn render_table_drawer(
 
     // Phase 1: Compact Edge Peek Pill
     if !state.expanded && state.anim_t <= 0.002 {
+        state.circle_menu_open = false;
+        state.board.context_menu_open = false;
         render_collapsed_peek_handle(ui, snap, state);
         return;
     }
 
     // Phase 2: Smooth sliding/unfurling motion shell
     if state.anim_t < 0.96 || !window_ready_for_expand {
+        state.circle_menu_open = false;
+        state.board.context_menu_open = false;
         let count = snap
             .shared_table_items
             .iter()
@@ -4551,6 +4802,25 @@ pub(crate) fn render_table_drawer(
     let mut board_feedback: Option<String> = None;
     let canvas_h = (win_h - 106.0).max(168.0);
 
+    let shell_bg = if theme.is_dark() {
+        theme.surface
+    } else {
+        Color::hex(0xFAF8F3)
+    };
+    let shell_border = if show_drop_ready {
+        theme.accent
+    } else if show_drop_blocked {
+        theme.warning
+    } else if theme.is_dark() {
+        theme.border_strong
+    } else {
+        Color::hex(0xDCD5C6)
+    };
+    let foot_ink = if theme.is_dark() {
+        theme.muted_foreground
+    } else {
+        Color::hex(0x665F54)
+    };
     let mut panel = ui.column().w_fill().h_fill().p(4);
     if let Some(color) = state.top_drop_background() {
         panel = panel.bg(color);
@@ -4559,22 +4829,17 @@ pub(crate) fn render_table_drawer(
         ui.column()
             .w_fill()
             .h_fill()
-            .p(12)
+            .p(10)
             .gap(8)
-            .bg(theme.surface)
-            .border(
-                1,
-                if hovering_files {
-                    theme.accent
-                } else {
-                    theme.border_strong
-                },
-            )
-            .rounded(16)
+            .bg(shell_bg)
+            .border(1, shell_border)
+            .rounded(18)
+            .shadow(20, 8, Color::hex(0x281F10).alpha(0.16))
             .children(|ui| {
-                // Compact header bar
+                // Warm C-scheme compact header bar matching the main tabletop subhead
                 ui.row()
                     .w_fill()
+                    .px(4)
                     .items_center()
                     .justify_between()
                     .gap(6)
@@ -4584,24 +4849,51 @@ pub(crate) fn render_table_drawer(
                                 .size(16)
                                 .text_color(brand_ink(&theme));
                             if snap.circles.len() > 1 {
-                                let choices: Vec<_> = snap
-                                    .circles
-                                    .iter()
-                                    .map(|c| {
-                                        let name = if state.unread.contains(&c.circle_id) {
-                                            format!("{} · 未读", c.name)
-                                        } else {
-                                            c.name.clone()
-                                        };
-                                        (c.circle_id.clone(), name)
+                                let short_name = if target_name.chars().count() > 14 {
+                                    let head: String = target_name.chars().take(13).collect();
+                                    format!("{head}…")
+                                } else {
+                                    target_name.clone()
+                                };
+                                let trigger = ui
+                                    .button(&short_name)
+                                    .ghost()
+                                    .small()
+                                    .icon_end(IconName::ChevronDown)
+                                    .tooltip(&target_name)
+                                    .response();
+                                let mut chosen = false;
+                                let menu_open = ui
+                                    .dropdown_menu(&trigger)
+                                    .children(|ui| {
+                                        for c in &snap.circles {
+                                            ui.key(&c.circle_id, |ui| {
+                                                let active = c.circle_id == target_cid;
+                                                let label = if state.unread.contains(&c.circle_id) {
+                                                    format!("{} · 未读", c.name)
+                                                } else {
+                                                    c.name.clone()
+                                                };
+                                                let mut item = ui.menu_item(&label);
+                                                if active {
+                                                    item = item
+                                                        .icon(IconName::Check)
+                                                        .aria_description("当前已选中");
+                                                }
+                                                if item.clicked() {
+                                                    chosen = true;
+                                                    if !active {
+                                                        state.circle_id.clone_from(&c.circle_id);
+                                                    }
+                                                }
+                                            });
+                                        }
                                     })
-                                    .collect();
-                                let mut selected = target_cid.clone();
-                                if ui.select(&mut selected, &choices).small().w(132).changed() {
-                                    state.circle_id = selected;
-                                }
+                                    .is_some();
+                                state.circle_menu_open = menu_open && !chosen;
                             } else {
-                                ui.text(&target_name).font_semibold().w(128).truncate();
+                                state.circle_menu_open = false;
+                                ui.text(&target_name).font_semibold().w(140).truncate();
                             }
                         });
                         ui.row().gap(4).items_center().children(|ui| {
@@ -4611,7 +4903,7 @@ pub(crate) fn render_table_drawer(
                                 .any(|it| it.circle_id == target_cid)
                                 && ui
                                     .button("整理")
-                                    .icon(IconName::Layers)
+                                    .icon(IconName::Modules)
                                     .icon_only()
                                     .ghost()
                                     .small()
@@ -4698,7 +4990,7 @@ pub(crate) fn render_table_drawer(
                     snap,
                     &target_cid,
                     canvas_h,
-                    hovering_files && !withdraw_blocked,
+                    show_drop_ready,
                     Some(state.edge),
                     thumbs,
                     &mut state.board,
@@ -4715,16 +5007,23 @@ pub(crate) fn render_table_drawer(
                     state.last_drop_feedback = Some((msg, now));
                 }
 
-                // Minimal footer utility strip
+                // Minimal warm footer utility strip with cobalt capsule primary button
                 ui.row()
                     .w_fill()
+                    .px(4)
                     .items_center()
                     .justify_between()
                     .gap(6)
                     .children(|ui| {
                         let status_msg = if unbezel_platform::os_outbound_drag_active() {
                             "松开即可保存到目标位置"
-                        } else if state.os_drag_active || hovering_files {
+                        } else if show_drop_blocked {
+                            if overlay_blocked {
+                                "请先关闭菜单，再重新拖入"
+                            } else {
+                                "目标已变化，请重新拖入"
+                            }
+                        } else if show_drop_ready || (state.os_drag_active && !overlay_blocked) {
                             "松开文件即可分享到当前茶几"
                         } else if let Some((message, _)) = &state.last_drop_feedback {
                             message.as_str()
@@ -4744,21 +5043,43 @@ pub(crate) fn render_table_drawer(
                         };
                         ui.text(status_msg)
                             .text_sm()
-                            .text_color(if state.last_drop_feedback.is_some() {
+                            .text_color(if show_drop_blocked {
+                                if theme.is_dark() {
+                                    theme.warning
+                                } else {
+                                    Color::hex(0xB45309)
+                                }
+                            } else if state.last_drop_feedback.is_some() {
                                 brand_ink(&theme)
                             } else {
-                                theme.muted_foreground
+                                foot_ink
                             })
+                            .aria_role(cpui::accesskit::Role::Status)
+                            .aria_label(status_msg)
                             .truncate()
                             .w(Sizing::FILL);
 
-                        if active_circle.is_some() && ui.button("放文件").primary().small().clicked() {
-                            state.pinned = true;
-                            state.auto_collapse_at = None;
-                            commands.push(UiCommand::PickTableFiles {
-                                circle_id: target_cid.clone(),
-                                note: None,
-                                pick_folder: false,
+                        if active_circle.is_some() {
+                            let pill_theme = Theme {
+                                radius: 16.0,
+                                ..theme
+                            };
+                            ui.with_theme(pill_theme, |ui| {
+                                if ui
+                                    .button("放文件")
+                                    .icon(IconName::Plus)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    state.pinned = true;
+                                    state.auto_collapse_at = None;
+                                    commands.push(UiCommand::PickTableFiles {
+                                        circle_id: target_cid.clone(),
+                                        note: None,
+                                        pick_folder: false,
+                                    });
+                                }
                             });
                         }
                     });
@@ -4773,13 +5094,13 @@ mod tests {
     #[test]
     fn drawer_does_not_publish_to_a_replacement_table() {
         let mut drawer = TableDrawerState::default();
-        assert!(!drawer.accepts_drop(false, true));
+        assert!(!drawer.accepts_drop(false, true, false));
         drawer.circle_id = "family".into();
-        assert!(drawer.accepts_drop(true, false));
+        assert!(drawer.accepts_drop(true, false, false));
         drawer.circle_id = "work".into();
-        assert!(!drawer.accepts_drop(true, false));
-        assert!(!drawer.accepts_drop(false, true));
-        assert!(drawer.accepts_drop(false, true));
+        assert!(!drawer.accepts_drop(true, false, false));
+        assert!(!drawer.accepts_drop(false, true, false));
+        assert!(drawer.accepts_drop(false, true, false));
     }
 
     #[test]
@@ -6034,6 +6355,473 @@ mod tests {
         assert!(
             (60.0..=540.0).contains(&fb_win_y),
             "fallback drop center must lie inside visible viewport (got {fb_win_y})"
+        );
+    }
+
+    #[test]
+    fn sticky_note_falls_back_to_text_when_preview_empty() {
+        let note = SharedTableItemInfo {
+            is_text: true,
+            preview: String::new(),
+            text: "周六 7:30 出发".into(),
+            ..Default::default()
+        };
+        assert_eq!(item_display_title(&note), "周六 7:30 出发");
+        assert_eq!(classify_item_visual(&note).0, TileVisualKind::Note);
+
+        let link = SharedTableItemInfo {
+            is_text: true,
+            preview: "   ".into(),
+            text: "https://unbezel.example/table".into(),
+            ..Default::default()
+        };
+        assert_eq!(item_display_title(&link), "https://unbezel.example/table");
+        assert_eq!(classify_item_visual(&link).0, TileVisualKind::Link);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn drawer_circle_menu_blocks_drops_and_switches_circle() {
+        use cpui::accesskit::Role;
+
+        struct DrawerMenuApp {
+            snap: AppSnapshot,
+            thumbs: HashMap<String, Vec<Bitmap>>,
+            drawer: TableDrawerState,
+            tx: tokio::sync::mpsc::UnboundedSender<UiCommand>,
+            commands: Vec<UiCommand>,
+        }
+        impl cpui::App for DrawerMenuApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let mut open_full = false;
+                let mut close = false;
+                render_table_drawer(
+                    ui,
+                    &self.snap,
+                    &self.thumbs,
+                    &mut self.drawer,
+                    &self.tx,
+                    &mut self.commands,
+                    &mut open_full,
+                    &mut close,
+                );
+            }
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = AppSnapshot {
+            table_drawer_mode: DrawerMode::Always,
+            ..Default::default()
+        };
+        snap.circles = vec![
+            crate::state::CircleInfo {
+                circle_id: "tea:home".into(),
+                name: "我家".into(),
+                party: Some("me".into()),
+                ..Default::default()
+            },
+            crate::state::CircleInfo {
+                circle_id: "tea:studio".into(),
+                name: "设计组".into(),
+                party: Some("me".into()),
+                ..Default::default()
+            },
+        ];
+        let mut drawer = TableDrawerState::default();
+        drawer.open_expanded_pinned(Edge::Top, "tea:home");
+        drawer.anim_t = 1.0;
+
+        let mut app = DrawerMenuApp {
+            snap,
+            thumbs: HashMap::new(),
+            drawer,
+            tx,
+            commands: Vec::new(),
+        };
+        let mut ctx = cpui::Context::new(crate::unbezel_theme());
+        let (_, _, w, h) = drawer_window_bounds(Edge::Top, None, DrawerFrame::Expanded);
+        let mut surface = cpui::Offscreen::new(w, h, 1.0).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        std::thread::sleep(Duration::from_millis(280));
+        ctx.frame(&mut surface, &mut app);
+
+        // Open the C-style circle switcher dropdown
+        let trigger = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some("我家"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("circle switcher trigger must exist");
+        let pt = (
+            f64::midpoint(trigger.x0, trigger.x1) as f32,
+            f64::midpoint(trigger.y0, trigger.y1) as f32,
+        );
+        for down in [false, true, false] {
+            ctx.input.pointer = Some(pt);
+            ctx.input.pressed = down && !ctx.input.down;
+            ctx.input.released = !down && ctx.input.down;
+            ctx.input.down = down;
+            ctx.frame(&mut surface, &mut app);
+        }
+        ctx.input.pressed = false;
+        ctx.input.released = false;
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.drawer.circle_menu_open, "dropdown menu must track open state");
+        // Verify active circle exposes explicit accessibility selection description
+        let active_desc = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::MenuItem && n.label() == Some("我家"))
+            .and_then(|(_, n)| n.description().map(str::to_owned));
+        assert_eq!(
+            active_desc.as_deref(),
+            Some("当前已选中"),
+            "active circle menu item must announce current selection to assistive tech"
+        );
+
+        // External file drop while the dropdown menu is open must be blocked
+        ctx.input.file_hover = true;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.file_hover = false;
+        ctx.input.dropped.push(std::path::PathBuf::from("/tmp/blocked.pdf"));
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.dropped.clear();
+        assert!(
+            !app.commands.iter().any(|c| matches!(
+                c,
+                UiCommand::PublishTableFiles { .. } | UiCommand::PublishTableText { .. }
+            )),
+            "file drop while circle dropdown is open must not publish"
+        );
+
+        // Selecting 「设计组」 switches active circle cleanly and closes the menu
+        let item_rect = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("设计组"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("second circle menu item must be visible");
+        let ipt = (
+            f64::midpoint(item_rect.x0, item_rect.x1) as f32,
+            f64::midpoint(item_rect.y0, item_rect.y1) as f32,
+        );
+        for down in [false, true, false] {
+            ctx.input.pointer = Some(ipt);
+            ctx.input.pressed = down && !ctx.input.down;
+            ctx.input.released = !down && ctx.input.down;
+            ctx.input.down = down;
+            ctx.frame(&mut surface, &mut app);
+        }
+        ctx.input.pressed = false;
+        ctx.input.released = false;
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.drawer.circle_id, "tea:studio");
+        assert!(!app.drawer.circle_menu_open);
+
+        // Dropping a file after closing the menu publishes to the newly selected circle
+        ctx.input.file_hover = true;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.file_hover = false;
+        ctx.input.dropped.push(std::path::PathBuf::from("/tmp/allowed.pdf"));
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.dropped.clear();
+        assert!(
+            app.commands.iter().any(|c| matches!(
+                c,
+                UiCommand::PublishTableFiles { circle_id, .. } if circle_id == "tea:studio"
+            )),
+            "file drop after closing circle dropdown must publish to the selected circle"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn drawer_drag_stays_blocked_when_circle_expires_and_pauses_unpinned_collapse() {
+        use cpui::accesskit::Role;
+
+        struct DrawerApp {
+            snap: AppSnapshot,
+            thumbs: HashMap<String, Vec<Bitmap>>,
+            drawer: TableDrawerState,
+            tx: tokio::sync::mpsc::UnboundedSender<UiCommand>,
+            commands: Vec<UiCommand>,
+        }
+        impl cpui::App for DrawerApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let mut open_full = false;
+                let mut close = false;
+                render_table_drawer(
+                    ui,
+                    &self.snap,
+                    &self.thumbs,
+                    &mut self.drawer,
+                    &self.tx,
+                    &mut self.commands,
+                    &mut open_full,
+                    &mut close,
+                );
+            }
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let make_circles = || {
+            vec![
+                crate::state::CircleInfo {
+                    circle_id: "tea:a".into(),
+                    name: "茶几 A".into(),
+                    party: Some("me".into()),
+                    ..Default::default()
+                },
+                crate::state::CircleInfo {
+                    circle_id: "tea:b".into(),
+                    name: "茶几 B".into(),
+                    party: Some("me".into()),
+                    ..Default::default()
+                },
+                crate::state::CircleInfo {
+                    circle_id: "tea:c".into(),
+                    name: "茶几 C".into(),
+                    party: Some("me".into()),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        // 1. Unpinned drawer: open circle menu pauses auto-collapse when pointer leaves,
+        //    blocked hover shows honest warning, and expiring A mid-drag never retargets onto B.
+        for is_text_drop in [false, true] {
+            let mut snap = AppSnapshot {
+                table_drawer_mode: DrawerMode::Always,
+                circles: make_circles(),
+                ..Default::default()
+            };
+            snap.circles.truncate(2);
+            let drawer = TableDrawerState {
+                edge: Edge::Top,
+                circle_id: "tea:a".into(),
+                expanded: true,
+                pinned: false,
+                anim_t: 1.0,
+                pointer_entered_expanded: true,
+                expanded_at: Instant::now()
+                    .checked_sub(Duration::from_secs(2))
+                    .unwrap_or_else(Instant::now),
+                ..Default::default()
+            };
+
+            let mut app = DrawerApp {
+                snap,
+                thumbs: HashMap::new(),
+                drawer,
+                tx: tx.clone(),
+                commands: Vec::new(),
+            };
+            let mut ctx = cpui::Context::new(crate::unbezel_theme());
+            let (_, _, w, h) = drawer_window_bounds(Edge::Top, None, DrawerFrame::Expanded);
+            let mut surface = cpui::Offscreen::new(w, h, 1.0).unwrap();
+            ctx.input.pointer = Some((w * 0.5, h * 0.5));
+            ctx.frame(&mut surface, &mut app);
+            std::thread::sleep(Duration::from_millis(280));
+            ctx.frame(&mut surface, &mut app);
+
+            // Open circle dropdown on A
+            let trigger = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Button && n.label() == Some("茶几 A"))
+                .and_then(|(_, n)| n.bounds())
+                .expect("trigger must exist");
+            let pt = (
+                f64::midpoint(trigger.x0, trigger.x1) as f32,
+                f64::midpoint(trigger.y0, trigger.y1) as f32,
+            );
+            for down in [false, true, false] {
+                ctx.input.pointer = Some(pt);
+                ctx.input.pressed = down && !ctx.input.down;
+                ctx.input.released = !down && ctx.input.down;
+                ctx.input.down = down;
+                ctx.frame(&mut surface, &mut app);
+            }
+            ctx.input.pressed = false;
+            ctx.input.released = false;
+            ctx.frame(&mut surface, &mut app);
+            assert!(app.drawer.circle_menu_open);
+
+            // Leaving the unpinned drawer while dropdown is open must NOT auto-collapse
+            ctx.input.pointer = None;
+            ctx.frame(&mut surface, &mut app);
+            assert!(
+                app.drawer.auto_collapse_at.is_none() && app.drawer.expanded,
+                "open circle dropdown must pause unpinned auto-collapse"
+            );
+
+            // Hover drag starts while dropdown is open -> shows blocked footer hint, never "松开文件即可分享"
+            if is_text_drop {
+                ctx.input.text_hover = true;
+            } else {
+                ctx.input.file_hover = true;
+            }
+            ctx.frame(&mut surface, &mut app);
+            let a11y = ctx.accessibility();
+            let labels: Vec<&str> = a11y.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+            assert!(
+                labels.iter().any(|l| l.contains("请先关闭菜单")),
+                "blocked hover must warn user instead of promising share: {labels:?}"
+            );
+            assert!(
+                !labels.iter().any(|l| l.contains("松开文件即可分享")),
+                "blocked hover must not promise share"
+            );
+
+            // Circle A expires mid-drag, leaving only B (dropdown disappears!)
+            app.snap.circles.retain(|c| c.circle_id == "tea:b");
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.drawer.circle_id, "tea:b");
+
+            // Drop completes -> MUST stay blocked and never publish onto B
+            ctx.input.file_hover = false;
+            ctx.input.text_hover = false;
+            if is_text_drop {
+                ctx.input.dropped_text = Some("leaked note".into());
+            } else {
+                ctx.input.dropped.push(std::path::PathBuf::from("/tmp/leaked.pdf"));
+            }
+            ctx.frame(&mut surface, &mut app);
+            ctx.input.dropped.clear();
+            ctx.input.dropped_text = None;
+            assert!(
+                !app.commands.iter().any(|c| matches!(
+                    c,
+                    UiCommand::PublishTableFiles { .. } | UiCommand::PublishTableText { .. }
+                )),
+                "expiring A mid-drag (is_text={is_text_drop}) must never publish onto B"
+            );
+
+            // Now with dropdown gone and pointer still outside, unpinned drawer resumes collapse countdown
+            ctx.input.pointer = None;
+            ctx.frame(&mut surface, &mut app);
+            assert!(
+                app.drawer.auto_collapse_at.is_some(),
+                "auto-collapse countdown must resume once menu is gone"
+            );
+        }
+
+        // 2. Context menu open in drawer blocks drops & pauses collapse, and keyed circle menu
+        //    prevents accidental selection of C when B disappears between press and release.
+        let mut snap = AppSnapshot {
+            table_drawer_mode: DrawerMode::Always,
+            circles: make_circles(),
+            ..Default::default()
+        };
+        let mut drawer = TableDrawerState::default();
+        drawer.open_expanded_pinned(Edge::Top, "tea:a");
+        drawer.anim_t = 1.0;
+        let mut app = DrawerApp {
+            snap: snap.clone(),
+            thumbs: HashMap::new(),
+            drawer,
+            tx: tx.clone(),
+            commands: Vec::new(),
+        };
+        let mut ctx = cpui::Context::new(crate::unbezel_theme());
+        let (_, _, w, h) = drawer_window_bounds(Edge::Top, None, DrawerFrame::Expanded);
+        let mut surface = cpui::Offscreen::new(w, h, 1.0).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        std::thread::sleep(Duration::from_millis(280));
+        ctx.frame(&mut surface, &mut app);
+
+        // Right-click empty tabletop in drawer to open context menu
+        let canvas = app.drawer.board.last_canvas_rect;
+        let empty_pt = (canvas.x + canvas.w * 0.5, canvas.y + canvas.h * 0.5);
+        ctx.input.pointer = Some(empty_pt);
+        ctx.input.secondary = true;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.secondary = false;
+        ctx.frame(&mut surface, &mut app);
+        assert!(
+            app.drawer.board.context_menu_open,
+            "drawer canvas context menu must track open state"
+        );
+        ctx.input.file_hover = true;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.file_hover = false;
+        ctx.input.dropped.push(std::path::PathBuf::from("/tmp/ctx-blocked.pdf"));
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.dropped.clear();
+        assert!(
+            !app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::PublishTableFiles { .. })),
+            "open context menu in drawer must block external file drop"
+        );
+
+        // Close context menu via Escape, then test keyed circle menu stability when B disappears mid-click
+        ctx.input.keys.push(cpui::Key::Escape);
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.keys.clear();
+        ctx.frame(&mut surface, &mut app);
+
+        let trigger = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some("茶几 A"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("trigger must exist");
+        let tpt = (
+            f64::midpoint(trigger.x0, trigger.x1) as f32,
+            f64::midpoint(trigger.y0, trigger.y1) as f32,
+        );
+        for down in [false, true, false] {
+            ctx.input.pointer = Some(tpt);
+            ctx.input.pressed = down && !ctx.input.down;
+            ctx.input.released = !down && ctx.input.down;
+            ctx.input.down = down;
+            ctx.frame(&mut surface, &mut app);
+        }
+        ctx.input.pressed = false;
+        ctx.input.released = false;
+        ctx.frame(&mut surface, &mut app);
+
+        let b_rect = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("茶几 B"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("circle B menu item must exist");
+        let bpt = (
+            f64::midpoint(b_rect.x0, b_rect.x1) as f32,
+            f64::midpoint(b_rect.y0, b_rect.y1) as f32,
+        );
+        // Press down on B
+        ctx.input.pointer = Some(bpt);
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.pressed = false;
+
+        // Snapshot removes B before mouse release (C shifts into B's visual slot!)
+        snap.circles.retain(|c| c.circle_id != "tea:b");
+        app.snap = snap;
+        ctx.frame(&mut surface, &mut app);
+
+        // Release at the same point -> keyed item ID must NOT activate C!
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(
+            app.drawer.circle_id, "tea:a",
+            "removing circle B between press and release must not accidentally select C"
         );
     }
 }

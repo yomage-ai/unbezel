@@ -474,17 +474,25 @@ fn paint_otp_hud(p: &mut Painter<'_>, frame: &HudPaintFrame<'_>) {
     let card = frame.card;
     let alpha = frame.alpha;
 
-    // Soft multi-layer elevation shadow (clipped safely inside transparent SHADOW_PAD).
-    p.rounded(
-        Rect::new(card.x - 1.0, card.y + 4.0, card.w + 2.0, card.h),
-        radius + 1.0,
-        Color::hex(0x0F172A).alpha(0.08 * alpha),
-    );
-    p.rounded(
-        Rect::new(card.x, card.y + 2.0, card.w, card.h),
-        radius,
-        Color::hex(0x0F172A).alpha(0.11 * alpha),
-    );
+    // Smooth 4-layer ambient elevation shadow aligned with the desktop floating capsule dock
+    // (clipped safely inside transparent SHADOW_PAD).
+    for (spread, oy, s_alpha) in [
+        (4.0_f32, 6.0_f32, 0.032_f32),
+        (2.4, 4.2, 0.052),
+        (1.2, 2.5, 0.075),
+        (0.0, 1.2, 0.095),
+    ] {
+        p.rounded(
+            Rect::new(
+                card.x - spread * 0.5,
+                card.y + oy,
+                card.w + spread,
+                card.h + spread * 0.4,
+            ),
+            radius + spread * 0.35,
+            Color::hex(0x0F172A).alpha(s_alpha * alpha),
+        );
+    }
 
     // 1px outer border + light surface fill (DESIGN.md light tokens).
     let border_col = if frame.hovering_card {

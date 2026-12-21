@@ -1263,16 +1263,25 @@ impl UnbezelApp {
             ui.row().w_fill().px(20).pt(10).children(|ui| {
                 ui.row()
                     .w_fill()
-                    .p(10)
+                    .px(14)
+                    .py(10)
                     .gap(10)
-                    .rounded(10)
-                    .bg(theme.warning.alpha(0.14))
-                    .border(1, theme.warning.alpha(0.4))
+                    .rounded(14)
+                    .bg(Color::hex(0xFFFBEB))
+                    .border(1, theme.warning.alpha(0.45))
+                    .shadow(12, 3, a_card_shadow())
                     .items_center()
                     .justify_between()
                     .children(|ui| {
+                        render_section_badge(
+                            ui,
+                            IconName::Shield,
+                            theme.warning.alpha(0.18),
+                            Color::hex(0xB45309),
+                        );
                         ui.text("开启「辅助功能」权限，即可发现设备并跨屏使用键鼠。")
                             .text_sm()
+                            .font_semibold()
                             .w(Sizing::FILL);
                         ui.row().gap(6).children(|ui| {
                             if ui.button("一键申请").primary().small().clicked() {
@@ -1297,14 +1306,22 @@ impl UnbezelApp {
             ui.row().w_fill().px(20).pt(10).children(|ui| {
                 ui.row()
                     .w_fill()
-                    .p(10)
+                    .px(14)
+                    .py(10)
                     .gap(10)
-                    .rounded(10)
-                    .bg(theme.danger.alpha(0.12))
-                    .border(1, theme.danger.alpha(0.4))
+                    .rounded(14)
+                    .bg(Color::hex(0xFEF2F2))
+                    .border(1, theme.danger.alpha(0.42))
+                    .shadow(12, 3, a_card_shadow())
                     .items_center()
                     .justify_between()
                     .children(|ui| {
+                        render_section_badge(
+                            ui,
+                            IconName::Warning,
+                            theme.danger.alpha(0.15),
+                            theme.danger,
+                        );
                         ui.text(&mismatch.message)
                             .text_sm()
                             .font_semibold()
@@ -1339,16 +1356,21 @@ impl UnbezelApp {
             ui.row().w_fill().px(20).pt(10).children(|ui| {
                 ui.column()
                     .w_fill()
-                    .p(12)
+                    .px(16)
+                    .py(12)
                     .gap(8)
-                    .rounded(10)
-                    .bg(brand_wash(&theme))
-                    .border(1, theme.accent.alpha(0.42))
+                    .rounded(14)
+                    .bg(theme.surface)
+                    .border(1, theme.accent.alpha(0.40))
+                    .shadow(16, 4, a_card_shadow())
                     .children(|ui| {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.icon(IconName::Users)
-                                .size(18)
-                                .text_color(brand_ink(&theme));
+                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                            render_section_badge(
+                                ui,
+                                IconName::Users,
+                                brand_wash(&theme),
+                                brand_ink(&theme),
+                            );
                             ui.text(format!("邀请你加入「{}」", inv.circle_name))
                                 .w_fill()
                                 .text_sm()
@@ -1531,262 +1553,323 @@ impl UnbezelApp {
     #[allow(clippy::too_many_lines)]
     fn render_tab_share(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        if !self.recent_offers.is_empty() {
-            ui.column().w_fill().gap(10).children(|ui| {
-                ui.text("最近发送").text_size(16).font_semibold();
-                for offer in &self.recent_offers {
-                    ui.row().w_fill().items_center().gap(12).children(|ui| {
-                        ui.icon(IconName::File)
-                            .size(18)
-                            .text_color(brand_ink(&theme));
-                        let summary = if offer.count > 1 {
-                            format!("{} 等 {} 个文件", offer.name, offer.count)
-                        } else {
-                            offer.name.clone()
-                        };
-                        ui.text(summary).w(Sizing::FILL).truncate();
-                        ui.text(format!("已通知 {}", offer.target))
-                            .text_sm()
-                            .muted()
-                            .truncate();
-                        ui.text(format_time_hms(offer.ts_ms)).text_sm().muted();
-                    });
-                }
-            });
-        }
+        self.render_parked_files_card(ui);
         self.render_clipboard(ui);
-        self.render_incoming_files(ui);
+
+        if !self.recent_offers.is_empty() {
+            ui.column()
+                .w_fill()
+                .p(18)
+                .gap(12)
+                .bg(theme.surface)
+                .border(1, theme.border)
+                .rounded(16)
+                .shadow(14, 3, a_card_shadow())
+                .children(|ui| {
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        render_section_badge(ui, IconName::Upload, brand_wash(&theme), brand_ink(&theme));
+                        ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                            ui.text("最近发送").text_size(16).font_semibold();
+                            ui.text("本次运行发出的直传取件通知（保留最近 6 条）")
+                                .text_sm()
+                                .muted();
+                        });
+                    });
+                    for offer in &self.recent_offers {
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(10)
+                            .gap(10)
+                            .rounded(10)
+                            .bg(theme.background)
+                            .items_center()
+                            .children(|ui| {
+                                ui.icon(IconName::FileText)
+                                    .size(16)
+                                    .text_color(brand_ink(&theme));
+                                let summary = if offer.count > 1 {
+                                    format!("{} 等 {} 个文件", offer.name, offer.count)
+                                } else {
+                                    offer.name.clone()
+                                };
+                                ui.text(summary).font_semibold().w(Sizing::FILL).truncate();
+                                ui.text(format!("已通知 {}", offer.target))
+                                    .text_sm()
+                                    .muted()
+                                    .truncate();
+                                ui.text(format_time_hms(offer.ts_ms))
+                                    .text_sm()
+                                    .mono()
+                                    .muted();
+                            });
+                    }
+                });
+        }
+        self.render_received_files_card(ui);
     }
 
     #[allow(clippy::too_many_lines)]
     fn render_clipboard(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        ui.separator();
-        ui.column().w_fill().gap(8).children(|ui| {
-            ui.row().w_fill().gap(10).items_center().children(|ui| {
-                ui.icon(IconName::Clipboard)
-                    .size(18)
-                    .text_color(brand_ink(&theme));
-                ui.text("跨设备剪贴板").text_size(16).font_semibold();
-            });
-            if let Some(offer) = &self.snap.last_offer {
-                ui.text(format!(
-                    "最近来自 {} · {} · {}",
-                    offer.source,
-                    mime_types_label(&offer.mime_types),
-                    format_bytes(offer.total_bytes)
-                ))
-                .muted()
-                .text_sm()
-                .truncate();
-            } else {
-                ui.text(if self.snap.auto_sync_clipboard {
-                    "已自动同步「我的设备」间的文本、图片（≤ 8 MB）与短信验证码，可直接粘贴。加入茶几不会共享个人剪贴板。"
-                } else {
-                    "已在设置中关闭自动同步，可展开下方手动拉取。加入茶几不会共享个人剪贴板。"
-                })
-                .text_sm()
-                .muted();
-            }
-            ui.collapsible("手动同步与读写").children(|ui| {
-                let has_retained_inline = self
-                    .snap
-                    .last_offer
-                    .as_ref()
-                    .is_some_and(|offer| offer.retained_inline);
-                ui.row().gap(8).children(|ui| {
-                    if ui
-                        .button("手动拉取远端剪贴板")
-                        .outline()
-                        .small()
-                        .disabled(self.snap.connected_peers.is_empty() && !has_retained_inline)
-                        .clicked()
-                    {
-                        self.send(UiCommand::PasteRemoteClipboard);
-                    }
-                    if ui
-                        .button("立即推送本机剪贴板")
-                        .ghost()
-                        .small()
-                        .disabled(self.snap.connected_peers.is_empty())
-                        .clicked()
-                    {
-                        self.send(UiCommand::PublishLocalClipboard);
-                    }
-                });
-
-                ui.text("按设备读写文本").text_sm().muted();
-                let mut targets = build_target_options(&self.snap);
-                targets.insert(0, (None, "请选择设备".into()));
-                ui.row()
-                    .w_fill()
-                    .pt(6)
-                    .gap(6)
-                    .items_center()
-                    .children(|ui| {
-                        if ui
-                            .select(&mut self.clip_target_choice, &targets)
-                            .small()
-                            .w(130)
-                            .changed()
-                        {
-                            self.clip_text_input.clear();
-                        }
-                        ui.text_input(&mut self.clip_text_input)
-                            .placeholder("输入或读取目标设备的文本剪贴板")
-                            .w(Sizing::FILL)
-                            .small();
-                        if ui
-                            .button("写入")
-                            .outline()
-                            .small()
-                            .disabled(self.clip_target_choice.is_none())
-                            .clicked()
-                            && let Some(target) = self.clip_target_choice.clone()
-                        {
-                            self.send(UiCommand::ClipboardWrite {
-                                target,
-                                text: self.clip_text_input.clone(),
-                            });
-                        }
-                        if ui
-                            .button("读取")
-                            .outline()
-                            .small()
-                            .disabled(self.clip_target_choice.is_none())
-                            .clicked()
-                            && let Some(target) = self.clip_target_choice.clone()
-                        {
-                            self.send(UiCommand::ClipboardRead { target });
+        let has_retained_inline = self
+            .snap
+            .last_offer
+            .as_ref()
+            .is_some_and(|offer| offer.retained_inline);
+        ui.column()
+            .w_fill()
+            .p(18)
+            .gap(12)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    render_section_badge(
+                        ui,
+                        IconName::Clipboard,
+                        brand_wash(&theme),
+                        brand_ink(&theme),
+                    );
+                    ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.text("跨设备剪贴板").text_size(16).font_semibold();
+                            if self.snap.auto_sync_clipboard {
+                                ui.badge("自动同步已开").success();
+                            } else {
+                                ui.badge("手动同步");
+                            }
+                        });
+                        if let Some(offer) = &self.snap.last_offer {
+                            ui.text(format!(
+                                "最近来自 {} · {} · {}",
+                                offer.source,
+                                mime_types_label(&offer.mime_types),
+                                format_bytes(offer.total_bytes)
+                            ))
+                            .muted()
+                            .text_sm()
+                            .truncate();
+                        } else {
+                            ui.text(if self.snap.auto_sync_clipboard {
+                                "已自动同步「我的设备」间的文本、图片（≤ 8 MB）与短信验证码，可直接粘贴。加入茶几不会共享个人剪贴板。"
+                            } else {
+                                "已在设置中关闭自动同步，可手动拉取或推送。加入茶几不会共享个人剪贴板。"
+                            })
+                            .text_sm()
+                            .muted();
                         }
                     });
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if ui
+                            .button("手动拉取远端剪贴板")
+                            .outline()
+                            .small()
+                            .disabled(self.snap.connected_peers.is_empty() && !has_retained_inline)
+                            .clicked()
+                        {
+                            self.send(UiCommand::PasteRemoteClipboard);
+                        }
+                        if ui
+                            .button("立即推送本机剪贴板")
+                            .outline()
+                            .small()
+                            .disabled(self.snap.connected_peers.is_empty())
+                            .clicked()
+                        {
+                            self.send(UiCommand::PublishLocalClipboard);
+                        }
+                    });
+                });
+
+                ui.collapsible("按设备读写文本").children(|ui| {
+                    let mut targets = build_target_options(&self.snap);
+                    targets.insert(0, (None, "请选择设备".into()));
+                    ui.row()
+                        .w_fill()
+                        .pt(8)
+                        .gap(8)
+                        .items_center()
+                        .children(|ui| {
+                            if ui
+                                .select(&mut self.clip_target_choice, &targets)
+                                .small()
+                                .w(140)
+                                .changed()
+                            {
+                                self.clip_text_input.clear();
+                            }
+                            ui.text_input(&mut self.clip_text_input)
+                                .placeholder("输入或读取目标设备的文本剪贴板")
+                                .w(Sizing::FILL)
+                                .small();
+                            if ui
+                                .button("写入")
+                                .outline()
+                                .small()
+                                .disabled(self.clip_target_choice.is_none())
+                                .clicked()
+                                && let Some(target) = self.clip_target_choice.clone()
+                            {
+                                self.send(UiCommand::ClipboardWrite {
+                                    target,
+                                    text: self.clip_text_input.clone(),
+                                });
+                            }
+                            if ui
+                                .button("读取")
+                                .outline()
+                                .small()
+                                .disabled(self.clip_target_choice.is_none())
+                                .clicked()
+                                && let Some(target) = self.clip_target_choice.clone()
+                            {
+                                self.send(UiCommand::ClipboardRead { target });
+                            }
+                        });
+                });
             });
-        });
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_incoming_files(&mut self, ui: &mut Ui<'_>) {
-        let theme = ui.theme();
-        // Parked Incoming Files
-        if !self.snap.parked_shelf.is_empty() {
-            let parked = self.snap.parked_shelf.clone();
-            ui.column()
-                .w_fill()
-                .p(16)
-                .gap(10)
-                .bg(theme.surface)
-                .border(1, theme.border)
-                .rounded(12)
-                .children(|ui| {
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .justify_between()
-                        .children(|ui| {
-                            ui.text("待接收文件").text_size(16).font_semibold();
-                        });
-
-                    for item in parked {
-                        ui.key(item.id, |ui| {
-                            ui.row()
-                                .w_fill()
-                                .p(10)
-                                .gap(10)
-                                .bg(theme.muted)
-                                .rounded(8)
-                                .items_center()
-                                .justify_between()
-                                .children(|ui| {
-                                    ui.column().gap(2).w(Sizing::FILL).children(|ui| {
-                                        let summary = if item.files.is_empty() {
-                                            format!("文件包 #{}", item.id)
-                                        } else if item.files.len() == 1 {
-                                            item.files[0].clone()
-                                        } else {
-                                            format!(
-                                                "{} 等 {} 个文件",
-                                                item.files[0],
-                                                item.files.len()
-                                            )
-                                        };
-                                        ui.text(summary).font_semibold().truncate();
-                                        let meta = if let Some(ref err) = item.error {
-                                            format!(
-                                                "来自 {} · {} · 失败：{err}",
-                                                item.source,
-                                                format_bytes(item.total_bytes)
-                                            )
-                                        } else {
-                                            format!(
-                                                "来自 {} · {} · {}",
-                                                item.source,
-                                                format_bytes(item.total_bytes),
-                                                parked_status_label(&item.status)
-                                            )
-                                        };
-                                        ui.text(meta).text_sm().muted();
-                                        if item.status == "receiving" {
-                                            let total = item.files.len();
-                                            let left = item.remaining_files.len();
-                                            let done = total.saturating_sub(left);
-                                            if total > 1 && left <= total {
-                                                ui.text(format!(
-                                                    "已接收 {done} / {total} · 剩余 {left} 个文件"
-                                                ))
-                                                .text_sm()
-                                                .muted();
-                                                ui.progress(done as f64 / total as f64).w_fill();
-                                            } else {
-                                                ui.progress(None).w_fill();
-                                            }
-                                        }
-                                    });
-                                    ui.row().gap(6).children(|ui| {
-                                        let busy = item.status == "receiving";
-                                        if ui
-                                            .button(if busy {
-                                                "接收中…"
-                                            } else {
-                                                "立即接收"
-                                            })
-                                            .primary()
-                                            .small()
-                                            .disabled(busy)
-                                            .clicked()
-                                        {
-                                            self.send(UiCommand::TakeShelfItem {
-                                                payload_id: item.id,
-                                                from: Some(item.source.clone()),
-                                            });
-                                        }
-                                        if ui.button("忽略").outline().small().clicked() {
-                                            self.send(UiCommand::DismissParkedShelf {
-                                                payload_id: item.id,
-                                            });
-                                        }
-                                    });
-                                });
-                        });
-                    }
-                });
+    fn render_parked_files_card(&mut self, ui: &mut Ui<'_>) {
+        if self.snap.parked_shelf.is_empty() {
+            return;
         }
+        let theme = ui.theme();
+        let parked = self.snap.parked_shelf.clone();
+        ui.column()
+            .w_fill()
+            .p(18)
+            .gap(12)
+            .bg(theme.surface)
+            .border(1, theme.accent.alpha(0.38))
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .gap(10)
+                    .items_center()
+                    .children(|ui| {
+                        render_section_badge(
+                            ui,
+                            IconName::Download,
+                            brand_wash(&theme),
+                            brand_ink(&theme),
+                        );
+                        ui.text("待接收文件").text_size(16).font_semibold();
+                        ui.badge(format!("{} 项", parked.len())).primary();
+                        ui.spacer();
+                    });
 
-        // Received Files Card
+                for item in parked {
+                    ui.key(item.id, |ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(14)
+                            .py(12)
+                            .gap(12)
+                            .bg(theme.background)
+                            .rounded(12)
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.column().gap(3).w(Sizing::FILL).children(|ui| {
+                                    let summary = if item.files.is_empty() {
+                                        format!("文件包 #{}", item.id)
+                                    } else if item.files.len() == 1 {
+                                        item.files[0].clone()
+                                    } else {
+                                        format!(
+                                            "{} 等 {} 个文件",
+                                            item.files[0],
+                                            item.files.len()
+                                        )
+                                    };
+                                    ui.text(summary).font_semibold().truncate();
+                                    let meta = if let Some(ref err) = item.error {
+                                        format!(
+                                            "来自 {} · {} · 失败：{err}",
+                                            item.source,
+                                            format_bytes(item.total_bytes)
+                                        )
+                                    } else {
+                                        format!(
+                                            "来自 {} · {} · {}",
+                                            item.source,
+                                            format_bytes(item.total_bytes),
+                                            parked_status_label(&item.status)
+                                        )
+                                    };
+                                    ui.text(meta).text_sm().muted();
+                                    if item.status == "receiving" {
+                                        let total = item.files.len();
+                                        let left = item.remaining_files.len();
+                                        let done = total.saturating_sub(left);
+                                        if total > 1 && left <= total {
+                                            ui.text(format!(
+                                                "已接收 {done} / {total} · 剩余 {left} 个文件"
+                                            ))
+                                            .text_sm()
+                                            .muted();
+                                            ui.progress(done as f64 / total as f64).w_fill();
+                                        } else {
+                                            ui.progress(None).w_fill();
+                                        }
+                                    }
+                                });
+                                ui.row().gap(6).children(|ui| {
+                                    let busy = item.status == "receiving";
+                                    if ui
+                                        .button(if busy { "接收中…" } else { "立即接收" })
+                                        .primary()
+                                        .small()
+                                        .disabled(busy)
+                                        .clicked()
+                                    {
+                                        self.send(UiCommand::TakeShelfItem {
+                                            payload_id: item.id,
+                                            from: Some(item.source.clone()),
+                                        });
+                                    }
+                                    if ui.button("忽略").outline().small().clicked() {
+                                        self.send(UiCommand::DismissParkedShelf {
+                                            payload_id: item.id,
+                                        });
+                                    }
+                                });
+                            });
+                    });
+                }
+            });
+    }
+
+    fn render_received_files_card(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
         let shelf_files = self.snap.shelf_files.clone();
         ui.column()
             .w_fill()
-            .p(16)
-            .gap(10)
+            .p(18)
+            .gap(12)
             .bg(theme.surface)
             .border(1, theme.border)
-            .rounded(12)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
             .children(|ui| {
                 ui.row()
                     .w_fill()
                     .items_center()
-                    .justify_between()
-                    .gap(8)
+                    .gap(10)
                     .children(|ui| {
+                        render_section_badge(
+                            ui,
+                            IconName::Inbox,
+                            Color::hex(0xECFDF3),
+                            Color::hex(0x067647),
+                        );
                         ui.column().gap(2).w(Sizing::FILL).children(|ui| {
                             ui.text("已接收文件").text_size(16).font_semibold();
                             ui.text(format!("保存位置：{}", self.snap.inbox_dir))
@@ -1796,28 +1879,48 @@ impl UnbezelApp {
                                 .truncate();
                         });
                         ui.row().gap(6).children(|ui| {
-                            if ui.button("更改目录").ghost().small().clicked() {
+                            if ui.button("更改目录").outline().small().clicked() {
                                 self.send(UiCommand::PickInboxDir);
                             }
                         });
                     });
 
                 if shelf_files.is_empty() {
-                    ui.text("还没有接收记录。文件接收后会自动校验并保存。")
-                        .text_sm()
-                        .muted();
+                    ui.column()
+                        .w_fill()
+                        .py(28)
+                        .gap(8)
+                        .rounded(12)
+                        .bg(theme.background)
+                        .items_center()
+                        .children(|ui| {
+                            render_section_badge(
+                                ui,
+                                IconName::Inbox,
+                                brand_wash(&theme),
+                                brand_ink(&theme),
+                            );
+                            ui.text("还没有接收记录").font_semibold();
+                            ui.text("从其他设备发送或共享茶几拿取的文件，校验完成后会自动保存在这里。")
+                                .text_sm()
+                                .muted();
+                        });
                 } else {
                     for file in shelf_files {
                         ui.key(file.id, |ui| {
                             ui.row()
                                 .w_fill()
-                                .p(10)
-                                .gap(8)
-                                .bg(theme.muted)
-                                .rounded(8)
+                                .px(14)
+                                .py(10)
+                                .gap(10)
+                                .bg(theme.background)
+                                .rounded(10)
                                 .items_center()
                                 .justify_between()
                                 .children(|ui| {
+                                    ui.icon(IconName::FileText)
+                                        .size(16)
+                                        .text_color(brand_ink(&theme));
                                     ui.column().gap(2).w(Sizing::FILL).children(|ui| {
                                         ui.text(&file.relative_path).font_semibold().truncate();
                                         let speed = if file.elapsed_ms > 0 && file.bytes > 0 {
@@ -1945,10 +2048,18 @@ impl UnbezelApp {
                     .dropdown_menu(&title_trigger)
                     .children(|ui| {
                         for (cid, cname) in &circles {
-                            let active = *cid == self.table_circle_choice;
-                            if ui.menu_item(cname).checked(active).clicked() && !active {
-                                selected_table = Some(cid.clone());
-                            }
+                            ui.key(cid, |ui| {
+                                let active = *cid == self.table_circle_choice;
+                                let mut item = ui.menu_item(cname);
+                                if active {
+                                    item = item
+                                        .icon(IconName::Check)
+                                        .aria_description("当前已选中");
+                                }
+                                if item.clicked() && !active {
+                                    selected_table = Some(cid.clone());
+                                }
+                            });
                         }
                         ui.menu_separator();
                         if ui.menu_item("新建茶几").icon(IconName::Plus).clicked() {
@@ -2243,19 +2354,27 @@ impl UnbezelApp {
                     .shadow(22, 8, Color::hex(0x281F10).alpha(0.14))
                     .items_center()
                     .children_with_response(|ui| {
-                        let submitted = ui
+                        let text_resp = ui
                             .text_input(&mut self.table_text_input)
                             .placeholder("写便签或粘贴链接，按 Enter 放到茶几")
                             .w(Sizing::FILL)
                             .small()
-                            .response()
-                            .submitted();
+                            .response();
+                        if render_tracked_edit_menu(ui, &text_resp, &self.table_text_input) {
+                            self.delivery.set_popup_open();
+                        }
+                        let submitted = text_resp.submitted();
                         if self.show_table_note {
-                            ui.text_input(&mut self.table_note_input)
+                            let note_resp = ui
+                                .text_input(&mut self.table_note_input)
                                 .placeholder("附加备注")
                                 .tooltip("备注会随文件、文件夹或便签一起分享")
                                 .small()
-                                .w(136);
+                                .w(136)
+                                .response();
+                            if render_tracked_edit_menu(ui, &note_resp, &self.table_note_input) {
+                                self.delivery.set_popup_open();
+                            }
                         }
                         let empty = self.table_text_input.trim().is_empty();
                         let clicked = ui
@@ -2527,6 +2646,9 @@ impl UnbezelApp {
                 &mut board_cmds,
                 &mut board_feedback,
             );
+            if self.main_table_board.context_menu_open {
+                self.delivery.set_popup_open();
+            }
 
             self.main_table_board.begin_overlays();
 
@@ -2540,15 +2662,19 @@ impl UnbezelApp {
                     self.render_table_floating_subhead(ui);
                 });
             self.main_table_board.block_overlay(subhead_resp.rect());
+            self.delivery.block(subhead_resp.rect());
 
             if let Some(pop_rect) = self.render_table_members_popover(ui, height) {
                 self.main_table_board.block_overlay(pop_rect);
+                self.delivery.block(pop_rect);
             }
             if let Some(comp_rect) = self.render_table_floating_composer(ui) {
                 self.main_table_board.block_overlay(comp_rect);
+                self.delivery.block_composer(comp_rect);
             }
             let dock_rect = self.render_table_floating_dock(ui, count);
             self.main_table_board.block_overlay(dock_rect);
+            self.delivery.block(dock_rect);
         });
 
         for cmd in board_cmds {
@@ -2559,6 +2685,7 @@ impl UnbezelApp {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_drawer_preference(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         let mut mode = self.snap.table_drawer_mode;
@@ -2566,24 +2693,31 @@ impl UnbezelApp {
         let previous = (mode, edge);
         ui.column()
             .w_fill()
-            .px(18)
-            .py(14)
-            .gap(12)
+            .p(18)
+            .gap(14)
             .bg(theme.surface)
             .border(1, theme.border)
-            .rounded(12)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
             .children(|ui| {
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.icon(IconName::Coffee).size(18).text_color(theme.accent);
-                    ui.text("茶几小窗").font_semibold();
-                    ui.spacer();
-                    ui.text(if cfg!(target_os = "macos") {
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    render_section_badge(
+                        ui,
+                        IconName::Coffee,
+                        Color::hex(0xF6EFE1),
+                        Color::hex(0x8C5E1A),
+                    );
+                    ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                        ui.text("茶几小窗").text_size(16).font_semibold();
+                        ui.text("悬停或拖文件到屏幕边缘快速唤出轻量茶几")
+                            .text_sm()
+                            .muted();
+                    });
+                    ui.badge(if cfg!(target_os = "macos") {
                         "⌥ ⇧ T"
                     } else {
                         "Alt + Shift + T"
-                    })
-                    .text_sm()
-                    .muted();
+                    });
                 });
                 ui.segmented(&mut mode)
                     .aria_label("小窗显示方式")
@@ -2602,9 +2736,50 @@ impl UnbezelApp {
                 .text_sm()
                 .muted();
                 if mode != DrawerMode::Off {
-                    ui.row().w_fill().items_center().gap(12).children(|ui| {
-                        ui.text("停靠位置").text_sm().muted();
+                    ui.separator();
+                    ui.column().w(284).gap(8).children(|ui| {
+                        ui.text("停靠位置").text_sm().font_semibold();
+                        // Interactive visual mini-display previews synced with the semantic RadioGroup below
+                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                            for candidate in [Edge::Left, Edge::Top, Edge::Right] {
+                                let selected = edge == candidate;
+                                ui.column()
+                                    .w(88)
+                                    .p(8)
+                                    .rounded(12)
+                                    .bg(if selected {
+                                        brand_wash(&theme).alpha(0.75)
+                                    } else {
+                                        theme.background
+                                    })
+                                    .border(
+                                        1,
+                                        if selected {
+                                            theme.accent
+                                        } else {
+                                            theme.border
+                                        },
+                                    )
+                                    .items_center()
+                                    .children(|ui| {
+                                        let preview_resp = ui
+                                            .canvas(68.0, 42.0)
+                                            .track_pointer()
+                                            .paint(move |p| {
+                                                paint_drawer_edge_preview(p, candidate, selected);
+                                            });
+                                        if preview_resp.hovered() {
+                                            ui.set_cursor(cpui::CursorIcon::Pointer);
+                                        }
+                                        if preview_resp.clicked() {
+                                            edge = candidate;
+                                        }
+                                    });
+                            }
+                        });
                         ui.segmented(&mut edge)
+                            .w_fill()
+                            .small()
                             .aria_label("小窗停靠位置")
                             .children(|group| {
                                 group.item(Edge::Left, "左侧");
@@ -2634,17 +2809,13 @@ impl UnbezelApp {
 
     #[allow(clippy::too_many_lines)]
     fn render_agent_mcp_card(&mut self, ui: &mut Ui<'_>) {
-        let theme = ui.theme();
         let mcp_json = self.snap.mcp_config_json();
         let cli_ok = self.snap.cli_available();
 
         ui.column()
             .w_fill()
-            .p(16)
+            .pt(10)
             .gap(12)
-            .bg(theme.surface)
-            .border(1, theme.border)
-            .rounded(12)
             .children(|ui| {
                 ui.row()
                     .w_fill()
@@ -2665,14 +2836,27 @@ impl UnbezelApp {
                                 .text_sm()
                                 .muted();
                         });
-                        if ui.button("复制 MCP 配置").icon(IconName::Copy).primary().clicked() {
+                        if ui.button("复制 MCP 配置").icon(IconName::Copy).primary().small().clicked() {
                             ui.copy_text(&mcp_json);
                             ui.toast("已复制 MCP 配置 JSON").success();
                         }
                     });
 
-                ui.collapsible("查看配置 JSON").children(|ui|{
-                    ui.text(&mcp_json).w_fill().text_sm().mono().selectable();
+                ui.collapsible("查看配置 JSON").children(|ui| {
+                    ui.column()
+                        .w_fill()
+                        .p(12)
+                        .mt(6)
+                        .rounded(10)
+                        .bg(Color::hex(0x11141C))
+                        .children(|ui| {
+                            ui.text(&mcp_json)
+                                .w_fill()
+                                .text_sm()
+                                .mono()
+                                .text_color(Color::hex(0xE2E8F0))
+                                .selectable();
+                        });
                 });
                 ui.collapsible("如何配置到 T3 Code / Claude / Cursor").children(|ui| {
                     ui.column().gap(4).pt(6).children(|ui| {
@@ -2706,20 +2890,27 @@ impl UnbezelApp {
         }
         ui.column()
             .w_fill()
-            .p(16)
-            .gap(10)
+            .p(18)
+            .gap(14)
             .bg(theme.surface)
             .border(1, theme.border)
-            .rounded(12)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
             .children(|ui| {
                 ui.row()
                     .w_fill()
                     .items_center()
                     .justify_between()
-                    .gap(8)
+                    .gap(10)
                     .children(|ui| {
+                        render_section_badge(
+                            ui,
+                            IconName::Terminal,
+                            Color::hex(0xEEF2FF),
+                            brand_ink(&theme),
+                        );
                         ui.column().w_fill().gap(2).children(|ui| {
-                            ui.text("远程命令执行").font_semibold();
+                            ui.text("远程命令执行").text_size(16).font_semibold();
                             ui.text("可选择本机、已连接设备或 SSH 主机。")
                                 .text_sm()
                                 .muted();
@@ -2727,7 +2918,7 @@ impl UnbezelApp {
                         if ui
                             .select(&mut self.exec_target_choice, &exec_targets)
                             .small()
-                            .w(180)
+                            .w(196)
                             .changed()
                         {
                             self.exec_cmd_input.clear();
@@ -2744,7 +2935,7 @@ impl UnbezelApp {
                         .response();
                     ui.text_input(&mut self.exec_cwd_input)
                         .placeholder("工作目录（可选）")
-                        .w(170)
+                        .w(180)
                         .small();
                     let run_clicked = ui
                         .button(if self.exec_running {
@@ -2752,7 +2943,7 @@ impl UnbezelApp {
                         } else {
                             "执行"
                         })
-                        .outline()
+                        .primary()
                         .small()
                         .disabled(self.exec_running || self.exec_target_choice.is_empty())
                         .clicked();
@@ -2773,6 +2964,7 @@ impl UnbezelApp {
                 });
 
                 if let Some(ref res) = self.exec_result {
+                    let exit_ok = res.exit_code == Some(0) && res.error.is_none();
                     let exit_str = res
                         .exit_code
                         .map_or_else(|| "无".to_owned(), |c| c.to_string());
@@ -2783,16 +2975,6 @@ impl UnbezelApp {
                     } else {
                         "直连终端"
                     };
-                    let meta = format!(
-                        "{}（{} · 账号 {}）· {} · 退出码 {} · {}ms",
-                        res.target_device,
-                        channel,
-                        res.execution_account,
-                        command_outcome_label(&res.outcome),
-                        exit_str,
-                        res.duration_ms
-                    );
-                    ui.text(meta).text_sm().muted();
 
                     let mut output = String::new();
                     if let Some(ref err) = res.error {
@@ -2814,14 +2996,100 @@ impl UnbezelApp {
                         output.push_str("(无输出)");
                     }
 
-                    ui.scroll()
+                    // Deep charcoal terminal output console with top metadata header & copy action
+                    ui.column()
                         .w_fill()
-                        .h(160)
-                        .p(10)
-                        .bg(theme.muted)
-                        .rounded(8)
+                        .rounded(12)
+                        .bg(Color::hex(0x11141C))
+                        .border(1, Color::hex(0x23293A))
                         .children(|ui| {
-                            ui.text(&output).text_sm().mono().selectable();
+                            ui.row()
+                                .w_fill()
+                                .px(12)
+                                .py(8)
+                                .gap(8)
+                                .bg(Color::hex(0x181D29))
+                                .rounded(11)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text(format!(
+                                        "{} · {} ({}) · {}ms",
+                                        res.target_device,
+                                        channel,
+                                        res.execution_account,
+                                        res.duration_ms
+                                    ))
+                                    .text_sm()
+                                    .mono()
+                                    .text_color(Color::hex(0x94A3B8))
+                                    .w(Sizing::FILL)
+                                    .truncate();
+                                    let status_txt = format!(
+                                        "{} · 退出码 {}",
+                                        command_outcome_label(&res.outcome),
+                                        exit_str
+                                    );
+                                    let (pill_bg, pill_fg) = if exit_ok {
+                                        (Color::hex(0x0B3B2E), Color::hex(0x6EE7B7))
+                                    } else {
+                                        (Color::hex(0x45121B), Color::hex(0xFDA4AF))
+                                    };
+                                    ui.row()
+                                        .px(9)
+                                        .py(3)
+                                        .rounded(99)
+                                        .bg(pill_bg)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.text(status_txt)
+                                                .text_size(11.5)
+                                                .font_semibold()
+                                                .text_color(pill_fg);
+                                        });
+                                    let dark_btn_theme = Theme {
+                                        foreground: Color::hex(0xE2E8F0),
+                                        muted: Color::hex(0x283044),
+                                        border: Color::hex(0x334155),
+                                        ..theme
+                                    };
+                                    ui.with_theme(dark_btn_theme, |ui| {
+                                        if ui
+                                            .button("复制输出")
+                                            .icon(IconName::Copy)
+                                            .ghost()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            ui.copy_text(&output);
+                                            ui.toast("已复制终端输出").success();
+                                        }
+                                    });
+                                });
+                            ui.scroll()
+                                .w_fill()
+                                .h(220)
+                                .p(12)
+                                .children(|ui| {
+                                    ui.text(&output)
+                                        .text_sm()
+                                        .mono()
+                                        .text_color(Color::hex(0xE2E8F0))
+                                        .selectable();
+                                });
+                        });
+                } else {
+                    ui.column()
+                        .w_fill()
+                        .py(28)
+                        .gap(6)
+                        .rounded(12)
+                        .bg(Color::hex(0x11141C))
+                        .items_center()
+                        .children(|ui| {
+                            ui.text("输入命令并回车即可在目标设备上执行")
+                                .text_sm()
+                                .mono()
+                                .text_color(Color::hex(0x94A3B8));
                         });
                 }
             });
@@ -2830,156 +3098,224 @@ impl UnbezelApp {
     #[allow(clippy::too_many_lines)]
     fn render_access(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        ui.column().w_fill().gap(10).children(|ui| {
-            ui.row()
-                .w_fill()
-                .items_center()
-                .justify_between()
-                .children(|ui| {
-                    ui.column().gap(2).w(Sizing::FILL).children(|ui| {
-                        ui.text("远程与自动化权限").text_size(16).font_semibold();
-                        ui.text("开启远端键鼠输入后，已授权的调用方可操作本机可见窗口。")
-                            .text_sm()
-                            .muted();
+        ui.column()
+            .w_fill()
+            .p(18)
+            .gap(14)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(10)
+                    .children(|ui| {
+                        render_section_badge(
+                            ui,
+                            IconName::Shield,
+                            brand_wash(&theme),
+                            brand_ink(&theme),
+                        );
+                        ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                            ui.text("远程与自动化权限").text_size(16).font_semibold();
+                            ui.text("开启远端键鼠输入后，已授权的调用方可操作本机可见窗口。")
+                                .text_sm()
+                                .muted();
+                        });
+                        if ui.button("保存授权").primary().small().clicked() {
+                            let mut policy = self.policy_draft.clone();
+                            policy.allowed_file_roots = self
+                                .policy_roots_input
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .collect();
+                            self.send(UiCommand::SetPermissionPolicy { policy });
+                        }
                     });
-                    if ui.button("保存授权").primary().small().clicked() {
-                        let mut policy = self.policy_draft.clone();
-                        policy.allowed_file_roots = self
-                            .policy_roots_input
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned)
-                            .collect();
-                        self.send(UiCommand::SetPermissionPolicy { policy });
-                    }
-                });
 
-            let policy = &mut self.policy_draft;
-            ui.row().w_fill().gap(16).children(|ui| {
-                ui.column().w(Sizing::FILL).gap(8).children(|ui| {
-                    ui.text("画面与控制").text_sm().muted();
-                    ui.checkbox(&mut policy.screenshot, "查看画面与截屏");
-                    ui.checkbox(&mut policy.input, "远端键鼠输入");
+                ui.separator();
+
+                let policy = &mut self.policy_draft;
+                ui.row().w_fill().gap(16).children(|ui| {
+                    ui.column()
+                        .w(Sizing::FILL)
+                        .p(12)
+                        .gap(8)
+                        .rounded(12)
+                        .bg(theme.background)
+                        .children(|ui| {
+                            ui.text("画面与控制").text_sm().font_semibold().muted();
+                            ui.checkbox(&mut policy.screenshot, "查看画面与截屏");
+                            ui.checkbox(&mut policy.input, "远端键鼠输入");
+                        });
+                    ui.column()
+                        .w(Sizing::FILL)
+                        .p(12)
+                        .gap(8)
+                        .rounded(12)
+                        .bg(theme.background)
+                        .children(|ui| {
+                            ui.text("授权目录").text_sm().font_semibold().muted();
+                            ui.checkbox(&mut policy.file_read, "读取文件");
+                            ui.checkbox(&mut policy.file_write, "写入文件");
+                        });
+                    ui.column()
+                        .w(Sizing::FILL)
+                        .p(12)
+                        .gap(8)
+                        .rounded(12)
+                        .bg(theme.background)
+                        .children(|ui| {
+                            ui.text("其他操作").text_sm().font_semibold().muted();
+                            ui.checkbox(&mut policy.clipboard, "读写剪贴板");
+                            ui.checkbox(&mut policy.command_exec, "执行远程命令");
+                        });
                 });
-                ui.column().w(Sizing::FILL).gap(8).children(|ui| {
-                    ui.text("授权目录").text_sm().muted();
-                    ui.checkbox(&mut policy.file_read, "读取文件");
-                    ui.checkbox(&mut policy.file_write, "写入文件");
-                });
-                ui.column().w(Sizing::FILL).gap(8).children(|ui| {
-                    ui.text("其他操作").text_sm().muted();
-                    ui.checkbox(&mut policy.clipboard, "读写剪贴板");
-                    ui.checkbox(&mut policy.command_exec, "执行远程命令");
-                });
+                if policy.file_read || policy.file_write {
+                    let root = default_inbox_dir();
+                    ui.text_input(&mut self.policy_roots_input)
+                        .placeholder("授权目录，多个路径用英文逗号分隔")
+                        .w_fill();
+                    ui.text(format!(
+                        "留空时仅授权 {}，更改收件箱不会扩大授权范围。",
+                        root.display()
+                    ))
+                    .w_fill()
+                    .text_sm()
+                    .muted();
+                }
             });
-            if policy.file_read || policy.file_write {
-                let root = default_inbox_dir();
-                ui.text_input(&mut self.policy_roots_input)
-                    .placeholder("授权目录，多个路径用英文逗号分隔")
-                    .w_fill();
-                ui.text(format!(
-                    "留空时仅授权 {}，更改收件箱不会扩大授权范围。",
-                    root.display()
-                ))
-                .w_fill()
-                .text_sm()
-                .muted();
-            }
-        });
-        ui.separator();
 
-        ui.collapsible("AI 接入 · MCP")
-            .children(|ui| self.render_agent_mcp_card(ui));
+        ui.column()
+            .w_fill()
+            .p(18)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.collapsible("AI 接入 · MCP")
+                    .children(|ui| self.render_agent_mcp_card(ui));
+            });
 
         let callers = self.snap.callers.clone();
         let records = self.snap.activity_records.clone();
         if callers.is_empty() && records.is_empty() {
             return;
         }
-        ui.column().w_fill().gap(10).children(|ui| {
-            ui.text("AI / CLI 调用端与活动记录")
-                .text_size(16)
-                .font_semibold();
-            if !callers.is_empty() {
-                for caller in callers {
-                    ui.key(&caller.caller_id, |ui| {
-                        ui.row()
-                            .w_fill()
-                            .p(8)
-                            .bg(theme.muted)
-                            .rounded(8)
-                            .items_center()
-                            .justify_between()
-                            .children(|ui| {
-                                ui.row().gap(8).items_center().children(|ui| {
-                                    ui.text(&caller.caller_id).font_semibold().mono().truncate();
-                                    ui.text(format!("{} 次调用", caller.request_count))
-                                        .text_sm()
-                                        .muted();
+        ui.column()
+            .w_fill()
+            .p(18)
+            .gap(12)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.text("AI / CLI 调用端与活动记录")
+                    .text_size(16)
+                    .font_semibold();
+                if !callers.is_empty() {
+                    for caller in callers {
+                        ui.key(&caller.caller_id, |ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(12)
+                                .py(10)
+                                .bg(theme.background)
+                                .rounded(10)
+                                .items_center()
+                                .justify_between()
+                                .children(|ui| {
+                                    ui.row().gap(8).items_center().children(|ui| {
+                                        ui.text(&caller.caller_id).font_semibold().mono().truncate();
+                                        ui.text(format!("{} 次调用", caller.request_count))
+                                            .text_sm()
+                                            .muted();
+                                        if caller.revoked {
+                                            ui.badge("已撤销").danger();
+                                        }
+                                    });
                                     if caller.revoked {
-                                        ui.badge("已撤销").danger();
-                                    }
-                                });
-                                if caller.revoked {
-                                    if ui.button("恢复").outline().small().clicked() {
-                                        self.send(UiCommand::RestoreCaller {
+                                        if ui.button("恢复").outline().small().clicked() {
+                                            self.send(UiCommand::RestoreCaller {
+                                                caller_id: caller.caller_id.clone(),
+                                            });
+                                        }
+                                    } else if confirm_removal(
+                                        ui,
+                                        "撤销授权",
+                                        &caller.caller_id,
+                                        &caller.caller_id,
+                                        "该调用端将失去访问权限，可在这里恢复。",
+                                    ) {
+                                        self.send(UiCommand::RevokeCaller {
                                             caller_id: caller.caller_id.clone(),
                                         });
                                     }
-                                } else if confirm_removal(
-                                    ui,
-                                    "撤销授权",
-                                    &caller.caller_id,
-                                    &caller.caller_id,
-                                    "该调用端将失去访问权限，可在这里恢复。",
-                                ) {
-                                    self.send(UiCommand::RevokeCaller {
-                                        caller_id: caller.caller_id.clone(),
-                                    });
-                                }
-                            });
+                                });
+                        });
+                    }
+                }
+
+                if !records.is_empty() {
+                    ui.collapsible("查看最近操作审计记录").children(|ui| {
+                        ui.column().gap(4).pt(6).children(|ui| {
+                            for rec in records.iter().take(10) {
+                                let status = if rec.ok { "允许" } else { "拒绝" };
+                                ui.text(format!(
+                                    "[{}] {} -> {} · {}（{}）· {}",
+                                    format_time_hms(rec.timestamp_ms),
+                                    rec.caller_id,
+                                    rec.target_device,
+                                    rec.operation,
+                                    status,
+                                    rec.summary
+                                ))
+                                .text_sm()
+                                .mono()
+                                .muted();
+                            }
+                        });
                     });
                 }
-            }
-
-            if !records.is_empty() {
-                ui.collapsible("查看最近操作审计记录").children(|ui| {
-                    ui.column().gap(4).pt(6).children(|ui| {
-                        for rec in records.iter().take(10) {
-                            let status = if rec.ok { "允许" } else { "拒绝" };
-                            ui.text(format!(
-                                "[{}] {} -> {} · {}（{}）· {}",
-                                format_time_hms(rec.timestamp_ms),
-                                rec.caller_id,
-                                rec.target_device,
-                                rec.operation,
-                                status,
-                                rec.summary
-                            ))
-                            .text_sm()
-                            .mono()
-                            .muted();
-                        }
-                    });
-                });
-            }
-        });
+            });
     }
 
-    #[allow(clippy::too_many_lines)]
     fn render_tab_settings(&mut self, ui: &mut Ui<'_>) {
-        ui.tabs(
-            &mut self.settings_tab,
-            &[
-                (SettingsTab::General, "常规"),
-                (SettingsTab::Crossing, "跨屏与茶几"),
-                (SettingsTab::Permissions, "系统权限"),
-                (SettingsTab::Access, "远程访问"),
-                (SettingsTab::Updates, "更新"),
-                (SettingsTab::Diagnostics, "网络与日志"),
-            ],
-        );
+        let theme = ui.theme();
+        let tab_theme = Theme {
+            radius: 18.0,
+            radius_sm: 15.0,
+            control_height: 36.0,
+            muted: if theme.is_dark() {
+                theme.muted
+            } else {
+                Color::hex(0xECEFF5)
+            },
+            foreground: brand_ink(&theme),
+            ..theme
+        };
+
+        // Semantic TabList styled as a floating capsule track matching the top A+C header
+        ui.with_theme(tab_theme, |ui| {
+            ui.tabs(
+                &mut self.settings_tab,
+                &[
+                    (SettingsTab::General, "常规"),
+                    (SettingsTab::Crossing, "跨屏与茶几"),
+                    (SettingsTab::Permissions, "系统权限"),
+                    (SettingsTab::Access, "远程访问"),
+                    (SettingsTab::Updates, "更新"),
+                    (SettingsTab::Diagnostics, "网络与日志"),
+                ],
+            );
+        });
+
         match self.settings_tab {
             SettingsTab::General => self.render_general(ui),
             SettingsTab::Crossing => self.render_crossing(ui),
@@ -2991,115 +3327,167 @@ impl UnbezelApp {
     }
 
     fn render_crossing(&mut self, ui: &mut Ui<'_>) {
-        ui.row().w_fill().items_center().children(|ui| {
-            ui.text("跨屏手感").text_size(16).font_semibold();
-        });
-        let mut edge_resist = self.snap.edge_dwell_ms > 0;
-        if render_pref_switch(
-            ui,
-            "跨屏前短暂停留",
-            "开启后，鼠标在屏幕边缘停留 80 毫秒才会跨屏，减少误触。",
-            &mut edge_resist,
-        ) {
-            let dwell = if edge_resist { 80 } else { 0 };
-            self.snap.edge_dwell_ms = dwell;
-            self.send(UiCommand::SetConfig {
-                device_id: None,
-                peer_side: None,
-                allow_agent: None,
-                edge_dwell_ms: Some(dwell),
-                target_device_id: None,
-                auto_listen: None,
-                minimize_to_tray: None,
+        let theme = ui.theme();
+        ui.column()
+            .w_fill()
+            .p(18)
+            .gap(12)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    render_section_badge(
+                        ui,
+                        IconName::ArrowLeftRight,
+                        brand_wash(&theme),
+                        brand_ink(&theme),
+                    );
+                    ui.text("跨屏手感").text_size(16).font_semibold();
+                });
+                let mut edge_resist = self.snap.edge_dwell_ms > 0;
+                if render_pref_switch(
+                    ui,
+                    "跨屏前短暂停留",
+                    "开启后，鼠标在屏幕边缘停留 80 毫秒才会跨屏，减少误触。",
+                    &mut edge_resist,
+                ) {
+                    let dwell = if edge_resist { 80 } else { 0 };
+                    self.snap.edge_dwell_ms = dwell;
+                    self.send(UiCommand::SetConfig {
+                        device_id: None,
+                        peer_side: None,
+                        allow_agent: None,
+                        edge_dwell_ms: Some(dwell),
+                        target_device_id: None,
+                        auto_listen: None,
+                        minimize_to_tray: None,
+                    });
+                }
             });
-        }
 
         self.render_drawer_preference(ui);
-        ui.collapsible("跨屏操作与快捷键").children(|ui| {
-            ui.text("拖动屏幕贴合边缘后，沿蓝色边缘移动鼠标，或双击屏幕切换焦点。");
-            ui.text(
-                "连按两次 Esc 收回键鼠。Mac 与 Windows 会自动转换 Ctrl 和 Cmd，终端保留 Ctrl。",
-            );
-            ui.text("控制 Android 时，右键或 Esc 返回，中键或 Win / Cmd 回到桌面，滚轮滑动。");
-        });
+
+        ui.column()
+            .w_fill()
+            .p(18)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.collapsible("跨屏操作与快捷键").children(|ui| {
+                    ui.column().gap(6).pt(8).children(|ui| {
+                        ui.text("拖动屏幕贴合边缘后，沿蓝色边缘移动鼠标，或双击屏幕切换焦点。")
+                            .text_sm()
+                            .muted();
+                        ui.text(
+                            "连按两次 Esc 收回键鼠。Mac 与 Windows 会自动转换 Ctrl 和 Cmd，终端保留 Ctrl。",
+                        )
+                        .text_sm()
+                        .muted();
+                        ui.text("控制 Android 时，右键或 Esc 返回，中键或 Win / Cmd 回到桌面，滚轮滑动。")
+                            .text_sm()
+                            .muted();
+                    });
+                });
+            });
     }
 
     #[allow(clippy::too_many_lines)]
     fn render_general(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        // Card 1: Local Device & General Preferences
+        // Card 1: Local Identity & Inbox Directory
         ui.column()
             .w_fill()
-            .p(16)
+            .p(18)
             .gap(12)
             .bg(theme.surface)
             .border(1, theme.border)
-            .rounded(12)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
             .children(|ui| {
-                ui.text("本机与常规设置").font_semibold();
-
-                // Device Name + Owner Label
-                ui.row().w_fill().gap(16).items_center().children(|ui| {
-                    ui.row()
-                        .w(Sizing::FILL)
-                        .items_center()
-                        .justify_between()
-                        .gap(8)
-                        .children(|ui| {
-                            ui.text("本机设备名称").text_sm().muted();
-                            ui.row().gap(6).items_center().children(|ui| {
-                                let resp = ui
-                                    .text_input(&mut self.device_id_input)
-                                    .placeholder("mac / win")
-                                    .w(150)
-                                    .small()
-                                    .response();
-                                let saved = ui.button("保存").outline().small().clicked();
-                                if (resp.submitted() || saved)
-                                    && !self.device_id_input.trim().is_empty()
-                                {
-                                    self.send(UiCommand::SetConfig {
-                                        device_id: Some(self.device_id_input.trim().to_owned()),
-                                        peer_side: None,
-                                        allow_agent: None,
-                                        edge_dwell_ms: None,
-                                        target_device_id: None,
-                                        auto_listen: None,
-                                        minimize_to_tray: None,
-                                    });
-                                }
-                            });
-                        });
-
-                    ui.row()
-                        .w(Sizing::FILL)
-                        .items_center()
-                        .justify_between()
-                        .gap(8)
-                        .children(|ui| {
-                            ui.text("我的称呼").text_sm().muted();
-                            ui.row().gap(6).items_center().children(|ui| {
-                                let resp = ui
-                                    .text_input(&mut self.owner_label_input)
-                                    .placeholder("我 / 小熊 / 客厅")
-                                    .w(150)
-                                    .small()
-                                    .response();
-                                let saved = ui.button("保存").outline().small().clicked();
-                                if (resp.submitted() || saved)
-                                    && !self.owner_label_input.trim().is_empty()
-                                {
-                                    self.send(UiCommand::SetLocalProfile {
-                                        owner_label: Some(self.owner_label_input.trim().to_owned()),
-                                    });
-                                }
-                            });
-                        });
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    render_section_badge(
+                        ui,
+                        IconName::Laptop,
+                        brand_wash(&theme),
+                        brand_ink(&theme),
+                    );
+                    ui.text("本机身份与存储").text_size(16).font_semibold();
                 });
+
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                            ui.text("本机设备名称").font_semibold();
+                            ui.text("在跨屏画布与附近设备列表中显示的名称")
+                                .text_sm()
+                                .muted();
+                        });
+                        ui.row().gap(6).items_center().children(|ui| {
+                            let resp = ui
+                                .text_input(&mut self.device_id_input)
+                                .placeholder("mac / win")
+                                .w(180)
+                                .small()
+                                .response();
+                            let saved = ui.button("保存").outline().small().clicked();
+                            if (resp.submitted() || saved)
+                                && !self.device_id_input.trim().is_empty()
+                            {
+                                self.send(UiCommand::SetConfig {
+                                    device_id: Some(self.device_id_input.trim().to_owned()),
+                                    peer_side: None,
+                                    allow_agent: None,
+                                    edge_dwell_ms: None,
+                                    target_device_id: None,
+                                    auto_listen: None,
+                                    minimize_to_tray: None,
+                                });
+                            }
+                        });
+                    });
 
                 ui.separator();
 
-                // Received Files Inbox Directory
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                            ui.text("我的称呼").font_semibold();
+                            ui.text("共享茶几中向其他成员显示的署名与头像首字")
+                                .text_sm()
+                                .muted();
+                        });
+                        ui.row().gap(6).items_center().children(|ui| {
+                            let resp = ui
+                                .text_input(&mut self.owner_label_input)
+                                .placeholder("我 / 小熊 / 客厅")
+                                .w(180)
+                                .small()
+                                .response();
+                            let saved = ui.button("保存").outline().small().clicked();
+                            if (resp.submitted() || saved)
+                                && !self.owner_label_input.trim().is_empty()
+                            {
+                                self.send(UiCommand::SetLocalProfile {
+                                    owner_label: Some(self.owner_label_input.trim().to_owned()),
+                                });
+                            }
+                        });
+                    });
+
+                ui.separator();
+
                 ui.row()
                     .w_fill()
                     .items_center()
@@ -3126,8 +3514,27 @@ impl UnbezelApp {
                             }
                         });
                     });
+            });
 
-                ui.separator();
+        // Card 2: Sync, OTP HUD & System Tray Preferences
+        ui.column()
+            .w_fill()
+            .p(18)
+            .gap(12)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    render_section_badge(
+                        ui,
+                        IconName::Clipboard,
+                        Color::hex(0xECFDF3),
+                        Color::hex(0x067647),
+                    );
+                    ui.text("同步、验证码与后台运行").text_size(16).font_semibold();
+                });
 
                 let mut auto_clip = self.snap.auto_sync_clipboard;
                 if render_pref_switch(
@@ -3198,13 +3605,22 @@ impl UnbezelApp {
         let theme = ui.theme();
         ui.column()
             .w_fill()
-            .p(16)
+            .p(18)
             .gap(12)
             .bg(theme.surface)
             .border(1, theme.border)
-            .rounded(12)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
             .children(|ui| {
-                ui.text("系统权限").font_semibold();
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    render_section_badge(
+                        ui,
+                        IconName::Shield,
+                        brand_wash(&theme),
+                        brand_ink(&theme),
+                    );
+                    ui.text("系统权限").text_size(16).font_semibold();
+                });
                 if self.snap.os == "macos" {
                     render_perm_row(
                         ui,
@@ -3351,21 +3767,30 @@ impl UnbezelApp {
     #[allow(clippy::too_many_lines)]
     fn render_diagnostics(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        // Card 4: Network Doctor & Collapsible Runtime Logs
         ui.column()
             .w_fill()
-            .p(16)
-            .gap(10)
+            .p(18)
+            .gap(12)
             .bg(theme.surface)
             .border(1, theme.border)
-            .rounded(12)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
             .children(|ui| {
                 ui.row()
                     .w_fill()
                     .items_center()
-                    .justify_between()
+                    .gap(10)
                     .children(|ui| {
-                        ui.text("局域网自检与运行日志").font_semibold();
+                        render_section_badge(
+                            ui,
+                            IconName::Wifi,
+                            brand_wash(&theme),
+                            brand_ink(&theme),
+                        );
+                        ui.text("局域网自检与运行日志")
+                            .text_size(16)
+                            .font_semibold()
+                            .w(Sizing::FILL);
                         if ui.button("系统网络设置").outline().small().clicked() {
                             self.send(UiCommand::OpenPermissionSettings {
                                 kind: "local_network".to_owned(),
@@ -3374,27 +3799,40 @@ impl UnbezelApp {
                     });
 
                 if let Some(ref rep) = self.net_doctor_report {
-                    let mut lines = vec![
-                        format!(
-                            "主局域网 IP: {}   全部地址: {}",
-                            rep.primary_ip.as_deref().unwrap_or("未检测到"),
-                            rep.all_ips.join(", ")
-                        ),
-                        format!(
-                            "UDP 通信: {}   局域网发现: {}   代理虚拟网卡: {}",
-                            if rep.udp_bind_ok { "正常" } else { "异常" },
-                            if rep.mdns_ok { "正常" } else { "异常" },
-                            if rep.tun_proxy {
-                                "检测到（建议把局域网网段设为直连）"
-                            } else {
-                                "未检测到"
-                            },
-                        ),
-                    ];
-                    for n in &rep.notes {
-                        lines.push(format!("• {n}"));
-                    }
-                    ui.text(lines.join("\n")).text_sm().mono().selectable();
+                    ui.column()
+                        .w_fill()
+                        .p(12)
+                        .gap(8)
+                        .rounded(12)
+                        .bg(theme.background)
+                        .children(|ui| {
+                            ui.row().gap(8).items_center().children(|ui| {
+                                if rep.udp_bind_ok {
+                                    ui.badge("UDP 通信正常").success();
+                                } else {
+                                    ui.badge("UDP 通信异常").danger();
+                                }
+                                if rep.mdns_ok {
+                                    ui.badge("局域网发现正常").success();
+                                } else {
+                                    ui.badge("局域网发现异常").danger();
+                                }
+                                if rep.tun_proxy {
+                                    ui.badge("检测到代理虚拟网卡").warning();
+                                } else {
+                                    ui.badge("未检测到代理网卡");
+                                }
+                            });
+                            let mut lines = vec![format!(
+                                "主局域网 IP: {}   全部地址: {}",
+                                rep.primary_ip.as_deref().unwrap_or("未检测到"),
+                                rep.all_ips.join(", ")
+                            )];
+                            for n in &rep.notes {
+                                lines.push(format!("• {n}"));
+                            }
+                            ui.text(lines.join("\n")).text_sm().mono().selectable();
+                        });
                 } else {
                     ui.text("点击右上角「运行网络自检」，快速排查局域网 IP、代理网卡、UDP 端口与自动发现服务。")
                         .text_sm()
@@ -3441,9 +3879,9 @@ impl UnbezelApp {
                         ui.scroll()
                             .w_fill()
                             .h(180)
-                            .p(10)
+                            .p(12)
                             .bg(Color::hex(0x11141C))
-                            .rounded(8)
+                            .rounded(10)
                             .children(|ui| {
                                 let filtered: Vec<&LogEntryInfo> = self
                                     .logs
@@ -3520,33 +3958,36 @@ impl UnbezelApp {
                         .text_sm()
                         .muted();
                     if usable_addr {
-                        ui.column().w_fill().gap(8).children(|ui| {
-                            ui.row()
-                                .w_fill()
-                                .p(8)
-                                .bg(theme.muted)
-                                .rounded(8)
-                                .items_center()
-                                .justify_between()
-                                .children(|ui| {
-                                    ui.text(format!("配对码 {fp}"))
-                                        .w_fill()
-                                        .text_sm()
-                                        .mono()
-                                        .truncate()
-                                        .tooltip(&fp);
-                                    if ui
-                                        .button("复制配对码")
-                                        .ghost()
-                                        .small()
-                                        .disabled(fp.is_empty())
-                                        .clicked()
-                                    {
-                                        ui.copy_text(&fp);
-                                        ui.toast("已复制本机配对码").success();
-                                    }
-                                });
-                        });
+                        ui.column()
+                            .w_fill()
+                            .p(14)
+                            .gap(8)
+                            .bg(brand_wash(&theme).alpha(0.55))
+                            .border(1, theme.accent.alpha(0.28))
+                            .rounded(12)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text("本机配对码").text_sm().muted();
+                                ui.text(if fp.is_empty() { "等待生成配对码" } else { &fp })
+                                    .w_fill()
+                                    .text_align(cpui::Align::Center)
+                                    .text_size(20)
+                                    .font_bold()
+                                    .mono()
+                                    .selectable()
+                                    .tooltip(&fp);
+                                if ui
+                                    .button("复制配对码")
+                                    .icon(IconName::Copy)
+                                    .outline()
+                                    .small()
+                                    .disabled(fp.is_empty())
+                                    .clicked()
+                                {
+                                    ui.copy_text(&fp);
+                                    ui.toast("已复制本机配对码").success();
+                                }
+                            });
                         if self.snap.require_trusted_pairing {
                             if self.snap.temp_pairing_remaining_secs > 0 {
                                 let rem = self.snap.temp_pairing_remaining_secs;
@@ -3666,17 +4107,20 @@ impl UnbezelApp {
                         ui.text("请确认配对码与对方设备上显示的一致。")
                             .text_sm()
                             .muted();
-                        ui.row()
+                        ui.column()
                             .w_fill()
-                            .p(12)
-                            .bg(theme.muted)
-                            .rounded(8)
-                            .justify_center()
+                            .p(14)
+                            .gap(4)
+                            .bg(brand_wash(&theme).alpha(0.6))
+                            .border(1, theme.accent.alpha(0.32))
+                            .rounded(12)
+                            .items_center()
                             .children(|ui| {
+                                ui.text("配对码").text_sm().muted();
                                 ui.text(&pair.fingerprint)
                                     .w_fill()
                                     .text_align(cpui::Align::Center)
-                                    .text_size(18)
+                                    .text_size(22)
                                     .font_bold()
                                     .mono()
                                     .selectable();
@@ -3811,15 +4255,26 @@ impl UnbezelApp {
                                                                     )))
                                                 });
                                             ui.key(("near", &peer.id), |ui| {
+                                                let av_label = if peer.owner_label.trim().is_empty() {
+                                                    avatar_initial(&peer.id)
+                                                } else {
+                                                    avatar_initial(&peer.owner_label)
+                                                };
+                                                let ring_col = theme.background;
                                                 ui.row()
                                                     .w_fill()
-                                                    .p(10)
-                                                    .gap(8)
-                                                    .bg(theme.muted)
-                                                    .rounded(8)
+                                                    .px(12)
+                                                    .py(10)
+                                                    .gap(10)
+                                                    .bg(theme.background)
+                                                    .rounded(12)
                                                     .items_center()
                                                     .justify_between()
                                                     .children(|ui| {
+                                                        let one = vec![av_label.clone()];
+                                                        ui.canvas(28.0, 28.0).paint(move |p| {
+                                                            paint_member_avatars(p, &one, ring_col);
+                                                        });
                                                         ui.column()
                                                             .gap(2)
                                                             .w(Sizing::FILL)
@@ -4105,20 +4560,26 @@ impl UnbezelApp {
 
         ui.column()
             .w_fill()
-            .p(16)
+            .p(18)
             .gap(12)
             .bg(theme.surface)
             .border(1, theme.border)
-            .rounded(12)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
             .children(|ui| {
                 ui.row()
                     .w_fill()
                     .items_center()
-                    .justify_between()
                     .gap(10)
                     .children(|ui| {
+                        render_section_badge(
+                            ui,
+                            IconName::Download,
+                            brand_wash(&theme),
+                            brand_ink(&theme),
+                        );
                         ui.column().gap(2).w(Sizing::FILL).children(|ui| {
-                            ui.text("版本与多设备更新").font_semibold();
+                            ui.text("版本与多设备更新").text_size(16).font_semibold();
                             let versions = if has_personal_peers {
                                 self.snap.updates.summary()
                             } else if let Some(ver) = self.snap.updates.notice(None) {
@@ -4446,6 +4907,67 @@ impl App for UnbezelApp {
     }
 }
 
+pub(crate) fn a_card_shadow() -> Color {
+    Color::hex(0x0F172A).alpha(0.055)
+}
+
+fn render_section_badge(ui: &mut Ui<'_>, icon: IconName, bg: Color, fg: Color) {
+    ui.row()
+        .w(34)
+        .h(34)
+        .rounded(10)
+        .bg(bg)
+        .items_center()
+        .justify_center()
+        .children(|ui| {
+            ui.icon(icon).size(18).text_color(fg);
+        });
+}
+
+fn paint_drawer_edge_preview(p: &mut cpui::Painter<'_>, edge: Edge, selected: bool) {
+    let (w, h) = p.size();
+    let theme = *p.theme();
+    let frame = cpui::Rect::new(2.0, 2.0, (w - 4.0).max(12.0), (h - 4.0).max(12.0));
+    p.rounded(
+        frame,
+        6.0,
+        if selected {
+            theme.accent
+        } else {
+            Color::hex(0xCBD5E1)
+        },
+    );
+    let inner = cpui::Rect::new(
+        frame.x + 1.5,
+        frame.y + 1.5,
+        (frame.w - 3.0).max(8.0),
+        (frame.h - 3.0).max(8.0),
+    );
+    p.rounded(inner, 4.5, Color::hex(0xFFFFFF));
+    // Subtle sunlit dot inside mini-screen
+    p.rounded(
+        cpui::Rect::new(inner.x + 4.0, inner.y + 4.0, (inner.w - 8.0).max(2.0), (inner.h - 8.0).max(2.0)),
+        3.0,
+        Color::hex(0xF6F3EC),
+    );
+    let dock_col = if selected {
+        theme.accent
+    } else {
+        Color::hex(0x64748B)
+    };
+    let pill = match edge {
+        Edge::Left => cpui::Rect::new(inner.x + 2.0, inner.y + (inner.h - 18.0) * 0.5, 4.5, 18.0),
+        Edge::Right => cpui::Rect::new(
+            inner.x + inner.w - 6.5,
+            inner.y + (inner.h - 18.0) * 0.5,
+            4.5,
+            18.0,
+        ),
+        _ => cpui::Rect::new(inner.x + (inner.w - 24.0) * 0.5, inner.y + 2.0, 24.0, 4.5),
+    };
+    p.rounded(pill, 2.25, dock_col);
+}
+
 fn render_pref_switch(ui: &mut Ui<'_>, title: &str, subtitle: &str, value: &mut bool) -> bool {
     let mut changed = false;
     ui.row()
@@ -4514,6 +5036,63 @@ fn build_exec_target_options(snap: &AppSnapshot) -> Vec<(String, String)> {
     let local = snap.local_id().to_owned();
     out.push((local.clone(), format!("{local}（本机）")));
     out
+}
+
+fn render_tracked_edit_menu(ui: &mut Ui<'_>, resp: &cpui::Response, value: &str) -> bool {
+    let sel = ui.text_selection(resp);
+    let range = sel.map_or(value.len()..value.len(), |s| s.range());
+    let has_selection = !range.is_empty()
+        && range.end <= value.len()
+        && value.is_char_boundary(range.start)
+        && value.is_char_boundary(range.end);
+    let clip = ui.clipboard_text().filter(|s| !s.is_empty());
+    let mut chosen = false;
+    let open = ui
+        .context_menu(resp)
+        .children(|ui| {
+            if ui
+                .menu_item("剪切")
+                .shortcut(cpui::Shortcut::command('x'))
+                .disabled(!has_selection)
+                .clicked()
+            {
+                chosen = true;
+                ui.copy_text(&value[range.clone()]);
+                ui.replace_text(resp, range.clone(), "");
+            }
+            if ui
+                .menu_item("复制")
+                .shortcut(cpui::Shortcut::command('c'))
+                .disabled(!has_selection)
+                .clicked()
+            {
+                chosen = true;
+                ui.copy_text(&value[range.clone()]);
+            }
+            if ui
+                .menu_item("粘贴")
+                .shortcut(cpui::Shortcut::command('v'))
+                .disabled(clip.is_none())
+                .clicked()
+                && let Some(text) = clip.as_deref()
+            {
+                chosen = true;
+                let single = text.replace(['\r', '\n'], " ");
+                ui.replace_text(resp, range.clone(), &single);
+            }
+            ui.menu_separator();
+            if ui
+                .menu_item("全选")
+                .shortcut(cpui::Shortcut::command('a'))
+                .disabled(value.is_empty())
+                .clicked()
+            {
+                chosen = true;
+                ui.select_text(resp, 0..value.len());
+            }
+        })
+        .is_some();
+    open && !chosen
 }
 
 fn confirm_removal(ui: &mut Ui<'_>, action: &str, id: &str, name: &str, description: &str) -> bool {
@@ -5568,5 +6147,480 @@ mod tests {
             .iter()
             .any(|(_, n)| n.role() == Role::Button && n.label() == Some("放便签"));
         assert!(!still_open, "floating composer must be gone after closing");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn refreshed_desktop_views_stay_in_bounds_and_dock_picker_works() {
+        use cpui::accesskit::Role;
+
+        struct ViewerHarness {
+            snap: state::AppSnapshot,
+            viewer: RemoteViewerState,
+        }
+        impl App for ViewerHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let mut cmds = Vec::new();
+                render_viewer_window(ui, &self.snap, &mut self.viewer, &mut cmds);
+            }
+        }
+
+        let mut theme = unbezel_theme();
+        theme.motion = 0.0;
+
+        for (w, h) in [(1180.0_f32, 780.0_f32), (920.0_f32, 620.0_f32)] {
+            let (sink, rx) = UiEventSink::new();
+            let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
+            let mut app = UnbezelApp::new(tx, rx, sink);
+            app.snap.os = "macos".into();
+            app.snap.fingerprint = "A92F-4C1B-883D".into();
+            app.snap.inbox_dir = "/tmp/unbezel-inbox".into();
+            app.snap.auto_sync_clipboard = true;
+            app.snap.table_drawer_mode = DrawerMode::Smart;
+            app.snap.table_drawer_edge = "top".into();
+            app.snap.parked_shelf.push(state::ParkedShelfInfo {
+                id: 1,
+                source: "Studio Mac".into(),
+                total_bytes: 10_240,
+                files: vec!["demo.pdf".into()],
+                remaining_files: vec!["demo.pdf".into()],
+                status: "waiting".into(),
+                ..Default::default()
+            });
+            app.exec_target_choice = app.snap.local_id().to_owned();
+            app.exec_result = Some(state::CommandResultInfo {
+                target_device: "本机".into(),
+                transport: "local".into(),
+                execution_account: "user".into(),
+                outcome: "completed".into(),
+                exit_code: Some(0),
+                stdout: "ok\n".into(),
+                stderr: String::new(),
+                duration_ms: 12,
+                error: None,
+            });
+
+            let mut ctx = cpui::Context::new(theme);
+            let mut surf = cpui::Offscreen::new(w, h, 1.0).unwrap();
+
+            // Empty Desk studio stage + Share + Terminal must stay cleanly inside bounds
+            for tab in [NavTab::Desk, NavTab::Share, NavTab::Terminal] {
+                app.active_tab = tab;
+                ctx.frame(&mut surf, &mut app);
+                ctx.frame(&mut surf, &mut app);
+                for (_, node) in &ctx.accessibility().nodes {
+                    if node.role() == Role::Button
+                        && let Some(r) = node.bounds()
+                        && r.x1 > r.x0
+                        && r.y1 > r.y0
+                    {
+                        assert!(
+                            r.x0 >= -1.0 && r.x1 <= f64::from(w) + 1.0,
+                            "button {:?} overflowed horizontally on {:?} at {w}x{h}: {r:?}",
+                            node.label(),
+                            tab
+                        );
+                    }
+                }
+            }
+
+            // Settings: semantic TabList + Tab items fit horizontally, expose selected state,
+            // and support Right-arrow keyboard navigation.
+            app.active_tab = NavTab::Settings;
+            app.settings_tab = SettingsTab::General;
+            ctx.frame(&mut surf, &mut app);
+            ctx.frame(&mut surf, &mut app);
+            let a11y = ctx.accessibility();
+            assert!(
+                a11y.nodes.iter().any(|(_, n)| n.role() == Role::TabList),
+                "settings navigation must expose Role::TabList"
+            );
+            for label in ["常规", "跨屏与茶几", "系统权限", "远程访问", "更新", "网络与日志"] {
+                let (_, node) = a11y
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == Role::Tab && n.label() == Some(label))
+                    .unwrap_or_else(|| panic!("settings tab {label:?} missing at {w}x{h}"));
+                let rect = node.bounds().unwrap();
+                assert!(
+                    rect.x0 >= 0.0 && rect.x1 <= f64::from(w) + 0.5,
+                    "settings tab {label:?} clipped at {w}x{h}: {rect:?}"
+                );
+                assert_eq!(
+                    node.is_selected(),
+                    Some(label == "常规"),
+                    "settings tab {label:?} selection state mismatch"
+                );
+            }
+
+            // Click 「跨屏与茶几」 then verify semantic RadioGroup 「小窗停靠位置」 & arrow navigation
+            let crossing_rect = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Tab && n.label() == Some("跨屏与茶几"))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap();
+            let pt = (
+                f64::midpoint(crossing_rect.x0, crossing_rect.x1) as f32,
+                f64::midpoint(crossing_rect.y0, crossing_rect.y1) as f32,
+            );
+            for down in [false, true, false] {
+                ctx.input.pointer = Some(pt);
+                ctx.input.pressed = down && !ctx.input.down;
+                ctx.input.released = !down && ctx.input.down;
+                ctx.input.down = down;
+                ctx.frame(&mut surf, &mut app);
+            }
+            ctx.input.pressed = false;
+            ctx.input.released = false;
+            ctx.frame(&mut surf, &mut app);
+            assert_eq!(app.settings_tab, SettingsTab::Crossing);
+
+            // Move keyboard focus onto the TabList via Tab, then verify Right/Left arrow switching
+            let tablist_id = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::TabList)
+                .map(|(id, _)| *id)
+                .expect("TabList node id must exist");
+            let mut tablist_focused = false;
+            for _ in 0..24 {
+                if ctx.accessibility().focus == tablist_id {
+                    tablist_focused = true;
+                    break;
+                }
+                ctx.input.keys.push(cpui::Key::Tab);
+                ctx.frame(&mut surf, &mut app);
+                ctx.input.keys.clear();
+            }
+            assert!(tablist_focused, "TabList must be reachable via keyboard Tab");
+            ctx.input.keys.push(cpui::Key::Right);
+            ctx.frame(&mut surf, &mut app);
+            ctx.input.keys.clear();
+            ctx.frame(&mut surf, &mut app);
+            assert_eq!(app.settings_tab, SettingsTab::Permissions);
+            ctx.input.keys.push(cpui::Key::Left);
+            ctx.frame(&mut surf, &mut app);
+            ctx.input.keys.clear();
+            ctx.frame(&mut surf, &mut app);
+            assert_eq!(app.settings_tab, SettingsTab::Crossing);
+
+            let crossing_a11y = ctx.accessibility();
+            assert!(
+                crossing_a11y
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.role() == Role::RadioGroup && n.label() == Some("小窗停靠位置")),
+                "dock edge picker must expose named Role::RadioGroup"
+            );
+            let top_radio = crossing_a11y
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::RadioButton && n.label() == Some("顶部"))
+                .map(|(_, n)| n)
+                .expect("dock edge picker 「顶部」 radio must exist");
+            assert_eq!(
+                top_radio.toggled(),
+                Some(cpui::accesskit::Toggled::True),
+                "currently selected edge 「顶部」 must expose toggled=true"
+            );
+
+            let right_rect = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::RadioButton && n.label() == Some("右侧"))
+                .and_then(|(_, n)| n.bounds())
+                .expect("dock edge picker 「右侧」 radio must exist");
+            let rpt = (
+                f64::midpoint(right_rect.x0, right_rect.x1) as f32,
+                f64::midpoint(right_rect.y0, right_rect.y1) as f32,
+            );
+            for down in [false, true, false] {
+                ctx.input.pointer = Some(rpt);
+                ctx.input.pressed = down && !ctx.input.down;
+                ctx.input.released = !down && ctx.input.down;
+                ctx.input.down = down;
+                ctx.frame(&mut surf, &mut app);
+            }
+            ctx.input.pressed = false;
+            ctx.input.released = false;
+            let mut saw_right = false;
+            while let Ok(cmd) = cmds.try_recv() {
+                if matches!(cmd, UiCommand::SetTableDrawer { edge: Edge::Right, .. }) {
+                    saw_right = true;
+                }
+            }
+            assert!(
+                saw_right,
+                "clicking dock-edge picker 「右侧」 at {w}x{h} must emit SetTableDrawer(Right)"
+            );
+            // Move keyboard focus onto the selected 「右侧」 radio via Tab, then press Left -> Top
+            ctx.frame(&mut surf, &mut app);
+            let right_id = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::RadioButton && n.label() == Some("右侧"))
+                .map(|(id, _)| *id)
+                .expect("dock edge 「右侧」 radio id must exist");
+            let mut radio_focused = false;
+            for _ in 0..32 {
+                if ctx.accessibility().focus == right_id {
+                    radio_focused = true;
+                    break;
+                }
+                ctx.input.keys.push(cpui::Key::Tab);
+                ctx.frame(&mut surf, &mut app);
+                ctx.input.keys.clear();
+            }
+            assert!(radio_focused, "dock edge RadioGroup must be reachable via keyboard Tab");
+            ctx.input.keys.push(cpui::Key::Left);
+            ctx.frame(&mut surf, &mut app);
+            ctx.input.keys.clear();
+            let mut saw_top = false;
+            while let Ok(cmd) = cmds.try_recv() {
+                if matches!(cmd, UiCommand::SetTableDrawer { edge: Edge::Top, .. }) {
+                    saw_top = true;
+                }
+            }
+            assert!(
+                saw_top,
+                "pressing Left arrow in dock-edge RadioGroup at {w}x{h} must emit SetTableDrawer(Top)"
+            );
+        }
+
+        // Compact 640x420 Remote Viewer dark showcase keeps primary controls visible & in bounds
+        let mut vh = ViewerHarness {
+            snap: state::AppSnapshot::default(),
+            viewer: RemoteViewerState::default(),
+        };
+        let mut vctx = cpui::Context::new(theme);
+        let mut vsurf = cpui::Offscreen::new(640.0, 420.0, 1.0).unwrap();
+        vctx.frame(&mut vsurf, &mut vh);
+        vctx.frame(&mut vsurf, &mut vh);
+        for label in ["刷新画面", "预览本机画面", "发送文本", "收回焦点"] {
+            let rect = vctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("viewer button {label:?} missing at 640x420"));
+            assert!(
+                rect.x0 >= -0.5 && rect.x1 <= 640.5 && rect.y0 >= -0.5 && rect.y1 <= 420.5,
+                "viewer button {label:?} overflowed at 640x420: {rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn main_table_overlays_and_context_menu_block_external_drops() {
+        use cpui::accesskit::Role;
+
+        let (sink, rx) = UiEventSink::new();
+        let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink);
+        app.active_tab = NavTab::Table;
+        app.snap.circles = vec![state::CircleInfo {
+            circle_id: "tea:home".into(),
+            name: "我家".into(),
+            party: Some("me".into()),
+            ..Default::default()
+        }];
+        app.select_table("tea:home");
+        let mut theme = unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surf = cpui::Offscreen::new(1180.0, 780.0, 1.0).unwrap();
+        ctx.frame(&mut surf, &mut app);
+        while cmds.try_recv().is_ok() {}
+
+        // 1. Open floating note composer: dropping text or files over composer must NEVER publish
+        app.show_table_note_composer = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.frame(&mut surf, &mut app);
+        let composer_btn = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some("放便签"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("floating composer 「放便签」 button must exist");
+        let comp_pt = (
+            f64::midpoint(composer_btn.x0, composer_btn.x1) as f32,
+            f64::midpoint(composer_btn.y0, composer_btn.y1) as f32,
+        );
+        ctx.input.pointer = Some(comp_pt);
+        ctx.input.text_hover = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.text_hover = false;
+        ctx.input.dropped_text = Some("draft text dropped into composer".into());
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.dropped_text = None;
+        ctx.input.file_hover = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.file_hover = false;
+        ctx.input.dropped.push(std::path::PathBuf::from("/tmp/over-composer.pdf"));
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.dropped.clear();
+        while let Ok(cmd) = cmds.try_recv() {
+            assert!(
+                !matches!(
+                    cmd,
+                    UiCommand::PublishTableFiles { .. } | UiCommand::PublishTableText { .. }
+                ),
+                "drop over floating composer must not publish directly: {cmd:?}"
+            );
+        }
+        // 1b. Fast drop: hover text on open tabletop then release straight onto composer input
+        //     must stay blocked from direct publish without flashing a false warning.
+        ctx.input.pointer = Some((590.0_f32, 320.0_f32));
+        ctx.input.text_hover = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.pointer = Some(comp_pt);
+        ctx.input.text_hover = false;
+        ctx.input.dropped_text = Some("fast text into composer".into());
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.dropped_text = None;
+        while let Ok(cmd) = cmds.try_recv() {
+            assert!(
+                !matches!(cmd, UiCommand::PublishTableText { .. }),
+                "fast text drop into composer must not publish directly: {cmd:?}"
+            );
+        }
+
+        // 1c. Right-clicking the composer text input opens a tracked edit menu; dropping files
+        //     or text outside the composer bar (e.g., where the popup menu extends) is blocked.
+        let text_input_rect = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::TextInput)
+            .and_then(|(_, n)| n.bounds())
+            .expect("composer text input must exist");
+        let input_pt = (
+            f64::midpoint(text_input_rect.x0, text_input_rect.x1) as f32,
+            f64::midpoint(text_input_rect.y0, text_input_rect.y1) as f32,
+        );
+        ctx.input.pointer = Some(input_pt);
+        ctx.input.secondary = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.secondary = false;
+        ctx.frame(&mut surf, &mut app);
+        assert!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("粘贴")),
+            "composer text input must open its tracked edit menu on right-click"
+        );
+        // Drop outside composer rect (over open tabletop / overflowed menu zone) while edit menu is open
+        ctx.input.pointer = Some((590.0_f32, 260.0_f32));
+        ctx.input.file_hover = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.file_hover = false;
+        ctx.input.dropped.push(std::path::PathBuf::from("/tmp/over-edit-menu.pdf"));
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.dropped.clear();
+        ctx.input.text_hover = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.text_hover = false;
+        ctx.input.dropped_text = Some("leaked over edit menu".into());
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.dropped_text = None;
+        while let Ok(cmd) = cmds.try_recv() {
+            assert!(
+                !matches!(
+                    cmd,
+                    UiCommand::PublishTableFiles { .. } | UiCommand::PublishTableText { .. }
+                ),
+                "drop while composer edit menu is open must never publish: {cmd:?}"
+            );
+        }
+        // Dismiss edit menu via Escape
+        ctx.input.keys.push(cpui::Key::Escape);
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.keys.clear();
+        app.show_table_note_composer = false;
+
+        // 2. Open members popover: dropping files over members popover must NEVER publish
+        app.show_table_members = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.frame(&mut surf, &mut app);
+        let leave_btn = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some("退出"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("members popover 「退出」 button must exist");
+        let pop_pt = (
+            f64::midpoint(leave_btn.x0, leave_btn.x1) as f32,
+            f64::midpoint(leave_btn.y0, leave_btn.y1) as f32,
+        );
+        ctx.input.pointer = Some(pop_pt);
+        ctx.input.file_hover = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.file_hover = false;
+        ctx.input.dropped.push(std::path::PathBuf::from("/tmp/over-members.pdf"));
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.dropped.clear();
+        while let Ok(cmd) = cmds.try_recv() {
+            assert!(
+                !matches!(cmd, UiCommand::PublishTableFiles { .. }),
+                "drop over members popover must not publish: {cmd:?}"
+            );
+        }
+        app.show_table_members = false;
+        ctx.frame(&mut surf, &mut app);
+
+        // 3. Open right-click canvas context menu: dropping files anywhere must be blocked
+        let open_pt = (590.0_f32, 390.0_f32);
+        ctx.input.pointer = Some(open_pt);
+        ctx.input.secondary = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.secondary = false;
+        ctx.frame(&mut surf, &mut app);
+        assert!(
+            app.main_table_board.context_menu_open,
+            "main table canvas context menu must track open state"
+        );
+        ctx.input.file_hover = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.file_hover = false;
+        ctx.input.dropped.push(std::path::PathBuf::from("/tmp/over-context.pdf"));
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.dropped.clear();
+        while let Ok(cmd) = cmds.try_recv() {
+            assert!(
+                !matches!(cmd, UiCommand::PublishTableFiles { .. }),
+                "drop while main table context menu is open must not publish: {cmd:?}"
+            );
+        }
+
+        // 4. Close context menu and drop on open tabletop -> publishes cleanly
+        ctx.input.keys.push(cpui::Key::Escape);
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.keys.clear();
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.pointer = Some(open_pt);
+        ctx.input.file_hover = true;
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.file_hover = false;
+        ctx.input.dropped.push(std::path::PathBuf::from("/tmp/open-table.pdf"));
+        ctx.frame(&mut surf, &mut app);
+        ctx.input.dropped.clear();
+        let mut published = false;
+        while let Ok(cmd) = cmds.try_recv() {
+            if matches!(cmd, UiCommand::PublishTableFiles { ref circle_id, .. } if circle_id == "tea:home")
+            {
+                published = true;
+            }
+        }
+        assert!(published, "drop on uncovered tabletop after closing overlays must publish");
     }
 }

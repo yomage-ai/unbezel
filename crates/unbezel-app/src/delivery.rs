@@ -10,6 +10,7 @@ const CHOOSE: &str = "choose_file_recipient";
 enum Destination {
     Device(FileRecipient),
     Table(String),
+    TableOverlay(String),
     Choose,
     Blocked,
 }
@@ -19,6 +20,7 @@ pub(super) struct Delivery {
     viewport: Option<Rect>,
     zones: Vec<(Rect, FileRecipient)>,
     obstacles: Vec<Rect>,
+    composer_rect: Option<Rect>,
     popup_open: bool,
     preview: Option<Destination>,
     pending: Vec<String>,
@@ -33,11 +35,20 @@ impl Delivery {
         self.zones.push((rect, recipient));
     }
 
-    /// Excludes overlaid interactive chrome (such as stage zoom or quick-dock controls)
-    /// from acting as hidden drop targets for screens partially behind them.
+    /// Excludes overlaid interactive chrome (such as stage zoom, quick-dock controls,
+    /// or floating tabletop panels) from acting as hidden drop targets.
     pub(super) fn block(&mut self, rect: Rect) {
         if rect.w > 0.0 && rect.h > 0.0 {
             self.obstacles.push(rect);
+        }
+    }
+
+    /// Marks the tabletop note composer overlay so external text/file drops over its inputs
+    /// never bypass the composer and publish straight onto the table.
+    pub(super) fn block_composer(&mut self, rect: Rect) {
+        if rect.w > 0.0 && rect.h > 0.0 {
+            self.obstacles.push(rect);
+            self.composer_rect = Some(rect);
         }
     }
 
@@ -114,6 +125,16 @@ impl UnbezelApp {
                 {
                     return Destination::Blocked;
                 }
+                if let Some((x, y)) = ui.pointer() {
+                    let over_obstacle = self.delivery.obstacles.iter().any(|r| r.contains(x, y));
+                    let outside_body = self
+                        .delivery
+                        .viewport
+                        .is_some_and(|vp| !vp.contains(x, y));
+                    if over_obstacle || outside_body {
+                        return Destination::TableOverlay(id.clone());
+                    }
+                }
                 Destination::Table(id.clone())
             }
             NavTab::Desk
@@ -137,26 +158,37 @@ impl UnbezelApp {
         let dropped = !files.is_empty() || text.is_some();
         let hovering = ui.files_hovering() || ui.text_hovering();
         let previous = self.delivery.preview.take();
+        let over_composer = ui
+            .pointer()
+            .is_some_and(|(x, y)| self.delivery.composer_rect.is_some_and(|r| r.contains(x, y)));
         if !hovering && !dropped {
             self.delivery.zones.clear();
             self.delivery.obstacles.clear();
+            self.delivery.composer_rect = None;
             self.delivery.popup_open = false;
             return None;
         }
         let mut target = self.destination(ui);
         self.delivery.zones.clear();
         self.delivery.obstacles.clear();
+        self.delivery.composer_rect = None;
         self.delivery.popup_open = false;
         // A disconnect can move the next device under a stationary pointer.
         // Require a fresh choice if the previewed recipient disappeared.
         if let Some(old) = previous.as_ref() {
             let lost = match old {
                 Destination::Device(p) => self.snap.file_recipient(&p.id).as_ref() != Some(p),
-                Destination::Table(cid) => cid != &self.table_circle_choice,
+                Destination::Table(cid) | Destination::TableOverlay(cid) => {
+                    cid != &self.table_circle_choice
+                }
                 Destination::Blocked => true,
                 Destination::Choose => false,
             };
-            if lost || (dropped && &target != old) {
+            let text_dropped_into_composer = dropped
+                && files.is_empty()
+                && over_composer
+                && matches!(target, Destination::TableOverlay(_));
+            if lost || (dropped && &target != old && !text_dropped_into_composer) {
                 target = Destination::Blocked;
             }
         }
@@ -164,6 +196,13 @@ impl UnbezelApp {
             let message = match &target {
                 Destination::Device(p) => format!("发送给「{}」", p.id),
                 Destination::Table(_) => format!("放到「{}」，成员可取", self.active_circle_name()),
+                Destination::TableOverlay(_) => {
+                    if over_composer && ui.text_hovering() && !ui.files_hovering() {
+                        "可在便签栏内编辑后再点「放便签」".into()
+                    } else {
+                        "请移到茶几空白处松手即可分享".into()
+                    }
+                }
                 Destination::Choose => "拖到设备上发送，或松开后选择设备".into(),
                 Destination::Blocked => "此处无法投放，请重新选择目标".into(),
             };
@@ -192,6 +231,15 @@ impl UnbezelApp {
                         note,
                         drop_pos,
                     });
+                }
+            }
+            Destination::TableOverlay(_) => {
+                // Dropping text onto the open note composer should stay inside the composer
+                // without publishing directly or flashing a warning toast.
+                if !(over_composer && paths.is_empty()) {
+                    ui.toast("未发送")
+                        .description("请拖到茶几空白处再松手。")
+                        .warning();
                 }
             }
             Destination::Device(recipient) => self.send(UiCommand::SendFiles { recipient, paths }),

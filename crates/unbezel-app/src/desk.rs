@@ -1,5 +1,5 @@
 //! Device page and inbound pairing. Control focus, layout selection and file delivery are independent.
-use cpui::{Color, CursorIcon, IconName, Theme, Ui};
+use cpui::{Color, ColorStop, CursorIcon, GradientShape, IconName, Painter, Rect, Sizing, Theme, Ui};
 use unbezel_proto::DeviceInfo;
 #[cfg(test)]
 use unbezel_runtime::HubPeerSnapshot;
@@ -57,18 +57,40 @@ impl DeskRow<'_> {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text(id).font_semibold().truncate().tooltip(id);
                 if self.focused {
-                    ui.row().gap(5).items_center().children(|ui| {
-                        ui.icon(IconName::Keyboard)
-                            .size(16)
-                            .text_color(focus_ink(&theme));
-                        ui.text("键鼠在此")
-                            .w(50)
-                            .text_sm()
-                            .text_color(focus_ink(&theme));
-                    });
+                    ui.row()
+                        .px(8)
+                        .py(2)
+                        .gap(5)
+                        .rounded(10)
+                        .bg(if theme.is_dark() {
+                            Color::hex(0x097449).alpha(0.24)
+                        } else {
+                            Color::hex(0xECFDF3)
+                        })
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Keyboard)
+                                .size(13)
+                                .text_color(focus_ink(&theme));
+                            ui.text("键鼠在此")
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(focus_ink(&theme));
+                        });
                 }
                 if self.receiving {
-                    ui.text("接收文件").w(50).text_sm().text_color(ink);
+                    ui.row()
+                        .px(8)
+                        .py(2)
+                        .rounded(10)
+                        .bg(brand_wash(&theme))
+                        .items_center()
+                        .children(|ui| {
+                            ui.text("接收文件")
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(ink);
+                        });
                 }
             });
             let detail = format!(
@@ -157,10 +179,11 @@ impl UnbezelApp {
                 .w_fill()
                 .px(18)
                 .py(14)
-                .gap(10)
+                .gap(12)
                 .rounded(16)
                 .bg(theme.surface)
                 .border(1, theme.border)
+                .shadow(14, 3, crate::a_card_shadow())
                 .children(|ui| {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text("附近设备").text_size(16).font_semibold();
@@ -203,31 +226,48 @@ impl UnbezelApp {
 
     fn render_discovery_guide(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        ui.column()
+        let fp = self.snap.fingerprint.clone();
+        ui.stack()
             .w_fill()
-            .py(38)
-            .gap(12)
+            .h(232)
             .rounded(14)
-            .bg(theme.background)
-            .items_center()
+            .border(1, theme.border)
             .children(|ui| {
-                ui.row().gap(12).items_center().children(|ui| {
-                    for (icon, size) in [
-                        (IconName::Laptop, 42),
-                        (IconName::ArrowLeftRight, 18),
-                        (IconName::Monitor, 42),
-                    ] {
-                        ui.icon(icon).size(size).text_color(brand_ink(&theme));
-                    }
-                });
-                ui.text("在另一台设备上打开 Unbezel")
-                    .text_size(16)
-                    .font_semibold();
-                ui.text("确保两台设备连到同一网络，发现后即可连接。")
-                    .muted();
-                if ui.button("找不到设备？").ghost().small().clicked() {
-                    self.open_add_device_dialog = true;
-                }
+                ui.canvas(Sizing::FILL, 232.0).rounded(14).paint(paint_empty_desk_stage);
+                ui.column()
+                    .w_fill()
+                    .h(232)
+                    .px(20)
+                    .pt(118)
+                    .gap(6)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text("在另一台设备上打开 Unbezel")
+                            .text_size(16)
+                            .font_semibold();
+                        ui.text("确保两台设备连到同一网络，发现后选择「加入我的设备」并核对配对码。")
+                            .text_sm()
+                            .muted();
+                        ui.row().pt(4).gap(8).items_center().children(|ui| {
+                            if !fp.is_empty() {
+                                ui.row()
+                                    .px(10)
+                                    .py(4)
+                                    .gap(6)
+                                    .rounded(14)
+                                    .bg(theme.surface)
+                                    .border(1, theme.border)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.text("配对码").text_sm().muted();
+                                        ui.text(&fp).text_sm().mono().font_semibold();
+                                    });
+                            }
+                            if ui.button("找不到设备？").ghost().small().clicked() {
+                                self.open_add_device_dialog = true;
+                            }
+                        });
+                    });
             });
     }
 
@@ -288,6 +328,7 @@ impl UnbezelApp {
             .rounded(16)
             .bg(theme.surface)
             .border(1, theme.border)
+            .shadow(14, 3, crate::a_card_shadow())
             .children(|ui| {
                 ui.row().w_fill().gap(8).items_center().py(3).children(|ui| {
                     if self.snap.personal_joined {
@@ -338,23 +379,42 @@ impl UnbezelApp {
     }
 
     fn offline_member(&self, ui: &mut Ui<'_>, member: &unbezel_runtime::personal::PersonalDevice) {
+        let theme = ui.theme();
         let fp = &member.fingerprint;
         ui.key(fp, |ui| {
             ui.row()
                 .w_fill()
                 .px(12)
-                .py(8)
-                .gap(10)
+                .py(9)
+                .gap(12)
+                .rounded(10)
                 .items_center()
                 .children(|ui| {
-                    ui.icon(device_icon(member.platform)).size(18);
-                    ui.text(&member.name)
-                        .w_fill()
-                        .truncate()
-                        .tooltip(&member.name);
-                    ui.text(if member.paused { "已暂停" } else { "离线" })
-                        .muted()
-                        .text_sm();
+                    ui.row()
+                        .p(9)
+                        .rounded(10)
+                        .bg(theme.background)
+                        .children(|ui| {
+                            ui.icon(device_icon(member.platform))
+                                .size(22)
+                                .text_color(theme.muted_foreground);
+                        });
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.text(&member.name)
+                                .font_semibold()
+                                .truncate()
+                                .tooltip(&member.name);
+                            if member.paused {
+                                ui.badge("已暂停").warning();
+                            } else {
+                                ui.badge("离线");
+                            }
+                        });
+                        ui.text(platform_enum_label(Some(member.platform)))
+                            .text_sm()
+                            .muted();
+                    });
                     if ui
                         .button(if member.paused {
                             "恢复连接"
@@ -464,6 +524,101 @@ impl UnbezelApp {
             response.clicked()
         })
     }
+}
+
+fn paint_empty_desk_stage(p: &mut Painter<'_>) {
+    let (width, height) = p.size();
+    let theme = *p.theme();
+    let stage = Rect::new(0.0, 0.0, width, height);
+    let border_col = if theme.is_dark() {
+        theme.border_strong
+    } else {
+        Color::hex(0xE6ECF5)
+    };
+    let stage_bg = if theme.is_dark() {
+        theme.background
+    } else {
+        Color::hex(0xF7F9FC)
+    };
+    p.rounded(stage, 14.0, border_col);
+    p.rounded(
+        Rect::new(1.0, 1.0, (width - 2.0).max(1.0), (height - 2.0).max(1.0)),
+        13.0,
+        stage_bg,
+    );
+    // Soft cobalt studio glow strictly inside the rounded stage bounds
+    let glow_d = (height * 0.92).min(width * 0.65);
+    p.fill_gradient(
+        Rect::new((width - glow_d) * 0.5, 4.0, glow_d, glow_d),
+        glow_d * 0.5,
+        GradientShape::Radial,
+        &[
+            ColorStop::new(theme.accent.alpha(0.11), 0.0),
+            ColorStop::new(theme.accent.alpha(0.03), 0.54),
+            ColorStop::new(theme.accent.alpha(0.0), 1.0),
+        ],
+    );
+    // Light 22px studio dot grid
+    let dot = Color::hex(0x94A3B8).alpha(0.24);
+    let mut gy = 18.0;
+    while gy < height - 10.0 {
+        let mut gx = 18.0;
+        while gx < width - 10.0 {
+            p.rounded(Rect::new(gx, gy, 1.5, 1.5), 0.75, dot);
+            gx += 22.0;
+        }
+        gy += 22.0;
+    }
+
+    // Two sleek miniature dark-bezel screens joined by a glowing cobalt seam bridge
+    let cx = width * 0.5;
+    let cy = 62.0;
+    let left_r = Rect::new(cx - 102.0, cy - 28.0, 84.0, 54.0);
+    let right_r = Rect::new(cx + 18.0, cy - 32.0, 88.0, 62.0);
+    for (r, is_left) in [(left_r, true), (right_r, false)] {
+        p.rounded(
+            Rect::new(r.x, r.y + 4.0, r.w, r.h),
+            8.0,
+            Color::hex(0x0F172A).alpha(0.10),
+        );
+        p.rounded(r, 8.0, Color::hex(0x1E2538));
+        let glass = Rect::new(r.x + 3.0, r.y + 3.0, r.w - 6.0, r.h - 6.0);
+        p.fill_gradient(
+            glass,
+            5.5,
+            GradientShape::Linear(135.),
+            &[
+                ColorStop::new(
+                    if is_left { Color::hex(0x284EF5) } else { Color::hex(0x4F72FF) },
+                    0.0,
+                ),
+                ColorStop::new(Color::hex(0x1631B8), 1.0),
+            ],
+        );
+        // Subtle wave sheen
+        p.rounded(
+            Rect::new(glass.x + 8.0, glass.y + 10.0, glass.w - 16.0, 6.0),
+            3.0,
+            Color::hex(0xFFFFFF).alpha(0.20),
+        );
+    }
+    // Glowing cobalt seam connector dot between the two miniature screens
+    p.line(
+        (left_r.x + left_r.w + 4.0, cy),
+        (right_r.x - 4.0, cy),
+        2.0,
+        theme.accent.alpha(0.72),
+    );
+    p.rounded(
+        Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0),
+        10.0,
+        theme.accent,
+    );
+    p.icon(
+        IconName::ArrowLeftRight,
+        Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0),
+        Color::hex(0xFFFFFF),
+    );
 }
 
 #[derive(Debug)]

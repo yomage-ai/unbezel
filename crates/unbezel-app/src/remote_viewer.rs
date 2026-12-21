@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use cpui::{Bitmap, CursorIcon, IconName, Options, Sizing, Style, Ui, Window};
+use cpui::{Bitmap, Color, CursorIcon, IconName, Options, Sizing, Style, Theme, Ui, Window};
 
 use crate::backend::{ScreenshotFrame, UiCommand, UiTarget};
 use crate::state::{AppSnapshot, format_bytes};
@@ -300,6 +300,10 @@ pub(crate) fn render_viewer_window(
     ui.set_title(&title);
 
     let theme = ui.theme();
+    let pill_theme = Theme {
+        radius: 14.0,
+        ..theme
+    };
     let compact = ui.window_size().0 < 800.0;
     let mut targets = build_target_options(snap);
     if viewer.target.is_none() {
@@ -316,149 +320,152 @@ pub(crate) fn render_viewer_window(
     ui.column()
         .w_fill()
         .h_fill()
-        .bg(theme.background)
+        .bg(Color::hex(0x131722))
         .children(|ui| {
-            // Top control toolbar
+            // Clean A-scheme capsule toolbar floating over dark neutral screen showcase
             ui.row()
                 .w_fill()
                 .px(14)
                 .py(10)
-                .gap(10)
+                .gap(8)
                 .bg(theme.surface)
                 .items_center()
                 .children(|ui| {
-                    if !compact {
-                        ui.text("目标").text_sm().muted();
-                    }
-                    if ui
-                        .select(&mut viewer.target, &targets)
-                        .small()
-                        .w(if compact { 165 } else { 184 })
-                        .changed()
-                    {
-                        viewer.type_input.clear();
-                        viewer.clear_frame_state();
-                        if let Some(cmd) = viewer.request_capture(None) {
+                    ui.with_theme(pill_theme, |ui| {
+                        if !compact {
+                            ui.text("目标").text_sm().muted();
+                        }
+                        if ui
+                            .select(&mut viewer.target, &targets)
+                            .small()
+                            .w(if compact { 160 } else { 184 })
+                            .changed()
+                        {
+                            viewer.type_input.clear();
+                            viewer.clear_frame_state();
+                            if let Some(cmd) = viewer.request_capture(None) {
+                                commands.push(cmd);
+                            }
+                        }
+
+                        ui.segmented(&mut viewer.click_mode).small().children(|s| {
+                            s.item(ClickMode::Left, "左键");
+                            s.item(ClickMode::Double, "双击");
+                            s.item(ClickMode::Right, "右键");
+                        });
+
+                        if ui
+                            .select(&mut viewer.refresh_rate, &rate_options)
+                            .small()
+                            .w(if compact { 100 } else { 118 })
+                            .changed()
+                            && viewer.refresh_rate != LiveRefreshRate::Manual
+                            && let Some(cmd) = viewer.request_capture(None)
+                        {
                             commands.push(cmd);
                         }
-                    }
 
-                    ui.segmented(&mut viewer.click_mode).small().children(|s| {
-                        s.item(ClickMode::Left, "左键");
-                        s.item(ClickMode::Double, "双击");
-                        s.item(ClickMode::Right, "右键");
-                    });
-
-                    if ui
-                        .select(&mut viewer.refresh_rate, &rate_options)
-                        .small()
-                        .w(if compact { 104 } else { 118 })
-                        .changed()
-                        && viewer.refresh_rate != LiveRefreshRate::Manual
-                        && let Some(cmd) = viewer.request_capture(None)
-                    {
-                        commands.push(cmd);
-                    }
-
-                    if ui
-                        .button(if viewer.in_flight {
-                            "获取中…"
-                        } else {
-                            "刷新画面"
-                        })
-                        .primary()
-                        .small()
-                        .disabled(viewer.in_flight || viewer.target.is_none())
-                        .clicked()
-                        && let Some(cmd) = viewer.request_capture(None)
-                    {
-                        commands.push(cmd);
-                    }
-
-                    ui.spacer();
-
-                    if ui.window_size().0 >= 1020.0
-                        && let Some((hx, hy)) = viewer.hover_coords
-                    {
-                        ui.badge(format!("({hx:.0}, {hy:.0})")).primary();
-                    }
-
-                    if ui.window_size().0 >= 920.0
-                        && let Some(ref frame) = viewer.last_frame
-                    {
-                        let meta = if viewer.measured_fps >= 0.8
-                            && viewer.refresh_rate != LiveRefreshRate::Manual
+                        if ui
+                            .button(if viewer.in_flight {
+                                "获取中…"
+                            } else {
+                                "刷新画面"
+                            })
+                            .primary()
+                            .small()
+                            .disabled(viewer.in_flight || viewer.target.is_none())
+                            .clicked()
+                            && let Some(cmd) = viewer.request_capture(None)
                         {
-                            format!(
-                                "{}×{} · {:.1} fps · {}",
-                                frame.width,
-                                frame.height,
-                                viewer.measured_fps,
-                                format_bytes(frame.bytes_len as u64)
-                            )
+                            commands.push(cmd);
+                        }
+
+                        ui.spacer();
+
+                        if ui.window_size().0 >= 1020.0
+                            && let Some((hx, hy)) = viewer.hover_coords
+                        {
+                            ui.badge(format!("({hx:.0}, {hy:.0})")).primary();
+                        }
+
+                        if ui.window_size().0 >= 920.0
+                            && let Some(ref frame) = viewer.last_frame
+                        {
+                            let meta = if viewer.measured_fps >= 0.8
+                                && viewer.refresh_rate != LiveRefreshRate::Manual
+                            {
+                                format!(
+                                    "{}×{} · {:.1} fps · {}",
+                                    frame.width,
+                                    frame.height,
+                                    viewer.measured_fps,
+                                    format_bytes(frame.bytes_len as u64)
+                                )
+                            } else {
+                                format!(
+                                    "{}×{} · {}",
+                                    frame.width,
+                                    frame.height,
+                                    format_bytes(frame.bytes_len as u64)
+                                )
+                            };
+                            ui.text(meta).text_sm().mono().muted().truncate();
+                        }
+
+                        let pin_label = if viewer.always_on_top {
+                            "取消置顶"
                         } else {
-                            format!(
-                                "{}×{} · {}",
-                                frame.width,
-                                frame.height,
-                                format_bytes(frame.bytes_len as u64)
-                            )
+                            "置顶"
                         };
-                        ui.text(meta).text_sm().mono().muted().truncate();
-                    }
+                        let pin = ui
+                            .button(pin_label)
+                            .icon(IconName::Pin)
+                            .icon_only()
+                            .small()
+                            .tooltip(pin_label);
+                        let pin = if viewer.always_on_top {
+                            pin.primary()
+                        } else {
+                            pin.ghost()
+                        };
+                        if pin.clicked() {
+                            viewer.always_on_top = !viewer.always_on_top;
+                            ui.set_always_on_top(viewer.always_on_top);
+                        }
 
-                    let pin_label = if viewer.always_on_top {
-                        "取消置顶"
-                    } else {
-                        "置顶"
-                    };
-                    let pin = ui
-                        .button(pin_label)
-                        .icon(IconName::Pin)
-                        .icon_only()
-                        .small()
-                        .tooltip(pin_label);
-                    let pin = if viewer.always_on_top {
-                        pin.primary()
-                    } else {
-                        pin.ghost()
-                    };
-                    if pin.clicked() {
-                        viewer.always_on_top = !viewer.always_on_top;
-                        ui.set_always_on_top(viewer.always_on_top);
-                    }
-
-                    let (icon, label) = if viewer.fullscreen {
-                        (IconName::Shrink, "退出全屏")
-                    } else {
-                        (IconName::Expand, "全屏")
-                    };
-                    if ui
-                        .button(label)
-                        .icon(icon)
-                        .icon_only()
-                        .ghost()
-                        .small()
-                        .tooltip(label)
-                        .clicked()
-                    {
-                        viewer.fullscreen = !viewer.fullscreen;
-                        ui.set_fullscreen(viewer.fullscreen);
-                    }
+                        let (icon, label) = if viewer.fullscreen {
+                            (IconName::Shrink, "退出全屏")
+                        } else {
+                            (IconName::Expand, "全屏")
+                        };
+                        if ui
+                            .button(label)
+                            .icon(icon)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip(label)
+                            .clicked()
+                        {
+                            viewer.fullscreen = !viewer.fullscreen;
+                            ui.set_fullscreen(viewer.fullscreen);
+                        }
+                    });
                 });
 
             ui.separator();
 
-            // Interactive screen viewport
+            // Interactive dark neutral showcase viewport so light remote displays stand out sharply
             let (win_w, win_h) = ui.window_size();
-            let viewport_w = (win_w - 24.0).max(240.0);
-            let viewport_h = (win_h - 128.0).max(180.0);
+            let err_h = if viewer.last_error.is_some() { 44.0 } else { 0.0 };
+            let viewport_w = (win_w - 28.0).max(240.0);
+            let viewport_h = (win_h - 132.0 - err_h).max(140.0);
 
             ui.container(
                 Style::column()
                     .w_fill()
                     .h(Sizing::FILL)
-                    .p(12)
+                    .p(14)
                     .items_center()
                     .justify_center(),
             )
@@ -470,7 +477,7 @@ pub(crate) fn render_viewer_window(
 
             ui.separator();
 
-            // Bottom quick text input & focus control bar
+            // Bottom quick text input & focus control capsule bar
             ui.row()
                 .w_fill()
                 .px(14)
@@ -479,32 +486,77 @@ pub(crate) fn render_viewer_window(
                 .bg(theme.surface)
                 .items_center()
                 .children(|ui| {
-                    let input_resp = ui
-                        .text_input(&mut viewer.type_input)
-                        .placeholder("输入文字，按 Enter 发送")
-                        .w(Sizing::FILL)
-                        .small()
-                        .response();
-                    let send_clicked = ui
-                        .button("发送文本")
-                        .primary()
-                        .small()
-                        .disabled(viewer.target.is_none())
-                        .clicked();
-                    if (input_resp.submitted() || send_clicked)
-                        && !viewer.type_input.is_empty()
-                        && let Some(target) = viewer.target.clone()
-                    {
-                        let text = std::mem::take(&mut viewer.type_input);
-                        commands.push(UiCommand::RemoteType { target, text });
-                        viewer.schedule_post_action_refresh();
-                    }
-                    ui.checkbox(&mut viewer.auto_refresh_after_action, "操作后刷新");
-                    if ui.button("收回焦点").outline().small().clicked() {
-                        commands.push(UiCommand::EmergencyEscape);
-                    }
+                    ui.with_theme(pill_theme, |ui| {
+                        let input_resp = ui
+                            .text_input(&mut viewer.type_input)
+                            .placeholder("输入文字，按 Enter 发送")
+                            .w(Sizing::FILL)
+                            .small()
+                            .response();
+                        let send_clicked = ui
+                            .button("发送文本")
+                            .primary()
+                            .small()
+                            .disabled(viewer.target.is_none())
+                            .clicked();
+                        if (input_resp.submitted() || send_clicked)
+                            && !viewer.type_input.is_empty()
+                            && let Some(target) = viewer.target.clone()
+                        {
+                            let text = std::mem::take(&mut viewer.type_input);
+                            commands.push(UiCommand::RemoteType { target, text });
+                            viewer.schedule_post_action_refresh();
+                        }
+                        ui.checkbox(&mut viewer.auto_refresh_after_action, "操作后刷新");
+                        if ui.button("收回焦点").outline().small().clicked() {
+                            commands.push(UiCommand::EmergencyEscape);
+                        }
+                    });
                 });
         });
+}
+
+fn render_viewer_empty_stage(
+    ui: &mut Ui<'_>,
+    viewer: &mut RemoteViewerState,
+    commands: &mut Vec<UiCommand>,
+) {
+    let stage_fg = Color::hex(0xF1F5F9);
+    let stage_muted = Color::hex(0x94A3B8);
+    ui.column()
+        .p(28)
+        .gap(10)
+        .rounded(16)
+        .bg(Color::hex(0x1C2232))
+        .border(1, Color::hex(0x2D364D))
+        .items_center()
+        .children(|ui| {
+            ui.icon(IconName::Monitor)
+                .size(34)
+                .text_color(Color::hex(0x6C8CFF));
+            if viewer.target.is_none() {
+                ui.text("选择要查看的设备")
+                    .font_semibold()
+                    .text_color(stage_fg);
+                ui.text("在上方选择设备。尚未连接时，请先到「设备」添加电脑或手机。")
+                    .text_sm()
+                    .text_color(stage_muted);
+                if ui.button("预览本机画面").primary().small().clicked() {
+                    viewer.select_target(UiTarget::Local);
+                    if let Some(cmd) = viewer.request_capture(None) {
+                        commands.push(cmd);
+                    }
+                }
+            } else {
+                ui.text("查看实时画面")
+                    .font_semibold()
+                    .text_color(stage_fg);
+                ui.text("点击「刷新画面」获取单帧，或选择帧率连续刷新。")
+                    .text_sm()
+                    .text_color(stage_muted);
+            }
+        });
+    viewer.hover_coords = None;
 }
 
 fn render_interactive_frame_surface(
@@ -516,41 +568,34 @@ fn render_interactive_frame_surface(
     commands: &mut Vec<UiCommand>,
 ) {
     if let Some(ref err) = viewer.last_error {
-        ui.alert(err).danger();
+        ui.row()
+            .w_fill()
+            .px(12)
+            .py(8)
+            .gap(8)
+            .rounded(10)
+            .bg(Color::hex(0x3B151D))
+            .border(1, Color::hex(0x7F1D1D))
+            .items_center()
+            .children(|ui| {
+                ui.icon(IconName::Warning)
+                    .size(16)
+                    .text_color(Color::hex(0xFCA5A5));
+                ui.text(err)
+                    .text_sm()
+                    .text_color(Color::hex(0xFEE2E2))
+                    .aria_role(cpui::accesskit::Role::Alert)
+                    .aria_label(err)
+                    .w(Sizing::FILL)
+                    .truncate();
+            });
     }
 
-    let theme = ui.theme();
-    let (foreground, muted) = (theme.foreground, theme.muted_foreground);
-    if viewer.target.is_none() {
-        ui.column().p(28).gap(10).items_center().children(|ui| {
-            ui.text("选择要查看的设备")
-                .font_semibold()
-                .text_color(foreground);
-            ui.text("在上方选择设备。尚未连接时，请先到「设备」添加电脑或手机。")
-                .text_sm()
-                .text_color(muted);
-            if ui.button("预览本机画面").outline().small().clicked() {
-                viewer.select_target(UiTarget::Local);
-                if let Some(cmd) = viewer.request_capture(None) {
-                    commands.push(cmd);
-                }
-            }
-        });
-        viewer.hover_coords = None;
+    if viewer.target.is_none() || viewer.last_frame.is_none() {
+        render_viewer_empty_stage(ui, viewer, commands);
         return;
     }
-
     let Some(frame) = viewer.last_frame.clone() else {
-        ui.column().p(28).gap(10).items_center().children(|ui| {
-            ui.icon(IconName::Monitor).size(36).text_color(muted);
-            ui.text("查看实时画面")
-                .font_semibold()
-                .text_color(foreground);
-            ui.text("点击「刷新画面」获取单帧，或选择帧率连续刷新。")
-                .text_sm()
-                .text_color(muted);
-        });
-        viewer.hover_coords = None;
         return;
     };
 
@@ -701,5 +746,54 @@ mod tests {
         });
         assert!(viewer.last_frame.is_none());
         assert!(viewer.last_error.is_none());
+    }
+
+    #[test]
+    fn viewer_compact_error_with_stale_frame_stays_in_bounds() {
+        #[derive(Default)]
+        struct ViewerTest(RemoteViewerState);
+        impl cpui::App for ViewerTest {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                render_viewer_window(ui, &AppSnapshot::default(), &mut self.0, &mut Vec::new());
+            }
+        }
+
+        let mut app = ViewerTest::default();
+        app.0.select_target(UiTarget::Local);
+        let bitmap = Bitmap::from_rgba(160, 100, vec![0x66; 160 * 100 * 4]).unwrap();
+        app.0.last_frame = Some(DecodedRemoteFrame {
+            target: UiTarget::Local,
+            bitmap,
+            width: 160,
+            height: 100,
+            logical_width: 160,
+            logical_height: 100,
+            bytes_len: 1024,
+            received_at: Instant::now(),
+        });
+        app.0.last_error = Some("刷新失败：连接已超时，请重试".to_owned());
+
+        let mut ctx = cpui::Context::new(crate::unbezel_theme());
+        let mut surface = cpui::Offscreen::new(640., 420., 1.).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        let nodes = ctx.accessibility().nodes;
+        for label in [
+            "刷新失败：连接已超时，请重试",
+            "刷新画面",
+            "发送文本",
+            "收回焦点",
+        ] {
+            let rect = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing {label} at 640x420 with stale frame + error"));
+            assert!(
+                rect.x0 >= -0.5 && rect.x1 <= 640.5 && rect.y0 >= -0.5 && rect.y1 <= 420.5,
+                "{label} overflowed 640x420 bounds: {rect:?}"
+            );
+        }
     }
 }
