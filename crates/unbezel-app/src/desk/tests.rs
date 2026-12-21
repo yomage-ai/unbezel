@@ -385,8 +385,23 @@ fn sidebar_update_exposes_manual_check_and_waits_for_confirmation() {
 
     desk.app.snap.local_update.available_version = Some("1.2.0".into());
     refresh(&mut desk);
+    for (w, h, long_name) in [(920., 620., false), (920., 620., true), (1180., 780., true)] {
+        desk.surface = cpui::Offscreen::new(w, h, 1.).unwrap();
+        if let Some(local) = desk.app.snap.local_device.as_mut() {
+            local.id = DeviceId::new(if long_name {
+                "工作室超长主控本机名称".repeat(8)
+            } else {
+                "Mac".into()
+            });
+        }
+        desk.render();
+        let button = desk.center("发现新版本 v1.2.0");
+        assert!(
+            button.0 > w * 0.5 && button.1 > h - 60.,
+            "update button must stay bottom-right at {w}x{h} (long={long_name}): {button:?}"
+        );
+    }
     let button = desk.center("发现新版本 v1.2.0");
-    assert!(button.0 < 210. && button.1 > 550.);
     desk.click(button);
     desk.render();
     let confirm = desk.center("立即更新并重启");
@@ -839,4 +854,473 @@ fn roster_counts_local_and_skips_unrelated_peers_and_resumes_by_identity() {
     assert!(desk.commands.try_recv().is_err());
     desk.click(desk.center("取消"));
     assert!(desk.commands.try_recv().is_err());
+}
+
+#[test]
+fn quick_position_dock_moves_and_aligns_selected_screen() {
+    let mut desk = Desk::new();
+    // Give Studio a larger 27-inch physical display than MacBook so top/center/bottom alignments differ visibly.
+    desk.app.snap.connected_peers[0].device.display =
+        DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0);
+    let local = desk.app.snap.local_device.as_ref().unwrap().display;
+    let studio = desk.app.snap.connected_peers[0].device.display;
+    desk.app.snap.connected_peers[0].origin_x_mm = local.physical_width_mm;
+    desk.app.snap.connected_peers[0].origin_y_mm =
+        local.physical_height_mm - studio.physical_height_mm;
+    desk.render();
+
+    // Select Studio -> quick position dock appears in the stage footer.
+    let (x, y) = desk.center(CANVAS);
+    desk.click((x + 80., y));
+    assert_eq!(desk.app.selected_peer_id.as_deref(), Some("Studio"));
+
+    // Move above Mac (horizontally centered by default).
+    desk.click(desk.center("上"));
+    let top_center_x = (local.physical_width_mm - studio.physical_width_mm) * 0.5;
+    let top_y = -studio.physical_height_mm;
+    desk.assert_position(top_center_x, top_y);
+
+    // Apply that snapshot position so the dock switches alignment buttons to horizontal (左对齐 / 居中 / 右对齐).
+    desk.app.snap.connected_peers[0].origin_x_mm = top_center_x;
+    desk.app.snap.connected_peers[0].origin_y_mm = top_y;
+    desk.render();
+    desk.click(desk.center("左对齐"));
+    desk.assert_position(0., top_y);
+
+    // Move to left side (bottom-aligned by default) and then switch to top-aligned.
+    desk.click(desk.center("左"));
+    let left_x = -studio.physical_width_mm;
+    let bottom_y = local.physical_height_mm - studio.physical_height_mm;
+    desk.assert_position(left_x, bottom_y);
+
+    desk.app.snap.connected_peers[0].origin_x_mm = left_x;
+    desk.app.snap.connected_peers[0].origin_y_mm = bottom_y;
+    desk.render();
+    desk.click(desk.center("顶对齐"));
+    desk.assert_position(left_x, 0.);
+
+    // Close quick position dock via explicit clear button.
+    desk.click(desk.center("取消选中"));
+    assert!(desk.app.selected_peer_id.is_none());
+}
+
+#[test]
+fn seam_midpoint_click_switches_focus_between_touching_screens() {
+    let mut desk = Desk::new();
+    desk.render();
+    let (x, y) = desk.center(CANVAS);
+    // Seam switch must be exposed as a real accessible button and not misfire on drag-release.
+    let seam_btn = desk.center("切换键鼠到 Studio");
+
+    // Press on local screen / empty canvas, move onto the seam button, and release -> must NOT switch focus.
+    desk.pointer((x - 70., y), true);
+    desk.pointer(seam_btn, true);
+    desk.pointer(seam_btn, false);
+    assert!(desk.commands.try_recv().is_err());
+
+    desk.pointer((x - 240., y), true);
+    desk.pointer(seam_btn, true);
+    desk.pointer(seam_btn, false);
+    assert!(desk.commands.try_recv().is_err());
+
+    // Genuine click on the seam switch button transfers focus.
+    desk.click(seam_btn);
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::FocusDevice { device_id }) if device_id == "Studio"
+    ));
+}
+
+#[test]
+fn zoom_controls_adjust_and_reset_stage_scale() {
+    let mut desk = Desk::new();
+    desk.render();
+    desk.center("100%");
+    desk.click(desk.center("放大画布"));
+    desk.render();
+    desk.center("115%");
+    desk.click(desk.center("115%"));
+    desk.render();
+    desk.center("100%");
+    desk.click(desk.center("缩小画布"));
+    desk.render();
+    desk.center("85%");
+}
+
+#[test]
+fn zoomed_stage_clips_file_drop_targets_to_canvas() {
+    let mut desk = Desk::new();
+    let width = desk.app.snap.local_device.as_ref().unwrap().display.physical_width_mm;
+    let base = desk.app.snap.connected_peers[0].clone();
+    // Arrange 4 horizontal screens (Left1, Mac, Studio, Right2) so 145% zoom overflows both canvas edges.
+    let mut left1 = base.clone();
+    left1.device.id = DeviceId::new("Left1");
+    left1.fingerprint = "L111".into();
+    left1.origin_x_mm = -width;
+    let mut right2 = base;
+    right2.device.id = DeviceId::new("Right2");
+    right2.fingerprint = "R222".into();
+    right2.origin_x_mm = width * 2.0;
+    desk.app.snap.connected_peers.push(left1);
+    desk.app.snap.connected_peers.push(right2);
+    for (name, fp) in [("Left1", "L111"), ("Right2", "R222")] {
+        desk.app
+            .snap
+            .personal_devices
+            .push(unbezel_runtime::personal::PersonalDevice {
+                name: name.into(),
+                fingerprint: fp.into(),
+                platform: Platform::Windows,
+                paused: false,
+            });
+    }
+    assert_eq!(desk.app.snap.screen_peers().count(), 3);
+    desk.render();
+
+    // Zoom to 145% (3 clicks of +15%).
+    for _ in 0..3 {
+        desk.click(desk.center("放大画布"));
+        desk.render();
+    }
+    desk.center("145%");
+    let canvas_bounds = desk
+        .ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(CANVAS))
+        .and_then(|(_, n)| n.bounds())
+        .unwrap();
+    let canvas_y = canvas_bounds.y0.midpoint(canvas_bounds.y1) as f32;
+    let left_pad_x = (canvas_bounds.x0 as f32 * 0.5).max(4.0);
+    let right_pad_x = (canvas_bounds.x1 as f32).midpoint(920.0).min(916.0);
+
+    // Dropping on visually blank left/right page padding outside the canvas must ask to choose a recipient.
+    for blank_pt in [(left_pad_x, canvas_y), (right_pad_x, canvas_y)] {
+        desk.ctx.input.pointer = Some(blank_pt);
+        desk.ctx.input.file_hover = true;
+        desk.render();
+        desk.ctx.input.file_hover = false;
+        desk.ctx.input.dropped.push("overflow.txt".into());
+        desk.render();
+        assert!(
+            desk.commands.try_recv().is_err(),
+            "off-canvas blank padding {blank_pt:?} must not silently send files"
+        );
+        desk.center("选择接收设备");
+        desk.click(desk.center("取消"));
+        desk.render();
+    }
+}
+
+#[test]
+fn stage_zoom_overlay_blocks_file_drops_to_screen_behind_it() {
+    // Dropping over overlaid zoom controls when a remote screen is physically behind them
+    // must require recipient selection, while an adjacent uncovered pixel of that same screen DOES send.
+    let mut upper_desk = Desk::new();
+    let local_spec = upper_desk.app.snap.local_device.as_ref().unwrap().display;
+    let base_peer = upper_desk.app.snap.connected_peers[0].clone();
+    let mut left_wide = base_peer.clone();
+    left_wide.device.id = DeviceId::new("LeftWide");
+    left_wide.fingerprint = "LW11".into();
+    left_wide.device.display.physical_width_mm = 600.0;
+    left_wide.device.display.physical_height_mm = local_spec.physical_height_mm;
+    left_wide.origin_x_mm = -600.0;
+    left_wide.origin_y_mm = 0.0;
+    let mut top_right = base_peer;
+    top_right.device.id = DeviceId::new("TopRight");
+    top_right.fingerprint = "TR77".into();
+    // Wide & tall display at upper-right so at 145% zoom its visible rect sits directly behind the zoom pill.
+    top_right.device.display.physical_width_mm = 900.0;
+    top_right.device.display.physical_height_mm = 380.0;
+    top_right.origin_x_mm = local_spec.physical_width_mm;
+    top_right.origin_y_mm = local_spec.physical_height_mm - 380.0;
+    upper_desk.app.snap.connected_peers = vec![left_wide, top_right];
+    upper_desk.app.snap.personal_devices = vec![
+        unbezel_runtime::personal::PersonalDevice {
+            name: "LeftWide".into(),
+            fingerprint: "LW11".into(),
+            platform: Platform::Windows,
+            paused: false,
+        },
+        unbezel_runtime::personal::PersonalDevice {
+            name: "TopRight".into(),
+            fingerprint: "TR77".into(),
+            platform: Platform::Windows,
+            paused: false,
+        },
+    ];
+    upper_desk.render();
+    for _ in 0..3 {
+        upper_desk.click(upper_desk.center("放大画布"));
+        upper_desk.render();
+    }
+    let zoom_pt = upper_desk.center("145%");
+    // Drop on the zoom pill covering TopRight -> must NOT silently send; opens recipient dialog.
+    upper_desk.ctx.input.pointer = Some(zoom_pt);
+    upper_desk.ctx.input.file_hover = true;
+    upper_desk.render();
+    upper_desk.ctx.input.file_hover = false;
+    upper_desk.ctx.input.dropped.push("overlay.txt".into());
+    upper_desk.render();
+    assert!(upper_desk.commands.try_recv().is_err());
+    upper_desk.center("选择接收设备");
+    upper_desk.click(upper_desk.center("取消"));
+    upper_desk.render();
+
+    // Positive control: adjacent uncovered pixel right below the zoom pill IS part of TopRight and DOES send.
+    let uncovered_pt = (zoom_pt.0, zoom_pt.1 + 42.0);
+    upper_desk.ctx.input.pointer = Some(uncovered_pt);
+    upper_desk.ctx.input.file_hover = true;
+    upper_desk.render();
+    upper_desk.ctx.input.file_hover = false;
+    upper_desk.ctx.input.dropped.push("uncovered.txt".into());
+    upper_desk.render();
+    assert!(
+        matches!(upper_desk.commands.try_recv(), Ok(UiCommand::SendFiles { recipient, .. }) if recipient.id == "TopRight"),
+        "uncovered area of TopRight directly below zoom pill should receive dropped file"
+    );
+}
+
+#[test]
+fn open_popups_and_removal_dialogs_block_file_drops_to_underlying_devices() {
+    // 1. Visibility dropdown menu opened from bottom footer blocks drops onto devices underneath.
+    let mut desk = Desk::new();
+    desk.render();
+    let row_pt = desk.center("发文件");
+    desk.click(desk.center("暂不接收新连接"));
+    desk.render();
+    desk.center("仅允许已配对设备");
+    desk.ctx.input.pointer = Some(row_pt);
+    desk.ctx.input.file_hover = true;
+    desk.render();
+    desk.ctx.input.file_hover = false;
+    desk.ctx.input.dropped.push("secret.txt".into());
+    desk.render();
+    assert!(
+        desk.commands.try_recv().is_err(),
+        "open visibility menu must block file drops to devices behind it"
+    );
+
+    // 2. Device "更多操作" dropdown menu blocks drops.
+    let mut desk = Desk::new();
+    desk.render();
+    let row_pt = desk.center("发文件");
+    desk.click(desk.center("更多操作"));
+    desk.render();
+    desk.center("暂停连接");
+    desk.ctx.input.pointer = Some(row_pt);
+    desk.ctx.input.file_hover = true;
+    desk.render();
+    desk.ctx.input.file_hover = false;
+    desk.ctx.input.dropped.push("secret.txt".into());
+    desk.render();
+    assert!(
+        desk.commands.try_recv().is_err(),
+        "open device menu must block file drops"
+    );
+
+    // 3. "移除设备" and "退出个人空间" confirmation dialogs block drops.
+    for trigger in ["移除设备", "退出个人空间"] {
+        let mut desk = Desk::new();
+        desk.render();
+        let row_pt = desk.center("发文件");
+        desk.click(desk.center(trigger));
+        desk.render();
+        desk.ctx.input.pointer = Some(row_pt);
+        desk.ctx.input.file_hover = true;
+        desk.render();
+        desk.ctx.input.file_hover = false;
+        desk.ctx.input.dropped.push("secret.txt".into());
+        desk.render();
+        assert!(
+            desk.commands.try_recv().is_err(),
+            "{trigger} confirmation dialog must block file drops"
+        );
+    }
+}
+
+#[test]
+fn quick_dock_refuses_move_that_would_disconnect_chained_screen() {
+    let mut desk = Desk::new();
+    let width = desk.app.snap.local_device.as_ref().unwrap().display.physical_width_mm;
+    let mut outer = desk.app.snap.connected_peers[0].clone();
+    outer.device.id = DeviceId::new("Outer");
+    outer.fingerprint = "O333".into();
+    outer.origin_x_mm = width * 2.0;
+    desk.app.snap.connected_peers.push(outer);
+    desk.app
+        .snap
+        .personal_devices
+        .push(unbezel_runtime::personal::PersonalDevice {
+            name: "Outer".into(),
+            fingerprint: "O333".into(),
+            platform: Platform::Windows,
+            paused: false,
+        });
+    desk.app.selected_peer_id = Some("Studio".into());
+    desk.render();
+
+    // Moving middle screen Studio to Left would orphan Outer -> must not emit position update.
+    desk.click(desk.center("左"));
+    assert!(
+        desk.commands.try_recv().is_err(),
+        "quick dock must not silently disconnect chained outer screen"
+    );
+}
+
+#[test]
+fn selected_detached_screen_takes_priority_over_unselected_conflict() {
+    let mut desk = Desk::new();
+    desk.app.snap.connected_peers[0].layout_conflict = true;
+    desk.app.snap.connected_peers[0].origin_x_mm -= 40.0;
+    let mut detached = desk.app.snap.connected_peers[0].clone();
+    detached.device.id = DeviceId::new("Detached");
+    detached.fingerprint = "D888".into();
+    detached.layout_conflict = false;
+    detached.origin_x_mm = 1600.0;
+    desk.app.snap.connected_peers.push(detached);
+    desk.app
+        .snap
+        .personal_devices
+        .push(unbezel_runtime::personal::PersonalDevice {
+            name: "Detached".into(),
+            fingerprint: "D888".into(),
+            platform: Platform::Windows,
+            paused: false,
+        });
+    desk.app.selected_peer_id = Some("Detached".into());
+    desk.render();
+    desk.center("Detached 未贴合，鼠标暂时无法滑入");
+}
+
+#[test]
+fn quick_position_dock_discards_stale_click_across_reconnect() {
+    let mut desk = Desk::new();
+    desk.render();
+    let (x, y) = desk.center(CANVAS);
+    desk.click((x + 70., y));
+    assert_eq!(desk.app.selected_peer_id.as_deref(), Some("Studio"));
+    let top_btn = desk.center("上");
+
+    // Hold direction button, reconnect Studio under the same ID with a new generation, then release.
+    desk.pointer(top_btn, true);
+    let mut next = desk.app.snap.clone();
+    next.connected_peers[0].generation += 1;
+    desk.app.apply_snapshot(next);
+    desk.pointer(top_btn, false);
+    assert!(
+        desk.commands.try_recv().is_err(),
+        "reconnection during button press must cancel stale quick-position click"
+    );
+}
+
+#[test]
+fn unrelated_detached_screen_preserves_selected_screen_quick_dock() {
+    let mut desk = Desk::new();
+    let mut detached = desk.app.snap.connected_peers[0].clone();
+    detached.device.id = DeviceId::new("Detached");
+    detached.fingerprint = "D999".into();
+    detached.origin_x_mm = 1600.0;
+    desk.app.snap.connected_peers.push(detached);
+    desk.app
+        .snap
+        .personal_devices
+        .push(unbezel_runtime::personal::PersonalDevice {
+            name: "Detached".into(),
+            fingerprint: "D999".into(),
+            platform: Platform::Windows,
+            paused: false,
+        });
+    assert_eq!(desk.app.snap.screen_peers().count(), 2);
+    desk.render();
+
+    // Select the reachable Studio peer directly -> quick dock stays available while Detached recovery also surfaces.
+    desk.app.selected_peer_id = Some("Studio".into());
+    desk.render();
+    desk.center("Detached 未贴合，鼠标暂时无法滑入");
+    desk.center("左");
+    desk.center("右");
+    desk.center("上");
+    desk.center("下");
+    desk.click(desk.center("上"));
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::UpdateDevicePosition { device_id, .. }) if device_id == "Studio"
+    ));
+}
+
+#[test]
+fn emergency_reclaim_stays_visible_during_external_file_drag() {
+    let mut desk = Desk::new();
+    desk.app.snap.active_focus = "Studio".into();
+    desk.render();
+    let (x, y) = desk.center(CANVAS);
+    desk.ctx.input.pointer = Some((x + 70., y));
+    desk.ctx.input.file_hover = true;
+    desk.render();
+    let reclaim = desk.center("收回键鼠   Esc × 2");
+    // Reclaim must remain clickable right while external file hover is active.
+    desk.click(reclaim);
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::EmergencyEscape)
+    ));
+}
+
+#[test]
+fn workspace_capsule_stays_centered_across_header_states() {
+    let mut desk = Desk::new();
+    desk.surface = cpui::Offscreen::new(1180., 780., 1.).unwrap();
+    let capsule_center = |desk: &Desk| {
+        let a = desk
+            .ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("设备"))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap();
+        let b = desk
+            .ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("共享茶几"))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap();
+        (a.x0.midpoint(b.x1)) as f32
+    };
+
+    desk.render();
+    let base_cx = capsule_center(&desk);
+    assert!((base_cx - 590.0).abs() <= 4.0, "base_cx={base_cx}");
+
+    // Remote focus active adds reclaim button on the right -> capsule center must not shift.
+    desk.app.snap.active_focus = "Studio".into();
+    desk.render();
+    let focus_cx = capsule_center(&desk);
+    assert!(
+        (focus_cx - base_cx).abs() <= 1.0,
+        "capsule shifted with remote focus: base={base_cx}, focus={focus_cx}"
+    );
+
+    // Terminal tab adds back button on the left -> capsule center must not shift.
+    desk.app.active_tab = NavTab::Terminal;
+    desk.render();
+    let term_cx = capsule_center(&desk);
+    assert!(
+        (term_cx - base_cx).abs() <= 1.0,
+        "capsule shifted on terminal tab: base={base_cx}, term={term_cx}"
+    );
+
+    // Narrow 920x620 with remote focus active keeps every header control unclipped.
+    desk.app.active_tab = NavTab::Desk;
+    desk.surface = cpui::Offscreen::new(920., 620., 1.).unwrap();
+    desk.render();
+    desk.center("设备");
+    desk.center("共享茶几");
+    desk.center("收回键鼠   Esc × 2");
+    desk.center("传输记录");
+    desk.center("设置");
 }

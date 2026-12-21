@@ -804,103 +804,365 @@ impl UnbezelApp {
 
         let hover_message = self.handle_drops(ui);
         let theme = ui.theme();
+        let workspace_bg = if self.active_tab == NavTab::Table && !theme.is_dark() {
+            Color::hex(0xF3F0E8)
+        } else {
+            theme.background
+        };
 
-        ui.row()
+        ui.column()
             .w_fill()
             .h_fill()
-            .bg(theme.background)
+            .bg(workspace_bg)
             .children(|ui| {
-                self.render_sidebar(ui);
-                ui.vertical_separator();
+                self.render_ac_header(ui, hover_message.as_deref());
+                ui.separator();
+                self.render_global_banners(ui);
 
-                ui.column()
-                    .w(Sizing::FILL)
-                    .h_fill()
-                    .bg(theme.surface)
-                    .children(|ui| {
-                        self.render_topbar(ui, hover_message.as_deref());
-                        self.render_global_banners(ui);
-
-                        ui.key(self.active_tab, |ui| {
-                            let mut reveal_stage = false;
-                            let ((), body) = ui
-                                .scroll()
+                ui.key(self.active_tab, |ui| {
+                    let mut reveal_stage = false;
+                    let ((), body) = ui
+                        .scroll()
+                        .w_fill()
+                        .h(Sizing::FILL)
+                        .children_with_response(|ui| {
+                            ui.column()
                                 .w_fill()
-                                .h(Sizing::FILL)
-                                .children_with_response(|ui| {
-                                    ui.column().w_fill().px(26).pt(14).pb(24).gap(18).children(
-                                        |ui| match self.active_tab {
-                                            NavTab::Desk => reveal_stage = self.render_tab_desk(ui),
-                                            NavTab::Table => self.render_shared_table_card(ui),
-                                            NavTab::Share => self.render_tab_share(ui),
-                                            NavTab::Terminal => self.render_agent_shell_card(ui),
-                                            NavTab::Settings => self.render_tab_settings(ui),
-                                        },
-                                    );
+                                .px(26)
+                                .pt(14)
+                                .pb(18)
+                                .gap(14)
+                                .children(|ui| match self.active_tab {
+                                    NavTab::Desk => reveal_stage = self.render_tab_desk(ui),
+                                    NavTab::Table => self.render_shared_table_card(ui),
+                                    NavTab::Share => {
+                                        self.render_page_subhead(ui, "传输记录");
+                                        self.render_tab_share(ui);
+                                    }
+                                    NavTab::Terminal => {
+                                        self.render_page_subhead(ui, "终端");
+                                        self.render_agent_shell_card(ui);
+                                    }
+                                    NavTab::Settings => {
+                                        self.render_page_subhead(ui, "设置");
+                                        self.render_tab_settings(ui);
+                                    }
                                 });
-                            self.delivery.set_viewport(body.rect());
-                            if reveal_stage {
-                                ui.set_scroll_offset(&body, 0);
-                            }
                         });
-                    });
+                    self.delivery.set_viewport(body.rect());
+                    if reveal_stage {
+                        ui.set_scroll_offset(&body, 0);
+                    }
+                });
+
+                ui.separator();
+                self.render_status_footer(ui);
             });
 
         self.render_dialogs(ui);
     }
 
-    fn render_sidebar(&mut self, ui: &mut Ui<'_>) {
+    fn render_reclaim_button(&mut self, ui: &mut Ui<'_>) {
+        if self.remote_focus_active()
+            && ui
+                .button("收回键鼠   Esc × 2")
+                .icon(IconName::Keyboard)
+                .primary()
+                .small()
+                .tooltip(format!(
+                    "键鼠在「{}」，连按两次 Esc 收回",
+                    self.snap.active_focus
+                ))
+                .clicked()
+        {
+            self.send(UiCommand::EmergencyEscape);
+        }
+    }
+
+    fn render_ac_header_left(&mut self, ui: &mut Ui<'_>) {
+        ui.image(wordmark()).size(112, 36);
+        if matches!(self.active_tab, NavTab::Terminal)
+            && ui
+                .button("返回设备")
+                .icon(IconName::ChevronLeft)
+                .ghost()
+                .small()
+                .clicked()
+        {
+            self.active_tab = NavTab::Desk;
+        }
+    }
+
+    fn render_ac_header_right(&mut self, ui: &mut Ui<'_>) {
+        self.render_reclaim_button(ui);
+
+        let parked_count = self.snap.parked_shelf.len();
+        let share_tip = if parked_count > 0 {
+            format!("传输记录 · {parked_count} 项待接收")
+        } else {
+            "传输记录".to_owned()
+        };
+        if header_tool_button(
+            ui,
+            "传输记录",
+            IconName::Inbox,
+            self.active_tab == NavTab::Share,
+            &share_tip,
+        ) {
+            self.active_tab = NavTab::Share;
+        }
+        if parked_count > 0 {
+            ui.badge(parked_count.to_string()).primary();
+        }
+
+        let needs_perm = self.snap.permissions.needs_accessibility_prompt
+            && !self.snap.permissions.accessibility;
+        let settings_tip = if needs_perm {
+            "设置 · 需要系统权限"
+        } else {
+            "设置"
+        };
+        if header_tool_button(
+            ui,
+            "设置",
+            IconName::Settings,
+            self.active_tab == NavTab::Settings,
+            settings_tip,
+        ) {
+            self.active_tab = NavTab::Settings;
+        }
+        if needs_perm {
+            ui.badge("!").warning();
+        }
+    }
+
+    fn render_ac_header(&mut self, ui: &mut Ui<'_>, drop_hint: Option<&str>) {
         let theme = ui.theme();
-        ui.column()
-            .w(210)
-            .h_fill()
-            .px(14)
-            .py(16)
-            .gap(10)
-            .bg(theme.background)
+        let bar_bg = if self.active_tab == NavTab::Table && !theme.is_dark() {
+            Color::hex(0xFAF8F3)
+        } else {
+            theme.surface
+        };
+        let capsule_bg = if self.active_tab == NavTab::Table && !theme.is_dark() {
+            Color::hex(0xEDEAE1)
+        } else {
+            theme.muted
+        };
+        // Keep the workspace capsule truly centered via symmetric side columns whenever
+        // both sides comfortably fit; fall back to compact spacers at narrow widths with reclaim shown.
+        let symmetric = !(self.remote_focus_active() && ui.window_size().0 < 980.);
+
+        ui.row()
+            .w_fill()
+            .h(58)
+            .px(22)
+            .gap(12)
+            .bg(bar_bg)
+            .items_center()
             .children(|ui| {
-                ui.row().px(8).pb(12).children(|ui| {
-                    ui.image(wordmark()).size(124, 40);
-                });
-                self.render_navigation(ui);
-                ui.spacer();
-                ui.column().w_fill().px(3).gap(8).children(|ui| {
-                    ui.row().w_fill().items_center().gap(7).children(|ui| {
-                        ui.icon(IconName::Laptop)
-                            .size(17)
-                            .text_color(theme.muted_foreground);
-                        ui.text(self.snap.local_id())
-                            .w(Sizing::FILL)
-                            .font_semibold()
-                            .truncate();
-                    });
-                    let vis_opts = [
-                        ("discoverable".to_owned(), "可被附近设备发现".to_owned()),
-                        ("trusted_only".to_owned(), "仅允许已配对设备".to_owned()),
-                        ("hidden".to_owned(), "暂不接收新连接".to_owned()),
-                    ];
-                    if ui
-                        .select(&mut self.visibility_choice, &vis_opts)
-                        .small()
-                        .w_fill()
-                        .changed()
-                    {
-                        self.send(UiCommand::SetVisibility {
-                            mode: self.visibility_choice.clone(),
-                        });
-                    }
-                    ui.row().w_fill().items_center().gap(4).children(|ui| {
-                        let fp = &self.snap.fingerprint;
-                        ui.text(if fp.is_empty() {
-                            "等待生成配对码"
-                        } else {
-                            fp
-                        })
-                        .text_sm()
-                        .mono()
-                        .truncate()
+                if let Some(hint) = drop_hint {
+                    ui.row()
                         .w(Sizing::FILL)
-                        .tooltip(format!("本机配对码 {fp}"));
+                        .gap(10)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Upload)
+                                .size(18)
+                                .text_color(brand_ink(&theme));
+                            ui.text(hint)
+                                .w_fill()
+                                .font_semibold()
+                                .text_color(brand_ink(&theme))
+                                .truncate()
+                                .tooltip(hint);
+                        });
+                    self.render_reclaim_button(ui);
+                    return;
+                }
+
+                if symmetric {
+                    ui.row()
+                        .w(Sizing::FILL)
+                        .gap(12)
+                        .items_center()
+                        .children(|ui| self.render_ac_header_left(ui));
+                    self.render_workspace_capsule(ui, capsule_bg);
+                    ui.row()
+                        .w(Sizing::FILL)
+                        .gap(10)
+                        .items_center()
+                        .justify_end()
+                        .children(|ui| self.render_ac_header_right(ui));
+                } else {
+                    self.render_ac_header_left(ui);
+                    ui.spacer();
+                    self.render_workspace_capsule(ui, capsule_bg);
+                    ui.spacer();
+                    self.render_ac_header_right(ui);
+                }
+            });
+    }
+
+    fn render_workspace_capsule(&mut self, ui: &mut Ui<'_>, capsule_bg: Color) {
+        let connected_count = self
+            .snap
+            .connected_peers
+            .iter()
+            .filter(|p| p.connected)
+            .count();
+        let invites_count = self.snap.pending_circle_invites.len();
+        let desk_active = matches!(self.active_tab, NavTab::Desk | NavTab::Terminal);
+        let table_active = self.active_tab == NavTab::Table;
+
+        ui.row()
+            .p(4)
+            .gap(4)
+            .rounded(18)
+            .bg(capsule_bg)
+            .items_center()
+            .children(|ui| {
+                let desk_tip = if connected_count > 0 {
+                    format!("设备 · {connected_count} 台在线")
+                } else {
+                    "设备".to_owned()
+                };
+                let desk_btn = ui.button("设备").icon(IconName::Monitor).small().tooltip(desk_tip);
+                let desk_clicked = if desk_active {
+                    desk_btn.primary().clicked()
+                } else {
+                    desk_btn.ghost().clicked()
+                };
+                if desk_clicked {
+                    self.active_tab = NavTab::Desk;
+                }
+
+                let table_tip = if invites_count > 0 {
+                    format!("共享茶几 · {invites_count} 条待处理邀请")
+                } else {
+                    "共享茶几".to_owned()
+                };
+                let table_btn = ui
+                    .button("共享茶几")
+                    .icon(IconName::Layers)
+                    .small()
+                    .tooltip(table_tip);
+                let table_clicked = if table_active {
+                    table_btn.primary().clicked()
+                } else {
+                    table_btn.ghost().clicked()
+                };
+                if table_clicked {
+                    self.active_tab = NavTab::Table;
+                }
+                if invites_count > 0 && !table_active {
+                    ui.badge(invites_count.to_string()).primary();
+                }
+            });
+    }
+
+    fn render_page_subhead(&mut self, ui: &mut Ui<'_>, title: &str) {
+        ui.row()
+            .w_fill()
+            .gap(8)
+            .items_center()
+            .children(|ui| {
+                ui.text(title).text_size(21).font_bold();
+                ui.spacer();
+                match self.active_tab {
+                    NavTab::Share => {
+                        if ui
+                            .button("收件箱")
+                            .icon(IconName::Inbox)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            self.send(UiCommand::OpenInbox);
+                        }
+                    }
+                    NavTab::Settings => self.render_settings_actions(ui),
+                    NavTab::Desk | NavTab::Table | NavTab::Terminal => {}
+                }
+            });
+    }
+
+    fn render_status_footer(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let bar_bg = if self.active_tab == NavTab::Table && !theme.is_dark() {
+            Color::hex(0xFAF8F3)
+        } else {
+            theme.surface
+        };
+        let vis_opts = [
+            ("discoverable", "可被附近设备发现"),
+            ("trusted_only", "仅允许已配对设备"),
+            ("hidden", "暂不接收新连接"),
+        ];
+        let current_vis_label = vis_opts
+            .iter()
+            .find(|(mode, _)| *mode == self.visibility_choice)
+            .map_or("可被附近设备发现", |(_, label)| *label);
+
+        ui.row()
+            .w_fill()
+            .h(40)
+            .px(20)
+            .gap(10)
+            .bg(bar_bg)
+            .items_center()
+            .children(|ui| {
+                ui.row()
+                    .w(Sizing::FILL)
+                    .gap(10)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Laptop)
+                            .size(16)
+                            .text_color(theme.muted_foreground);
+                        ui.row().max_w(190).items_center().children(|ui| {
+                            ui.text(self.snap.local_id())
+                                .text_sm()
+                                .font_semibold()
+                                .truncate()
+                                .tooltip(self.snap.local_id());
+                        });
+                        let vis_trigger = ui
+                            .button(current_vis_label)
+                            .outline()
+                            .small()
+                            .icon_end(IconName::ChevronDown)
+                            .tooltip("本机发现与连接可见性")
+                            .response();
+                        let vis_open = ui
+                            .dropdown_menu(&vis_trigger)
+                            .children(|ui| {
+                                for (mode, label) in vis_opts {
+                                    let active = self.visibility_choice == mode;
+                                    if ui.menu_item(label).checked(active).clicked() && !active {
+                                        mode.clone_into(&mut self.visibility_choice);
+                                        self.send(UiCommand::SetVisibility {
+                                            mode: mode.to_owned(),
+                                        });
+                                    }
+                                }
+                            })
+                            .is_some();
+                        if vis_open {
+                            self.delivery.set_popup_open();
+                        }
+                        let fp = &self.snap.fingerprint;
+                        ui.row().max_w(150).items_center().children(|ui| {
+                            ui.text(if fp.is_empty() {
+                                "等待生成配对码"
+                            } else {
+                                fp
+                            })
+                            .text_sm()
+                            .mono()
+                            .muted()
+                            .truncate()
+                            .tooltip(format!("本机配对码 {fp}"));
+                        });
                         if ui
                             .button("复制配对码")
                             .icon(IconName::Copy)
@@ -915,180 +1177,8 @@ impl UnbezelApp {
                             ui.toast("已复制本机配对码").success();
                         }
                     });
-                });
-                ui.separator();
+
                 self.render_sidebar_update_footer(ui);
-            });
-    }
-
-    fn render_navigation(&mut self, ui: &mut Ui<'_>) {
-        let theme = ui.theme();
-        let items = [
-            (
-                NavTab::Desk,
-                "设备",
-                IconName::Monitor,
-                self.snap
-                    .connected_peers
-                    .iter()
-                    .filter(|p| p.connected)
-                    .count(),
-            ),
-            (
-                NavTab::Table,
-                "共享茶几",
-                IconName::Coffee,
-                self.snap.pending_circle_invites.len(),
-            ),
-            (
-                NavTab::Share,
-                "传输记录",
-                IconName::Inbox,
-                self.snap.parked_shelf.len(),
-            ),
-            (
-                NavTab::Settings,
-                "设置",
-                IconName::Settings,
-                usize::from(
-                    self.snap.permissions.needs_accessibility_prompt
-                        && !self.snap.permissions.accessibility,
-                ),
-            ),
-        ];
-        ui.column().w_fill().gap(5).children(|ui| {
-            for (tab, label, icon, count) in items {
-                if tab == NavTab::Share {
-                    ui.separator();
-                }
-                let mut current = match self.active_tab {
-                    NavTab::Terminal => NavTab::Desk,
-                    tab => tab,
-                };
-                let selected = current == tab;
-                let ink = if selected {
-                    brand_ink(&theme)
-                } else {
-                    theme.foreground
-                };
-                ui.with_theme(
-                    Theme {
-                        foreground: ink,
-                        muted_foreground: if selected {
-                            ink
-                        } else {
-                            theme.muted_foreground
-                        },
-                        muted: brand_wash(&theme),
-                        row_height: 40.0,
-                        radius_sm: 9.0,
-                        font_size: 14.0,
-                        ..theme
-                    },
-                    |ui| {
-                        let item = ui.sidebar_item(&mut current, tab, label).icon(icon);
-                        let item = if count > 0 {
-                            item.badge(if tab == NavTab::Settings {
-                                "!".to_owned()
-                            } else {
-                                count.to_string()
-                            })
-                        } else {
-                            item
-                        };
-                        let response = item.response();
-                        if response.changed() || response.clicked() {
-                            self.active_tab = tab;
-                        }
-                    },
-                );
-            }
-        });
-    }
-
-    fn render_topbar(&mut self, ui: &mut Ui<'_>, drop_hint: Option<&str>) {
-        let title = match self.active_tab {
-            NavTab::Desk => "设备",
-            NavTab::Table => "共享茶几",
-            NavTab::Share => "传输记录",
-            NavTab::Terminal => "终端",
-            NavTab::Settings => "设置",
-        };
-        ui.row()
-            .w_fill()
-            .px(26)
-            .pt(22)
-            .pb(4)
-            .gap(8)
-            .items_center()
-            .children(|ui| {
-                if let Some(hint) = drop_hint {
-                    ui.row().w_fill().h(36).items_center().children(|ui| {
-                        ui.text(hint)
-                            .w_fill()
-                            .font_semibold()
-                            .truncate()
-                            .tooltip(hint);
-                    });
-                    return;
-                }
-                if matches!(self.active_tab, NavTab::Terminal)
-                    && ui.button("返回设备").ghost().small().clicked()
-                {
-                    self.active_tab = NavTab::Desk;
-                }
-                ui.text(title).text_size(23).font_bold();
-                ui.spacer();
-                match self.active_tab {
-                    NavTab::Desk => {
-                        if self.remote_focus_active()
-                            && ui
-                                .button("收回键鼠   Esc × 2")
-                                .icon(IconName::Keyboard)
-                                .primary()
-                                .tooltip(format!(
-                                    "键鼠在「{}」，连按两次 Esc 收回",
-                                    self.snap.active_focus
-                                ))
-                                .clicked()
-                        {
-                            self.send(UiCommand::EmergencyEscape);
-                        }
-                        if ui
-                            .button("添加设备")
-                            .icon(IconName::Plus)
-                            .outline()
-                            .clicked()
-                        {
-                            self.open_add_device_dialog = true;
-                        }
-                    }
-                    NavTab::Share => {
-                        if ui
-                            .button("收件箱")
-                            .icon(IconName::Inbox)
-                            .outline()
-                            .clicked()
-                        {
-                            self.send(UiCommand::OpenInbox);
-                        }
-                    }
-                    NavTab::Table if !self.snap.circles.is_empty() => {
-                        if ui.button("新建茶几").icon(IconName::Plus).ghost().clicked() {
-                            self.open_create_circle_wizard();
-                        }
-                        if ui
-                            .button("打开小窗")
-                            .icon(IconName::WindowRestore)
-                            .outline()
-                            .clicked()
-                        {
-                            self.open_pinned_table_drawer();
-                        }
-                    }
-                    NavTab::Settings => self.render_settings_actions(ui),
-                    NavTab::Terminal | NavTab::Table => {}
-                }
             });
     }
 
@@ -1267,35 +1357,6 @@ impl UnbezelApp {
         }
 
         self.render_inbound_request(ui);
-
-        // On the desk the fixed header owns the emergency action.
-        if self.active_tab != NavTab::Desk && self.remote_focus_active() {
-            ui.row().w_fill().px(20).pt(10).children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .p(10)
-                    .gap(10)
-                    .rounded(10)
-                    .bg(theme.success.alpha(0.14))
-                    .border(1, theme.success.alpha(0.4))
-                    .items_center()
-                    .justify_between()
-                    .children(|ui| {
-                        ui.text(format!(
-                            "当前键鼠焦点位于远端设备「{}」（{}）",
-                            self.snap.active_focus, self.snap.focus_reason
-                        ))
-                        .w_fill()
-                        .text_sm()
-                        .font_semibold()
-                        .truncate()
-                        .tooltip(&self.snap.active_focus);
-                        if ui.button("收回键鼠   Esc × 2").outline().small().clicked() {
-                            self.send(UiCommand::EmergencyEscape);
-                        }
-                    });
-            });
-        }
     }
 
     fn review_pair(&mut self, pair: PendingPairModal) {
@@ -1312,7 +1373,8 @@ impl UnbezelApp {
             .small()
             .tooltip("更多操作")
             .response();
-        ui.dropdown_menu(&more)
+        let open = ui
+            .dropdown_menu(&more)
             .children(|ui| {
                 if ui.menu_item("打开终端").clicked() {
                     if !self.exec_running && self.exec_target_choice != id {
@@ -1355,7 +1417,11 @@ impl UnbezelApp {
                     });
                 }
             })
-            .is_some()
+            .is_some();
+        if open {
+            self.delivery.set_popup_open();
+        }
+        open
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1753,6 +1819,7 @@ impl UnbezelApp {
         self.send(UiCommand::ClearTableItemPositions { circle_id });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_table_toolbar(&mut self, ui: &mut Ui<'_>) {
         let opts: Vec<_> = self
             .snap
@@ -1802,10 +1869,29 @@ impl UnbezelApp {
                 self.open_invite_circle_modal(self.table_circle_choice.clone());
             }
             ui.spacer();
+            if ui
+                .button("新建茶几")
+                .icon(IconName::Plus)
+                .ghost()
+                .small()
+                .clicked()
+            {
+                self.open_create_circle_wizard();
+            }
+            if ui
+                .button("打开小窗")
+                .icon(IconName::WindowRestore)
+                .outline()
+                .small()
+                .clicked()
+            {
+                self.open_pinned_table_drawer();
+            }
             let files = ui
                 .button("放文件")
                 .icon(IconName::Upload)
                 .primary()
+                .small()
                 .clicked();
             let mut folder = false;
             let more = ui
@@ -1815,29 +1901,35 @@ impl UnbezelApp {
                 .ghost()
                 .tooltip("更多操作")
                 .response();
-            ui.dropdown_menu(&more).children(|ui| {
-                folder = ui.menu_item("放文件夹").clicked();
-                if ui
-                    .menu_item(if self.show_table_note {
-                        "移除备注"
-                    } else {
-                        "添加备注"
-                    })
-                    .clicked()
-                {
-                    self.show_table_note = !self.show_table_note;
-                    self.table_note_input.clear();
-                }
-                if self
-                    .snap
-                    .shared_table_items
-                    .iter()
-                    .any(|it| it.circle_id == self.table_circle_choice)
-                    && ui.menu_item("整理布局（所有成员可见）").clicked()
-                {
-                    self.clear_table_positions(self.table_circle_choice.clone());
-                }
-            });
+            let more_open = ui
+                .dropdown_menu(&more)
+                .children(|ui| {
+                    folder = ui.menu_item("放文件夹").clicked();
+                    if ui
+                        .menu_item(if self.show_table_note {
+                            "移除备注"
+                        } else {
+                            "添加备注"
+                        })
+                        .clicked()
+                    {
+                        self.show_table_note = !self.show_table_note;
+                        self.table_note_input.clear();
+                    }
+                    if self
+                        .snap
+                        .shared_table_items
+                        .iter()
+                        .any(|it| it.circle_id == self.table_circle_choice)
+                        && ui.menu_item("整理布局（所有成员可见）").clicked()
+                    {
+                        self.clear_table_positions(self.table_circle_choice.clone());
+                    }
+                })
+                .is_some();
+            if more_open {
+                self.delivery.set_popup_open();
+            }
             if files || folder {
                 self.send(UiCommand::PickTableFiles {
                     circle_id: self.table_circle_choice.clone(),
@@ -2017,7 +2109,9 @@ impl UnbezelApp {
                 .count();
             let mut board_cmds = Vec::new();
             let mut board_feedback = None;
-            let height = (ui.window_size().1 - 252.0 - member_height).clamp(192.0, 760.0);
+            let count_row_h = if count > 0 { 24.0 } else { 0.0 };
+            let height =
+                (ui.window_size().1 - 284.0 - member_height - count_row_h).clamp(164.0, 760.0);
             let _ = render_coffee_table_canvas(
                 ui,
                 &self.snap,
@@ -3498,19 +3592,16 @@ impl UnbezelApp {
     fn render_sidebar_update_footer(&mut self, ui: &mut Ui<'_>) {
         let checking = self.snap.local_update.stage == UpdateStage::Checking;
         ui.row()
-            .w_fill()
             .h(30)
-            .px(4)
             .items_center()
-            .justify_between()
-            .gap(6)
+            .gap(8)
             .children(|ui| {
                 if self.snap.local_update.stage.is_installing() {
                     let progress = format!(
                         "更新中 · {}",
                         format_update_status_brief(&self.snap.local_update)
                     );
-                    if ui.button(progress).primary().small().w_fill().clicked() {
+                    if ui.button(progress).primary().small().clicked() {
                         self.open_update_dialog = true;
                     }
                 } else if let Some(ver) = self.snap.sidebar_update() {
@@ -3523,7 +3614,6 @@ impl UnbezelApp {
                         .button(label)
                         .primary()
                         .small()
-                        .w_fill()
                         .tooltip(format!(
                             "当前 v{} · 可更新至 v{ver}",
                             self.snap.app_version
@@ -3534,7 +3624,6 @@ impl UnbezelApp {
                     }
                 } else {
                     ui.text(format!("v{}", self.snap.app_version))
-                        .truncate()
                         .text_sm()
                         .mono()
                         .muted()
@@ -3666,7 +3755,7 @@ impl UnbezelApp {
                         if render_pref_switch(
                             ui,
                             "后台自动检查更新",
-                            "启动 5 秒后检查一次，之后每 6 小时检查一次。有新版本时，左下角会显示更新按钮。",
+                            "启动 5 秒后检查一次，之后每 6 小时检查一次。有新版本时，底栏右侧会显示更新按钮。",
                             &mut auto_check,
                         ) {
                             self.snap.auto_check_updates = auto_check;
@@ -3988,6 +4077,38 @@ fn truncate_to_width(p: &cpui::Painter<'_>, font: cpui::Font, text: &str, max_w:
     } else {
         out.push('…');
         out
+    }
+}
+
+fn header_tool_button(
+    ui: &mut Ui<'_>,
+    label: &str,
+    icon: IconName,
+    active: bool,
+    tooltip: &str,
+) -> bool {
+    let theme = ui.theme();
+    if active {
+        let mut clicked = false;
+        ui.with_theme(
+            Theme {
+                secondary: brand_wash(&theme),
+                secondary_foreground: brand_ink(&theme),
+                foreground: brand_ink(&theme),
+                ..theme
+            },
+            |ui| {
+                clicked = ui.button(label).icon(icon).small().tooltip(tooltip).clicked();
+            },
+        );
+        clicked
+    } else {
+        ui.button(label)
+            .icon(icon)
+            .ghost()
+            .small()
+            .tooltip(tooltip)
+            .clicked()
     }
 }
 

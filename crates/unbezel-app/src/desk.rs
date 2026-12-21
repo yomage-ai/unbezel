@@ -152,29 +152,51 @@ impl UnbezelApp {
             .cloned()
             .collect();
         if (!connected && !self.snap.personal_joined) || !nearby.is_empty() {
-            ui.row().w_fill().items_center().children(|ui| {
-                ui.text("附近设备").text_size(16).font_semibold();
-                ui.spacer();
-                ui.text(if self.snap.listening {
-                    "自动发现中"
-                } else {
-                    "本机暂不接收连接"
-                })
-                .muted()
-                .text_sm();
-            });
-            if nearby.is_empty() {
-                self.render_discovery_guide(ui);
-            } else {
-                for peer in nearby {
-                    self.render_discovered_peer_row(ui, &peer);
-                }
-                if !connected {
-                    ui.text("找不到设备？请在两台设备上打开新版 Unbezel，确保连接同一网络。")
+            let theme = ui.theme();
+            ui.column()
+                .w_fill()
+                .px(18)
+                .py(14)
+                .gap(10)
+                .rounded(16)
+                .bg(theme.surface)
+                .border(1, theme.border)
+                .children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("附近设备").text_size(16).font_semibold();
+                        ui.text(if self.snap.listening {
+                            "自动发现中"
+                        } else {
+                            "本机暂不接收连接"
+                        })
                         .muted()
                         .text_sm();
-                }
-            }
+                        ui.spacer();
+                        if !connected
+                            && !self.snap.personal_joined
+                            && ui
+                                .button("添加设备")
+                                .icon(IconName::Plus)
+                                .primary()
+                                .small()
+                                .clicked()
+                        {
+                            self.open_add_device_dialog = true;
+                        }
+                    });
+                    if nearby.is_empty() {
+                        self.render_discovery_guide(ui);
+                    } else {
+                        for peer in nearby {
+                            self.render_discovered_peer_row(ui, &peer);
+                        }
+                        if !connected {
+                            ui.text("找不到设备？请在两台设备上打开新版 Unbezel，确保连接同一网络。")
+                                .muted()
+                                .text_sm();
+                        }
+                    }
+                });
         }
         reveal
     }
@@ -209,7 +231,7 @@ impl UnbezelApp {
             });
     }
 
-    fn personal_header(&self, ui: &mut Ui<'_>) {
+    fn personal_header(&mut self, ui: &mut Ui<'_>) {
         let online = self
             .snap
             .connected_peers
@@ -226,7 +248,7 @@ impl UnbezelApp {
             "共 {} 台，{online} 台在线",
             self.snap.personal_devices.len() + 1
         ))
-        .ml(10)
+        .ml(8)
         .muted()
         .text_sm();
         ui.spacer();
@@ -244,47 +266,74 @@ impl UnbezelApp {
         ) {
             self.send(UiCommand::LeavePersonal);
         }
+        if ui
+            .button("添加设备")
+            .icon(IconName::Plus)
+            .primary()
+            .small()
+            .clicked()
+        {
+            self.open_add_device_dialog = true;
+        }
     }
 
     fn render_connected_devices(&mut self, ui: &mut Ui<'_>, has_screens: bool) -> bool {
         let mut reveal = false;
-        ui.column().w_fill().gap(8).children(|ui| {
-            ui.row().w_fill().items_center().py(3).children(|ui| {
-                if self.snap.personal_joined {
-                    self.personal_header(ui);
-                    return;
-                }
-                ui.text("已连接").text_size(16).font_semibold();
-                ui.spacer();
-                if has_screens && !self.remote_focus_active() {
-                    ui.text("连按两次 Esc 收回键鼠").muted().text_sm();
-                }
-            });
-            if (has_screens || self.snap.personal_joined)
-                && let Some(local) = self.snap.local_device.clone()
-            {
-                reveal |= self.desk_row(ui, &local, "本机".into());
-            }
-            if self.snap.personal_joined {
-                for member in self.snap.personal_devices.clone() {
-                    if let Some(peer) = self
-                        .snap
-                        .connected_peers
-                        .iter()
-                        .find(|p| {
-                            p.connected
-                                && !member.paused
-                                && p.fingerprint.eq_ignore_ascii_case(&member.fingerprint)
-                        })
-                        .cloned()
+        let theme = ui.theme();
+        ui.column()
+            .w_fill()
+            .px(18)
+            .py(12)
+            .gap(6)
+            .rounded(16)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .children(|ui| {
+                ui.row().w_fill().gap(8).items_center().py(3).children(|ui| {
+                    if self.snap.personal_joined {
+                        self.personal_header(ui);
+                        return;
+                    }
+                    ui.text("已连接").text_size(16).font_semibold();
+                    ui.spacer();
+                    if has_screens && !self.remote_focus_active() {
+                        ui.text("连按两次 Esc 收回键鼠").muted().text_sm();
+                    }
+                    if ui
+                        .button("添加设备")
+                        .icon(IconName::Plus)
+                        .primary()
+                        .small()
+                        .clicked()
                     {
-                        reveal |= self.desk_row(ui, &peer.device, "在线".into());
-                    } else {
-                        self.offline_member(ui, &member);
+                        self.open_add_device_dialog = true;
+                    }
+                });
+                if (has_screens || self.snap.personal_joined)
+                    && let Some(local) = self.snap.local_device.clone()
+                {
+                    reveal |= self.desk_row(ui, &local, "本机".into());
+                }
+                if self.snap.personal_joined {
+                    for member in self.snap.personal_devices.clone() {
+                        if let Some(peer) = self
+                            .snap
+                            .connected_peers
+                            .iter()
+                            .find(|p| {
+                                p.connected
+                                    && !member.paused
+                                    && p.fingerprint.eq_ignore_ascii_case(&member.fingerprint)
+                            })
+                            .cloned()
+                        {
+                            reveal |= self.desk_row(ui, &peer.device, "在线".into());
+                        } else {
+                            self.offline_member(ui, &member);
+                        }
                     }
                 }
-            }
-        });
+            });
         reveal
     }
 

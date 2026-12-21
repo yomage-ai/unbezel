@@ -18,6 +18,8 @@ enum Destination {
 pub(super) struct Delivery {
     viewport: Option<Rect>,
     zones: Vec<(Rect, FileRecipient)>,
+    obstacles: Vec<Rect>,
+    popup_open: bool,
     preview: Option<Destination>,
     pending: Vec<String>,
 }
@@ -31,6 +33,20 @@ impl Delivery {
         self.zones.push((rect, recipient));
     }
 
+    /// Excludes overlaid interactive chrome (such as stage zoom or quick-dock controls)
+    /// from acting as hidden drop targets for screens partially behind them.
+    pub(super) fn block(&mut self, rect: Rect) {
+        if rect.w > 0.0 && rect.h > 0.0 {
+            self.obstacles.push(rect);
+        }
+    }
+
+    /// Marks an open popup menu/dropdown so external drops cannot pierce through it
+    /// to underlying devices.
+    pub(super) fn set_popup_open(&mut self) {
+        self.popup_open = true;
+    }
+
     pub(super) fn highlights(&self, id: &str) -> bool {
         matches!(&self.preview, Some(Destination::Device(peer)) if peer.id == id)
     }
@@ -38,6 +54,9 @@ impl Delivery {
     fn hit(&self, pointer: Option<(f32, f32)>) -> Option<&FileRecipient> {
         let (x, y) = pointer?;
         if !self.viewport?.contains(x, y) {
+            return None;
+        }
+        if self.obstacles.iter().any(|rect| rect.contains(x, y)) {
             return None;
         }
         self.zones
@@ -50,16 +69,28 @@ impl Delivery {
 
 impl UnbezelApp {
     fn destination(&self, ui: &Ui<'_>) -> Destination {
-        if [
-            CHOOSE,
-            crate::DIALOG_PAIR,
-            crate::DIALOG_ADD_DEVICE,
-            crate::DIALOG_CREATE_CIRCLE,
-            crate::DIALOG_UPDATE,
-            crate::desk::INBOUND_DIALOG,
-        ]
-        .iter()
-        .any(|k| ui.is_dialog_open(*k))
+        if self.delivery.popup_open
+            || [
+                CHOOSE,
+                crate::DIALOG_PAIR,
+                crate::DIALOG_ADD_DEVICE,
+                crate::DIALOG_CREATE_CIRCLE,
+                crate::DIALOG_UPDATE,
+                crate::desk::INBOUND_DIALOG,
+            ]
+            .iter()
+            .any(|k| ui.is_dialog_open(*k))
+            || ui.is_dialog_open(("退出个人空间", "leave-personal"))
+            || self
+                .snap
+                .personal_devices
+                .iter()
+                .any(|m| ui.is_dialog_open(("移除设备", m.fingerprint.as_str())))
+            || self
+                .snap
+                .connected_peers
+                .iter()
+                .any(|p| ui.is_dialog_open(("移除设备", p.fingerprint.as_str())))
         {
             return Destination::Blocked;
         }
@@ -103,10 +134,14 @@ impl UnbezelApp {
         let previous = self.delivery.preview.take();
         if !hovering && !dropped {
             self.delivery.zones.clear();
+            self.delivery.obstacles.clear();
+            self.delivery.popup_open = false;
             return None;
         }
         let mut target = self.destination(ui);
         self.delivery.zones.clear();
+        self.delivery.obstacles.clear();
+        self.delivery.popup_open = false;
         // A disconnect can move the next device under a stationary pointer.
         // Require a fresh choice if the previewed recipient disappeared.
         if let Some(old) = previous.as_ref() {
