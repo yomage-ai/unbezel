@@ -457,7 +457,7 @@ struct Actor {
     retries: HashMap<String, Retry>,
     jobs: JoinSet<Job>,
     pairing: bool,
-    offers: HashMap<u64, (Offer, usize)>,
+    offers: HashMap<u64, (Offer, std::collections::HashSet<String>)>,
     clipboard: Option<ClipboardOfferState>,
     update: UpdateInfo,
     last: Value,
@@ -1087,6 +1087,9 @@ impl Actor {
                     return;
                 };
                 let Some(first) = entries.first() else { return };
+                let remaining_paths: std::collections::HashSet<String> =
+                    entries.iter().map(|e| e.relative_path.clone()).collect();
+                let count = remaining_paths.len().max(1);
                 self.next += 1;
                 self.offers.insert(
                     self.next,
@@ -1095,12 +1098,12 @@ impl Actor {
                             route: route.key.clone(),
                             id: item.offer.id,
                         },
-                        entries.len(),
+                        remaining_paths,
                     ),
                 );
                 (self.emit)(
                     json!({"type":"personal","event":"offer","token":self.next,"route":route.key,
-                    "source":route.id,"name":first.relative_path,"bytes":item.offer.total_bytes,"count":entries.len()}),
+                    "source":route.id,"name":first.relative_path,"bytes":item.offer.total_bytes,"count":count}),
                 );
             }
             HubNotification::ShelfFileReceived {
@@ -1119,17 +1122,19 @@ impl Actor {
                         o.id == payload_id && self.route(&o.route).is_ok_and(|r| r.id == source)
                     })
                     .map(|(id, _)| *id);
+                let mut remaining_count: Option<usize> = None;
                 if let Some(token) = token
                     && let Some((_, remaining)) = self.offers.get_mut(&token)
                 {
-                    *remaining -= 1;
-                    if *remaining == 0 {
+                    remaining.remove(&relative_path);
+                    remaining_count = Some(remaining.len());
+                    if remaining.is_empty() {
                         self.offers.remove(&token);
                     }
                 }
                 (self.emit)(
                     json!({"type":"personal","event":"file","token":token,"name":relative_path,
-                    "path":saved_path,"bytes":bytes_transferred,"hash":blake3_hex}),
+                    "path":saved_path,"bytes":bytes_transferred,"hash":blake3_hex,"remaining":remaining_count}),
                 );
             }
             HubNotification::PersonalUpdateRequest {
@@ -1145,6 +1150,55 @@ impl Actor {
                     .is_some_and(|p| p.id == from && p.generation == generation) =>
             {
                 (self.emit)(json!({"type":"personal","event":"check_update"}));
+            }
+            HubNotification::BulkReceiveFailed {
+                source,
+                conn_gen,
+                payload_id,
+                error,
+            } => {
+                if let Some(pid) = payload_id
+                    && let Some(route) = self
+                        .peers
+                        .values()
+                        .find(|p| p.id == source && p.generation == conn_gen)
+                    && let Some((token, _)) = self
+                        .offers
+                        .iter()
+                        .find(|(_, (o, _))| o.id == pid && o.route == route.key)
+                {
+                    (self.emit)(json!({
+                        "type": "personal",
+                        "event": "bulk_failed",
+                        "token": *token,
+                        "route": route.key,
+                        "message": error,
+                    }));
+                }
+            }
+            HubNotification::ShelfReceiveProgress {
+                source,
+                conn_gen,
+                payload_id,
+                bytes,
+            } => {
+                if let Some(route) = self
+                    .peers
+                    .values()
+                    .find(|p| p.id == source && p.generation == conn_gen)
+                    && let Some((token, _)) = self
+                        .offers
+                        .iter()
+                        .find(|(_, (o, _))| o.id == payload_id && o.route == route.key)
+                {
+                    (self.emit)(json!({
+                        "type": "personal",
+                        "event": "shelf_progress",
+                        "token": *token,
+                        "bytes": bytes,
+                    }));
+                }
+                return;
             }
             HubNotification::Warning(e) => self.error(&e),
             _ => return,
@@ -1261,15 +1315,25 @@ impl Actor {
                     })?;
             }
             Request::Take { token } => {
-                let (offer, _) = self.offers.get(&token).ok_or("文件已接收或来源已离线")?;
-                let route = self.route(&offer.route)?;
-                self.hub
-                    .client()
-                    .for_connection(route.id.clone(), route.generation)
-                    .send(HubCommand::TakeShelfItem {
-                        from: Some(route.id.clone()),
-                        payload_id: offer.id,
-                    })?;
+                let res = (|| -> Result<()> {
+                    let (offer, _) = self.offers.get(&token).ok_or("文件已接收或来源已离线")?;
+                    let route = self.route(&offer.route)?;
+                    self.hub
+                        .client()
+                        .for_connection(route.id.clone(), route.generation)
+                        .send(HubCommand::TakeShelfItem {
+                            from: Some(route.id.clone()),
+                            payload_id: offer.id,
+                        })
+                })();
+                if let Err(err) = res {
+                    (self.emit)(json!({
+                        "type": "personal",
+                        "event": "error",
+                        "token": token,
+                        "message": err,
+                    }));
+                }
             }
             request => self.task(request)?,
         }

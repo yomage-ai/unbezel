@@ -1,0 +1,206 @@
+{
+  "engine_id": 7,
+  "snapshot_version": 2,
+  "fingerprint": "1111-2222-3333",
+  "notification_text": "「iPad Pro」请求加入我的设备，请核对配对码",
+  "personal": {
+    "joined": true,
+    "blocked": false,
+    "pairing": false,
+    "remaining": 1,
+    "device_count_text": "共 2 台，2 台在线",
+    "can_share": true,
+    "pending": {
+      "token": 99,
+      "name": "iPad Pro",
+      "code": "482910"
+    },
+    "updates": {
+      "summary": "发现 1 台设备有更新",
+      "details": "Mac Studio: 0.2.13 -> 0.2.14",
+      "targets": [
+        {
+          "fingerprint": "FP-MAC",
+          "admission": "adm-1",
+          "version": "0.2.14",
+          "channel": "stable",
+          "generation": 2,
+          "sequence": 5
+        }
+      ],
+      "found": 1,
+      "ready": 1
+    },
+    "members": [
+      {
+        "fingerprint": "FP-MAC",
+        "name": "Unbezel (Mac Studio)",
+        "display_name": "Mac Studio",
+        "platform": "macos",
+        "platform_label": "macOS",
+        "platform_kind": "mac",
+        "code": "AAAA-BBBB-CCCC",
+        "picker_label": "Mac Studio · CCCC",
+        "status_text": "在线",
+        "paused": false,
+        "input": true,
+        "online": true,
+        "route": "route-mac",
+        "peer_id": "mac-studio"
+      }
+    ],
+    "online_targets": [
+      {
+        "route": "route-mac",
+        "label": "Mac Studio · CCCC",
+        "input": true
+      }
+    ],
+    "message": "",
+    "remove_member_warning": "所有个人设备都将停止与它同步，已接收的本地文件会保留。离线设备会在重连后收到变更，再次加入需要重新配对。",
+    "leave_space_warning": "本机将停止同步，已接收的本地文件会保留。其他设备仍可互联，重新加入需要配对。"
+  },
+  "nearby_peers": [
+    {
+      "id": "ipad-1",
+      "name": "Unbezel (iPad Pro)",
+      "display_name": "iPad Pro",
+      "platform": "ios",
+      "platform_label": "iOS",
+      "platform_kind": "mobile",
+      "subtitle": "iOS",
+      "fingerprint": "DDDD-EEEE-FFFF",
+      "addr": "192.168.1.20:54466",
+      "can_pair": false
+    }
+  ],
+  "clipboard": {
+    "status_text": "已自动同步到本机剪贴板（11 字）",
+    "last_remote_text": "hello world",
+    "can_share": true,
+    "can_pull_text": true,
+    "token": "clip-1"
+  },
+  "files": {
+    "file_target": "route-mac",
+    "file_target_label": "Mac Studio · CCCC",
+    "can_send_file": true,
+    "parked_items": [
+      {
+        "payload_id": 42,
+        "source": "Mac Studio",
+        "summary": "spec.pdf",
+        "total_bytes": 2097152,
+        "size_text": "2.0 MB",
+        "file_count": 1,
+        "received_count": 0,
+        "receiving": false,
+        "expired": false,
+        "error": null,
+        "subtitle": "来自 Mac Studio · 2.0 MB",
+        "action_label": "接收",
+        "can_act": true
+      }
+    ],
+    "received_files": [
+      {
+        "name": "photo.png",
+        "saved_path": "/tmp/photo.png",
+        "bytes": 1024,
+        "size_text": "1.0 KB",
+        "blake3": "deadbeef",
+        "time_text": ""
+      }
+    ]
+  },
+  "remote": {
+    "view_target": "route-mac",
+    "view_target_label": "Mac Studio · CCCC",
+    "can_preview": true,
+    "view_only": false,
+    "interactive": true,
+    "access_hint": "对方允许远端操控后，可轻点画面进行操作。",
+    "is_loading": false,
+    "has_frame": true,
+    "error": null,
+    "logical_width": 1440.0,
+    "logical_height": 900.0,
+    "frame_seq": 1,
+    "request_seq": 2
+  },
+  "table": {
+    "circles": [
+      {
+        "id": "circle-1",
+        "title": "我的茶几"
+      }
+    ],
+    "active_circle_id": "circle-1",
+    "active_circle_title": "我的茶几",
+    "can_switch_circle": false,
+    "ready": true,
+    "manages": true,
+    "has_online_files": true,
+    "empty_title": "茶几上还没有内容",
+    "empty_subtitle": "点击右上角的加号，放一张照片或一份文件",
+    "footer_hint": "茶几成员可见 · 原件由发布设备提供",
+    "message": "",
+    "invitation": {
+      "token": "inv-1",
+      "name": "Alice",
+      "code": "1234-5678",
+      "title": "设计讨论"
+    },
+    "members": [
+      {
+        "id": "circle-1",
+        "circle": "circle-1",
+        "label": "我",
+        "display_label": "我的设备",
+        "mine": true,
+        "can_remove": false
+      }
+    ],
+    "invite_candidates": [
+      {
+        "id": "ipad-1",
+        "name": "Unbezel (iPad Pro)",
+        "display_name": "iPad Pro",
+        "fingerprint": "DDDD-EEEE-FFFF",
+        "addr": "192.168.1.20:54466",
+        "label": "iPad Pro · DDDD-EEEE-FFFF"
+      }
+    ],
+    "cards": [
+      {
+        "key": "card-1",
+        "circle": "circle-1",
+        "name": "design.png",
+        "owner": "Mac Studio",
+        "text": "",
+        "note": "",
+        "size": 4096,
+        "size_text": "4.0 KB",
+        "count": 1,
+        "meta_text": "Mac Studio · 4.0 KB",
+        "mine": false,
+        "online": true,
+        "offline": false,
+        "has_preview": true,
+        "spatial_x": 255.0,
+        "spatial_y": 16.0,
+        "layer": 2,
+        "fraction": null,
+        "rate": 0,
+        "progress_text": null,
+        "failed": false,
+        "files": [],
+        "status_label": "↓ 下载",
+        "primary_action_label": "下载"
+      }
+    ],
+    "all_preview_keys": [
+      "card-1"
+    ]
+  }
+}

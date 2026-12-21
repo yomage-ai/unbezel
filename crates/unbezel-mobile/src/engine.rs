@@ -1,0 +1,692 @@
+//! Shared mobile runtime engine combining [`MobileSpace`], [`MobilePlatformBridge`],
+//! and [`MobileUiStore`] for both Android and iOS FFI crates.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle, ThreadId},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use tokio::runtime::{Handle, Runtime};
+use unbezel_proto::DeviceInfo;
+use unbezel_runtime::{
+    mobile_space::{MobileSpace, OtpDeliveryReport},
+    personal::PersonalSpace,
+    split_platform_bundle,
+};
+use unbezel_transport::NodeIdentity;
+
+use crate::{
+    bridge::{MobileBridgeConfig, MobileHostSink, MobilePlatformBridge},
+    projection::{
+        MobileAction, MobileSidebandEvent, MobileUiConfig, MobileUiSnapshot, MobileUiStore,
+        ShelfWatchdogPoll,
+    },
+};
+
+const SHELF_TIMEOUT_SECS: u64 = 60;
+
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Initialization parameters passed by Android or iOS FFI entrypoints.
+#[derive(Debug)]
+pub struct MobileEngineConfig {
+    pub local_device: DeviceInfo,
+    pub inbox_dir: PathBuf,
+    pub bridge: MobileBridgeConfig,
+    pub ui: MobileUiConfig,
+    pub startup_log: String,
+}
+
+/// Summary returned to Android/iOS immediately after starting [`MobileEngine`].
+#[derive(Debug)]
+pub struct MobileInitSummary {
+    pub engine_id: u64,
+    pub fingerprint: String,
+    pub personal: Value,
+    pub snapshot: Value,
+}
+
+enum HostDelivery {
+    UiEvent(Value),
+    Log { level: String, message: String },
+}
+
+/// Ordered asynchronous event dispatcher ensuring UI snapshots and sidebands arrive in exact
+/// `snapshot_version` order without ever holding internal engine/UI locks during host callbacks.
+struct OrderedEventQueue {
+    engine_id: u64,
+    tx: Mutex<Option<mpsc::Sender<HostDelivery>>>,
+    worker: Mutex<Option<(ThreadId, JoinHandle<()>)>>,
+}
+
+impl OrderedEventQueue {
+    fn start(engine_id: u64, sink: Arc<dyn MobileHostSink>) -> Arc<Self> {
+        let (tx, rx) = mpsc::channel::<HostDelivery>();
+        let handle = thread::Builder::new()
+            .name(format!("unbezel-mobile-events-{engine_id}"))
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        HostDelivery::UiEvent(val) => sink.on_ui_event(&val),
+                        HostDelivery::Log { level, message } => sink.on_log(&level, &message),
+                    }
+                }
+            })
+            .expect("spawn mobile event delivery thread");
+        let tid = handle.thread().id();
+        Arc::new(Self {
+            engine_id,
+            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some((tid, handle))),
+        })
+    }
+
+    fn enqueue_snapshot(&self, snapshot: &MobileUiSnapshot) {
+        if let Ok(val) = serde_json::to_value(snapshot) {
+            self.enqueue_ui_event(json!({
+                "type": "ui_snapshot",
+                "engine_id": self.engine_id,
+                "snapshot": val,
+            }));
+        }
+    }
+
+    fn enqueue_sideband(&self, event: &MobileSidebandEvent) {
+        match event {
+            MobileSidebandEvent::Log { level, message } => self.enqueue_log(level, message),
+            other => {
+                if let Ok(mut val) = serde_json::to_value(other) {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("engine_id".to_owned(), json!(self.engine_id));
+                    }
+                    self.enqueue_ui_event(val);
+                }
+            }
+        }
+    }
+
+    fn enqueue_ui_event(&self, payload: Value) {
+        if let Ok(guard) = self.tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(HostDelivery::UiEvent(payload));
+        }
+    }
+
+    fn enqueue_log(&self, level: &str, message: &str) {
+        if let Ok(guard) = self.tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(HostDelivery::Log {
+                level: level.to_owned(),
+                message: message.to_owned(),
+            });
+        }
+    }
+
+    fn close_and_join(&self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+        let worker = self.worker.lock().ok().and_then(|mut g| g.take());
+        if let Some((tid, handle)) = worker
+            && thread::current().id() != tid
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Authoritative mobile engine shared by `unbezel-android` and `unbezel-ios`.
+pub struct MobileEngine {
+    engine_id: u64,
+    personal: MobileSpace,
+    bridge: Arc<MobilePlatformBridge>,
+    ui: Arc<Mutex<MobileUiStore>>,
+    events: Arc<OrderedEventQueue>,
+    rt: Runtime,
+}
+
+impl std::fmt::Debug for MobileEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobileEngine")
+            .field("engine_id", &self.engine_id)
+            .field("bridge", &self.bridge)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for MobileEngine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl MobileEngine {
+    #[allow(clippy::too_many_lines)]
+    pub fn start(
+        config: MobileEngineConfig,
+        sink: Arc<dyn MobileHostSink>,
+    ) -> Result<(Self, MobileInitSummary), String> {
+        let engine_id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
+        let id_path = config
+            .inbox_dir
+            .parent()
+            .unwrap_or(&config.inbox_dir)
+            .join("unbezel-identity.json");
+        let (identity, space) = MobileSpace::load(&id_path, config.local_device.id.as_str())?;
+        let fingerprint = identity.fingerprint().to_string();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("build tokio runtime: {e}"))?;
+
+        let events = OrderedEventQueue::start(engine_id, Arc::clone(&sink));
+        let (bridge, bundle) =
+            MobilePlatformBridge::new(sink, config.bridge, config.local_device.display);
+        let (services, _) = split_platform_bundle(bundle)?;
+
+        let ui = Arc::new(Mutex::new(MobileUiStore::with_engine_id(
+            config.ui,
+            fingerprint.clone(),
+            engine_id,
+        )));
+
+        // Hook remote clipboard writes using a Weak bridge reference so dropping MobileEngine
+        // never leaks a strong Arc cycle.
+        {
+            let ui_ref = Arc::clone(&ui);
+            let events_ref = Arc::clone(&events);
+            let weak_bridge = Arc::downgrade(&bridge);
+            bridge.set_clipboard_write_hook(Arc::new(move |text, sensitive, auto_sync| {
+                if weak_bridge.upgrade().is_none() {
+                    return;
+                }
+                let mut store = ui_ref.lock().expect("ui lock");
+                let notice = store.apply_clipboard_write(text, sensitive, auto_sync);
+                let snapshot = store.next_snapshot();
+                events_ref.enqueue_sideband(&notice);
+                events_ref.enqueue_snapshot(&snapshot);
+            }));
+        }
+
+        events.enqueue_log("ok", &config.startup_log.replace("{fp}", &fingerprint));
+
+        let personal = {
+            let _enter = rt.enter();
+            let ui_ref = Arc::clone(&ui);
+            let events_ref = Arc::clone(&events);
+            MobileSpace::start(
+                config.local_device,
+                identity,
+                space,
+                services,
+                config.inbox_dir,
+                move |event| {
+                    let mut store = ui_ref.lock().expect("ui lock");
+                    let (changed, sidebands) = store.apply_runtime_event(&event);
+                    if changed {
+                        let snap = store.next_snapshot();
+                        events_ref.enqueue_snapshot(&snap);
+                    }
+                    for sideband in &sidebands {
+                        events_ref.enqueue_sideband(sideband);
+                    }
+                },
+            )?
+        };
+
+        let personal_info = personal.info();
+        let initial_snapshot = {
+            let store = ui.lock().expect("ui lock");
+            let snap = store.snapshot();
+            // Only enqueue the baseline snapshot if MobileSpace has not already pushed a newer one.
+            if store.snapshot_version() == 1 {
+                events.enqueue_snapshot(&snap);
+            }
+            serde_json::to_value(snap).map_err(|e| format!("serialize snapshot: {e}"))?
+        };
+
+        let summary = MobileInitSummary {
+            engine_id,
+            fingerprint,
+            personal: personal_info,
+            snapshot: initial_snapshot,
+        };
+        Ok((
+            Self {
+                engine_id,
+                personal,
+                bridge,
+                ui,
+                events,
+                rt,
+            },
+            summary,
+        ))
+    }
+
+    pub fn engine_id(&self) -> u64 {
+        self.engine_id
+    }
+
+    /// Cancels in-flight screenshot requests, breaks hook references, and drains the ordered
+    /// event queue. Safe to call multiple times.
+    pub fn shutdown(&self) {
+        self.bridge.clear_clipboard_write_hook();
+        self.bridge.cancel_pending_screenshots();
+        self.events.close_and_join();
+    }
+
+    pub fn snapshot_value(&self) -> Result<Value, String> {
+        let store = self.ui.lock().map_err(|_| "ui lock".to_owned())?;
+        serde_json::to_value(store.snapshot()).map_err(|e| format!("serialize snapshot: {e}"))
+    }
+
+    /// Dispatches a typed [`MobileAction`] JSON payload, updates UI projection, and forwards to [`MobileSpace`].
+    pub fn dispatch_action(&self, raw_json: &str) -> Result<Value, String> {
+        let action: MobileAction =
+            serde_json::from_str(raw_json).map_err(|e| format!("invalid mobile action: {e}"))?;
+
+        let (forward_request, err_opt, watchdog) = {
+            let mut store = self.ui.lock().map_err(|_| "ui lock".to_owned())?;
+            let outcome = store.prepare_action(action.clone());
+            if outcome.snapshot_changed {
+                let snap = store.next_snapshot();
+                self.events.enqueue_snapshot(&snap);
+            }
+            for sideband in &outcome.sidebands {
+                self.events.enqueue_sideband(sideband);
+            }
+            (
+                outcome.forward_request,
+                outcome.error,
+                outcome.shelf_watchdog,
+            )
+        };
+
+        if let Some(err) = err_opt {
+            return Err(err);
+        }
+
+        if let Some(forward) = forward_request
+            && let Err(err) = self.personal.request(&forward.to_string())
+        {
+            let mut store = self.ui.lock().map_err(|_| "ui lock".to_owned())?;
+            let notice = store.record_forward_error(&action, &err);
+            let snap = store.next_snapshot();
+            self.events.enqueue_snapshot(&snap);
+            self.events.enqueue_sideband(&notice);
+            return Err(err);
+        }
+
+        if let Some((pid, attempt, progress_seq)) = watchdog {
+            spawn_shelf_watchdog(
+                self.rt.handle(),
+                Arc::clone(&self.ui),
+                Arc::clone(&self.events),
+                pid,
+                attempt,
+                progress_seq,
+                Duration::from_secs(SHELF_TIMEOUT_SECS),
+            );
+        }
+
+        Ok(json!({ "ok": true }))
+    }
+
+    /// Low-level escape hatch forwarding raw `MobileSpace` JSON requests (used by legacy/test callers).
+    pub fn personal_request(&self, raw: &str) -> Result<Value, String> {
+        self.personal.request(raw)
+    }
+
+    pub fn push_clipboard(&self, text: String) {
+        let seq = self.bridge.update_local_clipboard(text);
+        let _ = self
+            .personal
+            .request(&json!({ "action": "publish", "sequence": seq }).to_string());
+    }
+
+    pub fn set_allow_agent(&self, allow: bool, enabled_log: &str, disabled_log: &str) {
+        let _ = self
+            .personal
+            .request(&json!({ "action": "permission", "allow": allow }).to_string());
+        self.events.enqueue_log(
+            if allow { "warn" } else { "info" },
+            if allow { enabled_log } else { disabled_log },
+        );
+    }
+
+    pub fn complete_screenshot(
+        &self,
+        request_id: u64,
+        result: Result<(u32, u32, Vec<u8>), String>,
+    ) {
+        self.bridge.complete_screenshot(request_id, result);
+    }
+
+    pub fn push_otp(&self, code: String, sender: Option<String>) -> Result<usize, String> {
+        self.rt
+            .handle()
+            .block_on(self.personal.push_otp(code, sender))
+    }
+
+    pub fn push_otp_confirmed(
+        &self,
+        code: String,
+        sender: Option<String>,
+    ) -> Result<OtpDeliveryReport, String> {
+        self.rt
+            .handle()
+            .block_on(self.personal.push_otp_confirmed(code, sender))
+    }
+
+    pub fn personal_handle(&self) -> MobileSpace {
+        self.personal.clone()
+    }
+
+    pub fn runtime_handle(&self) -> Handle {
+        self.rt.handle().clone()
+    }
+
+    pub fn space(&self) -> PersonalSpace {
+        self.personal.space()
+    }
+
+    pub fn identity(&self) -> NodeIdentity {
+        self.personal.identity()
+    }
+}
+
+fn spawn_shelf_watchdog(
+    rt: &Handle,
+    ui: Arc<Mutex<MobileUiStore>>,
+    events: Arc<OrderedEventQueue>,
+    payload_id: u64,
+    attempt: u64,
+    mut seen_progress_seq: u64,
+    timeout: Duration,
+) {
+    rt.spawn(async move {
+        loop {
+            tokio::time::sleep(timeout).await;
+            let outcome = {
+                let Ok(mut store) = ui.lock() else {
+                    break;
+                };
+                let poll = store.poll_shelf_watchdog(
+                    payload_id,
+                    attempt,
+                    seen_progress_seq,
+                    "接收超时，请检查连接后点击重试",
+                );
+                if let ShelfWatchdogPoll::Stalled(ref notice) = poll {
+                    let snap = store.next_snapshot();
+                    events.enqueue_snapshot(&snap);
+                    events.enqueue_sideband(notice);
+                }
+                poll
+            };
+            match outcome {
+                ShelfWatchdogPoll::Continue(next_seq) => {
+                    seen_progress_seq = next_seq;
+                }
+                ShelfWatchdogPoll::Done | ShelfWatchdogPoll::Stalled(_) => break,
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Weak;
+
+    use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceRole, DisplaySpec, Platform};
+
+    use super::*;
+
+    type TestEventCb = Arc<dyn Fn(&Value) + Send + Sync>;
+
+    #[derive(Default)]
+    struct TestSink {
+        events: Mutex<Vec<Value>>,
+        on_event: Mutex<Option<TestEventCb>>,
+    }
+
+    impl std::fmt::Debug for TestSink {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TestSink").finish_non_exhaustive()
+        }
+    }
+
+    impl MobileHostSink for TestSink {
+        fn on_ui_event(&self, payload: &Value) {
+            self.events.lock().expect("events").push(payload.clone());
+            if let Some(cb) = self.on_event.lock().expect("cb").clone() {
+                cb(payload);
+            }
+        }
+
+        fn on_log(&self, _level: &str, _message: &str) {}
+
+        fn on_clipboard_write(
+            &self,
+            _source: Option<&str>,
+            _offer_id: Option<u64>,
+            _text: &str,
+            _sensitive: bool,
+            _auto_sync: bool,
+        ) {
+        }
+
+        fn on_screenshot_request(&self, _request_id: u64, _max_width: u32) {}
+    }
+
+    fn temp_inbox(label: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "unbezel-mobile-test-{label}-{}-{}",
+            std::process::id(),
+            NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let inbox = root.join("inbox");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&inbox).expect("create temp inbox");
+        (root, inbox)
+    }
+
+    #[test]
+    fn dropping_engine_releases_platform_bridge_without_arc_cycle() {
+        let sink = Arc::new(TestSink::default());
+        let (root, inbox) = temp_inbox("arc-drop");
+        let device = DeviceInfo::new(
+            DeviceId::new("test-mobile"),
+            "Test Phone".to_owned(),
+            Platform::Android,
+            DeviceRole::Pocket,
+            DisplaySpec::from_diagonal_inches(1080, 2400, 6.5, 3.0),
+            DeviceCapabilities::mobile_pocket(),
+        );
+
+        let (engine, summary) = MobileEngine::start(
+            MobileEngineConfig {
+                local_device: device,
+                inbox_dir: inbox,
+                bridge: MobileBridgeConfig {
+                    platform_label: "Test",
+                    log_lazy_clipboard_offer: false,
+                    screenshot_timeout_message: "timeout",
+                },
+                ui: MobileUiConfig::android(),
+                startup_log: "ready {fp}".to_owned(),
+            },
+            sink,
+        )
+        .expect("start mobile engine");
+
+        assert!(summary.engine_id > 0);
+        let weak_bridge: Weak<MobilePlatformBridge> = Arc::downgrade(&engine.bridge);
+        assert!(weak_bridge.upgrade().is_some());
+
+        drop(engine);
+        assert!(
+            weak_bridge.upgrade().is_none(),
+            "MobilePlatformBridge must drop cleanly with no Arc cycle"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ordered_snapshots_never_deadlock_on_reentrant_callback() {
+        let sink = Arc::new(TestSink::default());
+        let (root, inbox) = temp_inbox("reentrant");
+        let device = DeviceInfo::new(
+            DeviceId::new("test-reentrant"),
+            "Test iPhone".to_owned(),
+            Platform::Ios,
+            DeviceRole::Pocket,
+            DisplaySpec::from_diagonal_inches(1080, 2400, 6.5, 3.0),
+            DeviceCapabilities::mobile_pocket(),
+        );
+
+        let (engine, _) = MobileEngine::start(
+            MobileEngineConfig {
+                local_device: device,
+                inbox_dir: inbox,
+                bridge: MobileBridgeConfig {
+                    platform_label: "Test",
+                    log_lazy_clipboard_offer: false,
+                    screenshot_timeout_message: "timeout",
+                },
+                ui: MobileUiConfig::ios(),
+                startup_log: "ready {fp}".to_owned(),
+            },
+            Arc::clone(&sink) as Arc<dyn MobileHostSink>,
+        )
+        .expect("start engine");
+
+        let engine = Arc::new(engine);
+        let eng_for_cb = Arc::clone(&engine);
+        *sink.on_event.lock().expect("cb") = Some(Arc::new(move |val| {
+            if val.get("type").and_then(Value::as_str) == Some("ui_snapshot") {
+                // Reentrant call back into engine from host callback must never deadlock.
+                let _ = eng_for_cb.snapshot_value();
+            }
+        }));
+
+        engine
+            .dispatch_action(r#"{"action":"table_set_message","circle":null,"message":"hi"}"#)
+            .expect("dispatch message");
+        engine
+            .dispatch_action(r#"{"action":"clear_personal_message"}"#)
+            .expect("clear message");
+
+        engine.shutdown();
+        let events = sink.events.lock().expect("events");
+        let versions: Vec<u64> = events
+            .iter()
+            .filter(|v| v.get("type").and_then(Value::as_str) == Some("ui_snapshot"))
+            .filter_map(|v| v["snapshot"]["snapshot_version"].as_u64())
+            .collect();
+        assert!(versions.len() >= 2);
+        assert!(
+            versions.windows(2).all(|w| w[0] < w[1]),
+            "snapshot_version must arrive strictly increasing: {versions:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shelf_watchdog_survives_continuous_progress_and_fires_when_stalled() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test rt");
+        let sink = Arc::new(TestSink::default());
+        let events = OrderedEventQueue::start(99, Arc::clone(&sink) as Arc<dyn MobileHostSink>);
+        let ui = Arc::new(Mutex::new(MobileUiStore::with_engine_id(
+            MobileUiConfig::ios(),
+            "SELF".into(),
+            99,
+        )));
+
+        let (pid, attempt, seq) = {
+            let mut store = ui.lock().unwrap();
+            store.apply_runtime_event(&json!({
+                "type": "personal",
+                "event": "roster",
+                "joined": true,
+                "blocked": false,
+                "pairing": false,
+                "remaining": 0,
+                "pending": null,
+                "updates": null,
+                "members": [{
+                    "fingerprint": "fp-1",
+                    "name": "Mac",
+                    "platform": "macos",
+                    "code": "AAAA-1111",
+                    "paused": false,
+                    "input": true,
+                    "route": "route-1",
+                    "id": "mac-1"
+                }]
+            }));
+            store.apply_runtime_event(&json!({
+                "type": "personal",
+                "event": "offer",
+                "route": "route-1",
+                "token": 77,
+                "source": "Mac",
+                "name": "huge.iso",
+                "bytes": 1_073_741_824,
+                "count": 1
+            }));
+            store
+                .prepare_action(MobileAction::TakeShelf { payload_id: 77 })
+                .shelf_watchdog
+                .expect("watchdog token")
+        };
+
+        rt.block_on(async {
+            spawn_shelf_watchdog(
+                &Handle::current(),
+                Arc::clone(&ui),
+                Arc::clone(&events),
+                pid,
+                attempt,
+                seq,
+                Duration::from_millis(60),
+            );
+            // Send continuous progress for 150ms (> 2x timeout): must stay receiving!
+            for step in 1..=5u64 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let mut store = ui.lock().unwrap();
+                store.apply_runtime_event(&json!({
+                    "type": "personal",
+                    "event": "shelf_progress",
+                    "token": 77,
+                    "bytes": step * 10_000_000
+                }));
+                assert!(
+                    store.snapshot().files.parked_items[0].receiving,
+                    "healthy progressing transfer must not time out at step {step}"
+                );
+            }
+            // Now stall for > 2x timeout -> watchdog must flip receiving=false and set error.
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let snap = ui.lock().unwrap().snapshot();
+            assert!(!snap.files.parked_items[0].receiving);
+            assert_eq!(snap.files.parked_items[0].action_label, "重试");
+        });
+        events.close_and_join();
+    }
+}

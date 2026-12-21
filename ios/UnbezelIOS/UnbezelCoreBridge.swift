@@ -74,6 +74,17 @@ final class UnbezelCoreBridge {
         return Self.parseJson(raw.withCString { consumeCString(unbezel_ios_personal($0)) })
     }
 
+    func dispatchAction(_ action: [String: Any]) -> [String: Any] {
+        guard let data = try? JSONSerialization.data(withJSONObject: action),
+              let raw = String(data: data, encoding: .utf8) else { return ["ok": false, "error": "设备请求无效"] }
+        return Self.parseJson(raw.withCString { consumeCString(unbezel_ios_dispatch_action($0)) })
+    }
+
+    func getSnapshotData() -> Data? {
+        let raw = consumeCString(unbezel_ios_get_snapshot())
+        return raw.data(using: .utf8)
+    }
+
     func pushClipboard(_ text: String) {
         text.withCString { cText in
             unbezel_ios_push_clipboard(cText)

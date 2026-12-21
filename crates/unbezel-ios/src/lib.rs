@@ -1,42 +1,45 @@
-//! iOS / iPadOS C-ABI static library (`libunbezel_ios.a` -> `UnbezelCore.xcframework`)
-//! embedding `unbezel`'s QUIC 3-lane transport, lazy clipboard, BLAKE3 Spatial Shelf,
-//! and remote desktop preview / control engine.
+//! Thin iOS / iPadOS C-ABI static library (`libunbezel_ios.a` -> `UnbezelCore.xcframework`)
+//! delegating runtime, platform bridge, and authoritative mobile UI state projection
+//! to [`unbezel_mobile::MobileEngine`].
 
 #![allow(unsafe_code)]
 
 mod bridge;
 
-use crate::bridge::{IosPlatformBridge, UnbezelEventCallback};
-use serde_json::json;
-use std::collections::HashSet;
-use std::ffi::{CStr, CString, c_char, c_void};
 use std::{
+    collections::HashSet,
+    ffi::{CStr, CString, c_char, c_void},
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
-use tokio::runtime::Runtime;
+
+use serde_json::json;
+use unbezel_mobile::{MobileBridgeConfig, MobileEngine, MobileEngineConfig, MobileUiConfig};
 use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
 use unbezel_runtime::{
     extract_sms_otp, mobile_link,
     mobile_space::{MobileSpace, push_otp_oneshot_detailed, push_otp_oneshot_with_space},
-    split_platform_bundle,
 };
 
-struct IosEngine {
-    personal: MobileSpace,
-    bridge: Arc<IosPlatformBridge>,
-    rt: Runtime,
-}
+use crate::bridge::{IosHostSink, UnbezelEventCallback};
 
-static ENGINE: OnceLock<Mutex<Option<IosEngine>>> = OnceLock::new();
+static ENGINE: OnceLock<Mutex<Option<Arc<MobileEngine>>>> = OnceLock::new();
 /// Serializes cold-start roster access in one-shot `AppIntents` against `init_inner`
 /// so two independent `PersonalSpace` instances never open or write the on-disk roster concurrently.
 static ROSTER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn engine_cell() -> &'static Mutex<Option<IosEngine>> {
+fn engine_cell() -> &'static Mutex<Option<Arc<MobileEngine>>> {
     ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+fn current_engine() -> Result<Arc<MobileEngine>, String> {
+    let guard = engine_cell().lock().map_err(|_| "engine lock".to_owned())?;
+    guard
+        .as_ref()
+        .map(Arc::clone)
+        .ok_or_else(|| "engine not initialized".to_owned())
 }
 
 fn roster_lock() -> &'static Mutex<()> {
@@ -174,61 +177,71 @@ fn init_inner(
         display,
         caps,
     );
-    let id_path = inbox
-        .parent()
-        .unwrap_or(&inbox)
-        .join("unbezel-identity.json");
-    let _roster_guard = roster_lock().lock().map_err(|_| "roster lock")?;
-    let (identity, space) = MobileSpace::load(&id_path, clean_id)?;
-    let fingerprint = identity.fingerprint().to_string();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .map_err(|e| format!("build tokio runtime: {e}"))?;
-
-    let (bridge, bundle) = IosPlatformBridge::new(callback, user_data, display);
-    let (services, _) = split_platform_bundle(bundle)?;
-
-    let mut guard = engine_cell().lock().expect("engine lock");
-    drop(guard.take());
-
-    bridge.emit_log(
-        "ok",
-        &format!(
-            "Unbezel iOS 引擎就绪 | ID={clean_id} | Role={dev_role:?} | {}x{}px ({:.0}x{:.0}mm) | FP={fingerprint}",
-            display.pixel_width,
-            display.pixel_height,
-            display.physical_width_mm,
-            display.physical_height_mm
-        ),
+    let startup_log = format!(
+        "Unbezel iOS 引擎就绪 | ID={clean_id} | Role={dev_role:?} | {}x{}px ({:.0}x{:.0}mm) | FP={{fp}}",
+        display.pixel_width,
+        display.pixel_height,
+        display.physical_width_mm,
+        display.physical_height_mm
     );
 
-    let personal = {
-        let _enter = rt.enter();
-        let output = Arc::clone(&bridge);
-        MobileSpace::start(
-            local_device,
-            identity,
-            space,
-            services,
-            inbox,
-            move |event| output.emit_event(&event),
-        )?
+    let _roster_guard = roster_lock().lock().map_err(|_| "roster lock")?;
+    let previous = {
+        let mut guard = engine_cell()
+            .lock()
+            .map_err(|_| "engine lock".to_owned())?;
+        guard.take()
     };
-    let personal_info = personal.info();
-    *guard = Some(IosEngine {
-        personal,
-        bridge,
-        rt,
-    });
+    if let Some(prev) = previous {
+        prev.shutdown();
+        drop(prev);
+    }
 
+    let sink = Arc::new(IosHostSink::new(callback, user_data));
+    let (engine, summary) = MobileEngine::start(
+        MobileEngineConfig {
+            local_device,
+            inbox_dir: inbox,
+            bridge: MobileBridgeConfig {
+                platform_label: "iOS",
+                log_lazy_clipboard_offer: false,
+                screenshot_timeout_message:
+                    "iOS in-app screenshot timed out (keep Unbezel in foreground to capture)",
+            },
+            ui: MobileUiConfig::ios(),
+            startup_log,
+        },
+        sink,
+    )?;
+
+    let engine = Arc::new(engine);
+    {
+        let mut guard = engine_cell()
+            .lock()
+            .map_err(|_| "engine lock".to_owned())?;
+        *guard = Some(engine);
+    }
     Ok(json!({
         "ok": true,
-        "fingerprint": fingerprint,
-        "personal": personal_info,
+        "engine_id": summary.engine_id,
+        "fingerprint": summary.fingerprint,
+        "personal": summary.personal,
+        "snapshot": summary.snapshot,
         "role": format!("{dev_role:?}"),
     }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_dispatch_action(action_json: *const c_char) -> *mut c_char {
+    let raw = read_c_str(action_json);
+    let res = current_engine().and_then(|eng| eng.dispatch_action(&raw));
+    json_result(res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_get_snapshot() -> *mut c_char {
+    let res = current_engine().and_then(|eng| eng.snapshot_value());
+    json_result(res)
 }
 
 #[unsafe(no_mangle)]
@@ -237,13 +250,8 @@ pub extern "C" fn unbezel_ios_push_clipboard(text: *const c_char) {
     if val.is_empty() {
         return;
     }
-    if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        let seq = eng.bridge.update_local_clipboard(val);
-        let _ = eng
-            .personal
-            .request(&json!({"action":"publish", "sequence": seq}).to_string());
+    if let Ok(eng) = current_engine() {
+        eng.push_clipboard(val);
     }
 }
 
@@ -261,22 +269,16 @@ pub extern "C" fn unbezel_ios_extract_otp(text: *const c_char) -> *mut c_char {
     into_c_string(&out.to_string())
 }
 
-fn snapshot_live_engine() -> Option<(MobileSpace, Arc<IosPlatformBridge>, tokio::runtime::Handle)> {
-    engine_cell().lock().ok().and_then(|guard| {
-        guard.as_ref().map(|eng| {
-            (
-                eng.personal.clone(),
-                Arc::clone(&eng.bridge),
-                eng.rt.handle().clone(),
-            )
-        })
-    })
+fn snapshot_live_engine() -> Option<(MobileSpace, tokio::runtime::Handle)> {
+    engine_cell()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|eng| (eng.personal_handle(), eng.runtime_handle())))
 }
 
 fn push_otp_live(code: &str, sender: Option<&str>) -> Result<usize, String> {
-    let (personal, _bridge, handle) =
+    let (personal, handle) =
         snapshot_live_engine().ok_or_else(|| "engine not initialized".to_owned())?;
-    // Keep sensitive OTP payloads separate from ordinary clipboard bridge state.
     handle.block_on(personal.push_otp(code.to_owned(), sender.map(str::to_owned)))
 }
 
@@ -296,7 +298,6 @@ pub extern "C" fn unbezel_ios_push_otp(
 #[allow(clippy::too_many_arguments)]
 fn run_live_or_shared_oneshot(
     personal: &MobileSpace,
-    bridge: &Arc<IosPlatformBridge>,
     handle: &tokio::runtime::Handle,
     local_device: DeviceInfo,
     code_str: String,
@@ -307,7 +308,6 @@ fn run_live_or_shared_oneshot(
 ) -> Result<serde_json::Value, String> {
     let space = personal.space();
     if !space.joined() || space.is_blocked() {
-        // Fail closed against the authoritative live space; never re-open an older on-disk roster.
         return Ok(json!({
             "ok": true,
             "sent": 0,
@@ -322,21 +322,19 @@ fn run_live_or_shared_oneshot(
     let mut all_excluded = exclude_fps;
     let mut used_live = false;
 
-    if all_excluded.is_empty() && extra_nearby.is_empty() {
-        let _ = bridge;
-        if let Ok(live_report) =
+    if all_excluded.is_empty()
+        && extra_nearby.is_empty()
+        && let Ok(live_report) =
             handle.block_on(personal.push_otp_confirmed(code_str.clone(), clean_sender.clone()))
-            && !live_report.confirmed_fps.is_empty()
-        {
-            used_live = true;
-            for fp in live_report.confirmed_fps {
-                all_excluded.insert(fp.clone());
-                newly_confirmed.push(fp);
-            }
+        && !live_report.confirmed_fps.is_empty()
+    {
+        used_live = true;
+        for fp in live_report.confirmed_fps {
+            all_excluded.insert(fp.clone());
+            newly_confirmed.push(fp);
         }
     }
-    // Always recompute remaining eligible peers from the authoritative live roster so a
-    // live actor timeout or transport error never suppresses cached/Bonjour fallback.
+
     let mut remaining = space
         .devices()
         .into_iter()
@@ -466,11 +464,9 @@ pub extern "C" fn unbezel_ios_push_otp_oneshot(
 
         let budget = Duration::from_millis(u64::from(timeout_ms.clamp(1000, 15_000)));
 
-        // 1. If the live engine is running, always reuse its authoritative PersonalSpace.
-        if let Some((personal, bridge, handle)) = snapshot_live_engine() {
+        if let Some((personal, handle)) = snapshot_live_engine() {
             return run_live_or_shared_oneshot(
                 &personal,
-                &bridge,
                 &handle,
                 local_device,
                 code_str,
@@ -481,13 +477,11 @@ pub extern "C" fn unbezel_ios_push_otp_oneshot(
             );
         }
 
-        // 2. Cold-start path: serialize disk roster access against `init_inner`.
         let roster_guard = roster_lock().lock().map_err(|_| "roster lock")?;
-        if let Some((personal, bridge, handle)) = snapshot_live_engine() {
+        if let Some((personal, handle)) = snapshot_live_engine() {
             drop(roster_guard);
             return run_live_or_shared_oneshot(
                 &personal,
-                &bridge,
                 &handle,
                 local_device,
                 code_str,
@@ -526,19 +520,11 @@ pub extern "C" fn unbezel_ios_push_otp_oneshot(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_set_allow_agent(allow_agent: bool) {
-    if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        let _ = eng
-            .personal
-            .request(&json!({"action":"permission", "allow":allow_agent}).to_string());
-        eng.bridge.emit_log(
-            if allow_agent { "warn" } else { "info" },
-            if allow_agent {
-                "已开启远端 AI 应用内截屏与状态读取"
-            } else {
-                "已关闭远端 AI 访问"
-            },
+    if let Ok(eng) = current_engine() {
+        eng.set_allow_agent(
+            allow_agent,
+            "已开启远端 AI 应用内截屏与状态读取",
+            "已关闭远端 AI 访问",
         );
     }
 }
@@ -568,10 +554,8 @@ pub unsafe extern "C" fn unbezel_ios_complete_screenshot(
         Ok((width.max(1), height.max(1), bytes))
     };
 
-    if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        eng.bridge.complete_screenshot(request_id, result);
+    if let Ok(eng) = current_engine() {
+        eng.complete_screenshot(request_id, result);
     }
 }
 
@@ -581,15 +565,11 @@ pub extern "C" fn unbezel_ios_detect_lan_ip() -> *mut c_char {
     into_c_string(&json!({ "ip": ip }).to_string())
 }
 
-fn personal_request(raw: &str) -> Result<serde_json::Value, String> {
-    let guard = engine_cell().lock().map_err(|_| "engine lock")?;
-    let eng = guard.as_ref().ok_or("engine not initialized")?;
-    eng.personal.request(raw)
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_personal(request: *const c_char) -> *mut c_char {
-    json_result(personal_request(&read_c_str(request)))
+    let raw = read_c_str(request);
+    let res = current_engine().and_then(|eng| eng.personal_request(&raw));
+    json_result(res)
 }
 
 #[cfg(test)]
@@ -600,23 +580,26 @@ mod tests {
         let s = read_c_str(event_json);
         let events = unsafe { &*(user_data.cast::<Mutex<Vec<String>>>()) };
         events.lock().expect("events lock").push(s);
+        // Reentrantly query snapshot over C-ABI during callback to verify zero lock inversion.
+        let snap_ptr = unbezel_ios_get_snapshot();
+        unsafe { unbezel_ios_free_string(snap_ptr) };
     }
 
     #[test]
-    fn c_abi_init_starts_personal_listener_and_returns_lan_ip() {
+    fn c_abi_init_dispatch_reentrant_callback_and_shutdown() {
         let collected = Box::new(Mutex::new(Vec::<String>::new()));
         let user_ptr = std::ptr::from_ref(&*collected).cast_mut().cast::<c_void>();
 
         let id = CString::new("ipad-test").unwrap();
         let name = CString::new("iPad Air M4").unwrap();
         let role = CString::new("pocket").unwrap();
-        let inbox = CString::new(
-            std::env::temp_dir()
-                .join("unbezel-ios-test")
-                .to_string_lossy()
-                .as_ref(),
-        )
-        .unwrap();
+        let test_root = std::env::temp_dir().join(format!(
+            "unbezel-ios-cabi-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_root);
+        let inbox_path = test_root.join("inbox");
+        let inbox = CString::new(inbox_path.to_string_lossy().as_ref()).unwrap();
 
         let init_ptr = unbezel_ios_init(
             id.as_ptr(),
@@ -635,9 +618,25 @@ mod tests {
             serde_json::from_str(&read_c_str(init_ptr)).expect("valid init json");
         unsafe { unbezel_ios_free_string(init_ptr) };
         assert_eq!(init_json["ok"], true);
+        assert!(init_json["engine_id"].as_u64().unwrap_or(0) > 0);
         assert_eq!(init_json["role"], "Pocket");
-
         assert!(init_json["personal"]["port"].as_u64().unwrap_or(0) > 0);
+        assert!(init_json["snapshot"]["personal"]["device_count_text"].is_string());
+
+        let act = CString::new(r#"{"action":"table_set_message","circle":null,"message":"ok"}"#)
+            .unwrap();
+        let act_ptr = unbezel_ios_dispatch_action(act.as_ptr());
+        let act_json: serde_json::Value =
+            serde_json::from_str(&read_c_str(act_ptr)).expect("valid action json");
+        unsafe { unbezel_ios_free_string(act_ptr) };
+        assert_eq!(act_json["ok"], true);
+
+        let snap_ptr = unbezel_ios_get_snapshot();
+        let snap_json: serde_json::Value =
+            serde_json::from_str(&read_c_str(snap_ptr)).expect("valid snapshot json");
+        unsafe { unbezel_ios_free_string(snap_ptr) };
+        assert!(snap_json["table"]["footer_hint"].is_string());
+        assert!(snap_json["snapshot_version"].as_u64().unwrap_or(0) >= 2);
 
         let ip_ptr = unbezel_ios_detect_lan_ip();
         let ip_json: serde_json::Value =
@@ -645,8 +644,11 @@ mod tests {
         unsafe { unbezel_ios_free_string(ip_ptr) };
         assert!(ip_json.get("ip").is_some());
 
-        // Clear engine before dropping `collected` so no late callback touches freed memory.
-        *engine_cell().lock().expect("engine lock") = None;
+        let prev = engine_cell().lock().expect("engine lock").take();
+        if let Some(eng) = prev {
+            eng.shutdown();
+            drop(eng);
+        }
         assert!(!collected.lock().expect("events lock").is_empty());
     }
 

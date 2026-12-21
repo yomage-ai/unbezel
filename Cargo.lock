@@ -3523,11 +3523,10 @@ version = "0.2.14"
 dependencies = [
  "jni 0.21.1",
  "serde_json",
- "tokio",
+ "unbezel-mobile",
  "unbezel-platform",
  "unbezel-proto",
  "unbezel-runtime",
- "unbezel-transport",
 ]
 
 [[package]]
@@ -3584,7 +3583,18 @@ dependencies = [
 name = "unbezel-ios"
 version = "0.2.14"
 dependencies = [
- "base64 0.22.1",
+ "serde_json",
+ "tokio",
+ "unbezel-mobile",
+ "unbezel-platform",
+ "unbezel-proto",
+ "unbezel-runtime",
+]
+
+[[package]]
+name = "unbezel-mobile"
+version = "0.2.14"
+dependencies = [
  "serde",
  "serde_json",
  "tokio",

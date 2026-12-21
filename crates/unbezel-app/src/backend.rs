@@ -4518,7 +4518,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             | HubNotification::SpaceSyncReady { .. }
             | HubNotification::SpaceSyncReceived { .. }
             | HubNotification::LayoutSyncReady { .. }
-            | HubNotification::DeskLayoutSyncReceived { .. } => {}
+            | HubNotification::DeskLayoutSyncReceived { .. }
+            | HubNotification::BulkReceiveFailed { .. }
+            | HubNotification::ShelfReceiveProgress { .. } => {}
             HubNotification::UipiBlocked { count } => {
                 st.push_diag_log(
                     "warn",

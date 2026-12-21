@@ -94,7 +94,7 @@ Mac、Windows、Android、iPhone 和 iPad 都可以发起共享。选择对方�
 
 ```text
 unbezel/
-├── android/               # Android 应用与无障碍服务
+├── android/               # Android Jetpack Compose 应用与无障碍服务
 ├── ios/                   # iOS / iPadOS SwiftUI 应用与 XCFramework 桥接
 ├── docs/
 │   ├── product-roadmap.md # 产品定位、优先级与验收场景
@@ -108,8 +108,9 @@ unbezel/
 │   └── package-mac-app.sh
 └── crates/
     ├── unbezel-app/       # 纯 Rust (CPUI) 桌面应用、多设备布局、独立实时画面与更新器
-    ├── unbezel-android/   # Android JNI 桥接与设备会话
-    ├── unbezel-ios/       # iOS C-ABI 静态库桥接
+    ├── unbezel-mobile/    # Android / iOS 共用移动引擎、平台桥接与 UI 状态投影
+    ├── unbezel-android/   # Android JNI 薄壳桥接
+    ├── unbezel-ios/       # iOS C-ABI 薄壳静态库桥接
     ├── unbezel-proto/     # 设备、焦点、输入、共享圈与授权协议 + postcard 零分配编解码
     ├── unbezel-core/      # 纯内存桌面空间状态机：毫米拼接、防误触、防卡键、智能键位、惰性剪贴板
     ├── unbezel-transport/ # mDNS+UDP 自动发现、Ed25519 双向 TLS QUIC 三信道隔离、BLAKE3 流式传输与自愈重连

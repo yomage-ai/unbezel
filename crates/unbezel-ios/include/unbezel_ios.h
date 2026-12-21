@@ -35,6 +35,12 @@ char * _Nonnull unbezel_ios_init(
 /// Submit a signed personal-space command. Results arrive through the event callback.
 char * _Nonnull unbezel_ios_personal(const char * _Nonnull request);
 
+/// Dispatch a typed MobileAction JSON payload to the shared Rust UI projector & runtime.
+char * _Nonnull unbezel_ios_dispatch_action(const char * _Nonnull action_json);
+
+/// Read the latest authoritative MobileUiSnapshot JSON from Rust.
+char * _Nonnull unbezel_ios_get_snapshot(void);
+
 /// Updates local clipboard text cache and immediately publishes a lazy offer to the peer.
 void unbezel_ios_push_clipboard(const char * _Nonnull text);
 

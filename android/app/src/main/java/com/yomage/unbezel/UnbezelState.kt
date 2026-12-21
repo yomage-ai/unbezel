@@ -4,6 +4,13 @@ import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -19,26 +26,6 @@ data class DiscoveredDesktopPeer(
     val supportsTables: Boolean = false
 )
 
-data class ParkedShelfItem(
-    val payloadId: Long,
-    val source: String,
-    val summary: String,
-    val totalBytes: Long,
-    val fileCount: Int = 1,
-    val receivedCount: Int = 0,
-    val receiving: Boolean = false,
-    val expired: Boolean = false,
-    val error: String? = null
-)
-
-data class ReceivedFileItem(
-    val name: String,
-    val savedPath: String,
-    val bytes: Long,
-    val blake3: String,
-    val timeText: String
-)
-
 data class LogEntryItem(
     val timestamp: String,
     val level: String,
@@ -51,36 +38,194 @@ data class UiNotice(
     val message: String
 )
 
+data class LocalDeviceInfo(
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val lanIp: String = "",
+    val displaySummary: String = "",
+    val fingerprint: String = "",
+)
+
+data class RemoteScreenshotFrame(
+    val bitmap: Bitmap,
+    val route: String,
+    val frameSeq: Long,
+)
+
+/**
+ * Reactive state holder bridging Rust `MobileUiSnapshot` + Android native services to Jetpack Compose.
+ */
 object UnbezelState {
+    private const val MAX_TABLE_PREVIEWS = 64
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
-    private val noticeListeners = CopyOnWriteArrayList<(UiNotice) -> Unit>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val noticeSeq = AtomicLong(0)
 
-    @Volatile var localDeviceId: String = ""
-    @Volatile var localDeviceName: String = ""
-    @Volatile var lanIp: String = ""
-    @Volatile var displaySummary: String = ""
-    @Volatile var fingerprint: String = ""
-    @Volatile var accessibilityConnected: Boolean = false
-    @Volatile var notificationListenerConnected: Boolean = false
+    private val _snapshot = MutableStateFlow(MobileUiSnapshot())
+    val snapshot: StateFlow<MobileUiSnapshot> = _snapshot.asStateFlow()
 
-    // Clipboard state (aligned with iOS WorkspaceTabView)
-    @Volatile var clipboardStatus: String = "等待连接后同步"
-    @Volatile var lastRemoteClipboard: String = ""
+    private val _deviceInfo = MutableStateFlow(LocalDeviceInfo())
+    val deviceInfo: StateFlow<LocalDeviceInfo> = _deviceInfo.asStateFlow()
 
-    // Remote desktop preview & touch control (aligned with iOS RemotePreviewTabView)
-    @Volatile var remoteScreenshot: Bitmap? = null
-    @Volatile var remoteLogicalWidth: Float = 0f
-    @Volatile var remoteLogicalHeight: Float = 0f
-    @Volatile var isLoadingScreenshot: Boolean = false
-    @Volatile var remoteError: String? = null
+    private val _remoteScreenshot = MutableStateFlow<RemoteScreenshotFrame?>(null)
+    val remoteScreenshot: StateFlow<RemoteScreenshotFrame?> = _remoteScreenshot.asStateFlow()
+
+    private val _tablePreviews = MutableStateFlow<Map<String, Bitmap>>(emptyMap())
+    val tablePreviews: StateFlow<Map<String, Bitmap>> = _tablePreviews.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<LogEntryItem>>(emptyList())
+    val logs: StateFlow<List<LogEntryItem>> = _logs.asStateFlow()
+
+    private val _accessibilityConnected = MutableStateFlow(false)
+    val accessibilityConnectedFlow: StateFlow<Boolean> = _accessibilityConnected.asStateFlow()
+
+    private val _notificationListenerConnected = MutableStateFlow(false)
+    val notificationListenerConnectedFlow: StateFlow<Boolean> = _notificationListenerConnected.asStateFlow()
+
+    private val _otpClipboardOverride = MutableStateFlow<String?>(null)
+    val otpClipboardOverride: StateFlow<String?> = _otpClipboardOverride.asStateFlow()
+
+    private val _notices = MutableSharedFlow<UiNotice>(extraBufferCapacity = 32)
+    val notices: SharedFlow<UiNotice> = _notices.asSharedFlow()
 
     val discoveredPeers = LinkedHashMap<String, DiscoveredDesktopPeer>()
-    val parkedShelf = ArrayList<ParkedShelfItem>()
-    val receivedFiles = ArrayList<ReceivedFileItem>()
-    val logs = ArrayDeque<LogEntryItem>(150)
+    private val logBuffer = ArrayDeque<LogEntryItem>(150)
+
+    val isConnected: Boolean
+        get() = _snapshot.value.personal.canShare
+
+    var localDeviceId: String
+        get() = _deviceInfo.value.deviceId
+        set(value) { _deviceInfo.update { it.copy(deviceId = value) } }
+
+    var localDeviceName: String
+        get() = _deviceInfo.value.deviceName
+        set(value) { _deviceInfo.update { it.copy(deviceName = value) } }
+
+    var lanIp: String
+        get() = _deviceInfo.value.lanIp
+        set(value) { _deviceInfo.update { it.copy(lanIp = value) } }
+
+    var displaySummary: String
+        get() = _deviceInfo.value.displaySummary
+        set(value) { _deviceInfo.update { it.copy(displaySummary = value) } }
+
+    var fingerprint: String
+        get() = _deviceInfo.value.fingerprint
+        set(value) { _deviceInfo.update { it.copy(fingerprint = value) } }
+
+    var accessibilityConnected: Boolean
+        get() = _accessibilityConnected.value
+        set(value) { _accessibilityConnected.value = value }
+
+    var notificationListenerConnected: Boolean
+        get() = _notificationListenerConnected.value
+        set(value) { _notificationListenerConnected.value = value }
+
+    /** Allows background SMS OTP manager to surface status without racing Rust snapshot updates. */
+    var clipboardStatus: String
+        get() = _otpClipboardOverride.value ?: _snapshot.value.clipboard.statusText
+        set(value) { _otpClipboardOverride.value = value }
+
+    /**
+     * Applies an authoritative Rust snapshot, enforcing strict `(engineId, snapshotVersion)`
+     * monotonicity and pruning stale preview/screenshot caches.
+     */
+    fun updateSnapshot(next: MobileUiSnapshot): Boolean {
+        val prev = _snapshot.value
+        if (next.engineId > 0L && prev.engineId > 0L) {
+            if (next.engineId < prev.engineId) return false
+            if (next.engineId == prev.engineId && next.snapshotVersion < prev.snapshotVersion) return false
+        } else if (next.engineId == prev.engineId && next.snapshotVersion > 0L && next.snapshotVersion < prev.snapshotVersion) {
+            return false
+        }
+
+        if (next.clipboard.statusText != prev.clipboard.statusText) {
+            _otpClipboardOverride.value = null
+        }
+        val sourceFiles = if (next.engineId > prev.engineId &&
+            next.snapshotVersion <= 1L &&
+            next.files.receivedFiles.isEmpty() &&
+            prev.files.receivedFiles.isNotEmpty()
+        ) {
+            prev.files.receivedFiles
+        } else {
+            next.files.receivedFiles
+        }
+        val enrichedFiles = sourceFiles.map { f ->
+            if (f.timeText.isNotEmpty()) f
+            else {
+                val existing = prev.files.receivedFiles.find { it.savedPath == f.savedPath }
+                val ts = existing?.timeText?.takeIf { it.isNotEmpty() }
+                    ?: synchronized(timeFmt) { timeFmt.format(Date()) }
+                f.copy(timeText = ts)
+            }
+        }
+        val patched = next.copy(files = next.files.copy(receivedFiles = enrichedFiles))
+        _snapshot.value = patched
+        if (patched.fingerprint.isNotEmpty() && _deviceInfo.value.fingerprint != patched.fingerprint) {
+            _deviceInfo.update { it.copy(fingerprint = patched.fingerprint) }
+        }
+
+        // Drop decoded remote screenshot if route changed or Rust cleared the frame.
+        val currentFrame = _remoteScreenshot.value
+        if (!patched.remote.hasFrame && currentFrame != null && patched.remote.viewTarget != currentFrame.route) {
+            _remoteScreenshot.value = null
+        } else if (!patched.remote.hasFrame && !patched.remote.isLoading) {
+            _remoteScreenshot.value = null
+        } else if (currentFrame != null && patched.remote.viewTarget != currentFrame.route) {
+            _remoteScreenshot.value = null
+        }
+
+        // Prune Coffee Table previews for recalled/removed cards or exited circles.
+        val validKeys = patched.table.allPreviewKeys.toHashSet()
+        _tablePreviews.update { current ->
+            if (current.keys.all { it in validKeys }) current
+            else current.filterKeys { it in validKeys }
+        }
+
+        notifyChanged()
+        return true
+    }
+
+    fun resetRuntimeSnapshot(preserveReceivedFiles: Boolean = true) {
+        val prev = _snapshot.value
+        val keptFiles = if (preserveReceivedFiles) prev.files.receivedFiles else emptyList()
+        _snapshot.value = MobileUiSnapshot(
+            engineId = prev.engineId,
+            snapshotVersion = 0L,
+            fingerprint = _deviceInfo.value.fingerprint,
+            files = FilesUiSnapshot(receivedFiles = keptFiles),
+        )
+        _remoteScreenshot.value = null
+        _tablePreviews.value = emptyMap()
+        _otpClipboardOverride.value = null
+        notifyChanged()
+    }
+
+    fun setRemoteScreenshot(frame: RemoteScreenshotFrame?) {
+        _remoteScreenshot.value = frame
+    }
+
+    fun putTablePreview(key: String, bmp: Bitmap) {
+        if (key !in _snapshot.value.table.allPreviewKeys) return
+        val evicted = mutableListOf<String>()
+        _tablePreviews.update { current ->
+            val next = LinkedHashMap(current)
+            next.remove(key)
+            next[key] = bmp
+            while (next.size > MAX_TABLE_PREVIEWS) {
+                val oldest = next.keys.firstOrNull() ?: break
+                next.remove(oldest)
+                evicted.add(oldest)
+            }
+            next
+        }
+        if (evicted.isNotEmpty()) {
+            MobileActions.tablePreviewEvicted(evicted)
+        }
+    }
 
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)
@@ -90,29 +235,22 @@ object UnbezelState {
         listeners.remove(listener)
     }
 
-    fun addNoticeListener(listener: (UiNotice) -> Unit) {
-        noticeListeners.add(listener)
-    }
-
-    fun removeNoticeListener(listener: (UiNotice) -> Unit) {
-        noticeListeners.remove(listener)
-    }
-
     fun emitNotice(level: String, message: String) {
+        if (message.isBlank()) return
         val notice = UiNotice(noticeSeq.incrementAndGet(), level, message)
-        mainHandler.post {
-            for (l in noticeListeners) l(notice)
-        }
+        _notices.tryEmit(notice)
     }
 
     fun appendLog(level: String, msg: String) {
         val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
         val entry = LogEntryItem(ts, level, msg)
         Log.i("Unbezel", "[$ts] [${level.uppercase(Locale.US)}] $msg")
-        synchronized(logs) {
-            logs.addFirst(entry)
-            while (logs.size > 150) logs.removeLast()
+        val updated = synchronized(logBuffer) {
+            logBuffer.addFirst(entry)
+            while (logBuffer.size > 150) logBuffer.removeLast()
+            logBuffer.toList()
         }
+        _logs.value = updated
         notifyChanged()
     }
 
@@ -132,135 +270,12 @@ object UnbezelState {
         if (removed != null) notifyChanged()
     }
 
-    fun addParkedShelf(item: ParkedShelfItem) {
-        synchronized(parkedShelf) {
-            parkedShelf.removeAll { it.payloadId == item.payloadId }
-            parkedShelf.add(0, item)
-            if (parkedShelf.size > 10) parkedShelf.removeAt(parkedShelf.lastIndex)
-        }
-        notifyChanged()
-    }
-
-    /** Records one landed file in a parked batch; returns true when the entire offer is complete. */
-    fun recordParkedFileLanded(payloadId: Long): Boolean {
-        var complete = true
-        synchronized(parkedShelf) {
-            val idx = parkedShelf.indexOfFirst { it.payloadId == payloadId }
-            if (idx >= 0) {
-                val cur = parkedShelf[idx]
-                val nextCount = cur.receivedCount + 1
-                if (nextCount >= cur.fileCount.coerceAtLeast(1)) {
-                    parkedShelf.removeAt(idx)
-                    complete = true
-                } else {
-                    parkedShelf[idx] = cur.copy(receivedCount = nextCount, error = null)
-                    complete = false
-                }
-            }
-        }
-        notifyChanged()
-        return complete
-    }
-
-    fun expireParkedShelf(reason: String) {
-        var changed = false
-        synchronized(parkedShelf) {
-            for (i in parkedShelf.indices) {
-                if (!parkedShelf[i].expired) {
-                    parkedShelf[i] = parkedShelf[i].copy(
-                        receiving = false,
-                        expired = true,
-                        error = reason
-                    )
-                    changed = true
-                }
-            }
-        }
-        if (changed) notifyChanged()
-    }
-
-    fun removeParkedShelf(payloadId: Long) {
-        synchronized(parkedShelf) {
-            parkedShelf.removeAll { it.payloadId == payloadId }
-        }
-        notifyChanged()
-    }
-
-    fun markParkedReceiving(payloadId: Long) {
-        synchronized(parkedShelf) {
-            val idx = parkedShelf.indexOfFirst { it.payloadId == payloadId }
-            if (idx >= 0) {
-                parkedShelf[idx] = parkedShelf[idx].copy(receiving = true, error = null)
-            }
-        }
-        notifyChanged()
-    }
-
-    fun markParkedFailed(payloadId: Long, reason: String) {
-        synchronized(parkedShelf) {
-            val idx = parkedShelf.indexOfFirst { it.payloadId == payloadId }
-            if (idx >= 0 && parkedShelf[idx].receiving) {
-                parkedShelf[idx] = parkedShelf[idx].copy(receiving = false, error = reason)
-            }
-        }
-        notifyChanged()
-    }
-
-    fun markReceivingFailed(reason: String) {
-        var changed = false
-        synchronized(parkedShelf) {
-            for (i in parkedShelf.indices) {
-                if (parkedShelf[i].receiving) {
-                    parkedShelf[i] = parkedShelf[i].copy(receiving = false, error = reason)
-                    changed = true
-                }
-            }
-        }
-        if (changed) notifyChanged()
-    }
-
-    fun clearParkedShelf() {
-        synchronized(parkedShelf) {
-            parkedShelf.clear()
-        }
-        notifyChanged()
-    }
-
-    fun clearRemotePreview() {
-        remoteScreenshot = null
-        remoteLogicalWidth = 0f
-        remoteLogicalHeight = 0f
-        isLoadingScreenshot = false
-        remoteError = null
-    }
-
-    fun addReceivedFile(name: String, savedPath: String, bytes: Long, blake3: String) {
-        val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
-        synchronized(receivedFiles) {
-            receivedFiles.add(0, ReceivedFileItem(name, savedPath, bytes, blake3, ts))
-            if (receivedFiles.size > 20) receivedFiles.removeAt(receivedFiles.lastIndex)
-        }
-        notifyChanged()
-    }
-
     fun snapshotPeers(): List<DiscoveredDesktopPeer> = synchronized(discoveredPeers) {
         discoveredPeers.values.toList()
     }
 
-    fun snapshotParkedShelf(): List<ParkedShelfItem> = synchronized(parkedShelf) {
-        parkedShelf.toList()
-    }
-
-    fun snapshotReceivedFiles(): List<ReceivedFileItem> = synchronized(receivedFiles) {
-        receivedFiles.toList()
-    }
-
-    fun snapshotLogEntries(): List<LogEntryItem> = synchronized(logs) {
-        logs.toList()
-    }
-
-    fun exportLogsText(): String = synchronized(logs) {
-        logs.joinToString("\n") { "[${it.timestamp}] [${it.level.uppercase(Locale.US)}] ${it.message}" }
+    fun exportLogsText(): String = synchronized(logBuffer) {
+        logBuffer.joinToString("\n") { "[${it.timestamp}] [${it.level.uppercase(Locale.US)}] ${it.message}" }
     }
 
     fun notifyChanged() {

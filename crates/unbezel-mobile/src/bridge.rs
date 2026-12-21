@@ -1,0 +1,536 @@
+//! Shared `unbezel-platform` bridge for mobile hosts (Android JNI & iOS C-ABI).
+//!
+//! Unifies pointer/key/button state tracking, local clipboard cache, and synchronous
+//! screenshot completion channels behind a single `MobileHostSink` trait.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+use unbezel_platform::{
+    ClipboardBackend, EdgeCatcher, HookLatencySnapshot, InputCapture, InputInjector,
+    LocalClipboardMeta, PlatformBundle, PlatformError, PlatformEvent, ScreenCapture,
+};
+use unbezel_proto::{
+    ButtonState, CapturedScreen, DeviceId, DisplaySpec, Edge, KeyCode, KeyState, MouseButton,
+    PayloadId, PayloadOffer, ScreenCaptureRequest,
+};
+
+type ShotReplyTx = mpsc::SyncSender<Result<(u32, u32, Vec<u8>), String>>;
+type ClipboardWriteHook = Arc<dyn Fn(&str, bool, bool) + Send + Sync>;
+
+/// Process-wide monotonically increasing screenshot request ID so late completions from
+/// an earlier engine generation can never collide with a replacement bridge.
+static NEXT_SHOT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct PendingShots {
+    closed: bool,
+    map: HashMap<u64, ShotReplyTx>,
+}
+
+/// Static platform options differentiating Android and iOS bridge capabilities.
+#[derive(Debug, Clone, Copy)]
+pub struct MobileBridgeConfig {
+    pub platform_label: &'static str,
+    pub log_lazy_clipboard_offer: bool,
+    pub screenshot_timeout_message: &'static str,
+}
+
+/// Host callbacks implemented once by Android (JNI) and once by iOS (C-ABI).
+pub trait MobileHostSink: Send + Sync + std::fmt::Debug {
+    fn on_ui_event(&self, payload: &serde_json::Value);
+    fn on_log(&self, level: &str, message: &str);
+    fn on_clipboard_write(
+        &self,
+        source: Option<&str>,
+        offer_id: Option<u64>,
+        text: &str,
+        sensitive: bool,
+        auto_sync: bool,
+    );
+    fn on_screenshot_request(&self, request_id: u64, max_width: u32);
+
+    fn on_pointer_move(&self, _x_px: f32, _y_px: f32, _visible: bool) {}
+    fn on_mouse_button(&self, _x_px: f32, _y_px: f32, _button: MouseButton, _down: bool) {}
+    fn on_scroll(&self, _x_px: f32, _y_px: f32, _dx: f32, _dy: f32) {}
+    fn on_key(&self, _code: KeyCode, _down: bool) {}
+    fn on_type_text(&self, _text: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "platform sandbox does not allow system-wide keyboard injection".to_owned(),
+        ))
+    }
+    fn on_focus_lost(&self) {}
+}
+
+/// Shared mobile bridge implementing all `unbezel-platform` traits.
+pub struct MobilePlatformBridge {
+    sink: Arc<dyn MobileHostSink>,
+    config: MobileBridgeConfig,
+    display: DisplaySpec,
+    locked: AtomicBool,
+    cursor: Mutex<(f32, f32)>,
+    held_keys: Mutex<Vec<KeyCode>>,
+    held_buttons: Mutex<Vec<MouseButton>>,
+    clipboard: Mutex<(u64, String)>,
+    pending_shots: Mutex<PendingShots>,
+    clipboard_hook: Mutex<Option<ClipboardWriteHook>>,
+}
+
+impl std::fmt::Debug for MobilePlatformBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobilePlatformBridge")
+            .field("platform", &self.config.platform_label)
+            .field("display", &self.display)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MobilePlatformBridge {
+    pub fn new(
+        sink: Arc<dyn MobileHostSink>,
+        config: MobileBridgeConfig,
+        display: DisplaySpec,
+    ) -> (Arc<Self>, PlatformBundle) {
+        let (_tx, rx) = mpsc::sync_channel::<PlatformEvent>(256);
+        let cx = (display.pixel_width as f32) * 0.5;
+        let cy = (display.pixel_height as f32) * 0.5;
+        let bridge = Arc::new(Self {
+            sink,
+            config,
+            display,
+            locked: AtomicBool::new(false),
+            cursor: Mutex::new((cx, cy)),
+            held_keys: Mutex::new(Vec::with_capacity(8)),
+            held_buttons: Mutex::new(Vec::with_capacity(4)),
+            clipboard: Mutex::new((0, String::new())),
+            pending_shots: Mutex::new(PendingShots::default()),
+            clipboard_hook: Mutex::new(None),
+        });
+        let bundle = PlatformBundle {
+            capture: bridge.clone(),
+            injector: bridge.clone(),
+            clipboard: bridge.clone(),
+            edge_catcher: bridge.clone(),
+            screen_capture: bridge.clone(),
+            events: rx,
+        };
+        (bridge, bundle)
+    }
+
+    pub fn set_clipboard_write_hook(&self, hook: ClipboardWriteHook) {
+        *self.clipboard_hook.lock().expect("clipboard hook lock") = Some(hook);
+    }
+
+    pub fn clear_clipboard_write_hook(&self) {
+        *self.clipboard_hook.lock().expect("clipboard hook lock") = None;
+    }
+
+    pub fn cancel_pending_screenshots(&self) {
+        let pending: Vec<ShotReplyTx> = {
+            let mut guard = self.pending_shots.lock().expect("shots lock");
+            guard.closed = true;
+            guard.map.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in pending {
+            let _ = tx.send(Err("engine stopped".to_owned()));
+        }
+    }
+
+    pub fn emit_ui_event(&self, payload: &serde_json::Value) {
+        self.sink.on_ui_event(payload);
+    }
+
+    pub fn emit_log(&self, level: &str, message: &str) {
+        self.sink.on_log(level, message);
+    }
+
+    pub fn update_local_clipboard(&self, text: String) -> u64 {
+        let mut guard = self.clipboard.lock().expect("clipboard lock");
+        guard.0 = guard.0.saturating_add(1);
+        guard.1 = text;
+        guard.0
+    }
+
+    pub fn complete_screenshot(
+        &self,
+        request_id: u64,
+        result: Result<(u32, u32, Vec<u8>), String>,
+    ) {
+        if let Some(tx) = self
+            .pending_shots
+            .lock()
+            .expect("shots lock")
+            .map
+            .remove(&request_id)
+        {
+            let _ = tx.send(result);
+        }
+    }
+
+    fn dispatch_clipboard_write(
+        &self,
+        source: Option<&str>,
+        offer_id: Option<u64>,
+        text: &str,
+        sensitive: bool,
+        auto_sync: bool,
+    ) {
+        let _ = self.update_local_clipboard(text.to_owned());
+        if let Some(hook) = self.clipboard_hook.lock().expect("clipboard hook lock").clone() {
+            hook(text, sensitive, auto_sync);
+        }
+        self.sink
+            .on_clipboard_write(source, offer_id, text, sensitive, auto_sync);
+    }
+}
+
+impl InputCapture for MobilePlatformBridge {
+    fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError> {
+        self.locked.store(locked, Ordering::Release);
+        Ok(())
+    }
+
+    fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
+        self.locked.store(false, Ordering::Release);
+        *self.cursor.lock().expect("cursor lock") = (x_px, y_px);
+        Ok(())
+    }
+
+    fn hook_latency_snapshot(&self) -> HookLatencySnapshot {
+        HookLatencySnapshot::default()
+    }
+}
+
+impl InputInjector for MobilePlatformBridge {
+    fn move_delta(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
+        let max_x = (self.display.pixel_width.saturating_sub(1)) as f32;
+        let max_y = (self.display.pixel_height.saturating_sub(1)) as f32;
+        let (nx, ny) = {
+            let mut guard = self.cursor.lock().expect("cursor lock");
+            guard.0 = (guard.0 + dx).clamp(0.0, max_x);
+            guard.1 = (guard.1 + dy).clamp(0.0, max_y);
+            *guard
+        };
+        self.sink.on_pointer_move(nx, ny, true);
+        Ok(())
+    }
+
+    fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
+        let max_x = (self.display.pixel_width.saturating_sub(1)) as f32;
+        let max_y = (self.display.pixel_height.saturating_sub(1)) as f32;
+        let (nx, ny) = (x_px.clamp(0.0, max_x), y_px.clamp(0.0, max_y));
+        *self.cursor.lock().expect("cursor lock") = (nx, ny);
+        self.sink.on_pointer_move(nx, ny, true);
+        Ok(())
+    }
+
+    fn scroll(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
+        let (x, y) = *self.cursor.lock().expect("cursor lock");
+        self.sink.on_scroll(x, y, dx, dy);
+        Ok(())
+    }
+
+    fn key(&self, code: KeyCode, state: KeyState) -> Result<(), PlatformError> {
+        {
+            let mut guard = self.held_keys.lock().expect("keys lock");
+            match state {
+                KeyState::Down => {
+                    if !guard.contains(&code) {
+                        guard.push(code);
+                    }
+                }
+                KeyState::Up => guard.retain(|k| *k != code),
+            }
+        }
+        self.sink.on_key(code, state == KeyState::Down);
+        Ok(())
+    }
+
+    fn mouse_button(&self, button: MouseButton, state: ButtonState) -> Result<(), PlatformError> {
+        let (x, y) = *self.cursor.lock().expect("cursor lock");
+        {
+            let mut guard = self.held_buttons.lock().expect("buttons lock");
+            match state {
+                ButtonState::Down => {
+                    if !guard.contains(&button) {
+                        guard.push(button);
+                    }
+                }
+                ButtonState::Up => guard.retain(|b| *b != button),
+            }
+        }
+        self.sink
+            .on_mouse_button(x, y, button, state == ButtonState::Down);
+        Ok(())
+    }
+
+    fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.sink.on_type_text(text)
+    }
+
+    fn release_all(&self) -> Result<(), PlatformError> {
+        self.held_keys.lock().expect("keys lock").clear();
+        self.held_buttons.lock().expect("buttons lock").clear();
+        self.sink.on_focus_lost();
+        Ok(())
+    }
+
+    fn cursor_position(&self) -> (f32, f32) {
+        *self.cursor.lock().expect("cursor lock")
+    }
+
+    fn held_keys(&self) -> Vec<KeyCode> {
+        self.held_keys.lock().expect("keys lock").clone()
+    }
+
+    fn held_buttons(&self) -> Vec<MouseButton> {
+        self.held_buttons.lock().expect("buttons lock").clone()
+    }
+}
+
+impl ClipboardBackend for MobilePlatformBridge {
+    fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
+        let guard = self.clipboard.lock().expect("clipboard lock");
+        if guard.0 == 0 || guard.1.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(LocalClipboardMeta {
+            sequence: guard.0,
+            mime_types: vec!["text/plain".to_owned()],
+            total_bytes: guard.1.len() as u64,
+        }))
+    }
+
+    fn read_local_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError> {
+        if mime_type != "text/plain" {
+            return Err(PlatformError::Clipboard(format!(
+                "{} clipboard bridge supports text/plain (got {mime_type})",
+                self.config.platform_label
+            )));
+        }
+        Ok(self
+            .clipboard
+            .lock()
+            .expect("clipboard lock")
+            .1
+            .as_bytes()
+            .to_vec())
+    }
+
+    fn advertise_remote_lazy(&self, offer: &PayloadOffer) -> Result<(), PlatformError> {
+        if self.config.log_lazy_clipboard_offer {
+            self.emit_log(
+                "info",
+                &format!(
+                    "收到来自 {} 的剪贴板（{} B）",
+                    offer.source, offer.total_bytes
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    fn write_local_bytes(&self, mime_type: &str, bytes: &[u8]) -> Result<(), PlatformError> {
+        if mime_type != "text/plain" {
+            return Err(PlatformError::Clipboard(format!(
+                "{} clipboard bridge supports text/plain (got {mime_type})",
+                self.config.platform_label
+            )));
+        }
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        self.write_local_text(&text, false)
+    }
+
+    fn write_local_text(&self, text: &str, sensitive: bool) -> Result<(), PlatformError> {
+        self.dispatch_clipboard_write(None, None, text, sensitive, true);
+        Ok(())
+    }
+
+    fn write_remote_clipboard(
+        &self,
+        source: &DeviceId,
+        offer_id: PayloadId,
+        mime_type: &str,
+        bytes: &[u8],
+        sensitive: bool,
+        auto_sync: bool,
+    ) -> Result<(), PlatformError> {
+        if mime_type != "text/plain" {
+            return Err(PlatformError::Clipboard(format!(
+                "{} clipboard bridge supports text/plain (got {mime_type})",
+                self.config.platform_label
+            )));
+        }
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        self.dispatch_clipboard_write(Some(source.as_str()), Some(offer_id.0), &text, sensitive, auto_sync);
+        Ok(())
+    }
+}
+
+impl EdgeCatcher for MobilePlatformBridge {
+    fn set_active_edge(
+        &self,
+        _edge: Option<Edge>,
+        _shelf_item_count: usize,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+impl ScreenCapture for MobilePlatformBridge {
+    fn capture_screen(&self, req: &ScreenCaptureRequest) -> Result<CapturedScreen, PlatformError> {
+        let internal_id = NEXT_SHOT_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut guard = self.pending_shots.lock().expect("shots lock");
+            if guard.closed {
+                return Err(PlatformError::Os("engine stopped".to_owned()));
+            }
+            guard.map.insert(internal_id, tx);
+        }
+
+        self.sink
+            .on_screenshot_request(internal_id, req.max_width.unwrap_or(1080));
+
+        let recv = rx.recv_timeout(Duration::from_secs(8));
+        self.pending_shots
+            .lock()
+            .expect("shots lock")
+            .map
+            .remove(&internal_id);
+
+        match recv {
+            Ok(Ok((width, height, bytes))) => {
+                let scale_factor = (width as f32) / (self.display.pixel_width.max(1) as f32);
+                Ok(CapturedScreen {
+                    request_id: req.request_id,
+                    width,
+                    height,
+                    logical_width: self.display.pixel_width,
+                    logical_height: self.display.pixel_height,
+                    scale_factor,
+                    mime_type: "image/png".to_owned(),
+                    bytes,
+                })
+            }
+            Ok(Err(err)) => Err(PlatformError::Os(err)),
+            Err(_) => Err(PlatformError::Os(
+                self.config.screenshot_timeout_message.to_owned(),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use unbezel_proto::ImageFormat;
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct CountingSink {
+        shot_requests: Mutex<Vec<u64>>,
+        calls: AtomicUsize,
+    }
+
+    impl MobileHostSink for CountingSink {
+        fn on_ui_event(&self, _payload: &serde_json::Value) {}
+        fn on_log(&self, _level: &str, _message: &str) {}
+        fn on_clipboard_write(
+            &self,
+            _source: Option<&str>,
+            _offer_id: Option<u64>,
+            _text: &str,
+            _sensitive: bool,
+            _auto_sync: bool,
+        ) {
+        }
+        fn on_screenshot_request(&self, request_id: u64, _max_width: u32) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.shot_requests.lock().unwrap().push(request_id);
+        }
+    }
+
+    fn test_bridge(sink: Arc<CountingSink>) -> Arc<MobilePlatformBridge> {
+        let (bridge, _bundle) = MobilePlatformBridge::new(
+            sink,
+            MobileBridgeConfig {
+                platform_label: "Test",
+                log_lazy_clipboard_offer: false,
+                screenshot_timeout_message: "timeout",
+            },
+            DisplaySpec::from_diagonal_inches(1080, 2400, 6.5, 3.0),
+        );
+        bridge
+    }
+
+    #[test]
+    fn closed_bridge_rejects_subsequent_capture_immediately_without_invoking_host() {
+        let sink = Arc::new(CountingSink::default());
+        let bridge = test_bridge(Arc::clone(&sink));
+        bridge.cancel_pending_screenshots();
+
+        let started = std::time::Instant::now();
+        let res = bridge.capture_screen(&ScreenCaptureRequest {
+            request_id: 1,
+            region: None,
+            max_width: Some(1080),
+            format: ImageFormat::Png,
+        });
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(sink.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn screenshot_ids_are_globally_unique_across_replacement_bridges() {
+        let sink1 = Arc::new(CountingSink::default());
+        let b1 = test_bridge(Arc::clone(&sink1));
+        let sink2 = Arc::new(CountingSink::default());
+        let b2 = test_bridge(Arc::clone(&sink2));
+
+        let b1_ref = Arc::clone(&b1);
+        let t1 = std::thread::spawn(move || {
+            let _ = b1_ref.capture_screen(&ScreenCaptureRequest {
+                request_id: 1,
+                region: None,
+                max_width: Some(1080),
+                format: ImageFormat::Png,
+            });
+        });
+        while sink1.shot_requests.lock().unwrap().is_empty() {
+            std::thread::yield_now();
+        }
+        let id1 = sink1.shot_requests.lock().unwrap()[0];
+        b1.cancel_pending_screenshots();
+        t1.join().unwrap();
+
+        let b2_ref = Arc::clone(&b2);
+        let t2 = std::thread::spawn(move || {
+            let _ = b2_ref.capture_screen(&ScreenCaptureRequest {
+                request_id: 1,
+                region: None,
+                max_width: Some(1080),
+                format: ImageFormat::Png,
+            });
+        });
+        while sink2.shot_requests.lock().unwrap().is_empty() {
+            std::thread::yield_now();
+        }
+        let id2 = sink2.shot_requests.lock().unwrap()[0];
+        assert_ne!(id1, id2, "replacement bridge must never reuse request IDs");
+        // Completing id1 on b2 must NOT satisfy id2.
+        b2.complete_screenshot(id1, Ok((10, 10, vec![1, 2, 3])));
+        b2.cancel_pending_screenshots();
+        t2.join().unwrap();
+    }
+}

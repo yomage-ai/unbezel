@@ -1,25 +1,369 @@
 import Foundation
+import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
-struct ShelfParkedItem: Identifiable, Equatable {
+// MARK: - Authoritative Rust MobileUiSnapshot Mirror (crates/unbezel-mobile)
+
+struct MobileUiSnapshot: Decodable, Equatable {
+    var engineId: UInt64 = 0
+    var snapshotVersion: UInt64 = 0
+    var fingerprint: String = ""
+    var notificationText: String = "共 1 台，1 台在线"
+    var personal = PersonalUiSnapshot()
+    var nearbyPeers: [NearbyPeerUi] = []
+    var clipboard = ClipboardUiSnapshot()
+    var files = FilesUiSnapshot()
+    var remote = RemoteUiSnapshot()
+    var table = CoffeeTableUiSnapshot()
+
+    enum CodingKeys: String, CodingKey {
+        case engineId = "engine_id"
+        case snapshotVersion = "snapshot_version"
+        case fingerprint
+        case notificationText = "notification_text"
+        case personal
+        case nearbyPeers = "nearby_peers"
+        case clipboard, files, remote, table
+    }
+}
+
+struct PersonalUiSnapshot: Decodable, Equatable {
+    var joined: Bool = false
+    var blocked: Bool = false
+    var pairing: Bool = false
+    var remaining: Int = 0
+    var deviceCountText: String = "共 1 台，1 台在线"
+    var canShare: Bool = false
+    var pending: PendingInvitationUi?
+    var updates: UpdatePlanUi?
+    var members: [PersonalMemberUi] = []
+    var onlineTargets: [TargetOptionUi] = []
+    var message: String = ""
+    var removeMemberWarning: String = "所有个人设备都将停止与它同步，已接收的本地文件会保留。离线设备会在重连后收到变更，再次加入需要重新配对。"
+    var leaveSpaceWarning: String = "本机将停止同步，已接收的本地文件会保留。其他设备仍可互联，重新加入需要配对。"
+
+    enum CodingKeys: String, CodingKey {
+        case joined, blocked, pairing, remaining
+        case deviceCountText = "device_count_text"
+        case canShare = "can_share"
+        case pending, updates, members
+        case onlineTargets = "online_targets"
+        case message
+        case removeMemberWarning = "remove_member_warning"
+        case leaveSpaceWarning = "leave_space_warning"
+    }
+}
+
+struct PendingInvitationUi: Decodable, Equatable {
+    let token: UInt64
+    let name: String
+    let code: String
+}
+
+struct UpdateTargetUi: Codable, Equatable {
+    let fingerprint: String
+    let admission: String
+    let version: String
+    let channel: String
+    let generation: UInt64
+    let sequence: UInt64
+}
+
+struct UpdatePlanUi: Decodable, Identifiable, Equatable {
+    let summary: String
+    let details: String
+    let targets: [UpdateTargetUi]
+    let found: Int
+    let ready: Int
+
+    var id: String { details }
+}
+
+struct PersonalMemberUi: Decodable, Identifiable, Equatable {
+    let fingerprint: String
+    let name: String
+    let displayName: String
+    let platform: String
+    let platformLabel: String
+    let platformKind: String
+    let code: String
+    let pickerLabel: String
+    let statusText: String
+    let paused: Bool
+    let input: Bool
+    let online: Bool
+    let route: String?
+    let peerId: String?
+
+    var id: String { fingerprint }
+
+    enum CodingKeys: String, CodingKey {
+        case fingerprint, name, platform, code, paused, input, online, route
+        case displayName = "display_name"
+        case platformLabel = "platform_label"
+        case platformKind = "platform_kind"
+        case pickerLabel = "picker_label"
+        case statusText = "status_text"
+        case peerId = "peer_id"
+    }
+}
+
+struct TargetOptionUi: Decodable, Identifiable, Equatable {
+    let route: String
+    let label: String
+    let input: Bool
+
+    var id: String { route }
+}
+
+struct NearbyPeerUi: Decodable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let displayName: String
+    let platform: String
+    let platformLabel: String
+    let platformKind: String
+    let subtitle: String
+    let fingerprint: String
+    let addr: String
+    let canPair: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, platform, subtitle, fingerprint, addr
+        case displayName = "display_name"
+        case platformLabel = "platform_label"
+        case platformKind = "platform_kind"
+        case canPair = "can_pair"
+    }
+}
+
+struct ClipboardUiSnapshot: Decodable, Equatable {
+    var statusText: String = "等待连接后同步"
+    var lastRemoteText: String = ""
+    var canShare: Bool = false
+    var canPullText: Bool = false
+    var token: String?
+
+    enum CodingKeys: String, CodingKey {
+        case statusText = "status_text"
+        case lastRemoteText = "last_remote_text"
+        case canShare = "can_share"
+        case canPullText = "can_pull_text"
+        case token
+    }
+}
+
+struct FilesUiSnapshot: Decodable, Equatable {
+    var fileTarget: String?
+    var fileTargetLabel: String = "暂无在线设备"
+    var canSendFile: Bool = false
+    var parkedItems: [ParkedShelfUi] = []
+    var receivedFiles: [ReceivedFileUi] = []
+
+    enum CodingKeys: String, CodingKey {
+        case fileTarget = "file_target"
+        case fileTargetLabel = "file_target_label"
+        case canSendFile = "can_send_file"
+        case parkedItems = "parked_items"
+        case receivedFiles = "received_files"
+    }
+}
+
+struct ParkedShelfUi: Decodable, Identifiable, Equatable {
     let payloadId: UInt64
     let source: String
     let summary: String
     let totalBytes: UInt64
+    let sizeText: String
+    let fileCount: Int
+    let receivedCount: Int
+    let receiving: Bool
+    let expired: Bool
+    let error: String?
+    let subtitle: String
+    let actionLabel: String
+    let canAct: Bool
 
     var id: UInt64 { payloadId }
+
+    enum CodingKeys: String, CodingKey {
+        case source, summary, receiving, expired, error, subtitle
+        case payloadId = "payload_id"
+        case totalBytes = "total_bytes"
+        case sizeText = "size_text"
+        case fileCount = "file_count"
+        case receivedCount = "received_count"
+        case actionLabel = "action_label"
+        case canAct = "can_act"
+    }
 }
 
-struct ReceivedShelfFile: Identifiable, Equatable {
-    let id = UUID()
-    let relativePath: String
+struct ReceivedFileUi: Decodable, Identifiable, Equatable {
+    let name: String
     let savedPath: String
     let bytes: UInt64
-    let blake3Prefix: String
-    let receivedAt: Date
+    let sizeText: String
+    let blake3: String
+    let timeText: String
 
+    var id: String { savedPath }
     var fileURL: URL { URL(fileURLWithPath: savedPath) }
+
+    enum CodingKeys: String, CodingKey {
+        case name, bytes, blake3
+        case savedPath = "saved_path"
+        case sizeText = "size_text"
+        case timeText = "time_text"
+    }
+}
+
+struct RemoteUiSnapshot: Decodable, Equatable {
+    var viewTarget: String?
+    var viewTargetLabel: String = "暂无在线设备"
+    var canPreview: Bool = false
+    var viewOnly: Bool = false
+    var interactive: Bool = false
+    var accessHint: String = "对方允许远端操控后，可轻点画面进行操作。"
+    var isLoading: Bool = false
+    var hasFrame: Bool = false
+    var error: String?
+    var logicalWidth: Float = 0
+    var logicalHeight: Float = 0
+    var frameSeq: UInt64 = 0
+    var requestSeq: UInt64 = 0
+
+    enum CodingKeys: String, CodingKey {
+        case interactive, error
+        case viewTarget = "view_target"
+        case viewTargetLabel = "view_target_label"
+        case canPreview = "can_preview"
+        case viewOnly = "view_only"
+        case accessHint = "access_hint"
+        case isLoading = "is_loading"
+        case hasFrame = "has_frame"
+        case logicalWidth = "logical_width"
+        case logicalHeight = "logical_height"
+        case frameSeq = "frame_seq"
+        case requestSeq = "request_seq"
+    }
+}
+
+struct CoffeeTableUiSnapshot: Decodable, Equatable {
+    var circles: [TableCircleUi] = []
+    var activeCircleId: String = ""
+    var activeCircleTitle: String = "共享茶几"
+    var canSwitchCircle: Bool = false
+    var ready: Bool = false
+    var manages: Bool = false
+    var hasOnlineFiles: Bool = false
+    var emptyTitle: String = "暂无茶几"
+    var emptySubtitle: String = "在本机新建茶几，或接受附近的邀请"
+    var footerHint: String = "茶几成员可见 · 原件由发布设备提供"
+    var message: String = ""
+    var invitation: TableInvitationUi?
+    var members: [TablePartyUi] = []
+    var inviteCandidates: [InviteCandidateUi] = []
+    var cards: [TableCardUi] = []
+    var allPreviewKeys: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+        case circles, ready, manages, message, invitation, members, cards
+        case activeCircleId = "active_circle_id"
+        case activeCircleTitle = "active_circle_title"
+        case canSwitchCircle = "can_switch_circle"
+        case hasOnlineFiles = "has_online_files"
+        case emptyTitle = "empty_title"
+        case emptySubtitle = "empty_subtitle"
+        case footerHint = "footer_hint"
+        case inviteCandidates = "invite_candidates"
+        case allPreviewKeys = "all_preview_keys"
+    }
+}
+
+struct TableCircleUi: Decodable, Identifiable, Equatable {
+    let id: String
+    let title: String
+}
+
+struct TableInvitationUi: Decodable, Identifiable, Equatable {
+    let token: String
+    let name: String
+    let code: String
+    let title: String
+
+    var id: String { token }
+}
+
+struct TablePartyUi: Decodable, Identifiable, Equatable {
+    let id: String
+    let circle: String
+    let label: String
+    let displayLabel: String
+    let mine: Bool
+    let canRemove: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, circle, label, mine
+        case displayLabel = "display_label"
+        case canRemove = "can_remove"
+    }
+}
+
+struct InviteCandidateUi: Decodable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let displayName: String
+    let fingerprint: String
+    let addr: String
+    let label: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, fingerprint, addr, label
+        case displayName = "display_name"
+    }
+}
+
+struct TableCardUi: Decodable, Identifiable, Equatable {
+    let key: String
+    let circle: String
+    let name: String
+    let owner: String
+    let text: String
+    let note: String
+    let size: UInt64
+    let sizeText: String
+    let count: Int
+    let metaText: String
+    let mine: Bool
+    let online: Bool
+    let offline: Bool
+    let hasPreview: Bool
+    let spatialX: Float
+    let spatialY: Float
+    let layer: UInt64
+    let fraction: Double?
+    let rate: UInt64
+    let progressText: String?
+    let failed: Bool
+    let files: [String]
+    let statusLabel: String
+    let primaryActionLabel: String
+
+    var id: String { key }
+    var fileURLs: [URL] { files.map { URL(fileURLWithPath: $0) } }
+
+    enum CodingKeys: String, CodingKey {
+        case key, circle, name, owner, text, note, size, count, mine, online, offline, layer, fraction, rate, failed, files
+        case sizeText = "size_text"
+        case metaText = "meta_text"
+        case hasPreview = "has_preview"
+        case spatialX = "spatial_x"
+        case spatialY = "spatial_y"
+        case progressText = "progress_text"
+        case statusLabel = "status_label"
+        case primaryActionLabel = "primary_action_label"
+    }
 }
 
 struct LogEntry: Identifiable, Equatable {
@@ -41,56 +385,6 @@ enum AppUpdateState: Equatable {
     case upToDate
     case available(AppReleaseInfo)
     case failed(String)
-}
-
-struct PersonalMember: Identifiable, Decodable, Equatable {
-    let fingerprint, name, platform, code: String
-    let paused, input: Bool
-    let route: String?
-    let peerId: String?
-    var id: String { fingerprint }
-    var status: String { paused ? "已暂停" : route == nil ? "离线" : "在线" }
-
-    enum CodingKeys: String, CodingKey {
-        case fingerprint, name, platform, code, paused, input, route
-        case peerId = "id"
-    }
-}
-
-struct PersonalRoster: Decodable {
-    struct UpdateTarget: Codable {
-        let fingerprint, admission, version, channel: String
-        let generation, sequence: UInt64
-    }
-    struct UpdatePlan: Decodable, Identifiable {
-        let summary, details: String
-        let targets: [UpdateTarget]
-        var id: String { details }
-    }
-    var updates: UpdatePlan?
-    struct Invitation: Decodable {
-        let token: UInt64
-        let name, code: String
-    }
-    var members: [PersonalMember] = []
-    var joined = false
-    var blocked = false
-    var pairing = false
-    var remaining = 0
-    var pending: Invitation?
-    var clipboard: String?
-    var clipboard_route: String?
-    var clipboard_auto: Bool?
-    var clipboard_materialized: Bool?
-    var clipboard_mimes: [String]?
-    var online: [PersonalMember] { members.filter { $0.route != nil } }
-    var canPullClipboardText: Bool {
-        guard clipboard != nil else { return false }
-        if let mimes = clipboard_mimes {
-            return mimes.contains("text/plain")
-        }
-        return true
-    }
 }
 
 /// Shared pasteboard coordinator used by both `UnbezelStore` and `SyncSmsCodeIntent` so
@@ -152,25 +446,14 @@ private struct PendingPasteboardWrite {
 
 @MainActor
 final class UnbezelStore: ObservableObject {
-    @Published private(set) var roster = PersonalRoster()
-    @Published var personalMessage = ""
-    @Published var fileTarget: String?
-    @Published var viewTarget: String? {
-        didSet { if viewTarget != oldValue { resetPreview() } }
-    }
-    private var personalPort = 0
-    private var personalProtocol = 0
-    private var screenRequest: UInt64 = 0
-    private var offerRoutes: [UInt64: String] = [:]
-    private var pendingPasteboardWrite: PendingPasteboardWrite?
-
-    var canShare: Bool { !roster.online.isEmpty }
-    var fileRecipient: String? { fileTarget }
-    var canPreview: Bool { viewTarget != nil }
-    var viewOnly: Bool {
-        guard let viewTarget else { return false }
-        return !roster.online.contains { $0.route == viewTarget && $0.input }
-    }
+    @Published private(set) var snapshot = MobileUiSnapshot()
+    @Published var remoteScreenshot: UIImage?
+    @Published private(set) var remoteScreenshotRoute: String?
+    @Published private(set) var remoteScreenshotFrameSeq: UInt64 = 0
+    @Published var tablePreviews: [String: UIImage] = [:]
+    private var tablePreviewOrder: [String] = []
+    @Published var remoteTypeInput: String = ""
+    @Published private var skippedUpdateVersion: String?
 
     @Published var localDeviceId: String = ""
     @Published var localDeviceName: String = ""
@@ -179,24 +462,7 @@ final class UnbezelStore: ObservableObject {
     @Published var fingerprint: String = "----"
     @Published var lanIp: String = ""
     @Published var allowAgent: Bool = false
-    @Published var discoveredPeers: [DiscoveredLanPeer] = []
-
-    // Clipboard & Shelf
-    @Published var lastRemoteClipboard: String = ""
-    @Published var clipboardStatus: String = "等待连接后同步"
     @Published var lastOtpSyncSummary: String = ""
-    @Published var parkedItems: [ShelfParkedItem] = []
-    @Published var receivedFiles: [ReceivedShelfFile] = []
-
-    // Remote Preview & Touchpad
-    @Published var remoteScreenshot: UIImage?
-    @Published var remoteLogicalWidth: CGFloat = 0
-    @Published var remoteLogicalHeight: CGFloat = 0
-    @Published var isLoadingScreenshot: Bool = false
-    @Published var remoteError: String?
-    @Published var remoteTypeInput: String = ""
-
-    // Logs
     @Published var logs: [LogEntry] = []
 
     // App Updates (check public GitHub Release manifest & guide to TestFlight)
@@ -213,8 +479,10 @@ final class UnbezelStore: ObservableObject {
     let currentAppVersion: String
     let currentBuildNumber: String
 
-    @Published var table = MobileBoard()
-    @Published var tableInvitation: TableInvitation?
+    private var currentEngineId: UInt64 = 0
+    private var personalPort = 0
+    private var personalProtocol = 0
+    private var pendingPasteboardWrite: PendingPasteboardWrite?
     private let bridge = UnbezelCoreBridge.shared
     private let discovery = BonjourDiscovery()
     private let defaults = UserDefaults.standard
@@ -222,7 +490,7 @@ final class UnbezelStore: ObservableObject {
     private var backgroundedAt: Date?
     private let deviceIdKey = "unbezel.ios.device_id"
     private let skippedUpdateVersionKey = "unbezel.ios.skipped_update_version"
-    static let lastOtpSyncSummaryKey = "unbezel.ios.last_otp_sync_summary"
+    nonisolated static let lastOtpSyncSummaryKey = "unbezel.ios.last_otp_sync_summary"
     private static let manifestURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest/download/latest.json")!
     private static let releasePageURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest")!
     private static let testFlightURL = URL(string: "itms-beta://")!
@@ -237,6 +505,16 @@ final class UnbezelStore: ObservableObject {
         df.dateFormat = "HH:mm:ss"
         return df
     }()
+
+    var canShare: Bool { snapshot.personal.canShare }
+
+    var canInteractWithRemote: Bool {
+        snapshot.remote.interactive
+            && snapshot.remote.frameSeq > 0
+            && remoteScreenshot != nil
+            && remoteScreenshotRoute == snapshot.remote.viewTarget
+            && remoteScreenshotFrameSeq == snapshot.remote.frameSeq
+    }
 
     init() {
         let info = Bundle.main.infoDictionary
@@ -268,10 +546,11 @@ final class UnbezelStore: ObservableObject {
             self.localDeviceId = generated
         }
 
+        self.skippedUpdateVersion = defaults.string(forKey: skippedUpdateVersionKey).map(Self.normalizeVersion)
         setupCallbacks()
         bootEngine()
         ensureBackgroundReadableStorage()
-        loadExistingInboxFiles()
+        loadExistingInboxFilesAsync()
         refreshOtpSyncSummary()
         scheduleInitialUpdateCheck()
     }
@@ -300,8 +579,6 @@ final class UnbezelStore: ObservableObject {
         lastOtpSyncSummary = defaults.string(forKey: Self.lastOtpSyncSummaryKey) ?? ""
     }
 
-    /// Ensures identity, personal roster, and peer address cache stay readable while locked
-    /// after first unlock so iOS 17+ Shortcuts automations can deliver SMS OTPs seamlessly.
     private func ensureBackgroundReadableStorage() {
         let docs = inboxDirURL.deletingLastPathComponent()
         let urls = [
@@ -365,8 +642,16 @@ final class UnbezelStore: ObservableObject {
             role: "pocket",
             inboxDir: inboxDirURL.path
         )
+        if let engineIdNum = res["engine_id"] as? NSNumber {
+            self.currentEngineId = engineIdNum.uint64Value
+        }
         if let fp = res["fingerprint"] as? String {
             self.fingerprint = fp
+        }
+        if let snapObj = res["snapshot"],
+           let data = try? JSONSerialization.data(withJSONObject: snapObj),
+           let decoded = try? JSONDecoder().decode(MobileUiSnapshot.self, from: data) {
+            applySnapshot(decoded)
         }
         if let err = res["error"] as? String {
             appendLog(level: "error", message: "初始化失败: \(err)")
@@ -377,187 +662,126 @@ final class UnbezelStore: ObservableObject {
             personalProtocol = info["protocol"] as? Int ?? 0
             reportUpdate()
             advertisePersonal()
-        } else {
-            personalMessage = res["error"] as? String ?? "设备身份初始化失败"
         }
         discovery.startBrowsing(localDeviceId: localDeviceId)
     }
 
     private func advertisePersonal() {
         guard foreground, personalPort > 0 else { return }
-        discovery.startAdvertising(deviceId: localDeviceId, deviceName: localDeviceName,
-                                   fingerprint: fingerprint, port: personalPort, version: personalProtocol)
+        discovery.startAdvertising(
+            deviceId: localDeviceId,
+            deviceName: localDeviceName,
+            fingerprint: fingerprint,
+            port: personalPort,
+            version: personalProtocol
+        )
     }
 
     @discardableResult
-    func personal(_ action: String, _ fields: [String: Any] = [:]) -> Bool {
-        var request = fields
-        request["action"] = action
-        if action == "file" { personalMessage = "" }
-        if action == "pair" || (action == "respond" && fields["accept"] as? Bool == true) {
-            personalMessage = ""
-        }
-        let result = bridge.personal(request)
-        if let error = result["error"] as? String { personalMessage = error; return false }
+    func dispatchAction(_ action: String, _ fields: [String: Any] = [:]) -> Bool {
+        var payload = fields
+        payload["action"] = action
+        let result = bridge.dispatchAction(payload)
         return result["ok"] as? Bool == true
     }
 
-    private func resetPreview() {
-        screenRequest &+= 1
-        remoteScreenshot = nil
-        remoteLogicalWidth = 0
-        remoteLogicalHeight = 0
-        remoteTypeInput = ""
-        remoteError = nil
-        isLoadingScreenshot = false
-    }
-
-    private func updateRoster(_ obj: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: obj),
-              let next = try? JSONDecoder().decode(PersonalRoster.self, from: data) else {
-            personalMessage = "无法读取设备名册"
+    private func applySnapshot(_ next: MobileUiSnapshot) {
+        if next.engineId > 0 && snapshot.engineId > 0 {
+            if next.engineId < snapshot.engineId { return }
+            if next.engineId == snapshot.engineId && next.snapshotVersion < snapshot.snapshotVersion { return }
+        } else if next.engineId == snapshot.engineId && next.snapshotVersion > 0 && next.snapshotVersion < snapshot.snapshotVersion {
             return
         }
-        let live = Set(next.online.compactMap(\.route))
-        if let fileTarget, !live.contains(fileTarget) { self.fileTarget = nil }
-        if let viewTarget, !live.contains(viewTarget) { self.viewTarget = nil }
-        offerRoutes = offerRoutes.filter { live.contains($0.value) }
-        parkedItems.removeAll { offerRoutes[$0.payloadId] == nil }
-        if roster.members != next.members { personalMessage = "" }
-        validatePendingPasteboardWrite(against: next)
-        let statusChanged = next.clipboard != roster.clipboard
-            || next.clipboard_auto != roster.clipboard_auto
-            || next.clipboard_materialized != roster.clipboard_materialized
-            || next.canPullClipboardText != roster.canPullClipboardText
-            || next.online.isEmpty != roster.online.isEmpty
-        if statusChanged {
-            if next.online.isEmpty {
-                clipboardStatus = "等待设备上线"
-            } else if next.clipboard == nil {
-                clipboardStatus = "已连接，自动同步在线个人设备剪贴板"
-            } else if next.clipboard_materialized == true {
-                clipboardStatus = "已自动同步到本机剪贴板"
-            } else if next.clipboard_auto == true {
-                clipboardStatus = "已收到新剪贴板，正自动同步到本机"
-            } else if next.canPullClipboardText {
-                clipboardStatus = "远端文本较大，可手动拉取到本机"
-            } else {
-                clipboardStatus = "远端复制了非文本内容（暂不支持自动同步到手机）"
+
+        if next.remote.viewTarget != snapshot.remote.viewTarget {
+            remoteTypeInput = ""
+        }
+        if (!next.remote.hasFrame && !next.remote.isLoading) || remoteScreenshotRoute != next.remote.viewTarget {
+            clearRemoteImage()
+        }
+
+        let validPreviewKeys = Set(next.table.allPreviewKeys)
+        if !tablePreviews.isEmpty {
+            let stale = tablePreviews.keys.filter { !validPreviewKeys.contains($0) }
+            for key in stale {
+                tablePreviews.removeValue(forKey: key)
+            }
+            if !stale.isEmpty {
+                tablePreviewOrder.removeAll { !validPreviewKeys.contains($0) }
             }
         }
-        roster = next
+
+        validatePendingPasteboardWrite(against: next.personal)
+        snapshot = next
+        if !next.fingerprint.isEmpty {
+            fingerprint = next.fingerprint
+        }
     }
 
-    private func validatePendingPasteboardWrite(against currentRoster: PersonalRoster) {
+    private func clearRemoteImage() {
+        remoteScreenshot = nil
+        remoteScreenshotRoute = nil
+        remoteScreenshotFrameSeq = 0
+    }
+
+    private func storeTablePreview(key: String, image: UIImage) {
+        guard snapshot.table.allPreviewKeys.contains(key) else { return }
+        tablePreviews[key] = image
+        tablePreviewOrder.removeAll { $0 == key }
+        tablePreviewOrder.append(key)
+        var evicted: [String] = []
+        while tablePreviewOrder.count > 64 {
+            let oldest = tablePreviewOrder.removeFirst()
+            tablePreviews.removeValue(forKey: oldest)
+            evicted.append(oldest)
+        }
+        if !evicted.isEmpty {
+            dispatchAction("table_preview_evicted", ["keys": evicted])
+        }
+    }
+
+    private func validatePendingPasteboardWrite(against personal: PersonalUiSnapshot) {
         guard let pending = pendingPasteboardWrite else { return }
         let now = Date()
-        if now >= pending.expiresAt || currentRoster.blocked || !currentRoster.joined {
+        if now >= pending.expiresAt || personal.blocked || !personal.joined {
             pendingPasteboardWrite = nil
             return
         }
-        let nextAllowed = Set(currentRoster.members.filter { !$0.paused }.map(\.fingerprint))
+        let nextAllowed = Set(personal.members.filter { !$0.paused }.map(\.fingerprint))
         if !pending.allowedFingerprints.isSubset(of: nextAllowed) {
             pendingPasteboardWrite = nil
             return
         }
-        let sourceStillConnected = currentRoster.online.contains {
-            $0.route == pending.sourceRoute && $0.peerId == pending.sourceDeviceId
+        let sourceStillConnected = personal.members.contains {
+            $0.online && $0.route == pending.sourceRoute && $0.peerId == pending.sourceDeviceId
         }
         if !sourceStillConnected {
             pendingPasteboardWrite = nil
         }
     }
 
-    private func handlePersonal(_ obj: [String: Any]) {
-        let route = obj["route"] as? String
-        let token = (obj["token"] as? NSNumber)?.uint64Value
-        switch obj["event"] as? String {
-        case "listener":
-            guard let port = obj["port"] as? Int, (1...65535).contains(port) else { return }
-            personalPort = port
-            advertisePersonal()
-            appendLog(level: "info", message: "局域网监听已恢复，端口 \(port)")
-        case "table":
-            guard let data = obj["payload"] as? [String: Any] else { return }
-            switch data["event"] as? String {
-            case "staged":
-                if let path = data["path"] as? String {
-                    let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
-                    let root = FileManager.default.temporaryDirectory.appendingPathComponent("UnbezelTable")
-                    if dir.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path,
-                       UUID(uuidString: dir.lastPathComponent) != nil {
-                        try? FileManager.default.removeItem(at: dir)
-                    }
-                }
-            case "invitation":
-                if let token = data["token"] as? String, let name = data["name"] as? String,
-                   let code = data["code"] as? String, let title = data["title"] as? String {
-                    tableInvitation = TableInvitation(id: token, name: peerTitle(name), code: code, title: title)
-                }
-            case "dismiss":
-                if data["token"] as? String == tableInvitation?.id { tableInvitation = nil }
-            case "saved":
-                table.apply(data)
-                loadExistingInboxFiles()
-            default: table.apply(data)
-            }
-        case "roster": updateRoster(obj)
-        case "check_update": Task { await checkForUpdates(manual: false) }
-        case "error":
-            personalMessage = obj["message"] as? String ?? "设备操作失败"
-            appendLog(level: "warn", message: personalMessage)
-        case "sent":
-            personalMessage = obj["ok"] as? Bool == true ? "文件已发出，等待对方接收" : obj["message"] as? String ?? "发送失败"
-        case "clipboard_inline":
-            let src = obj["source"] as? String ?? "设备"
-            let sensitive = (obj["sensitive"] as? Bool) ?? false
-            let len = (obj["len"] as? NSNumber)?.intValue ?? 0
-            if sensitive {
-                appendLog(level: "ok", message: "已自动复制来自 \(src) 的验证码（\(len) 位）")
-            } else {
-                let label = (obj["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let origin = label.isEmpty ? src : "\(src) · \(label)"
-                appendLog(level: "ok", message: "已自动同步来自 \(origin) 的剪贴板（\(len) 字）")
-            }
-        case "screen":
-            guard let route, route == viewTarget,
-                  (obj["request_id"] as? NSNumber)?.uint64Value == screenRequest else { return }
-            applyCoreEvent("remote_screenshot", obj)
-        case "input":
-            guard let route, route == viewTarget else { return }
-            applyCoreEvent("remote_action_result", obj)
-        case "offer":
-            guard let route, let token, roster.online.contains(where: { $0.route == route }) else { return }
-            offerRoutes[token] = route
-            parkedItems.insert(ShelfParkedItem(payloadId: token, source: obj["source"] as? String ?? "",
-                summary: obj["name"] as? String ?? "文件", totalBytes: (obj["bytes"] as? NSNumber)?.uint64Value ?? 0), at: 0)
-        case "file":
-            if let token { offerRoutes.removeValue(forKey: token); parkedItems.removeAll { $0.payloadId == token } }
-            var file = obj
-            file["relative_path"] = obj["name"]
-            file["saved_path"] = obj["path"]
-            file["blake3"] = obj["hash"]
-            applyCoreEvent("file_received", file)
-        default: break
-        }
-    }
-
-    // MARK: - Connection Controls
+    // MARK: - Discovery & Controls
 
     private func discoveryChanged(_ peers: [DiscoveredLanPeer]) {
-        let peers = peers.filter { $0.supportsTables && !$0.fingerprint.isEmpty && $0.fingerprint.uppercased() != "UNKNOWN" }
-        discoveredPeers = peers
+        let encoded: [[String: Any]] = peers.map { p in
+            [
+                "id": p.id,
+                "name": p.name,
+                "platform": p.platform,
+                "fingerprint": p.fingerprint,
+                "addr": p.addr,
+                "supports_tables": p.supportsTables,
+            ]
+        }
         if personalPort > 0 {
-            personal("nearby", ["peers": peers.map {
-                ["code": $0.fingerprint, "addr": $0.addr]
-            }])
+            dispatchAction("set_nearby_peers", ["peers": encoded])
         }
     }
 
     func refreshDiscovery() {
         lanIp = bridge.detectLanIp() ?? lanIp
         discovery.refresh()
-        if personalPort > 0 { personal("refresh") }
+        if personalPort > 0 { dispatchAction("refresh") }
     }
 
     func updateAllowAgent(_ newValue: Bool) {
@@ -565,7 +789,15 @@ final class UnbezelStore: ObservableObject {
         bridge.setAllowAgent(newValue)
     }
 
-    // MARK: - Clipboard
+    // MARK: - Targets & Clipboard
+
+    func selectFileTarget(_ route: String?) {
+        dispatchAction("select_file_target", ["route": route ?? NSNull()])
+    }
+
+    func selectViewTarget(_ route: String?) {
+        dispatchAction("select_view_target", ["route": route ?? NSNull()])
+    }
 
     func pasteboardDidChange() {
         guard foreground, UIApplication.shared.applicationState == .active, canShare else { return }
@@ -576,17 +808,15 @@ final class UnbezelStore: ObservableObject {
 
     func pushLocalClipboard() {
         guard let text = UIPasteboard.general.string, !text.isEmpty else {
-            clipboardStatus = "本机剪贴板为空（仅支持文本）"
-            appendLog(level: "warn", message: "本机系统剪贴板暂无文本内容")
+            dispatchAction("report_clipboard_push", ["ok": false, "char_count": 0])
             return
         }
         bridge.pushClipboard(text)
-        clipboardStatus = "已共享到在线设备（\(text.count) 字）"
-        appendLog(level: "ok", message: "已推送本机剪贴板（\(text.count) 字）")
+        dispatchAction("report_clipboard_push", ["ok": true, "char_count": text.count])
     }
 
     func pullRemoteClipboard() {
-        if let token = roster.clipboard, personal("paste", ["token": token]) { clipboardStatus = "正在复制…" }
+        dispatchAction("pull_clipboard")
     }
 
     // MARK: - SMS OTP Quick Setup
@@ -611,18 +841,12 @@ final class UnbezelStore: ObservableObject {
             URLQueryItem(name: "name", value: Self.smsOtpShortcutTemplateName),
         ]
         var candidates: [URL] = []
-        if let editorURL = components.url {
-            candidates.append(editorURL)
-        }
+        if let editorURL = components.url { candidates.append(editorURL) }
         for raw in ["shortcuts://automations", "shortcuts://"] {
-            if let url = URL(string: raw) {
-                candidates.append(url)
-            }
+            if let url = URL(string: raw) { candidates.append(url) }
         }
         for url in candidates {
-            if await UIApplication.shared.open(url) {
-                return true
-            }
+            if await UIApplication.shared.open(url) { return true }
         }
         return false
     }
@@ -634,21 +858,20 @@ final class UnbezelStore: ObservableObject {
             "shortcuts://",
         ].compactMap(URL.init(string:))
         for url in candidates {
-            if await UIApplication.shared.open(url) {
-                return true
-            }
+            if await UIApplication.shared.open(url) { return true }
         }
         return false
     }
 
     func sendTestOtp() async -> (ok: Bool, code: String?, message: String) {
-        if roster.blocked {
+        let personal = snapshot.personal
+        if personal.blocked {
             return (false, nil, "名册未能保存，请先回到「连接」页点击「重新保存」")
         }
-        if !roster.joined {
+        if !personal.joined {
             return (false, nil, "请先在「连接」页添加一台个人设备后再测试")
         }
-        if roster.online.isEmpty {
+        if !personal.canShare {
             return (false, nil, "当前没有在线的个人设备，请先在电脑或其他设备上打开 Unbezel")
         }
 
@@ -686,7 +909,7 @@ final class UnbezelStore: ObservableObject {
     func onAppBecameActive() {
         let currentCount = UIPasteboard.general.changeCount
         foreground = true
-        validatePendingPasteboardWrite(against: roster)
+        validatePendingPasteboardWrite(against: snapshot.personal)
         if let pending = pendingPasteboardWrite {
             pendingPasteboardWrite = nil
             if Date() < pending.expiresAt && currentCount == pending.baselineChangeCount {
@@ -706,20 +929,18 @@ final class UnbezelStore: ObservableObject {
             backgroundedAt = nil
             let elapsed = max(0, Int(Date().timeIntervalSince(since) * 1000))
             if personalPort > 0 {
-                personal("wake", ["background_ms": elapsed])
+                dispatchAction("wake", ["background_ms": elapsed])
             }
         }
         refreshDiscovery()
     }
 
-    // MARK: - Spatial Shelf
+    // MARK: - Direct File Transfer & Remote Control
 
-    func sendPickedFile(url: URL) {
+    func sendPickedFile(url: URL, expectedTarget: String) {
         let needsScope = url.startAccessingSecurityScopedResource()
         defer {
-            if needsScope {
-                url.stopAccessingSecurityScopedResource()
-            }
+            if needsScope { url.stopAccessingSecurityScopedResource() }
         }
         do {
             let stagingDir = FileManager.default.temporaryDirectory
@@ -731,70 +952,132 @@ final class UnbezelStore: ObservableObject {
                 try FileManager.default.removeItem(at: dest)
             }
             try FileManager.default.copyItem(at: url, to: dest)
-            guard let fileTarget else { personalMessage = "请重新选择接收设备"; return }
-            personal("file", ["target": fileTarget, "path": dest.path])
+            dispatchAction("send_file", ["expected_target": expectedTarget, "path": dest.path])
         } catch {
             appendLog(level: "error", message: "读取所选文件失败: \(error.localizedDescription)")
         }
     }
 
-    func takeShelfItem(_ item: ShelfParkedItem) {
-        guard offerRoutes[item.payloadId] != nil else { return }
-        personal("take", ["token": item.payloadId])
-        parkedItems.removeAll { $0.payloadId == item.payloadId }
-        appendLog(level: "info", message: "正在接收「\(item.summary)」...")
+    func takeShelfItem(_ item: ParkedShelfUi) {
+        dispatchAction("take_shelf", ["payload_id": item.payloadId])
     }
-
-    // MARK: - Remote Desktop Preview & Control
 
     func refreshRemoteScreenshot() {
-        guard let viewTarget else {
-            remoteError = "请先选择在线设备"
-            return
-        }
-        isLoadingScreenshot = true
-        remoteError = nil
-        screenRequest &+= 1
-        if !personal("screen", ["target": viewTarget, "request": screenRequest]) { isLoadingScreenshot = false }
+        dispatchAction("request_screenshot")
     }
 
-    func sendRemoteClick(normalizedX: CGFloat, normalizedY: CGFloat, button: UInt8 = 0, count: UInt8 = 1) {
-        guard remoteLogicalWidth > 0, remoteLogicalHeight > 0 else { return }
-        let x = Float(max(0, min(1, normalizedX)) * remoteLogicalWidth)
-        let y = Float(max(0, min(1, normalizedY)) * remoteLogicalHeight)
-        guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
-        personal("click", ["target": viewTarget, "x": x, "y": y, "button": button, "count": count])
+    func sendRemoteClick(
+        expectedRoute: String,
+        frameSeq: UInt64,
+        normalizedX: CGFloat,
+        normalizedY: CGFloat,
+        button: UInt8 = 0,
+        count: UInt8 = 1
+    ) {
+        guard canInteractWithRemote,
+              remoteScreenshotRoute == expectedRoute,
+              remoteScreenshotFrameSeq == frameSeq else { return }
+        dispatchAction("remote_click", [
+            "expected_route": expectedRoute,
+            "frame_seq": frameSeq,
+            "normalized_x": Float(normalizedX),
+            "normalized_y": Float(normalizedY),
+            "button": button,
+            "count": count,
+        ])
     }
 
     func sendRemoteScroll(dx: Float, dy: Float) {
-        guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
-        personal("scroll", ["target": viewTarget, "dx": dx, "dy": dy])
+        guard canInteractWithRemote, let route = remoteScreenshotRoute else { return }
+        dispatchAction("remote_scroll", [
+            "expected_route": route,
+            "frame_seq": remoteScreenshotFrameSeq,
+            "dx": dx,
+            "dy": dy,
+        ])
     }
 
     func sendRemoteText() {
         let text = remoteTypeInput
-        guard !text.isEmpty else { return }
-        guard let viewTarget, !viewOnly, remoteScreenshot != nil else { return }
-        personal("text", ["target": viewTarget, "text": text])
+        guard !text.isEmpty, canInteractWithRemote, let route = remoteScreenshotRoute else { return }
         remoteTypeInput = ""
+        dispatchAction("remote_type_text", [
+            "expected_route": route,
+            "frame_seq": remoteScreenshotFrameSeq,
+            "text": text,
+        ])
     }
 
     func exportLogsText() -> String {
         logs.map { "[\($0.timestamp)] [\($0.level.uppercased())] \($0.message)" }.joined(separator: "\n")
     }
 
+    // MARK: - Shared Coffee Table File Staging
+
+    func postFile(_ url: URL, circle: String, temporary: Bool = false) {
+        guard snapshot.table.circles.contains(where: { $0.id == circle }) else { return }
+        Task {
+            do {
+                let fields = try await Task.detached(priority: .userInitiated) { () -> [String: Any] in
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    let dir = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("UnbezelTable")
+                        .appendingPathComponent(UUID().uuidString)
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let copy = dir.appendingPathComponent(url.lastPathComponent)
+                    if temporary { try FileManager.default.moveItem(at: url, to: copy) }
+                    else { try FileManager.default.copyItem(at: url, to: copy) }
+                    var body: [String: Any] = [
+                        "circle": circle,
+                        "path": copy.path,
+                        "request_id": UUID().uuidString,
+                    ]
+                    let options: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 176,
+                    ]
+                    if let source = CGImageSourceCreateWithURL(copy as CFURL, nil),
+                       let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                        let w = image.width, h = image.height
+                        var pixels = Data(count: w * h * 4)
+                        pixels.withUnsafeMutableBytes { raw in
+                            let ctx = CGContext(
+                                data: raw.baseAddress,
+                                width: w,
+                                height: h,
+                                bitsPerComponent: 8,
+                                bytesPerRow: w * 4,
+                                space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                            )
+                            ctx?.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+                        }
+                        body["rgba"] = pixels.base64EncodedString()
+                        body["width"] = w
+                        body["height"] = h
+                    }
+                    return body
+                }.value
+                guard snapshot.table.circles.contains(where: { $0.id == circle }) else { return }
+                dispatchAction("table_post_file", fields)
+            } catch {
+                dispatchAction("table_set_message", ["circle": circle, "message": "读取文件失败，" + error.localizedDescription])
+            }
+        }
+    }
+
     // MARK: - App Update Check & TestFlight Prompt
 
     var availableRelease: AppReleaseInfo? {
-        if case .available(let release) = updateState {
-            return release
-        }
+        if case .available(let release) = updateState { return release }
         return nil
     }
 
     var hasUpdateNotice: Bool {
         guard let version = availableRelease?.version else { return false }
-        return defaults.string(forKey: skippedUpdateVersionKey).map(Self.normalizeVersion) != version
+        return skippedUpdateVersion != version
     }
 
     private func scheduleInitialUpdateCheck() {
@@ -809,8 +1092,10 @@ final class UnbezelStore: ObservableObject {
     private func reportUpdate() {
         guard personalPort > 0 else { return }
         var info: [String: Any] = [
-            "current": currentAppVersion, "channel": updateChannel, "installable": false,
-            "at_ms": UInt64(reportedAt.timeIntervalSince1970 * 1000)
+            "current": currentAppVersion,
+            "channel": updateChannel,
+            "installable": false,
+            "at_ms": UInt64(reportedAt.timeIntervalSince1970 * 1000),
         ]
         switch updateState {
         case .idle: info["stage"] = "idle"
@@ -821,13 +1106,13 @@ final class UnbezelStore: ObservableObject {
             info["stage"] = "available"
             info["available"] = release.version
         }
-        personal("report_update", ["info": info])
+        dispatchAction("report_update", ["info": info])
     }
 
-    func installUpdates(_ plan: PersonalRoster.UpdatePlan) {
+    func installUpdates(_ plan: UpdatePlanUi) {
         guard let data = try? JSONEncoder().encode(plan.targets),
               let targets = try? JSONSerialization.jsonObject(with: data) else { return }
-        personal("install_updates", ["targets": targets])
+        dispatchAction("install_updates", ["targets": targets])
     }
 
     func checkForUpdates(manual: Bool) async {
@@ -841,9 +1126,7 @@ final class UnbezelStore: ObservableObject {
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                throw URLError(.badServerResponse)
-            }
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
             guard (200...299).contains(http.statusCode) else {
                 throw NSError(
                     domain: "UnbezelUpdater",
@@ -869,15 +1152,10 @@ final class UnbezelStore: ObservableObject {
                 let release = AppReleaseInfo(version: latestVersion, pubDate: pubDate, notes: notes)
                 updateState = .available(release)
                 appendLog(level: "info", message: "发现新版本 v\(latestVersion)（当前 v\(currentAppVersion)）")
-
-                if manual {
-                    showUpdateSheet = true
-                }
+                if manual { showUpdateSheet = true }
             } else {
                 updateState = .upToDate
-                if manual {
-                    appendLog(level: "info", message: "当前已是最新版本 v\(currentAppVersion)")
-                }
+                if manual { appendLog(level: "info", message: "当前已是最新版本 v\(currentAppVersion)") }
             }
         } catch {
             let msg = error.localizedDescription.isEmpty ? "无法连接更新服务器" : error.localizedDescription
@@ -887,7 +1165,9 @@ final class UnbezelStore: ObservableObject {
     }
 
     func skipUpdate(version: String) {
-        defaults.set(Self.normalizeVersion(version), forKey: skippedUpdateVersionKey)
+        let normalized = Self.normalizeVersion(version)
+        defaults.set(normalized, forKey: skippedUpdateVersionKey)
+        skippedUpdateVersion = normalized
         showUpdateSheet = false
     }
 
@@ -905,9 +1185,7 @@ final class UnbezelStore: ObservableObject {
 
     private static func normalizeVersion(_ raw: String) -> String {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
-            trimmed.removeFirst()
-        }
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") { trimmed.removeFirst() }
         return trimmed
     }
 
@@ -922,7 +1200,6 @@ final class UnbezelStore: ObservableObject {
             guard !nums.isEmpty, nums.count == coreStr.split(separator: ".").count else { return nil }
             return (nums, preStr)
         }
-
         guard let latest = parse(latestRaw), let current = parse(currentRaw) else { return false }
         let count = max(latest.0.count, current.0.count)
         for i in 0..<count {
@@ -935,37 +1212,108 @@ final class UnbezelStore: ObservableObject {
         return latest.1 > current.1
     }
 
-    // MARK: - Core JSON Event Handling
+    // MARK: - Unified Rust Event Router
 
     private func handleCoreEvent(_ jsonStr: String) {
         let obj = UnbezelCoreBridge.parseJson(jsonStr)
         guard let type = obj["type"] as? String else { return }
+        let eventEngineId = (obj["engine_id"] as? NSNumber)?.uint64Value ?? 0
+        if eventEngineId > 0 && currentEngineId > 0 && eventEngineId != currentEngineId {
+            return
+        }
 
-        if type == "personal" { handlePersonal(obj); return }
-        applyCoreEvent(type, obj)
-    }
-
-    private func applyCoreEvent(_ type: String, _ obj: [String: Any]) {
         switch type {
+        case "ui_snapshot":
+            if let snapObj = obj["snapshot"],
+               let data = try? JSONSerialization.data(withJSONObject: snapObj),
+               let decoded = try? JSONDecoder().decode(MobileUiSnapshot.self, from: data) {
+                applySnapshot(decoded)
+            }
+        case "remote_frame":
+            let route = (obj["route"] as? String) ?? ""
+            let reqId = (obj["request_id"] as? NSNumber)?.uint64Value ?? 0
+            let frameSeq = (obj["frame_seq"] as? NSNumber)?.uint64Value ?? 0
+            let b64 = (obj["png_base64"] as? String) ?? ""
+            let expectedEngineId = currentEngineId
+            guard !route.isEmpty, frameSeq > 0 else { return }
+            Task { [weak self] in
+                let image: UIImage? = await Task.detached(priority: .userInitiated) {
+                    guard !b64.isEmpty, let data = Data(base64Encoded: b64) else { return nil }
+                    return UIImage(data: data)
+                }.value
+                guard let self, self.currentEngineId == expectedEngineId else { return }
+                guard self.snapshot.remote.viewTarget == route,
+                      self.snapshot.remote.requestSeq == reqId else { return }
+                if let image {
+                    self.remoteScreenshot = image
+                    self.remoteScreenshotRoute = route
+                    self.remoteScreenshotFrameSeq = frameSeq
+                    self.dispatchAction("confirm_remote_frame", [
+                        "route": route,
+                        "request_id": reqId,
+                        "frame_seq": frameSeq,
+                    ])
+                } else {
+                    self.clearRemoteImage()
+                    self.dispatchAction("fail_remote_frame", [
+                        "route": route,
+                        "request_id": reqId,
+                        "frame_seq": frameSeq,
+                        "reason": "画面解码失败，请点击刷新重试",
+                    ])
+                }
+            }
+        case "clear_remote_frame":
+            clearRemoteImage()
+        case "table_preview":
+            if let key = obj["key"] as? String,
+               let b64 = obj["image_base64"] as? String,
+               !key.isEmpty, !b64.isEmpty {
+                let expectedEngineId = currentEngineId
+                Task { [weak self] in
+                    let image: UIImage? = await Task.detached(priority: .utility) {
+                        guard let data = Data(base64Encoded: b64) else { return nil }
+                        return UIImage(data: data)
+                    }.value
+                    guard let self, self.currentEngineId == expectedEngineId, let image else { return }
+                    self.storeTablePreview(key: key, image: image)
+                }
+            }
+        case "staged_cleanup":
+            if let path = obj["path"] as? String {
+                let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
+                let root = FileManager.default.temporaryDirectory.appendingPathComponent("UnbezelTable")
+                if dir.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path,
+                   UUID(uuidString: dir.lastPathComponent) != nil {
+                    try? FileManager.default.removeItem(at: dir)
+                }
+            }
+        case "listener":
+            if let port = obj["port"] as? Int, (1...65535).contains(port) {
+                personalPort = port
+                advertisePersonal()
+            }
+        case "check_update":
+            Task { await checkForUpdates(manual: false) }
+        case "table_files_saved", "file_landed":
+            // Rust incrementally updates `snapshot.files.received_files` with verified BLAKE3 hashes.
+            break
         case "log":
-            let level = (obj["level"] as? String) ?? "info"
-            let message = (obj["message"] as? String) ?? ""
-            appendLog(level: level, message: message)
+            appendLog(
+                level: (obj["level"] as? String) ?? "info",
+                message: (obj["message"] as? String) ?? ""
+            )
         case "clipboard_write":
             if let text = obj["text"] as? String {
                 let sensitive = (obj["sensitive"] as? Bool) ?? false
-                let autoSync = (obj["auto_sync"] as? Bool) ?? true
                 let source = obj["source"] as? String
                 let offerId = (obj["offer_id"] as? NSNumber)?.uint64Value ?? 0
-                lastRemoteClipboard = sensitive
-                    ? "验证码已复制到本机剪贴板（\(text.count) 位）"
-                    : text
                 if foreground && UIApplication.shared.applicationState == .active {
                     pendingPasteboardWrite = nil
                     PasteboardCoordinator.shared.writeLocal(text: text, sensitive: sensitive)
-                } else if roster.joined && !roster.blocked,
+                } else if snapshot.personal.joined && !snapshot.personal.blocked,
                           let source,
-                          let matchedRoute = roster.online.first(where: { $0.peerId == source })?.route {
+                          let matchedRoute = snapshot.personal.members.first(where: { $0.online && $0.peerId == source })?.route {
                     let now = Date()
                     let ttl: TimeInterval = sensitive ? 120 : 300
                     pendingPasteboardWrite = PendingPasteboardWrite(
@@ -976,57 +1324,15 @@ final class UnbezelStore: ObservableObject {
                         sourceDeviceId: source,
                         offerId: offerId,
                         sourceRoute: matchedRoute,
-                        allowedFingerprints: Set(roster.members.filter { !$0.paused }.map(\.fingerprint)),
+                        allowedFingerprints: Set(snapshot.personal.members.filter { !$0.paused }.map(\.fingerprint)),
                         baselineChangeCount: UIPasteboard.general.changeCount
                     )
                 }
-                if sensitive {
-                    clipboardStatus = autoSync
-                        ? "已自动同步验证码到本机剪贴板（\(text.count) 位）"
-                        : "已手动拉取验证码到本机剪贴板（\(text.count) 位）"
-                } else {
-                    clipboardStatus = autoSync
-                        ? "已自动同步到本机剪贴板（\(text.count) 字）"
-                        : "已手动拉取到本机剪贴板（\(text.count) 字）"
-                }
             }
-        case "file_received":
-            let rel = (obj["relative_path"] as? String) ?? "file"
-            let saved = (obj["saved_path"] as? String) ?? ""
-            let bytes = (obj["bytes"] as? NSNumber)?.uint64Value ?? 0
-            let hash = (obj["blake3"] as? String) ?? ""
-            let file = ReceivedShelfFile(
-                relativePath: rel,
-                savedPath: saved,
-                bytes: bytes,
-                blake3Prefix: hash,
-                receivedAt: Date()
-            )
-            receivedFiles.insert(file, at: 0)
         case "screenshot_request":
             let reqId = (obj["request_id"] as? NSNumber)?.uint64Value ?? 0
             let maxW = (obj["max_width"] as? NSNumber)?.uint32Value ?? 1080
             captureAppWindowForRemote(requestId: reqId, maxWidth: maxW)
-        case "remote_screenshot":
-            isLoadingScreenshot = false
-            let ok = (obj["ok"] as? Bool) ?? false
-            if ok, let b64 = obj["png_base64"] as? String,
-               let data = Data(base64Encoded: b64),
-               let image = UIImage(data: data) {
-                remoteScreenshot = image
-                remoteLogicalWidth = CGFloat((obj["logical_width"] as? NSNumber)?.doubleValue ?? Double(image.size.width))
-                remoteLogicalHeight = CGFloat((obj["logical_height"] as? NSNumber)?.doubleValue ?? Double(image.size.height))
-                remoteError = nil
-            } else {
-                remoteScreenshot = nil
-                remoteError = (obj["error"] as? String) ?? "对端未开启允许远端截屏或获取失败"
-            }
-        case "remote_action_result":
-            let ok = (obj["ok"] as? Bool) ?? false
-            if !ok, let err = obj["error"] as? String {
-                remoteError = err
-                appendLog(level: "warn", message: "远端操控被拒绝或失败: \(err)")
-            }
         default:
             break
         }
@@ -1049,13 +1355,10 @@ final class UnbezelStore: ObservableObject {
         }
 
         let bounds = window.bounds
-        let targetScale: CGFloat
         let maxW = CGFloat(max(maxWidth, 320))
-        if bounds.width * window.screen.scale > maxW {
-            targetScale = maxW / max(bounds.width, 1)
-        } else {
-            targetScale = window.screen.scale
-        }
+        let targetScale: CGFloat = (bounds.width * window.screen.scale > maxW)
+            ? maxW / max(bounds.width, 1)
+            : window.screen.scale
         let format = UIGraphicsImageRendererFormat()
         format.scale = targetScale
         format.opaque = true
@@ -1079,23 +1382,37 @@ final class UnbezelStore: ObservableObject {
         bridge.completeScreenshot(requestId: requestId, pngData: png, width: outW, height: outH, error: nil)
     }
 
-    private func loadExistingInboxFiles() {
-        guard let urls = FileManager.default.enumerator(at: inboxDirURL,
-            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]) else { return }
-        let items = urls.compactMap { element -> ReceivedShelfFile? in
-            guard let url = element as? URL else { return nil }
-            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey])
-            guard vals?.isRegularFile == true else { return nil }
-            return ReceivedShelfFile(
-                relativePath: url.lastPathComponent,
-                savedPath: url.path,
-                bytes: UInt64(vals?.fileSize ?? 0),
-                blake3Prefix: "已保存",
-                receivedAt: vals?.contentModificationDate ?? Date()
-            )
-        }.sorted { $0.receivedAt > $1.receivedAt }
-        receivedFiles = items
+    private func loadExistingInboxFilesAsync() {
+        let dir = inboxDirURL
+        Task { [weak self] in
+            let items: [[String: Any]] = await Task.detached(priority: .utility) {
+                guard let urls = FileManager.default.enumerator(
+                    at: dir,
+                    includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) else { return [] }
+                let df = DateFormatter()
+                df.dateFormat = "HH:mm:ss"
+                return urls.compactMap { element -> (Date, [String: Any])? in
+                    guard let url = element as? URL else { return nil }
+                    guard !url.lastPathComponent.hasSuffix(".part") else { return nil }
+                    let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey])
+                    guard vals?.isRegularFile == true else { return nil }
+                    let date = vals?.contentModificationDate ?? Date()
+                    return (date, [
+                        "name": url.lastPathComponent,
+                        "saved_path": url.path,
+                        "bytes": UInt64(vals?.fileSize ?? 0),
+                        "blake3": "",
+                        "time_text": df.string(from: date),
+                    ])
+                }
+                .sorted { $0.0 > $1.0 }
+                .map(\.1)
+            }.value
+            guard let self, !items.isEmpty else { return }
+            self.dispatchAction("sync_received_files", ["files": items])
+        }
     }
 
     func appendLog(level: String, message: String) {
@@ -1103,174 +1420,6 @@ final class UnbezelStore: ObservableObject {
         logs.insert(LogEntry(timestamp: ts, level: level, message: message), at: 0)
         if logs.count > 200 {
             logs.removeLast(logs.count - 200)
-        }
-    }
-}
-
-func peerTitle(_ raw: String) -> String {
-    let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    for (start, end) in [("Unbezel (", ")"), ("Unbezel（", "）"), ("Unbezel （", "）")] {
-        if value.hasPrefix(start), value.hasSuffix(end) {
-            let name = value.dropFirst(start.count).dropLast().trimmingCharacters(in: .whitespaces)
-            if !name.isEmpty { return name }
-        }
-    }
-    return raw
-}
-
-struct TableInvitation: Identifiable {
-    let id, name, code, title: String
-}
-
-struct TableParty: Identifiable {
-    let id, label, circle: String
-    let mine: Bool
-}
-
-struct MobileCard: Identifiable {
-    let id, circle, name, owner, text, note: String
-    let bytes: UInt64
-    let count: Int
-    var mine = false
-    var online = true
-    var preview: UIImage?
-    var position: [Double]?
-    var slot: Int?
-    var layer: UInt64 = 0
-    var progress: Double?
-    var rate: UInt64 = 0
-    var files: [URL] = []
-    var failed = false
-}
-
-struct MobileBoard {
-    var memberCodes: [String: Set<String>] = [:]
-    var members: [TableParty] = []
-    var created: String?
-    var circles: [[String]] = []
-    var cards: [MobileCard] = []
-    var messageCircle: String?
-    var message = "" { didSet { messageCircle = nil } }
-
-    mutating func apply(_ obj: [String: Any]) {
-        let event = obj["event"] as? String
-        if event == "created" { created = obj["circle"] as? String; return }
-        if event == "catalog" {
-            let details = obj["details"] as? [String: [String: Any]] ?? [:]
-            memberCodes = details.mapValues { row in
-                Set((row["codes"] as? [String] ?? []).map { $0.uppercased() })
-            }
-            members = (obj["members"] as? [[String: Any]] ?? []).compactMap { row in
-                guard let id = row["id"] as? String, let label = row["label"] as? String,
-                      let circle = row["circle"] as? String else { return nil }
-                return TableParty(id: id, label: peerTitle(label), circle: circle, mine: row["mine"] as? Bool ?? false)
-            }
-            circles = (obj["circles"] as? [[String]] ?? []).filter { $0.count == 2 }
-            let old = cards
-            cards = (obj["cards"] as? [[String: Any]] ?? []).compactMap { row in
-                guard let key = row["key"] as? String, let circle = row["circle"] as? String else { return nil }
-                var card = old.first { $0.id == key && $0.circle == circle } ?? MobileCard(
-                    id: key, circle: circle, name: row["name"] as? String ?? "文件",
-                    owner: peerTitle(row["owner"] as? String ?? ""), text: row["text"] as? String ?? "",
-                    note: row["note"] as? String ?? "", bytes: (row["size"] as? NSNumber)?.uint64Value ?? 0,
-                    count: row["count"] as? Int ?? 1)
-                if let online = row["online"] as? Bool {
-                    card.online = online
-                    card.slot = row["slot"] as? Int
-                    card.mine = row["mine"] as? Bool ?? false
-                    card.position = row["position"] as? [Double]
-                    card.layer = (row["revision"] as? NSNumber)?.uint64Value ?? 0
-                    if card.preview == nil, let image = row["preview"] as? String, let data = Data(base64Encoded: image) {
-                        card.preview = UIImage(data: data)
-                    }
-                }
-                return card
-            }
-            return
-        }
-        if event == "message" {
-            message = obj["message"] as? String ?? ""
-            messageCircle = obj["circle"] as? String
-            return
-        }
-        guard let key = obj["key"] as? String, let i = cards.firstIndex(where: { $0.id == key }) else { return }
-        switch event {
-        case "image":
-            if let raw = obj["image"] as? String, let data = Data(base64Encoded: raw) {
-                cards[i].preview = UIImage(data: data)
-            }
-        case "layout":
-            cards[i].slot = obj["slot"] as? Int
-            cards[i].position = obj["position"] as? [Double]
-            cards[i].layer = (obj["revision"] as? NSNumber)?.uint64Value ?? 0
-        case "progress":
-            cards[i].failed = false
-            cards[i].progress = obj["fraction"] as? Double
-            cards[i].rate = (obj["rate"] as? NSNumber)?.uint64Value ?? 0
-        case "failed":
-            cards[i].failed = true
-            cards[i].progress = nil
-            message = obj["message"] as? String ?? "接收失败，请重试"
-            messageCircle = cards[i].circle
-        case "saved":
-            cards[i].progress = nil
-            cards[i].files = (obj["paths"] as? [String] ?? []).map { URL(fileURLWithPath: $0) }
-            message = "已保存到「文件」中的 UnbezelInbox"
-            messageCircle = cards[i].circle
-        default: break
-        }
-    }
-}
-
-extension UnbezelStore {
-    func tableRequest(_ action: String, key: String = "", circle: String = "", text: String = "") {
-        let request = ["action": action, "key": key, "circle": circle, "text": text]
-        tableCommand(request)
-    }
-
-    func tableCommand(_ request: [String: Any]) {
-        var body = request
-        if body["action"] as? String == "post", body["request_id"] == nil { body["request_id"] = UUID().uuidString }
-        if !personal("table", ["request": body]) { table.message = personalMessage }
-    }
-
-    func respondToTable(_ invitation: TableInvitation, accept: Bool) {
-        tableCommand(["action": "respond", "token": invitation.id, "accept": accept])
-    }
-
-    func postFile(_ url: URL, circle: String, temporary: Bool = false) {
-        guard table.circles.contains(where: { $0.first == circle }) else { return }
-        Task {
-            do {
-                let request = try await Task.detached(priority: .userInitiated) {
-                    let access = url.startAccessingSecurityScopedResource()
-                    defer { if access { url.stopAccessingSecurityScopedResource() } }
-                    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("UnbezelTable").appendingPathComponent(UUID().uuidString)
-                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    let copy = dir.appendingPathComponent(url.lastPathComponent)
-                    if temporary { try FileManager.default.moveItem(at: url, to: copy) }
-                    else { try FileManager.default.copyItem(at: url, to: copy) }
-                    var body: [String: Any] = ["action": "post", "path": copy.path, "circle": circle]
-                    let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 176]
-                    if let source = CGImageSourceCreateWithURL(copy as CFURL, nil),
-                       let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                        let w = image.width, h = image.height
-                        var pixels = Data(count: w*h*4)
-                        pixels.withUnsafeMutableBytes { raw in
-                            let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
-                                bytesPerRow: w*4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-                            ctx?.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-                        }
-                        body["rgba"] = pixels.base64EncodedString()
-                        body["width"] = w
-                        body["height"] = h
-                    }
-                    return body
-                }.value
-                guard table.circles.contains(where: { $0.first == circle }) else { return }
-                tableCommand(request)
-            } catch { table.message = "读取文件失败，" + error.localizedDescription }
         }
     }
 }

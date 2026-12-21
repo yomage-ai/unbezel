@@ -30,6 +30,8 @@ object UnbezelNative {
         callback: UnbezelCallback
     ): String
 
+    external fun nativeDispatchAction(actionJson: String): String
+    external fun nativeGetSnapshot(): String
     external fun nativePersonal(request: String): String
     external fun nativeShutdown()
     external fun nativeSetAllowAgent(allowAgent: Boolean)

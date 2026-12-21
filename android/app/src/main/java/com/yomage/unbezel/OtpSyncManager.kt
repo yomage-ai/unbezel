@@ -194,7 +194,7 @@ object OtpSyncManager {
         // Always copy locally on Android with sensitive flag so it is ready on-device too.
         writeSensitiveClipboard(appCtx, extracted.code)
 
-        if (!PersonalDevices.connected) {
+        if (!UnbezelState.isConnected) {
             mainHandler.post {
                 UnbezelState.clipboardStatus = "已复制验证码（${extracted.code.length} 位，暂无在线设备）"
                 UnbezelState.appendLog(

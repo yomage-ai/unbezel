@@ -22,8 +22,6 @@
         android:theme="@style/Theme.Unbezel">
 
         <activity android:name=".CoffeeTableActivity" android:exported="false" />
-        <activity android:name=".SettingsActivity" android:exported="false" />
-        <activity android:name=".LogsActivity" android:exported="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

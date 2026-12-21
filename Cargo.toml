@@ -9,6 +9,7 @@ members = [
     "crates/unbezel-cli",
     "crates/unbezel-perf",
     "crates/unbezel-app",
+    "crates/unbezel-mobile",
     "crates/unbezel-android",
     "crates/unbezel-ios",
 ]
@@ -71,6 +72,7 @@ unbezel-core = { path = "crates/unbezel-core" }
 unbezel-transport = { path = "crates/unbezel-transport" }
 unbezel-platform = { path = "crates/unbezel-platform" }
 unbezel-runtime = { path = "crates/unbezel-runtime" }
+unbezel-mobile = { path = "crates/unbezel-mobile" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

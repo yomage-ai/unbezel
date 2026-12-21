@@ -478,6 +478,18 @@ pub enum HubNotification {
         blake3_hex: String,
         elapsed: Duration,
     },
+    BulkReceiveFailed {
+        source: DeviceId,
+        conn_gen: u64,
+        payload_id: Option<PayloadId>,
+        error: String,
+    },
+    ShelfReceiveProgress {
+        source: DeviceId,
+        conn_gen: u64,
+        payload_id: PayloadId,
+        bytes: u64,
+    },
     ControlLeaseChanged(ControlLeaseInfo),
     ControlBusy {
         target: DeviceId,
@@ -1059,7 +1071,14 @@ enum PeerWireEvent {
     BulkError {
         peer_id: DeviceId,
         conn_gen: u64,
+        shelf_payload_id: Option<PayloadId>,
         error: String,
+    },
+    ShelfProgress {
+        peer_id: DeviceId,
+        conn_gen: u64,
+        payload_id: PayloadId,
+        bytes: u64,
     },
     Disconnected {
         peer_id: DeviceId,
@@ -2268,6 +2287,7 @@ impl DeskHubRuntime {
         let _ = self.injector.move_delta(dx, dy);
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_wire_event(&mut self, ev: PeerWireEvent) {
         match ev {
             PeerWireEvent::Datagram {
@@ -2324,6 +2344,7 @@ impl DeskHubRuntime {
             PeerWireEvent::BulkError {
                 peer_id,
                 conn_gen,
+                shelf_payload_id,
                 error,
             } => {
                 if self
@@ -2335,9 +2356,35 @@ impl DeskHubRuntime {
                 }
                 self.flight
                     .record_bulk_error(self.now_ms(), peer_id.as_str(), &error);
+                let _ = self.notify_tx.send(HubNotification::BulkReceiveFailed {
+                    source: peer_id.clone(),
+                    conn_gen,
+                    payload_id: shelf_payload_id,
+                    error: error.clone(),
+                });
                 let _ = self.notify_tx.send(HubNotification::Warning(format!(
                     "bulk receive from `{peer_id}` failed: {error}"
                 )));
+            }
+            PeerWireEvent::ShelfProgress {
+                peer_id,
+                conn_gen,
+                payload_id,
+                bytes,
+            } => {
+                if self
+                    .peers
+                    .get(&peer_id)
+                    .is_none_or(|p| p.conn_gen != conn_gen)
+                {
+                    return;
+                }
+                let _ = self.notify_tx.send(HubNotification::ShelfReceiveProgress {
+                    source: peer_id,
+                    conn_gen,
+                    payload_id,
+                    bytes,
+                });
             }
             PeerWireEvent::Disconnected {
                 peer_id,
@@ -6485,6 +6532,7 @@ fn spawn_peer_readers(
     [dg_task, ctrl_task, bulk_task]
 }
 
+#[allow(clippy::too_many_lines)]
 fn spawn_peer_bulk_reader(
     peer_id: DeviceId,
     conn_gen: u64,
@@ -6514,15 +6562,50 @@ fn spawn_peer_bulk_reader(
                         let _permit = permit;
                         let mut staged = None;
                         let mut meter = None;
+                        let mut shelf_payload_id: Option<PayloadId> = None;
+                        let mut progress_task: Option<JoinHandle<()>> = None;
                         let result = stream.receive_with_shelf_dir(&dir, |id, name| {
                             meter = drops.meter(id);
                             if let Some(meter) = &meter { meter.started.get_or_init(Instant::now); }
                             staged = drops.route(id, name)?.map(|dir| (id, dir));
+                            let received_counter = if let Some(m) = &meter {
+                                Some(m.bytes.clone())
+                            } else if staged.is_none() {
+                                shelf_payload_id = Some(id);
+                                let counter = Arc::new(AtomicU64::new(0));
+                                let watch_counter = Arc::clone(&counter);
+                                let watch_tx = tx.clone();
+                                let watch_pid = pid.clone();
+                                progress_task = Some(tokio::spawn(async move {
+                                    let mut last = 0u64;
+                                    let mut interval = tokio::time::interval(Duration::from_secs(2));
+                                    interval.tick().await;
+                                    loop {
+                                        interval.tick().await;
+                                        let cur = watch_counter.load(Ordering::Relaxed);
+                                        if cur > last {
+                                            last = cur;
+                                            let _ = watch_tx.send(PeerWireEvent::ShelfProgress {
+                                                peer_id: watch_pid.clone(),
+                                                conn_gen,
+                                                payload_id: id,
+                                                bytes: cur,
+                                            });
+                                        }
+                                    }
+                                }));
+                                Some(counter)
+                            } else {
+                                None
+                            };
                             Ok(unbezel_transport::bulk::ShelfDestination {
                                 directory: staged.as_ref().map(|(_, temp)| temp.path().to_owned()),
-                                received: meter.as_ref().map(|m| m.bytes.clone()),
+                                received: received_counter,
                             })
                         }).await;
+                        if let Some(task) = progress_task {
+                            task.abort();
+                        }
                         if let Some(meter) = meter {
                             if result.is_ok() {
                                 if let Some(start) = meter.started.get() {
@@ -6550,6 +6633,7 @@ fn spawn_peer_bulk_reader(
                                 let _ = tx.send(PeerWireEvent::BulkError {
                                     peer_id: pid,
                                     conn_gen,
+                                    shelf_payload_id,
                                     error: e.to_string(),
                                 });
                             }
@@ -6563,6 +6647,7 @@ fn spawn_peer_bulk_reader(
                         .send(PeerWireEvent::BulkError {
                             peer_id: peer_id.clone(),
                             conn_gen,
+                            shelf_payload_id: None,
                             error: e.to_string(),
                         })
                         .is_err()

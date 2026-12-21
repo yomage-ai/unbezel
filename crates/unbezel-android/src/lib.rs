@@ -1,35 +1,44 @@
-//! Android JNI native library (`libunbezel_android.so`) embedding `unbezel`'s QUIC 3-lane
-//! transport, state machine, lazy clipboard, BLAKE3 Spatial Shelf, and remote agent engine.
+//! Thin Android JNI library (`libunbezel_android.so`) delegating runtime, platform bridge,
+//! and authoritative mobile UI state projection to [`unbezel_mobile::MobileEngine`].
 
 #![allow(unsafe_code)]
 
 mod bridge;
 
-use crate::bridge::AndroidPlatformBridge;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
+
 use jni::{
     JNIEnv,
     objects::{JByteArray, JClass, JObject, JString},
     sys::{jboolean, jfloat, jint, jlong, jstring},
 };
 use serde_json::json;
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
-};
-use tokio::runtime::Runtime;
+use unbezel_mobile::{MobileBridgeConfig, MobileEngine, MobileEngineConfig, MobileUiConfig};
 use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
-use unbezel_runtime::{extract_sms_otp, mobile_link, mobile_space::MobileSpace, split_platform_bundle};
+use unbezel_runtime::{extract_sms_otp, mobile_link};
 
-struct AndroidEngine {
-    personal: MobileSpace,
-    bridge: Arc<AndroidPlatformBridge>,
-    rt: Runtime,
+use crate::bridge::AndroidHostSink;
+
+static ENGINE: OnceLock<Mutex<Option<Arc<MobileEngine>>>> = OnceLock::new();
+static LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn engine_cell() -> &'static Mutex<Option<Arc<MobileEngine>>> {
+    ENGINE.get_or_init(|| Mutex::new(None))
 }
 
-static ENGINE: OnceLock<Mutex<Option<AndroidEngine>>> = OnceLock::new();
+fn lifecycle_lock() -> &'static Mutex<()> {
+    LIFECYCLE_LOCK.get_or_init(|| Mutex::new(()))
+}
 
-fn engine_cell() -> &'static Mutex<Option<AndroidEngine>> {
-    ENGINE.get_or_init(|| Mutex::new(None))
+fn current_engine() -> Result<Arc<MobileEngine>, String> {
+    let guard = engine_cell().lock().map_err(|_| "engine lock".to_owned())?;
+    guard
+        .as_ref()
+        .map(Arc::clone)
+        .ok_or_else(|| "engine not initialized".to_owned())
 }
 
 #[unsafe(no_mangle)]
@@ -59,12 +68,7 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeInit(
         &inbox_dir,
         &callback,
     );
-    let out = match res {
-        Ok(val) => val.to_string(),
-        Err(e) => json!({ "ok": false, "error": e }).to_string(),
-    };
-    env.new_string(out)
-        .map_or(std::ptr::null_mut(), JString::into_raw)
+    jni_json_result(&mut env, res)
 }
 
 fn android_device(id_str: &str, role_str: &str, display: DisplaySpec) -> DeviceInfo {
@@ -127,60 +131,79 @@ fn init_inner(
         scale_factor: scale_factor.max(0.5),
     };
     let local_device = android_device(&id_str, &role_str, display);
-    let inbox_path = PathBuf::from(&inbox_str);
-    let id_path = inbox_path
-        .parent()
-        .unwrap_or(&inbox_path)
-        .join("unbezel-identity.json");
-    let (identity, space) = MobileSpace::load(&id_path, &id_str)?;
-    let fingerprint = identity.fingerprint().to_string();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .map_err(|e| format!("build tokio runtime: {e}"))?;
-
-    let (bridge, bundle) = AndroidPlatformBridge::new(jvm, global_cb, display);
-    let (services, _) = split_platform_bundle(bundle)?;
-
-    let mut guard = engine_cell().lock().expect("engine lock");
-    drop(guard.take());
-
-    bridge.emit_log(
-        "ok",
-        &format!(
-            "Unbezel Android 引擎就绪 | ID={id_str} | {}x{}px ({:.0}x{:.0}mm) | FP={fingerprint}",
-            display.pixel_width,
-            display.pixel_height,
-            display.physical_width_mm,
-            display.physical_height_mm
-        ),
+    let startup_log = format!(
+        "Unbezel Android 引擎就绪 | ID={id_str} | {}x{}px ({:.0}x{:.0}mm) | FP={{fp}}",
+        display.pixel_width,
+        display.pixel_height,
+        display.physical_width_mm,
+        display.physical_height_mm
     );
 
-    let personal = {
-        let _enter = rt.enter();
-        let output = Arc::clone(&bridge);
-        MobileSpace::start(
-            local_device,
-            identity,
-            space,
-            services,
-            inbox_path,
-            move |event| output.emit_state_json(&event.to_string()),
-        )?
+    let _life_guard = lifecycle_lock()
+        .lock()
+        .map_err(|_| "lifecycle lock".to_owned())?;
+    let previous = {
+        let mut guard = engine_cell()
+            .lock()
+            .map_err(|_| "engine lock".to_owned())?;
+        guard.take()
     };
-    let personal_info = personal.info();
-    *guard = Some(AndroidEngine {
-        personal,
-        bridge,
-        rt,
-    });
+    if let Some(prev) = previous {
+        prev.shutdown();
+        drop(prev);
+    }
 
+    let sink = Arc::new(AndroidHostSink::new(jvm, global_cb));
+    let (engine, summary) = MobileEngine::start(
+        MobileEngineConfig {
+            local_device,
+            inbox_dir: PathBuf::from(&inbox_str),
+            bridge: MobileBridgeConfig {
+                platform_label: "Android",
+                log_lazy_clipboard_offer: true,
+                screenshot_timeout_message:
+                    "Android screenshot timed out (enable Unbezel Accessibility Service on Android 11+)",
+            },
+            ui: MobileUiConfig::android(),
+            startup_log,
+        },
+        sink,
+    )?;
+
+    let engine = Arc::new(engine);
+    {
+        let mut guard = engine_cell()
+            .lock()
+            .map_err(|_| "engine lock".to_owned())?;
+        *guard = Some(engine);
+    }
     Ok(json!({
         "ok": true,
-        "fingerprint": fingerprint,
-        "personal": personal_info,
+        "engine_id": summary.engine_id,
+        "fingerprint": summary.fingerprint,
+        "personal": summary.personal,
+        "snapshot": summary.snapshot,
     }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeDispatchAction(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    action_json: JString<'_>,
+) -> jstring {
+    let raw: String = env.get_string(&action_json).map_or_default(Into::into);
+    let res = current_engine().and_then(|eng| eng.dispatch_action(&raw));
+    jni_json_result(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeGetSnapshot(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    let res = current_engine().and_then(|eng| eng.snapshot_value());
+    jni_json_result(&mut env, res)
 }
 
 #[unsafe(no_mangle)]
@@ -193,13 +216,8 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePushClipboard
         return;
     };
     let s: String = val.into();
-    if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        let seq = eng.bridge.update_local_clipboard(s);
-        let _ = eng
-            .personal
-            .request(&json!({"action":"publish", "sequence": seq}).to_string());
+    if let Ok(eng) = current_engine() {
+        eng.push_clipboard(s);
     }
 }
 
@@ -238,13 +256,8 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePushOtp(
     let clean_sender = (!sender_str.trim().is_empty()).then(|| sender_str.trim().to_owned());
 
     let res = (|| -> Result<serde_json::Value, String> {
-        let (personal, handle) = {
-            let guard = engine_cell().lock().map_err(|_| "engine lock")?;
-            let eng = guard.as_ref().ok_or("engine not initialized")?;
-            (eng.personal.clone(), eng.rt.handle().clone())
-        };
-        // Keep sensitive OTP payloads completely separate from ordinary clipboard bridge state.
-        let sent = handle.block_on(personal.push_otp(code_str, clean_sender))?;
+        let eng = current_engine()?;
+        let sent = eng.push_otp(code_str, clean_sender)?;
         Ok(json!({ "ok": true, "sent": sent }))
     })();
 
@@ -258,20 +271,8 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetAllowAgent
     allow_agent: jboolean,
 ) {
     let allow = allow_agent != 0;
-    if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        let _ = eng
-            .personal
-            .request(&json!({"action":"permission", "allow":allow}).to_string());
-        eng.bridge.emit_log(
-            if allow { "warn" } else { "info" },
-            if allow {
-                "已开启远端 AI 截屏与操控"
-            } else {
-                "已关闭远端 AI 截屏与操控"
-            },
-        );
+    if let Ok(eng) = current_engine() {
+        eng.set_allow_agent(allow, "已开启远端 AI 截屏与操控", "已关闭远端 AI 截屏与操控");
     }
 }
 
@@ -302,10 +303,8 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCompleteScree
         }
     };
 
-    if let Ok(guard) = engine_cell().lock()
-        && let Some(eng) = guard.as_ref()
-    {
-        eng.bridge.complete_screenshot(request_id as u64, result);
+    if let Ok(eng) = current_engine() {
+        eng.complete_screenshot(request_id as u64, result);
     }
 }
 
@@ -328,12 +327,6 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeDetectLanIp(
         .map_or(std::ptr::null_mut(), JString::into_raw)
 }
 
-fn personal_request(raw: &str) -> Result<serde_json::Value, String> {
-    let guard = engine_cell().lock().map_err(|_| "engine lock")?;
-    let eng = guard.as_ref().ok_or("engine not initialized")?;
-    eng.personal.request(raw)
-}
-
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePersonal(
     mut env: JNIEnv<'_>,
@@ -341,7 +334,8 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePersonal(
     request: JString<'_>,
 ) -> jstring {
     let raw: String = env.get_string(&request).map_or_default(Into::into);
-    jni_json_result(&mut env, personal_request(&raw))
+    let res = current_engine().and_then(|eng| eng.personal_request(&raw));
+    jni_json_result(&mut env, res)
 }
 
 #[unsafe(no_mangle)]
@@ -349,9 +343,10 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeShutdown(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    if let Ok(mut guard) = engine_cell().lock()
-        && let Some(eng) = guard.take()
-    {
+    let _life_guard = lifecycle_lock().lock().ok();
+    let prev = engine_cell().lock().ok().and_then(|mut g| g.take());
+    if let Some(eng) = prev {
+        eng.shutdown();
         drop(eng);
     }
 }

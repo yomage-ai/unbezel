@@ -114,7 +114,7 @@
 
 ## 实现与验收
 
-共用主题、导航和页面入口见 [main.rs](crates/unbezel-app/src/main.rs) 中的 `unbezel_theme`、`render_ac_header`、`render_status_footer` 和 `render_main_window`。设备列表、附近发现与配对审核见 [desk.rs](crates/unbezel-app/src/desk.rs)。画布与交互分别见 [stage.rs](crates/unbezel-app/src/stage.rs)、[table_drawer.rs](crates/unbezel-app/src/table_drawer.rs) 和 [remote_viewer.rs](crates/unbezel-app/src/remote_viewer.rs)。文件投放的目标检查见 [delivery.rs](crates/unbezel-app/src/delivery.rs)。文件状态以 [backend.rs](crates/unbezel-app/src/backend.rs) 发出的事件和 [state.rs](crates/unbezel-app/src/state.rs) 的快照为准。
+共用主题、导航和页面入口见 [main.rs](crates/unbezel-app/src/main.rs) 中的 `unbezel_theme`、`render_ac_header`、`render_status_footer` 和 `render_main_window`。设备列表、附近发现与配对审核见 [desk.rs](crates/unbezel-app/src/desk.rs)。画布与交互分别见 [stage.rs](crates/unbezel-app/src/stage.rs)、[table_drawer.rs](crates/unbezel-app/src/table_drawer.rs) 和 [remote_viewer.rs](crates/unbezel-app/src/remote_viewer.rs)。文件投放的目标检查见 [delivery.rs](crates/unbezel-app/src/delivery.rs)。文件状态以 [backend.rs](crates/unbezel-app/src/backend.rs) 发出的事件和 [state.rs](crates/unbezel-app/src/state.rs) 的快照为准。移动端共用的状态投影、文案规则与动作校验见 [projection.rs](crates/unbezel-mobile/src/projection.rs)，Android 端基于 Jetpack Compose（[UnbezelApp.kt](android/app/src/main/java/com/yomage/unbezel/ui/UnbezelApp.kt)）、iOS/iPadOS 端基于 SwiftUI（[ContentView.swift](ios/UnbezelIOS/ContentView.swift)）直接渲染同一份快照。
 
 改动后按影响范围检查以下场景。
 

@@ -27,11 +27,14 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
-import kotlin.concurrent.thread
+import java.util.concurrent.Executors
 
 /**
  * Foreground Service keeping the Rust QUIC 3-lane runtime, NSD discovery, and clipboard sync alive.
+ * Delegates all mobile UI state projection to `crates/unbezel-mobile`.
  */
 class UnbezelService : Service(), UnbezelCallback {
     companion object {
@@ -40,33 +43,18 @@ class UnbezelService : Service(), UnbezelCallback {
         const val ACTION_REFRESH_OTP = "com.yomage.unbezel.REFRESH_OTP"
         const val ACTION_SET_ALLOW_AGENT = "com.yomage.unbezel.SET_ALLOW_AGENT"
         const val ACTION_PUSH_CLIPBOARD = "com.yomage.unbezel.PUSH_CLIPBOARD"
-        const val ACTION_PULL_CLIPBOARD = "com.yomage.unbezel.PULL_CLIPBOARD"
         const val ACTION_SEND_FILE = "com.yomage.unbezel.SEND_FILE"
         const val ACTION_TAKE_SHELF = "com.yomage.unbezel.TAKE_SHELF"
-        const val ACTION_DISMISS_SHELF = "com.yomage.unbezel.DISMISS_SHELF"
         const val ACTION_REFRESH_DISCOVERY = "com.yomage.unbezel.REFRESH_DISCOVERY"
-        const val ACTION_REQUEST_REMOTE_SCREENSHOT = "com.yomage.unbezel.REQUEST_REMOTE_SCREENSHOT"
-        const val ACTION_REMOTE_CLICK = "com.yomage.unbezel.REMOTE_CLICK"
-        const val ACTION_REMOTE_SCROLL = "com.yomage.unbezel.REMOTE_SCROLL"
-        const val ACTION_REMOTE_TYPE_TEXT = "com.yomage.unbezel.REMOTE_TYPE_TEXT"
 
         const val EXTRA_ROLE = "role"
         const val EXTRA_ALLOW_AGENT = "allow_agent"
         const val EXTRA_FILE_PATH = "file_path"
         const val EXTRA_PAYLOAD_ID = "payload_id"
-        const val EXTRA_MAX_WIDTH = "max_width"
-        const val EXTRA_REMOTE_X = "remote_x"
-        const val EXTRA_REMOTE_Y = "remote_y"
-        const val EXTRA_REMOTE_BUTTON = "remote_button"
-        const val EXTRA_REMOTE_COUNT = "remote_count"
-        const val EXTRA_REMOTE_DX = "remote_dx"
-        const val EXTRA_REMOTE_DY = "remote_dy"
-        const val EXTRA_REMOTE_TEXT = "remote_text"
 
         private const val PREFS_NAME = "unbezel_prefs"
         private const val CHANNEL_ID = "unbezel_live"
         private const val NOTIF_ID = 1001
-        private const val SHELF_TIMEOUT_MS = 60_000L
         private const val LOCAL_CLIP_BURST_DEBOUNCE_MS = 800L
 
         internal const val EXTRA_UNBEZEL_WRITE_ORIGIN = "com.yomage.unbezel.clipboard_write_origin"
@@ -117,15 +105,18 @@ class UnbezelService : Service(), UnbezelCallback {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val decodeExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "unbezel-media-decode").apply { isDaemon = true }
+    }
     private var nsdManager: NsdDiscoveryManager? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var smsInboxObserver: OtpSyncManager.SmsInboxObserver? = null
     private var lastPublishedClipText: String = ""
     private var lastPublishedClipAtMs: Long = 0L
     @Volatile private var initializedRole: String? = null
+    @Volatile private var currentEngineId: Long = 0L
     @Volatile private var engineGeneration = 0L
-    @Volatile
-    private var lastAccessibilityWarnAtMs: Long = 0L
+    @Volatile private var lastAccessibilityWarnAtMs: Long = 0L
     private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
     private var personalPort = 0
     private var personalProtocol = 0
@@ -141,20 +132,17 @@ class UnbezelService : Service(), UnbezelCallback {
         val peers = UnbezelState.snapshotPeers()
         if (personalPort > 0 && peers != nearby) {
             nearby = peers
-            PersonalDevices.nearby(peers)
+            MobileActions.setNearbyPeers(peers)
         }
     }
 
-    private val shelfTimeouts = HashMap<Long, Runnable>()
     private val deviceId: String by lazy {
         val raw = (Build.MODEL ?: "android").lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "-")
-        // Retain the advertised ID of existing installations. New phones of the
-        // same model must be able to discover one another.
         prefs.getString("installation_id", null) ?: run {
             val downloads = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
             val base = "android-${raw.take(12).trim('-')}"
             val id = if (File(downloads, "unbezel-identity.json").exists()) base
-                else "$base-${java.util.UUID.randomUUID().toString().take(6)}"
+            else "$base-${java.util.UUID.randomUUID().toString().take(6)}"
             prefs.edit { putString("installation_id", id) }
             id
         }
@@ -162,7 +150,7 @@ class UnbezelService : Service(), UnbezelCallback {
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val text = extractPublishableLocalClipboard(this, cm, PersonalDevices.connected)
+        val text = extractPublishableLocalClipboard(this, cm, UnbezelState.isConnected)
         if (text != null) {
             val nowMs = SystemClock.elapsedRealtime()
             if (!shouldSuppressDuplicateLocalPublish(text, nowMs, lastPublishedClipText, lastPublishedClipAtMs)) {
@@ -187,9 +175,7 @@ class UnbezelService : Service(), UnbezelCallback {
                 UnbezelState.appendLog("ok", "已启用短信收件箱监听兜底")
             }
         } else if (!shouldObserve && smsInboxObserver != null) {
-            runCatching {
-                contentResolver.unregisterContentObserver(smsInboxObserver!!)
-            }
+            runCatching { contentResolver.unregisterContentObserver(smsInboxObserver!!) }
             smsInboxObserver = null
         }
     }
@@ -220,80 +206,46 @@ class UnbezelService : Service(), UnbezelCallback {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundCompat(buildNotificationText())
-        val role = intent?.getStringExtra(EXTRA_ROLE) ?: if (prefs.getBoolean("control_role", true)) "control" else "pocket"
+        startForegroundCompat(UnbezelState.snapshot.value.notificationText)
+        val role = intent?.getStringExtra(EXTRA_ROLE)
+            ?: if (prefs.getBoolean("control_role", true)) "control" else "pocket"
         val allowAgent = intent?.getBooleanExtra(EXTRA_ALLOW_AGENT, false) ?: false
 
         if (initializedRole == null || intent?.action == null) ensureNativeInit(role)
         if (initializedRole == null) return START_STICKY
-        val target = intent?.getStringExtra(EXTRA_ROUTE)
-        if (intent?.action in setOf(ACTION_REQUEST_REMOTE_SCREENSHOT,
-                ACTION_REMOTE_CLICK, ACTION_REMOTE_SCROLL, ACTION_REMOTE_TYPE_TEXT) &&
-            (target == null || target != PersonalDevices.viewTarget)) return START_STICKY
+
         when (intent?.action) {
             null, ACTION_RESUME -> {
                 refreshSmsInboxObserver()
-                PersonalDevices.command("refresh")
+                MobileActions.refresh()
             }
-            ACTION_REFRESH_OTP -> {
-                refreshSmsInboxObserver()
-            }
+            ACTION_REFRESH_OTP -> refreshSmsInboxObserver()
             ACTION_SET_ALLOW_AGENT -> {
                 ensureNativeInit(role)
                 UnbezelNative.nativeSetAllowAgent(allowAgent)
             }
             ACTION_PUSH_CLIPBOARD -> {
-                if (!PersonalDevices.connected) {
+                if (!UnbezelState.isConnected) {
                     UnbezelState.emitNotice("warn", "请先连接自己的设备")
                     return START_STICKY
                 }
                 val text = readLocalClipboardText()
                 if (text.isNotEmpty()) {
                     UnbezelNative.nativePushClipboard(text)
-                    UnbezelState.clipboardStatus = "已共享到在线设备（${text.length} 字）"
-                    UnbezelState.appendLog("ok", "已推送本机剪贴板（${text.length} 字）")
-                    UnbezelState.emitNotice("ok", "已共享到在线设备（${text.length} 字）")
-                    UnbezelState.notifyChanged()
+                    MobileActions.reportClipboardPush(ok = true, charCount = text.length)
                 } else {
-                    UnbezelState.clipboardStatus = "本机剪贴板为空（仅支持文本）"
-                    UnbezelState.appendLog("warn", "当前 Android 剪贴板为空")
-                    UnbezelState.emitNotice("warn", "当前手机剪贴板为空")
-                    UnbezelState.notifyChanged()
+                    MobileActions.reportClipboardPush(ok = false, charCount = 0)
                 }
             }
-            ACTION_PULL_CLIPBOARD -> {
-                PersonalDevices.clipboard?.let { PersonalDevices.command("paste", "token" to it) }
-            }
             ACTION_SEND_FILE -> {
-                val path = intent.getStringExtra(EXTRA_FILE_PATH)
-                if (target != null && target == PersonalDevices.fileTarget && path != null) {
-                    PersonalDevices.command("file", "target" to target, "path" to path)
-                } else UnbezelState.emitNotice("error", "接收设备已变更，文件未发送")
+                val target = intent.getStringExtra(EXTRA_ROUTE).orEmpty()
+                val path = intent.getStringExtra(EXTRA_FILE_PATH).orEmpty()
+                MobileActions.sendFile(expectedTarget = target, path = path)
             }
             ACTION_TAKE_SHELF -> {
                 val payloadId = intent.getLongExtra(EXTRA_PAYLOAD_ID, -1L)
                 if (payloadId >= 0L) {
-                    val cur = UnbezelState.snapshotParkedShelf().find { it.payloadId == payloadId }
-                    if (cur == null || cur.expired || payloadId !in PersonalDevices.offers) {
-                        UnbezelState.emitNotice("warn", "发送方此前已断开，请让对方重新发送")
-                        return START_STICKY
-                    }
-                    if (!PersonalDevices.connected) {
-                        UnbezelState.expireParkedShelf("发送方已断开，请让对方重新发送")
-                        UnbezelState.emitNotice("error", "发送设备已离线，无法接收文件")
-                        return START_STICKY
-                    }
-                    UnbezelState.markParkedReceiving(payloadId)
-                    scheduleShelfTimeout(payloadId)
-                    PersonalDevices.command("take", "token" to payloadId)
-                    UnbezelState.emitNotice("info", "开始接收文件...")
-                }
-            }
-            ACTION_DISMISS_SHELF -> {
-                val payloadId = intent.getLongExtra(EXTRA_PAYLOAD_ID, -1L)
-                if (payloadId >= 0L) {
-                    cancelShelfTimeout(payloadId)
-                    UnbezelState.removeParkedShelf(payloadId)
+                    MobileActions.takeShelf(payloadId)
                 }
             }
             ACTION_REFRESH_DISCOVERY -> {
@@ -302,48 +254,7 @@ class UnbezelService : Service(), UnbezelCallback {
                 nsdManager?.stopAll()
                 nsdManager = NsdDiscoveryManager(this, deviceId).apply { startDiscovery() }
                 advertisePersonal()
-                PersonalDevices.command("refresh")
-                UnbezelState.notifyChanged()
-            }
-            ACTION_REQUEST_REMOTE_SCREENSHOT -> {
-                if (target != null) {
-                    UnbezelState.remoteError = null
-                    UnbezelState.isLoadingScreenshot = PersonalDevices.command("screen", "target" to target,
-                        "request" to ++PersonalDevices.screenRequest)
-                    UnbezelState.notifyChanged()
-                    return START_STICKY
-                }
-            }
-            ACTION_REMOTE_CLICK -> {
-                if (!PersonalDevices.viewOnly && PersonalDevices.preview && UnbezelState.remoteScreenshot != null) {
-                    val x = intent.getFloatExtra(EXTRA_REMOTE_X, 0f)
-                    val y = intent.getFloatExtra(EXTRA_REMOTE_Y, 0f)
-                    val button = intent.getIntExtra(EXTRA_REMOTE_BUTTON, 0)
-                    val count = intent.getIntExtra(EXTRA_REMOTE_COUNT, 1)
-                    if (target != null) {
-                        PersonalDevices.command("click", "target" to target, "x" to x, "y" to y, "button" to button, "count" to count)
-                    }
-                }
-            }
-            ACTION_REMOTE_SCROLL -> {
-                if (!PersonalDevices.viewOnly && PersonalDevices.preview && UnbezelState.remoteScreenshot != null) {
-                    val dx = intent.getFloatExtra(EXTRA_REMOTE_DX, 0f)
-                    val dy = intent.getFloatExtra(EXTRA_REMOTE_DY, 0f)
-                    if (target != null) {
-                        PersonalDevices.command("scroll", "target" to target, "dx" to dx, "dy" to dy)
-                    }
-                }
-            }
-            ACTION_REMOTE_TYPE_TEXT -> {
-                if (!PersonalDevices.viewOnly && PersonalDevices.preview && UnbezelState.remoteScreenshot != null) {
-                    val text = intent.getStringExtra(EXTRA_REMOTE_TEXT).orEmpty()
-                    if (text.isNotEmpty()) {
-                        if (target != null) {
-                            PersonalDevices.command("text", "target" to target, "text" to text)
-                        }
-                        UnbezelState.appendLog("info", "已发送文本输入（${text.length} 字）")
-                    }
-                }
+                MobileActions.refresh()
             }
             else -> ensureNativeInit(role)
         }
@@ -365,55 +276,54 @@ class UnbezelService : Service(), UnbezelCallback {
         UnbezelState.removeListener(discoveryObserver)
         nsdManager?.stopAll()
         shutdownEngine()
+        decodeExecutor.shutdownNow()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun scheduleShelfTimeout(payloadId: Long) {
-        mainHandler.post {
-            shelfTimeouts.remove(payloadId)?.let { mainHandler.removeCallbacks(it) }
-            val r = Runnable {
-                shelfTimeouts.remove(payloadId)
-                UnbezelState.markParkedFailed(payloadId, "接收超时，请检查连接后点击重试")
-                UnbezelState.emitNotice("error", "文件接收超时，请在列表中点击重试")
-            }
-            shelfTimeouts[payloadId] = r
-            mainHandler.postDelayed(r, SHELF_TIMEOUT_MS)
-        }
-    }
-
-    private fun cancelShelfTimeout(payloadId: Long) {
-        mainHandler.post {
-            shelfTimeouts.remove(payloadId)?.let { mainHandler.removeCallbacks(it) }
-        }
-    }
-
-    private fun cancelAllShelfTimeouts() {
-        mainHandler.post {
-            for (r in shelfTimeouts.values) mainHandler.removeCallbacks(r)
-            shelfTimeouts.clear()
-        }
-    }
-
     private fun shutdownEngine() {
         initializedRole = null
+        currentEngineId = 0L
         personalPort = 0
         AppUpdater.removeListener(updateReporter)
         lastUpdateReport = null
-        cancelAllShelfTimeouts()
         UnbezelNative.nativeShutdown()
         ++engineGeneration
         UnbezelAccessibilityService.instance?.hideCursor()
-        PersonalDevices.stop()
+        UnbezelState.resetRuntimeSnapshot(preserveReceivedFiles = true)
+    }
+
+    private fun syncInboxFilesAsync(inboxDir: File, generation: Long) {
+        decodeExecutor.execute {
+            val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+            val files = runCatching {
+                inboxDir.walkTopDown()
+                    .filter { it.isFile && !it.isHidden && !it.name.endsWith(".part") && !it.name.startsWith(".") }
+                    .sortedByDescending { it.lastModified() }
+                    .take(20)
+                    .map { f ->
+                        mapOf<String, Any?>(
+                            "name" to f.name,
+                            "saved_path" to f.absolutePath,
+                            "bytes" to f.length(),
+                            "blake3" to "",
+                            "time_text" to fmt.format(Date(f.lastModified())),
+                        )
+                    }
+                    .toList()
+            }.getOrDefault(emptyList())
+            if (files.isNotEmpty() && generation == engineGeneration && initializedRole != null) {
+                MobileActions.syncReceivedFiles(files)
+            }
+        }
     }
 
     private fun ensureNativeInit(role: String) {
         if (initializedRole == role) return
         if (initializedRole != null) {
-            if (PersonalDevices.pairing || PersonalDevices.pending != null) return
-            // The role is advertised in the signed connection's Hello. Reopen
-            // this device's sessions so peers learn its new input capability.
+            val personal = UnbezelState.snapshot.value.personal
+            if (personal.pairing || personal.pending != null) return
             nsdManager?.unregisterService()
             shutdownEngine()
         }
@@ -440,6 +350,7 @@ class UnbezelService : Service(), UnbezelCallback {
         val obj = JSONObject(raw)
         if (obj.optBoolean("ok")) {
             initializedRole = role
+            currentEngineId = obj.optLong("engine_id", 0L)
             UnbezelState.localDeviceId = deviceId
             UnbezelState.localDeviceName = Build.MODEL.orEmpty().ifBlank { "Android" }
             UnbezelState.displaySummary = "${widthPx}×${heightPx}px · ${physWMm.toInt()}×${physHMm.toInt()}mm"
@@ -447,12 +358,22 @@ class UnbezelService : Service(), UnbezelCallback {
             UnbezelState.fingerprint = obj.optString("fingerprint", "")
             val info = obj.getJSONObject("personal")
             personalPort = info.getInt("port")
-            AppUpdater.addListener(updateReporter)
             personalProtocol = info.getInt("protocol")
+            obj.optJSONObject("snapshot")?.let { snapJson ->
+                runCatching {
+                    MobileJson.decodeFromString(MobileUiSnapshot.serializer(), snapJson.toString())
+                }.onSuccess { UnbezelState.updateSnapshot(it) }
+            }
+            AppUpdater.addListener(updateReporter)
             nearby = null
             UnbezelNative.nativeSetAllowAgent(prefs.getBoolean("allow_agent", false))
             advertisePersonal()
-            UnbezelState.notifyChanged()
+            val peers = UnbezelState.snapshotPeers()
+            if (peers.isNotEmpty()) {
+                nearby = peers
+                MobileActions.setNearbyPeers(peers)
+            }
+            syncInboxFilesAsync(inboxDir, engineGeneration)
         } else {
             UnbezelState.emitNotice("error", "无法读取本机身份或启动服务，请检查存储和网络")
             UnbezelState.appendLog("error", "原生引擎初始化失败: ${obj.optString("error")}")
@@ -497,11 +418,6 @@ class UnbezelService : Service(), UnbezelCallback {
         nm.createNotificationChannel(channel)
     }
 
-    private fun buildNotificationText(): String {
-        PersonalDevices.pending?.let { return "「${it.name}」请求加入我的设备，请核对配对码" }
-        return PersonalDevices.count
-    }
-
     private fun buildNotification(text: String): Notification {
         val pending = PendingIntent.getActivity(
             this,
@@ -509,14 +425,13 @@ class UnbezelService : Service(), UnbezelCallback {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Unbezel")
             .setContentText(text)
             .setSmallIcon(R.mipmap.unbezel)
             .setContentIntent(pending)
             .setOngoing(true)
-
-        return builder.build()
+            .build()
     }
 
     private fun startForegroundCompat(text: String) {
@@ -528,24 +443,12 @@ class UnbezelService : Service(), UnbezelCallback {
         }
     }
 
-    private fun refreshNotification() {
+    private fun refreshNotification(text: String) {
         mainHandler.post {
             try {
                 val nm = getSystemService(NotificationManager::class.java)
-                nm.notify(NOTIF_ID, buildNotification(buildNotificationText()))
+                nm.notify(NOTIF_ID, buildNotification(text))
             } catch (_: Throwable) {
-            }
-        }
-    }
-
-    // --- UnbezelCallback invoked from Rust JNI threads ---
-
-    override fun onStateJson(json: String) {
-        val generation = engineGeneration
-        mainHandler.post {
-            if (initializedRole != null && generation == engineGeneration) {
-                val event = runCatching { JSONObject(json) }.getOrNull() ?: return@post
-                if (event.optString("type") == "personal") handlePersonal(event)
             }
         }
     }
@@ -568,69 +471,114 @@ class UnbezelService : Service(), UnbezelCallback {
             }
             val key = "$stage/${AppUpdater.reportedAt}/$next"
             if (key != lastUpdateReport) {
-                val info = JSONObject().put("current", AppUpdater.currentAppVersion(this).trimStart('v', 'V'))
-                    .put("stage", stage).put("channel", AppUpdater.channel).put("at_ms", AppUpdater.reportedAt)
-                    .put("available", next ?: JSONObject.NULL).put("installable", false)
-                if (PersonalDevices.command("report_update", "info" to info)) lastUpdateReport = key
+                val info = mapOf(
+                    "current" to AppUpdater.currentAppVersion(this).trimStart('v', 'V'),
+                    "stage" to stage,
+                    "channel" to AppUpdater.channel,
+                    "at_ms" to AppUpdater.reportedAt,
+                    "available" to next,
+                    "installable" to false,
+                )
+                if (MobileActions.reportUpdate(info)) lastUpdateReport = key
             }
         }
     }
 
-    private fun handlePersonal(obj: JSONObject) {
-        when (obj.getString("event")) {
-            "table" -> {
-                val payload = obj.getJSONObject("payload")
-                if (payload.optString("event") == "staged") {
-                    val file = java.io.File(payload.getString("path"))
-                    val dir = file.parentFile
-                    if (dir != null && dir.parentFile == java.io.File(cacheDir, "UnbezelTable") &&
-                        runCatching { java.util.UUID.fromString(dir.name) }.isSuccess) {
-                        file.delete()
-                        dir.delete()
-                    }
-                } else {
-                    MobileBoard.local.applyEvent(payload)
-                    if (payload.optString("event") == "saved") {
-                        val paths = payload.getJSONArray("paths")
-                        val hashes = payload.optJSONArray("hashes")
-                        for (index in 0 until paths.length()) {
-                            val file = File(paths.getString(index))
-                            val hash = hashes?.getString(index) ?: payload.getString("hash")
-                            UnbezelState.addReceivedFile(file.name, file.path, file.length(), hash)
+    // --- UnbezelCallback invoked from Rust JNI threads ---
+
+    override fun onStateJson(json: String) {
+        val generation = engineGeneration
+        mainHandler.post {
+            if (initializedRole == null || generation != engineGeneration) return@post
+            val event = runCatching { JSONObject(json) }.getOrNull() ?: return@post
+            val eventEngineId = event.optLong("engine_id", 0L)
+            if (eventEngineId > 0L && currentEngineId > 0L && eventEngineId != currentEngineId) {
+                return@post
+            }
+            when (event.optString("type")) {
+                "ui_snapshot" -> {
+                    val snapObj = event.optJSONObject("snapshot") ?: return@post
+                    runCatching {
+                        MobileJson.decodeFromString(MobileUiSnapshot.serializer(), snapObj.toString())
+                    }.onSuccess { snap ->
+                        if (UnbezelState.updateSnapshot(snap)) {
+                            refreshNotification(snap.notificationText)
                         }
                     }
                 }
-            }
-            "check_update" -> AppUpdater.checkForUpdates(this, manual = false)
-            "roster" -> {
-                PersonalDevices.applyRoster(obj)
-                refreshNotification()
-                UnbezelState.notifyChanged()
-            }
-            "offer" -> {
-                val token = obj.getLong("token")
-                PersonalDevices.offers[token] = obj.getString("route")
-                onShelfParked(token, obj.getString("source"), obj.getString("name"), obj.getLong("bytes"), obj.getInt("count"))
-            }
-            "file" -> onFileReceived(obj.optLong("token", -1), obj.getString("name"), obj.getString("path"),
-                obj.getLong("bytes"), obj.getString("hash"))
-            "screen" -> if (PersonalDevices.isCurrentScreen(obj)) onRemoteScreenshotJson(obj.toString())
-            "input" -> if (obj.optString("route") == PersonalDevices.viewTarget) onRemoteActionResultJson(obj.toString())
-            "sent" -> if (obj.optBoolean("ok")) UnbezelState.emitNotice("ok", "文件已发出，等待对方接收")
-                else UnbezelState.emitNotice("error", obj.optString("message"))
-            "clipboard_inline" -> {
-                val src = obj.optString("source", "设备")
-                val sensitive = obj.optBoolean("sensitive", false)
-                val len = obj.optInt("len", 0)
-                val label = obj.optString("label", "").trim()
-                val origin = if (label.isNotEmpty()) "$src · $label" else src
-                if (sensitive) {
-                    UnbezelState.appendLog("ok", "已自动复制来自 $origin 的验证码（$len 位）")
-                } else {
-                    UnbezelState.appendLog("ok", "已自动同步来自 $origin 的剪贴板（$len 字）")
+                "remote_frame" -> {
+                    val route = event.optString("route", "")
+                    val reqId = event.optLong("request_id", -1L)
+                    val frameSeq = event.optLong("frame_seq", 0L)
+                    val b64 = event.optString("png_base64", "")
+                    val expectedEngineId = currentEngineId
+                    if (route.isEmpty() || frameSeq <= 0L) return@post
+                    decodeExecutor.execute {
+                        val bmp = if (b64.isEmpty()) null else runCatching {
+                            val bytes = Base64.decode(b64, Base64.DEFAULT)
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        }.getOrNull()
+                        mainHandler.post {
+                            if (generation != engineGeneration || currentEngineId != expectedEngineId) return@post
+                            val remote = UnbezelState.snapshot.value.remote
+                            if (remote.viewTarget != route || remote.requestSeq != reqId) return@post
+                            if (bmp != null) {
+                                UnbezelState.setRemoteScreenshot(RemoteScreenshotFrame(bmp, route, frameSeq))
+                                MobileActions.confirmRemoteFrame(route, reqId, frameSeq)
+                            } else {
+                                UnbezelState.setRemoteScreenshot(null)
+                                MobileActions.failRemoteFrame(route, reqId, frameSeq, "画面解码失败，请点击刷新重试")
+                            }
+                        }
+                    }
+                }
+                "clear_remote_frame" -> UnbezelState.setRemoteScreenshot(null)
+                "table_preview" -> {
+                    val key = event.optString("key", "")
+                    val b64 = event.optString("image_base64", "")
+                    val expectedEngineId = currentEngineId
+                    if (key.isNotEmpty() && b64.isNotEmpty()) {
+                        decodeExecutor.execute {
+                            val bmp = runCatching {
+                                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            }.getOrNull()
+                            if (bmp != null) {
+                                mainHandler.post {
+                                    if (generation == engineGeneration && currentEngineId == expectedEngineId) {
+                                        UnbezelState.putTablePreview(key, bmp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "notice" -> UnbezelState.emitNotice(
+                    event.optString("level", "info"),
+                    event.optString("message", "")
+                )
+                "staged_cleanup" -> {
+                    val path = event.optString("path", "")
+                    if (path.isNotEmpty()) {
+                        val file = File(path)
+                        val dir = file.parentFile
+                        if (dir != null && dir.parentFile == File(cacheDir, "UnbezelTable") &&
+                            runCatching { java.util.UUID.fromString(dir.name) }.isSuccess
+                        ) {
+                            file.delete()
+                            dir.delete()
+                        }
+                    }
+                }
+                "check_update" -> AppUpdater.checkForUpdates(this, manual = false)
+                "listener" -> {
+                    val port = event.optInt("port", 0)
+                    if (port in 1..65535) {
+                        personalPort = port
+                        advertisePersonal()
+                    }
                 }
             }
-            "error" -> UnbezelState.emitNotice("error", obj.getString("message"))
         }
     }
 
@@ -638,11 +586,6 @@ class UnbezelService : Service(), UnbezelCallback {
         UnbezelState.appendLog(level, message)
         if (level == "error") {
             UnbezelState.emitNotice("error", message)
-        }
-        if ((level == "warn" || level == "error") &&
-            (message.contains("bulk", ignoreCase = true) || message.contains("shelf", ignoreCase = true))
-        ) {
-            UnbezelState.markReceivingFailed(message)
         }
     }
 
@@ -685,17 +628,6 @@ class UnbezelService : Service(), UnbezelCallback {
 
     override fun onClipboardWrite(text: String, sensitive: Boolean, autoSync: Boolean) {
         mainHandler.post {
-            UnbezelState.lastRemoteClipboard = if (sensitive) {
-                "验证码已复制到本机剪贴板（${text.length} 位）"
-            } else {
-                text
-            }
-            UnbezelState.clipboardStatus = when {
-                sensitive && autoSync -> "已自动同步验证码到本机剪贴板（${text.length} 位）"
-                sensitive -> "已手动拉取验证码到本机剪贴板（${text.length} 位）"
-                autoSync -> "已自动同步到本机剪贴板（${text.length} 字）"
-                else -> "已手动拉取到本机剪贴板（${text.length} 字）"
-            }
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = buildOwnClip(
                 label = if (sensitive) "Unbezel 验证码" else "Unbezel",
@@ -703,80 +635,6 @@ class UnbezelService : Service(), UnbezelCallback {
                 sensitive = sensitive
             )
             cm.setPrimaryClip(clip)
-            UnbezelState.emitNotice(
-                "ok",
-                when {
-                    sensitive && autoSync -> "已同步验证码到本机剪贴板"
-                    sensitive -> "已拉取验证码到本机剪贴板"
-                    autoSync -> "已自动同步剪贴板（${text.length} 字）"
-                    else -> "已拉取剪贴板到本机（${text.length} 字）"
-                }
-            )
-            UnbezelState.notifyChanged()
-        }
-    }
-
-    private fun onRemoteScreenshotJson(json: String) {
-        thread {
-            runCatching {
-                val obj = JSONObject(json)
-                val ok = obj.optBoolean("ok", false)
-                if (ok) {
-                    val b64 = obj.optString("png_base64", "")
-                    val bytes = Base64.decode(b64, Base64.DEFAULT)
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    val lw = obj.optDouble("logical_width", bmp?.width?.toDouble() ?: 0.0).toFloat()
-                    val lh = obj.optDouble("logical_height", bmp?.height?.toDouble() ?: 0.0).toFloat()
-                    mainHandler.post {
-                        if (!PersonalDevices.isCurrentScreen(obj)) return@post
-                        UnbezelState.isLoadingScreenshot = false
-                        if (bmp != null) {
-                            UnbezelState.remoteScreenshot = bmp
-                            UnbezelState.remoteLogicalWidth = lw
-                            UnbezelState.remoteLogicalHeight = lh
-                            UnbezelState.remoteError = null
-                        } else {
-                            UnbezelState.remoteError = "解码远端画面失败"
-                        }
-                        UnbezelState.notifyChanged()
-                    }
-                } else {
-                    val err = obj.optString("error", "对端未开启允许远端截屏或获取失败")
-                    mainHandler.post {
-                        if (!PersonalDevices.isCurrentScreen(obj)) return@post
-                        UnbezelState.isLoadingScreenshot = false
-                        UnbezelState.remoteScreenshot = null
-                        UnbezelState.remoteError = err
-                        UnbezelState.notifyChanged()
-                    }
-                }
-            }.onFailure { t ->
-                mainHandler.post {
-                    val failed = runCatching { JSONObject(json) }.getOrNull()
-                    if (failed != null && !PersonalDevices.isCurrentScreen(failed)) return@post
-                    UnbezelState.isLoadingScreenshot = false
-                    UnbezelState.remoteError = t.message ?: "处理远端画面失败"
-                    UnbezelState.notifyChanged()
-                }
-            }
-        }
-    }
-
-    private fun onRemoteActionResultJson(json: String) {
-        mainHandler.post {
-            runCatching {
-                val obj = JSONObject(json)
-                val ok = obj.optBoolean("ok", false)
-                if (obj.optString("route") != PersonalDevices.viewTarget) return@post
-                if (!ok) {
-                    val err = obj.optString("error", "")
-                    if (err.isNotBlank()) {
-                        UnbezelState.remoteError = err
-                        UnbezelState.appendLog("warn", "远端操控被拒绝或失败: $err")
-                        UnbezelState.notifyChanged()
-                    }
-                }
-            }
         }
     }
 
@@ -797,39 +655,6 @@ class UnbezelService : Service(), UnbezelCallback {
             return
         }
         acc.captureScreenAsync(requestId, maxWidth)
-    }
-
-    private fun onShelfParked(
-        payloadId: Long,
-        source: String,
-        fileSummary: String,
-        totalBytes: Long,
-        fileCount: Int
-    ) {
-        UnbezelState.addParkedShelf(
-            ParkedShelfItem(payloadId, source, fileSummary, totalBytes, fileCount = fileCount.coerceAtLeast(1))
-        )
-        UnbezelState.emitNotice("info", "收到来自 $source 的文件「$fileSummary」，请点击接收")
-    }
-
-    private fun onFileReceived(
-        payloadId: Long,
-        relativePath: String,
-        savedPath: String,
-        bytes: Long,
-        blake3: String
-    ) {
-        val complete = UnbezelState.recordParkedFileLanded(payloadId)
-        if (complete) {
-            PersonalDevices.offers.remove(payloadId)
-            cancelShelfTimeout(payloadId)
-        } else {
-            // Refresh progress-based stall timer while remaining files in batch are landing.
-            scheduleShelfTimeout(payloadId)
-        }
-        UnbezelState.addReceivedFile(relativePath, savedPath, bytes, blake3)
-        UnbezelState.appendLog("ok", "文件已保存: $savedPath ($bytes B)")
-        UnbezelState.emitNotice("ok", "已接收「$relativePath」，点击列表项即可打开")
     }
 }
 
