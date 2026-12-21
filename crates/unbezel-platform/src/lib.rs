@@ -154,6 +154,143 @@ pub fn os_drag_has_files() -> bool {
     }
 }
 
+/// Snapshots press-origin context outside the input hook on platforms that probe
+/// live window state for drag detection (Windows). No-op on macOS.
+pub fn prepare_os_drag_probe() {
+    #[cfg(target_os = "windows")]
+    {
+        win::prepare_external_drag_probe();
+    }
+}
+
+/// On Windows, returns `true` only while an external OLE/Shell drag-and-drop session is active
+/// (excluding plain text selection, scrollbars, menus, window moves, and our own presses).
+pub fn os_external_drag_candidate() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win::external_drag_candidate()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+/// Matches the private window class (`CLIPBRDWNDCLASS`) that `ole32!DoDragDrop`
+/// captures mouse input on while an OLE drag-and-drop loop is running.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_win_ole_drag_capture_class(class_utf16: &[u16]) -> bool {
+    const OLE_DRAG_CLASS: &[u8] = b"CLIPBRDWNDCLASS";
+    class_utf16.len() == OLE_DRAG_CLASS.len()
+        && class_utf16
+            .iter()
+            .zip(OLE_DRAG_CLASS)
+            .all(|(&w, &expected)| u8::try_from(w).is_ok_and(|b| b.eq_ignore_ascii_case(&expected)))
+}
+
+/// Selects a visible external `SysDragImage` owner PID and whether it is reliably
+/// newer than the press-time baseline. When `baseline` is `None` (unavailable),
+/// no image is marked new.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn select_visible_drag_image(
+    images: &[(usize, u32)],
+    baseline: Option<&[usize]>,
+) -> Option<(u32, bool)> {
+    if let Some(known) = baseline
+        && let Some(&(_, pid)) = images.iter().find(|(hwnd, _)| !known.contains(hwnd))
+    {
+        return Some((pid, true));
+    }
+    images.first().map(|&(_, pid)| (pid, false))
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WindowsCaptureSample {
+    pub(crate) menu_or_move_size: bool,
+    pub(crate) capture_pid: Option<u32>,
+    pub(crate) capture_is_ole_drag: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WindowsDragProbe {
+    pub(crate) self_pid: u32,
+    pub(crate) foreground: Option<WindowsCaptureSample>,
+    pub(crate) foreground_window_pid: Option<u32>,
+    pub(crate) press_origin_pid: Option<u32>,
+    pub(crate) press_origin: Option<WindowsCaptureSample>,
+    pub(crate) observed_ole_capture_pid: Option<u32>,
+    pub(crate) visible_drag_image_pid: Option<u32>,
+    pub(crate) drag_image_is_new: bool,
+}
+
+/// Pure classifier for Windows external drag-and-drop detection.
+///
+/// Prefers live OLE `DoDragDrop` capture (`CLIPBRDWNDCLASS`), rejects ordinary
+/// non-OLE mouse captures (text selection, scrollbars, marquee selection, Chrome
+/// tabs) and Unbezel's own windows, and correlates Shell `SysDragImage` fallbacks
+/// to the current press or inaccessible elevated foreground process.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn classify_windows_external_drag(probe: &WindowsDragProbe) -> bool {
+    if let Some(fg) = probe.foreground {
+        if fg.menu_or_move_size || fg.capture_pid == Some(probe.self_pid) {
+            return false;
+        }
+        if fg.capture_is_ole_drag && fg.capture_pid.is_some_and(|pid| pid != probe.self_pid) {
+            return true;
+        }
+    }
+    // Live-verified external OLE capture on another thread (e.g., a non-activating popup
+    // that hid itself over Unbezel before press-origin lookup, or a separate STA drag thread)
+    // takes precedence over asynchronously inferred press-origin hit-testing.
+    if probe
+        .observed_ole_capture_pid
+        .is_some_and(|pid| pid != probe.self_pid)
+    {
+        return true;
+    }
+    if probe.press_origin_pid == Some(probe.self_pid) {
+        return false;
+    }
+    if let Some(origin) = probe.press_origin {
+        if origin.menu_or_move_size || origin.capture_pid == Some(probe.self_pid) {
+            return false;
+        }
+        if origin.capture_is_ole_drag
+            && origin.capture_pid.is_some_and(|pid| pid != probe.self_pid)
+        {
+            return true;
+        }
+    }
+
+    // If an ordinary non-OLE control owns mouse capture (e.g., Edit, Chrome_WidgetWin_1,
+    // SysListView32), reject unrelated desktop drag images; only allow a brand-new
+    // Shell drag image owned by that same process (e.g., WinUI/UWP brokered drag).
+    let non_ole_capture_pid = probe
+        .foreground
+        .and_then(|fg| fg.capture_pid)
+        .or_else(|| probe.press_origin.and_then(|origin| origin.capture_pid));
+    if let Some(cap_pid) = non_ole_capture_pid {
+        return probe.drag_image_is_new
+            && probe.visible_drag_image_pid == Some(cap_pid)
+            && cap_pid != probe.self_pid;
+    }
+
+    let Some(img_pid) = probe.visible_drag_image_pid else {
+        return false;
+    };
+    if img_pid == probe.self_pid {
+        return false;
+    }
+    if probe.drag_image_is_new {
+        return true;
+    }
+    probe.foreground.is_none()
+        && (probe.foreground_window_pid == Some(img_pid)
+            || probe.press_origin_pid == Some(img_pid))
+}
+
 pub const SUPPORTS_FILE_DRAG: bool = cfg!(any(target_os = "macos", windows));
 
 /// Starts a native OS drag-and-drop session carrying local files/folders out of Unbezel's UI
@@ -475,5 +612,184 @@ impl ClipboardBackend for UnsupportedClipboard {
         Err(PlatformError::Unsupported(
             "native local clipboard backend is not implemented on this OS".to_owned(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        WindowsCaptureSample, WindowsDragProbe, classify_windows_external_drag,
+        is_win_ole_drag_capture_class, select_visible_drag_image,
+    };
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn ole_drag_capture_class_matches_clipbrdwndclass_only() {
+        assert!(is_win_ole_drag_capture_class(&utf16("CLIPBRDWNDCLASS")));
+        assert!(is_win_ole_drag_capture_class(&utf16("clipbrdwndclass")));
+        for non_drag in [
+            "",
+            "CLIPBRDWNDCLASS2",
+            "CLIPBRDWNDCLAS",
+            "Chrome_WidgetWin_1",
+            "Edit",
+            "RichEditD2DPT",
+            "DirectUIHWND",
+            "SysListView32",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "CLIPBRDWNDCLAS中",
+        ] {
+            assert!(
+                !is_win_ole_drag_capture_class(&utf16(non_drag)),
+                "unexpected match for `{non_drag}`"
+            );
+        }
+    }
+
+    #[test]
+    fn classifier_rejects_ordinary_text_selection_and_unrelated_stale_drag_images() {
+        let base = WindowsDragProbe {
+            self_pid: 100,
+            foreground: Some(WindowsCaptureSample {
+                capture_pid: Some(200),
+                capture_is_ole_drag: false,
+                menu_or_move_size: false,
+            }),
+            foreground_window_pid: Some(200),
+            press_origin_pid: Some(200),
+            ..WindowsDragProbe::default()
+        };
+        assert!(!classify_windows_external_drag(&base));
+
+        // Even if an unrelated process left a visible SysDragImage on the desktop,
+        // active non-OLE capture (e.g., an Edit or browser text selection) must reject it.
+        assert!(!classify_windows_external_drag(&WindowsDragProbe {
+            visible_drag_image_pid: Some(300),
+            drag_image_is_new: true,
+            ..base
+        }));
+        assert!(!classify_windows_external_drag(&WindowsDragProbe {
+            visible_drag_image_pid: Some(200),
+            drag_image_is_new: false,
+            ..base
+        }));
+
+        // Selection without mouse capture must also reject a pre-existing stale SysDragImage.
+        assert!(!classify_windows_external_drag(&WindowsDragProbe {
+            foreground: Some(WindowsCaptureSample::default()),
+            visible_drag_image_pid: Some(300),
+            drag_image_is_new: false,
+            ..base
+        }));
+
+        // Menus, move/size loops, and Unbezel's own windows are always rejected.
+        assert!(!classify_windows_external_drag(&WindowsDragProbe {
+            foreground: Some(WindowsCaptureSample {
+                menu_or_move_size: true,
+                capture_pid: Some(200),
+                capture_is_ole_drag: true,
+            }),
+            observed_ole_capture_pid: Some(200),
+            visible_drag_image_pid: Some(200),
+            drag_image_is_new: true,
+            ..base
+        }));
+        assert!(!classify_windows_external_drag(&WindowsDragProbe {
+            foreground: Some(WindowsCaptureSample {
+                capture_pid: Some(100),
+                capture_is_ole_drag: true,
+                menu_or_move_size: false,
+            }),
+            ..base
+        }));
+        // Unbezel's own non-activating drawer drag (no external OLE capture) stays rejected.
+        assert!(!classify_windows_external_drag(&WindowsDragProbe {
+            foreground: Some(WindowsCaptureSample::default()),
+            press_origin_pid: Some(100),
+            visible_drag_image_pid: Some(200),
+            drag_image_is_new: true,
+            ..base
+        }));
+    }
+
+    #[test]
+    fn classifier_accepts_ole_capture_non_activating_multithread_and_elevated_shell_drags() {
+        // 1. Standard foreground OLE DoDragDrop (file or dragged text).
+        assert!(classify_windows_external_drag(&WindowsDragProbe {
+            self_pid: 100,
+            foreground: Some(WindowsCaptureSample {
+                capture_pid: Some(200),
+                capture_is_ole_drag: true,
+                menu_or_move_size: false,
+            }),
+            foreground_window_pid: Some(200),
+            press_origin_pid: Some(200),
+            ..WindowsDragProbe::default()
+        }));
+
+        // 2. Non-activating popup that hid itself over Unbezel (so async WindowFromPoint
+        //    resolved to self_pid) or separate STA drag thread observed via WinEvent.
+        assert!(classify_windows_external_drag(&WindowsDragProbe {
+            self_pid: 100,
+            foreground: Some(WindowsCaptureSample::default()),
+            foreground_window_pid: Some(200),
+            press_origin_pid: Some(100),
+            observed_ole_capture_pid: Some(300),
+            ..WindowsDragProbe::default()
+        }));
+
+        // 3. Elevated Explorer under UIPI: GetGUIThreadInfo is unavailable, correlated SysDragImage matches.
+        assert!(classify_windows_external_drag(&WindowsDragProbe {
+            self_pid: 100,
+            foreground: None,
+            foreground_window_pid: Some(400),
+            press_origin_pid: Some(400),
+            visible_drag_image_pid: Some(400),
+            drag_image_is_new: false,
+            ..WindowsDragProbe::default()
+        }));
+        // Inaccessible GUI info must still ignore an unrelated pre-existing SysDragImage.
+        assert!(!classify_windows_external_drag(&WindowsDragProbe {
+            self_pid: 100,
+            foreground: None,
+            foreground_window_pid: Some(400),
+            press_origin_pid: Some(400),
+            visible_drag_image_pid: Some(500),
+            drag_image_is_new: false,
+            ..WindowsDragProbe::default()
+        }));
+
+        // 4. Fresh UWP/WinUI brokered drag image created during this press.
+        assert!(classify_windows_external_drag(&WindowsDragProbe {
+            self_pid: 100,
+            foreground: Some(WindowsCaptureSample::default()),
+            foreground_window_pid: Some(200),
+            press_origin_pid: Some(200),
+            visible_drag_image_pid: Some(600),
+            drag_image_is_new: true,
+            ..WindowsDragProbe::default()
+        }));
+
+        // 5. Missing baseline (`None`) never marks drag images as new; sampled baselines
+        //    track every pre-existing handle and flag only genuinely new ones.
+        assert_eq!(
+            select_visible_drag_image(&[(1, 200), (2, 300)], None),
+            Some((200, false))
+        );
+        assert_eq!(
+            select_visible_drag_image(&[(1, 200), (2, 300)], Some(&[1, 2])),
+            Some((200, false))
+        );
+        assert_eq!(
+            select_visible_drag_image(&[(1, 200), (2, 300), (3, 400)], Some(&[1, 2])),
+            Some((400, true))
+        );
+        assert_eq!(
+            select_visible_drag_image(&[(3, 400)], Some(&[])),
+            Some((400, true))
+        );
     }
 }

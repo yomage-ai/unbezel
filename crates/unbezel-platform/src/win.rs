@@ -19,7 +19,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -248,6 +248,16 @@ pub fn elevated_input_status() -> WindowsElevatedInputStatus {
     }
 }
 
+#[derive(Debug, Default)]
+struct PressDragSnapshot {
+    press_seq: u64,
+    origin_pid: u32,
+    origin_tid: u32,
+    /// `Some(hwnds)` when sampled before the pointer moved 4 px (`SM_CXDRAG`);
+    /// `None` when skipped/unavailable so pre-existing images are never assumed new.
+    baseline_drag_images: Option<Vec<usize>>,
+}
+
 #[derive(Debug)]
 struct HookRuntimeGlobals {
     dispatcher: HookDispatcher,
@@ -265,6 +275,12 @@ struct HookRuntimeGlobals {
     last_x: AtomicI32,
     last_y: AtomicI32,
     has_last: AtomicBool,
+    drag_press_seq: AtomicU64,
+    drag_down_raw_x: AtomicI32,
+    drag_down_raw_y: AtomicI32,
+    has_drag_down: AtomicBool,
+    press_snapshot: Mutex<PressDragSnapshot>,
+    hook_ole_capture_hwnd: AtomicUsize,
     active_edge: AtomicU32, // 0=none, 1=Left, 2=Right, 3=Top, 4=Bottom
     pointer_move_events: AtomicU64,
     pointer_delta_events: AtomicU64,
@@ -383,23 +399,277 @@ pub fn pointer_on_monitor() -> Option<(usize, f32, f32)> {
     })
 }
 
-/// Windows exposes the data object only to the actual drop target. Exclude
-/// window moves, menus, and our own captured card/scroll gestures beforehand.
-pub fn external_drag_candidate() -> bool {
+unsafe fn window_pid(hwnd: HWND) -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    // SAFETY: `pid` is a live writable local; `GetWindowThreadProcessId` validates `hwnd`.
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+    (tid != 0 && pid != 0).then_some(pid)
+}
+
+unsafe fn is_external_ole_drag_capture(hwnd: HWND, self_pid: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    // SAFETY: `window_pid` validates non-null `hwnd`.
+    let Some(pid) = (unsafe { window_pid(hwnd) }) else {
+        return false;
+    };
+    if pid == self_pid {
+        return false;
+    }
+    let mut class_name = [0u16; 32];
+    // SAFETY: `class_name` is a writable UTF-16 buffer of its exact element length.
+    let len = unsafe { GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32) };
+    len > 0 && crate::is_win_ole_drag_capture_class(&class_name[..len as usize])
+}
+
+unsafe fn sample_gui_thread(tid: u32, self_pid: u32) -> Option<crate::WindowsCaptureSample> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GUI_INMENUMODE, GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo,
+    };
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    // SAFETY: `info` is properly sized and initialized; `GetGUIThreadInfo` is read-only.
+    if unsafe { GetGUIThreadInfo(tid, &raw mut info) } == 0 {
+        return None;
+    }
+    // SAFETY: read-only owner PID and class-name inspection on the captured handle.
+    let capture_pid = unsafe { window_pid(info.hwndCapture) };
+    let capture_is_ole_drag =
+        capture_pid.is_some() && unsafe { is_external_ole_drag_capture(info.hwndCapture, self_pid) };
+    Some(crate::WindowsCaptureSample {
+        menu_or_move_size: info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE) != 0,
+        capture_pid,
+        capture_is_ole_drag,
+    })
+}
+
+unsafe fn verify_live_ole_drag_capture(hwnd: HWND, self_pid: u32) -> Option<u32> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GUI_INMENUMODE, GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
     };
-    // SAFETY: read-only queries on the foreground GUI thread, outside the hook.
-    unsafe {
-        let mut info: GUITHREADINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-        if GetGUIThreadInfo(0, &raw mut info) == 0 || info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE) != 0 {
-            return false;
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    // SAFETY: `pid` is a live writable local; `GetWindowThreadProcessId` validates `hwnd`.
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+    if tid == 0 || pid == 0 || pid == self_pid {
+        return None;
+    }
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    // SAFETY: live verification ensures stale WinEvent capture handles never false-trigger.
+    if unsafe { GetGUIThreadInfo(tid, &raw mut info) } == 0
+        || info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE) != 0
+        || info.hwndCapture != hwnd
+    {
+        return None;
+    }
+    unsafe { is_external_ole_drag_capture(hwnd, self_pid) }.then_some(pid)
+}
+
+/// Collects all visible external Shell `SysDragImage` top-level windows `(hwnd, pid)`.
+unsafe fn visible_external_drag_images(self_pid: u32) -> Vec<(usize, u32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, IsWindowVisible};
+    // Static NUL-terminated UTF-16 class name for the Windows Shell drag ghost window.
+    const SYS_DRAG_IMAGE: [u16; 13] = [
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b'D' as u16,
+        b'r' as u16,
+        b'a' as u16,
+        b'g' as u16,
+        b'I' as u16,
+        b'm' as u16,
+        b'a' as u16,
+        b'g' as u16,
+        b'e' as u16,
+        0,
+    ];
+    let mut after: HWND = ptr::null_mut();
+    let mut out = Vec::new();
+    for _ in 0..8 {
+        // SAFETY: `SYS_DRAG_IMAGE` is a static NUL-terminated UTF-16 class name.
+        let hwnd = unsafe {
+            FindWindowExW(
+                ptr::null_mut(),
+                after,
+                SYS_DRAG_IMAGE.as_ptr(),
+                ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            break;
         }
-        let mut pid = 0;
-        let window = if info.hwndCapture.is_null() { info.hwndActive } else { info.hwndCapture };
-        GetWindowThreadProcessId(window, &raw mut pid);
-        pid != std::process::id()
+        after = hwnd;
+        // SAFETY: read-only visibility and owner PID queries on an existing top-level HWND.
+        if unsafe { IsWindowVisible(hwnd) } != 0
+            && let Some(pid) = unsafe { window_pid(hwnd) }
+            && pid != self_pid
+        {
+            out.push((hwnd as usize, pid));
+        }
+    }
+    out
+}
+
+/// Finds a visible external Shell `SysDragImage` window, preferring one absent from a
+/// reliably sampled `baseline` (`Some(known)`). When `baseline` is `None` (unavailable),
+/// images are never marked as newly created.
+unsafe fn find_visible_external_drag_image(
+    self_pid: u32,
+    baseline: Option<&[usize]>,
+) -> Option<(u32, bool)> {
+    // SAFETY: `visible_external_drag_images` performs read-only win32k window queries.
+    let images = unsafe { visible_external_drag_images(self_pid) };
+    crate::select_visible_drag_image(&images, baseline)
+}
+
+/// Snapshots press-origin window identity and all pre-existing `SysDragImage` handles
+/// immediately after a left mouse-down, outside the low-level mouse hook.
+pub fn prepare_external_drag_probe() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, WindowFromPoint,
+    };
+    let Some(g) = HOOK_GLOBALS.get() else {
+        return;
+    };
+    if !g.has_drag_down.load(Ordering::Acquire) {
+        return;
+    }
+    let press_seq = g.drag_press_seq.load(Ordering::Acquire);
+    let down_pt = POINT {
+        x: g.drag_down_raw_x.load(Ordering::Relaxed),
+        y: g.drag_down_raw_y.load(Ordering::Relaxed),
+    };
+    let self_pid = std::process::id();
+    // SAFETY: read-only win32k window-tree and cursor-position queries outside the hook.
+    let (origin_pid, origin_tid, baseline_drag_images) = unsafe {
+        let mut origin_pid = 0;
+        let mut origin_tid = 0;
+        let origin = WindowFromPoint(down_pt);
+        if !origin.is_null() {
+            origin_tid = GetWindowThreadProcessId(origin, &raw mut origin_pid);
+        }
+        // Only treat the baseline as reliably sampled before the pointer passes the 4 px
+        // drag-detect threshold; otherwise store `None` (unavailable) instead of empty.
+        let mut cur = POINT { x: 0, y: 0 };
+        let baseline = if GetCursorPos(&raw mut cur) != 0
+            && (cur.x - down_pt.x).abs() < 4
+            && (cur.y - down_pt.y).abs() < 4
+        {
+            Some(
+                visible_external_drag_images(self_pid)
+                    .into_iter()
+                    .map(|(hwnd, _)| hwnd)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        (origin_pid, origin_tid, baseline)
+    };
+    let mut snap = g
+        .press_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if g.drag_press_seq.load(Ordering::Acquire) == press_seq {
+        *snap = PressDragSnapshot {
+            press_seq,
+            origin_pid,
+            origin_tid,
+            baseline_drag_images,
+        };
+    }
+}
+
+/// Windows exposes the OLE data object only to the actual drop target. Require an
+/// active external OLE drag-and-drop session (`ole32!DoDragDrop` captures its
+/// private `CLIPBRDWNDCLASS` window) or a correlated Shell `SysDragImage`, so
+/// ordinary drags like text selection, scrollbars, or window moves never
+/// summon the drawer.
+pub fn external_drag_candidate() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, WindowFromPoint,
+    };
+    let self_pid = std::process::id();
+    // SAFETY: read-only win32k queries on GUI threads and top-level windows, outside the hook.
+    unsafe {
+        let foreground = sample_gui_thread(0, self_pid);
+        let foreground_window_pid = window_pid(GetForegroundWindow());
+
+        let (press_origin_pid, press_origin_tid, baseline_drag_images, hook_ole_hwnd) =
+            if let Some(g) = HOOK_GLOBALS.get() {
+                let press_seq = g.drag_press_seq.load(Ordering::Acquire);
+                let (mut origin_pid, mut origin_tid, baseline) = {
+                    let snap = g
+                        .press_snapshot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if snap.press_seq == press_seq && press_seq != 0 {
+                        (
+                            snap.origin_pid,
+                            snap.origin_tid,
+                            snap.baseline_drag_images.clone(),
+                        )
+                    } else {
+                        (0, 0, None)
+                    }
+                };
+                if origin_pid == 0
+                    && origin_tid == 0
+                    && g.has_drag_down.load(Ordering::Acquire)
+                {
+                    let down_pt = POINT {
+                        x: g.drag_down_raw_x.load(Ordering::Relaxed),
+                        y: g.drag_down_raw_y.load(Ordering::Relaxed),
+                    };
+                    let origin = WindowFromPoint(down_pt);
+                    if !origin.is_null() {
+                        origin_tid = GetWindowThreadProcessId(origin, &raw mut origin_pid);
+                    }
+                }
+                (
+                    (origin_pid != 0).then_some(origin_pid),
+                    origin_tid,
+                    baseline,
+                    g.hook_ole_capture_hwnd.load(Ordering::Acquire) as HWND,
+                )
+            } else {
+                (None, 0, None, ptr::null_mut())
+            };
+
+        let press_origin = if press_origin_tid != 0
+            && foreground.is_none_or(|fg| fg.capture_pid.is_none())
+        {
+            sample_gui_thread(press_origin_tid, self_pid)
+        } else {
+            None
+        };
+
+        let observed_ole_capture_pid = verify_live_ole_drag_capture(hook_ole_hwnd, self_pid);
+        let (visible_drag_image_pid, drag_image_is_new) = match find_visible_external_drag_image(
+            self_pid,
+            baseline_drag_images.as_deref(),
+        ) {
+            Some((pid, is_new)) => (Some(pid), is_new),
+            None => (None, false),
+        };
+
+        crate::classify_windows_external_drag(&crate::WindowsDragProbe {
+            self_pid,
+            foreground,
+            foreground_window_pid,
+            press_origin_pid,
+            press_origin,
+            observed_ole_capture_pid,
+            visible_drag_image_pid,
+            drag_image_is_new,
+        })
     }
 }
 
@@ -475,6 +745,12 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
         last_x: AtomicI32::new(0),
         last_y: AtomicI32::new(0),
         has_last: AtomicBool::new(false),
+        drag_press_seq: AtomicU64::new(0),
+        drag_down_raw_x: AtomicI32::new(0),
+        drag_down_raw_y: AtomicI32::new(0),
+        has_drag_down: AtomicBool::new(false),
+        press_snapshot: Mutex::new(PressDragSnapshot::default()),
+        hook_ole_capture_hwnd: AtomicUsize::new(0),
         active_edge: AtomicU32::new(0),
         pointer_move_events: AtomicU64::new(0),
         pointer_delta_events: AtomicU64::new(0),
@@ -570,6 +846,25 @@ fn run_win_message_pump(
             return;
         }
 
+        let capture_event_hook = {
+            use windows_sys::Win32::UI::{
+                Accessibility::SetWinEventHook,
+                WindowsAndMessaging::{
+                    EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART, WINEVENT_OUTOFCONTEXT,
+                    WINEVENT_SKIPOWNPROCESS,
+                },
+            };
+            SetWinEventHook(
+                EVENT_SYSTEM_CAPTURESTART,
+                EVENT_SYSTEM_CAPTUREEND,
+                ptr::null_mut(),
+                Some(win_event_capture_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+
         let edge_hwnd = create_edge_catcher_window(hmod, virt_x, virt_y, screen_w, screen_h);
         let clipboard_listener_registered =
             !edge_hwnd.is_null() && AddClipboardFormatListener(edge_hwnd) != 0;
@@ -581,6 +876,9 @@ fn run_win_message_pump(
             DispatchMessageW(&raw const msg);
         }
 
+        if !capture_event_hook.is_null() {
+            windows_sys::Win32::UI::Accessibility::UnhookWinEvent(capture_event_hook);
+        }
         if !edge_hwnd.is_null() {
             if clipboard_listener_registered {
                 let _ = RemoveClipboardFormatListener(edge_hwnd);
@@ -589,6 +887,46 @@ fn run_win_message_pump(
         }
         UnhookWindowsHookEx(kb_hook);
         UnhookWindowsHookEx(mouse_hook);
+    }
+}
+
+unsafe extern "system" fn win_event_capture_proc(
+    _hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART,
+    };
+    let Some(g) = HOOK_GLOBALS.get() else {
+        return;
+    };
+    match event {
+        EVENT_SYSTEM_CAPTURESTART => {
+            let self_pid = std::process::id();
+            // SAFETY: out-of-context read-only PID/class check on the pump thread.
+            if unsafe { is_external_ole_drag_capture(hwnd, self_pid) } {
+                g.hook_ole_capture_hwnd
+                    .store(hwnd as usize, Ordering::Release);
+                if g.has_drag_down.load(Ordering::Acquire) {
+                    g.dispatcher
+                        .dispatch_unmeasured(PlatformEvent::ExternalDragStarted);
+                }
+            } else {
+                g.hook_ole_capture_hwnd.store(0, Ordering::Release);
+            }
+        }
+        EVENT_SYSTEM_CAPTUREEND
+            if hwnd.is_null()
+                || g.hook_ole_capture_hwnd.load(Ordering::Acquire) == hwnd as usize =>
+        {
+            g.hook_ole_capture_hwnd.store(0, Ordering::Release);
+        }
+        _ => {}
     }
 }
 
@@ -693,6 +1031,14 @@ unsafe extern "system" fn low_level_mouse_proc(
                         g.last_x.store(x, Ordering::Relaxed);
                         g.last_y.store(y, Ordering::Relaxed);
                         g.has_last.store(true, Ordering::Relaxed);
+                        g.drag_down_raw_x.store(info.pt.x, Ordering::Relaxed);
+                        g.drag_down_raw_y.store(info.pt.y, Ordering::Relaxed);
+                        g.hook_ole_capture_hwnd.store(0, Ordering::Release);
+                        g.drag_press_seq.fetch_add(1, Ordering::AcqRel);
+                        g.has_drag_down.store(true, Ordering::Release);
+                    } else if msg == WM_LBUTTONUP {
+                        g.has_drag_down.store(false, Ordering::Release);
+                        g.hook_ole_capture_hwnd.store(0, Ordering::Release);
                     }
                     let (button, state) = match msg {
                         WM_LBUTTONDOWN => (MouseButton::Left, ButtonState::Down),
@@ -984,6 +1330,8 @@ impl InputCapture for WinInputCapture {
             // Arm anchor settle guard BEFORE flipping `locked = true` so pre-warp edge events
             // never emit a giant spurious `raw_x - anchor_x` jump into the remote peer.
             self.globals.awaiting_anchor.store(true, Ordering::Release);
+            self.globals.has_drag_down.store(false, Ordering::Release);
+            self.globals.hook_ole_capture_hwnd.store(0, Ordering::Release);
             self.globals.locked.store(true, Ordering::Release);
             // SAFETY: Moves local cursor to neutral center anchor while capturing remote deltas.
             unsafe {

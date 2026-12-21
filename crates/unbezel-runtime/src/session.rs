@@ -877,6 +877,7 @@ impl LivePeerRuntime {
             } => {
                 self.stage_and_park_files(edge, paths, now_ms).await;
             }
+            PlatformEvent::ExternalDragStarted => {}
         }
     }
 

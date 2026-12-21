@@ -44,7 +44,9 @@ struct MockState {
     cursor: (f32, f32),
     last_warp: Option<(f32, f32)>,
     drag_token: u64,
+    drag_pasteboard_disabled: bool,
     drag_has_files: bool,
+    external_drag_candidate: bool,
     clipboard_seq: u64,
     clipboard_data: HashMap<String, Vec<u8>>,
     remote_lazy_offers: Vec<PayloadOffer>,
@@ -88,6 +90,16 @@ impl MockPlatform {
         let mut state = self.state.lock().expect("lock");
         state.drag_token += 1;
         state.drag_has_files = has_files;
+    }
+
+    /// Simulate a platform without a readable drag pasteboard (Windows).
+    pub fn set_drag_pasteboard_supported(&self, supported: bool) {
+        self.state.lock().expect("lock").drag_pasteboard_disabled = !supported;
+    }
+
+    /// Simulate whether an external OS OLE/Shell drag-and-drop session is active (Windows).
+    pub fn set_external_drag_candidate(&self, active: bool) {
+        self.state.lock().expect("lock").external_drag_candidate = active;
     }
 
     pub fn emit_event(&self, event: PlatformEvent) {
@@ -137,11 +149,18 @@ impl MockPlatform {
 
 impl InputCapture for MockPlatform {
     fn drag_pasteboard_token(&self) -> Option<u64> {
-        Some(self.state.lock().expect("lock").drag_token)
+        let state = self.state.lock().expect("lock");
+        (!state.drag_pasteboard_disabled).then_some(state.drag_token)
     }
 
     fn drag_has_files(&self) -> bool {
         self.state.lock().expect("lock").drag_has_files
+    }
+
+    fn prepare_drag_probe(&self) {}
+
+    fn external_drag_candidate(&self) -> bool {
+        self.state.lock().expect("lock").external_drag_candidate
     }
 
     fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError> {

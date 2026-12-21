@@ -1226,6 +1226,17 @@ impl PerfLogState {
     }
 }
 
+const MAX_DRAG_PROBE_RETRIES: u8 = 3;
+const DRAG_PROBE_RETRY_DELAY: Duration = Duration::from_millis(30);
+const DRAG_PROBE_THROTTLE: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, Copy)]
+struct PendingDragProbe {
+    point: (f32, f32),
+    shook: bool,
+    deadline: Option<Instant>,
+}
+
 /// Persistent multi-peer Desk Space runtime orchestrating arbitrary simultaneous peers.
 pub struct DeskHubRuntime {
     personal_desk: Option<screens::Desk>,
@@ -1274,9 +1285,13 @@ pub struct DeskHubRuntime {
     drag_start_px: Option<(f32, f32)>,
     #[cfg(windows)]
     drag_monitors: Option<Vec<unbezel_platform::win::DragMonitor>>,
+    #[cfg(all(windows, test))]
+    test_drag_monitors: Option<Vec<unbezel_platform::win::DragMonitor>>,
     drawer_gesture: DrawerGesture,
     drag_baseline_token: Option<u64>,
-    drag_last_probe_at: Instant,
+    drag_last_probe_at: Option<Instant>,
+    pending_drag_probe: Option<PendingDragProbe>,
+    drag_retry_budget: u8,
     drag_confirmed_os_drag: bool,
     table_drawer_open: bool,
     drawer_inside: bool,
@@ -1459,9 +1474,13 @@ impl DeskHubRuntime {
             drag_start_px: None,
             #[cfg(windows)]
             drag_monitors: None,
+            #[cfg(all(windows, test))]
+            test_drag_monitors: None,
             drawer_gesture: DrawerGesture::default(),
             drag_baseline_token,
-            drag_last_probe_at: now,
+            drag_last_probe_at: None,
+            pending_drag_probe: None,
+            drag_retry_budget: 0,
             drag_confirmed_os_drag: false,
             table_drawer_open: false,
             drawer_inside: false,
@@ -1593,6 +1612,13 @@ impl DeskHubRuntime {
                 _ = hb_tick.tick(), if !self.peers.is_empty() => {
                     self.poll_screens();
                     self.handle_heartbeat_tick();
+                }
+                () = async {
+                    if let Some(deadline) = self.pending_drag_probe.and_then(|p| p.deadline) {
+                        time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                }, if self.pending_drag_probe.and_then(|p| p.deadline).is_some() => {
+                    self.handle_pending_drag_probe(true);
                 }
             }
         }
@@ -2508,8 +2534,12 @@ impl DeskHubRuntime {
                     }
                 }
                 if code == KeyCode::Escape && state == KeyState::Down {
-                    if self.local_left_down && self.table_drawer_open {
+                    if self.local_left_down
+                        && (self.table_drawer_open || self.pending_drag_probe.is_some())
+                    {
                         self.drawer_gesture.cancelled = true;
+                        self.pending_drag_probe = None;
+                        self.drag_retry_budget = 0;
                         self.finish_drawer_drag();
                     }
                     if self
@@ -2584,6 +2614,9 @@ impl DeskHubRuntime {
                 if !self.peers.is_empty() {
                     self.stage_and_park_files(edge, paths, now_ms).await;
                 }
+            }
+            PlatformEvent::ExternalDragStarted => {
+                self.handle_pending_drag_probe(false);
             }
         }
     }
@@ -5627,7 +5660,8 @@ impl DeskHubRuntime {
         self.drawer_gesture = DrawerGesture::default();
         match state {
             ButtonState::Down => {
-                // Keep MouseButton::Down completely zero-IPC so Finder's drag start is never disturbed.
+                // Keep MouseButton::Down completely zero-IPC on macOS so Finder's drag start
+                // is never disturbed; on Windows this snapshots press-origin window state.
                 self.set_drawer_inside(false);
                 self.local_left_down = true;
                 self.drag_start_px = None;
@@ -5636,7 +5670,10 @@ impl DeskHubRuntime {
                     self.drag_monitors = None;
                 }
                 self.drag_confirmed_os_drag = false;
-                self.drag_last_probe_at = Instant::now();
+                self.pending_drag_probe = None;
+                self.drag_retry_budget = MAX_DRAG_PROBE_RETRIES;
+                self.drag_last_probe_at = self.drag_baseline_token.map(|_| Instant::now());
+                self.capture.prepare_drag_probe();
             }
             ButtonState::Up => {
                 let was_open = self.table_drawer_open;
@@ -5648,6 +5685,8 @@ impl DeskHubRuntime {
                 self.local_left_down = false;
                 self.drag_start_px = None;
                 self.drag_confirmed_os_drag = false;
+                self.pending_drag_probe = None;
+                self.drag_retry_budget = 0;
                 self.finish_drawer_drag();
                 if was_open || had_drag_move || was_outbound {
                     // Refresh baseline AFTER drag completes (never on MouseButton::Down).
@@ -5696,6 +5735,8 @@ impl DeskHubRuntime {
         let summon = shook || DrawerGesture::shift_only(self.local_modifier_mask);
         let (sx, sy) = *self.drag_start_px.get_or_insert((x_px, y_px));
         if !self.drag_confirmed_os_drag && !shook && (x_px - sx).hypot(y_px - sy) < 18.0 * scale {
+            self.pending_drag_probe = None;
+            self.drag_retry_budget = MAX_DRAG_PROBE_RETRIES;
             return;
         }
 
@@ -5718,12 +5759,13 @@ impl DeskHubRuntime {
                 let now = Instant::now();
                 if !shook
                     && !shift_pressed
-                    && now.saturating_duration_since(self.drag_last_probe_at)
-                        < Duration::from_millis(50)
+                    && self.drag_last_probe_at.is_some_and(|at| {
+                        now.saturating_duration_since(at) < Duration::from_millis(50)
+                    })
                 {
                     return;
                 }
-                self.drag_last_probe_at = now;
+                self.drag_last_probe_at = Some(now);
                 let Some(cur) = self.capture.drag_pasteboard_token() else {
                     return;
                 };
@@ -5740,17 +5782,44 @@ impl DeskHubRuntime {
                 }
             } else {
                 // Only the actual Windows drop target receives the OLE data object.
-                // Use the same scaled target as the drawer and ignore our own presses.
+                // Use the same scaled target as the drawer and require an active
+                // external OLE/Shell drag so text selection and window moves never trigger.
                 if !near_target && placement.is_none() {
+                    self.pending_drag_probe = None;
+                    self.drag_retry_budget = MAX_DRAG_PROBE_RETRIES;
                     return;
                 }
-                #[cfg(windows)]
-                if !unbezel_platform::win::external_drag_candidate() {
+                if shook || shift_pressed {
+                    self.drag_retry_budget = MAX_DRAG_PROBE_RETRIES;
+                }
+                let now = Instant::now();
+                if !shook
+                    && !shift_pressed
+                    && self.drag_last_probe_at.is_some_and(|at| {
+                        now.saturating_duration_since(at) < DRAG_PROBE_THROTTLE
+                    })
+                {
+                    self.schedule_drag_probe_retry((x_px, y_px), shook, now);
                     return;
                 }
+                self.drag_last_probe_at = Some(now);
+                if !self.capture.external_drag_candidate() {
+                    self.schedule_drag_probe_retry((x_px, y_px), shook, now);
+                    return;
+                }
+                self.pending_drag_probe = None;
                 self.drag_confirmed_os_drag = true;
             }
         }
+        self.open_drawer_for_drag(edge, near_target, placement);
+    }
+
+    fn open_drawer_for_drag(
+        &mut self,
+        edge: Edge,
+        near_target: bool,
+        placement: Option<DrawerPlacement>,
+    ) {
         if !self.table_drawer_open || placement.is_some() {
             self.table_drawer_open = true;
             let _ = self.notify_tx.send(HubNotification::TableDrawerRequested {
@@ -5766,10 +5835,96 @@ impl DeskHubRuntime {
         }
     }
 
+    fn schedule_drag_probe_retry(&mut self, point: (f32, f32), shook: bool, now: Instant) {
+        if let Some(pending) = &mut self.pending_drag_probe {
+            pending.point = point;
+            pending.shook |= shook;
+            if shook || (pending.deadline.is_none() && self.drag_retry_budget > 0) {
+                pending.deadline = Some(now + DRAG_PROBE_RETRY_DELAY);
+            }
+        } else {
+            let deadline = (self.drag_retry_budget > 0).then_some(now + DRAG_PROBE_RETRY_DELAY);
+            self.pending_drag_probe = Some(PendingDragProbe {
+                point,
+                shook,
+                deadline,
+            });
+        }
+    }
+
+    fn handle_pending_drag_probe(&mut self, from_timer: bool) {
+        let Some(pending) = self.pending_drag_probe.take() else {
+            return;
+        };
+        let Some(edge) = self.config.table_drawer_edge else {
+            return;
+        };
+        if !self.local_left_down
+            || self.engine.focus().is_remote()
+            || self.drawer_gesture.cancelled
+            || self.drawer_gesture.invoked
+            || self.drag_confirmed_os_drag
+            || self.drag_baseline_token.is_some()
+            || unbezel_platform::os_outbound_drag_active()
+        {
+            return;
+        }
+        let (x_px, y_px) = pending.point;
+        let scale = if cfg!(target_os = "macos") {
+            1.0
+        } else {
+            self.drawer_screen.display.scale_factor.max(1.0)
+        };
+        let summon = pending.shook || DrawerGesture::shift_only(self.local_modifier_mask);
+        let (x, y) = self.drawer_screen.local(x_px, y_px);
+        let near_target = near_drawer(edge, self.drawer_screen.display, x, y, true);
+        let placement = if summon {
+            Some(DrawerPlacement::Pointer((x_px / scale, y_px / scale)))
+        } else {
+            #[cfg(windows)]
+            {
+                self.top_drag_placement(edge, x_px, y_px)
+            }
+            #[cfg(not(windows))]
+            None
+        };
+        if !near_target && placement.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        self.drag_last_probe_at = Some(now);
+        if !self.capture.external_drag_candidate() {
+            let deadline = if from_timer {
+                self.drag_retry_budget = self.drag_retry_budget.saturating_sub(1);
+                (self.drag_retry_budget > 0).then_some(now + DRAG_PROBE_THROTTLE)
+            } else {
+                pending.deadline
+            };
+            // Keep tracking the stationary eligible point (with `deadline: None` once
+            // retries finish) so a late `ExternalDragStarted` WinEvent can still wake it.
+            self.pending_drag_probe = Some(PendingDragProbe {
+                point: pending.point,
+                shook: pending.shook,
+                deadline,
+            });
+            return;
+        }
+        self.drag_confirmed_os_drag = true;
+        self.open_drawer_for_drag(edge, near_target, placement);
+    }
+
     #[cfg(windows)]
     fn top_drag_placement(&mut self, edge: Edge, x: f32, y: f32) -> Option<DrawerPlacement> {
         if edge != Edge::Top {
             return None;
+        }
+        #[cfg(test)]
+        if let Some(screens) = &self.test_drag_monitors {
+            return screens.iter().enumerate().find_map(|(monitor, screen)| {
+                let point = screen.local(x, y)?;
+                let fraction = top_drop_fraction(screen.size, point, screen.scale)?;
+                Some(DrawerPlacement::Top { monitor, fraction })
+            });
         }
         let screens = self.drag_monitors.get_or_insert_with(unbezel_platform::win::drag_monitors);
         screens.iter().enumerate().find_map(|(monitor, screen)| {
@@ -6124,6 +6279,8 @@ impl DeskHubRuntime {
                     self.local_left_down = false;
                     self.drag_start_px = None;
                     self.drag_confirmed_os_drag = false;
+                    self.pending_drag_probe = None;
+                    self.drag_retry_budget = 0;
                     self.drawer_gesture = DrawerGesture::default();
                 }
                 let (cx, cy) = self.engine.cursor_px();
@@ -6730,6 +6887,279 @@ mod tests {
         let small = DisplaySpec::from_diagonal_inches(800, 600, 10.0, 1.0);
         assert!(!near_drawer(Edge::Top, small, 120.0, 40.0, true));
         assert!(!near_drawer(Edge::Top, small, 400.0, 190.0, true));
+    }
+
+    struct WindowsDragTestRig {
+        mock: MockPlatform,
+        runtime: DeskHubRuntime,
+        client: DeskHubClient,
+        plat_rx: mpsc::UnboundedReceiver<PlatformEvent>,
+        cmd_rx: mpsc::UnboundedReceiver<HubCommand>,
+        wire_rx: mpsc::UnboundedReceiver<PeerWireEvent>,
+        notify_rx: mpsc::UnboundedReceiver<HubNotification>,
+    }
+
+    fn build_deterministic_windows_drag_runtime() -> WindowsDragTestRig {
+        let win_dev = make_device("win-drag", Platform::Windows, 1920, 1080, 27.0);
+        let display = win_dev.display;
+        let (mock, bundle) = MockPlatform::create();
+        mock.set_drag_pasteboard_supported(false);
+        mock.set_external_drag_candidate(false);
+        let (services, plat_rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.table_drawer_edge = Some(Edge::Top);
+        let (mut runtime, client, cmd_rx, wire_rx, notify_rx) =
+            DeskHubRuntime::build(win_dev, services, cfg).unwrap();
+        runtime.drawer_screen = unbezel_platform::DrawerScreen {
+            display,
+            logical_origin: (0.0, 0.0),
+            hook_origin: (0.0, 0.0),
+        };
+        #[cfg(windows)]
+        {
+            runtime.test_drag_monitors = Some(vec![unbezel_platform::win::DragMonitor {
+                origin: (0.0, 0.0),
+                size: (1920.0, 1080.0),
+                scale: 1.0,
+            }]);
+        }
+        WindowsDragTestRig {
+            mock,
+            runtime,
+            client,
+            plat_rx,
+            cmd_rx,
+            wire_rx,
+            notify_rx,
+        }
+    }
+
+    fn drain_drawer_notifications(
+        rx: &mut mpsc::UnboundedReceiver<HubNotification>,
+    ) -> Vec<HubNotification> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|n| {
+                matches!(
+                    n,
+                    HubNotification::TableDrawerRequested { .. }
+                        | HubNotification::TableDrawerApproach { .. }
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn windows_text_selection_never_summons_drawer_while_ole_drag_still_does() {
+        let WindowsDragTestRig {
+            mock,
+            mut runtime,
+            mut notify_rx,
+            ..
+        } = build_deterministic_windows_drag_runtime();
+        let move_ev = |x_px, y_px, now_ms| PlatformEvent::PointerMove {
+            x_px,
+            y_px,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            now_ms,
+        };
+        let left_btn = |state| PlatformEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+        };
+
+        // 1. Selecting text (external_drag_candidate == false): dragging into the top drop zone,
+        //    shaking back and forth, and pressing Shift must never summon the Shared Coffee Table.
+        runtime.handle_platform_event(left_btn(ButtonState::Down)).await;
+        for (i, (x, y)) in [
+            (960., 400.),
+            (960., 40.),
+            (1040., 40.),
+            (880., 40.),
+            (1040., 40.),
+            (880., 40.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            runtime.handle_platform_event(move_ev(x, y, i as u64 * 90)).await;
+        }
+        for (state, ts) in [(KeyState::Down, 600), (KeyState::Up, 650)] {
+            runtime
+                .handle_platform_event(PlatformEvent::Key {
+                    code: KeyCode::ShiftLeft,
+                    state,
+                    now_ms: ts,
+                })
+                .await;
+        }
+        runtime.handle_platform_event(left_btn(ButtonState::Up)).await;
+        assert!(drain_drawer_notifications(&mut notify_rx).is_empty());
+
+        // 2. Real external OLE drag (file or dragged text): shaking summons at pointer.
+        mock.set_external_drag_candidate(true);
+        runtime.handle_platform_event(left_btn(ButtonState::Down)).await;
+        for (i, x) in [500., 580., 420., 580., 420.].into_iter().enumerate() {
+            runtime.handle_platform_event(move_ev(x, 600., 1_000 + i as u64 * 90)).await;
+        }
+        runtime.handle_platform_event(left_btn(ButtonState::Up)).await;
+        let notes = drain_drawer_notifications(&mut notify_rx);
+        assert!(notes.iter().any(|n| matches!(
+            n,
+            HubNotification::TableDrawerRequested {
+                active: true,
+                edge: Edge::Top,
+                placement: Some(DrawerPlacement::Pointer(_)),
+            }
+        )));
+        assert!(matches!(
+            notes.last(),
+            Some(HubNotification::TableDrawerRequested { active: false, .. })
+        ));
+
+        // 3. Real external OLE drag: pressing Shift summons at pointer.
+        runtime.handle_platform_event(left_btn(ButtonState::Down)).await;
+        runtime.handle_platform_event(move_ev(500., 500., 2_000)).await;
+        runtime.handle_platform_event(move_ev(560., 500., 2_040)).await;
+        runtime
+            .handle_platform_event(PlatformEvent::Key {
+                code: KeyCode::ShiftLeft,
+                state: KeyState::Down,
+                now_ms: 2_080,
+            })
+            .await;
+        runtime
+            .handle_platform_event(PlatformEvent::Key {
+                code: KeyCode::ShiftLeft,
+                state: KeyState::Up,
+                now_ms: 2_120,
+            })
+            .await;
+        runtime.handle_platform_event(left_btn(ButtonState::Up)).await;
+        let notes = drain_drawer_notifications(&mut notify_rx);
+        assert!(notes.iter().any(|n| matches!(
+            n,
+            HubNotification::TableDrawerRequested {
+                active: true,
+                edge: Edge::Top,
+                placement: Some(DrawerPlacement::Pointer((560.0, 500.0))),
+            }
+        )));
+    }
+
+    async fn wait_drawer_requested(
+        rx: &mut mpsc::UnboundedReceiver<HubNotification>,
+        expected_active: bool,
+    ) -> bool {
+        tokio::time::timeout(Duration::from_millis(300), async {
+            while let Some(note) = rx.recv().await {
+                if matches!(
+                    note,
+                    HubNotification::TableDrawerRequested { active, edge: Edge::Top, .. }
+                        if active == expected_active
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn windows_fast_edge_drag_retries_without_extra_moves_and_cancels_on_exit_or_release() {
+        let WindowsDragTestRig {
+            mock,
+            runtime,
+            client,
+            plat_rx,
+            cmd_rx,
+            wire_rx,
+            mut notify_rx,
+        } = build_deterministic_windows_drag_runtime();
+        let task = tokio::spawn(runtime.run_loop(plat_rx, cmd_rx, wire_rx));
+        let move_ev = |x_px, y_px, now_ms| PlatformEvent::PointerMove {
+            x_px,
+            y_px,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            now_ms,
+        };
+        let left_btn = |state| PlatformEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+        };
+
+        // 1. Fast drag into top drop zone before DoDragDrop starts, then cursor stops completely:
+        //    once external_drag_candidate flips true, the bounded retry opens the drawer with
+        //    zero subsequent pointer movement.
+        mock.emit_event(left_btn(ButtonState::Down));
+        mock.emit_event(move_ev(960., 300., 10));
+        mock.emit_event(move_ev(960., 40., 20));
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        mock.set_external_drag_candidate(true);
+        assert!(
+            wait_drawer_requested(&mut notify_rx, true).await,
+            "deferred retry must open drawer without extra pointer moves"
+        );
+        mock.emit_event(left_btn(ButtonState::Up));
+        assert!(
+            wait_drawer_requested(&mut notify_rx, false).await,
+            "mouse-up must close the opened drag drawer"
+        );
+        let _ = drain_drawer_notifications(&mut notify_rx);
+
+        // 2. Releasing button, leaving the target, returning near the press origin, or pressing
+        //    Escape cancels pending retries and late ExternalDragStarted wakeups.
+        for cancel_event in [
+            left_btn(ButtonState::Up),
+            move_ev(960., 600., 140),
+            move_ev(960., 300., 140),
+            PlatformEvent::Key {
+                code: KeyCode::Escape,
+                state: KeyState::Down,
+                now_ms: 140,
+            },
+        ] {
+            mock.set_external_drag_candidate(false);
+            mock.emit_event(left_btn(ButtonState::Down));
+            mock.emit_event(move_ev(960., 300., 100));
+            mock.emit_event(move_ev(960., 40., 110));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            mock.emit_event(cancel_event.clone());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            mock.set_external_drag_candidate(true);
+            mock.emit_event(PlatformEvent::ExternalDragStarted);
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            mock.emit_event(left_btn(ButtonState::Up));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let notes = drain_drawer_notifications(&mut notify_rx);
+            assert!(
+                notes.is_empty(),
+                "pending retry must cancel after {cancel_event:?}, got {notes:?}"
+            );
+        }
+
+        // 3. Late OLE capture starting AFTER the bounded retry budget expires still wakes a
+        //    stationary drag sitting at the top edge via ExternalDragStarted.
+        mock.set_external_drag_candidate(false);
+        mock.emit_event(left_btn(ButtonState::Down));
+        mock.emit_event(move_ev(960., 300., 200));
+        mock.emit_event(move_ev(960., 40., 210));
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(drain_drawer_notifications(&mut notify_rx).is_empty());
+
+        mock.set_external_drag_candidate(true);
+        mock.emit_event(PlatformEvent::ExternalDragStarted);
+        assert!(
+            wait_drawer_requested(&mut notify_rx, true).await,
+            "late ExternalDragStarted must wake stationary drag after retry budget expires"
+        );
+        mock.emit_event(left_btn(ButtonState::Up));
+        let _ = client.send(HubCommand::Shutdown);
+        let _ = task.await;
     }
 
     fn make_device(id: &str, platform: Platform, w: u32, h: u32, diag_in: f32) -> DeviceInfo {

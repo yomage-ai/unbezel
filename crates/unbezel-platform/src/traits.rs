@@ -56,6 +56,9 @@ pub enum PlatformEvent {
         paths: Vec<PathBuf>,
         now_ms: u64,
     },
+    /// Emitted when an external OS drag-and-drop capture becomes active (Windows `WinEvent`),
+    /// allowing the runtime to re-evaluate a stationary drag waiting at a drop target.
+    ExternalDragStarted,
 }
 
 /// Lightweight local clipboard inspection result (no full copy for lazy advertisement).
@@ -79,6 +82,19 @@ pub trait InputCapture: Send + Sync + std::fmt::Debug {
 
     fn drag_has_files(&self) -> bool {
         crate::os_drag_has_files()
+    }
+
+    /// Snapshot press-origin context outside the input hook when a local left press starts
+    /// (no-op on macOS so Finder drag start remains zero-IPC).
+    fn prepare_drag_probe(&self) {
+        crate::prepare_os_drag_probe();
+    }
+
+    /// On platforms without a readable drag pasteboard (Windows), reports whether
+    /// an external OS drag-and-drop session is active (excluding text selection,
+    /// window moves, menus, and drags owned by this process).
+    fn external_drag_candidate(&self) -> bool {
+        crate::os_external_drag_candidate()
     }
 
     /// Returns detailed capture telemetry (backend, hook latency, tap timeouts, recenter warps).
