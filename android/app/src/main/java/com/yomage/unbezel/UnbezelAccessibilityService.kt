@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Gravity
 import android.view.View
@@ -35,20 +36,32 @@ class UnbezelAccessibilityService : AccessibilityService() {
         var instance: UnbezelAccessibilityService? = null
             private set
 
-        private const val SCROLL_DP_PER_UNIT = 24f
-        private const val SCROLL_MIN_PX_PER_UNIT = 36f
-        private const val SCROLL_MAX_PX_PER_UNIT = 120f
+        private const val SCROLL_DP_PER_UNIT = 48f
+        private const val SCROLL_MIN_PX_PER_UNIT = 72f
+        private const val SCROLL_MAX_PX_PER_UNIT = 220f
         private const val SCROLL_MIN_MOVE_PX = 2f
-        private const val SCROLL_MAX_SEGMENT_PX = 240f
-        private const val SCROLL_MAX_PENDING_PX = 900f
+        private const val SCROLL_MAX_SEGMENT_PX = 360f
+        private const val SCROLL_MAX_PENDING_PX = 1_400f
         private const val SCROLL_SEGMENT_MIN_MS = 16L
         private const val SCROLL_SEGMENT_MAX_MS = 32L
         private const val SCROLL_LIFT_DURATION_MS = 16L
-        private const val SCROLL_IDLE_LIFT_MS = 90L
+        private const val SCROLL_IDLE_LIFT_MS = 150L
         private const val SCROLL_PENDING_EXPIRE_MS = 250L
         private const val SCROLL_CALLBACK_TIMEOUT_MS = 1_000L
         private const val SCROLL_REANCHOR_DISTANCE_PX = 120f
-        private const val MAX_PENDING_POINTER_GESTURES = 8
+
+        private const val TOUCH_MIN_MOVE_PX = 1.5f
+        private const val TOUCH_TAP_SLOP_PX = 18f
+        private const val TOUCH_DOWN_DURATION_MS = 16L
+        private const val TOUCH_SEGMENT_MIN_MS = 16L
+        private const val TOUCH_SEGMENT_MAX_MS = 24L
+        private const val TOUCH_LIFT_DURATION_MS = 16L
+        private const val TOUCH_HOLD_SETTLE_DURATION_MS = 60L
+        private const val TOUCH_HOLD_SETTLE_STEP_PX = 1f
+        // Even count of alternating +/-1px pulses yields zero net drift while emitting real
+        // ACTION_MOVE samples across typical OEM Recents pause detection windows (~45..700ms).
+        private val TOUCH_HOLD_SETTLE_DELAYS_MS = longArrayOf(45L, 140L, 140L, 160L)
+        private const val MAX_PENDING_TOUCH_COMMANDS = 16
     }
 
     private data class ScrollBounds(
@@ -58,15 +71,21 @@ class UnbezelAccessibilityService : AccessibilityService() {
         val maxY: Float,
     )
 
-    private sealed class PendingPointerGesture {
-        data class Tap(val x: Float, val y: Float) : PendingPointerGesture()
-        data class Drag(
-            val x1: Float,
-            val y1: Float,
-            val x2: Float,
-            val y2: Float,
-            val durationMs: Long,
-        ) : PendingPointerGesture()
+    private sealed class TouchCommand {
+        data class Down(
+            val x: Float,
+            val y: Float,
+            var targetX: Float = x,
+            var targetY: Float = y,
+        ) : TouchCommand()
+
+        data class Up(val x: Float, val y: Float) : TouchCommand()
+    }
+
+    private enum class ActiveGestureKind {
+        NONE,
+        SCROLL,
+        TOUCH,
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -105,9 +124,29 @@ class UnbezelAccessibilityService : AccessibilityService() {
         cv.visibility = if (visible) View.VISIBLE else View.INVISIBLE
     }
 
-    private var dragActive = false
-    private var dragStartX = 0f
-    private var dragStartY = 0f
+    // Cross-thread button-epoch-scoped touch-move mailbox so cursor coalescing never crosses
+    // mouse-down/up or focus-loss boundaries.
+    private val touchMoveLock = Any()
+    private var touchMoveMailboxEpoch = 0L
+    private var queuedTouchMoveEpoch = 0L
+    private var queuedTouchMoveX = 0f
+    private var queuedTouchMoveY = 0f
+    private var queuedTouchMoveValid = false
+    private var touchMoveDrainScheduled = false
+    private var touchMoveDrainScheduledEpoch = -1L
+
+    // Main-thread live left-button touch/drag/hold state (uses API 26+ continueStroke).
+    private var physicalLeftDown = false
+    private var touchActiveStroke: GestureDescription.StrokeDescription? = null
+    private var touchFingerX = 0f
+    private var touchFingerY = 0f
+    private var touchTargetX = 0f
+    private var touchTargetY = 0f
+    private var touchMovedSinceDown = false
+    private var touchHoldSettlePulseIndex = 0
+    private var touchHoldSettleDir = 1f
+    private var touchReleaseRequested = false
+    private val pendingTouchCommands = ArrayDeque<TouchCommand>()
 
     // Cross-thread coalescing mailbox for incoming scroll events (written on JNI thread, drained on mainHandler).
     private val scrollLock = Any()
@@ -137,7 +176,6 @@ class UnbezelAccessibilityService : AccessibilityService() {
     private var scrollPendingDxPx = 0f
     private var scrollPendingDyPx = 0f
     private var scrollFinishRequested = false
-    private val pendingPointerGestures = ArrayDeque<PendingPointerGesture>()
 
     private fun drainScrollOnMain(expectedEpoch: Long) {
         val xPx: Float
@@ -160,7 +198,7 @@ class UnbezelAccessibilityService : AccessibilityService() {
             queuedScrollDy = 0f
             queuedScrollResetPending = false
         }
-        if (dragActive || (dx == 0f && dy == 0f)) return
+        if (physicalLeftDown || (dx == 0f && dy == 0f)) return
 
         val epochChanged = epoch > scrollPendingEpoch
         val movedToNewTarget = epochChanged || resetPending || (
@@ -197,6 +235,38 @@ class UnbezelAccessibilityService : AccessibilityService() {
         stepGestureDispatcher()
     }
 
+    private val touchHoldSettleRunnable = Runnable {
+        val active = touchActiveStroke
+        if (active != null && !gestureInFlight && !touchReleaseRequested &&
+            touchHoldSettlePulseIndex < TOUCH_HOLD_SETTLE_DELAYS_MS.size
+        ) {
+            // AOSP MotionEventInjector rejects zero-displacement willContinue=true continuations
+            // because they emit 0 MotionEvents. Use a 1px alternating settle micro-step over 60ms
+            // (~17 px/s ≈ 0 velocity) and track its exact endpoint for unbroken continuity.
+            val (w, _) = resolveRealDisplaySizePx()
+            val maxX = (w - 1).coerceAtLeast(1).toFloat()
+            val stepDir = when {
+                touchFingerX + touchHoldSettleDir * TOUCH_HOLD_SETTLE_STEP_PX in 0f..maxX -> touchHoldSettleDir
+                touchFingerX - touchHoldSettleDir * TOUCH_HOLD_SETTLE_STEP_PX in 0f..maxX -> -touchHoldSettleDir
+                else -> 0f
+            }
+            if (stepDir == 0f) return@Runnable
+            val nextX = (touchFingerX + stepDir * TOUCH_HOLD_SETTLE_STEP_PX).coerceIn(0f, maxX)
+            if (abs(nextX - touchFingerX) < 0.5f) return@Runnable
+            touchHoldSettlePulseIndex++
+            touchHoldSettleDir = -stepDir
+            val holdPath = Path().apply {
+                moveTo(touchFingerX, touchFingerY)
+                lineTo(nextX, touchFingerY)
+            }
+            touchFingerX = nextX
+            touchTargetX = nextX
+            touchTargetY = touchFingerY
+            val holdStroke = active.continueStroke(holdPath, 0L, TOUCH_HOLD_SETTLE_DURATION_MS, true)
+            dispatchTrackedGesture(holdStroke, willContinue = true, kind = ActiveGestureKind.TOUCH)
+        }
+    }
+
     private val idleScrollLiftRunnable = Runnable {
         val active = scrollActiveStroke
         if (active != null && !gestureInFlight) {
@@ -216,21 +286,36 @@ class UnbezelAccessibilityService : AccessibilityService() {
 
     private val gestureCallbackTimeoutRunnable = Runnable {
         if (!gestureInFlight) return@Runnable
-        val staleActive = scrollActiveStroke
+        val staleTouch = touchActiveStroke
+        val staleScroll = scrollActiveStroke
         gestureToken++
         gestureInFlight = false
+        touchActiveStroke = null
+        touchReleaseRequested = false
+        touchMovedSinceDown = false
+        touchHoldSettlePulseIndex = 0
         scrollActiveStroke = null
         scrollPendingDxPx = 0f
         scrollPendingDyPx = 0f
         scrollFinishRequested = false
+        mainHandler.removeCallbacks(touchHoldSettleRunnable)
         mainHandler.removeCallbacks(idleScrollLiftRunnable)
         mainHandler.removeCallbacks(expirePendingScrollRunnable)
 
-        if (staleActive != null && !gestureRecoveryAttempted) {
-            // Attempt one bounded lift so an accepted continuing stroke does not stay stuck down.
-            gestureRecoveryAttempted = true
-            dispatchScrollLift(staleActive)
-            return@Runnable
+        if (!gestureRecoveryAttempted) {
+            if (staleTouch != null) {
+                gestureRecoveryAttempted = true
+                val liftPath = Path().apply { moveTo(touchFingerX, touchFingerY) }
+                val liftStroke = staleTouch.continueStroke(liftPath, 0L, TOUCH_LIFT_DURATION_MS, false)
+                dispatchTrackedGesture(liftStroke, willContinue = false, kind = ActiveGestureKind.TOUCH)
+                return@Runnable
+            }
+            if (staleScroll != null) {
+                // Attempt one bounded lift so an accepted continuing stroke does not stay stuck down.
+                gestureRecoveryAttempted = true
+                dispatchScrollLift(staleScroll)
+                return@Runnable
+            }
         }
 
         gestureRecoveryAttempted = false
@@ -325,7 +410,26 @@ class UnbezelAccessibilityService : AccessibilityService() {
     }
 
     fun movePointer(xPx: Float, yPx: Float, visible: Boolean) {
-        // Keep both axes and visibility from the same native pointer event.
+        if (visible && xPx.isFinite() && yPx.isFinite()) {
+            val postEpoch: Long?
+            synchronized(touchMoveLock) {
+                queuedTouchMoveEpoch = touchMoveMailboxEpoch
+                queuedTouchMoveX = xPx
+                queuedTouchMoveY = yPx
+                queuedTouchMoveValid = true
+                if (touchMoveDrainScheduled && touchMoveDrainScheduledEpoch == touchMoveMailboxEpoch) {
+                    postEpoch = null
+                } else {
+                    touchMoveDrainScheduled = true
+                    touchMoveDrainScheduledEpoch = touchMoveMailboxEpoch
+                    postEpoch = touchMoveMailboxEpoch
+                }
+            }
+            if (postEpoch != null) {
+                mainHandler.post { drainTouchMoveOnMain(postEpoch) }
+            }
+        }
+        // Keep both axes and visibility from the same native pointer event for overlay rendering.
         synchronized(cursorLock) {
             pendingCursorX = xPx
             pendingCursorY = yPx
@@ -342,62 +446,94 @@ class UnbezelAccessibilityService : AccessibilityService() {
     }
 
     fun hideCursor() {
+        advanceTouchMoveBoundary()
         val boundaryEpoch = advanceScrollMailboxBoundary()
         mainHandler.post {
-            dragActive = false
-            cursorView?.setPressedFeedback(false)
-            finishScrollSessionOnMain(boundaryEpoch = boundaryEpoch, clearPendingPointers = true)
+            finishSessionsOnMain(
+                boundaryEpoch = boundaryEpoch,
+                terminateActiveTouch = true,
+                clearPendingTouch = true,
+            )
         }
         movePointer(-100f, -100f, false)
     }
 
     fun handleMouseButton(xPx: Float, yPx: Float, button: Int, down: Boolean) {
+        if (button == 0 || down) {
+            advanceTouchMoveBoundary()
+        }
         val boundaryEpoch = if (down) advanceScrollMailboxBoundary() else -1L
         mainHandler.post {
-            if (down) {
-                finishScrollSessionOnMain(
-                    boundaryEpoch = boundaryEpoch,
-                    clearPendingPointers = (button != 0),
-                )
-            }
             when (button) {
-                0 -> { // Left button: tap or drag
+                0 -> { // Left button: real-time touch down, live drag, hold, and release
                     cursorView?.setPressedFeedback(down)
                     if (down) {
-                        dragActive = true
-                        dragStartX = xPx
-                        dragStartY = yPx
-                    } else if (dragActive) {
-                        dragActive = false
-                        val dist = hypot(xPx - dragStartX, yPx - dragStartY)
-                        if (dist < 18f) {
-                            dispatchTap(xPx, yPx)
-                        } else {
-                            dispatchDrag(dragStartX, dragStartY, xPx, yPx, 240L)
+                        finishSessionsOnMain(
+                            boundaryEpoch = boundaryEpoch,
+                            terminateActiveTouch = false,
+                            clearPendingTouch = false,
+                        )
+                        physicalLeftDown = true
+                        if (touchActiveStroke != null && !touchReleaseRequested && pendingTouchCommands.isEmpty()) {
+                            // Defensive: if a prior Up was lost, release the orphaned touch before starting a new one.
+                            touchTargetX = touchFingerX
+                            touchTargetY = touchFingerY
+                            touchReleaseRequested = true
+                        }
+                        enqueueTouchCommand(TouchCommand.Down(xPx, yPx))
+                        stepGestureDispatcher()
+                    } else {
+                        physicalLeftDown = false
+                        if (pendingTouchCommands.isEmpty() && touchActiveStroke != null && !touchReleaseRequested) {
+                            val (ux, uy) = clampTouchPoint(xPx, yPx)
+                            touchTargetX = ux
+                            touchTargetY = uy
+                            touchReleaseRequested = true
+                            mainHandler.removeCallbacks(touchHoldSettleRunnable)
+                            stepGestureDispatcher()
+                        } else if (hasUnmatchedQueuedTouchDown()) {
+                            enqueueTouchCommand(TouchCommand.Up(xPx, yPx))
+                            stepGestureDispatcher()
                         }
                     }
                 }
                 1 -> { // Right button -> Android Back
                     if (down) {
-                        dragActive = false
+                        finishSessionsOnMain(
+                            boundaryEpoch = boundaryEpoch,
+                            terminateActiveTouch = true,
+                            clearPendingTouch = true,
+                        )
                         performGlobalAction(GLOBAL_ACTION_BACK)
                     }
                 }
                 2 -> { // Middle button -> Android Home
                     if (down) {
-                        dragActive = false
+                        finishSessionsOnMain(
+                            boundaryEpoch = boundaryEpoch,
+                            terminateActiveTouch = true,
+                            clearPendingTouch = true,
+                        )
                         performGlobalAction(GLOBAL_ACTION_HOME)
                     }
                 }
                 3 -> { // Back button -> Back
                     if (down) {
-                        dragActive = false
+                        finishSessionsOnMain(
+                            boundaryEpoch = boundaryEpoch,
+                            terminateActiveTouch = true,
+                            clearPendingTouch = true,
+                        )
                         performGlobalAction(GLOBAL_ACTION_BACK)
                     }
                 }
                 4 -> { // Forward button -> Recents
                     if (down) {
-                        dragActive = false
+                        finishSessionsOnMain(
+                            boundaryEpoch = boundaryEpoch,
+                            terminateActiveTouch = true,
+                            clearPendingTouch = true,
+                        )
                         performGlobalAction(GLOBAL_ACTION_RECENTS)
                     }
                 }
@@ -442,17 +578,26 @@ class UnbezelAccessibilityService : AccessibilityService() {
     fun handleKey(keyName: String, down: Boolean) {
         if (!down) return
         val isNavKey = keyName == "Escape" || keyName == "Home" || keyName == "MetaLeft" || keyName == "MetaRight"
+        if (isNavKey) {
+            advanceTouchMoveBoundary()
+        }
         val boundaryEpoch = if (isNavKey) advanceScrollMailboxBoundary() else -1L
         mainHandler.post {
             when (keyName) {
                 "Escape" -> {
-                    dragActive = false
-                    finishScrollSessionOnMain(boundaryEpoch = boundaryEpoch, clearPendingPointers = true)
+                    finishSessionsOnMain(
+                        boundaryEpoch = boundaryEpoch,
+                        terminateActiveTouch = true,
+                        clearPendingTouch = true,
+                    )
                     performGlobalAction(GLOBAL_ACTION_BACK)
                 }
                 "Home", "MetaLeft", "MetaRight" -> {
-                    dragActive = false
-                    finishScrollSessionOnMain(boundaryEpoch = boundaryEpoch, clearPendingPointers = true)
+                    finishSessionsOnMain(
+                        boundaryEpoch = boundaryEpoch,
+                        terminateActiveTouch = true,
+                        clearPendingTouch = true,
+                    )
                     performGlobalAction(GLOBAL_ACTION_HOME)
                 }
                 "Backspace" -> mutateFocusedText { existing ->
@@ -577,10 +722,211 @@ class UnbezelAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun computeScrollBounds(): ScrollBounds {
+    private fun resolveRealDisplaySizePx(): Pair<Int, Int> {
+        val manager = wm ?: (getSystemService(WINDOW_SERVICE) as? WindowManager)
+        if (manager != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = manager.maximumWindowMetrics.bounds
+                if (bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width() to bounds.height()
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val realDm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                manager.defaultDisplay?.getRealMetrics(realDm)
+                if (realDm.widthPixels > 0 && realDm.heightPixels > 0) {
+                    return realDm.widthPixels to realDm.heightPixels
+                }
+            }
+        }
         val dm = resources.displayMetrics
-        val width = dm.widthPixels.coerceAtLeast(100).toFloat()
-        val height = dm.heightPixels.coerceAtLeast(100).toFloat()
+        return dm.widthPixels.coerceAtLeast(100) to dm.heightPixels.coerceAtLeast(100)
+    }
+
+    private fun clampTouchPoint(xPx: Float, yPx: Float): Pair<Float, Float> {
+        val (w, h) = resolveRealDisplaySizePx()
+        val maxX = (w - 1).coerceAtLeast(1).toFloat()
+        val maxY = (h - 1).coerceAtLeast(1).toFloat()
+        val safeX = if (xPx.isFinite()) xPx.coerceIn(0f, maxX) else 0f
+        val safeY = if (yPx.isFinite()) yPx.coerceIn(0f, maxY) else 0f
+        return safeX to safeY
+    }
+
+    private fun computeTouchSegmentDurationMs(distancePx: Float): Long =
+        (TOUCH_SEGMENT_MIN_MS + (distancePx / 80f).toLong())
+            .coerceIn(TOUCH_SEGMENT_MIN_MS, TOUCH_SEGMENT_MAX_MS)
+
+    private fun hasUnmatchedQueuedTouchDown(): Boolean {
+        var balance = 0
+        for (cmd in pendingTouchCommands) {
+            when (cmd) {
+                is TouchCommand.Down -> balance++
+                is TouchCommand.Up -> if (balance > 0) balance--
+            }
+        }
+        return balance > 0
+    }
+
+    private fun enqueueTouchCommand(cmd: TouchCommand) {
+        if (pendingTouchCommands.size >= MAX_PENDING_TOUCH_COMMANDS) {
+            // Evict the oldest complete Down+Up pair when possible so we never orphan an Up.
+            val first = pendingTouchCommands.firstOrNull()
+            if (first is TouchCommand.Down && pendingTouchCommands.size >= 2 &&
+                pendingTouchCommands.elementAt(1) is TouchCommand.Up
+            ) {
+                pendingTouchCommands.removeFirst()
+                pendingTouchCommands.removeFirst()
+            } else {
+                pendingTouchCommands.removeFirst()
+            }
+        }
+        pendingTouchCommands.addLast(cmd)
+    }
+
+    private fun advanceTouchMoveBoundary(): Long = synchronized(touchMoveLock) {
+        touchMoveMailboxEpoch++
+        queuedTouchMoveEpoch = touchMoveMailboxEpoch
+        queuedTouchMoveValid = false
+        touchMoveDrainScheduled = false
+        touchMoveDrainScheduledEpoch = -1L
+        touchMoveMailboxEpoch
+    }
+
+    private fun drainTouchMoveOnMain(expectedEpoch: Long) {
+        val xPx: Float
+        val yPx: Float
+        synchronized(touchMoveLock) {
+            if (!queuedTouchMoveValid || queuedTouchMoveEpoch != expectedEpoch) return
+            touchMoveDrainScheduled = false
+            touchMoveDrainScheduledEpoch = -1L
+            xPx = queuedTouchMoveX
+            yPx = queuedTouchMoveY
+            queuedTouchMoveValid = false
+        }
+        onTouchPointerMovedOnMain(xPx, yPx)
+    }
+
+    private fun onTouchPointerMovedOnMain(xPx: Float, yPx: Float) {
+        if (!physicalLeftDown) return
+        val (nx, ny) = clampTouchPoint(xPx, yPx)
+        val openQueuedDown = pendingTouchCommands.lastOrNull() as? TouchCommand.Down
+        if (openQueuedDown != null) {
+            // Track live movement on the most recent unmatched queued Down without mutating
+            // any earlier active release or already-completed queued click pairs.
+            openQueuedDown.targetX = nx
+            openQueuedDown.targetY = ny
+            return
+        }
+        if (touchActiveStroke != null && !touchReleaseRequested && pendingTouchCommands.isEmpty()) {
+            touchTargetX = nx
+            touchTargetY = ny
+            if (hypot(touchTargetX - touchFingerX, touchTargetY - touchFingerY) >= TOUCH_MIN_MOVE_PX) {
+                mainHandler.removeCallbacks(touchHoldSettleRunnable)
+                touchHoldSettlePulseIndex = 0
+                stepGestureDispatcher()
+            }
+        }
+    }
+
+    private fun startLiveTouch(down: TouchCommand.Down) {
+        mainHandler.removeCallbacks(idleScrollLiftRunnable)
+        mainHandler.removeCallbacks(expirePendingScrollRunnable)
+        mainHandler.removeCallbacks(touchHoldSettleRunnable)
+        val (sx, sy) = clampTouchPoint(down.x, down.y)
+        touchFingerX = sx
+        touchFingerY = sy
+        touchMovedSinceDown = false
+        touchHoldSettlePulseIndex = 0
+        touchHoldSettleDir = 1f
+
+        // Fast path: if the matching Up already arrived before we could even touch down
+        // (e.g., a quick tap queued while a scroll lift was finishing), inject it in a single gesture.
+        val nextCmd = pendingTouchCommands.firstOrNull()
+        if (nextCmd is TouchCommand.Up) {
+            pendingTouchCommands.removeFirst()
+            touchReleaseRequested = false
+            val (ux, uy) = clampTouchPoint(nextCmd.x, nextCmd.y)
+            val dist = hypot(ux - sx, uy - sy)
+            val stroke = if (dist < TOUCH_TAP_SLOP_PX) {
+                val path = Path().apply { moveTo(sx, sy) }
+                GestureDescription.StrokeDescription(path, 0L, 40L)
+            } else {
+                val path = Path().apply {
+                    moveTo(sx, sy)
+                    lineTo(ux, uy)
+                }
+                GestureDescription.StrokeDescription(path, 0L, computeTouchSegmentDurationMs(dist))
+            }
+            dispatchTrackedGesture(stroke, willContinue = false, kind = ActiveGestureKind.TOUCH)
+            return
+        }
+
+        val (tx, ty) = clampTouchPoint(down.targetX, down.targetY)
+        touchTargetX = tx
+        touchTargetY = ty
+        touchReleaseRequested = false
+
+        val path = Path().apply { moveTo(sx, sy) }
+        val downStroke = GestureDescription.StrokeDescription(path, 0L, TOUCH_DOWN_DURATION_MS, true)
+        dispatchTrackedGesture(downStroke, willContinue = true, kind = ActiveGestureKind.TOUCH)
+    }
+
+    private fun stepActiveTouch(active: GestureDescription.StrokeDescription) {
+        mainHandler.removeCallbacks(touchHoldSettleRunnable)
+        val dist = hypot(touchTargetX - touchFingerX, touchTargetY - touchFingerY)
+        if (touchReleaseRequested || pendingTouchCommands.firstOrNull() is TouchCommand.Down) {
+            touchReleaseRequested = false
+            touchMovedSinceDown = false
+            touchHoldSettlePulseIndex = 0
+            val moved = dist >= TOUCH_MIN_MOVE_PX
+            val path = Path().apply {
+                moveTo(touchFingerX, touchFingerY)
+                if (moved) {
+                    lineTo(touchTargetX, touchTargetY)
+                }
+            }
+            val durationMs = if (moved) {
+                computeTouchSegmentDurationMs(dist)
+            } else {
+                TOUCH_LIFT_DURATION_MS
+            }
+            if (moved) {
+                touchFingerX = touchTargetX
+                touchFingerY = touchTargetY
+            }
+            val liftStroke = active.continueStroke(path, 0L, durationMs, false)
+            dispatchTrackedGesture(liftStroke, willContinue = false, kind = ActiveGestureKind.TOUCH)
+            return
+        }
+
+        if (dist >= TOUCH_MIN_MOVE_PX) {
+            touchMovedSinceDown = true
+            touchHoldSettlePulseIndex = 0
+            val path = Path().apply {
+                moveTo(touchFingerX, touchFingerY)
+                lineTo(touchTargetX, touchTargetY)
+            }
+            val durationMs = computeTouchSegmentDurationMs(dist)
+            touchFingerX = touchTargetX
+            touchFingerY = touchTargetY
+            val moveStroke = active.continueStroke(path, 0L, durationMs, true)
+            dispatchTrackedGesture(moveStroke, willContinue = true, kind = ActiveGestureKind.TOUCH)
+            return
+        }
+
+        // Finger is held stationary while mouse button remains down: after a drag, emit bounded
+        // stationary hold-settle pulses so VelocityTracker & MotionPauseDetector trigger Recents cleanly.
+        if (touchMovedSinceDown && touchHoldSettlePulseIndex < TOUCH_HOLD_SETTLE_DELAYS_MS.size) {
+            val delayMs = TOUCH_HOLD_SETTLE_DELAYS_MS[touchHoldSettlePulseIndex]
+            mainHandler.postDelayed(touchHoldSettleRunnable, delayMs)
+        }
+    }
+
+    private fun computeScrollBounds(): ScrollBounds {
+        val (w, h) = resolveRealDisplaySizePx()
+        val width = w.coerceAtLeast(100).toFloat()
+        val height = h.coerceAtLeast(100).toFloat()
         val marginX = max(48f, width * 0.08f).coerceAtMost(width * 0.25f)
         val topMargin = max(120f, height * 0.10f).coerceAtMost(height * 0.25f)
         val bottomMargin = max(140f, height * 0.12f).coerceAtMost(height * 0.25f)
@@ -656,32 +1002,29 @@ class UnbezelAccessibilityService : AccessibilityService() {
     private fun stepGestureDispatcher() {
         if (gestureInFlight) return
 
-        val active = scrollActiveStroke
-        if (active != null && (scrollFinishRequested || pendingPointerGestures.isNotEmpty())) {
+        val activeScroll = scrollActiveStroke
+        if (activeScroll != null && (scrollFinishRequested || pendingTouchCommands.isNotEmpty())) {
             scrollFinishRequested = false
-            dispatchScrollLift(active)
+            dispatchScrollLift(activeScroll)
             return
         }
 
-        val nextPointer = pendingPointerGestures.removeFirstOrNull()
-        if (nextPointer != null) {
-            mainHandler.removeCallbacks(idleScrollLiftRunnable)
-            mainHandler.removeCallbacks(expirePendingScrollRunnable)
-            val stroke = when (nextPointer) {
-                is PendingPointerGesture.Tap -> {
-                    val path = Path().apply { moveTo(nextPointer.x, nextPointer.y) }
-                    GestureDescription.StrokeDescription(path, 0L, 40L)
+        val activeTouch = touchActiveStroke
+        if (activeTouch != null) {
+            stepActiveTouch(activeTouch)
+            return
+        }
+
+        while (pendingTouchCommands.isNotEmpty()) {
+            when (val cmd = pendingTouchCommands.removeFirst()) {
+                is TouchCommand.Down -> {
+                    startLiveTouch(cmd)
+                    return
                 }
-                is PendingPointerGesture.Drag -> {
-                    val path = Path().apply {
-                        moveTo(nextPointer.x1, nextPointer.y1)
-                        lineTo(nextPointer.x2, nextPointer.y2)
-                    }
-                    GestureDescription.StrokeDescription(path, 0L, nextPointer.durationMs)
+                is TouchCommand.Up -> {
+                    // Orphan Up (e.g., after an active touch was cancelled by the OS): skip safely.
                 }
             }
-            dispatchTrackedGesture(stroke, willContinue = false, isScrollGesture = false)
-            return
         }
 
         stepScrollSession()
@@ -738,7 +1081,7 @@ class UnbezelAccessibilityService : AccessibilityService() {
             scrollActiveSessionEpoch = scrollPendingEpoch
             scrollFingerX = targetX
             scrollFingerY = targetY
-            dispatchTrackedGesture(stroke, willContinue = true, isScrollGesture = true)
+            dispatchTrackedGesture(stroke, willContinue = true, kind = ActiveGestureKind.SCROLL)
             return
         }
 
@@ -775,24 +1118,25 @@ class UnbezelAccessibilityService : AccessibilityService() {
         val nextStroke = active.continueStroke(path, 0L, durationMs, true)
         scrollFingerX = targetX
         scrollFingerY = targetY
-        dispatchTrackedGesture(nextStroke, willContinue = true, isScrollGesture = true)
+        dispatchTrackedGesture(nextStroke, willContinue = true, kind = ActiveGestureKind.SCROLL)
     }
 
     private fun dispatchScrollLift(active: GestureDescription.StrokeDescription) {
         mainHandler.removeCallbacks(idleScrollLiftRunnable)
         val liftPath = Path().apply { moveTo(scrollFingerX, scrollFingerY) }
         val liftStroke = active.continueStroke(liftPath, 0L, SCROLL_LIFT_DURATION_MS, false)
-        dispatchTrackedGesture(liftStroke, willContinue = false, isScrollGesture = true)
+        dispatchTrackedGesture(liftStroke, willContinue = false, kind = ActiveGestureKind.SCROLL)
     }
 
     private fun dispatchTrackedGesture(
         stroke: GestureDescription.StrokeDescription,
         willContinue: Boolean,
-        isScrollGesture: Boolean,
+        kind: ActiveGestureKind,
     ) {
         val token = ++gestureToken
         gestureInFlight = true
-        scrollActiveStroke = if (isScrollGesture && willContinue) stroke else null
+        scrollActiveStroke = if (kind == ActiveGestureKind.SCROLL && willContinue) stroke else null
+        touchActiveStroke = if (kind == ActiveGestureKind.TOUCH && willContinue) stroke else null
         mainHandler.removeCallbacks(gestureCallbackTimeoutRunnable)
         mainHandler.postDelayed(gestureCallbackTimeoutRunnable, SCROLL_CALLBACK_TIMEOUT_MS)
 
@@ -811,21 +1155,7 @@ class UnbezelAccessibilityService : AccessibilityService() {
 
             override fun onCancelled(gestureDescription: GestureDescription?) {
                 if (token != gestureToken) return
-                gestureInFlight = false
-                gestureRecoveryAttempted = false
-                mainHandler.removeCallbacks(gestureCallbackTimeoutRunnable)
-                if (isScrollGesture) {
-                    clearScrollPendingAndStroke()
-                }
-                val hasWork = pendingPointerGestures.isNotEmpty() ||
-                    (!isScrollGesture && (scrollPendingDxPx != 0f || scrollPendingDyPx != 0f))
-                if (hasWork) {
-                    if (gestureDispatching) {
-                        mainHandler.post(continueGestureRunnable)
-                    } else {
-                        stepGestureDispatcher()
-                    }
-                }
+                handleGestureAbortOnMain(kind, postNext = gestureDispatching)
             }
         }
 
@@ -837,17 +1167,43 @@ class UnbezelAccessibilityService : AccessibilityService() {
             gestureDispatching = false
         }
         if (!dispatched && token == gestureToken) {
-            gestureInFlight = false
-            gestureRecoveryAttempted = false
-            mainHandler.removeCallbacks(gestureCallbackTimeoutRunnable)
-            if (isScrollGesture) {
-                clearScrollPendingAndStroke()
-            }
-            val hasWork = pendingPointerGestures.isNotEmpty() ||
-                (!isScrollGesture && (scrollPendingDxPx != 0f || scrollPendingDyPx != 0f))
-            if (hasWork) {
+            handleGestureAbortOnMain(kind, postNext = true)
+        }
+    }
+
+    private fun handleGestureAbortOnMain(kind: ActiveGestureKind, postNext: Boolean) {
+        gestureInFlight = false
+        gestureRecoveryAttempted = false
+        mainHandler.removeCallbacks(gestureCallbackTimeoutRunnable)
+        when (kind) {
+            ActiveGestureKind.SCROLL -> clearScrollPendingAndStroke()
+            ActiveGestureKind.TOUCH -> clearActiveTouchState()
+            ActiveGestureKind.NONE -> {}
+        }
+        val hasWork = pendingTouchCommands.isNotEmpty() ||
+            (kind != ActiveGestureKind.SCROLL && (scrollPendingDxPx != 0f || scrollPendingDyPx != 0f))
+        if (hasWork) {
+            if (postNext) {
                 mainHandler.post(continueGestureRunnable)
+            } else {
+                stepGestureDispatcher()
             }
+        }
+    }
+
+    private fun clearActiveTouchState() {
+        touchActiveStroke = null
+        touchReleaseRequested = false
+        touchMovedSinceDown = false
+        touchHoldSettlePulseIndex = 0
+        mainHandler.removeCallbacks(touchHoldSettleRunnable)
+        // Drop any leading orphan Up that belonged to the aborted touch stroke, while preserving
+        // any subsequent queued press (and its live target + physicalLeftDown state).
+        while (pendingTouchCommands.firstOrNull() is TouchCommand.Up) {
+            pendingTouchCommands.removeFirst()
+        }
+        if (!hasUnmatchedQueuedTouchDown()) {
+            physicalLeftDown = false
         }
     }
 
@@ -875,8 +1231,10 @@ class UnbezelAccessibilityService : AccessibilityService() {
     }
 
     private fun resetAllGestureState() {
+        advanceTouchMoveBoundary()
         clearScrollPendingAndStroke()
-        pendingPointerGestures.clear()
+        pendingTouchCommands.clear()
+        clearActiveTouchState()
         gestureToken++
         gestureInFlight = false
         gestureRecoveryAttempted = false
@@ -884,12 +1242,23 @@ class UnbezelAccessibilityService : AccessibilityService() {
         mainHandler.removeCallbacks(continueGestureRunnable)
     }
 
-    private fun finishScrollSessionOnMain(
+    private fun finishSessionsOnMain(
         boundaryEpoch: Long,
-        clearPendingPointers: Boolean,
+        terminateActiveTouch: Boolean,
+        clearPendingTouch: Boolean,
     ) {
-        if (clearPendingPointers) {
-            pendingPointerGestures.clear()
+        if (clearPendingTouch) {
+            pendingTouchCommands.clear()
+        }
+        if (terminateActiveTouch) {
+            physicalLeftDown = false
+            cursorView?.setPressedFeedback(false)
+            mainHandler.removeCallbacks(touchHoldSettleRunnable)
+            if (touchActiveStroke != null && !touchReleaseRequested) {
+                touchTargetX = touchFingerX
+                touchTargetY = touchFingerY
+                touchReleaseRequested = true
+            }
         }
         if (scrollPendingEpoch < boundaryEpoch) {
             scrollPendingDxPx = 0f
@@ -899,32 +1268,12 @@ class UnbezelAccessibilityService : AccessibilityService() {
             mainHandler.removeCallbacks(expirePendingScrollRunnable)
         }
         mainHandler.removeCallbacks(idleScrollLiftRunnable)
-        val active = scrollActiveStroke
-        if (active == null || scrollActiveSessionEpoch >= boundaryEpoch) {
-            return
-        }
-        if (gestureInFlight) {
+        if (scrollActiveStroke != null && scrollActiveSessionEpoch < boundaryEpoch) {
             scrollFinishRequested = true
-        } else {
-            scrollFinishRequested = false
-            dispatchScrollLift(active)
         }
-    }
-
-    private fun enqueuePointerGesture(gesture: PendingPointerGesture) {
-        if (pendingPointerGestures.size >= MAX_PENDING_POINTER_GESTURES) {
-            pendingPointerGestures.removeFirst()
+        if (!gestureInFlight) {
+            stepGestureDispatcher()
         }
-        pendingPointerGestures.addLast(gesture)
-        stepGestureDispatcher()
-    }
-
-    private fun dispatchTap(x: Float, y: Float) {
-        enqueuePointerGesture(PendingPointerGesture.Tap(x, y))
-    }
-
-    private fun dispatchDrag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
-        enqueuePointerGesture(PendingPointerGesture.Drag(x1, y1, x2, y2, durationMs))
     }
 
     private fun findFocusedEditable(): AccessibilityNodeInfo? {

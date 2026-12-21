@@ -8,6 +8,8 @@ import android.view.WindowManager
 import android.view.inspector.WindowInspector
 import android.widget.FrameLayout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -92,12 +94,25 @@ class CursorOverlayViewTest {
         service.handleMouseButton(601f, 1245f, 0, true)
         service.handleMouseButton(601f, 1245f, 0, false)
         shadowOf(Looper.getMainLooper()).idle()
-        val tap = shadowOf(service).gesturesDispatched.single().description().getStroke(0)
-        val bounds = RectF()
-        tap.path.computeBounds(bounds, true)
-        assertEquals(601f, bounds.left, 0f)
-        assertEquals(1245f, bounds.top, 0f)
-        assertHotspot(bounds.left, bounds.top, pointer)
+        assertEquals(1, shadowOf(service).gesturesDispatched.size)
+        val downDispatch = shadowOf(service).gesturesDispatched[0]
+        val downStroke = downDispatch.description().getStroke(0)
+        assertTrue(downStroke.willContinue())
+        val downBounds = RectF()
+        downStroke.path.computeBounds(downBounds, true)
+        assertEquals(601f, downBounds.left, 0f)
+        assertEquals(1245f, downBounds.top, 0f)
+        assertHotspot(downBounds.left, downBounds.top, pointer)
+        downDispatch.callback()?.onCompleted(downDispatch.description())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(2, shadowOf(service).gesturesDispatched.size)
+        val upStroke = shadowOf(service).gesturesDispatched[1].description().getStroke(0)
+        assertFalse(upStroke.willContinue())
+        val upBounds = RectF()
+        upStroke.path.computeBounds(upBounds, true)
+        assertEquals(601f, upBounds.left, 0f)
+        assertEquals(1245f, upBounds.top, 0f)
+        assertHotspot(upBounds.left, upBounds.top, pointer)
     }
 
     @Test
@@ -112,14 +127,30 @@ class CursorOverlayViewTest {
         main.idleFor(Duration.ofMillis(50))
         assertHotspot(250f, 310f, pointer)
         service.handleMouseButton(250f, 310f, 0, true)
+        main.idle()
+        assertEquals(1, shadowOf(service).gesturesDispatched.size)
+        val downDispatch = shadowOf(service).gesturesDispatched[0]
+        assertTrue(downDispatch.description().getStroke(0).willContinue())
+        val startBounds = RectF()
+        downDispatch.description().getStroke(0).path.computeBounds(startBounds, true)
+        assertEquals(RectF(250f, 310f, 250f, 310f), startBounds)
+        downDispatch.callback()?.onCompleted(downDispatch.description())
         service.movePointer(850f, 900f, true)
-        service.handleMouseButton(850f, 900f, 0, false)
         main.idleFor(Duration.ofMillis(50))
-        val drag = shadowOf(service).gesturesDispatched.single().description().getStroke(0)
+        assertEquals(2, shadowOf(service).gesturesDispatched.size)
+        val moveDispatch = shadowOf(service).gesturesDispatched[1]
+        assertTrue(moveDispatch.description().getStroke(0).willContinue())
         val bounds = RectF()
-        drag.path.computeBounds(bounds, true)
+        moveDispatch.description().getStroke(0).path.computeBounds(bounds, true)
         assertEquals(RectF(250f, 310f, 850f, 900f), bounds)
         assertHotspot(bounds.right, bounds.bottom, pointer)
+        moveDispatch.callback()?.onCompleted(moveDispatch.description())
+        service.handleMouseButton(850f, 900f, 0, false)
+        main.idleFor(Duration.ofMillis(50))
+        assertEquals(3, shadowOf(service).gesturesDispatched.size)
+        val liftDispatch = shadowOf(service).gesturesDispatched[2]
+        assertFalse(liftDispatch.description().getStroke(0).willContinue())
+        liftDispatch.callback()?.onCompleted(liftDispatch.description())
         service.hideCursor()
         main.idleFor(Duration.ofMillis(50))
         assertEquals(View.INVISIBLE, pointer.visibility)

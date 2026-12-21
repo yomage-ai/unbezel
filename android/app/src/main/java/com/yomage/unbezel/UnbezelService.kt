@@ -21,6 +21,8 @@ import android.os.Looper
 import android.os.PersistableBundle
 import android.os.SystemClock
 import android.util.Base64
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
 import org.json.JSONObject
@@ -416,8 +418,7 @@ class UnbezelService : Service(), UnbezelCallback {
             shutdownEngine()
         }
         val dm = resources.displayMetrics
-        val widthPx = dm.widthPixels.coerceAtLeast(1)
-        val heightPx = dm.heightPixels.coerceAtLeast(1)
+        val (widthPx, heightPx) = resolveRealDisplaySizePx(dm)
         val physWMm = if (dm.xdpi > 40f) (widthPx / dm.xdpi) * 25.4f else 70f
         val physHMm = if (dm.ydpi > 40f) (heightPx / dm.ydpi) * 25.4f else 150f
         val inboxDir = File(
@@ -456,6 +457,27 @@ class UnbezelService : Service(), UnbezelCallback {
             UnbezelState.emitNotice("error", "无法读取本机身份或启动服务，请检查存储和网络")
             UnbezelState.appendLog("error", "原生引擎初始化失败: ${obj.optString("error")}")
         }
+    }
+
+    private fun resolveRealDisplaySizePx(fallback: DisplayMetrics): Pair<Int, Int> {
+        val wm = getSystemService(WINDOW_SERVICE) as? WindowManager
+        if (wm != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.maximumWindowMetrics.bounds
+                if (bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width() to bounds.height()
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val realDm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay?.getRealMetrics(realDm)
+                if (realDm.widthPixels > 0 && realDm.heightPixels > 0) {
+                    return realDm.widthPixels to realDm.heightPixels
+                }
+            }
+        }
+        return fallback.widthPixels.coerceAtLeast(1) to fallback.heightPixels.coerceAtLeast(1)
     }
 
     private fun readLocalClipboardText(): String {
