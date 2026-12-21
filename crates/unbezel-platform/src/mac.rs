@@ -1179,8 +1179,12 @@ unsafe extern "C" fn mac_passive_tap_callback(
     event
 }
 
+/// Minimum discrete macOS `FixedPtDelta` magnitude treated as a real notched mouse-wheel tick
+/// (macOS attenuates slow single physical mouse wheel clicks down to ~0.1 lines).
+const MAC_DISCRETE_WHEEL_MIN_FIXED_DELTA: f64 = 0.05;
+
 /// Normalizes a single macOS scroll axis independently into canonical Unbezel scroll units
-/// (`1.0` ≈ one discrete line / ~10 macOS trackpad points).
+/// (`1.0` ≈ one discrete mouse-wheel notch / ~10 macOS trackpad points).
 fn normalize_mac_scroll_axis(
     is_continuous: bool,
     line_delta: i64,
@@ -1196,9 +1200,25 @@ fn normalize_mac_scroll_axis(
             0.0
         }
     } else if line_delta != 0 {
-        line_delta as f32
-    } else if fixed_delta.is_finite() && fixed_delta.abs() >= 1e-3 {
-        fixed_delta as f32
+        let line = line_delta as f32;
+        if fixed_delta.is_finite() {
+            let fixed = fixed_delta as f32;
+            if fixed.signum() == line.signum() && fixed.abs() > line.abs() {
+                fixed
+            } else {
+                line
+            }
+        } else {
+            line
+        }
+    } else if fixed_delta.is_finite() && fixed_delta.abs() >= MAC_DISCRETE_WHEEL_MIN_FIXED_DELTA {
+        // macOS shrinks slow single-notch external mouse wheel clicks to ~0.1 lines
+        // (`DeltaAxis1 == 0`, `FixedPtDeltaAxis1 == ±0.1`). Promote each discrete physical
+        // notch to at least 1.0 canonical scroll unit while preserving macOS's scroll sign.
+        (fixed_delta.signum() as f32) * (fixed_delta.abs() as f32).max(1.0)
+    } else if point_delta != 0 {
+        (point_delta.signum() as f32)
+            * ((point_delta.abs() as f32) / MAC_TRACKPAD_POINTS_PER_UNIT).max(1.0)
     } else {
         0.0
     };
@@ -3619,11 +3639,28 @@ mod tests {
         assert!(normalize_mac_scroll_delta(true, 0, 0, 0, 0, 0.0, 0.0).is_none());
         assert!(normalize_mac_scroll_delta(false, 0, 0, 0, 0, 0.0, 0.0).is_none());
 
-        // Discrete mouse wheel keeps line-based deltas per axis.
+        // Discrete mouse wheel keeps line-based deltas per axis and promotes macOS's
+        // slow single-notch attenuation (DeltaAxis=0, FixedPtDelta=±0.1) to a full ±1.0 notch.
+        let (dx, dy) = normalize_mac_scroll_delta(false, 0, -1, 0, -10, 0.0, -1.6)
+            .expect("discrete mouse wheel with fractional acceleration");
+        assert!((dx - 0.0).abs() < 1e-5);
+        assert!((dy - (-1.6)).abs() < 1e-5);
+
+        let (dx, dy) = normalize_mac_scroll_delta(false, 0, 0, 0, -1, 0.0, -0.1)
+            .expect("slow single-notch discrete mouse wheel must promote to -1.0");
+        assert!((dx - 0.0).abs() < 1e-5);
+        assert!((dy - (-1.0)).abs() < 1e-5);
+
         let (dx, dy) = normalize_mac_scroll_delta(false, 0, 3, 0, 30, 0.25, 3.0)
-            .expect("discrete mouse wheel delta");
-        assert!((dx - 0.25).abs() < 1e-5);
+            .expect("discrete two-axis mouse wheel delta");
+        assert!((dx - 1.0).abs() < 1e-5);
         assert!((dy - 3.0).abs() < 1e-5);
+
+        // Sub-0.05 noise on an inactive discrete axis is ignored rather than promoted to 1.0.
+        let (dx, dy) = normalize_mac_scroll_delta(false, 0, -2, 0, -20, 0.002, -2.0)
+            .expect("discrete wheel ignores tiny inactive-axis noise");
+        assert!((dx - 0.0).abs() < 1e-5);
+        assert!((dy - (-2.0)).abs() < 1e-5);
 
         // Mac pixel accumulator preserves cumulative fractional displacement without rounding bias.
         let mut accum = MacScrollAccumulator::default();

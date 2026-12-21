@@ -156,6 +156,26 @@ impl UiEventSink {
     }
 }
 
+/// Redacted wrapper for in-memory OTP strings passed between backend and floating HUD
+/// so raw digits are never printed in `Debug` logs or panic traces.
+#[derive(Clone)]
+pub(crate) struct SecretOtp(pub(crate) String);
+
+impl std::fmt::Debug for SecretOtp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretOtp([REDACTED])")
+    }
+}
+
+/// Event payload pushed to the floating cursor-side OTP HUD window.
+#[derive(Debug, Clone)]
+pub(crate) struct OtpHudEvent {
+    pub(crate) offer_id: u64,
+    pub(crate) source_name: String,
+    pub(crate) code: SecretOtp,
+    pub(crate) materialized: bool,
+}
+
 /// Custom event pushed from the Tokio backend into the CPUI app.
 #[derive(Debug, Clone)]
 pub(crate) enum UiPushEvent {
@@ -188,6 +208,7 @@ pub(crate) enum UiPushEvent {
     },
     OpenUpdateDialog,
     QuitForUpdate,
+    OtpHud(OtpHudEvent),
 }
 
 /// Commands posted from the CPUI interface or native tray to the Tokio backend.
@@ -207,6 +228,14 @@ pub(crate) enum UiCommand {
     },
     SetAutoSyncClipboard {
         enabled: bool,
+    },
+    SetOtpHudPrefs {
+        hide_digits: Option<bool>,
+        sound: Option<bool>,
+    },
+    CopyOtpFromHud {
+        offer_id: u64,
+        code: SecretOtp,
     },
     ReconnectWinElevatedInput,
     RunNetDoctor,
@@ -1200,6 +1229,28 @@ impl BackendState {
         }
     }
 
+    fn peer_display_name(&self, id: &DeviceId) -> String {
+        if let Some(peer) = self.connected_peers.iter().find(|p| p.device.id == *id) {
+            let trimmed = peer.device.name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        if let Some(fp) = self.peer_fingerprints.get(id.as_str())
+            && let Some(member) = self
+                .personal
+                .devices()
+                .into_iter()
+                .find(|d| d.fingerprint == *fp)
+        {
+            let trimmed = member.name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        id.as_str().to_owned()
+    }
+
     fn screen_generation(&self, id: &str) -> Option<u64> {
         self.connected_peers
             .iter()
@@ -1401,6 +1452,8 @@ impl BackendState {
             "auto_listen": self.config.auto_listen,
             "minimize_to_tray": self.config.minimize_to_tray,
             "auto_sync_clipboard": self.config.auto_sync_clipboard,
+            "otp_hud_hide_digits": self.config.otp_hud_hide_digits,
+            "otp_hud_sound": self.config.otp_hud_sound,
             "ctl_port": self.ctl_port,
             "control_file": default_control_path().display().to_string(),
             "cli_path": self.cli_path,
@@ -1851,6 +1904,32 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 },
             );
             st.push_state();
+        }
+        UiCommand::SetOtpHudPrefs { hide_digits, sound } => {
+            if let Some(v) = hide_digits {
+                st.config.otp_hud_hide_digits = v;
+            }
+            if let Some(v) = sound {
+                st.config.otp_hud_sound = v;
+            }
+            st.persist_config();
+            st.push_state();
+        }
+        UiCommand::CopyOtpFromHud { offer_id, code } => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::WriteLocalSensitiveClipboard {
+                    text: code.0,
+                    clear_pending_offer: Some(PayloadId(offer_id)),
+                });
+                if let Some(ref mut offer) = st.last_offer
+                    && offer.id == offer_id
+                    && offer.retained_inline
+                {
+                    offer.retained_inline = false;
+                    offer.expires_at_ms = None;
+                    st.push_state();
+                }
+            }
         }
         UiCommand::ReconnectWinElevatedInput => {
             if !cfg!(target_os = "windows") {
@@ -4217,31 +4296,41 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 };
                 if sensitive {
                     // Never interpolate raw OTP digits OR untrusted SMS-derived sender labels
-                    // into logs, toasts, or osascript command-line arguments.
+                    // into logs or toasts; pass only trusted source device names to the HUD.
+                    let friendly_source = st.peer_display_name(&source);
                     if materialized {
                         st.push_log(
                             "ok",
-                            &format!("已自动复制来自 {source_name} 的验证码（{char_len} 位）"),
+                            &format!("已自动复制来自 {friendly_source} 的验证码（{char_len} 位）"),
                         );
                         let title = "已复制短信验证码".to_owned();
-                        let body =
-                            format!("来自 {source_name}（{char_len} 位），可直接 {paste_hint} 粘贴");
+                        let body = format!(
+                            "来自 {friendly_source}（{char_len} 位），可直接 {paste_hint} 粘贴"
+                        );
                         st.push_toast("ok", &title, &body, None);
-                        notify_desktop_banner(title, body);
                     } else {
                         st.push_log(
                             "info",
                             &format!(
-                                "收到来自 {source_name} 的验证码（{char_len} 位，未自动写入剪贴板，可手动拉取）"
+                                "收到来自 {friendly_source} 的验证码（{char_len} 位，未自动写入剪贴板，可手动拉取）"
                             ),
                         );
                         st.push_toast(
                             "info",
                             "收到短信验证码",
-                            &format!("来自 {source_name}（{char_len} 位），可手动拉取到剪贴板"),
+                            &format!("来自 {friendly_source}（{char_len} 位），可手动拉取到剪贴板"),
                             None,
                         );
                     }
+                    if st.config.otp_hud_sound {
+                        unbezel_platform::play_otp_chime();
+                    }
+                    let _ = st.proxy.send_event(UiPushEvent::OtpHud(OtpHudEvent {
+                        offer_id: offer_id.0,
+                        source_name: friendly_source,
+                        code: SecretOtp(text),
+                        materialized,
+                    }));
                 } else {
                     let origin = match label.as_deref() {
                         Some(tag) if !tag.is_empty() => format!("{source_name} · {tag}"),
@@ -5051,31 +5140,6 @@ const fn focus_reason_label(reason: FocusReason) -> &'static str {
         FocusReason::EmergencyEscape => "紧急收回",
         FocusReason::PeerDisconnected => "对端断开自动收回",
         FocusReason::HeartbeatTimeout => "连接超时自动收回",
-    }
-}
-
-fn notify_desktop_banner(title: String, body: String) {
-    #[cfg(all(target_os = "macos", not(test)))]
-    {
-        tokio::task::spawn_blocking(move || {
-            let _ = std::process::Command::new("osascript")
-                .args([
-                    "-e",
-                    "on run argv",
-                    "-e",
-                    "display notification (item 1 of argv) with title (item 2 of argv)",
-                    "-e",
-                    "end run",
-                    "--",
-                    &body,
-                    &title,
-                ])
-                .output();
-        });
-    }
-    #[cfg(not(all(target_os = "macos", not(test))))]
-    {
-        let _ = (title, body);
     }
 }
 

@@ -78,6 +78,32 @@ pub fn request_os_permission(kind: PermissionKind) -> bool {
     }
 }
 
+/// Plays a subtle non-blocking OS chime when an SMS verification code arrives on desktop.
+pub fn play_otp_chime() {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let _ = std::thread::Builder::new()
+            .name("unbezel-otp-chime".to_owned())
+            .spawn(|| {
+                let sound = ["/System/Library/Sounds/Tink.aiff", "/System/Library/Sounds/Pop.aiff"]
+                    .into_iter()
+                    .find(|p| std::path::Path::new(p).exists());
+                if let Some(path) = sound {
+                    let _ = std::process::Command::new("/usr/bin/afplay")
+                        .args(["-v", "0.35", path])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            });
+    }
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        win::play_otp_chime();
+    }
+}
+
 /// Opens the relevant OS privacy / firewall settings panel.
 pub fn open_permission_settings(kind: PermissionKind) -> Result<(), PlatformError> {
     #[cfg(target_os = "macos")]

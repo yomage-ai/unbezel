@@ -1996,3 +1996,13 @@ fn capture_gdi_rgba(rect: GdiBlitRect) -> Result<Vec<u8>, PlatformError> {
         Ok(buf)
     }
 }
+
+/// Plays a subtle asynchronous Windows notification chime (`MB_ICONASTERISK`) for incoming SMS OTPs.
+pub fn play_otp_chime() {
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK;
+    // SAFETY: `MessageBeep` is a thread-safe asynchronous Win32 audio cue.
+    unsafe {
+        let _ = MessageBeep(MB_ICONASTERISK);
+    }
+}

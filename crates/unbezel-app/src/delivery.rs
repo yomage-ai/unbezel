@@ -51,6 +51,10 @@ impl Delivery {
         matches!(&self.preview, Some(Destination::Device(peer)) if peer.id == id)
     }
 
+    pub(super) fn highlights_table(&self, circle_id: &str) -> bool {
+        matches!(&self.preview, Some(Destination::Table(id)) if id == circle_id)
+    }
+
     fn hit(&self, pointer: Option<(f32, f32)>) -> Option<&FileRecipient> {
         let (x, y) = pointer?;
         if !self.viewport?.contains(x, y) {
@@ -77,6 +81,7 @@ impl UnbezelApp {
                 crate::DIALOG_CREATE_CIRCLE,
                 crate::DIALOG_UPDATE,
                 crate::desk::INBOUND_DIALOG,
+                crate::table_drawer::DIALOG_WITHDRAW_ITEM,
             ]
             .iter()
             .any(|k| ui.is_dialog_open(*k))
@@ -168,8 +173,11 @@ impl UnbezelApp {
         let paths: Vec<_> = files.iter().map(|p| p.display().to_string()).collect();
         match target {
             Destination::Table(circle_id) => {
-                let drop_pos = self.main_table_board.pointer_to_drop_norm(ui.pointer());
+                let drop_pos = self.main_table_board.resolved_drop_norm(ui.pointer());
                 let note = self.table_note();
+                if note.is_some() {
+                    self.table_note_input.clear();
+                }
                 if !paths.is_empty() {
                     self.send(UiCommand::PublishTableFiles {
                         circle_id,

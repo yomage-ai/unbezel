@@ -306,6 +306,12 @@ pub enum HubCommand {
     SetAutoMaterializeClipboard {
         max_bytes: u64,
     },
+    /// Writes a local sensitive text payload (e.g. re-copying an OTP from the floating HUD)
+    /// while updating echo-suppression state so it is never rebroadcast as an ordinary offer.
+    WriteLocalSensitiveClipboard {
+        text: String,
+        clear_pending_offer: Option<PayloadId>,
+    },
     /// Publishes short text (such as an SMS OTP) with 1-RTT inline delivery to capable personal peers,
     /// falling back to a standard clipboard offer for older peers.
     PublishInlineClipboard {
@@ -2921,6 +2927,28 @@ impl DeskHubRuntime {
             }
             HubCommand::SetAutoMaterializeClipboard { max_bytes } => {
                 self.config.auto_materialize_clipboard_max_bytes = max_bytes;
+            }
+            HubCommand::WriteLocalSensitiveClipboard {
+                text,
+                clear_pending_offer,
+            } => {
+                if let Err(e) = self.clipboard.write_local_text(&text, true) {
+                    let _ = self.notify_tx.send(HubNotification::Warning(format!(
+                        "write clipboard failed: {e}"
+                    )));
+                } else {
+                    if let Some(offer_id) = clear_pending_offer
+                        && self
+                            .pending_inline_clipboard
+                            .as_ref()
+                            .is_some_and(|p| p.offer_id == offer_id)
+                    {
+                        self.pending_inline_clipboard = None;
+                    }
+                    if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
+                        self.last_clipboard_seq = meta.sequence;
+                    }
+                }
             }
             HubCommand::PublishInlineClipboard {
                 text,

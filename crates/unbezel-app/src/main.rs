@@ -6,6 +6,7 @@ mod backend;
 mod config;
 mod delivery;
 mod desk;
+mod otp_hud;
 mod remote_viewer;
 mod stage;
 mod state;
@@ -31,6 +32,10 @@ use crate::backend::{
     LaunchOptions, TraySnapshot, UiCommand, UiEventSink, UiPushEvent, UiTarget, spawn_backend,
 };
 use crate::config::{DrawerMode, default_inbox_dir};
+use crate::otp_hud::{
+    OtpHudState, current_local_pointer_hint, otp_hud_window, otp_hud_window_options,
+    render_otp_hud,
+};
 use crate::remote_viewer::{
     LiveRefreshRate, RemoteViewerState, build_target_options, render_viewer_window, viewer_window,
     viewer_window_options,
@@ -184,6 +189,7 @@ struct UnbezelApp {
     table_circle_choice: String,
     table_note_input: String,
     show_table_note: bool,
+    show_table_note_composer: bool,
     table_text_input: String,
     delivery: delivery::Delivery,
     clip_target_choice: Option<UiTarget>,
@@ -224,7 +230,12 @@ struct UnbezelApp {
     close_drawer_requested: bool,
     open_full_table_requested: bool,
     main_table_board: CoffeeTableBoardState,
+    table_chrome_h: f32,
     table_thumbs: HashMap<String, Vec<Bitmap>>,
+
+    // Floating cursor-side SMS OTP HUD window state
+    otp_hud: OtpHudState,
+    open_otp_hud_requested: bool,
 }
 
 impl UnbezelApp {
@@ -271,6 +282,7 @@ impl UnbezelApp {
             table_circle_choice: String::new(),
             table_note_input: String::new(),
             show_table_note: false,
+            show_table_note_composer: false,
             table_text_input: String::new(),
             delivery: delivery::Delivery::default(),
             clip_target_choice: None,
@@ -303,7 +315,10 @@ impl UnbezelApp {
             close_drawer_requested: false,
             open_full_table_requested: false,
             main_table_board: CoffeeTableBoardState::default(),
+            table_chrome_h: 0.0,
             table_thumbs: HashMap::new(),
+            otp_hud: OtpHudState::default(),
+            open_otp_hud_requested: false,
         }
     }
 
@@ -398,6 +413,11 @@ impl UnbezelApp {
                 }
                 UiPushEvent::QuitForUpdate => {
                     self.quit_requested = true;
+                }
+                UiPushEvent::OtpHud(ev) => {
+                    let pointer_hint = current_local_pointer_hint();
+                    self.otp_hud.show(ev, pointer_hint);
+                    self.open_otp_hud_requested = true;
                 }
             }
         }
@@ -709,6 +729,7 @@ impl UnbezelApp {
     fn select_table(&mut self, id: &str) {
         if self.table_circle_choice != id {
             self.show_table_note = false;
+            self.show_table_note_composer = false;
             self.table_note_input.clear();
             self.table_text_input.clear();
             self.show_table_members = false;
@@ -815,48 +836,66 @@ impl UnbezelApp {
             .h_fill()
             .bg(workspace_bg)
             .children(|ui| {
-                self.render_ac_header(ui, hover_message.as_deref());
-                ui.separator();
-                self.render_global_banners(ui);
+                let ((), top_chrome) = ui.column().w_fill().children_with_response(|ui| {
+                    self.render_ac_header(ui, hover_message.as_deref());
+                    ui.separator();
+                    self.render_global_banners(ui);
+                });
 
                 ui.key(self.active_tab, |ui| {
-                    let mut reveal_stage = false;
-                    let ((), body) = ui
-                        .scroll()
-                        .w_fill()
-                        .h(Sizing::FILL)
-                        .children_with_response(|ui| {
-                            ui.column()
-                                .w_fill()
-                                .px(26)
-                                .pt(14)
-                                .pb(18)
-                                .gap(14)
-                                .children(|ui| match self.active_tab {
-                                    NavTab::Desk => reveal_stage = self.render_tab_desk(ui),
-                                    NavTab::Table => self.render_shared_table_card(ui),
-                                    NavTab::Share => {
-                                        self.render_page_subhead(ui, "传输记录");
-                                        self.render_tab_share(ui);
-                                    }
-                                    NavTab::Terminal => {
-                                        self.render_page_subhead(ui, "终端");
-                                        self.render_agent_shell_card(ui);
-                                    }
-                                    NavTab::Settings => {
-                                        self.render_page_subhead(ui, "设置");
-                                        self.render_tab_settings(ui);
-                                    }
-                                });
-                        });
-                    self.delivery.set_viewport(body.rect());
-                    if reveal_stage {
-                        ui.set_scroll_offset(&body, 0);
+                    if self.active_tab == NavTab::Table {
+                        let ((), body) = ui
+                            .column()
+                            .w_fill()
+                            .h(Sizing::FILL)
+                            .children_with_response(|ui| self.render_shared_table_card(ui));
+                        self.delivery.set_viewport(body.rect());
+                    } else {
+                        let mut reveal_stage = false;
+                        let ((), body) = ui
+                            .scroll()
+                            .w_fill()
+                            .h(Sizing::FILL)
+                            .children_with_response(|ui| {
+                                ui.column()
+                                    .w_fill()
+                                    .px(26)
+                                    .pt(14)
+                                    .pb(18)
+                                    .gap(14)
+                                    .children(|ui| match self.active_tab {
+                                        NavTab::Desk => reveal_stage = self.render_tab_desk(ui),
+                                        NavTab::Table => {}
+                                        NavTab::Share => {
+                                            self.render_page_subhead(ui, "传输记录");
+                                            self.render_tab_share(ui);
+                                        }
+                                        NavTab::Terminal => {
+                                            self.render_page_subhead(ui, "终端");
+                                            self.render_agent_shell_card(ui);
+                                        }
+                                        NavTab::Settings => {
+                                            self.render_page_subhead(ui, "设置");
+                                            self.render_tab_settings(ui);
+                                        }
+                                    });
+                            });
+                        self.delivery.set_viewport(body.rect());
+                        if reveal_stage {
+                            ui.set_scroll_offset(&body, 0);
+                        }
                     }
                 });
 
-                ui.separator();
-                self.render_status_footer(ui);
+                let ((), bottom_chrome) = ui.column().w_fill().children_with_response(|ui| {
+                    ui.separator();
+                    self.render_status_footer(ui);
+                });
+                let measured_chrome = top_chrome.rect().h + bottom_chrome.rect().h;
+                if measured_chrome > 0.0 && (measured_chrome - self.table_chrome_h).abs() > 0.5 {
+                    self.table_chrome_h = measured_chrome;
+                    ui.request_repaint();
+                }
             });
 
         self.render_dialogs(ui);
@@ -1809,6 +1848,9 @@ impl UnbezelApp {
     }
 
     fn table_note(&self) -> Option<String> {
+        if !self.show_table_note || !self.show_table_note_composer {
+            return None;
+        }
         let note = self.table_note_input.trim();
         (!note.is_empty()).then(|| note.to_owned())
     }
@@ -1820,162 +1862,283 @@ impl UnbezelApp {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_table_toolbar(&mut self, ui: &mut Ui<'_>) {
-        let opts: Vec<_> = self
+    fn render_table_floating_subhead(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let dark = theme.is_dark();
+        let circles: Vec<(String, String)> = self
             .snap
             .circles
             .iter()
             .map(|c| (c.circle_id.clone(), c.name.clone()))
             .collect();
-        let can_invite = self
+        let active_circle = self
             .snap
             .circles
             .iter()
-            .any(|c| c.circle_id == self.table_circle_choice && c.can_invite());
-        ui.row().w_fill().items_center().gap(8).children(|ui| {
-            if opts.len() == 1 {
-                ui.text(&opts[0].1)
-                    .w(164)
-                    .font_semibold()
-                    .truncate()
-                    .tooltip(&opts[0].1);
-            } else {
-                let mut selected = self.table_circle_choice.clone();
-                if ui.select(&mut selected, &opts).w(164).changed() {
-                    self.select_table(&selected);
-                }
-            }
-            if ui
-                .button(if self.show_table_members {
-                    "收起成员"
-                } else {
-                    "成员"
-                })
-                .icon(IconName::Users)
-                .ghost()
-                .small()
-                .clicked()
-            {
-                self.show_table_members = !self.show_table_members;
-            }
-            if can_invite
-                && ui
-                    .button("邀请")
-                    .icon(IconName::UserPlus)
-                    .ghost()
-                    .small()
-                    .clicked()
-            {
-                self.open_invite_circle_modal(self.table_circle_choice.clone());
-            }
-            ui.spacer();
-            if ui
-                .button("新建茶几")
-                .icon(IconName::Plus)
-                .ghost()
-                .small()
-                .clicked()
-            {
-                self.open_create_circle_wizard();
-            }
-            if ui
-                .button("打开小窗")
-                .icon(IconName::WindowRestore)
-                .outline()
-                .small()
-                .clicked()
-            {
-                self.open_pinned_table_drawer();
-            }
-            let files = ui
-                .button("放文件")
-                .icon(IconName::Upload)
-                .primary()
-                .small()
-                .clicked();
-            let mut folder = false;
-            let more = ui
-                .button("更多操作")
-                .icon(IconName::More)
-                .icon_only()
-                .ghost()
-                .tooltip("更多操作")
-                .response();
-            let more_open = ui
-                .dropdown_menu(&more)
-                .children(|ui| {
-                    folder = ui.menu_item("放文件夹").clicked();
-                    if ui
-                        .menu_item(if self.show_table_note {
-                            "移除备注"
-                        } else {
-                            "添加备注"
-                        })
-                        .clicked()
-                    {
-                        self.show_table_note = !self.show_table_note;
-                        self.table_note_input.clear();
-                    }
-                    if self
-                        .snap
-                        .shared_table_items
-                        .iter()
-                        .any(|it| it.circle_id == self.table_circle_choice)
-                        && ui.menu_item("整理布局（所有成员可见）").clicked()
-                    {
-                        self.clear_table_positions(self.table_circle_choice.clone());
-                    }
-                })
-                .is_some();
-            if more_open {
-                self.delivery.set_popup_open();
-            }
-            if files || folder {
-                self.send(UiCommand::PickTableFiles {
-                    circle_id: self.table_circle_choice.clone(),
-                    note: self.table_note(),
-                    pick_folder: folder,
-                });
-            }
+            .find(|c| c.circle_id == self.table_circle_choice);
+        let active_name = active_circle.map_or_else(|| "共享茶几".to_owned(), |c| c.name.clone());
+        let can_invite = active_circle.is_some_and(state::CircleInfo::can_invite);
+        let expires_at = active_circle.and_then(|c| c.expires_at_ms);
+        let mut initials = vec!["我".to_owned()];
+        let other_parties: Vec<&state::TableParty> = active_circle.map_or_default(|c| {
+            c.parties
+                .iter()
+                .filter(|p| Some(p.id.as_str()) != c.party.as_deref())
+                .collect()
         });
+        let party_count = other_parties.len();
+        for party in other_parties.iter().take(3) {
+            initials.push(avatar_initial(&party.label));
+        }
+        let total_members = party_count + 1;
+        let pill_theme = Theme {
+            radius: 18.0,
+            surface: if dark {
+                theme.surface
+            } else {
+                Color::hex(0xFFFFFF).alpha(0.92)
+            },
+            border_strong: if dark {
+                theme.border_strong
+            } else {
+                Color::hex(0xDED8CB)
+            },
+            ..theme
+        };
+
+        let mut pick_folder = false;
+        let mut open_drawer = false;
+        let mut open_create = false;
+        let mut open_invite = false;
+        let mut toggle_members = false;
+        let mut selected_table: Option<String> = None;
+
+        ui.row()
+            .w_fill()
+            .h(60)
+            .px(26)
+            .gap(12)
+            .items_center()
+            .children(|ui| {
+                // Left: Bold C-style table name switcher ("我家 ⌄") + overlapping avatar member pill
+                let title_theme = Theme {
+                    font_size: 22.0,
+                    control_height: 40.0,
+                    radius: 12.0,
+                    muted: if dark {
+                        theme.muted
+                    } else {
+                        Color::hex(0xFFFFFF).alpha(0.62)
+                    },
+                    ..theme
+                };
+                let title_trigger = ui.with_theme(title_theme, |ui| {
+                    ui.row().max_w(260).items_center().children(|ui| {
+                        ui.button(&active_name)
+                            .ghost()
+                            .icon_end(IconName::ChevronDown)
+                            .tooltip(&active_name)
+                            .response()
+                    })
+                });
+                let title_open = ui
+                    .dropdown_menu(&title_trigger)
+                    .children(|ui| {
+                        for (cid, cname) in &circles {
+                            let active = *cid == self.table_circle_choice;
+                            if ui.menu_item(cname).checked(active).clicked() && !active {
+                                selected_table = Some(cid.clone());
+                            }
+                        }
+                        ui.menu_separator();
+                        if ui.menu_item("新建茶几").icon(IconName::Plus).clicked() {
+                            open_create = true;
+                        }
+                    })
+                    .is_some();
+                if title_open {
+                    self.delivery.set_popup_open();
+                }
+
+                // Overlapping colorful member avatar stack + member visibility button
+                let avatar_w = 26.0 + (initials.len().saturating_sub(1) as f32) * 19.0;
+                ui.row().gap(6).items_center().children(|ui| {
+                    let ring = if dark {
+                        theme.background
+                    } else {
+                        Color::hex(0xF6F3EC)
+                    };
+                    let av_list = initials.clone();
+                    ui.canvas(avatar_w, 28.0).paint(move |p| {
+                        paint_member_avatars(p, &av_list, ring);
+                    });
+                    let members_lbl = if self.show_table_members {
+                        "收起成员".to_owned()
+                    } else {
+                        format!("仅 {total_members} 位成员可见")
+                    };
+                    let member_theme = Theme {
+                        radius: 16.0,
+                        foreground: if dark {
+                            theme.muted_foreground
+                        } else {
+                            Color::hex(0x585147)
+                        },
+                        muted: if dark {
+                            theme.muted
+                        } else {
+                            Color::hex(0xFFFFFF).alpha(0.68)
+                        },
+                        ..theme
+                    };
+                    ui.with_theme(member_theme, |ui| {
+                        if ui
+                            .button(&members_lbl)
+                            .ghost()
+                            .small()
+                            .tooltip("查看或管理茶几成员")
+                            .clicked()
+                        {
+                            toggle_members = true;
+                        }
+                    });
+                });
+
+                if let Some(expires) = expires_at
+                    && ui.window_size().0 >= 1040.
+                {
+                    ui.text(format!("{} 自动关闭", format_time_hms(expires)))
+                        .text_sm()
+                        .muted();
+                }
+
+                ui.spacer();
+
+                // Right: crisp frosted white pill "邀请成员" + compact "..." menu
+                ui.with_theme(pill_theme, |ui| {
+                    if can_invite
+                        && ui
+                            .button("邀请成员")
+                            .icon(IconName::UserPlus)
+                            .outline()
+                            .small()
+                            .clicked()
+                    {
+                        open_invite = true;
+                    }
+                    let more = ui
+                        .button("更多操作")
+                        .icon(IconName::More)
+                        .icon_only()
+                        .outline()
+                        .small()
+                        .tooltip("更多操作")
+                        .response();
+                    let more_open = ui
+                        .dropdown_menu(&more)
+                        .children(|ui| {
+                            if ui
+                                .menu_item("打开茶几小窗")
+                                .icon(IconName::WindowRestore)
+                                .clicked()
+                            {
+                                open_drawer = true;
+                            }
+                            if ui
+                                .menu_item("放文件夹")
+                                .icon(IconName::FolderOpen)
+                                .clicked()
+                            {
+                                pick_folder = true;
+                            }
+                            if ui
+                                .menu_item(if self.show_table_note {
+                                    "移除备注"
+                                } else {
+                                    "添加备注"
+                                })
+                                .icon(IconName::Edit)
+                                .clicked()
+                            {
+                                self.show_table_note = !self.show_table_note;
+                                self.table_note_input.clear();
+                                if self.show_table_note {
+                                    self.show_table_note_composer = true;
+                                }
+                            }
+                            ui.menu_separator();
+                            if ui.menu_item("新建茶几").icon(IconName::Plus).clicked() {
+                                open_create = true;
+                            }
+                        })
+                        .is_some();
+                    if more_open {
+                        self.delivery.set_popup_open();
+                    }
+                });
+            });
+
+        if let Some(cid) = selected_table {
+            self.select_table(&cid);
+        }
+        if toggle_members {
+            self.show_table_members = !self.show_table_members;
+        }
+        if open_invite {
+            self.open_invite_circle_modal(self.table_circle_choice.clone());
+        }
+        if open_create {
+            self.open_create_circle_wizard();
+        }
+        if open_drawer {
+            self.open_pinned_table_drawer();
+        }
+        if pick_folder {
+            self.send(UiCommand::PickTableFiles {
+                circle_id: self.table_circle_choice.clone(),
+                note: self.table_note(),
+                pick_folder: true,
+            });
+        }
     }
 
-    fn render_table_members(&self, ui: &mut Ui<'_>) -> f32 {
-        let Some(circle) = self
+    fn render_table_members_popover(&self, ui: &mut Ui<'_>, table_height: f32) -> Option<cpui::Rect> {
+        if !self.show_table_members {
+            return None;
+        }
+        let circle = self
             .snap
             .circles
             .iter()
-            .find(|c| c.circle_id == self.table_circle_choice)
-        else {
-            return 0.;
+            .find(|c| c.circle_id == self.table_circle_choice)?;
+        let theme = ui.theme();
+        let border = if theme.is_dark() {
+            theme.border_strong
+        } else {
+            Color::hex(0xDFD9CC)
         };
-        let mut audience = vec!["我的设备".to_owned()];
-        audience.extend(circle.parties.iter().map(|member| member.label.clone()));
-        let summary = format!("可见范围 · {}", audience.join("、"));
-        ui.row().w_fill().items_center().gap(10).children(|ui| {
-            ui.text(&summary)
-                .w_fill()
-                .muted()
-                .text_sm()
-                .truncate()
-                .tooltip(&summary);
-            if let Some(expires) = circle.expires_at_ms {
-                ui.text(format!("{} 自动关闭", format_time_hms(expires)))
-                    .text_sm()
-                    .muted();
-            }
-        });
-        if !self.show_table_members {
-            return 0.;
-        }
-        let background = ui.theme().background;
-        let ((), panel) = ui
+        let panel_w = (ui.window_size().0 - 52.0).min(380.0);
+        let max_panel_h = (table_height - 144.0).clamp(150.0, 360.0);
+        let others: Vec<&state::TableParty> = circle
+            .parties
+            .iter()
+            .filter(|m| Some(m.id.as_str()) != circle.party.as_deref())
+            .collect();
+        let list_cap = (max_panel_h - 86.0).max(72.0);
+        let needs_scroll = (others.len() as f32) * 38.0 > list_cap;
+
+        let ((), resp) = ui
             .column()
-            .w_fill()
-            .gap(6)
-            .p(12)
-            .rounded(10)
-            .bg(background)
+            .absolute()
+            .top(58)
+            .left(26)
+            .w(panel_w)
+            .gap(8)
+            .p(14)
+            .rounded(14)
+            .bg(theme.surface)
+            .border(1, border)
+            .shadow(20, 8, Color::hex(0x281F10).alpha(0.14))
             .children_with_response(|ui| {
                 ui.key(&circle.circle_id, |ui| {
                     ui.row().w_fill().items_center().children(|ui| {
@@ -1997,12 +2160,27 @@ impl UnbezelApp {
                             });
                         }
                     });
-                    for member in &circle.parties {
-                        self.render_table_party(ui, circle, member);
+                    if needs_scroll {
+                        ui.scroll().w_fill().h(list_cap).children(|ui| {
+                            ui.column().w_fill().gap(8).children(|ui| {
+                                for member in &others {
+                                    self.render_table_party(ui, circle, member);
+                                }
+                            });
+                        });
+                    } else {
+                        for member in &others {
+                            self.render_table_party(ui, circle, member);
+                        }
+                    }
+                    if let Some(expires) = circle.expires_at_ms {
+                        ui.text(format!("{} 自动关闭", format_time_hms(expires)))
+                            .text_sm()
+                            .muted();
                     }
                 });
             });
-        panel.rect().h + 14.
+        Some(resp.rect())
     }
 
     fn render_table_party(
@@ -2036,51 +2214,275 @@ impl UnbezelApp {
         });
     }
 
-    fn render_table_composer(&mut self, ui: &mut Ui<'_>) {
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            let submitted = ui
-                .text_input(&mut self.table_text_input)
-                .placeholder("写便签或粘贴链接，按 Enter 放到茶几")
-                .w(Sizing::FILL)
-                .response()
-                .submitted();
-            if self.show_table_note {
-                ui.text_input(&mut self.table_note_input)
-                    .placeholder("附加备注")
-                    .tooltip("备注会随文件、文件夹或便签一起分享")
-                    .w(158);
-            }
-            let empty = self.table_text_input.trim().is_empty();
-            let clicked = ui
-                .button("放便签")
-                .icon(IconName::Send)
-                .outline()
-                .disabled(empty)
-                .clicked();
-            if (submitted || clicked) && !empty {
-                self.send(UiCommand::PublishTableText {
-                    circle_id: self.table_circle_choice.clone(),
-                    text: self.table_text_input.trim().to_owned(),
-                    note: self.table_note(),
-                    drop_pos: None,
+    fn render_table_floating_composer(&mut self, ui: &mut Ui<'_>) -> Option<cpui::Rect> {
+        if !self.show_table_note_composer {
+            return None;
+        }
+        let theme = ui.theme();
+        let border = if theme.is_dark() {
+            theme.border_strong
+        } else {
+            Color::hex(0xDFD9CC)
+        };
+        let card_w = (ui.window_size().0 - 52.0).min(540.0);
+        let mut card_rect = None;
+        ui.row()
+            .absolute()
+            .inset_x(20)
+            .bottom(76)
+            .justify_center()
+            .children(|ui| {
+                let ((), resp) = ui
+                    .row()
+                    .w(card_w)
+                    .p(10)
+                    .gap(8)
+                    .rounded(16)
+                    .bg(theme.surface)
+                    .border(1, border)
+                    .shadow(22, 8, Color::hex(0x281F10).alpha(0.14))
+                    .items_center()
+                    .children_with_response(|ui| {
+                        let submitted = ui
+                            .text_input(&mut self.table_text_input)
+                            .placeholder("写便签或粘贴链接，按 Enter 放到茶几")
+                            .w(Sizing::FILL)
+                            .small()
+                            .response()
+                            .submitted();
+                        if self.show_table_note {
+                            ui.text_input(&mut self.table_note_input)
+                                .placeholder("附加备注")
+                                .tooltip("备注会随文件、文件夹或便签一起分享")
+                                .small()
+                                .w(136);
+                        }
+                        let empty = self.table_text_input.trim().is_empty();
+                        let clicked = ui
+                            .button("放便签")
+                            .icon(IconName::Send)
+                            .primary()
+                            .small()
+                            .disabled(empty)
+                            .clicked();
+                        if (submitted || clicked) && !empty {
+                            let note = self.table_note();
+                            self.send(UiCommand::PublishTableText {
+                                circle_id: self.table_circle_choice.clone(),
+                                text: self.table_text_input.trim().to_owned(),
+                                note,
+                                drop_pos: None,
+                            });
+                            self.table_text_input.clear();
+                            self.table_note_input.clear();
+                            self.show_table_note_composer = false;
+                        }
+                        if ui
+                            .button("关闭便签栏")
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("收起便签输入")
+                            .clicked()
+                        {
+                            self.show_table_note_composer = false;
+                        }
+                    });
+                card_rect = Some(resp.rect());
+            });
+        card_rect
+    }
+
+    fn render_table_dock_pill(
+        ui: &mut Ui<'_>,
+        count: usize,
+        composer_open: bool,
+        do_sort: &mut bool,
+        do_toggle_note: &mut bool,
+        do_pick_files: &mut bool,
+    ) -> cpui::Rect {
+        let theme = ui.theme();
+        let dark = theme.is_dark();
+        let dock_bg = if dark {
+            theme.surface.alpha(0.95)
+        } else {
+            Color::hex(0xFFFFFF).alpha(0.93)
+        };
+        let dock_border = if dark {
+            theme.border_strong
+        } else {
+            Color::hex(0xE6E2D8)
+        };
+        let dock_shadow = if dark {
+            Color::hex(0x000000).alpha(0.40)
+        } else {
+            Color::hex(0x281F10).alpha(0.14)
+        };
+        let dock_theme = Theme {
+            radius: 20.0,
+            control_height: 36.0,
+            ..theme
+        };
+
+        let ((), resp) = ui
+            .row()
+            .px(7)
+            .py(5)
+            .gap(4)
+            .rounded(26)
+            .bg(dock_bg)
+            .border(1, dock_border)
+            .shadow(24, 8, dock_shadow)
+            .items_center()
+            .children_with_response(|ui| {
+                ui.with_theme(dock_theme, |ui| {
+                    if ui
+                        .button("整理")
+                        .icon(IconName::Modules)
+                        .ghost()
+                        .disabled(count == 0)
+                        .tooltip("整理当前茶几（所有成员可见）")
+                        .clicked()
+                    {
+                        *do_sort = true;
+                    }
+                    ui.vertical_separator();
+                    let note_btn = ui
+                        .button("写便签")
+                        .icon(IconName::Edit)
+                        .tooltip("在茶几上放一张便签或链接");
+                    let note_clicked = if composer_open {
+                        note_btn.outline().clicked()
+                    } else {
+                        note_btn.ghost().clicked()
+                    };
+                    if note_clicked {
+                        *do_toggle_note = true;
+                    }
+                    if ui
+                        .button("放文件")
+                        .icon(IconName::Plus)
+                        .primary()
+                        .tooltip("选择文件放到当前茶几")
+                        .clicked()
+                    {
+                        *do_pick_files = true;
+                    }
                 });
-                self.table_text_input.clear();
-            }
-        });
+            });
+        resp.rect()
+    }
+
+    fn render_table_floating_dock(&mut self, ui: &mut Ui<'_>, count: usize) -> cpui::Rect {
+        let theme = ui.theme();
+        let foot_ink = if theme.is_dark() {
+            theme.muted_foreground
+        } else {
+            Color::hex(0x665F54)
+        };
+        let focus_name = self.snap.active_focus.clone();
+        let show_side_notes = ui.window_size().0 >= 960.0;
+        let composer_open = self.show_table_note_composer;
+        let mut do_sort = false;
+        let mut do_toggle_note = false;
+        let mut do_pick_files = false;
+        let mut dock_rect = cpui::Rect::new(0.0, 0.0, 0.0, 0.0);
+
+        ui.row()
+            .absolute()
+            .inset_x(26)
+            .bottom(14)
+            .h(52)
+            .gap(12)
+            .items_center()
+            .children(|ui| {
+                if show_side_notes {
+                    ui.row()
+                        .w(Sizing::FILL)
+                        .gap(6)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Layers).size(15).text_color(foot_ink);
+                            ui.text(if count > 0 {
+                                format!("{count} 件物品 · 拖动自由摆放")
+                            } else {
+                                "拖入文件或写便签".to_owned()
+                            })
+                            .text_sm()
+                            .text_color(foot_ink)
+                            .truncate();
+                        });
+                } else {
+                    ui.spacer();
+                }
+
+                dock_rect = Self::render_table_dock_pill(
+                    ui,
+                    count,
+                    composer_open,
+                    &mut do_sort,
+                    &mut do_toggle_note,
+                    &mut do_pick_files,
+                );
+
+                if show_side_notes {
+                    ui.row()
+                        .w(Sizing::FILL)
+                        .gap(6)
+                        .items_center()
+                        .justify_end()
+                        .children(|ui| {
+                            ui.icon(IconName::Keyboard).size(15).text_color(foot_ink);
+                            ui.text(format!("键鼠在 {focus_name}"))
+                                .text_sm()
+                                .text_color(foot_ink)
+                                .truncate();
+                        });
+                } else {
+                    ui.spacer();
+                }
+            });
+
+        if do_sort {
+            self.clear_table_positions(self.table_circle_choice.clone());
+        }
+        if do_toggle_note {
+            self.show_table_note_composer = !self.show_table_note_composer;
+        }
+        if do_pick_files {
+            self.send(UiCommand::PickTableFiles {
+                circle_id: self.table_circle_choice.clone(),
+                note: self.table_note(),
+                pick_folder: false,
+            });
+        }
+        dock_rect
     }
 
     fn render_shared_table_card(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        ui.column().w_fill().gap(14).children(|ui| {
-            if self.snap.circles.is_empty() {
+        let chrome_h = if self.table_chrome_h > 0.0 {
+            self.table_chrome_h
+        } else {
+            100.0
+        };
+        let height = (ui.window_size().1 - chrome_h).max(200.0);
+
+        if self.snap.circles.is_empty() {
+            ui.stack().w_fill().h(height).children(|ui| {
+                ui.canvas(Sizing::FILL, height).paint(|p| {
+                    table_drawer::paint_full_tabletop_backdrop(p, false);
+                });
                 ui.column()
                     .w_fill()
-                    .py(64)
+                    .h(height)
                     .gap(12)
                     .items_center()
+                    .justify_center()
                     .children(|ui| {
-                        ui.icon(IconName::Users).size(38).text_color(theme.accent);
-                        ui.text("和家人或同事共享文件").text_size(16).font_bold();
+                        ui.icon(IconName::Layers).size(40).text_color(brand_ink(&theme));
+                        ui.text("和家人或同事共享文件").text_size(17).font_bold();
                         ui.text("放在这里，成员就能自己来拿。你也可以等别人邀请你加入。")
                             .muted();
                         ui.row().gap(8).pt(6).children(|ui| {
@@ -2094,30 +2496,30 @@ impl UnbezelApp {
                             }
                         });
                     });
-                return;
-            }
+            });
+            return;
+        }
 
-            self.render_table_toolbar(ui);
-            let member_height = self.render_table_members(ui);
-            let active_cid = &self.table_circle_choice;
-            self.drawer.mark_read(active_cid);
-            let count = self
-                .snap
-                .shared_table_items
-                .iter()
-                .filter(|it| &it.circle_id == active_cid)
-                .count();
-            let mut board_cmds = Vec::new();
-            let mut board_feedback = None;
-            let count_row_h = if count > 0 { 24.0 } else { 0.0 };
-            let height =
-                (ui.window_size().1 - 284.0 - member_height - count_row_h).clamp(164.0, 760.0);
+        let active_cid = self.table_circle_choice.clone();
+        self.drawer.mark_read(&active_cid);
+        let count = self
+            .snap
+            .shared_table_items
+            .iter()
+            .filter(|it| it.circle_id == active_cid)
+            .count();
+
+        let mut board_cmds = Vec::new();
+        let mut board_feedback = None;
+
+        ui.stack().w_fill().h(height).children(|ui| {
+            // Full-bleed sunlit tabletop canvas underneath floating header & capsule dock
             let _ = render_coffee_table_canvas(
                 ui,
                 &self.snap,
-                active_cid,
+                &active_cid,
                 height,
-                ui.files_hovering() || ui.text_hovering(),
+                self.delivery.highlights_table(&active_cid),
                 None,
                 &self.table_thumbs,
                 &mut self.main_table_board,
@@ -2125,26 +2527,36 @@ impl UnbezelApp {
                 &mut board_cmds,
                 &mut board_feedback,
             );
-            for cmd in board_cmds {
-                self.send(cmd);
-            }
-            if let Some(msg) = board_feedback {
-                ui.toast(&msg).primary();
-            }
-            if count > 0 {
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.text(format!("{count} 项")).text_sm().font_semibold();
-                    ui.text(if unbezel_platform::SUPPORTS_FILE_DRAG {
-                        "拖入分享，拖出保存，在茶几内拖动可调整位置"
-                    } else {
-                        "拖入文件即可分享，拖动卡片可调整位置"
-                    })
-                    .text_sm()
-                    .muted();
+
+            self.main_table_board.begin_overlays();
+
+            // Floating transparent subhead at top of tabletop
+            let ((), subhead_resp) = ui
+                .column()
+                .absolute()
+                .top(0)
+                .inset_x(0)
+                .children_with_response(|ui| {
+                    self.render_table_floating_subhead(ui);
                 });
+            self.main_table_board.block_overlay(subhead_resp.rect());
+
+            if let Some(pop_rect) = self.render_table_members_popover(ui, height) {
+                self.main_table_board.block_overlay(pop_rect);
             }
-            self.render_table_composer(ui);
+            if let Some(comp_rect) = self.render_table_floating_composer(ui) {
+                self.main_table_board.block_overlay(comp_rect);
+            }
+            let dock_rect = self.render_table_floating_dock(ui, count);
+            self.main_table_board.block_overlay(dock_rect);
         });
+
+        for cmd in board_cmds {
+            self.send(cmd);
+        }
+        if let Some(msg) = board_feedback {
+            ui.toast(&msg).primary();
+        }
     }
 
     fn render_drawer_preference(&mut self, ui: &mut Ui<'_>) {
@@ -2726,6 +3138,38 @@ impl UnbezelApp {
                 ) {
                     self.snap.auto_sync_clipboard = auto_clip;
                     self.send(UiCommand::SetAutoSyncClipboard { enabled: auto_clip });
+                }
+
+                ui.separator();
+
+                let mut hide_otp = self.snap.otp_hud_hide_digits;
+                if render_pref_switch(
+                    ui,
+                    "验证码浮窗隐藏明文",
+                    "收到短信验证码弹出鼠标旁浮窗时默认显示为 ••• •••，鼠标悬停再显示数字，适合投屏或录屏场景。",
+                    &mut hide_otp,
+                ) {
+                    self.snap.otp_hud_hide_digits = hide_otp;
+                    self.send(UiCommand::SetOtpHudPrefs {
+                        hide_digits: Some(hide_otp),
+                        sound: None,
+                    });
+                }
+
+                ui.separator();
+
+                let mut otp_sound = self.snap.otp_hud_sound;
+                if render_pref_switch(
+                    ui,
+                    "验证码到达时播放轻微提示音",
+                    "收到短信验证码并弹出浮窗时播放一声轻微系统提示音。",
+                    &mut otp_sound,
+                ) {
+                    self.snap.otp_hud_sound = otp_sound;
+                    self.send(UiCommand::SetOtpHudPrefs {
+                        hide_digits: None,
+                        sound: Some(otp_sound),
+                    });
                 }
 
                 ui.separator();
@@ -3821,6 +4265,19 @@ impl UnbezelApp {
 
 impl App for UnbezelApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if ui.window() == otp_hud_window() {
+            let mut cmds = Vec::new();
+            let mut close_hud = false;
+            render_otp_hud(ui, &self.snap, &mut self.otp_hud, &mut cmds, &mut close_hud);
+            for cmd in cmds {
+                self.send(cmd);
+            }
+            if close_hud {
+                self.otp_hud.clear();
+                ui.close_window();
+            }
+            return;
+        }
         if ui.window() == viewer_window() {
             let mut cmds = Vec::new();
             render_viewer_window(ui, &self.snap, &mut self.viewer, &mut cmds);
@@ -3865,6 +4322,10 @@ impl App for UnbezelApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
+        if window == otp_hud_window() {
+            self.otp_hud.clear();
+            return true;
+        }
         if window == viewer_window() {
             self.viewer.refresh_rate = LiveRefreshRate::Manual;
             self.viewer.fullscreen = false;
@@ -3949,6 +4410,16 @@ impl App for UnbezelApp {
                     ),
                 );
                 self.drawer_open_edge = Some(edge);
+            }
+        }
+
+        if std::mem::take(&mut self.open_otp_hud_requested) {
+            let win = otp_hud_window();
+            if app.windows().contains(&win) {
+                app.close_window(win);
+            }
+            if let Some(active) = self.otp_hud.active.as_ref() {
+                app.open_window(win, otp_hud_window_options(&self.snap, active.pointer_hint));
             }
         }
 
@@ -4056,6 +4527,43 @@ fn confirm_removal(ui: &mut Ui<'_>, action: &str, id: &str, name: &str, descript
         .confirm(action)
         .danger()
         .confirmed()
+}
+
+fn avatar_initial(label: &str) -> String {
+    let base = label
+        .split(['（', '(', '·', ' '])
+        .next()
+        .unwrap_or(label)
+        .trim();
+    let chars: Vec<char> = base.chars().collect();
+    if chars.is_empty() {
+        return "友".to_owned();
+    }
+    let ch = if (2..=3).contains(&chars.len()) && !chars[0].is_ascii() {
+        *chars.last().unwrap()
+    } else {
+        chars[0].to_ascii_uppercase()
+    };
+    ch.to_string()
+}
+
+fn paint_member_avatars(p: &mut cpui::Painter<'_>, initials: &[String], ring: Color) {
+    let palette = [
+        (Color::hex(0xC9D4FF), Color::hex(0x2042C5)),
+        (Color::hex(0xFFCAAA), Color::hex(0x89452C)),
+        (Color::hex(0xB8DFCC), Color::hex(0x0D5E49)),
+        (Color::hex(0xE4D2FA), Color::hex(0x5C2F9E)),
+    ];
+    let font = cpui::Font::ui(11.5).bold();
+    for (idx, ch) in initials.iter().enumerate() {
+        let (bg, fg) = palette[idx % palette.len()];
+        let x = idx as f32 * 19.0;
+        let y = 1.0;
+        p.rounded(cpui::Rect::new(x, y, 26.0, 26.0), 13.0, ring);
+        p.rounded(cpui::Rect::new(x + 2.0, y + 2.0, 22.0, 22.0), 11.0, bg);
+        let tw = p.measure(font, ch);
+        p.text(font, (x + (26.0 - tw) * 0.5, y + 6.0), ch, fg);
+    }
 }
 
 fn truncate_to_width(p: &cpui::Painter<'_>, font: cpui::Font, text: &str, max_w: f32) -> String {
@@ -4812,7 +5320,7 @@ mod tests {
                     ctx.frame(&mut surface, &mut app);
                 }
                 let nodes = ctx.accessibility().nodes;
-                for label in ["收起成员", "邀请", "解散", "移出", "放文件", "放便签"]
+                for label in ["收起成员", "邀请成员", "解散", "移出", "整理", "写便签", "放文件"]
                 {
                     let bounds = nodes
                         .iter()
@@ -4827,6 +5335,24 @@ mod tests {
                         "button `{label}` out of bounds at {w}x{h}: {bounds:?}"
                     );
                 }
+                // Opening the floating note composer exposes the explicit "放便签" submit button inside bounds.
+                app.show_table_note_composer = true;
+                for _ in 0..2 {
+                    ctx.frame(&mut surface, &mut app);
+                }
+                let post_bounds = ctx
+                    .accessibility()
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == Role::Button && n.label() == Some("放便签"))
+                    .and_then(|(_, n)| n.bounds())
+                    .unwrap_or_else(|| panic!("missing floating composer button `放便签` at {w}x{h}"));
+                assert!(
+                    post_bounds.x0 >= 0.0
+                        && post_bounds.x1 <= f64::from(w)
+                        && post_bounds.y0 >= 0.0
+                        && post_bounds.y1 <= f64::from(h)
+                );
             }
         }
     }
@@ -4861,12 +5387,12 @@ mod tests {
                 }
                 let nodes = ctx.accessibility().nodes;
                 for (label, visible) in [
-                    ("邀请", creator),
+                    ("邀请成员", creator),
                     ("移出", creator),
                     ("解散", creator),
                     ("退出", !creator),
+                    ("写便签", true),
                     ("放文件", true),
-                    ("放便签", true),
                 ] {
                     let bounds = nodes
                         .iter()
@@ -4904,5 +5430,143 @@ mod tests {
             .unwrap()
             .expect("lock must be re-acquirable after first exits");
         drop(third);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn table_composer_closes_with_remark_and_dock_stays_visible_with_banners_and_many_members() {
+        use cpui::accesskit::Role;
+        let (sink, rx) = UiEventSink::new();
+        let (tx, _commands) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink);
+        app.active_tab = NavTab::Table;
+        app.table_circle_choice = "tea:me".into();
+        app.show_table_members = true;
+        app.show_table_note = true;
+        app.show_table_note_composer = true;
+        app.table_note_input = "随行备注".into();
+        app.snap.circles.push(state::CircleInfo {
+            circle_id: "tea:me".into(),
+            name: "大家庭".into(),
+            party: Some("me".into()),
+            parties: (0..14)
+                .map(|i| state::TableParty {
+                    id: format!("p{i}"),
+                    label: format!("成员 {i}"),
+                })
+                .collect(),
+            ..Default::default()
+        });
+        app.snap.pending_circle_invites.push(state::PendingCircleInviteInfo {
+            pending_invite_id: "inv-1".into(),
+            invite_id: 1,
+            circle_id: "tea:other".into(),
+            circle_name: "临时茶几".into(),
+            inviter_device_id: "iPhone".into(),
+            inviter_owner: "朋友".into(),
+            inviter_fingerprint: "ABCD-EFGH".into(),
+            ..Default::default()
+        });
+
+        let mut theme = unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(920.0, 620.0, 1.0).unwrap();
+        for _ in 0..4 {
+            ctx.frame(&mut surface, &mut app);
+        }
+
+        // Dock buttons must fit strictly above the 40px status bar even with an invitation banner.
+        let nodes = ctx.accessibility().nodes;
+        let dock_y0 = ["整理", "写便签", "放文件"]
+            .into_iter()
+            .map(|label| {
+                let b = nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .unwrap_or_else(|| panic!("missing Dock button `{label}`"));
+                assert!(
+                    b.y0 >= 0.0 && b.y1 <= 580.0,
+                    "Dock button `{label}` clipped by banner/footer at 920x620: {b:?}"
+                );
+                b.y0
+            })
+            .fold(f64::INFINITY, f64::min);
+
+        // Members popover must stay bounded above the Dock with its 14 members scrollable.
+        let remove_buttons: Vec<_> = nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some("移出"))
+            .filter_map(|(_, n)| n.bounds())
+            .collect();
+        assert_eq!(remove_buttons.len(), 14, "all 14 members should be in the scrollable list");
+        let scroll_list_center = (
+            f64::midpoint(remove_buttons[0].x0, remove_buttons[0].x1) as f32,
+            f64::midpoint(remove_buttons[0].y0, remove_buttons[0].y1) as f32,
+        );
+        // Verify members popover overlay blocker itself is height-bounded above the Dock.
+        assert!(
+            app.main_table_board
+                .overlay_rects_for_test()
+                .iter()
+                .any(|r| r.x < 40.0 && r.w > 200.0 && f64::from(r.y + r.h) <= dock_y0 + 16.0),
+            "members popover must stay bounded above the Dock"
+        );
+        // Scroll the member list downward so the final member's 移出 button scrolls into view.
+        ctx.input.pointer = Some(scroll_list_center);
+        ctx.input.scroll = 900.0;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.scroll = 0.0;
+        ctx.frame(&mut surface, &mut app);
+        let last_remove_after = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some("移出"))
+            .filter_map(|(_, n)| n.bounds())
+            .next_back()
+            .expect("last member remove button");
+        assert!(
+            last_remove_after.y1 <= dock_y0 + 16.0 && last_remove_after.y0 >= 0.0,
+            "scrolling member list must bring last member's 移出 button into reachable view: {last_remove_after:?} vs dock_y0={dock_y0}"
+        );
+
+        // Remark is active while composer is open, and stops attaching once closed.
+        assert_eq!(app.table_note().as_deref(), Some("随行备注"));
+
+        // Close button in floating composer must actually close it even when `show_table_note` is on.
+        let close_b = nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some("关闭便签栏"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("composer close button must be visible");
+        assert!(close_b.y1 <= dock_y0 + 2.0, "composer must sit above Dock");
+        let close_pt = (
+            f64::midpoint(close_b.x0, close_b.x1) as f32,
+            f64::midpoint(close_b.y0, close_b.y1) as f32,
+        );
+        for down in [true, false] {
+            ctx.input.pointer = Some(close_pt);
+            ctx.input.pressed = down && !ctx.input.down;
+            ctx.input.released = !down && ctx.input.down;
+            ctx.input.down = down;
+            ctx.frame(&mut surface, &mut app);
+        }
+        ctx.frame(&mut surface, &mut app);
+        assert!(
+            !app.show_table_note_composer,
+            "clicking 关闭便签栏 must close composer even when show_table_note is true"
+        );
+        assert!(
+            app.table_note().is_none(),
+            "closing composer must stop silently attaching hidden remark to subsequent files"
+        );
+        let still_open = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == Role::Button && n.label() == Some("放便签"));
+        assert!(!still_open, "floating composer must be gone after closing");
     }
 }
