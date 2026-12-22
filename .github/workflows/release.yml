@@ -18,7 +18,11 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   build-macos:
+    needs: checks
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     strategy:
       fail-fast: false
@@ -87,6 +91,7 @@ jobs:
             dist/Unbezel-*-darwin-*.tar.gz
 
   build-windows:
+    needs: checks
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: windows-latest
     steps:
@@ -121,6 +126,7 @@ jobs:
             dist/Unbezel-*-windows-x86_64.zip
 
   build-android:
+    needs: checks
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: ubuntu-latest
     steps:
@@ -158,6 +164,7 @@ jobs:
           path: dist/Unbezel-*-android.apk
 
   build-ios-testflight:
+    needs: checks
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

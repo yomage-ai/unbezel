@@ -1,4 +1,4 @@
-# Keep in sync with the toolchain version in .github/workflows/release.yml.
+# Keep in sync with the toolchain version in .github/workflows/*.yml.
 [toolchain]
 channel = "1.100.1"
 profile = "minimal"
