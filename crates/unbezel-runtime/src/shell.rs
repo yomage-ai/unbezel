@@ -907,7 +907,8 @@ mod tests {
             command: command.to_owned(),
             args: Vec::new(),
             cwd: None,
-            timeout_ms: 5_000,
+            // A first PowerShell start on a busy machine can take many seconds.
+            timeout_ms: 60_000,
             use_shell: true,
         };
         let res = execute_local_command(

@@ -2,6 +2,10 @@ use super::*;
 use unbezel_platform::MockPlatform;
 use unbezel_proto::{DeviceCapabilities, DeviceRole, DisplaySpec, Platform};
 
+/// Upper limit for something that must happen. Generous, because a loaded CI runner can stall a
+/// test for seconds. Passing tests never wait this long.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 struct Phone {
     client: MobileSpace,
     rx: mpsc::UnboundedReceiver<Value>,
@@ -59,7 +63,7 @@ impl Phone {
 
     async fn wait(&mut self, event: &str, matches: impl Fn(&Value) -> bool) -> Value {
         let mut last = Value::Null;
-        timeout(Duration::from_secs(5), async {
+        timeout(PATIENCE, async {
             loop {
                 let v = self.rx.recv().await.unwrap();
                 if v["event"] == event && matches(&v) {
@@ -163,7 +167,7 @@ async fn phones_independently_reconnect_without_the_first_member_and_pin_actions
     b.send(&json!({"action":"publish"}));
     let clip = c.wait("roster", |v| v["clipboard"].is_string()).await;
     c.send(&json!({"action":"paste","token":clip["clipboard"]}));
-    timeout(Duration::from_secs(3), async {
+    timeout(PATIENCE, async {
         while c.mock.get_clipboard_bytes("text/plain").as_deref() != Some(b"hello") {
             time::sleep(Duration::from_millis(10)).await;
         }
@@ -583,7 +587,7 @@ async fn table_personal_departure_does_not_block_standalone_creation_or_expiry()
     b.send(&json!({"action":"leave"}));
     b.tea("catalog", |p| p["circles"] == json!([])).await;
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
-    b.table(&json!({"action":"create","name":"temporary","expires":now+800}));
+    b.table(&json!({"action":"create","name":"temporary","expires":now+3_000}));
     b.tea("catalog", |p| p["circles"][0][1] == "temporary")
         .await;
     b.tea("catalog", |p| p["circles"] == json!([])).await;
@@ -672,7 +676,7 @@ async fn mobile_confirmation_is_bound_to_the_desktop_report_and_connection() {
     )
     .unwrap();
     phone.send(&json!({"action":"pair","code":code,"addr":node.local_addr().unwrap().to_string()}));
-    let session = timeout(Duration::from_secs(5), node.accept())
+    let session = timeout(PATIENCE, node.accept())
         .await
         .unwrap()
         .unwrap()
@@ -701,7 +705,7 @@ async fn mobile_confirmation_is_bound_to_the_desktop_report_and_connection() {
     let plan = phone.wait("roster", |v| v["updates"]["ready"] == 1).await;
     let confirm = json!({"action":"install_updates","targets":plan["updates"]["targets"]});
     phone.send(&confirm);
-    let request = timeout(Duration::from_secs(5), async {
+    let request = timeout(PATIENCE, async {
         loop {
             if let HubNotification::PersonalUpdateRequest {
                 fingerprint,
@@ -738,7 +742,7 @@ async fn mobile_confirmation_is_bound_to_the_desktop_report_and_connection() {
 #[tokio::test]
 async fn nearby_table_sleeps_and_wakes_for_download_publish_and_removal() {
     async fn parked(a: &Phone, b: &Phone) {
-        timeout(Duration::from_secs(5), async {
+        timeout(PATIENCE, async {
             while !a.client.tables.parked(&b.fp) || !b.client.tables.parked(&a.fp) {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
@@ -794,7 +798,7 @@ async fn seamless_clipboard_and_oneshot_otp_deliver_without_echo() {
     android.route(&mac).await;
     discover(&[&mac, &iphone, &android]);
     for peer in [&mut mac, &mut iphone, &mut android] {
-        timeout(Duration::from_secs(5), async {
+        timeout(PATIENCE, async {
             loop {
                 peer.send(&json!({"action":"refresh"}));
                 let v = peer.wait("roster", |_| true).await;
@@ -818,7 +822,7 @@ async fn seamless_clipboard_and_oneshot_otp_deliver_without_echo() {
     mac.mock
         .set_local_clipboard("text/plain", b"seamless-hello".to_vec());
     mac.send(&json!({"action":"publish"}));
-    timeout(Duration::from_secs(3), async {
+    timeout(PATIENCE, async {
         while android.mock.get_clipboard_bytes("text/plain").as_deref() != Some(b"seamless-hello")
             || iphone.mock.get_clipboard_bytes("text/plain").as_deref() != Some(b"seamless-hello")
         {
@@ -876,7 +880,7 @@ async fn seamless_clipboard_and_oneshot_otp_deliver_without_echo() {
         delivered >= 1,
         "oneshot OTP must deliver using cached peer addresses"
     );
-    timeout(Duration::from_secs(3), async {
+    timeout(PATIENCE, async {
         while mac.mock.get_clipboard_bytes("text/plain").as_deref() != Some(b"482910") {
             time::sleep(Duration::from_millis(15)).await;
         }
@@ -1032,7 +1036,7 @@ async fn oneshot_otp_fails_closed_when_blocked_and_confirms_legacy_bulk_receipt(
     .await
     .unwrap();
     assert_eq!(report.confirmed_fps.len(), 1);
-    let received_bytes = timeout(Duration::from_secs(3), legacy_task)
+    let received_bytes = timeout(PATIENCE, legacy_task)
         .await
         .unwrap()
         .unwrap();

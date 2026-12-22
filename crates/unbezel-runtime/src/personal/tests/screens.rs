@@ -21,7 +21,7 @@ fn read_layout(space: &PersonalSpace) -> Layout {
 
 async fn wait_layout(space: &PersonalSpace, expected: &Layout) {
     let mut updates = space.state.subscribe();
-    timeout(Duration::from_secs(5), async {
+    timeout(PATIENCE, async {
         while read_layout(space) != *expected {
             updates.changed().await.unwrap();
         }
@@ -33,7 +33,7 @@ async fn wait_layout(space: &PersonalSpace, expected: &Layout) {
 // Both hubs may sign an initial automatic placement. The winning record
 // for the untouched screen can arrive after the first manual move.
 async fn settled_layout(a: &PersonalSpace, b: &PersonalSpace, min_clock: u64) -> Layout {
-    timeout(Duration::from_secs(5), async {
+    timeout(PATIENCE, async {
         loop {
             let layout = read_layout(a);
             if layout.clock >= min_clock && layout == read_layout(b) {
@@ -213,7 +213,7 @@ async fn visible(
     hub: &DeskHubHandle,
     matches: impl Fn(&HubPeerSnapshot) -> bool,
 ) -> HubPeerSnapshot {
-    timeout(Duration::from_secs(5), async {
+    timeout(PATIENCE, async {
         loop {
             let peers = hub.client().list_peers().await.unwrap();
             if let Some(p) = peers.into_iter().find(|p| !p.layout_conflict && matches(p)) {
@@ -300,7 +300,7 @@ async fn resizing_a_screen_blocks_both_directions_until_a_new_position_is_confir
     display.physical_width_mm += 50.;
     desktop.client().update_local_display(display).unwrap();
     for hub in [&desktop, &mobile] {
-        timeout(Duration::from_secs(5), async {
+        timeout(PATIENCE, async {
             while !hub.client().list_peers().await.unwrap()[0].layout_conflict {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

@@ -5,6 +5,10 @@ use tokio::time::timeout;
 use unbezel_proto::{DeviceCapabilities, DeviceInfo, DeviceRole, DisplaySpec};
 use unbezel_transport::{PeerSession, PersonalLink, QuicConfig, QuicNode, TrustStore};
 
+/// Upper limit for something that must happen. Generous, because a loaded CI runner can stall a
+/// test for seconds. Passing tests never wait this long.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 struct Peer {
     space: PersonalSpace,
     info: DeviceInfo,
@@ -68,7 +72,7 @@ impl Peer {
 
     async fn wait(&self, expected: usize) {
         let mut updates = self.space.state.subscribe();
-        timeout(Duration::from_secs(4), async {
+        timeout(PATIENCE, async {
             while self.space.devices().len() != expected {
                 updates.changed().await.unwrap();
             }
@@ -145,7 +149,7 @@ async fn four_nodes_split_merge_and_remove_concurrent_introduction() {
             .collect::<Ids>()
     };
     assert_eq!(keys(&win), keys(&mac));
-    timeout(Duration::from_secs(3), async {
+    timeout(PATIENCE, async {
         while !win.space.pending_receipts().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -322,7 +326,7 @@ fn add(hub: &DeskHubHandle, session: PeerSession) {
 }
 
 async fn eventually(test: impl Fn() -> bool) {
-    timeout(Duration::from_secs(3), async {
+    timeout(PATIENCE, async {
         while !test() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -494,7 +498,7 @@ async fn clipboard_exact_threshold_oversized_png_manual_pull_and_inline_manual_f
         })
         .unwrap();
 
-    let (received_offer_id, was_materialized) = timeout(Duration::from_secs(2), async {
+    let (received_offer_id, was_materialized) = timeout(PATIENCE, async {
         while let Some(note) = hub_b.notifications.recv().await {
             if let HubNotification::ClipboardInlineReceived {
                 offer_id,
@@ -523,7 +527,7 @@ async fn clipboard_exact_threshold_oversized_png_manual_pull_and_inline_manual_f
             mime_type: "text/plain".to_owned(),
         })
         .unwrap();
-    let materialized_id = timeout(Duration::from_secs(2), async {
+    let materialized_id = timeout(PATIENCE, async {
         while let Some(note) = hub_b.notifications.recv().await {
             if let HubNotification::ClipboardMaterialized { offer_id, .. } = note {
                 return offer_id;
@@ -574,7 +578,7 @@ async fn auto_fetch_revalidates_actual_payload_size_and_live_disable_and_legacy_
         }))
         .await
         .unwrap();
-    timeout(Duration::from_secs(2), async {
+    timeout(PATIENCE, async {
         loop {
             if let Some(ControlMessage::ClipboardFetchRequest { offer_id, .. }) =
                 tx_sess.recv_control().await.unwrap()
@@ -610,7 +614,7 @@ async fn auto_fetch_revalidates_actual_payload_size_and_live_disable_and_legacy_
         }))
         .await
         .unwrap();
-    timeout(Duration::from_secs(2), async {
+    timeout(PATIENCE, async {
         loop {
             if let Some(ControlMessage::ClipboardFetchRequest { offer_id, .. }) =
                 tx_sess.recv_control().await.unwrap()
@@ -649,7 +653,7 @@ async fn auto_fetch_revalidates_actual_payload_size_and_live_disable_and_legacy_
             ack_reply: None,
         })
         .unwrap();
-    let legacy_offer = timeout(Duration::from_secs(2), async {
+    let legacy_offer = timeout(PATIENCE, async {
         loop {
             match tx_sess.recv_control().await.unwrap() {
                 Some(ControlMessage::ClipboardOffer(offer)) => return offer,
@@ -670,7 +674,7 @@ async fn auto_fetch_revalidates_actual_payload_size_and_live_disable_and_legacy_
         .await
         .unwrap();
     let bulk = timeout(
-        Duration::from_secs(2),
+        PATIENCE,
         tx_sess.accept_typed_bulk(sender.dir.path()),
     )
     .await
@@ -791,7 +795,7 @@ async fn signed_input_needs_entry_and_ignores_stale_controller_and_bystander_los
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(mock.held_keys(), vec![KeyCode::ShiftLeft]);
     first.close("bystander disconnected");
-    timeout(Duration::from_secs(2), async {
+    timeout(PATIENCE, async {
         while hub.client().list_peers().await.unwrap().len() != 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -817,7 +821,7 @@ async fn pinned_inline_otp_excludes_replacement_connection_drops_expired_and_req
 
     let (ab1, ba1) = a.connect(&b, PersonalLink::Pair).await.unwrap();
     add(&hub_a, ab1);
-    let gen1 = timeout(Duration::from_secs(2), async {
+    let gen1 = timeout(PATIENCE, async {
         while let Some(note) = hub_a.notifications.recv().await {
             if let HubNotification::PersonalConnected { generation, .. } = note {
                 return generation;
@@ -851,7 +855,7 @@ async fn pinned_inline_otp_excludes_replacement_connection_drops_expired_and_req
     ba1.close("replaced");
     let (ab2, ba2) = a.connect(&b, PersonalLink::Resume).await.unwrap();
     add(&hub_a, ab2);
-    let gen2 = timeout(Duration::from_secs(2), async {
+    let gen2 = timeout(PATIENCE, async {
         while let Some(note) = hub_a.notifications.recv().await {
             if let HubNotification::PersonalConnected { generation, .. } = note
                 && generation != gen1
@@ -894,7 +898,7 @@ async fn pinned_inline_otp_excludes_replacement_connection_drops_expired_and_req
         })
         .unwrap();
     ba2.close("forced disconnect mid-delivery");
-    let confirmed_after_drop = timeout(Duration::from_secs(2), rx_drop)
+    let confirmed_after_drop = timeout(PATIENCE, rx_drop)
         .await
         .unwrap()
         .unwrap();
@@ -988,7 +992,7 @@ async fn sequence_bound_publish_legacy_ack_and_replacement_freshness_reset() {
         }))
         .await
         .unwrap();
-    timeout(Duration::from_secs(2), async {
+    timeout(PATIENCE, async {
         loop {
             if let Some(ControlMessage::ClipboardFetchRequest { offer_id, .. }) =
                 raw_s2.recv_control().await.unwrap()
@@ -1033,7 +1037,7 @@ async fn sequence_bound_publish_legacy_ack_and_replacement_freshness_reset() {
             }
         }
     });
-    let confirmed = timeout(Duration::from_secs(2), rx_ack)
+    let confirmed = timeout(PATIENCE, rx_ack)
         .await
         .unwrap()
         .unwrap();

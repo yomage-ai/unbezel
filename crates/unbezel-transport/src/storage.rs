@@ -194,7 +194,7 @@ fn retry_while_locked(mut attempt: impl FnMut() -> io::Result<()>) -> io::Result
         match attempt() {
             Err(e)
                 if cfg!(windows)
-                    && delay <= Duration::from_millis(80)
+                    && delay <= Duration::from_millis(320)
                     && matches!(
                         e.raw_os_error(),
                         Some(ACCESS_DENIED | SHARING_VIOLATION)

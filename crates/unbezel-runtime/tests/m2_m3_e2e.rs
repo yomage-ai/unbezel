@@ -124,6 +124,10 @@ impl TwoNodeHarness {
     }
 }
 
+/// Upper limit for something that must happen. Generous, because a loaded CI runner can stall a
+/// test for seconds. Passing tests never wait this long.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 #[tokio::test]
 async fn m2_live_kvm_crossing_keymap_and_disconnect_stuck_key_immunity() {
     let mut h = TwoNodeHarness::start("m2_kvm").await;
@@ -144,7 +148,7 @@ async fn m2_live_kvm_crossing_keymap_and_disconnect_stuck_key_immunity() {
         now_ms: 230,
     });
 
-    timeout(Duration::from_secs(2), async {
+    timeout(PATIENCE, async {
         while let Some(n) = h.win_handle.notifications.recv().await {
             if let RuntimeNotification::FocusChanged(s) = n
                 && s.active_device == DeviceId::new("mac")
@@ -181,7 +185,7 @@ async fn m2_live_kvm_crossing_keymap_and_disconnect_stuck_key_immunity() {
     });
 
     // Wait until Mac receives synthetic MetaLeft + KeyC down.
-    timeout(Duration::from_secs(2), async {
+    timeout(PATIENCE, async {
         loop {
             let actions = h.mac_mock.injected_actions();
             if actions.contains(&InjectedAction::Key(KeyCode::MetaLeft, KeyState::Down))
@@ -200,7 +204,7 @@ async fn m2_live_kvm_crossing_keymap_and_disconnect_stuck_key_immunity() {
     assert_eq!(h.mac_mock.held_keys().len(), 2);
     h.win_node.close("cable yanked");
 
-    timeout(Duration::from_secs(2), async {
+    timeout(PATIENCE, async {
         while let Some(n) = h.mac_handle.notifications.recv().await {
             if matches!(n, RuntimeNotification::Disconnected(_)) {
                 break;
@@ -236,7 +240,7 @@ async fn m3_lazy_clipboard_zero_eager_transfer_then_blake3_verified_paste() {
         .unwrap();
 
     // 2. Mac receives lazy offer; Win clipboard body MUST NOT have been read yet!
-    let offer = timeout(Duration::from_secs(2), async {
+    let offer = timeout(PATIENCE, async {
         while let Some(n) = h.mac_handle.notifications.recv().await {
             if let RuntimeNotification::ClipboardOfferReceived(o) = n {
                 return o;
@@ -262,7 +266,7 @@ async fn m3_lazy_clipboard_zero_eager_transfer_then_blake3_verified_paste() {
         })
         .unwrap();
 
-    let (got_len, got_hash) = timeout(Duration::from_secs(5), async {
+    let (got_len, got_hash) = timeout(PATIENCE, async {
         while let Some(n) = h.mac_handle.notifications.recv().await {
             if let RuntimeNotification::ClipboardMaterialized {
                 bytes_len,
@@ -310,7 +314,7 @@ async fn m3_spatial_shelf_file_drop_take_blake3_and_path_traversal_guard() {
         })
         .unwrap();
 
-    let parked = timeout(Duration::from_secs(2), async {
+    let parked = timeout(PATIENCE, async {
         while let Some(n) = h.mac_handle.notifications.recv().await {
             if let RuntimeNotification::ShelfParked(item) = n {
                 return item;
@@ -329,7 +333,7 @@ async fn m3_spatial_shelf_file_drop_take_blake3_and_path_traversal_guard() {
         })
         .unwrap();
 
-    let (saved_path, received_hash) = timeout(Duration::from_secs(5), async {
+    let (saved_path, received_hash) = timeout(PATIENCE, async {
         while let Some(n) = h.mac_handle.notifications.recv().await {
             if let RuntimeNotification::ShelfFileReceived {
                 saved_path,

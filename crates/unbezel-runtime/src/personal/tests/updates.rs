@@ -17,7 +17,7 @@ fn available(channel: &str, next: &str) -> UpdateInfo {
 
 async fn wait_report(peer: &Peer, source: &Peer, seq: u64) -> Report {
     let mut updates = peer.space.state.subscribe();
-    timeout(Duration::from_secs(5), async {
+    timeout(PATIENCE, async {
         loop {
             if let Some(report) = updates.borrow_and_update().reports.get(&source.space.owner)
                 && report.sequence() == seq

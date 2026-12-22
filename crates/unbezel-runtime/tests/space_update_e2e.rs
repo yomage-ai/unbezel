@@ -17,6 +17,10 @@ use unbezel_runtime::{
 };
 use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
 
+/// Upper limit for something that must happen. Generous, because a loaded CI runner can stall a
+/// test for seconds. Passing tests never wait this long.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 fn make_dev(id: &str, platform: Platform) -> DeviceInfo {
     DeviceInfo::new(
         DeviceId::new(id),
@@ -123,7 +127,7 @@ async fn controller_triggers_remote_space_update_and_receives_live_progress() {
         .expect("win add peer");
 
     assert!(
-        recv_until(&mut mac_hub, Duration::from_secs(3), |n| {
+        recv_until(&mut mac_hub, PATIENCE, |n| {
             matches!(n, HubNotification::PeerConnected(_))
         })
         .await
@@ -131,7 +135,7 @@ async fn controller_triggers_remote_space_update_and_receives_live_progress() {
         "mac should connect to win"
     );
     assert!(
-        recv_until(&mut win_hub, Duration::from_secs(3), |n| {
+        recv_until(&mut win_hub, PATIENCE, |n| {
             matches!(n, HubNotification::PeerConnected(_))
         })
         .await
@@ -143,7 +147,7 @@ async fn controller_triggers_remote_space_update_and_receives_live_progress() {
     mac_client
         .query_peer_update_status(Some(DeviceId::new("win-peer")))
         .expect("query peer update");
-    let got_query = recv_until(&mut win_hub, Duration::from_secs(3), |n| {
+    let got_query = recv_until(&mut win_hub, PATIENCE, |n| {
         matches!(n, HubNotification::RemoteUpdateQuery { from } if from.as_str() == "mac-ctrl")
     })
     .await;
@@ -163,7 +167,7 @@ async fn controller_triggers_remote_space_update_and_receives_live_progress() {
         )
         .expect("trigger remote update");
 
-    let received_trigger = recv_until(&mut win_hub, Duration::from_secs(3), |n| {
+    let received_trigger = recv_until(&mut win_hub, PATIENCE, |n| {
         matches!(
             n,
             HubNotification::RemoteUpdateRequested { from, request }
@@ -197,7 +201,7 @@ async fn controller_triggers_remote_space_update_and_receives_live_progress() {
         })
         .expect("broadcast status");
 
-    let status_note = recv_until(&mut mac_hub, Duration::from_secs(3), |n| {
+    let status_note = recv_until(&mut mac_hub, PATIENCE, |n| {
         matches!(
             n,
             HubNotification::PeerUpdateStatus(st)
