@@ -24,6 +24,7 @@ import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import org.json.JSONObject
 import java.io.File
@@ -570,6 +571,14 @@ class UnbezelService : Service(), UnbezelCallback {
                         }
                     }
                 }
+                "table_arrived" -> if (!UnbezelState.appVisible) {
+                    TableNotifications.show(
+                        this,
+                        circle = event.optString("circle"),
+                        title = event.optString("title"),
+                        message = event.optString("message"),
+                    )
+                }
                 "check_update" -> AppUpdater.checkForUpdates(this, manual = false)
                 "listener" -> {
                     val port = event.optInt("port", 0)
@@ -656,6 +665,19 @@ class UnbezelService : Service(), UnbezelCallback {
         }
         acc.captureScreenAsync(requestId, maxWidth)
     }
+}
+
+/** Starts or resumes the engine with the saved role and permissions. */
+internal fun Context.startUnbezelService(action: String?, extras: (Intent.() -> Unit)? = null) {
+    val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+    val role = if (prefs.getBoolean(MainActivity.KEY_CONTROL_ROLE, true)) "control" else "pocket"
+    val intent = Intent(this, UnbezelService::class.java).apply {
+        this.action = action
+        putExtra(UnbezelService.EXTRA_ROLE, role)
+        putExtra(UnbezelService.EXTRA_ALLOW_AGENT, prefs.getBoolean(MainActivity.KEY_ALLOW_AGENT, false))
+        extras?.invoke(this)
+    }
+    ContextCompat.startForegroundService(this, intent)
 }
 
 internal fun discardLegacyConnections(prefs: android.content.SharedPreferences) {

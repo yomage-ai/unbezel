@@ -1,5 +1,6 @@
 import Foundation
-import ImageIO
+import PhotosUI
+import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
@@ -250,6 +251,8 @@ struct RemoteUiSnapshot: Decodable, Equatable {
 }
 
 struct CoffeeTableUiSnapshot: Decodable, Equatable {
+    var loaded: Bool = false
+    var unreadTotal: Int = 0
     var circles: [TableCircleUi] = []
     var activeCircleId: String = ""
     var activeCircleTitle: String = "共享茶几"
@@ -265,10 +268,12 @@ struct CoffeeTableUiSnapshot: Decodable, Equatable {
     var members: [TablePartyUi] = []
     var inviteCandidates: [InviteCandidateUi] = []
     var cards: [TableCardUi] = []
+    var uploads: [TableUploadUi] = []
     var allPreviewKeys: [String] = []
 
     enum CodingKeys: String, CodingKey {
-        case circles, ready, manages, message, invitation, members, cards
+        case loaded, circles, ready, manages, message, invitation, members, cards, uploads
+        case unreadTotal = "unread_total"
         case activeCircleId = "active_circle_id"
         case activeCircleTitle = "active_circle_title"
         case canSwitchCircle = "can_switch_circle"
@@ -284,6 +289,20 @@ struct CoffeeTableUiSnapshot: Decodable, Equatable {
 struct TableCircleUi: Decodable, Identifiable, Equatable {
     let id: String
     let title: String
+    let unread: Int
+}
+
+struct TableUploadUi: Decodable, Identifiable, Equatable {
+    let id: String
+    let circle: String
+    let name: String
+    let count: Int
+    let statusText: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, circle, name, count
+        case statusText = "status_text"
+    }
 }
 
 struct TableInvitationUi: Decodable, Identifiable, Equatable {
@@ -326,6 +345,12 @@ struct InviteCandidateUi: Decodable, Identifiable, Equatable {
 
 struct TableCardUi: Decodable, Identifiable, Equatable {
     let key: String
+    /// `note`, `link`, `image`, `file` or `files`.
+    let kind: String
+    let link: String
+    let fresh: Bool
+    let selectable: Bool
+    let autoFetch: Bool
     let circle: String
     let name: String
     let owner: String
@@ -354,7 +379,8 @@ struct TableCardUi: Decodable, Identifiable, Equatable {
     var fileURLs: [URL] { files.map { URL(fileURLWithPath: $0) } }
 
     enum CodingKeys: String, CodingKey {
-        case key, circle, name, owner, text, note, size, count, mine, online, offline, layer, fraction, rate, failed, files
+        case key, kind, link, fresh, selectable, circle, name, owner, text, note, size, count, mine, online, offline, layer, fraction, rate, failed, files
+        case autoFetch = "auto_fetch"
         case sizeText = "size_text"
         case metaText = "meta_text"
         case hasPreview = "has_preview"
@@ -499,6 +525,9 @@ final class UnbezelStore: ObservableObject {
     private var inboxDirURL: URL
     private var isInitialized = false
     private var hasAutoCheckedUpdate = false
+    private let shareOutbox = ShareOutbox()
+    private var sharedTables: ShareOutbox.Tables?
+    private var publishingShares: Set<URL> = []
 
     private static let timeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -712,7 +741,10 @@ final class UnbezelStore: ObservableObject {
         }
 
         validatePendingPasteboardWrite(against: next.personal)
+        let tablesJustLoaded = next.table.loaded && !snapshot.table.loaded
         snapshot = next
+        syncShareExtension()
+        if tablesJustLoaded { publishSharedContent() }
         if !next.fingerprint.isEmpty {
             fingerprint = next.fingerprint
         }
@@ -866,10 +898,10 @@ final class UnbezelStore: ObservableObject {
     func sendTestOtp() async -> (ok: Bool, code: String?, message: String) {
         let personal = snapshot.personal
         if personal.blocked {
-            return (false, nil, "名册未能保存，请先回到「连接」页点击「重新保存」")
+            return (false, nil, "名册未能保存，请先回到「设备」页点击「重新保存」")
         }
         if !personal.joined {
-            return (false, nil, "请先在「连接」页添加一台个人设备后再测试")
+            return (false, nil, "请先在「设备」页添加一台个人设备后再测试")
         }
         if !personal.canShare {
             return (false, nil, "当前没有在线的个人设备，请先在电脑或其他设备上打开 Unbezel")
@@ -933,6 +965,8 @@ final class UnbezelStore: ObservableObject {
             }
         }
         refreshDiscovery()
+        syncShareExtension()
+        publishSharedContent()
     }
 
     // MARK: - Direct File Transfer & Remote Control
@@ -1012,58 +1046,105 @@ final class UnbezelStore: ObservableObject {
         logs.map { "[\($0.timestamp)] [\($0.level.uppercased())] \($0.message)" }.joined(separator: "\n")
     }
 
-    // MARK: - Shared Coffee Table File Staging
+    // MARK: - Shared Coffee Table
 
-    func postFile(_ url: URL, circle: String, temporary: Bool = false) {
-        guard snapshot.table.circles.contains(where: { $0.id == circle }) else { return }
+    func takeTableCard(_ card: TableCardUi) {
+        guard !card.isText, !card.offline, card.files.isEmpty, card.fraction == nil else { return }
+        dispatchAction("table_take_card", ["circle": card.circle, "key": card.key])
+    }
+
+    func copyTableText(_ card: TableCardUi) {
+        UIPasteboard.general.string = card.isText ? card.text : card.name
+        dispatchAction("table_set_message", ["circle": card.circle, "message": "已复制"])
+    }
+
+    func postTableFiles(_ urls: [URL], circle: String) {
+        guard let first = urls.first else { return }
+        postToTable(circle: circle, name: first.lastPathComponent, count: urls.count) { directory in
+            try TableStaging.copy(urls, into: directory)
+        }
+    }
+
+    func postTablePhotos(_ items: [PhotosPickerItem], circle: String) {
+        postToTable(circle: circle, name: items.count > 1 ? "\(items.count) 张照片" : "照片", count: items.count) { directory in
+            try await TableStaging.load(items, into: directory)
+        }
+    }
+
+    /// Stages private copies, then publishes them as one card. The table shows progress meanwhile.
+    private func postToTable(
+        circle: String,
+        name: String,
+        count: Int,
+        stage: @escaping @Sendable (URL) async throws -> [URL]
+    ) {
+        let requestId = UUID().uuidString
+        dispatchAction("table_upload_start", [
+            "circle": circle, "request_id": requestId, "name": name, "count": count,
+        ])
         Task {
+            let directory = TableStaging.root.appendingPathComponent(requestId, isDirectory: true)
             do {
-                let fields = try await Task.detached(priority: .userInitiated) { () -> [String: Any] in
-                    let access = url.startAccessingSecurityScopedResource()
-                    defer { if access { url.stopAccessingSecurityScopedResource() } }
-                    let dir = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("UnbezelTable")
-                        .appendingPathComponent(UUID().uuidString)
-                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    let copy = dir.appendingPathComponent(url.lastPathComponent)
-                    if temporary { try FileManager.default.moveItem(at: url, to: copy) }
-                    else { try FileManager.default.copyItem(at: url, to: copy) }
-                    var body: [String: Any] = [
-                        "circle": circle,
-                        "path": copy.path,
-                        "request_id": UUID().uuidString,
-                    ]
-                    let options: [CFString: Any] = [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 176,
-                    ]
-                    if let source = CGImageSourceCreateWithURL(copy as CFURL, nil),
-                       let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                        let w = image.width, h = image.height
-                        var pixels = Data(count: w * h * 4)
-                        pixels.withUnsafeMutableBytes { raw in
-                            let ctx = CGContext(
-                                data: raw.baseAddress,
-                                width: w,
-                                height: h,
-                                bitsPerComponent: 8,
-                                bytesPerRow: w * 4,
-                                space: CGColorSpaceCreateDeviceRGB(),
-                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                            )
-                            ctx?.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-                        }
-                        body["rgba"] = pixels.base64EncodedString()
-                        body["width"] = w
-                        body["height"] = h
-                    }
-                    return body
+                var fields = try await Task.detached(priority: .userInitiated) { () -> [String: Any] in
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let files = try await stage(directory)
+                    var fields = TableStaging.previewFields(for: files)
+                    fields["paths"] = files.map(\.path)
+                    return fields
                 }.value
-                guard snapshot.table.circles.contains(where: { $0.id == circle }) else { return }
-                dispatchAction("table_post_file", fields)
+                fields["circle"] = circle
+                fields["request_id"] = requestId
+                if !dispatchAction("table_post_file", fields) {
+                    try? FileManager.default.removeItem(at: directory)
+                }
             } catch {
-                dispatchAction("table_set_message", ["circle": circle, "message": "读取文件失败，" + error.localizedDescription])
+                try? FileManager.default.removeItem(at: directory)
+                appendLog(level: "error", message: "读取要放入茶几的内容失败: \(error.localizedDescription)")
+                dispatchAction("table_upload_fail", [
+                    "request_id": requestId, "message": "读取文件失败，请重新选择",
+                ])
+            }
+        }
+    }
+
+    /// Tells the share extension which tables exist, and publishes what it has collected.
+    private func syncShareExtension() {
+        guard foreground, snapshot.table.loaded, let outbox = shareOutbox else { return }
+        let tables = ShareOutbox.Tables(
+            active: snapshot.table.activeCircleId,
+            items: snapshot.table.circles.map { ShareOutbox.Table(id: $0.id, title: $0.title) }
+        )
+        if tables != sharedTables {
+            do {
+                try outbox.writeTables(tables)
+                sharedTables = tables
+            } catch {
+                appendLog(level: "error", message: "更新分享扩展的茶几列表失败: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func publishSharedContent() {
+        guard foreground, snapshot.table.loaded, let outbox = shareOutbox else { return }
+        for entry in outbox.pending() where !publishingShares.contains(entry.directory) {
+            let circle = entry.request.circle
+            guard snapshot.table.circles.contains(where: { $0.id == circle }) else {
+                outbox.remove(entry.directory)
+                dispatchAction("table_set_message", ["message": "分享的内容未放入，原来的茶几已不存在"])
+                continue
+            }
+            if let text = entry.request.text {
+                let posted = dispatchAction("table_post_note", [
+                    "circle": circle, "text": text, "request_id": entry.directory.lastPathComponent,
+                ])
+                if posted { outbox.remove(entry.directory) }
+                continue
+            }
+            publishingShares.insert(entry.directory)
+            let files = entry.files
+            postToTable(circle: circle, name: files.first?.lastPathComponent ?? "文件", count: files.count) { directory in
+                defer { outbox.remove(entry.directory) }
+                return try TableStaging.move(files, into: directory)
             }
         }
     }
@@ -1282,8 +1363,7 @@ final class UnbezelStore: ObservableObject {
         case "staged_cleanup":
             if let path = obj["path"] as? String {
                 let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
-                let root = FileManager.default.temporaryDirectory.appendingPathComponent("UnbezelTable")
-                if dir.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path,
+                if dir.deletingLastPathComponent().standardizedFileURL.path == TableStaging.root.standardizedFileURL.path,
                    UUID(uuidString: dir.lastPathComponent) != nil {
                     try? FileManager.default.removeItem(at: dir)
                 }

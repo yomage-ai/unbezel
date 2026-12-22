@@ -19,6 +19,10 @@ use unbezel_runtime::{
 };
 use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
 
+/// Upper limit for something that must happen. Generous, because a loaded CI runner can stall a
+/// test for seconds. Passing tests never wait this long.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 fn make_dev(id: &str, platform: Platform) -> DeviceInfo {
     DeviceInfo::new(
         DeviceId::new(id),
@@ -55,6 +59,27 @@ async fn connect_pair(
         c.expect("client connect"),
         s.expect("server accept").expect("accepted session"),
     )
+}
+
+async fn eventually(what: &str, test: impl Fn() -> bool) {
+    timeout(PATIENCE, async {
+        while !test() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// Waits until a hub has taken in all of its peers. Anything published earlier would miss them.
+async fn peers(hub: &DeskHubHandle, count: usize) {
+    timeout(PATIENCE, async {
+        while hub.client().list_peers().await.unwrap().len() != count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all peers join the hub");
 }
 
 async fn recv_until<F>(
@@ -198,7 +223,7 @@ async fn clipboard_isolation_between_personal_family_and_shared_devices() {
         .unwrap();
 
     // me-win (Personal) MUST receive the offer and be able to materialize it.
-    let win_offer = recv_until(&mut win_hub, Duration::from_secs(2), |n| {
+    let win_offer = recv_until(&mut win_hub, PATIENCE, |n| {
         matches!(n, HubNotification::ClipboardOfferReceived(_))
     })
     .await;
@@ -213,7 +238,7 @@ async fn clipboard_isolation_between_personal_family_and_shared_devices() {
             mime_type: "text/plain".to_owned(),
         })
         .unwrap();
-    let win_mat = recv_until(&mut win_hub, Duration::from_secs(2), |n| {
+    let win_mat = recv_until(&mut win_hub, PATIENCE, |n| {
         matches!(n, HubNotification::ClipboardMaterialized { .. })
     })
     .await;
@@ -394,6 +419,10 @@ async fn auto_clipboard_and_inline_otp_strictly_isolated_from_circle_and_shared_
             .unwrap();
     }
 
+    peers(&mac_hub, 3).await;
+    for hub in [&win_hub, &fam_hub, &shr_hub] {
+        peers(hub, 1).await;
+    }
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // 1. Personal inline OTP from me-mac auto-materializes on me-win ONLY; never leaks to family/shared.
@@ -409,7 +438,7 @@ async fn auto_clipboard_and_inline_otp_strictly_isolated_from_circle_and_shared_
         })
         .unwrap();
 
-    let win_inline = recv_until(&mut win_hub, Duration::from_secs(2), |n| {
+    let win_inline = recv_until(&mut win_hub, PATIENCE, |n| {
         matches!(
             n,
             HubNotification::ClipboardInlineReceived {
@@ -599,7 +628,9 @@ async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
             .unwrap();
     }
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    for hub in [&mac_hub, &shr_hub, &fam_hub] {
+        peers(hub, 2).await;
+    }
 
     // 1) Verify family-pc is registered as DeviceRole::Pocket on me-mac (cannot edge-cross).
     let mac_peers = mac_hub.client().list_peers().await.unwrap();
@@ -620,7 +651,7 @@ async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
             target: DeviceId::new("shared-mini"),
         })
         .unwrap();
-    let lease_acquired = recv_until(&mut shr_hub, Duration::from_secs(2), |n| {
+    let lease_acquired = recv_until(&mut shr_hub, PATIENCE, |n| {
         matches!(
             n,
             HubNotification::ControlLeaseChanged(info)
@@ -643,14 +674,13 @@ async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
         state: KeyState::Up,
         now_ms: 20,
     });
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let shr_events = shr_mock.injected_actions();
-    assert!(
-        shr_events
+    eventually("shared-mini must receive KeyA from lease holder me-mac", || {
+        shr_mock
+            .injected_actions()
             .iter()
-            .any(|e| matches!(e, InjectedAction::Key(KeyCode::KeyA, _))),
-        "shared-mini must receive KeyA from lease holder me-mac"
-    );
+            .any(|e| matches!(e, InjectedAction::Key(KeyCode::KeyA, _)))
+    })
+    .await;
 
     // 3) While me-mac holds the lease, family-pc tries to take focus & inject KeyB -> MUST be blocked with ControlBusy!
     fam_hub
@@ -659,7 +689,7 @@ async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
             target: DeviceId::new("shared-mini"),
         })
         .unwrap();
-    let busy = recv_until(&mut fam_hub, Duration::from_secs(2), |n| {
+    let busy = recv_until(&mut fam_hub, PATIENCE, |n| {
         matches!(
             n,
             HubNotification::ControlBusy { target, holder, .. }
@@ -695,7 +725,7 @@ async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
     mac_hub.client().send(HubCommand::FocusLocal).unwrap();
     let lease_freed = recv_until(
         &mut shr_hub,
-        Duration::from_secs(2),
+        PATIENCE,
         |n| matches!(n, HubNotification::ControlLeaseChanged(info) if info.holder.is_none()),
     )
     .await;
@@ -710,7 +740,7 @@ async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
             target: DeviceId::new("shared-mini"),
         })
         .unwrap();
-    let lease_fam = recv_until(&mut shr_hub, Duration::from_secs(2), |n| {
+    let lease_fam = recv_until(&mut shr_hub, PATIENCE, |n| {
         matches!(
             n,
             HubNotification::ControlLeaseChanged(info)
@@ -733,14 +763,13 @@ async fn shared_device_control_lease_and_circle_member_pocket_isolation() {
         state: KeyState::Up,
         now_ms: 60,
     });
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(
+    eventually("shared-mini must receive KeyB after family-pc acquires lease", || {
         shr_mock
             .injected_actions()
             .iter()
-            .any(|e| matches!(e, InjectedAction::Key(KeyCode::KeyB, _))),
-        "shared-mini must receive KeyB after family-pc acquires lease"
-    );
+            .any(|e| matches!(e, InjectedAction::Key(KeyCode::KeyB, _)))
+    })
+    .await;
 
     let _ = mac_hub.shutdown().await;
     let _ = fam_hub.shutdown().await;
@@ -909,7 +938,7 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
             break;
         }
         if let Some(HubNotification::TableItemAdded(it)) =
-            recv_until(&mut fam_hub, Duration::from_secs(2), |n| {
+            recv_until(&mut fam_hub, PATIENCE, |n| {
                 matches!(n, HubNotification::TableItemAdded(_))
             })
             .await
@@ -944,7 +973,7 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
             .send(HubCommand::TableMetadata(meta.clone()))
             .unwrap();
         assert!(
-            recv_until(&mut fam_hub, Duration::from_secs(2), |n| {
+            recv_until(&mut fam_hub, PATIENCE, |n| {
                 matches!(n, HubNotification::TableMetadata(got) if got == meta)
             })
             .await
@@ -963,7 +992,7 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
         .send(HubCommand::TableMetadata(moved.clone()))
         .unwrap();
     assert!(
-        recv_until(&mut mac_hub, Duration::from_secs(2), |n| {
+        recv_until(&mut mac_hub, PATIENCE, |n| {
             matches!(n, HubNotification::TableMetadata(got) if got == &moved)
         })
         .await
@@ -1009,7 +1038,7 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
         })
         .unwrap();
 
-    let shr_sync = recv_until(&mut shr_hub, Duration::from_secs(2), |n| {
+    let shr_sync = recv_until(&mut shr_hub, PATIENCE, |n| {
         matches!(
             n,
             HubNotification::TableSnapshotUpdated { circle_id: cid, items, .. }
@@ -1025,7 +1054,7 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
     let mut received = vec![];
     for _ in 0..2 {
         if let Some(HubNotification::TableMetadata(meta)) =
-            recv_until(&mut shr_hub, Duration::from_secs(2), |n| {
+            recv_until(&mut shr_hub, PATIENCE, |n| {
                 matches!(n, HubNotification::TableMetadata(_))
             })
             .await
@@ -1045,7 +1074,7 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
         .unwrap();
     let mut fam_received = 0usize;
     while fam_received < 2 {
-        let got = recv_until(&mut fam_hub, Duration::from_secs(3), |n| {
+        let got = recv_until(&mut fam_hub, PATIENCE, |n| {
             matches!(n, HubNotification::ShelfFileReceived { payload_id, .. } if *payload_id == folder_item.id)
         })
         .await;
@@ -1068,7 +1097,7 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
         .unwrap();
     let mut shr_received = 0usize;
     while shr_received < 2 {
-        let got = recv_until(&mut shr_hub, Duration::from_secs(3), |n| {
+        let got = recv_until(&mut shr_hub, PATIENCE, |n| {
             matches!(n, HubNotification::ShelfFileReceived { payload_id, .. } if *payload_id == folder_item.id)
         })
         .await;
@@ -1106,7 +1135,7 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
             reply,
         })
         .unwrap();
-    let dir = tokio::task::spawn_blocking(move || staged.recv_timeout(Duration::from_secs(5)))
+    let dir = tokio::task::spawn_blocking(move || staged.recv_timeout(PATIENCE))
         .await
         .unwrap()
         .unwrap()
@@ -1140,7 +1169,7 @@ async fn shared_coffee_table_multi_copy_folders_text_and_late_join_sync() {
         .client()
         .remove_table_item(circle_id.clone(), folder_item.id)
         .unwrap();
-    let fam_removed = recv_until(&mut fam_hub, Duration::from_secs(2), |n| {
+    let fam_removed = recv_until(&mut fam_hub, PATIENCE, |n| {
         matches!(n, HubNotification::TableItemRemoved { source, payload_id, .. } if *payload_id == folder_item.id && *source == folder_item.source)
     })
     .await;
@@ -1213,14 +1242,14 @@ async fn live_hub_direct_circle_invite_offer_and_reply_roundtrip() {
         .unwrap();
 
     assert!(
-        recv_until(&mut inviter_hub, Duration::from_secs(2), |n| {
+        recv_until(&mut inviter_hub, PATIENCE, |n| {
             matches!(n, HubNotification::PeerConnected(_))
         })
         .await
         .is_some()
     );
     assert!(
-        recv_until(&mut invitee_hub, Duration::from_secs(2), |n| {
+        recv_until(&mut invitee_hub, PATIENCE, |n| {
             matches!(n, HubNotification::PeerConnected(_))
         })
         .await
@@ -1240,7 +1269,7 @@ async fn live_hub_direct_circle_invite_offer_and_reply_roundtrip() {
         .send_circle_invite(DeviceId::new("invitee-win"), offer.clone())
         .expect("send circle invite");
 
-    let received = recv_until(&mut invitee_hub, Duration::from_secs(2), |n| {
+    let received = recv_until(&mut invitee_hub, PATIENCE, |n| {
         matches!(n, HubNotification::CircleInviteReceived { .. })
     })
     .await
@@ -1264,7 +1293,7 @@ async fn live_hub_direct_circle_invite_offer_and_reply_roundtrip() {
         .send_circle_invite_reply(DeviceId::new("inviter-mac"), reply.clone())
         .expect("send circle invite reply");
 
-    let replied = recv_until(&mut inviter_hub, Duration::from_secs(2), |n| {
+    let replied = recv_until(&mut inviter_hub, PATIENCE, |n| {
         matches!(n, HubNotification::CircleInviteReplied { .. })
     })
     .await

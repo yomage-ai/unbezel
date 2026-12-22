@@ -4,10 +4,23 @@
 //! and dispatch user intent through [`MobileAction`], keeping business rules, copy, filtering,
 //! target locking, and coffee-table projection strictly in sync.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::PathBuf,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::ledger::{TableLedger, all_exist};
+
+/// Opening a picture fetches its original without another tap up to this size.
+const AUTO_FETCH_LIMIT: u64 = 64 * 1024 * 1024;
+
+// Shared positions are relative. These constants place them on a 650-wide logical canvas.
+const SPACE_WIDTH: f32 = 478.0;
+const SPACE_UNIT_Y: f32 = 256.0;
+const SPACE_MARGIN: f32 = 16.0;
 
 /// Per-platform presentation configuration for minor OS-specific copy differences.
 #[derive(Debug, Clone)]
@@ -50,6 +63,25 @@ pub fn peer_title(raw: &str) -> String {
         }
     }
     raw.to_owned()
+}
+
+/// Returns the address when a note is nothing but one web link.
+fn web_link(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let rest = text
+        .strip_prefix("https://")
+        .or_else(|| text.strip_prefix("http://"))?;
+    (!rest.is_empty() && !text.contains(char::is_whitespace)).then_some(text)
+}
+
+fn is_image_name(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            ["jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp"]
+                .contains(&e.to_ascii_lowercase().as_str())
+        })
 }
 
 /// Normalizes a platform label for display (`macos` -> `macOS`, `ios` -> `iOS`).
@@ -240,9 +272,21 @@ pub enum MobileAction {
         text: String,
         request_id: String,
     },
+    /// Shows a placeholder while the host copies the picked files into its cache.
+    TableUploadStart {
+        circle: String,
+        request_id: String,
+        name: String,
+        count: usize,
+    },
+    TableUploadFail {
+        request_id: String,
+        message: String,
+    },
+    /// Publishes staged copies as one card. The host deletes each on `staged_cleanup`.
     TablePostFile {
         circle: String,
-        path: String,
+        paths: Vec<String>,
         request_id: String,
         #[serde(default)]
         width: Option<u32>,
@@ -258,6 +302,22 @@ pub enum MobileAction {
     TableRecallCard {
         circle: String,
         key: String,
+    },
+    /// `x` and `y` use the same logical canvas as `TableCardUi::spatial_x` and `spatial_y`.
+    TableMoveCard {
+        circle: String,
+        key: String,
+        x: f32,
+        y: f32,
+    },
+    TableArrange {
+        circle: String,
+    },
+    /// Clears the unread count. `done` also drops the "new" marks when the user leaves.
+    TableMarkSeen {
+        circle: String,
+        #[serde(default)]
+        done: bool,
     },
     TableSetMessage {
         #[serde(default)]
@@ -313,6 +373,12 @@ pub enum MobileSidebandEvent {
     TableFilesSaved {
         paths: Vec<String>,
         hashes: Vec<String>,
+    },
+    /// New cards from someone else. Never carries note text.
+    TableArrived {
+        circle: String,
+        title: String,
+        message: String,
     },
 }
 
@@ -481,6 +547,9 @@ pub struct RemoteUiSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoffeeTableUiSnapshot {
+    /// False until the runtime has reported the saved tables once.
+    pub loaded: bool,
+    pub unread_total: usize,
     pub circles: Vec<TableCircleUi>,
     pub active_circle_id: String,
     pub active_circle_title: String,
@@ -496,6 +565,7 @@ pub struct CoffeeTableUiSnapshot {
     pub members: Vec<TablePartyUi>,
     pub invite_candidates: Vec<InviteCandidateUi>,
     pub cards: Vec<TableCardUi>,
+    pub uploads: Vec<TableUploadUi>,
     #[serde(default)]
     pub all_preview_keys: Vec<String>,
 }
@@ -504,6 +574,17 @@ pub struct CoffeeTableUiSnapshot {
 pub struct TableCircleUi {
     pub id: String,
     pub title: String,
+    pub unread: usize,
+}
+
+/// Files being copied or published. Replaced by the real card once it is on the table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableUploadUi {
+    pub id: String,
+    pub circle: String,
+    pub name: String,
+    pub count: usize,
+    pub status_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,6 +618,13 @@ pub struct InviteCandidateUi {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TableCardUi {
     pub key: String,
+    /// `note`, `link`, `image`, `file` or `files`.
+    pub kind: String,
+    /// The address when `kind` is `link`, otherwise empty.
+    pub link: String,
+    pub fresh: bool,
+    pub selectable: bool,
+    pub auto_fetch: bool,
     pub circle: String,
     pub name: String,
     pub owner: String,
@@ -640,6 +728,7 @@ struct TableCardState {
     fraction: Option<f64>,
     rate: u64,
     failed: bool,
+    fresh: bool,
     files: Vec<String>,
 }
 
@@ -699,6 +788,9 @@ pub struct MobileUiStore {
     table_invitation: Option<TableInvitationUi>,
     table_message: String,
     table_message_circle: Option<String>,
+    table_uploads: Vec<TableUploadUi>,
+    table_loaded: bool,
+    ledger: TableLedger,
 }
 
 impl MobileUiStore {
@@ -749,7 +841,15 @@ impl MobileUiStore {
             table_invitation: None,
             table_message: String::new(),
             table_message_circle: None,
+            table_uploads: Vec::new(),
+            table_loaded: false,
+            ledger: TableLedger::default(),
         }
+    }
+
+    /// Remembers seen and downloaded cards in `file`. Call before the first runtime event.
+    pub fn open_ledger(&mut self, file: PathBuf, inbox: PathBuf) {
+        self.ledger = TableLedger::open(file, inbox);
     }
 
     pub fn snapshot_version(&self) -> u64 {
@@ -1094,6 +1194,19 @@ impl MobileUiStore {
         let has_online_files = active_cards_raw
             .iter()
             .any(|c| c.text.is_empty() && c.online);
+        let circles: Vec<TableCircleUi> = self
+            .table_circles
+            .iter()
+            .map(|c| TableCircleUi {
+                unread: self.unread(&c.id),
+                ..c.clone()
+            })
+            .collect();
+        let unread_total = circles.iter().map(|c| c.unread).sum();
+        let audience = match active_members.len() {
+            0 | 1 => "仅我的设备可见".to_owned(),
+            n => format!("{n} 位成员可见"),
+        };
 
         let cards: Vec<TableCardUi> = active_cards_raw
             .iter()
@@ -1102,7 +1215,9 @@ impl MobileUiStore {
                 let offline = card.text.is_empty() && !card.online && card.files.is_empty();
                 let size_text = format_byte_size(card.size);
                 let mut meta_parts = Vec::with_capacity(3);
-                if !card.owner.is_empty() {
+                if card.mine {
+                    meta_parts.push("我放的".to_owned());
+                } else if !card.owner.is_empty() {
                     meta_parts.push(card.owner.clone());
                 }
                 if card.count > 1 {
@@ -1115,12 +1230,12 @@ impl MobileUiStore {
 
                 let slot = card.slot.unwrap_or(idx);
                 let spatial_x = match card.position {
-                    Some([px, _]) => px * 478.0 + 16.0,
-                    None => ((slot % 3) as f32 / 2.0) * 478.0 + 16.0,
+                    Some([px, _]) => px * SPACE_WIDTH + SPACE_MARGIN,
+                    None => ((slot % 3) as f32 / 2.0) * SPACE_WIDTH + SPACE_MARGIN,
                 };
                 let spatial_y = match card.position {
-                    Some([_, py]) => py * 256.0 + 16.0,
-                    None => (slot / 3) as f32 * 174.0 + 16.0,
+                    Some([_, py]) => py * SPACE_UNIT_Y + SPACE_MARGIN,
+                    None => (slot / 3) as f32 * 174.0 + SPACE_MARGIN,
                 };
 
                 let progress_text = card.fraction.map(|frac| {
@@ -1133,30 +1248,48 @@ impl MobileUiStore {
                     format!("{pct}%  {rate_str}")
                 });
 
-                let status_label = if offline {
-                    "来源设备离线"
+                let link = web_link(&card.text);
+                let kind = if link.is_some() {
+                    "link"
+                } else if !card.text.is_empty() {
+                    "note"
+                } else if card.count > 1 {
+                    "files"
+                } else if card.has_preview || is_image_name(&card.name) {
+                    "image"
+                } else {
+                    "file"
+                };
+                // The publisher already owns the original, so it is opened, not downloaded.
+                let primary_action_label = if link.is_some() {
+                    "打开链接"
                 } else if !card.text.is_empty() {
                     "复制"
                 } else if card.failed {
                     "重试"
-                } else if !card.files.is_empty() {
-                    "已下载 · 打开"
-                } else {
-                    "↓ 下载"
-                };
-
-                let primary_action_label = if !card.text.is_empty() {
-                    "复制"
-                } else if !card.files.is_empty() {
+                } else if card.mine || !card.files.is_empty() {
                     "打开"
-                } else if card.failed {
-                    "重试"
                 } else {
                     "下载"
+                };
+                let status_label = if offline {
+                    "来源设备离线"
+                } else {
+                    primary_action_label
                 };
 
                 TableCardUi {
                     key: card.key.clone(),
+                    kind: kind.to_owned(),
+                    link: link.unwrap_or_default().to_owned(),
+                    fresh: card.fresh,
+                    selectable: card.text.is_empty() && !offline,
+                    auto_fetch: card.has_preview
+                        && card.text.is_empty()
+                        && card.online
+                        && card.files.is_empty()
+                        && card.fraction.is_none()
+                        && card.size <= AUTO_FETCH_LIMIT,
                     circle: card.circle.clone(),
                     name: card.name.clone(),
                     owner: card.owner.clone(),
@@ -1196,7 +1329,7 @@ impl MobileUiStore {
         let (empty_title, empty_subtitle) = if ready {
             (
                 "茶几上还没有内容".to_owned(),
-                "点击右上角的加号，放一张照片或一份文件".to_owned(),
+                "用下方按钮放照片、文件或便签".to_owned(),
             )
         } else {
             (
@@ -1269,7 +1402,9 @@ impl MobileUiStore {
                 request_seq: self.screen_request,
             },
             table: CoffeeTableUiSnapshot {
-                circles: self.table_circles.clone(),
+                loaded: self.table_loaded,
+                unread_total,
+                circles,
                 active_circle_id: active_id,
                 active_circle_title: active_title,
                 can_switch_circle: self.table_circles.len() > 1,
@@ -1278,12 +1413,18 @@ impl MobileUiStore {
                 has_online_files,
                 empty_title,
                 empty_subtitle,
-                footer_hint: "茶几成员可见 · 原件由发布设备提供".to_owned(),
+                footer_hint: format!("{audience} · 原件由发布设备提供"),
                 message: visible_table_message,
                 invitation: self.table_invitation.clone(),
                 members: active_members,
                 invite_candidates,
                 cards,
+                uploads: self
+                    .table_uploads
+                    .iter()
+                    .filter(|u| u.circle == self.table_active_circle)
+                    .cloned()
+                    .collect(),
                 all_preview_keys,
             },
         }
@@ -1861,6 +2002,12 @@ impl MobileUiStore {
                 }
                 false
             }
+            "posted" => {
+                let id = data.get("request_id").and_then(Value::as_str);
+                let before = self.table_uploads.len();
+                self.table_uploads.retain(|u| Some(u.id.as_str()) != id);
+                self.table_uploads.len() != before
+            }
             "invitation" => {
                 let Some(token) = data.get("token").and_then(Value::as_str) else {
                     return false;
@@ -1931,6 +2078,7 @@ impl MobileUiStore {
                                 Some(TableCircleUi {
                                     id: arr[0].as_str()?.to_owned(),
                                     title: arr[1].as_str()?.to_owned(),
+                                    unread: 0,
                                 })
                             })
                             .collect()
@@ -2001,8 +2149,13 @@ impl MobileUiStore {
                                 fraction: None,
                                 rate: 0,
                                 failed: false,
-                                files: Vec::new(),
+                                fresh: false,
+                                files: self.ledger.files(key),
                             });
+                        // The user may have cleaned up the inbox in the meantime.
+                        if !card.files.is_empty() && !all_exist(&card.files) {
+                            card.files.clear();
+                        }
                         if let Some(online) = row.get("online").and_then(Value::as_bool) {
                             card.online = online;
                             card.mine = row
@@ -2032,6 +2185,7 @@ impl MobileUiStore {
                         self.table_cards.push(card);
                     }
                 }
+                self.track_arrivals(sidebands);
 
                 if !self
                     .table_circles
@@ -2109,7 +2263,9 @@ impl MobileUiStore {
                     }
                     "saved" => {
                         card.fraction = None;
+                        card.failed = false;
                         let circle = card.circle.clone();
+                        let mine = card.mine;
                         let paths: Vec<String> = data
                             .get("paths")
                             .and_then(Value::as_array)
@@ -2138,6 +2294,12 @@ impl MobileUiStore {
                                 },
                             );
                         card.files.clone_from(&paths);
+                        self.ledger.record_files(key, &paths);
+                        self.ledger.save();
+                        // Opening your own card only unpacks the local original.
+                        if mine {
+                            return true;
+                        }
                         self.table_message
                             .clone_from(&self.config.table_saved_message);
                         self.table_message_circle = Some(circle);
@@ -2166,6 +2328,67 @@ impl MobileUiStore {
                     _ => false,
                 }
             }
+        }
+    }
+
+    fn unread(&self, circle: &str) -> usize {
+        self.table_cards
+            .iter()
+            .filter(|c| c.circle == circle && !c.mine && !self.ledger.is_seen(circle, &c.key))
+            .count()
+    }
+
+    fn has_table(&self, circle: &str) -> bool {
+        self.table_circles.iter().any(|c| c.id == circle)
+    }
+
+    /// Compares a fresh catalog with what the user has already seen on this device.
+    fn track_arrivals(&mut self, sidebands: &mut Vec<MobileSidebandEvent>) {
+        // Everything already on a table when it first appears here counts as read.
+        let first_seen: HashSet<String> = self
+            .table_circles
+            .iter()
+            .filter(|c| !self.ledger.knows_table(&c.id))
+            .map(|c| c.id.clone())
+            .collect();
+        for circle in &first_seen {
+            self.ledger.add_table(circle);
+        }
+        let mut arrivals: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+        for card in &mut self.table_cards {
+            if card.mine || first_seen.contains(&card.circle) {
+                self.ledger.mark_seen(&card.circle, &card.key);
+            } else if !card.fresh && !self.ledger.is_seen(&card.circle, &card.key) {
+                card.fresh = true;
+                let entry = arrivals.entry(card.circle.clone()).or_default();
+                entry.0 += 1;
+                entry.1.insert(card.owner.clone());
+            }
+        }
+        let tables = self.table_circles.iter().map(|c| c.id.as_str()).collect();
+        let cards = self.table_cards.iter().map(|c| c.key.as_str()).collect();
+        self.ledger.retain(&tables, &cards);
+        self.ledger.save();
+        self.table_uploads
+            .retain(|u| self.table_circles.iter().any(|c| c.id == u.circle));
+
+        // Unread cards restored from disk at startup were announced before the restart.
+        if !std::mem::replace(&mut self.table_loaded, true) {
+            return;
+        }
+        for (circle, (count, owners)) in arrivals {
+            let Some(table) = self.table_circles.iter().find(|c| c.id == circle) else {
+                continue;
+            };
+            let who = match owners.len() {
+                1 => owners.into_iter().next().unwrap_or_default(),
+                n => format!("{n} 台设备"),
+            };
+            sidebands.push(MobileSidebandEvent::TableArrived {
+                title: table.title.clone(),
+                circle,
+                message: format!("{who} 放了 {count} 项新内容"),
+            });
         }
     }
 
@@ -2694,7 +2917,7 @@ impl MobileUiStore {
                 text,
                 request_id,
             } => {
-                if !text.trim().is_empty() && circle == self.table_active_circle {
+                if !text.trim().is_empty() && self.has_table(&circle) {
                     out.forward_request = Some(json!({
                         "action": "table",
                         "request": {
@@ -2706,19 +2929,65 @@ impl MobileUiStore {
                     }));
                 }
             }
+            MobileAction::TableUploadStart {
+                circle,
+                request_id,
+                name,
+                count,
+            } => {
+                if self.has_table(&circle) {
+                    self.table_uploads.retain(|u| u.id != request_id);
+                    self.table_uploads.insert(
+                        0,
+                        TableUploadUi {
+                            id: request_id,
+                            circle,
+                            name,
+                            count,
+                            status_text: "正在读取".to_owned(),
+                        },
+                    );
+                    out.snapshot_changed = true;
+                }
+            }
+            MobileAction::TableUploadFail {
+                request_id,
+                message,
+            } => {
+                if let Some(at) = self.table_uploads.iter().position(|u| u.id == request_id) {
+                    let upload = self.table_uploads.remove(at);
+                    self.table_message = message;
+                    self.table_message_circle = Some(upload.circle);
+                    out.snapshot_changed = true;
+                }
+            }
             MobileAction::TablePostFile {
                 circle,
-                path,
+                paths,
                 request_id,
                 width,
                 height,
                 rgba,
             } => {
-                if self.table_circles.iter().any(|c| c.id == circle) {
+                if paths.is_empty() || !self.has_table(&circle) {
+                    self.table_uploads.retain(|u| u.id != request_id);
+                    out.sidebands.extend(
+                        paths
+                            .into_iter()
+                            .map(|path| MobileSidebandEvent::StagedCleanup { path }),
+                    );
+                    out.snapshot_changed = true;
+                    out.error = Some("茶几已不可用，内容未放入".to_owned());
+                } else {
+                    if let Some(upload) = self.table_uploads.iter_mut().find(|u| u.id == request_id)
+                    {
+                        "正在放入".clone_into(&mut upload.status_text);
+                        out.snapshot_changed = true;
+                    }
                     let mut req = json!({
                         "action": "post",
                         "circle": circle,
-                        "path": path,
+                        "staged": paths,
                         "request_id": request_id,
                     });
                     if let (Some(w), Some(h), Some(px)) = (width, height, rgba) {
@@ -2733,12 +3002,14 @@ impl MobileUiStore {
                 }
             }
             MobileAction::TableTakeCard { circle, key } => {
+                // A second download would only leave a renamed duplicate in the inbox.
                 let can_take = self.table_cards.iter().any(|c| {
                     c.circle == circle
                         && c.key == key
                         && c.text.is_empty()
                         && c.online
                         && c.fraction.is_none()
+                        && !all_exist(&c.files)
                 });
                 if can_take {
                     out.forward_request = Some(json!({
@@ -2760,6 +3031,59 @@ impl MobileUiStore {
                         "key": key,
                     },
                 }));
+            }
+            MobileAction::TableMoveCard { circle, key, x, y } => {
+                let top = self
+                    .table_cards
+                    .iter()
+                    .filter(|c| c.circle == circle)
+                    .map(|c| c.revision)
+                    .max()
+                    .unwrap_or(0);
+                let card = self
+                    .table_cards
+                    .iter_mut()
+                    .find(|c| c.circle == circle && c.key == key);
+                if let Some(card) = card
+                    && x.is_finite()
+                    && y.is_finite()
+                {
+                    let position = [
+                        ((x - SPACE_MARGIN) / SPACE_WIDTH).clamp(0.0, 1.0),
+                        ((y - SPACE_MARGIN) / SPACE_UNIT_Y).clamp(0.0, 256.0),
+                    ];
+                    // Keep the card where it was dropped until the catalog confirms it.
+                    card.position = Some(position);
+                    card.revision = top.saturating_add(1);
+                    out.snapshot_changed = true;
+                    out.forward_request = Some(json!({
+                        "action": "table",
+                        "request": {
+                            "action": "layout",
+                            "circle": circle,
+                            "key": key,
+                            "position": position,
+                        },
+                    }));
+                }
+            }
+            MobileAction::TableArrange { circle } => {
+                if self.has_table(&circle) {
+                    out.forward_request = Some(json!({
+                        "action": "table",
+                        "request": { "action": "arrange", "circle": circle },
+                    }));
+                }
+            }
+            MobileAction::TableMarkSeen { circle, done } => {
+                for card in self.table_cards.iter_mut().filter(|c| c.circle == circle) {
+                    out.snapshot_changed |= self.ledger.mark_seen(&circle, &card.key);
+                    if done && card.fresh {
+                        card.fresh = false;
+                        out.snapshot_changed = true;
+                    }
+                }
+                self.ledger.save();
             }
             MobileAction::TableSetMessage { circle, message } => {
                 self.table_message = message;
@@ -2810,7 +3134,12 @@ impl MobileUiStore {
                 | MobileAction::TablePostFile { .. }
                 | MobileAction::TableTakeCard { .. }
                 | MobileAction::TableRecallCard { .. }
+                | MobileAction::TableMoveCard { .. }
+                | MobileAction::TableArrange { .. }
         ) {
+            if let MobileAction::TablePostFile { request_id, .. } = action {
+                self.table_uploads.retain(|u| u.id != *request_id);
+            }
             err.clone_into(&mut self.table_message);
             self.table_message_circle = None;
         } else {
@@ -3319,6 +3648,9 @@ mod tests {
         assert!((snap.table.cards[0].spatial_x - 255.0).abs() < 0.01);
         assert!((snap.table.cards[0].spatial_y - 190.0).abs() < 0.01);
 
+        let photo = scratch("retained").join("photo.jpg");
+        std::fs::write(&photo, b"photo").unwrap();
+        let photo = photo.to_string_lossy().into_owned();
         // Save file and verify a subsequent catalog refresh retains local file path without re-emitting preview.
         store.apply_runtime_event(&json!({
             "type": "personal",
@@ -3326,7 +3658,7 @@ mod tests {
             "payload": {
                 "event": "saved",
                 "key": "k1",
-                "paths": ["/tmp/photo.jpg"],
+                "paths": [photo],
                 "hash": "abc"
             }
         }));
@@ -3357,8 +3689,8 @@ mod tests {
         }));
         assert!(second_events.is_empty());
         let after = store.snapshot();
-        assert_eq!(after.table.cards[0].files, vec!["/tmp/photo.jpg"]);
-        assert_eq!(after.table.cards[0].status_label, "已下载 · 打开");
+        assert_eq!(after.table.cards[0].files, vec![photo]);
+        assert_eq!(after.table.cards[0].status_label, "打开");
 
         // Evicting a cached preview allows a subsequent catalog refresh to re-emit it.
         store.prepare_action(MobileAction::TablePreviewEvicted {
@@ -3407,6 +3739,202 @@ mod tests {
             }
         }));
         assert!(store.snapshot().table.all_preview_keys.is_empty());
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "unbezel-projection-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn table_event(store: &mut MobileUiStore, payload: &Value) -> Vec<MobileSidebandEvent> {
+        store
+            .apply_runtime_event(&json!({"type":"personal","event":"table","payload":payload}))
+            .1
+    }
+
+    fn row(key: &str, mine: bool) -> Value {
+        json!({"key":key,"circle":"c1","name":format!("{key}.bin"),"owner":"Unbezel (Pixel)",
+            "text":"","size":10,"count":1,"mine":mine,"online":true,"slot":0,"revision":1})
+    }
+
+    fn catalog(cards: &[Value]) -> Value {
+        json!({"event":"catalog","circles":[["c1","我家"]],"cards":cards,
+            "members":[{"id":"c1","circle":"c1","label":"Me","mine":true}]})
+    }
+
+    fn arrivals(events: &[MobileSidebandEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                MobileSidebandEvent::TableArrived { message, .. } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unread_cards_are_announced_once_and_survive_restart() {
+        let dir = scratch("unread");
+        let open = || {
+            let mut store = MobileUiStore::new(MobileUiConfig::android(), "SELF".into());
+            store.open_ledger(dir.join("ui.json"), dir.clone());
+            store
+        };
+        let mut store = open();
+        assert!(!store.snapshot().table.loaded);
+        // Content that was there before this device joined is not news.
+        let first = table_event(&mut store, &catalog(&[row("old", false)]));
+        assert!(arrivals(&first).is_empty());
+        assert!(store.snapshot().table.loaded);
+        assert_eq!(store.snapshot().table.unread_total, 0);
+
+        let cards = [
+            row("a", false),
+            row("b", false),
+            row("me", true),
+            row("old", false),
+        ];
+        let added = table_event(&mut store, &catalog(&cards));
+        assert_eq!(arrivals(&added), ["Pixel 放了 2 项新内容"]);
+        assert!(arrivals(&table_event(&mut store, &catalog(&cards))).is_empty());
+        assert_eq!(store.snapshot().table.circles[0].unread, 2);
+
+        // A restart keeps the count without announcing the same cards again.
+        let mut store = open();
+        assert!(arrivals(&table_event(&mut store, &catalog(&cards))).is_empty());
+        assert_eq!(store.snapshot().table.unread_total, 2);
+
+        let seen = |done| MobileAction::TableMarkSeen {
+            circle: "c1".into(),
+            done,
+        };
+        assert!(store.prepare_action(seen(false)).snapshot_changed);
+        let table = store.snapshot().table;
+        assert_eq!(table.unread_total, 0);
+        assert!(table.cards[0].fresh && !table.cards[2].fresh);
+        assert!(!store.prepare_action(seen(false)).snapshot_changed);
+        assert!(store.prepare_action(seen(true)).snapshot_changed);
+        assert!(store.snapshot().table.cards.iter().all(|c| !c.fresh));
+
+        let mut store = open();
+        table_event(&mut store, &catalog(&cards));
+        assert_eq!(store.snapshot().table.unread_total, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn downloads_survive_restart_until_the_file_is_removed() {
+        let dir = scratch("downloads");
+        let file = dir.join("a.bin");
+        std::fs::write(&file, b"data").unwrap();
+        let open = || {
+            let mut store = MobileUiStore::new(MobileUiConfig::ios(), "SELF".into());
+            store.open_ledger(dir.join("ui.json"), dir.clone());
+            table_event(&mut store, &catalog(&[row("a", false), row("me", true)]));
+            store
+        };
+        let take = || MobileAction::TableTakeCard {
+            circle: "c1".into(),
+            key: "a".into(),
+        };
+        let mut store = open();
+        assert_eq!(store.snapshot().table.cards[0].primary_action_label, "下载");
+        assert_eq!(store.snapshot().table.cards[1].primary_action_label, "打开");
+        assert_eq!(store.snapshot().table.cards[1].meta_text, "我放的 · 10 B");
+        assert!(store.prepare_action(take()).forward_request.is_some());
+        table_event(
+            &mut store,
+            &json!({"event":"saved","key":"a","paths":[file],"hash":"h"}),
+        );
+        // The record is relative because iOS relocates the app container.
+        let raw = std::fs::read_to_string(dir.join("ui.json")).unwrap();
+        assert!(raw.contains(r#"["a.bin"]"#), "{raw}");
+
+        let mut store = open();
+        assert_eq!(store.snapshot().table.cards[0].primary_action_label, "打开");
+        assert!(store.prepare_action(take()).forward_request.is_none());
+
+        std::fs::remove_file(&file).unwrap();
+        assert!(store.prepare_action(take()).forward_request.is_some());
+        let store = open();
+        assert_eq!(store.snapshot().table.cards[0].primary_action_label, "下载");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn uploads_show_a_placeholder_until_the_runtime_confirms_them() {
+        let mut store = MobileUiStore::new(MobileUiConfig::android(), "SELF".into());
+        let start = |circle: &str| MobileAction::TableUploadStart {
+            circle: circle.into(),
+            request_id: "r1".into(),
+            name: "a.jpg".into(),
+            count: 2,
+        };
+        let post = |circle: &str| MobileAction::TablePostFile {
+            circle: circle.into(),
+            paths: vec!["/cache/a.jpg".into(), "/cache/b.jpg".into()],
+            request_id: "r1".into(),
+            width: None,
+            height: None,
+            rgba: None,
+        };
+        assert!(!store.prepare_action(start("c1")).snapshot_changed);
+        table_event(&mut store, &catalog(&[]));
+        store.prepare_action(start("c1"));
+        assert_eq!(store.snapshot().table.uploads[0].status_text, "正在读取");
+        let request = store.prepare_action(post("c1")).forward_request.unwrap();
+        assert_eq!(request["request"]["staged"].as_array().unwrap().len(), 2);
+        assert_eq!(store.snapshot().table.uploads[0].status_text, "正在放入");
+        table_event(
+            &mut store,
+            &json!({"event":"posted","circle":"c1","request_id":"r1","ok":true}),
+        );
+        assert!(store.snapshot().table.uploads.is_empty());
+
+        store.prepare_action(start("c1"));
+        store.prepare_action(MobileAction::TableUploadFail {
+            request_id: "r1".into(),
+            message: "读取文件失败".into(),
+        });
+        assert!(store.snapshot().table.uploads.is_empty());
+        assert_eq!(store.snapshot().table.message, "读取文件失败");
+
+        // Leaving the table while files are being copied must release both copies.
+        let gone = store.prepare_action(post("other"));
+        assert!(gone.forward_request.is_none() && gone.error.is_some());
+        assert_eq!(gone.sidebands.len(), 2);
+    }
+
+    #[test]
+    fn moving_a_card_uses_the_same_coordinates_that_are_displayed() {
+        let mut store = MobileUiStore::new(MobileUiConfig::android(), "SELF".into());
+        table_event(&mut store, &catalog(&[row("a", false), row("b", false)]));
+        let moved = store.prepare_action(MobileAction::TableMoveCard {
+            circle: "c1".into(),
+            key: "a".into(),
+            x: 255.0,
+            y: 272.0,
+        });
+        let request = moved.forward_request.unwrap();
+        assert_eq!(request["request"]["position"], json!([0.5, 1.0]));
+        let card = store.snapshot().table.cards[0].clone();
+        assert!((card.spatial_x - 255.0).abs() < 0.01 && (card.spatial_y - 272.0).abs() < 0.01);
+        assert!(card.layer > store.snapshot().table.cards[1].layer);
+    }
+
+    #[test]
+    fn only_a_note_that_is_a_single_web_address_becomes_a_link() {
+        assert_eq!(web_link(" https://a.cn/x \n"), Some("https://a.cn/x"));
+        assert_eq!(web_link("https://a.cn 看这个"), None);
+        assert_eq!(web_link("https://"), None);
+        assert_eq!(web_link("javascript:alert(1)"), None);
     }
 
     #[test]

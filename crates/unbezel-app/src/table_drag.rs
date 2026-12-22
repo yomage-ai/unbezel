@@ -8,7 +8,7 @@ use std::{
 
 use tokio::sync::mpsc::UnboundedSender;
 use unbezel_platform::PrepareDroppedFile;
-use unbezel_transport::sanitize_relative_path;
+use unbezel_transport::{sanitize_relative_path, storage::persist};
 
 use crate::{backend::UiCommand, state::SharedTableItemInfo};
 
@@ -164,7 +164,7 @@ pub(crate) fn save_as(item: &SharedTableItemInfo, tx: UnboundedSender<UiCommand>
             let parent = dest.parent().ok_or("保存路径无效")?;
             let tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
             std::fs::copy(&source, tmp.path()).map_err(|e| e.to_string())?;
-            tmp.persist(&dest).map_err(|e| e.error.to_string())?;
+            persist(tmp, &dest).map_err(|e| e.to_string())?;
             Ok(dest)
         };
         let _ = tx.send(UiCommand::TableSaveFinished(copy()));

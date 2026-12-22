@@ -1,0 +1,2 @@
+[alias]
+perf-gate = "run --release --locked -p unbezel-perf -- check"

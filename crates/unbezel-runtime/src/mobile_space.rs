@@ -24,6 +24,7 @@ use unbezel_proto::{
 };
 use unbezel_transport::{
     NodeIdentity, PeerSession, PersonalLink, QuicConfig, QuicNode, TrustStore,
+    storage::write_atomic,
 };
 
 use crate::{
@@ -1430,15 +1431,7 @@ fn save_peer_addrs(path: &Path, addrs: &HashMap<String, Vec<SocketAddr>>) {
     let Ok(bytes) = serde_json::to_vec(addrs) else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
-            use std::io::Write;
-            if tmp.write_all(&bytes).is_ok() {
-                let _ = tmp.persist(path);
-            }
-        }
-    }
+    let _ = write_atomic(path, &bytes);
 }
 
 /// Ephemeral one-shot QUIC OTP pusher reusing an existing live `PersonalSpace` instance so
@@ -1809,4 +1802,5 @@ async fn send_otp_legacy(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "tests move files to provoke save failures")]
 mod tests;

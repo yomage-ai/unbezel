@@ -662,6 +662,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2448,6 +2454,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "proptest"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
+dependencies = [
+ "bitflags 2.13.2",
+ "chacha20",
+ "core_detect",
+ "num-traits",
+ "rand",
+ "rand_xorshift",
+ "regex-syntax",
+ "unarray",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2566,6 +2588,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_xorshift"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
+dependencies = [
+ "rand_core",
+]
+
+[[package]]
 name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2624,6 +2655,12 @@ checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
 ]
+
+[[package]]
+name = "regex-syntax"
+version = "0.8.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
@@ -3518,8 +3555,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
+
+[[package]]
 name = "unbezel-android"
-version = "0.2.15"
+version = "0.2.17"
 dependencies = [
  "jni 0.21.1",
  "serde_json",
@@ -3531,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-app"
-version = "0.2.15"
+version = "0.2.17"
 dependencies = [
  "base64 0.22.1",
  "cpui",
@@ -3548,6 +3591,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "tiny-skia",
  "tokio",
  "unbezel-platform",
  "unbezel-proto",
@@ -3559,7 +3603,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-cli"
-version = "0.2.15"
+version = "0.2.17"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
@@ -3573,15 +3617,16 @@ dependencies = [
 
 [[package]]
 name = "unbezel-core"
-version = "0.2.15"
+version = "0.2.17"
 dependencies = [
+ "proptest",
  "thiserror 2.0.21",
  "unbezel-proto",
 ]
 
 [[package]]
 name = "unbezel-ios"
-version = "0.2.15"
+version = "0.2.17"
 dependencies = [
  "serde_json",
  "tokio",
@@ -3593,7 +3638,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-mobile"
-version = "0.2.15"
+version = "0.2.17"
 dependencies = [
  "serde",
  "serde_json",
@@ -3606,7 +3651,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-perf"
-version = "0.2.15"
+version = "0.2.17"
 dependencies = [
  "blake3",
  "serde",
@@ -3621,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-platform"
-version = "0.2.15"
+version = "0.2.17"
 dependencies = [
  "png",
  "serde",
@@ -3635,7 +3680,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-proto"
-version = "0.2.15"
+version = "0.2.17"
 dependencies = [
  "postcard",
  "serde",
@@ -3644,7 +3689,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-runtime"
-version = "0.2.15"
+version = "0.2.17"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3665,7 +3710,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-transport"
-version = "0.2.15"
+version = "0.2.17"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3680,6 +3725,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "unbezel-proto",

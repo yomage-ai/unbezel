@@ -18,7 +18,11 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   build-macos:
+    needs: checks
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     strategy:
       fail-fast: false
@@ -31,7 +35,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
@@ -87,11 +91,12 @@ jobs:
             dist/Unbezel-*-darwin-*.tar.gz
 
   build-windows:
+    needs: checks
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Build Windows Desktop & CLI
         run: cargo build --release -p unbezel-app -p unbezel-cli
@@ -121,6 +126,7 @@ jobs:
             dist/Unbezel-*-windows-x86_64.zip
 
   build-android:
+    needs: checks
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: ubuntu-latest
     steps:
@@ -132,7 +138,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.14.3"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
@@ -158,12 +164,13 @@ jobs:
           path: dist/Unbezel-*-android.apk
 
   build-ios-testflight:
+    needs: checks
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
@@ -185,11 +192,13 @@ jobs:
     needs: [build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        桌面端全面焕新视觉与交互体验：茶几小窗升级为暖纸单外壳（#FAF8F3 配柔和环境投影）并支持下拉切茶几防误投放，口袋卡片同步拍立得照片、便签图钉与手绘蓝线、钴蓝手册与复古磁带质感；未连接设备页新增与跨屏画布同源的浅点阵钴蓝光晕引导舞台；业务分组、全局横幅、传输记录、设置二级胶囊导航、深炭黑终端控制台、独立远程画面窗口及配对/邀请弹窗统一采用轻投影卡片与更清晰的层次排布。
+        Android 和 iOS 界面按桌面端重新设计：底部改为「设备」「共享茶几」「传输记录」三个标签，在设备上直接点「发文件」或「看画面」。茶几改为暖纸桌面和实物卡片，手机界面固定为浅色。
 
-        Android 端全面迁移至 Jetpack Compose（Material 3），重构连接、共享茶几、剪贴板与文件、设备画面、设置与日志界面，支持手机底部导航与平板侧栏自适应，并解决屏幕旋转后文件选择器目标丢失与空间视图双指缩放冲突，同时完整保留跨屏无障碍光标、NSD 发现与短信验证码自动同步能力。
+        手机端共享茶几更好用：多张照片或多个文件合成一张卡片，图片可全屏查看和左右切换，新增未读标记和便签草稿。可以从其他应用的系统分享菜单放到茶几。Android 在后台收到新内容时会发通知。
 
-        Android 与 iOS 端共用全新 Rust 移动端状态投影层（unbezel-mobile）：统一设备名册、附近设备过滤、目标锁定、剪贴板、共享茶几与远端画面解码确认门控，强化单调快照版本校验、大文件字节进度续期看门狗、多文件部分重试按路径去重以及同设备并发传输错误隔离。
+        收到同名文件时自动加编号，不再覆盖原来的文件。Windows 上杀毒软件短暂占用文件时会自动重试，减少保存失败和连接暂停。修复设备退出后仍留在其他设备名册里的问题。
+
+        桌面端更新茶几小窗、设置、传输记录、终端和配对弹窗的外观，未连接设备时新增引导画面。
 
         已通过「加入我的设备」配对的设备无需重新配对。仍在使用旧版连接或旧茶几的用户，请在升级前保存需要的文件和便签。旧配对和旧茶几记录会被清除，原文件和已下载的文件保留。
     runs-on: ubuntu-latest

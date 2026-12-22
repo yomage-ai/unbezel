@@ -14,6 +14,9 @@ use super::{
     updates::Report,
 };
 
+/// How long a departing device waits for a peer to apply its exit.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Serialize, Deserialize)]
 struct Hello {
     device: Device,
@@ -161,7 +164,7 @@ impl PersonalSpace {
         let space = self.clone();
         let session = session.clone();
         tokio::spawn(async move {
-            let _ = space.follow(&admitted, &fp, tx, rx, sent, published).await;
+            let _ = space.follow(&admitted, &session, tx, rx, sent, published).await;
             session.close("personal space link ended");
         });
         Ok(())
@@ -343,12 +346,13 @@ impl PersonalSpace {
     async fn follow(
         &self,
         admitted: &State,
-        fp: &str,
+        session: &PeerSession,
         mut tx: SendStream,
         mut rx: RecvStream,
         mut sent: Ids,
         mut published: Published,
     ) -> Result<()> {
+        let fp = &session.remote_fingerprint().full_hex();
         let layouts = published.positions.is_some();
         let reports = published.reports.is_some();
         let mut updates = self.state.subscribe();
@@ -377,9 +381,11 @@ impl PersonalSpace {
                         .map_err(|_| "发送名册超时")??;
                 }
                 if !state.active(&self.owner) {
-                    // An exit statement is the last thing this connection may send.
+                    // An exit statement is the last thing this connection may send. Closing
+                    // discards whatever the peer has not read yet, and a transport ACK does not
+                    // prove it was read. The peer closes once it has applied the exit.
                     let _ = tx.finish();
-                    let _ = timeout(Duration::from_secs(1), tx.stopped()).await;
+                    let _ = timeout(EXIT_TIMEOUT, session.closed()).await;
                     return Ok(());
                 }
                 updates.changed().await.map_err(|e| e.to_string())?;

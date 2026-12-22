@@ -8,6 +8,11 @@
 //! - Stage a detached applier copy and atomically swap `.app` bundles (macOS) or binaries
 //!   (Windows/Linux) with automatic rollback on failure.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "swapping installed files has its own retries and rollback"
+)]
+
 use std::{
     collections::HashMap,
     fs, io,
@@ -24,7 +29,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use unbezel_proto::{APP_VERSION, Platform};
-use unbezel_runtime::default_control_path;
 
 /// Default GitHub Releases manifest endpoint.
 pub(crate) const DEFAULT_MANIFEST_URL: &str =
@@ -298,10 +302,7 @@ pub(crate) fn verify_ed25519_signature(
 }
 
 fn updates_root_dir() -> PathBuf {
-    default_control_path()
-        .parent()
-        .map_or_else(|| PathBuf::from(".unbezel"), Path::to_path_buf)
-        .join("updates")
+    unbezel_transport::storage::data_dir().join("updates")
 }
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
@@ -1059,6 +1060,8 @@ pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
 /// with `--apply-update` so the running app can exit cleanly while the swap proceeds.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     if let InstallTarget::WindowsSetup { ref install_dir } = staged.target {
         let mut cmd = Command::new(&staged.staged_primary);
         cmd.args([
@@ -1081,7 +1084,6 @@ pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
         return Ok(());
     }
 
-    use std::time::{SystemTime, UNIX_EPOCH};
     let current_exe =
         std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
     let applier_dir = updates_root_dir().join("applier");

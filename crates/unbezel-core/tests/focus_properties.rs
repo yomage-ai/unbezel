@@ -1,0 +1,350 @@
+//! Random event orders against [`DeskEngine`], checked from the outside: a model applies every
+//! emitted effect the way the real peers and the local OS shell would, and must agree with the
+//! engine after each step.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use proptest::prelude::*;
+use unbezel_core::{
+    Alignment, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice, SpaceLayout,
+};
+use unbezel_proto::{
+    ButtonState, ControlMessage, DatagramFrame, DeviceCapabilities, DeviceId, DeviceInfo,
+    DeviceRole, DisplaySpec, Edge, KeyCode, KeyState, MouseButton, Platform,
+};
+
+const LOCAL: &str = "win";
+const PEERS: [&str; 2] = ["mac", "side"];
+
+/// Modifiers whose translation differs per platform and app, plus the keys of both escape gestures.
+const KEYS: [KeyCode; 8] = [
+    KeyCode::ControlLeft,
+    KeyCode::MetaLeft,
+    KeyCode::AltLeft,
+    KeyCode::ShiftLeft,
+    KeyCode::KeyA,
+    KeyCode::KeyC,
+    KeyCode::Escape,
+    KeyCode::Backspace,
+];
+const BUTTONS: [MouseButton; 2] = [MouseButton::Left, MouseButton::Right];
+
+#[derive(Debug, Clone)]
+enum Step {
+    Wait(u64),
+    Connect(usize),
+    Heartbeat(usize),
+    Disconnect(usize),
+    Remove(usize),
+    Focus(usize),
+    FocusLocal,
+    Escape,
+    /// Moves the pointer against an edge hard enough to cross once the dwell time has passed.
+    Push(Edge),
+    Move(f32, f32),
+    Key(usize, bool),
+    Button(usize, bool),
+    Foreground(usize, bool),
+    IdleTimeout(usize, bool),
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let peer = 0..PEERS.len();
+    let edge = prop_oneof![
+        Just(Edge::Left),
+        Just(Edge::Right),
+        Just(Edge::Top),
+        Just(Edge::Bottom)
+    ];
+    prop_oneof![
+        3 => (1..400u64).prop_map(Step::Wait),
+        2 => peer.clone().prop_map(Step::Connect),
+        3 => peer.clone().prop_map(Step::Heartbeat),
+        1 => peer.clone().prop_map(Step::Disconnect),
+        1 => peer.clone().prop_map(Step::Remove),
+        3 => peer.clone().prop_map(Step::Focus),
+        1 => Just(Step::FocusLocal),
+        1 => Just(Step::Escape),
+        3 => edge.prop_map(Step::Push),
+        2 => (-300.0..300.0f32, -300.0..300.0f32).prop_map(|(x, y)| Step::Move(x, y)),
+        8 => (0..KEYS.len(), any::<bool>()).prop_map(|(k, down)| Step::Key(k, down)),
+        3 => (0..BUTTONS.len(), any::<bool>()).prop_map(|(b, down)| Step::Button(b, down)),
+        1 => (peer.clone(), any::<bool>()).prop_map(|(p, term)| Step::Foreground(p, term)),
+        1 => (peer, any::<bool>()).prop_map(|(p, slow)| Step::IdleTimeout(p, slow)),
+    ]
+}
+
+fn device(id: &str, platform: Platform) -> DeviceInfo {
+    DeviceInfo::new(
+        DeviceId::new(id),
+        id,
+        platform,
+        DeviceRole::Control,
+        DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+        DeviceCapabilities::desktop_full(),
+    )
+}
+
+fn placement(peer: usize) -> (DeviceInfo, Edge) {
+    match peer {
+        0 => (device(PEERS[0], Platform::MacOs), Edge::Right),
+        _ => (device(PEERS[1], Platform::Windows), Edge::Left),
+    }
+}
+
+/// What a peer's OS believes is pressed, and whether it was told it has focus.
+#[derive(Debug, Default)]
+struct Receiver {
+    keys: BTreeSet<KeyCode>,
+    buttons: BTreeSet<MouseButton>,
+    focused: bool,
+}
+
+#[derive(Debug, Default)]
+struct World {
+    receivers: BTreeMap<String, Receiver>,
+    captured: bool,
+    generation: u64,
+}
+
+impl World {
+    fn apply(&mut self, effects: &[EngineEffect]) {
+        for effect in effects {
+            match effect {
+                EngineEffect::SendControl { target, message } => {
+                    self.receive(target.as_str(), message);
+                }
+                EngineEffect::SendDatagram { target, frame } => {
+                    if matches!(frame, DatagramFrame::PointerDelta { .. }) {
+                        let focused = self.receivers.entry(target.to_string()).or_default().focused;
+                        assert!(focused, "pointer motion sent to {target}, which has no focus");
+                    }
+                }
+                EngineEffect::CaptureLocalInput { .. } => {
+                    assert!(!self.captured, "local input captured twice");
+                    self.captured = true;
+                }
+                EngineEffect::ReleaseLocalInput { .. } => {
+                    assert!(self.captured, "local input released without a capture");
+                    self.captured = false;
+                }
+                EngineEffect::FocusChanged(focus) => {
+                    assert!(focus.generation > self.generation, "focus generation went back");
+                    self.generation = focus.generation;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn receive(&mut self, target: &str, message: &ControlMessage) {
+        let peer = self.receivers.entry(target.to_owned()).or_default();
+        match message {
+            ControlMessage::Key { code, state } => {
+                assert!(peer.focused, "key sent to {target}, which has no focus");
+                match state {
+                    KeyState::Down => peer.keys.insert(*code),
+                    KeyState::Up => peer.keys.remove(code),
+                };
+            }
+            ControlMessage::MouseButton { button, state } => {
+                assert!(peer.focused, "button sent to {target}, which has no focus");
+                match state {
+                    ButtonState::Down => peer.buttons.insert(*button),
+                    ButtonState::Up => peer.buttons.remove(button),
+                };
+            }
+            ControlMessage::FocusEnter { .. } => peer.focused = true,
+            ControlMessage::FocusLeave { .. } => peer.focused = false,
+            // `ReleaseAllInputs` is only the fallback for a release that got lost, so it does not
+            // excuse the engine from releasing each key and button it pressed.
+            _ => {}
+        }
+    }
+
+    fn check(&self, engine: &DeskEngine) {
+        let active = engine.focus().active_device.as_str();
+        let remote = active != LOCAL;
+        assert_eq!(self.captured, remote, "local input must be captured exactly while remote");
+        assert!(engine.layout().get(&engine.focus().active_device).is_some());
+        if remote {
+            let peer = engine.peer_state(&engine.focus().active_device);
+            assert!(peer.is_some_and(|p| p.connected), "focus is on {active}, which is offline");
+        }
+        for (id, peer) in &self.receivers {
+            assert_eq!(peer.focused, id == active, "{id} disagrees about having focus");
+            if id != active {
+                assert!(peer.keys.is_empty(), "{id} is left holding {:?}", peer.keys);
+                assert!(peer.buttons.is_empty(), "{id} is left holding {:?}", peer.buttons);
+            }
+        }
+        if let Some(peer) = self.receivers.get(active) {
+            assert!(peer.keys.iter().eq(engine.remote_held_keys()));
+            assert!(peer.buttons.iter().eq(engine.remote_held_buttons()));
+        }
+        let display = engine
+            .layout()
+            .get(&engine.focus().active_device)
+            .unwrap()
+            .info
+            .display;
+        let (x, y) = engine.cursor_px();
+        assert!((0.0..display.pixel_width as f32).contains(&x), "cursor x {x} is off screen");
+        assert!((0.0..display.pixel_height as f32).contains(&y), "cursor y {y} is off screen");
+    }
+}
+
+struct Sim {
+    engine: DeskEngine,
+    world: World,
+    now_ms: u64,
+}
+
+impl Sim {
+    fn new() -> Self {
+        let mut layout = SpaceLayout::new();
+        layout
+            .add_device(PlacedDevice::new(device(LOCAL, Platform::Windows), 0.0, 0.0))
+            .unwrap();
+        let engine =
+            DeskEngine::new(DeviceId::new(LOCAL), layout, EngineConfig::default()).unwrap();
+        let mut sim = Self {
+            engine,
+            world: World::default(),
+            now_ms: 0,
+        };
+        for peer in 0..PEERS.len() {
+            sim.run(&Step::Connect(peer));
+        }
+        sim
+    }
+
+    fn run(&mut self, step: &Step) {
+        let now_ms = self.now_ms;
+        let id = |peer: &usize| DeviceId::new(PEERS[*peer]);
+        let input = match step {
+            Step::Wait(ms) => {
+                self.now_ms += ms;
+                EngineInput::Tick { now_ms: self.now_ms }
+            }
+            Step::Connect(peer) => {
+                // A removed peer has no screen until it is placed again.
+                if self.engine.layout().get(&id(peer)).is_none() {
+                    let (info, edge) = placement(*peer);
+                    self.engine
+                        .place_or_move_peer_relative(info, edge, Alignment::Center, now_ms)
+                        .unwrap();
+                }
+                EngineInput::PeerConnected { device: id(peer), now_ms }
+            }
+            Step::Heartbeat(peer) => EngineInput::HeartbeatReceived { device: id(peer), now_ms },
+            Step::Disconnect(peer) => EngineInput::PeerDisconnected { device: id(peer), now_ms },
+            Step::Remove(peer) => {
+                let effects = self.engine.remove_peer_device(&id(peer), now_ms);
+                self.settle(&effects);
+                return;
+            }
+            Step::Focus(peer) => EngineInput::FocusDevice { target: id(peer), now_ms },
+            Step::FocusLocal => EngineInput::FocusDevice {
+                target: DeviceId::new(LOCAL),
+                now_ms,
+            },
+            Step::Escape => EngineInput::EmergencyEscape { now_ms },
+            Step::Push(edge) => {
+                let (dx, dy) = match edge {
+                    Edge::Left => (-2500.0, 0.0),
+                    Edge::Right => (2500.0, 0.0),
+                    Edge::Top => (0.0, -2500.0),
+                    Edge::Bottom => (0.0, 2500.0),
+                };
+                self.pointer(dx, dy)
+            }
+            Step::Move(dx, dy) => self.pointer(*dx, *dy),
+            Step::Key(key, down) => EngineInput::LocalKey {
+                code: KEYS[*key],
+                state: if *down { KeyState::Down } else { KeyState::Up },
+                now_ms,
+            },
+            Step::Button(button, down) => EngineInput::LocalMouseButton {
+                button: BUTTONS[*button],
+                state: if *down { ButtonState::Down } else { ButtonState::Up },
+            },
+            Step::Foreground(peer, terminal) => EngineInput::SetForegroundApp {
+                device: id(peer),
+                app_name: Some(if *terminal { "Terminal" } else { "Finder" }.to_owned()),
+            },
+            Step::IdleTimeout(peer, slow) => {
+                self.engine
+                    .set_idle_timeout(&id(peer), slow.then_some(35_000));
+                return;
+            }
+        };
+        let effects = self.engine.handle(input);
+        self.settle(&effects);
+    }
+
+    fn pointer(&self, dx_px: f32, dy_px: f32) -> EngineInput {
+        let (x, y) = self.engine.cursor_px();
+        EngineInput::LocalPointerMove {
+            x_px: x + dx_px,
+            y_px: y + dy_px,
+            dx_px,
+            dy_px,
+            now_ms: self.now_ms,
+        }
+    }
+
+    fn settle(&mut self, effects: &[EngineEffect]) {
+        self.world.apply(effects);
+        self.world.check(&self.engine);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2_000, ..ProptestConfig::default() })]
+
+    #[test]
+    fn no_event_order_strands_input_or_focus(steps in prop::collection::vec(step(), 1..80)) {
+        let mut sim = Sim::new();
+        for step in &steps {
+            sim.run(step);
+        }
+        // Silence from every peer must always hand the keyboard and mouse back.
+        sim.run(&Step::Wait(EngineConfig::default().heartbeat_timeout_ms + 1));
+        prop_assert_eq!(sim.engine.focus().active_device.as_str(), LOCAL);
+    }
+}
+
+/// Guards the generator: if it stopped reaching these states the property would pass vacuously.
+#[test]
+fn random_steps_reach_the_interesting_states() {
+    use proptest::{strategy::ValueTree, test_runner::TestRunner};
+
+    let mut runner = TestRunner::deterministic();
+    let (mut crossed, mut lost_while_holding, mut peer_to_peer) = (0, 0, 0);
+    for _ in 0..500 {
+        let steps = prop::collection::vec(step(), 1..80)
+            .new_tree(&mut runner)
+            .unwrap()
+            .current();
+        let mut sim = Sim::new();
+        for step in &steps {
+            let before = sim.engine.focus().active_device.clone();
+            let holding = !sim.engine.remote_held_keys().is_empty();
+            sim.run(step);
+            let after = &sim.engine.focus().active_device;
+            let changed = before != *after;
+            crossed += u32::from(changed && matches!(step, Step::Push(_)));
+            peer_to_peer +=
+                u32::from(changed && before.as_str() != LOCAL && after.as_str() != LOCAL);
+            lost_while_holding += u32::from(
+                changed
+                    && holding
+                    && matches!(step, Step::Wait(_) | Step::Disconnect(_) | Step::Remove(_)),
+            );
+        }
+    }
+    assert!(crossed > 50, "edge crossings: {crossed}");
+    assert!(peer_to_peer > 50, "peer to peer switches: {peer_to_peer}");
+    assert!(lost_while_holding > 50, "peers lost with keys held: {lost_while_holding}");
+}

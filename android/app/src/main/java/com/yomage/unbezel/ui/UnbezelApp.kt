@@ -1,44 +1,31 @@
 package com.yomage.unbezel.ui
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.util.Base64
 import androidx.activity.compose.BackHandler
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Coffee
-import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.DesktopWindows
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -46,11 +33,10 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -62,41 +48,34 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import com.yomage.unbezel.AppUpdateState
 import com.yomage.unbezel.AppUpdater
 import com.yomage.unbezel.MainActivity
 import com.yomage.unbezel.MobileActions
 import com.yomage.unbezel.OtpSyncManager
+import com.yomage.unbezel.TableUploads
 import com.yomage.unbezel.UnbezelService
 import com.yomage.unbezel.UnbezelState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
-import java.nio.ByteBuffer
 import java.util.UUID
 import kotlin.concurrent.thread
-import kotlin.math.roundToInt
 
-enum class MainTab(val index: Int, val label: String, val topTitle: String, val icon: ImageVector) {
-    CONNECT(MainActivity.TAB_CONNECT, "连接", "Unbezel", Icons.Rounded.Link),
-    TABLE(MainActivity.TAB_TABLE, "共享茶几", "共享茶几", Icons.Rounded.Coffee),
-    WORKSPACE(MainActivity.TAB_WORKSPACE, "剪贴板与文件", "剪贴板与文件", Icons.Rounded.ContentPaste),
-    REMOTE(MainActivity.TAB_REMOTE, "设备画面", "设备画面", Icons.Rounded.DesktopWindows),
-}
+private enum class AppScreen { MAIN, REMOTE, SETTINGS, LOGS }
 
-private enum class AppScreen { MAIN, SETTINGS, LOGS }
-
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UnbezelApp(
     initialTab: Int,
     navRequestTab: Int,
     navRequestSeq: Int,
+    requestedCircle: String?,
+    onCircleOpened: () -> Unit,
     onSendServiceAction: (action: String?, extras: (android.content.Intent.() -> Unit)?) -> Unit,
 ) {
     val context = LocalContext.current
@@ -127,7 +106,9 @@ fun UnbezelApp(
     var pendingTableUploadCircle by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingExportFilePath by rememberSaveable { mutableStateOf<String?>(null) }
 
-    val tableController = remember { CoffeeTableController() }
+    val isTablet = LocalConfiguration.current.screenWidthDp >= 600
+    val largeScreen = LocalConfiguration.current.smallestScreenWidthDp >= 600
+    val tableController = remember { CoffeeTableController(spatial = largeScreen) }
     val updateController = remember { UpdateUiController() }
 
     val showMessage: (String) -> Unit = { msg ->
@@ -162,15 +143,19 @@ fun UnbezelApp(
         }
     }
 
-    val tableUploadPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri: Uri? ->
-        val destCircle = pendingTableUploadCircle
+    val onTablePicked: (List<Uri>) -> Unit = { uris ->
+        val circle = pendingTableUploadCircle
         pendingTableUploadCircle = null
-        if (uri != null && !destCircle.isNullOrBlank()) {
-            uploadUriToCoffeeTable(context, uri, destCircle)
-        }
+        if (circle != null) TableUploads.start(context, uris, circle)
     }
+    val tablePhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(),
+        onResult = onTablePicked,
+    )
+    val tableFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+        onResult = onTablePicked,
+    )
 
     val tableSaveAsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*"),
@@ -193,10 +178,18 @@ fun UnbezelApp(
 
     // Only apply explicit new-intent tab navigation requests; preserve restored tab across rotation.
     LaunchedEffect(navRequestSeq) {
-        if (navRequestSeq > handledNavSeq && navRequestTab in 0..3) {
+        if (navRequestSeq > handledNavSeq && navRequestTab in MainTab.entries.indices) {
             handledNavSeq = navRequestSeq
             screen = AppScreen.MAIN
             activeTabIndex = navRequestTab
+        }
+    }
+
+    // A notification names its table. Select it once the engine has loaded the list.
+    LaunchedEffect(requestedCircle, snapshot.table.loaded) {
+        if (requestedCircle != null && snapshot.table.loaded) {
+            MobileActions.tableSelectCircle(requestedCircle)
+            onCircleOpened()
         }
     }
 
@@ -243,12 +236,12 @@ fun UnbezelApp(
         }
     }
 
-    // Auto-switch to Connect tab when a new incoming pairing invitation arrives.
+    // Auto-switch to the devices tab when a new incoming pairing invitation arrives.
     LaunchedEffect(snapshot.personal.pending?.token) {
         val token = snapshot.personal.pending?.token
         if (token != null && token != lastPendingToken) {
             screen = AppScreen.MAIN
-            activeTabIndex = MainTab.CONNECT.index
+            activeTabIndex = MainTab.DEVICES.index
         }
         lastPendingToken = token
     }
@@ -263,13 +256,21 @@ fun UnbezelApp(
     BackHandler(enabled = screen != AppScreen.MAIN) {
         screen = when (screen) {
             AppScreen.LOGS -> AppScreen.SETTINGS
-            AppScreen.SETTINGS -> AppScreen.MAIN
-            AppScreen.MAIN -> AppScreen.MAIN
+            AppScreen.SETTINGS, AppScreen.REMOTE, AppScreen.MAIN -> AppScreen.MAIN
         }
     }
 
-    val activeTab = MainTab.entries.firstOrNull { it.index == activeTabIndex } ?: MainTab.CONNECT
-    val isTablet = LocalConfiguration.current.screenWidthDp >= 600
+    val activeTab = MainTab.entries.firstOrNull { it.index == activeTabIndex } ?: MainTab.DEVICES
+    val onTable = screen == AppScreen.MAIN && activeTab == MainTab.TABLE
+    val onRemote = screen == AppScreen.REMOTE
+    val badges = mapOf(
+        MainTab.TABLE to snapshot.table.unreadTotal,
+        MainTab.TRANSFERS to snapshot.files.parkedItems.size,
+    )
+    val openTab: (MainTab) -> Unit = { tab ->
+        screen = AppScreen.MAIN
+        activeTabIndex = tab.index
+    }
     val hasUpdateDot = remember(updateState, updateController.skippedVersionTick) {
         val rel = when (val st = updateState) {
             is AppUpdateState.Available -> st.release
@@ -279,99 +280,100 @@ fun UnbezelApp(
         rel != null && !AppUpdater.isVersionSkipped(context, rel.version)
     }
 
+    // The remote screen is dark, so its status and navigation bar icons turn light.
+    val view = LocalView.current
+    SideEffect {
+        (view.context as? Activity)?.window?.let { window ->
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !onRemote
+                isAppearanceLightNavigationBars = !onRemote
+            }
+        }
+    }
+
+    val settingsButton: @Composable () -> Unit = {
+        IconButton(onClick = { screen = AppScreen.SETTINGS }) {
+            Box {
+                Icon(
+                    Icons.Rounded.Tune,
+                    contentDescription = if (hasUpdateDot) "设置，有新版本" else "设置",
+                    tint = UnbezelColors.ink,
+                )
+                if (hasUpdateDot) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(UnbezelColors.cobalt)
+                            .align(Alignment.TopEnd),
+                    )
+                }
+            }
+        }
+    }
+    val backTo: @Composable (AppScreen) -> Unit = { target ->
+        IconButton(onClick = { screen = target }) {
+            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = UnbezelColors.ink)
+        }
+    }
+
+    // The table and the remote screen draw their own floating or dark header.
     val topBar: @Composable () -> Unit = {
-        TopAppBar(
-            colors = TopAppBarDefaults.topAppBarColors(
-                containerColor = UnbezelColors.cardSurface,
-                titleContentColor = UnbezelColors.ink,
-            ),
-            navigationIcon = {
-                if (screen != AppScreen.MAIN) {
-                    IconButton(
+        when (screen) {
+            AppScreen.MAIN -> when (activeTab) {
+                MainTab.DEVICES -> PageHeader(actions = { settingsButton() })
+                MainTab.TRANSFERS -> PageHeader(title = activeTab.label, actions = { settingsButton() })
+                MainTab.TABLE -> Unit
+            }
+            AppScreen.REMOTE -> Unit
+            AppScreen.SETTINGS -> PageHeader(title = "设置", leading = { backTo(AppScreen.MAIN) })
+            AppScreen.LOGS -> PageHeader(
+                title = "运行日志",
+                leading = { backTo(AppScreen.SETTINGS) },
+                actions = {
+                    TextButton(
                         onClick = {
-                            screen = if (screen == AppScreen.LOGS) AppScreen.SETTINGS else AppScreen.MAIN
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("Unbezel Logs", UnbezelState.exportLogsText()))
+                            copiedLogs = true
+                            scope.launch {
+                                delay(1500L)
+                                copiedLogs = false
+                            }
                         },
                     ) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
+                        Text(if (copiedLogs) "已复制" else "复制日志")
                     }
-                }
-            },
-            title = {
-                Text(
-                    text = when (screen) {
-                        AppScreen.MAIN -> activeTab.topTitle
-                        AppScreen.SETTINGS -> "设置"
-                        AppScreen.LOGS -> "运行日志"
-                    },
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                )
-            },
-            actions = {
-                when {
-                    screen == AppScreen.MAIN && activeTab == MainTab.CONNECT -> {
-                        IconButton(onClick = { screen = AppScreen.SETTINGS }) {
-                            Box {
-                                Icon(Icons.Rounded.Settings, contentDescription = "设置", tint = UnbezelColors.ink)
-                                if (hasUpdateDot) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(UnbezelColors.cobalt)
-                                            .align(Alignment.TopEnd),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    screen == AppScreen.MAIN && activeTab == MainTab.TABLE -> {
-                        if (snapshot.table.ready) {
-                            IconButton(onClick = { MobileActions.tableRefresh() }) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = "刷新茶几", tint = UnbezelColors.ink)
-                            }
-                        }
-                        if (snapshot.table.ready && snapshot.table.hasOnlineFiles) {
-                            TextButton(onClick = { tableController.toggleSelect() }) {
-                                Text(if (tableController.selecting) "取消" else "选择")
-                            }
-                        }
-                        if (!tableController.selecting) {
-                            IconButton(onClick = { tableController.requestOptions() }) {
-                                Icon(Icons.Rounded.Add, contentDescription = "放到茶几或更多操作", tint = UnbezelColors.cobalt)
-                            }
-                        }
-                    }
-                    screen == AppScreen.LOGS -> {
-                        TextButton(
-                            onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("Unbezel Logs", UnbezelState.exportLogsText()))
-                                copiedLogs = true
-                                scope.launch {
-                                    delay(1500L)
-                                    copiedLogs = false
-                                }
-                            },
-                        ) {
-                            Text(if (copiedLogs) "已复制" else "复制日志")
-                        }
-                    }
-                }
-            },
-        )
+                },
+            )
+        }
     }
 
     val contentBody: @Composable (Modifier) -> Unit = { modifier ->
         Box(modifier = modifier) {
             when (screen) {
                 AppScreen.MAIN -> when (activeTab) {
-                    MainTab.CONNECT -> ConnectScreen(
+                    MainTab.DEVICES -> DevicesScreen(
                         snapshot = snapshot,
+                        deviceName = deviceInfo.deviceName,
                         controlRoleEnabled = controlRole,
                         accessibilityConnected = accessibilityConnected,
                         onRescanNearby = {
                             onSendServiceAction(UnbezelService.ACTION_REFRESH_DISCOVERY, null)
                             showMessage("正在重新扫描局域网设备…")
+                        },
+                        onSendFile = { route ->
+                            // The recipient is fixed here, before the system picker covers the app.
+                            if (MobileActions.selectFileTarget(route)) {
+                                lockedSendRecipient = route
+                                sendFilePickerLauncher.launch(arrayOf("*/*"))
+                            }
+                        },
+                        onViewScreen = { route ->
+                            if (MobileActions.selectViewTarget(route)) {
+                                screen = AppScreen.REMOTE
+                                MobileActions.requestScreenshot()
+                            }
                         },
                         onShowMessage = showMessage,
                     )
@@ -379,9 +381,15 @@ fun UnbezelApp(
                         table = snapshot.table,
                         previews = tablePreviews,
                         controller = tableController,
-                        onPickUpload = { circleId, mimeTypes ->
+                        onPickPhotos = { circleId ->
                             pendingTableUploadCircle = circleId
-                            tableUploadPickerLauncher.launch(mimeTypes)
+                            tablePhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                            )
+                        },
+                        onPickFiles = { circleId ->
+                            pendingTableUploadCircle = circleId
+                            tableFilePicker.launch(arrayOf("*/*"))
                         },
                         onSaveFileAs = { file ->
                             pendingExportFilePath = file.absolutePath
@@ -389,14 +397,10 @@ fun UnbezelApp(
                         },
                         onShowMessage = showMessage,
                     )
-                    MainTab.WORKSPACE -> WorkspaceScreen(
+                    MainTab.TRANSFERS -> TransfersScreen(
                         snapshot = snapshot,
                         clipboardStatusText = otpClipboardOverride ?: snapshot.clipboard.statusText,
                         onPushClipboard = { onSendServiceAction(UnbezelService.ACTION_PUSH_CLIPBOARD, null) },
-                        onPickFileToSend = { expectedTarget ->
-                            lockedSendRecipient = expectedTarget
-                            sendFilePickerLauncher.launch(arrayOf("*/*"))
-                        },
                         onTakeShelf = { payloadId ->
                             onSendServiceAction(UnbezelService.ACTION_TAKE_SHELF) {
                                 putExtra(UnbezelService.EXTRA_PAYLOAD_ID, payloadId)
@@ -404,11 +408,12 @@ fun UnbezelApp(
                         },
                         onShowMessage = showMessage,
                     )
-                    MainTab.REMOTE -> RemoteScreen(
-                        snapshot = snapshot,
-                        screenshot = remoteScreenshot,
-                    )
                 }
+                AppScreen.REMOTE -> RemoteScreen(
+                    snapshot = snapshot,
+                    screenshot = remoteScreenshot,
+                    onBack = { screen = AppScreen.MAIN },
+                )
                 AppScreen.SETTINGS -> SettingsScreen(
                     snapshot = snapshot,
                     deviceInfo = deviceInfo,
@@ -479,70 +484,47 @@ fun UnbezelApp(
         }
     }
 
+    val page: @Composable (PaddingValues) -> Unit = { insets ->
+        Box(modifier = Modifier.fillMaxSize().then(if (onTable) Modifier.tablePaper() else Modifier)) {
+            contentBody(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets))
+        }
+    }
+    val pageColor = if (onRemote) StageColors.background else UnbezelColors.canvasBg
+
     if (isTablet) {
-        Row(modifier = Modifier.fillMaxSize().background(UnbezelColors.canvasBg)) {
-            NavigationRail(containerColor = UnbezelColors.cardSurface) {
-                MainTab.entries.forEach { tab ->
-                    val selected = screen == AppScreen.MAIN && activeTab == tab
-                    NavigationRailItem(
-                        selected = selected,
-                        onClick = {
-                            screen = AppScreen.MAIN
-                            activeTabIndex = tab.index
-                        },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label, maxLines = 1) },
-                        colors = NavigationRailItemDefaults.colors(
-                            selectedIconColor = UnbezelColors.cobalt,
-                            selectedTextColor = UnbezelColors.cobalt,
-                            indicatorColor = UnbezelColors.cobaltSoft,
-                        ),
-                    )
-                }
-            }
+        Row(modifier = Modifier.fillMaxSize().background(pageColor)) {
+            MainTabRail(
+                active = activeTab.takeIf { screen == AppScreen.MAIN },
+                badges = badges,
+                onSelect = openTab,
+            )
             Scaffold(
                 topBar = topBar,
                 snackbarHost = { SnackbarHost(snackbarHostState) },
-                containerColor = UnbezelColors.canvasBg,
+                containerColor = pageColor,
                 modifier = Modifier.weight(1f),
-            ) { innerPadding ->
-                contentBody(Modifier.fillMaxSize().padding(innerPadding))
-            }
+                content = page,
+            )
         }
     } else {
         Scaffold(
             topBar = topBar,
             snackbarHost = { SnackbarHost(snackbarHostState) },
-            containerColor = UnbezelColors.canvasBg,
+            containerColor = pageColor,
             bottomBar = {
                 if (screen == AppScreen.MAIN) {
-                    NavigationBar(containerColor = UnbezelColors.cardSurface) {
-                        MainTab.entries.forEach { tab ->
-                            val selected = activeTab == tab
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { activeTabIndex = tab.index },
-                                icon = { Icon(tab.icon, contentDescription = tab.label) },
-                                label = { Text(tab.label, maxLines = 1) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = UnbezelColors.cobalt,
-                                    selectedTextColor = UnbezelColors.cobalt,
-                                    indicatorColor = UnbezelColors.cobaltSoft,
-                                ),
-                            )
-                        }
-                    }
+                    MainTabBar(active = activeTab, badges = badges, onPaper = onTable, onSelect = openTab)
                 }
             },
-        ) { innerPadding ->
-            contentBody(Modifier.fillMaxSize().padding(innerPadding))
-        }
+            content = page,
+        )
     }
 
     // Global incoming Shared Coffee Table invitation dialog (visible from any tab).
     snapshot.table.invitation?.let { invite ->
         AlertDialog(
-            onDismissRequest = { MobileActions.tableRespondInvite(invite.token, accept = false) },
+            // Declining is final for this invitation, so a stray tap outside must not do it.
+            onDismissRequest = {},
             title = { Text("加入「${invite.title}」？") },
             text = {
                 Text(
@@ -591,63 +573,3 @@ private fun copyUriToOutgoingCache(context: Context, uri: Uri): File? {
         UnbezelState.appendLog("error", "读取所选文件失败: ${it.message}")
     }.getOrNull()
 }
-
-private fun uploadUriToCoffeeTable(context: Context, uri: Uri, destination: String) = thread {
-    val result = runCatching {
-        val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "file"
-        require(name.isNotBlank() && name !in listOf(".", "..") && !name.contains('/') && !name.contains('\\'))
-        val file = File(
-            File(File(context.cacheDir, "UnbezelTable"), UUID.randomUUID().toString()).also { it.mkdirs() },
-            name,
-        )
-        requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
-            file.outputStream().use { input.copyTo(it) }
-        }
-        var thumbW: Int? = null
-        var thumbH: Int? = null
-        var thumbRgba: String? = null
-        val opt = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.path, opt)
-        if (opt.outWidth > 0 && opt.outHeight > 0) {
-            opt.inJustDecodeBounds = false
-            while (maxOf(opt.outWidth, opt.outHeight) / opt.inSampleSize.coerceAtLeast(1) > 352) {
-                opt.inSampleSize = opt.inSampleSize.coerceAtLeast(1) * 2
-            }
-            BitmapFactory.decodeFile(file.path, opt)?.let { bmp ->
-                val scale = minOf(1f, 176f / maxOf(bmp.width, bmp.height))
-                val w = (bmp.width * scale).roundToInt().coerceAtLeast(1)
-                val h = (bmp.height * scale).roundToInt().coerceAtLeast(1)
-                val small = Bitmap.createScaledBitmap(bmp, w, h, true)
-                val bytes = ByteBuffer.allocate(w * h * 4)
-                small.copy(Bitmap.Config.ARGB_8888, false).copyPixelsToBuffer(bytes)
-                thumbW = w
-                thumbH = h
-                thumbRgba = Base64.encodeToString(bytes.array(), Base64.NO_WRAP)
-            }
-        }
-        StagedTableUpload(file.path, thumbW, thumbH, thumbRgba)
-    }
-    result.fold(
-        onSuccess = { payload ->
-            if (destination == UnbezelState.snapshot.value.table.activeCircleId) {
-                MobileActions.tablePostFile(
-                    circle = destination,
-                    path = payload.path,
-                    requestId = UUID.randomUUID().toString(),
-                    width = payload.width,
-                    height = payload.height,
-                    rgba = payload.rgba,
-                )
-            }
-        },
-        onFailure = { UnbezelState.emitNotice("error", "读取文件失败") },
-    )
-}
-
-private data class StagedTableUpload(
-    val path: String,
-    val width: Int?,
-    val height: Int?,
-    val rgba: String?,
-)

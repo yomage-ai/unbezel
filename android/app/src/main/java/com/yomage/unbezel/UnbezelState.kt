@@ -92,6 +92,10 @@ object UnbezelState {
     val discoveredPeers = LinkedHashMap<String, DiscoveredDesktopPeer>()
     private val logBuffer = ArrayDeque<LogEntryItem>(150)
 
+    /** True while [MainActivity] is visible. New table content is then shown in place. */
+    @Volatile
+    var appVisible = false
+
     val isConnected: Boolean
         get() = _snapshot.value.personal.canShare
 

@@ -191,7 +191,9 @@ rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR"
 echo "[4/4] Archiving iOS v${APP_VERSION} (build ${BUILD_NUM}, Team: ${TEAM_ID}, Method: ${EXPORT_METHOD})..."
 ARCHIVE_SIGN_ARGS=(
   DEVELOPMENT_TEAM="${TEAM_ID}"
-  PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}"
+  # Both targets derive their identifier and App Group from this. Overriding
+  # PRODUCT_BUNDLE_IDENTIFIER here would give the share extension the app's own identifier.
+  UNBEZEL_BUNDLE_ID="${BUNDLE_ID}"
   MARKETING_VERSION="${APP_VERSION}"
   CURRENT_PROJECT_VERSION="${BUILD_NUM}"
 )
@@ -213,6 +215,19 @@ xcodebuild \
   ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
   -allowProvisioningUpdates \
   archive
+
+if [[ "$UPLOAD_TESTFLIGHT" -eq 1 && ${#AUTH_ARGS[@]} -gt 0 ]]; then
+  # Export reads the requested entitlements from the archive's signature. An unsigned archive
+  # carries none, which would silently drop the App Group shared with the share extension.
+  ARCHIVED_APP="$ARCHIVE_PATH/Products/Applications/Unbezel.app"
+  sign_with_entitlements() {
+    local expanded="ios/build/$(basename "$2")"
+    sed "s/\$(UNBEZEL_BUNDLE_ID)/${BUNDLE_ID}/g" "$2" > "$expanded"
+    codesign --force --sign - --entitlements "$expanded" "$1"
+  }
+  sign_with_entitlements "$ARCHIVED_APP/PlugIns/UnbezelShare.appex" ios/UnbezelShare/UnbezelShare.entitlements
+  sign_with_entitlements "$ARCHIVED_APP" ios/UnbezelIOS/UnbezelIOS.entitlements
+fi
 
 xcodebuild \
   -exportArchive \

@@ -1,0 +1,7 @@
+disallowed-methods = [
+    { path = "std::fs::rename", replacement = "unbezel_transport::storage::rename", reason = "fails on Windows while a scanner briefly holds the file; to save state use storage::write_atomic" },
+    { path = "tokio::fs::rename", replacement = "unbezel_transport::storage::move_file_async", reason = "fails on Windows while a scanner briefly holds the file" },
+    { path = "tempfile::NamedTempFile::persist", replacement = "unbezel_transport::storage::persist", reason = "fails on Windows while a scanner briefly holds the file; to save state use storage::write_atomic" },
+    { path = "tempfile::TempPath::persist", replacement = "unbezel_transport::storage::move_file", reason = "fails on Windows while a scanner briefly holds the file" },
+    { path = "tempfile::TempPath::persist_noclobber", replacement = "unbezel_transport::storage::move_file", reason = "fails on Windows while a scanner briefly holds the file" },
+]

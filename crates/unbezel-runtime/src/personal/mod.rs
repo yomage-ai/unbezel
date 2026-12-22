@@ -10,13 +10,12 @@ use roster::{Ids, Records, Roster, encode, sign};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
 use unbezel_proto::Platform;
-use unbezel_transport::{NodeIdentity, PeerFingerprint};
+use unbezel_transport::{NodeIdentity, PeerFingerprint, storage::write_atomic};
 
 type Result<T> = std::result::Result<T, String>;
 type Receipts = BTreeMap<String, BTreeMap<String, Receipt>>;
@@ -171,18 +170,7 @@ impl State {
         if bytes.len() > MAX_BYTES {
             return Err("名册超出存储上限".into());
         }
-        let dir = path.parent().ok_or("无效的名册目录")?;
-        let save = || -> std::io::Result<()> {
-            std::fs::create_dir_all(dir)?;
-            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-            tmp.write_all(&bytes)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(path)?;
-            #[cfg(unix)]
-            std::fs::File::open(dir)?.sync_all()?;
-            Ok(())
-        };
-        save().map_err(|e| format!("名册保存失败，请检查存储后重试：{e}"))
+        write_atomic(path, &bytes).map_err(|e| format!("名册保存失败，请检查存储后重试：{e}"))
     }
 }
 

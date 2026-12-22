@@ -60,6 +60,9 @@ pub(super) struct Post {
     path: Option<PathBuf>,
     #[serde(default)]
     paths: Vec<PathBuf>,
+    /// Private copies made by the caller. Each one is reported back as `staged` for cleanup.
+    #[serde(default)]
+    staged: Vec<PathBuf>,
     width: Option<u32>,
     height: Option<u32>,
     rgba: Option<String>,
@@ -129,10 +132,10 @@ impl Tables {
     }
 
     pub(super) async fn publish_card(&self, circle: String, mut post: Post) -> Result<()> {
-        let staged = post.path.take();
-        if let Some(path) = &staged {
-            post.paths.push(path.clone());
-        }
+        let mut staged = std::mem::take(&mut post.staged);
+        staged.extend(post.path.take());
+        post.paths.extend(staged.iter().cloned());
+        let request = post.request_id.clone();
         let result = async {
             let nonce = if let Some(id) = post.request_id.as_deref() {
                 let mut bytes = [0; 16];
@@ -160,13 +163,19 @@ impl Tables {
                 paths
             };
             let this = self.clone();
+            let circle = circle.clone();
             tokio::task::spawn_blocking(move || this.publish(&circle, post, &paths, nonce))
                 .await
                 .map_err(|e| e.to_string())?
         }
         .await;
-        if let Some(path) = staged {
+        for path in staged {
             self.event(&json!({"event":"staged","path":path}));
+        }
+        if let Some(id) = request {
+            self.event(
+                &json!({"event":"posted","circle":circle,"request_id":id,"ok":result.is_ok()}),
+            );
         }
         result
     }

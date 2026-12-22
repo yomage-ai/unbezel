@@ -180,6 +180,8 @@ data class RemoteUiSnapshot(
 
 @Serializable
 data class CoffeeTableUiSnapshot(
+    val loaded: Boolean = false,
+    @SerialName("unread_total") val unreadTotal: Int = 0,
     val circles: List<TableCircleUi> = emptyList(),
     @SerialName("active_circle_id") val activeCircleId: String = "",
     @SerialName("active_circle_title") val activeCircleTitle: String = "共享茶几",
@@ -195,6 +197,7 @@ data class CoffeeTableUiSnapshot(
     val members: List<TablePartyUi> = emptyList(),
     @SerialName("invite_candidates") val inviteCandidates: List<InviteCandidateUi> = emptyList(),
     val cards: List<TableCardUi> = emptyList(),
+    val uploads: List<TableUploadUi> = emptyList(),
     @SerialName("all_preview_keys") val allPreviewKeys: List<String> = emptyList(),
 )
 
@@ -202,6 +205,16 @@ data class CoffeeTableUiSnapshot(
 data class TableCircleUi(
     val id: String,
     val title: String,
+    val unread: Int = 0,
+)
+
+@Serializable
+data class TableUploadUi(
+    val id: String,
+    val circle: String,
+    val name: String,
+    val count: Int = 1,
+    @SerialName("status_text") val statusText: String = "",
 )
 
 @Serializable
@@ -235,6 +248,12 @@ data class InviteCandidateUi(
 @Serializable
 data class TableCardUi(
     val key: String,
+    /** `note`, `link`, `image`, `file` or `files`. */
+    val kind: String = "file",
+    val link: String = "",
+    val fresh: Boolean = false,
+    val selectable: Boolean = false,
+    @SerialName("auto_fetch") val autoFetch: Boolean = false,
     val circle: String,
     val name: String,
     val owner: String,
@@ -426,9 +445,21 @@ object MobileActions {
     fun tablePostNote(circle: String, text: String, requestId: String): Boolean =
         dispatch("table_post_note", "circle" to circle, "text" to text, "request_id" to requestId)
 
-    fun tablePostFile(
+    fun tableUploadStart(circle: String, requestId: String, name: String, count: Int): Boolean =
+        dispatch(
+            "table_upload_start",
+            "circle" to circle,
+            "request_id" to requestId,
+            "name" to name,
+            "count" to count,
+        )
+
+    fun tableUploadFail(requestId: String, message: String): Boolean =
+        dispatch("table_upload_fail", "request_id" to requestId, "message" to message)
+
+    fun tablePostFiles(
         circle: String,
-        path: String,
+        paths: List<String>,
         requestId: String,
         width: Int? = null,
         height: Int? = null,
@@ -436,7 +467,7 @@ object MobileActions {
     ): Boolean = dispatch(
         "table_post_file",
         "circle" to circle,
-        "path" to path,
+        "paths" to paths,
         "request_id" to requestId,
         "width" to width,
         "height" to height,
@@ -448,6 +479,15 @@ object MobileActions {
 
     fun tableRecallCard(circle: String, key: String): Boolean =
         dispatch("table_recall_card", "circle" to circle, "key" to key)
+
+    fun tableMoveCard(circle: String, key: String, x: Float, y: Float): Boolean =
+        dispatch("table_move_card", "circle" to circle, "key" to key, "x" to x, "y" to y)
+
+    fun tableArrange(circle: String): Boolean = dispatch("table_arrange", "circle" to circle)
+
+    /** [done] also clears the "new" marks, for when the user leaves the table. */
+    fun tableMarkSeen(circle: String, done: Boolean): Boolean =
+        dispatch("table_mark_seen", "circle" to circle, "done" to done)
 
     fun tableSetMessage(circle: String?, message: String): Boolean =
         dispatch("table_set_message", "circle" to circle, "message" to message)

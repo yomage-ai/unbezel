@@ -129,10 +129,13 @@
     "request_seq": 2
   },
   "table": {
+    "loaded": true,
+    "unread_total": 0,
     "circles": [
       {
         "id": "circle-1",
-        "title": "我的茶几"
+        "title": "我的茶几",
+        "unread": 0
       }
     ],
     "active_circle_id": "circle-1",
@@ -142,8 +145,8 @@
     "manages": true,
     "has_online_files": true,
     "empty_title": "茶几上还没有内容",
-    "empty_subtitle": "点击右上角的加号，放一张照片或一份文件",
-    "footer_hint": "茶几成员可见 · 原件由发布设备提供",
+    "empty_subtitle": "用下方按钮放照片、文件或便签",
+    "footer_hint": "仅我的设备可见 · 原件由发布设备提供",
     "message": "",
     "invitation": {
       "token": "inv-1",
@@ -174,6 +177,11 @@
     "cards": [
       {
         "key": "card-1",
+        "kind": "image",
+        "link": "",
+        "fresh": false,
+        "selectable": true,
+        "auto_fetch": true,
         "circle": "circle-1",
         "name": "design.png",
         "owner": "Mac Studio",
@@ -195,10 +203,11 @@
         "progress_text": null,
         "failed": false,
         "files": [],
-        "status_label": "↓ 下载",
+        "status_label": "下载",
         "primary_action_label": "下载"
       }
     ],
+    "uploads": [],
     "all_preview_keys": [
       "card-1"
     ]

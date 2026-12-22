@@ -5,7 +5,7 @@
     <color name="unbezel_blue_soft">#1A284EF5</color>
     <color name="unbezel_blue_border">#C7D7FE</color>
     <color name="unbezel_ink">#14161C</color>
-    <color name="unbezel_fog">#F2F2F7</color>
+    <color name="unbezel_fog">#F7F9FC</color>
     <color name="unbezel_surface">#FFFFFF</color>
     <color name="unbezel_surface_alt">#F4F6FA</color>
     <color name="unbezel_muted">#667085</color>

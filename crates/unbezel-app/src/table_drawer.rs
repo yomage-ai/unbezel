@@ -1,8 +1,8 @@
 //! Spatial Shared Coffee Table (共享茶几) tabletop canvas and flicker-free floating edge drawer.
 //!
 //! Highlights:
-//! - Full-bleed natural-aspect-ratio photo cards with minimal text chrome.
-//! - macOS Finder-style fanned pile stacking when multiple files or images are dropped together
+//! - Tilted prints with captions, natural photo proportions and on-demand controls.
+//! - Stacked previews and item counts when multiple files or images are dropped together
 //!   (all files in a stack are downloaded together in a single click).
 //! - Freeform drag-and-drop placement with optimistic position tracking (zero release teleport).
 //! - Flicker-free expand/collapse animation: compact edge handle never stretches during OS window
@@ -44,7 +44,7 @@ const FILE_CARD_H: f32 = 96.0;
 const PHOTO_MAX_W: f32 = 176.0;
 const PHOTO_MAX_H: f32 = 152.0;
 const PHOTO_MIN_SIDE: f32 = 82.0;
-const STACK_PAD: f32 = 14.0;
+mod objects;
 const BOARD_PAD_X: f32 = 22.0;
 const BOARD_PAD_Y: f32 = 18.0;
 
@@ -52,20 +52,17 @@ const BOARD_PAD_Y: f32 = 18.0;
 const FULL_PAD_X: f32 = 36.0;
 const FULL_PAD_TOP: f32 = 72.0;
 const FULL_PAD_BOT: f32 = 84.0;
-const FULL_PHOTO_TAPE_TOP: f32 = 10.0;
-const FULL_PHOTO_MAT_SIDE: f32 = 10.0;
-const FULL_PHOTO_CAPTION_H: f32 = 38.0;
-const FULL_PHOTO_IMG_MAX_W: f32 = 246.0;
-const FULL_PHOTO_IMG_MAX_H: f32 = 176.0;
+const FULL_PHOTO_IMG_MAX_W: f32 = 282.0;
+const FULL_PHOTO_IMG_MAX_H: f32 = 191.0;
 const FULL_PHOTO_PORTRAIT_H: f32 = 204.0;
-const FULL_NOTE_W: f32 = 208.0;
-const FULL_NOTE_H: f32 = 184.0;
-const FULL_BOOK_W: f32 = 192.0;
-const FULL_BOOK_H: f32 = 238.0;
-const FULL_CASSETTE_W: f32 = 248.0;
-const FULL_CASSETTE_H: f32 = 156.0;
+const FULL_NOTE_W: f32 = 224.0;
+const FULL_NOTE_H: f32 = 200.0;
+const FULL_BOOK_W: f32 = 202.0;
+const FULL_BOOK_H: f32 = 252.0;
+const FULL_CASSETTE_W: f32 = 262.0;
+const FULL_CASSETTE_H: f32 = 164.0;
 const FULL_FILE_W: f32 = 204.0;
-const FULL_FILE_H: f32 = 138.0;
+const FULL_FILE_H: f32 = 124.0;
 
 pub(crate) const DIALOG_WITHDRAW_ITEM: &str = "withdraw_table_item";
 
@@ -348,6 +345,7 @@ pub(crate) struct CoffeeTableBoardState {
     /// Optimistic positions committed immediately on mouse-up so cards never jump back
     /// during the async backend round-trip.
     optimistic_positions: HashMap<String, PendingPosition>,
+    prints: HashMap<String, objects::Print>,
     first_seen: HashMap<String, Instant>,
     taken_at: HashMap<String, Instant>,
     last_canvas_rect: Rect,
@@ -930,43 +928,32 @@ fn item_storage_key(item: &SharedTableItemInfo) -> String {
     format!("{}:{}", item.source, item.id)
 }
 
-/// Computes the visual `(width, height)` for a tile.
-/// Images with a decoded bitmap keep their true natural aspect ratio and fill the card edge-to-edge!
-fn tile_visual_size(hero_thumb: Option<&Bitmap>) -> (f32, f32) {
-    let Some(bmp) = hero_thumb else {
-        return (FILE_CARD_W, FILE_CARD_H);
-    };
-    let (bw, bh) = bmp.size();
-    if bw == 0 || bh == 0 {
-        return (FILE_CARD_W, FILE_CARD_H);
-    }
-    let ratio = (bw as f32 / bh as f32).clamp(0.48, 2.15);
-    let (mut w, mut h) = if ratio >= 1.0 {
-        // Landscape / square photo: fill horizontal budget
-        let w = PHOTO_MAX_W;
-        let h = w / ratio;
-        if h > PHOTO_MAX_H {
-            (PHOTO_MAX_H * ratio, PHOTO_MAX_H)
-        } else {
-            (w, h)
-        }
+/// Only extreme panoramas and long screenshots need a larger area for controls.
+fn photo_tile_size(bmp: &Bitmap, full: bool) -> (f32, f32) {
+    let (w, h) = bmp.size();
+    let (max_w, max_h) = if full {
+        (
+            FULL_PHOTO_IMG_MAX_W,
+            if h > w {
+                FULL_PHOTO_PORTRAIT_H
+            } else {
+                FULL_PHOTO_IMG_MAX_H
+            },
+        )
     } else {
-        // Portrait photo: preserve tall aspect ratio like the reference screenshot
-        let h = PHOTO_MAX_H;
-        let w = h * ratio;
-        if w > PHOTO_MAX_W {
-            (PHOTO_MAX_W, PHOTO_MAX_W / ratio)
-        } else {
-            (w, h)
-        }
+        (PHOTO_MAX_W, PHOTO_MAX_H)
     };
-    if w < PHOTO_MIN_SIDE {
-        w = PHOTO_MIN_SIDE;
-    }
-    if h < PHOTO_MIN_SIDE {
-        h = PHOTO_MIN_SIDE;
-    }
-    (w.round(), h.round())
+    let area = photo_image_rect(Rect::new(0.0, 0.0, max_w, max_h), bmp);
+    (
+        area.w.round().max(PHOTO_MIN_SIDE),
+        area.h.round().max(PHOTO_MIN_SIDE),
+    )
+}
+
+fn tile_visual_size(hero_thumb: Option<&Bitmap>) -> (f32, f32) {
+    hero_thumb.map_or((FILE_CARD_W, FILE_CARD_H), |bmp| {
+        photo_tile_size(bmp, false)
+    })
 }
 
 // The scroll extent and the default positions must use exactly the same column count.
@@ -1044,42 +1031,14 @@ fn tile_visual_size_for(
         return tile_visual_size(hero_thumb);
     }
     if let Some(bmp) = hero_thumb {
-        let (bw, bh) = bmp.size();
-        if bw > 0 && bh > 0 {
-            let ratio = (bw as f32 / bh as f32).clamp(0.55, 2.0);
-            let (img_w, img_h) = if ratio >= 1.0 {
-                let w = FULL_PHOTO_IMG_MAX_W;
-                let h = w / ratio;
-                if h > FULL_PHOTO_IMG_MAX_H {
-                    (FULL_PHOTO_IMG_MAX_H * ratio, FULL_PHOTO_IMG_MAX_H)
-                } else {
-                    (w, h)
-                }
-            } else {
-                let h = FULL_PHOTO_PORTRAIT_H;
-                let w = h * ratio;
-                if w > FULL_PHOTO_IMG_MAX_W {
-                    (FULL_PHOTO_IMG_MAX_W, FULL_PHOTO_IMG_MAX_W / ratio)
-                } else {
-                    (w, h)
-                }
-            };
-            let tape_top = if item.files.len() <= 1 {
-                FULL_PHOTO_TAPE_TOP
-            } else {
-                0.0
-            };
-            let total_w = (img_w + FULL_PHOTO_MAT_SIDE * 2.0).max(168.0).round();
-            let total_h = (img_h + FULL_PHOTO_MAT_SIDE + FULL_PHOTO_CAPTION_H + tape_top)
-                .max(156.0)
-                .round();
-            return (total_w, total_h);
-        }
+        let (w,h)=photo_tile_size(bmp,true);
+        return ((w+20.).max(116.), h+43.);
     }
     match classify_item_visual(item).0 {
         TileVisualKind::Note => (FULL_NOTE_W, FULL_NOTE_H),
         TileVisualKind::Pdf | TileVisualKind::Document => (FULL_BOOK_W, FULL_BOOK_H),
         TileVisualKind::Audio => (FULL_CASSETTE_W, FULL_CASSETTE_H),
+        TileVisualKind::Video => (238.,142.),
         _ => (FULL_FILE_W, FULL_FILE_H),
     }
 }
@@ -1102,28 +1061,42 @@ fn full_table_slotted_grid(
 ) -> (Vec<Rect>, f32) {
     let (pad_x, pad_top, pad_bot) = board_padding(true);
     let usable_w = (width - 2.0 * pad_x).max(260.0);
-    let cell_width = ((usable_w - 48.0) / 3.0).clamp(160.0, 272.0);
+    // Fit two rows above the dock on compact displays. Scale the finished artwork,
+    // so book titles and the handwriting keep their proportions while resizing.
+    let zoom = ((viewport_h - pad_top - pad_bot) / 532.).clamp(0.68, 1.0);
+    let cell_width = ((usable_w - 48.0) / 3.0).clamp(160.0, 306.0 * zoom);
     let grid_w = cell_width * 3.0 + 48.0;
     let origin_x = ((width - grid_w) * 0.5).max(pad_x);
     let pitch_x = cell_width + 24.0;
-    let row_pitch = 292.0;
+    let row_pitch = 276.0 * zoom;
+    let last_slot = items
+        .iter()
+        .filter_map(|item| item.slot)
+        .max()
+        .unwrap_or_default()
+        .min(4095) as usize;
     let mut bottom = viewport_h;
     let mut grid = Vec::with_capacity(items.len());
     for (item, &(raw_w, raw_h)) in items.iter().zip(sizes) {
         let slot = item.slot.unwrap_or_default().min(4095);
         let col = (slot % 3) as usize;
         let row = (slot / 3) as usize;
-        let scale = (cell_width / raw_w).min(1.0);
+        let scale = (cell_width / raw_w).min(zoom);
         let (w, h) = ((raw_w * scale).round(), (raw_h * scale).round());
         let stagger = match (row % 2, col) {
-            (0, 1) => 12.0,
-            (0, 2) => 4.0,
-            (1, 0) => 8.0,
-            (1, 2) => -6.0,
+            (0, 0) => 23.0,
+            (0, 2) => 12.0,
+            (1, 1) => 22.0,
+            (1, 2) => 6.0,
             _ => 0.0,
         };
-        let rx = origin_x + col as f32 * pitch_x + (cell_width - w) * 0.5;
-        let ry = (pad_top + row as f32 * row_pitch + stagger).max(pad_top);
+        let inset = if row == last_slot / 3 {
+            (2 - last_slot % 3) as f32 * pitch_x * 0.5
+        } else {
+            0.
+        };
+        let rx = origin_x + inset + col as f32 * pitch_x + (cell_width - w) * 0.5;
+        let ry = pad_top + row as f32 * row_pitch + stagger * zoom;
         let rect = Rect::new(rx.round(), ry.round(), w, h);
         let key = item_storage_key(item);
         let y = board
@@ -1289,117 +1262,21 @@ fn px_to_norm(
     px_to_norm_in(x, y, card_w, card_h, canvas_w, canvas_h, false)
 }
 
-fn remove_dot_rect_for(card: Rect, full_table: bool, has_single_photo: bool) -> Rect {
-    let top_off = if full_table && has_single_photo {
-        FULL_PHOTO_TAPE_TOP + 6.0
-    } else {
-        4.0
-    };
+fn remove_dot_rect_for(card: Rect, full_table: bool) -> Rect {
     let right_off = if full_table { 24.0 } else { 22.0 };
-    Rect::new(card.x + card.w - right_off, card.y + top_off, 18.0, 18.0)
+    Rect::new(card.x + card.w - right_off, card.y + 4.0, 18.0, 18.0)
 }
 
 fn point_in_rect(px: f32, py: f32, r: Rect) -> bool {
     px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
 }
 
-/// Paints a rotated rectangular sheet around `(cx, cy)` to create macOS Finder's fanned pile look.
-fn fill_rotated_sheet(
-    p: &mut Painter<'_>,
-    cx: f32,
-    cy: f32,
-    w: f32,
-    h: f32,
-    angle_deg: f32,
-    fill: Color,
-) {
-    let rad = angle_deg.to_radians();
-    let cos = rad.cos();
-    let sin = rad.sin();
-    let hw = w * 0.5;
-    let hh = h * 0.5;
-    let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
-    let mut path = Path::new();
-    for (idx, (ox, oy)) in corners.iter().enumerate() {
-        let px = cx + ox * cos - oy * sin;
-        let py = cy + ox * sin + oy * cos;
-        if idx == 0 {
-            path.move_to(px, py);
-        } else {
-            path.line_to(px, py);
-        }
-    }
-    path.close();
-    p.fill_path(&path, FillRule::NonZero, fill);
-}
-
-/// Paints macOS Finder-style fanned rotated sheets behind a multi-file / multi-photo stack.
-fn paint_macos_stack_fan(p: &mut Painter<'_>, card: Rect, theme: &Theme, count: usize) {
-    if count <= 1 {
-        return;
-    }
-    let cx = card.x + card.w * 0.5;
-    let cy = card.y + card.h * 0.5;
-    let sheet_w = card.w * 0.94;
-    let sheet_h = card.h * 0.92;
-    let paper_back = if theme.is_dark() {
-        Color::hex(0x2B3245)
-    } else {
-        Color::hex(0xFFFEFA)
-    };
-    let paper_mid = if theme.is_dark() {
-        Color::hex(0x23293A)
-    } else {
-        Color::hex(0xF7F4EC)
-    };
-    let rim = if theme.is_dark() {
-        Color::hex(0x475569).alpha(0.75)
-    } else {
-        Color::hex(0xD6CEBF).alpha(0.95)
-    };
-    let shadow = if theme.is_dark() {
-        Color::hex(0x0F172A).alpha(0.34)
-    } else {
-        Color::hex(0x3D2E18).alpha(0.14)
-    };
-
-    // Back-most tilted sheet (-8.5 deg, shifted slightly left)
-    if count >= 3 {
-        fill_rotated_sheet(p, cx - 10.0, cy + 5.0, sheet_w, sheet_h, -8.5, shadow);
-        fill_rotated_sheet(
-            p,
-            cx - 10.0,
-            cy + 2.0,
-            sheet_w + 2.0,
-            sheet_h + 2.0,
-            -8.5,
-            rim,
-        );
-        fill_rotated_sheet(p, cx - 10.0, cy + 2.0, sheet_w, sheet_h, -8.5, paper_mid);
-    }
-
-    // Second tilted sheet (+7.0 deg, shifted slightly right)
-    fill_rotated_sheet(p, cx + 10.0, cy + 5.0, sheet_w, sheet_h, 7.0, shadow);
-    fill_rotated_sheet(
-        p,
-        cx + 10.0,
-        cy + 2.0,
-        sheet_w + 2.0,
-        sheet_h + 2.0,
-        7.0,
-        rim,
-    );
-    fill_rotated_sheet(p, cx + 10.0, cy + 2.0, sheet_w, sheet_h, 7.0, paper_back);
-}
-
-#[allow(clippy::too_many_lines)]
 fn paint_compact_book_card(
     p: &mut Painter<'_>,
     item: &SharedTableItemInfo,
     badge: &str,
     inner: Rect,
     inner_r: f32,
-    taken_recently: bool,
 ) {
     p.fill_gradient(
         inner,
@@ -1432,8 +1309,12 @@ fn paint_compact_book_card(
         let dy = idx as f32 * 4.2;
         let wy = inner.y + inner.h - 28.0 + dy;
         let mut wave = Path::new();
-        wave.move_to(inner.x + 5.0, wy)
-            .quad_to(inner.x + inner.w * 0.42, wy - 6.0, inner.x + inner.w - 1.0, wy + 2.0);
+        wave.move_to(inner.x + 5.0, wy).quad_to(
+            inner.x + inner.w * 0.42,
+            wy - 6.0,
+            inner.x + inner.w - 1.0,
+            wy + 2.0,
+        );
         p.stroke_path(
             &wave,
             StrokeStyle::new(0.8),
@@ -1446,15 +1327,6 @@ fn paint_compact_book_card(
     let inner_w = (inner.w - 20.0).max(24.0);
     let mono_f = Font::mono(9.5).bold();
     p.text(mono_f, (x, inner.y + 9.0), badge, cream.alpha(0.88));
-    let size_txt = format_bytes(item.total_bytes);
-    let sw = p.measure(mono_f, &size_txt);
-    p.text(
-        mono_f,
-        (inner.x + inner.w - sw - 9.0, inner.y + 9.0),
-        size_txt,
-        cream.alpha(0.85),
-    );
-
     let title_f = Font::ui(12.5).bold();
     let stem = item_title_stem(item);
     p.text(
@@ -1463,31 +1335,6 @@ fn paint_compact_book_card(
         truncate_to_width(p, title_f, &stem, inner_w - 24.0),
         cream,
     );
-
-    let meta_f = Font::ui(10.5);
-    let (action, icon, col) = if taken_recently {
-        ("已拿取", IconName::Check, Color::hex(0x6EE7B7))
-    } else if item.is_local {
-        ("我放的", IconName::Monitor, cream.alpha(0.82))
-    } else if !item.source_online {
-        ("离线", IconName::Monitor, cream.alpha(0.68))
-    } else if item.files.len() > 1 {
-        ("全部拿取", IconName::Download, cream)
-    } else {
-        ("拿取", IconName::Download, cream)
-    };
-    let owner = if item.owner_label.is_empty() {
-        &item.source
-    } else {
-        &item.owner_label
-    };
-    let aw = p.measure(meta_f, action);
-    let ax = x + inner_w - aw;
-    let ay = inner.y + inner.h - 20.0;
-    let short_owner = truncate_to_width(p, meta_f, owner, (inner_w - aw - 20.0).max(24.0));
-    p.text(meta_f, (x, ay), short_owner, cream.alpha(0.82));
-    p.icon(icon, Rect::new(ax - 14.0, ay + 1.0, 11.0, 11.0), col);
-    p.text(meta_f, (ax, ay), action, col);
 }
 
 fn paint_compact_cassette_card(
@@ -1495,7 +1342,6 @@ fn paint_compact_cassette_card(
     item: &SharedTableItemInfo,
     inner: Rect,
     inner_r: f32,
-    taken_recently: bool,
 ) {
     // Charcoal shell matching full-tabletop cassette
     p.fill_gradient(
@@ -1532,8 +1378,18 @@ fn paint_compact_cassette_card(
         Color::hex(0xF8F4E6),
     );
     let title_f = Font::ui(11.0).bold();
-    let title = truncate_to_width(p, title_f, &item_display_title(item), (lbl.w - 28.0).max(28.0));
-    p.text(title_f, (lbl.x + 23.0, lbl.y + 5.0), title, Color::hex(0x1E1C19));
+    let title = truncate_to_width(
+        p,
+        title_f,
+        &item_display_title(item),
+        (lbl.w - 28.0).max(28.0),
+    );
+    p.text(
+        title_f,
+        (lbl.x + 23.0, lbl.y + 5.0),
+        title,
+        Color::hex(0x1E1C19),
+    );
 
     // Recessed twin-reel window pill
     let win_w = (lbl.w * 0.64).clamp(64.0, 96.0);
@@ -1541,289 +1397,85 @@ fn paint_compact_cassette_card(
     p.rounded(win_r, 9.0, Color::hex(0x1C1A19));
     for rx in [win_r.x + 12.0, win_r.x + win_r.w - 12.0] {
         let ry = win_r.y + win_r.h * 0.5;
-        p.rounded(Rect::new(rx - 5.5, ry - 5.5, 11.0, 11.0), 5.5, Color::hex(0xF2EAD5));
-        p.rounded(Rect::new(rx - 2.0, ry - 2.0, 4.0, 4.0), 2.0, Color::hex(0x1C1A19));
+        p.rounded(
+            Rect::new(rx - 5.5, ry - 5.5, 11.0, 11.0),
+            5.5,
+            Color::hex(0xF2EAD5),
+        );
+        p.rounded(
+            Rect::new(rx - 2.0, ry - 2.0, 4.0, 4.0),
+            2.0,
+            Color::hex(0x1C1A19),
+        );
     }
-
-    // Bottom dark shell strip: owner left, action right
-    let meta_f = Font::ui(10.0);
-    let cream = Color::hex(0xECE6D8);
-    let (action, col) = if taken_recently {
-        ("✓ 已拿取", Color::hex(0x6EE7B7))
-    } else if item.is_local {
-        ("我放的", cream.alpha(0.75))
-    } else if !item.source_online {
-        ("离线", cream.alpha(0.6))
-    } else {
-        ("拿取", Color::hex(0xFDBA74))
-    };
-    let owner = if item.owner_label.is_empty() {
-        &item.source
-    } else {
-        &item.owner_label
-    };
-    let aw = p.measure(meta_f, action);
-    let ay = inner.y + inner.h - 17.0;
-    let short_owner = truncate_to_width(p, meta_f, owner, (inner.w - aw - 24.0).max(24.0));
-    p.text(meta_f, (inner.x + 9.0, ay), short_owner, cream.alpha(0.78));
-    p.text(meta_f, (inner.x + inner.w - aw - 9.0, ay), action, col);
 }
 
-#[allow(clippy::too_many_lines)]
-fn paint_non_photo_card(
-    p: &mut Painter<'_>,
-    item: &SharedTableItemInfo,
-    r: Rect,
-    hovered: bool,
-    dragging: bool,
-    landing_t: f32,
-    taken_recently: bool,
-) {
+fn paint_compact_note(p: &mut Painter<'_>, item: &SharedTableItemInfo, r: Rect) {
     let theme = *p.theme();
     let dark = theme.is_dark();
-    let blue = brand_ink(&theme);
-    let active = hovered || dragging;
-    let (kind, badge) = classify_item_visual(item);
-    let is_note = kind == TileVisualKind::Note;
-    let is_book = matches!(kind, TileVisualKind::Pdf | TileVisualKind::Document);
-    let is_audio = kind == TileVisualKind::Audio;
-    let radius = if is_note { 6.0 } else { 10.0 };
-
-    // Tactile multi-layer warm paper drop shadow (C scheme)
-    let shadow_base = if active && !is_note {
-        theme.accent
-    } else if dark {
-        Color::hex(0x000000)
+    let stops = if dark {
+        [
+            ColorStop::new(Color::hex(0x342D1C), 0.0),
+            ColorStop::new(Color::hex(0x302919), 0.52),
+            ColorStop::new(Color::hex(0x2B2517), 1.0),
+        ]
     } else {
-        Color::hex(0x3A2A14)
+        [
+            ColorStop::new(Color::hex(0xFFF6B0), 0.0),
+            ColorStop::new(Color::hex(0xFFF098), 0.52),
+            ColorStop::new(Color::hex(0xFFE780), 1.0),
+        ]
     };
-    let lift_y = if dragging { 9.0 } else if hovered { 5.0 } else { 3.0 };
-    for (spread, alpha) in [(4.5_f32, 0.045_f32), (2.2, 0.07), (0.8, 0.10)] {
-        let mult = if dragging {
-            1.45
-        } else if hovered {
-            1.2
-        } else {
-            1.0
-        };
-        p.rounded(
-            Rect::new(
-                r.x - spread * 0.4 + if dragging { 1.5 } else { 0.5 },
-                r.y + lift_y + spread * 0.4,
-                r.w + spread * 0.8,
-                r.h + spread * 0.6,
-            ),
-            radius + spread * 0.4,
-            shadow_base.alpha((alpha * mult).min(0.28)),
-        );
-    }
+    p.fill_gradient(r, 6.0, GradientShape::Linear(168.), &stops);
+    // Signature red pushpin centered near top edge of the sticky note
+    let pin_x = r.x + r.w * 0.5;
+    let pin_y = r.y + 9.0;
+    p.rounded(
+        Rect::new(pin_x - 4.0, pin_y - 2.5, 9.5, 9.5),
+        4.8,
+        Color::hex(0x52340B).alpha(0.26),
+    );
+    p.fill_gradient(
+        Rect::new(pin_x - 4.5, pin_y - 4.5, 9.0, 9.0),
+        4.5,
+        GradientShape::Linear(135.),
+        &[
+            ColorStop::new(Color::hex(0xFF9E80), 0.0),
+            ColorStop::new(Color::hex(0xEB431D), 0.45),
+            ColorStop::new(Color::hex(0xB31E08), 1.0),
+        ],
+    );
+    p.rounded(
+        Rect::new(pin_x - 2.2, pin_y - 2.6, 2.2, 2.2),
+        1.1,
+        Color::hex(0xFFFFFF).alpha(0.85),
+    );
 
-    // Card outer rim & tactile material surface
-    let default_rim = if dark {
-        theme.border_strong
-    } else if is_note {
-        Color::hex(0xE6CF6C)
-    } else if is_book {
-        Color::hex(0x1335A8)
-    } else if is_audio {
-        Color::hex(0x1D1C1B)
-    } else {
-        Color::hex(0xDDD6C8)
-    };
-    let border = if active {
-        theme.accent
-    } else {
-        default_rim.mix(theme.accent, (1.0 - landing_t) * 0.7)
-    };
-    p.rounded(r, radius, border);
-    let inner = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
-    let inner_r = (radius - 1.0).max(2.0);
-
-    if is_book {
-        paint_compact_book_card(p, item, &badge, inner, inner_r, taken_recently);
-        return;
-    }
-    if is_audio {
-        paint_compact_cassette_card(p, item, inner, inner_r, taken_recently);
-        return;
-    }
-
-    if is_note {
-        let stops = if dark {
-            [
-                ColorStop::new(Color::hex(0x342D1C), 0.0),
-                ColorStop::new(Color::hex(0x302919), 0.52),
-                ColorStop::new(Color::hex(0x2B2517), 1.0),
-            ]
-        } else {
-            [
-                ColorStop::new(Color::hex(0xFFF6B0), 0.0),
-                ColorStop::new(Color::hex(0xFFF098), 0.52),
-                ColorStop::new(Color::hex(0xFFE780), 1.0),
-            ]
-        };
-        p.fill_gradient(inner, inner_r, GradientShape::Linear(168.), &stops);
-        // Signature red pushpin centered near top edge of the sticky note
-        let pin_x = r.x + r.w * 0.5;
-        let pin_y = r.y + 9.0;
-        p.rounded(
-            Rect::new(pin_x - 4.0, pin_y - 2.5, 9.5, 9.5),
-            4.8,
-            Color::hex(0x52340B).alpha(0.26),
-        );
-        p.fill_gradient(
-            Rect::new(pin_x - 4.5, pin_y - 4.5, 9.0, 9.0),
-            4.5,
-            GradientShape::Linear(135.),
-            &[
-                ColorStop::new(Color::hex(0xFF9E80), 0.0),
-                ColorStop::new(Color::hex(0xEB431D), 0.45),
-                ColorStop::new(Color::hex(0xB31E08), 1.0),
-            ],
-        );
-        p.rounded(
-            Rect::new(pin_x - 2.2, pin_y - 2.6, 2.2, 2.2),
-            1.1,
-            Color::hex(0xFFFFFF).alpha(0.85),
-        );
-    } else if dark {
-        p.rounded(inner, inner_r, theme.surface);
-    } else {
-        p.fill_gradient(
-            inner,
-            inner_r,
-            GradientShape::Linear(155.),
-            &[
-                ColorStop::new(Color::hex(0xFFFEFB), 0.0),
-                ColorStop::new(Color::hex(0xFAF8F2), 1.0),
-            ],
-        );
-    }
-
-    let left_pad = 11.0;
-    let x = r.x + left_pad;
-    let inner_w = r.w - left_pad - 11.0;
-
-    let ink = if is_note && !dark {
-        Color::hex(0x24221C)
-    } else {
+    let ink = if dark {
         theme.foreground
-    };
-    let sub_ink = if is_note && !dark {
-        Color::hex(0x745F2B)
     } else {
-        theme.muted_foreground
+        Color::hex(0x24221C)
     };
-    let badge_ink = if is_note && !dark {
-        Color::hex(0x8A6612)
-    } else {
-        blue
-    };
-
-    let badge_f = Font::ui(10.5).bold();
-    let short_badge = truncate_to_width(p, badge_f, &badge, inner_w - 34.0);
-    let meta_f = Font::ui(11.0);
-    let title = item_display_title(item);
-
-    if item.is_text {
-        let text_top = if is_note { 21.0 } else { 38.0 };
-        if !is_note {
-            p.rounded(
-                Rect::new(x, r.y + 10.0, 26.0, 26.0),
-                7.0,
-                theme.accent.alpha(0.11),
-            );
-            p.icon(
-                type_icon(kind),
-                Rect::new(x + 5.0, r.y + 15.0, 16.0, 16.0),
-                blue,
-            );
-            p.text(badge_f, (x + 33.0, r.y + 15.0), short_badge, badge_ink);
-        }
-        let font = Font::ui(if is_note { 12.5 } else { 12.0 });
-        let lines = wrap_lines(p, font, title.trim(), inner_w, 2);
-        for (idx, line) in lines.iter().enumerate() {
-            p.text(
-                font,
-                (x, r.y + text_top + idx as f32 * 17.0),
-                truncate_to_width(p, font, line, inner_w),
-                ink,
-            );
-        }
-        if is_note {
-            let line_y = r.y + text_top + (lines.len().max(1) as f32) * 17.0 + 3.0;
-            if line_y <= r.y + r.h - 26.0 {
-                let mut underline = Path::new();
-                underline.move_to(x + 1.0, line_y + 1.0).quad_to(
-                    x + 28.0,
-                    line_y - 2.0,
-                    x + 60.0_f32.min(inner_w - 6.0),
-                    line_y,
-                );
-                p.stroke_path(
-                    &underline,
-                    StrokeStyle::new(1.8).cap(LineCap::Round),
-                    Color::hex(0x2F4CA9).alpha(0.85),
-                );
-            }
-        }
-    } else {
-        p.rounded(Rect::new(x, r.y + 11.0, 26.0, 26.0), 7.0, theme.accent.alpha(0.11));
-        p.icon(
-            type_icon(kind),
-            Rect::new(x + 5.0, r.y + 16.0, 16.0, 16.0),
-            blue,
-        );
-        p.text(badge_f, (x + 33.0, r.y + 11.0), short_badge, blue);
-        p.text(
-            meta_f,
-            (x + 33.0, r.y + 25.0),
-            format_bytes(item.total_bytes),
-            sub_ink,
-        );
-        let font = Font::ui(12.0).bold();
+    let font = Font::ui(12.5);
+    let lines = wrap_lines(p, font, item.text.trim(), r.w - 22.0, 2);
+    for (idx, line) in lines.iter().enumerate() {
         p.text(
             font,
-            (x, r.y + 45.0),
-            truncate_to_width(p, font, &title, inner_w),
+            (r.x + 11.0, r.y + 21.0 + idx as f32 * 17.0),
+            line,
             ink,
         );
     }
-
-    // Minimal footer
-    let (action, icon, color) = if taken_recently {
-        (
-            if item.is_text {
-                "已复制"
-            } else {
-                "已拿取"
-            },
-            IconName::Check,
-            Color::hex(0x059669),
-        )
-    } else if item.is_text {
-        ("复制", IconName::Copy, badge_ink)
-    } else if item.is_local {
-        ("我放的", IconName::Monitor, sub_ink)
-    } else if !item.source_online {
-        ("离线", IconName::Monitor, sub_ink)
-    } else if item.files.len() > 1 {
-        ("全部拿取", IconName::Download, blue)
-    } else {
-        ("拿取", IconName::Download, blue)
-    };
-    let aw = p.measure(meta_f, action);
-    let ax = x + inner_w - aw;
-    let ay = r.y + r.h - 21.0;
-    let owner = if item.owner_label.is_empty() {
-        &item.source
-    } else {
-        &item.owner_label
-    };
-    let short_owner = truncate_to_width(p, meta_f, owner, inner_w - aw - 20.0);
-    p.text(meta_f, (x, ay), &short_owner, sub_ink);
-    p.icon(icon, Rect::new(ax - 15.0, ay + 1.0, 12.0, 12.0), color);
-    p.text(meta_f, (ax, ay), action, color);
+    let y = r.y + 24.0 + lines.len() as f32 * 17.0;
+    let mut underline = Path::new();
+    underline
+        .move_to(r.x + 12.0, y + 1.0)
+        .quad_to(r.x + 39.0, y - 2.0, r.x + 71.0, y);
+    p.stroke_path(
+        &underline,
+        StrokeStyle::new(1.8).cap(LineCap::Round),
+        Color::hex(0x2F4CA9).alpha(0.85),
+    );
 }
 
 fn item_title_stem(item: &SharedTableItemInfo) -> String {
@@ -1921,108 +1573,8 @@ fn wrap_lines(
     lines
 }
 
-fn paint_warm_table_shadow(
-    p: &mut Painter<'_>,
-    r: Rect,
-    radius: f32,
-    hovered: bool,
-    dragging: bool,
-) {
-    // Tight physical contact shadow right under the paper edge; soft wide ambient blur
-    // is rendered by CPUI's native Gaussian BoxShadow backdrop behind each full-table card.
+fn paint_full_sticky_note(p: &mut Painter<'_>, item: &SharedTableItemInfo, r: Rect) {
     let dark = p.theme().is_dark();
-    let shadow_base = if dark {
-        Color::hex(0x000000)
-    } else {
-        Color::hex(0x36240D)
-    };
-    let mult: f32 = if dragging {
-        1.25
-    } else if hovered {
-        1.12
-    } else {
-        1.0
-    };
-    p.rounded(
-        Rect::new(r.x + 0.5, r.y + 2.0, r.w, r.h),
-        radius,
-        shadow_base.alpha((0.09_f32 * mult).min(0.22)),
-    );
-}
-
-fn paint_full_non_photo_card(
-    p: &mut Painter<'_>,
-    item: &SharedTableItemInfo,
-    r: Rect,
-    hovered: bool,
-    dragging: bool,
-    landing_t: f32,
-    taken_recently: bool,
-) {
-    let (kind, badge) = classify_item_visual(item);
-    match kind {
-        TileVisualKind::Note => {
-            paint_full_sticky_note(p, item, r, hovered, dragging, landing_t, taken_recently);
-        }
-        TileVisualKind::Pdf | TileVisualKind::Document => {
-            paint_full_book_card(
-                p,
-                item,
-                &badge,
-                r,
-                hovered,
-                dragging,
-                landing_t,
-                taken_recently,
-            );
-        }
-        TileVisualKind::Audio => {
-            paint_full_cassette_card(p, item, r, hovered, dragging, landing_t, taken_recently);
-        }
-        _ => {
-            paint_full_stationery_card(
-                p,
-                item,
-                kind,
-                &badge,
-                r,
-                hovered,
-                dragging,
-                landing_t,
-                taken_recently,
-            );
-        }
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn paint_full_sticky_note(
-    p: &mut Painter<'_>,
-    item: &SharedTableItemInfo,
-    r: Rect,
-    hovered: bool,
-    dragging: bool,
-    landing_t: f32,
-    taken_recently: bool,
-) {
-    let theme = *p.theme();
-    let dark = theme.is_dark();
-    let active = hovered || dragging;
-
-    paint_warm_table_shadow(p, r, 4.0, hovered, dragging);
-
-    let corners = [2.0, 2.0, 3.0, 10.0];
-    let border = if active {
-        theme.accent
-    } else if landing_t < 0.98 {
-        theme.accent.alpha(0.75)
-    } else if dark {
-        Color::hex(0x524626)
-    } else {
-        Color::hex(0xE8D26E)
-    };
-    p.rounded(r, corners, border);
-    let inner = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
     let stops = if dark {
         [
             ColorStop::new(Color::hex(0x3B331F), 0.0),
@@ -2036,7 +1588,7 @@ fn paint_full_sticky_note(
             ColorStop::new(Color::hex(0xFFE67F), 1.0),
         ]
     };
-    p.fill_gradient(inner, [1.5, 1.5, 2.5, 9.0], GradientShape::Linear(175.), &stops);
+    p.fill_gradient(r, [1.5, 1.5, 2.5, 9.0], GradientShape::Linear(175.), &stops);
 
     // Glossy 3D red pushpin centered near top edge
     let px = r.x + r.w * 0.49;
@@ -2074,84 +1626,33 @@ fn paint_full_sticky_note(
         Color::hex(0x2B271D)
     };
     let pad_x = 20.0;
-    let font = Font::ui(16.0);
+    let font = Font::ui(21.0);
     let lines = wrap_lines(p, font, item.text.trim(), r.w - pad_x * 2.0, 4);
     let mut text_y = r.y + 42.0;
     for line in &lines {
         let shown = truncate_to_width(p, font, line, r.w - pad_x * 2.0);
         p.text(font, (r.x + pad_x, text_y), shown, ink);
-        text_y += 25.0;
+        text_y += 27.0;
     }
 
     // Signature curved cobalt-blue pen underline below the writing
     let line_y = (text_y + 4.0).min(r.y + r.h - 38.0);
     let mut underline = Path::new();
-    underline
-        .move_to(r.x + pad_x + 2.0, line_y + 2.0)
-        .quad_to(
-            r.x + pad_x + 48.0,
-            line_y - 3.5,
-            r.x + (pad_x + 98.0).min(r.w - 34.0),
-            line_y + 0.5,
-        );
+    underline.move_to(r.x + pad_x + 2.0, line_y + 2.0).quad_to(
+        r.x + pad_x + 48.0,
+        line_y - 3.5,
+        r.x + (pad_x + 98.0).min(r.w - 34.0),
+        line_y + 0.5,
+    );
     p.stroke_path(
         &underline,
         StrokeStyle::new(2.2).cap(LineCap::Round),
         Color::hex(0x2F4CA9).alpha(if dark { 0.85 } else { 0.90 }),
     );
-
-    // Owner signature at bottom-right; subtle copy status pill at bottom-left on hover/copied
-    let owner = if item.owner_label.is_empty() {
-        &item.source
-    } else {
-        &item.owner_label
-    };
-    let sig_f = Font::ui(13.0);
-    let sig_ink = if dark {
-        Color::hex(0xD5BF7D)
-    } else {
-        Color::hex(0x6F592B)
-    };
-    let sig = truncate_to_width(p, sig_f, owner, r.w * 0.45);
-    let sw = p.measure(sig_f, &sig);
-    p.text(
-        sig_f,
-        (r.x + r.w - sw - 16.0, r.y + r.h - 26.0),
-        sig,
-        sig_ink,
-    );
-
-    if taken_recently || (hovered && !dragging) {
-        let lbl = if taken_recently { "✓ 已复制" } else { "点击复制" };
-        let bf = Font::ui(10.5).bold();
-        let bw = p.measure(bf, lbl) + 14.0;
-        let pill = Rect::new(r.x + 14.0, r.y + r.h - 28.0, bw, 19.0);
-        let bg = if taken_recently {
-            Color::hex(0x059669).alpha(0.92)
-        } else {
-            Color::hex(0x1E222B).alpha(0.76)
-        };
-        p.rounded(pill, 9.5, bg);
-        p.text(bf, (pill.x + 7.0, pill.y + 3.0), lbl, Color::hex(0xFFFFFF));
-    }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn paint_full_book_card(
-    p: &mut Painter<'_>,
-    item: &SharedTableItemInfo,
-    badge: &str,
-    r: Rect,
-    hovered: bool,
-    dragging: bool,
-    landing_t: f32,
-    taken_recently: bool,
-) {
-    let theme = *p.theme();
-    let active = hovered || dragging;
-
-    paint_warm_table_shadow(p, r, 4.0, hovered, dragging);
-
+#[allow(clippy::too_many_lines)]
+fn paint_full_book_card(p: &mut Painter<'_>, item: &SharedTableItemInfo, badge: &str, r: Rect) {
     // Stacked paper page edges peeking cleanly beneath the cobalt cover (crisp 4px book thickness)
     let cover_h = (r.h - 4.0).max(40.0);
     for (dy, col) in [
@@ -2169,13 +1670,6 @@ fn paint_full_book_card(
 
     let cover = Rect::new(r.x, r.y, r.w, cover_h);
     let corners = [4.0, 2.0, 2.0, 4.0];
-    if active || landing_t < 0.98 {
-        p.rounded(
-            Rect::new(cover.x - 1.5, cover.y - 1.5, cover.w + 3.0, cover.h + 3.0),
-            [5.0, 3.0, 3.0, 5.0],
-            theme.accent.alpha(if active { 0.95 } else { 0.55 }),
-        );
-    }
     p.fill_gradient(
         cover,
         corners,
@@ -2222,7 +1716,7 @@ fn paint_full_book_card(
         Color::hex(0xFFDC71),
     );
 
-    let wave_count = 13usize;
+    let wave_count = 18usize;
     let wave_span = (wave_bot - wave_top).max(32.0);
     for idx in 0..wave_count {
         let frac = idx as f32 / wave_count as f32;
@@ -2280,85 +1774,35 @@ fn paint_full_book_card(
     let left_x = cover.x + 19.0;
     let text_w = cover.w - 31.0;
     let mono_f = Font::mono(9.5).bold();
-    p.text(mono_f, (left_x, cover.y + 13.0), "FIELD NOTES", cream.alpha(0.88));
-    let owner = if item.owner_label.is_empty() {
-        &item.source
-    } else {
-        &item.owner_label
-    };
-    let short_owner = truncate_to_width(p, mono_f, owner, 58.0);
-    let ow = p.measure(mono_f, &short_owner);
     p.text(
         mono_f,
-        (cover.x + cover.w - ow - 12.0, cover.y + 13.0),
-        short_owner,
+        (left_x, cover.y + 13.0),
+        "FIELD NOTES",
         cream.alpha(0.88),
     );
-
     let stem = item_title_stem(item);
-    let title_f = Font::ui(21.0).bold();
+    let title_f = [32., 28., 24., 21.]
+        .into_iter()
+        .map(|size| Font::ui(size).bold())
+        .find(|font| p.measure(*font, &stem) <= text_w)
+        .unwrap_or(Font::ui(22.).bold());
     let title_lines = wrap_lines(p, title_f, &stem, text_w, 2);
     let mut ty = cover.y + 39.0;
     for line in &title_lines {
         let shown = truncate_to_width(p, title_f, line, text_w);
         p.text(title_f, (left_x, ty), shown, cream);
-        ty += 27.0;
+        ty += 33.0;
     }
 
-    // Bottom imprint bar: format left, size / action right
+    // Format imprint
     let imp_y = cover.y + cover.h - 20.0;
     p.text(mono_f, (left_x, imp_y), badge, cream.alpha(0.92));
-    let right_lbl = if taken_recently {
-        "✓ 已拿取".to_owned()
-    } else if !item.is_local && hovered && !dragging {
-        if item.source_online {
-            "点击拿取".to_owned()
-        } else {
-            "来源离线".to_owned()
-        }
-    } else {
-        format_bytes(item.total_bytes)
-    };
-    let rw = p.measure(mono_f, &right_lbl);
-    p.text(
-        mono_f,
-        (cover.x + cover.w - rw - 12.0, imp_y),
-        right_lbl,
-        if taken_recently {
-            Color::hex(0x6EE7B7)
-        } else {
-            cream.alpha(0.94)
-        },
-    );
 }
 
 #[allow(clippy::too_many_lines)]
-fn paint_full_cassette_card(
-    p: &mut Painter<'_>,
-    item: &SharedTableItemInfo,
-    r: Rect,
-    hovered: bool,
-    dragging: bool,
-    landing_t: f32,
-    taken_recently: bool,
-) {
-    let theme = *p.theme();
-    let active = hovered || dragging;
-
-    paint_warm_table_shadow(p, r, 12.0, hovered, dragging);
-
-    // Charcoal metallic cassette plastic shell
-    let shell_border = if active {
-        theme.accent
-    } else if landing_t < 0.98 {
-        theme.accent.alpha(0.8)
-    } else {
-        Color::hex(0x2B2A28)
-    };
-    p.rounded(r, 12.0, shell_border);
-    let body = Rect::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0);
+fn paint_full_cassette_card(p: &mut Painter<'_>, item: &SharedTableItemInfo, r: Rect) {
     p.fill_gradient(
-        body,
+        r,
         10.0,
         GradientShape::Linear(145.),
         &[
@@ -2423,23 +1867,29 @@ fn paint_full_cassette_card(
     let side_badge = Rect::new(li.x + 8.0, li.y + 6.0, 18.0, 18.0);
     p.rounded(side_badge, 3.0, Color::hex(0x27251F));
     let bf = Font::ui(11.0).bold();
-    p.text(bf, (side_badge.x + 5.0, side_badge.y + 2.5), "A", Color::hex(0xFEF1D7));
+    p.text(
+        bf,
+        (side_badge.x + 5.0, side_badge.y + 2.5),
+        "A",
+        Color::hex(0xFEF1D7),
+    );
 
     let title_f = Font::ui(12.5).bold();
-    let title = truncate_to_width(p, title_f, &item_display_title(item), li.w - 72.0);
-    p.text(title_f, (side_badge.x + 24.0, li.y + 7.5), title, Color::hex(0x1D1C1A));
+    let title = file_label(p, title_f, &item_display_title(item), li.w - 72.0);
+    p.text(
+        title_f,
+        (side_badge.x + 24.0, li.y + 7.5),
+        title,
+        Color::hex(0x1D1C1A),
+    );
 
-    let dur_txt = if taken_recently { "✓" } else { "60" };
-    let dw = p.measure(bf, dur_txt);
+    let marker = "60";
+    let dw = p.measure(bf, marker);
     p.text(
         bf,
         (li.x + li.w - dw - 8.0, li.y + 8.0),
-        dur_txt,
-        if taken_recently {
-            Color::hex(0x059669)
-        } else {
-            Color::hex(0x34312B)
-        },
+        marker,
+        Color::hex(0x34312B),
     );
     p.line(
         (li.x + 8.0, li.y + 28.0),
@@ -2465,7 +1915,12 @@ fn paint_full_cassette_card(
     );
 
     // Central tape spool level window + tick marks
-    let mid_win = Rect::new(win.x + 36.0, win.y + 6.0, (win.w - 72.0).max(20.0), win.h - 12.0);
+    let mid_win = Rect::new(
+        win.x + 36.0,
+        win.y + 6.0,
+        (win.w - 72.0).max(20.0),
+        win.h - 12.0,
+    );
     p.rounded(mid_win, 3.0, Color::hex(0x52392C));
     let ticks = 5usize;
     for t in 1..ticks {
@@ -2532,518 +1987,212 @@ fn paint_full_cassette_card(
     );
     for hx in [lip_x0 + 26.0, lip_x1 - 26.0] {
         let hy = f32::midpoint(lip_y0, lip_y1) + 1.0;
-        p.rounded(Rect::new(hx - 4.5, hy - 4.5, 9.0, 9.0), 4.5, Color::hex(0xB8A280));
-        p.rounded(Rect::new(hx - 3.2, hy - 3.2, 6.4, 6.4), 3.2, Color::hex(0x161514));
-    }
-
-    if hovered && !dragging && !item.is_local {
-        let tag = if taken_recently {
-            "✓ 已拿取"
-        } else if !item.source_online {
-            "来源离线"
-        } else {
-            "点击拿取"
-        };
-        let tf = Font::ui(10.0).bold();
-        let tw = p.measure(tf, tag) + 14.0;
-        let pill = Rect::new(r.x + (r.w - tw) * 0.5, lip_y0 + 3.0, tw, 18.0);
-        p.rounded(pill, 9.0, Color::hex(0x284EF5).alpha(0.92));
-        p.text(tf, (pill.x + 7.0, pill.y + 3.0), tag, Color::hex(0xFFFFFF));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_full_stationery_card(
-    p: &mut Painter<'_>,
-    item: &SharedTableItemInfo,
-    kind: TileVisualKind,
-    badge: &str,
-    r: Rect,
-    hovered: bool,
-    dragging: bool,
-    landing_t: f32,
-    taken_recently: bool,
-) {
-    let theme = *p.theme();
-    let dark = theme.is_dark();
-    let blue = brand_ink(&theme);
-    let active = hovered || dragging;
-
-    paint_warm_table_shadow(p, r, 7.0, hovered, dragging);
-
-    let rim = if active {
-        theme.accent
-    } else if landing_t < 0.98 {
-        theme.accent.alpha(0.75)
-    } else if dark {
-        theme.border_strong
-    } else {
-        Color::hex(0xDDD6C8)
-    };
-    p.rounded(r, 7.0, rim);
-    let inner = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
-    if dark {
-        p.rounded(inner, 6.0, theme.surface);
-    } else {
-        p.fill_gradient(
-            inner,
-            6.0,
-            GradientShape::Linear(155.),
-            &[
-                ColorStop::new(Color::hex(0xFDFDF9), 0.0),
-                ColorStop::new(Color::hex(0xF7F4EC), 1.0),
-            ],
+        p.rounded(
+            Rect::new(hx - 4.5, hy - 4.5, 9.0, 9.0),
+            4.5,
+            Color::hex(0xB8A280),
+        );
+        p.rounded(
+            Rect::new(hx - 3.2, hy - 3.2, 6.4, 6.4),
+            3.2,
+            Color::hex(0x161514),
         );
     }
-
-    let x = r.x + 16.0;
-    let inner_w = r.w - 32.0;
-    p.rounded(Rect::new(x, r.y + 16.0, 32.0, 32.0), 8.0, theme.accent.alpha(0.11));
-    p.icon(type_icon(kind), Rect::new(x + 7.0, r.y + 23.0, 18.0, 18.0), blue);
-
-    let bf = Font::ui(11.0).bold();
-    p.text(bf, (x + 40.0, r.y + 17.0), badge, blue);
-    let meta_f = Font::ui(11.0);
-    p.text(
-        meta_f,
-        (x + 40.0, r.y + 33.0),
-        format_bytes(item.total_bytes),
-        theme.muted_foreground,
-    );
-
-    let title_f = Font::ui(14.0).bold();
-    let lines = wrap_lines(p, title_f, &item_display_title(item), inner_w, 2);
-    for (idx, line) in lines.iter().enumerate() {
-        let shown = truncate_to_width(p, title_f, line, inner_w);
-        p.text(title_f, (x, r.y + 58.0 + idx as f32 * 20.0), shown, theme.foreground);
-    }
-
-    let owner = if item.owner_label.is_empty() {
-        &item.source
-    } else {
-        &item.owner_label
-    };
-    let action = if taken_recently {
-        "✓ 已拿取"
-    } else if item.is_text {
-        "复制"
-    } else if item.is_local {
-        "我放的"
-    } else if !item.source_online {
-        "离线"
-    } else if item.files.len() > 1 {
-        "全部拿取"
-    } else {
-        "拿取"
-    };
-    let aw = p.measure(meta_f, action);
-    let ay = r.y + r.h - 24.0;
-    p.text(
-        meta_f,
-        (x, ay),
-        truncate_to_width(p, meta_f, owner, inner_w - aw - 12.0),
-        theme.muted_foreground,
-    );
-    p.text(
-        meta_f,
-        (x + inner_w - aw, ay),
-        action,
-        if taken_recently {
-            Color::hex(0x059669)
-        } else if item.is_local {
-            theme.muted_foreground
-        } else {
-            blue
-        },
-    );
 }
 
-/// Fits the hero photo strictly inside the Polaroid print mat while preserving its exact
-/// natural aspect ratio, so the visible frame stays inside `card` with zero stretching.
-fn photo_image_rect_for(card: Rect, bmp: &Bitmap, full_table: bool, single_photo: bool) -> Rect {
-    let (well_x, well_y, well_w, well_h) = if full_table {
-        let tape_top = if single_photo {
-            FULL_PHOTO_TAPE_TOP
-        } else {
-            0.0
-        };
-        let side = FULL_PHOTO_MAT_SIDE.min(card.w * 0.12);
-        let cap = FULL_PHOTO_CAPTION_H.min(card.h * 0.28);
-        (
-            card.x + side,
-            card.y + tape_top + side,
-            (card.w - side * 2.0).max(8.0),
-            (card.h - tape_top - side - cap).max(8.0),
-        )
-    } else {
-        let inset = 4.0_f32.min(card.w * 0.1).min(card.h * 0.1);
-        let bottom = (inset + 4.0).min(card.h * 0.18);
-        (
-            card.x + inset,
-            card.y + inset,
-            (card.w - inset * 2.0).max(8.0),
-            (card.h - inset - bottom).max(8.0),
-        )
-    };
-    let (bw, bh) = bmp.size();
-    let aspect = bw.max(1) as f32 / bh.max(1) as f32;
-    let (w, h) = if well_w / well_h > aspect {
-        (well_h * aspect, well_h)
-    } else {
-        (well_w, well_w / aspect)
-    };
+fn photo_image_rect(card: Rect, bmp: &Bitmap) -> Rect {
+    let (w, h) = bmp.size();
+    let ratio = w.max(1) as f32 / h.max(1) as f32;
+    let width = card.w.min(card.h * ratio);
+    let height = width / ratio;
     Rect::new(
-        well_x + (well_w - w) * 0.5,
-        well_y + (well_h - h) * 0.5,
-        w.max(4.0),
-        h.max(4.0),
+        card.x + (card.w - width) * 0.5,
+        card.y + (card.h - height) * 0.5,
+        width,
+        height,
     )
 }
 
-#[cfg(test)]
-fn photo_image_rect(card: Rect, bmp: &Bitmap) -> Rect {
-    photo_image_rect_for(card, bmp, false, true)
+fn link_parts(text: &str) -> Option<(String, String)> {
+    let text = text.trim();
+    if text.contains(char::is_whitespace) {
+        return None;
+    }
+    let url = reqwest::Url::parse(text).ok()?;
+    let host = url.host_str()?.to_owned();
+    let path = url.path().trim_end_matches('/').to_owned();
+    Some((host, path))
 }
 
-#[derive(Clone, Copy)]
-struct PhotoPaintState {
-    hovered: bool,
-    dragging: bool,
-    taken_recently: bool,
-    full_table: bool,
-    single_photo: bool,
+fn file_label(p: &Painter<'_>, font: Font, title: &str, width: f32) -> String {
+    if p.measure(font, title) > width
+        && let Some((stem, ext)) = title.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 6
+    {
+        let suffix = format!(".{ext}");
+        let available = width - p.measure(font, &suffix);
+        if available > p.measure(font, "…") {
+            return truncate_to_width(p, font, stem, available) + &suffix;
+        }
+    }
+    truncate_to_width(p, font, title, width)
 }
 
-fn paint_photo_card_chrome(
+fn paint_file_label(
     p: &mut Painter<'_>,
+    item: &SharedTableItemInfo,
+    kind: TileVisualKind,
     r: Rect,
-    state: PhotoPaintState,
-    landing_t: f32,
+    full: bool,
 ) {
     let theme = *p.theme();
-    let dark = theme.is_dark();
-    let active = state.hovered || state.dragging;
-
-    let paper = if state.full_table && state.single_photo {
-        Rect::new(
-            r.x,
-            r.y + FULL_PHOTO_TAPE_TOP,
-            r.w,
-            (r.h - FULL_PHOTO_TAPE_TOP).max(16.0),
-        )
-    } else {
-        r
-    };
-    let corner_r = if state.full_table { 2.5 } else { 9.0 };
-
-    if state.full_table {
-        paint_warm_table_shadow(p, paper, corner_r, state.hovered, state.dragging);
-    } else {
-        // Tactile multi-layer warm photo print drop shadow
-        let shadow_base = if dark {
-            Color::hex(0x000000)
-        } else {
-            Color::hex(0x3A2914)
-        };
-        let lift_y = if state.dragging {
-            9.0
-        } else if state.hovered {
-            5.5
-        } else {
-            3.5
-        };
-        for (spread, alpha) in [(4.5_f32, 0.05_f32), (2.2, 0.085), (0.8, 0.12)] {
-            let mult = if state.dragging {
-                1.45
-            } else if state.hovered {
-                1.2
-            } else {
-                1.0
-            };
-            p.rounded(
-                Rect::new(
-                    paper.x - spread * 0.35,
-                    paper.y + lift_y + spread * 0.35,
-                    paper.w + spread * 0.7,
-                    paper.h + spread * 0.55,
-                ),
-                corner_r + spread * 0.35,
-                shadow_base.alpha((alpha * mult).min(0.30)),
-            );
-        }
-    }
-
-    // Polaroid mat stays strictly within `r` so visible frame and hit-test rect match 1:1.
-    let rim_col = if active {
-        theme.accent
-    } else if landing_t < 0.98 {
-        theme.accent.alpha(0.85)
-    } else if dark {
-        Color::hex(0x4E5B7A)
-    } else {
-        Color::hex(0xDFD9CE)
-    };
-    p.rounded(paper, corner_r, rim_col);
-    let stroke = if active { 2.0 } else { 1.0 };
-    let mat_inner = Rect::new(
-        paper.x + stroke,
-        paper.y + stroke,
-        (paper.w - stroke * 2.0).max(0.0),
-        (paper.h - stroke * 2.0).max(0.0),
+    let size = if full { 32.0 } else { 23.0 };
+    let top = r.y + if full { 15.0 } else { 7.0 };
+    let cx = r.x + r.w * 0.5;
+    p.icon(
+        type_icon(kind),
+        Rect::new(cx - size * 0.5, top, size, size),
+        brand_ink(&theme),
     );
-    if dark {
-        p.rounded(mat_inner, (corner_r - 0.5).max(1.5), Color::hex(0x2F384E));
-    } else if state.full_table {
-        p.fill_gradient(
-            mat_inner,
-            (corner_r - 0.5).max(1.5),
-            GradientShape::Linear(135.),
-            &[
-                ColorStop::new(Color::hex(0xFFFFFF), 0.0),
-                ColorStop::new(Color::hex(0xF7F6F1), 1.0),
-            ],
-        );
-    } else {
-        p.rounded(mat_inner, (corner_r - 0.5).max(1.5), Color::hex(0xFAF8F3));
-    }
-}
 
-fn paint_photo_tape_overlay(p: &mut Painter<'_>, r: Rect, full_table: bool) {
-    if p.theme().is_dark() || r.w < 88.0 {
-        return;
-    }
-    if full_table {
-        // Serrated translucent masking tape straddling the top edge of the white Polaroid print
-        // (strictly contained inside `r.y .. r.y + 23.0`, zero hit-test overhang!).
-        let tw = (r.w * 0.36).clamp(68.0, 96.0);
-        let th = 22.0;
-        let x0 = r.x + (r.w - tw) * 0.5;
-        let x1 = x0 + tw;
-        let y0 = r.y + 1.0;
-        let y1 = y0 + th;
-        let teeth = 6usize;
-        let step = th / teeth as f32;
-        let mut path = Path::new();
-        path.move_to(x0, y0).line_to(x1, y0);
-        for i in 0..teeth {
-            let ym = y0 + (i as f32 + 0.5) * step;
-            let ye = y0 + (i as f32 + 1.0) * step;
-            path.line_to(x1 - 2.0, ym).line_to(x1, ye);
-        }
-        path.line_to(x0, y1);
-        for i in (0..teeth).rev() {
-            let ym = y0 + (i as f32 + 0.5) * step;
-            let ye = y0 + i as f32 * step;
-            path.line_to(x0 + 2.0, ym).line_to(x0, ye);
-        }
-        path.close();
-        p.fill_path_gradient(
-            &path,
-            FillRule::NonZero,
-            GradientShape::Linear(82.),
-            &[
-                ColorStop::new(Color::hex(0xD5CBB0).alpha(0.76), 0.0),
-                ColorStop::new(Color::hex(0xEEE6CE).alpha(0.70), 0.45),
-                ColorStop::new(Color::hex(0xDDD5B8).alpha(0.75), 1.0),
-            ],
-            Rect::new(x0, y0, tw, th),
-        );
-        p.line(
-            (x0 + 2.0, y0 + 1.0),
-            (x1 - 2.0, y0 + 1.0),
-            1.0,
-            Color::hex(0xFFFFFF).alpha(0.45),
-        );
-        return;
-    }
-
-    let tw = (r.w * 0.36).clamp(34.0, 54.0);
-    // Kept flush inside the top edge of `r` so it never extends past hit-test bounds.
-    let tape = Rect::new(r.x + (r.w - tw) * 0.5, r.y + 0.5, tw, 9.0);
-    p.fill_gradient(
-        tape,
-        2.0,
-        GradientShape::Linear(82.),
-        &[
-            ColorStop::new(Color::hex(0xD8CEB2).alpha(0.84), 0.0),
-            ColorStop::new(Color::hex(0xECE4CE).alpha(0.82), 0.45),
-            ColorStop::new(Color::hex(0xDDD4B8).alpha(0.84), 1.0),
-        ],
-    );
-}
-
-fn paint_full_photo_caption(
-    p: &mut Painter<'_>,
-    item: &SharedTableItemInfo,
-    r: Rect,
-    state: PhotoPaintState,
-) {
-    let dark = p.theme().is_dark();
-    let cap_y = r.y + r.h - FULL_PHOTO_CAPTION_H + 11.0;
-    let title_f = Font::ui(14.0).bold();
-    let meta_f = Font::ui(11.0);
-    let ink = if dark {
-        Color::hex(0xF1F5F9)
+    let title = item_display_title(item);
+    let link = if kind == TileVisualKind::Link {
+        link_parts(&item.text).or_else(|| link_parts(&title))
     } else {
-        Color::hex(0x1B1A18)
+        None
     };
-    let sub_ink = if dark {
-        Color::hex(0x94A3B8)
-    } else {
-        Color::hex(0x6F6A62)
+    let font = Font::ui(if full { 14.0 } else { 12.0 }).bold();
+    let width = r.w - 18.0;
+    let y = top + size + if full { 9.0 } else { 4.0 };
+    let (name, path) = match link {
+        Some((host, path)) => (truncate_to_width(p, font, &host, width), path),
+        None => (file_label(p, font, &title, width), String::new()),
     };
-    let owner = if item.owner_label.is_empty() {
-        &item.source
-    } else {
-        &item.owner_label
-    };
-    let (_, badge) = classify_item_visual(item);
-    let right_txt = if state.taken_recently {
-        "✓ 已拿取".to_owned()
-    } else if !item.is_local && state.hovered && !state.dragging {
-        if !item.source_online {
-            "来源离线".to_owned()
-        } else if item.files.len() > 1 {
-            "全部拿取".to_owned()
-        } else {
-            "点击拿取".to_owned()
-        }
-    } else {
-        format!("{owner} · {badge}")
-    };
-    let right_max = ((r.w - 28.0) * 0.44).max(48.0);
-    let right_shown = truncate_to_width(p, meta_f, &right_txt, right_max);
-    let rw = p.measure(meta_f, &right_shown);
-    let title_max = (r.w - 28.0 - rw - 10.0).max(40.0);
-    let caption = truncate_to_width(p, title_f, &item_title_stem(item), title_max);
-    p.text(title_f, (r.x + 14.0, cap_y - 1.0), caption, ink);
     p.text(
-        meta_f,
-        (r.x + r.w - rw - 14.0, cap_y + 2.0),
-        right_shown,
-        if state.taken_recently {
-            Color::hex(0x059669)
-        } else if !item.is_local && state.hovered && !state.dragging {
-            brand_ink(p.theme())
-        } else {
-            sub_ink
-        },
+        font,
+        (cx - p.measure(font, &name) * 0.5, y),
+        name,
+        theme.foreground,
     );
+    if !path.is_empty() {
+        let sub = Font::ui(if full { 12.0 } else { 10.5 });
+        let path = truncate_to_width(p, sub, &path, width);
+        let pos = (
+            cx - p.measure(sub, &path) * 0.5,
+            y + if full { 20.0 } else { 15.0 },
+        );
+        p.text(sub, pos, path, theme.muted_foreground);
+    }
 }
 
-fn paint_compact_photo_overlay(
+fn paint_stack_count(p: &mut Painter<'_>, r: Rect, count: usize) {
+    let label = count.to_string();
+    let f = Font::ui(10.0).bold();
+    let w = p.measure(f, &label) + 14.0;
+    let pill = Rect::new(r.right() - w - 5.0, r.y + 5.0, w, 18.0);
+    p.rounded(pill, 9.0, Color::hex(0x0F172A).alpha(0.76));
+    p.text(f, (pill.x + 7.0, pill.y + 3.0), label, Color::hex(0xFFFFFF));
+}
+
+fn tile_action(item: &SharedTableItemInfo, hovered: bool, taken: bool) -> Option<&'static str> {
+    if taken {
+        Some(if item.is_text {
+            "✓ 已复制"
+        } else {
+            "✓ 已拿取"
+        })
+    } else if !item.is_text && !item.is_local && !item.source_online {
+        Some("来源离线")
+    } else if !hovered {
+        None
+    } else if item.is_text {
+        Some("复制")
+    } else if item.is_local {
+        Some("我放的")
+    } else if item.files.len() > 1 {
+        Some("全部拿取")
+    } else {
+        Some("拿取")
+    }
+}
+
+fn paint_tile_details(
     p: &mut Painter<'_>,
     item: &SharedTableItemInfo,
     r: Rect,
-    state: PhotoPaintState,
+    action: &str,
+    hovered: bool,
+    photo: bool,
 ) {
-    if state.hovered && !state.dragging {
-        let scrim = Rect::new(r.x, r.y + r.h - 26.0, r.w, 26.0);
-        p.rounded(scrim, 8.0, Color::hex(0x0F172A).alpha(0.68));
-        let f = Font::ui(10.0).bold();
-        if item.is_local {
-            let title = truncate_to_width(p, f, &item_display_title(item), r.w - 14.0);
-            let tw = p.measure(f, &title);
-            p.text(
-                f,
-                (scrim.x + (scrim.w - tw) * 0.5, scrim.y + 6.5),
-                &title,
-                Color::hex(0xFFFFFF),
-            );
+    let theme = *p.theme();
+    let font = Font::ui(if r.w < 155.0 { 10.0 } else { 11.0 });
+    let ink = theme.foreground.alpha(0.78);
+    let action_ink = brand_ink(&theme);
+    let pad = 8.0;
+    let width = r.w - 2.0 * pad;
+    let left = r.x + pad;
+    let y = r.bottom() - if photo { 24.0 } else { 20.0 };
+    let action_w = p.measure(font, action);
+    let size = if hovered && !item.is_text && item.total_bytes > 0 {
+        format_bytes(item.total_bytes)
+    } else {
+        String::new()
+    };
+    let size_w = p.measure(font, &size);
+    let narrow = width < action_w + size_w + 48.0;
+    let title = hovered && photo;
+    let extra_line = narrow && !size.is_empty();
+    let height =
+        if photo { 35.0 } else { 27.0 } + 15.0 * (u8::from(title) + u8::from(extra_line)) as f32;
+    let bg = Rect::new(r.x, r.bottom() - height, r.w, height);
+    p.rounded(bg, 3.0, Color::hex(0xFFFDF8));
+    if title {
+        let name = file_label(p, font.bold(), &item_display_title(item), width);
+        p.text(
+            font.bold(),
+            (left, y - if extra_line { 30.0 } else { 15.0 }),
+            name,
+            ink,
+        );
+    }
+    if hovered {
+        let owner = if item.owner_label.is_empty() {
+            &item.source
         } else {
-            let lbl = if state.taken_recently {
-                "✓ 已拿取"
-            } else if !item.source_online {
-                "来源离线"
-            } else if item.files.len() > 1 {
-                "全部拿取"
-            } else {
-                "拿取"
-            };
-            let lw = p.measure(f, lbl);
+            &item.owner_label
+        };
+        let owner_w = if extra_line {
+            width
+        } else {
+            width - action_w - size_w - 16.0
+        };
+        if owner_w > 10.0 {
+            let label = truncate_to_width(p, font, owner, owner_w);
             p.text(
-                f,
-                (scrim.x + (scrim.w - lw) * 0.5, scrim.y + 6.5),
-                lbl,
-                if state.taken_recently {
-                    Color::hex(0x34D399)
-                } else {
-                    Color::hex(0xFFFFFF)
-                },
+                font,
+                (left, if extra_line { y - 15.0 } else { y }),
+                label,
+                ink,
             );
         }
-    } else if !item.is_local && !state.dragging {
-        let lbl = if state.taken_recently {
-            "✓"
-        } else if item.files.len() > 1 {
-            "全部拿取"
-        } else {
-            "拿取"
-        };
-        let f = Font::ui(9.5).bold();
-        let bw = (p.measure(f, lbl) + 12.0).max(24.0);
-        let pill = Rect::new(r.x + r.w - bw - 5.0, r.y + r.h - 23.0, bw, 18.0);
-        let bg = if state.taken_recently {
-            Color::hex(0x059669).alpha(0.92)
-        } else {
-            Color::hex(0x284EF5).alpha(0.90)
-        };
-        p.rounded(pill, 9.0, bg);
-        let tw = p.measure(f, lbl);
-        p.text(
-            f,
-            (pill.x + (pill.w - tw) * 0.5, pill.y + 3.0),
-            lbl,
-            Color::hex(0xFFFFFF),
-        );
+        if !size.is_empty() {
+            let x = if extra_line {
+                left
+            } else {
+                left + width - action_w - size_w - 8.0
+            };
+            let size = truncate_to_width(p, font, &size, width - action_w - 6.0);
+            p.text(font, (x, y), size, ink);
+        }
     }
-}
-
-fn paint_photo_card_overlay(
-    p: &mut Painter<'_>,
-    item: &SharedTableItemInfo,
-    r: Rect,
-    state: PhotoPaintState,
-) {
-    let paper_top = if state.full_table && state.single_photo {
-        r.y + FULL_PHOTO_TAPE_TOP
+    let x = if hovered {
+        left + width - action_w
     } else {
-        r.y
+        r.x + (r.w - action_w) * 0.5
     };
-
-    // Stack count badge in top-right (macOS pile indicator)
-    if item.files.len() > 1 && !(item.is_local && state.hovered && !state.dragging) {
-        let count_txt = format!("{}", item.files.len());
-        let bf = Font::ui(10.0).bold();
-        let bw = (p.measure(bf, &count_txt) + 12.0).max(22.0);
-        let inset = if state.full_table { 8.0 } else { 5.0 };
-        let pill = Rect::new(r.x + r.w - bw - inset, paper_top + inset, bw, 18.0);
-        p.rounded(pill, 9.0, Color::hex(0x0F172A).alpha(0.76));
-        let tw = p.measure(bf, &count_txt);
-        p.text(
-            bf,
-            (pill.x + (pill.w - tw) * 0.5, pill.y + 3.0),
-            &count_txt,
-            Color::hex(0xFFFFFF),
-        );
-    }
-
-    if state.full_table {
-        paint_full_photo_caption(p, item, r, state);
-    } else {
-        paint_compact_photo_overlay(p, item, r, state);
-    }
-
-    // Hover remove dot for local items
-    if item.is_local && state.hovered && !state.dragging {
-        let dot = remove_dot_rect_for(r, state.full_table, state.single_photo);
-        p.rounded(dot, 9.0, Color::hex(0xEF4444).alpha(0.92));
-        p.icon(
-            IconName::Close,
-            Rect::new(dot.x + 3.0, dot.y + 3.0, 12.0, 12.0),
-            Color::hex(0xFFFFFF),
-        );
-    }
+    p.text(font, (x, y), action, action_ink);
 }
 
 fn paint_sunbeams(p: &mut Painter<'_>, width: f32, y0: f32, vis_h: f32) {
@@ -3419,7 +2568,7 @@ fn paint_transfer(p: &mut Painter<'_>, r: Rect, label: &str, fraction: f32) {
 }
 
 /// Renders the interactive tactile Spatial Coffee Table surface with full-bleed aspect-ratio photos
-/// and macOS-style fanned stacks for multi-file bundles.
+/// and stacked previews for multi-file bundles.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn render_coffee_table_canvas(
     ui: &mut Ui<'_>,
@@ -3574,6 +2723,10 @@ fn render_coffee_table_canvas_inner(
         .map(|(px, py)| (px - prev_rect.x, py - prev_rect.y));
 
     let mut card_rects: Vec<(String, Rect)> = Vec::with_capacity(items.len());
+    let upright = |item: &SharedTableItemInfo, taken: bool| {
+        item.transfer_label.is_some() || tile_action(item, false, taken).is_some()
+    };
+    let mut visible_prints = std::collections::HashSet::new();
     let mut anim_rects: Vec<Rect> = Vec::with_capacity(items.len());
     let mut hovered_key: Option<String> = None;
     let mut overlay_resp = None;
@@ -3634,7 +2787,11 @@ fn render_coffee_table_canvas_inner(
                         base.w,
                         base.h + extra_top,
                     );
-                    if point_in_rect(lx, ly, hit_rect) {
+                    let pinned = full_table && upright(items[idx], board.taken_at.contains_key(key));
+                    let angle = if full_table && !pinned { objects::tilt(items[idx]) } else { 0. };
+                    if objects::contains(lx, ly, hit_rect, angle)
+                        || ((extra_top > 0. || pinned) && point_in_rect(lx, ly, objects::raised(hit_rect)))
+                    {
                         hovered_key = Some(key.clone());
                         break;
                     }
@@ -3669,161 +2826,24 @@ fn render_coffee_table_canvas_inner(
             let dragging = board.dragging_key.as_deref() == Some(key.as_str());
             let hovered =
                 board.dragging_key.is_none() && hovered_key.as_deref() == Some(key.as_str());
-            let landing_t = board.first_seen.get(key).map_or(1.0, |at| {
-                (now.saturating_duration_since(*at).as_secs_f32() * 1000.0 / LANDING_ANIM_MS)
-                    .clamp(0.0, 1.0)
-            });
             let taken = board.taken_at.contains_key(key);
-            let has_photo = thumbs.get(key).is_some_and(|v| !v.is_empty());
-
-            let single_photo = has_photo && item.files.len() <= 1;
-            let photo_state = PhotoPaintState {
-                hovered,
-                dragging,
-                taken_recently: taken,
-                full_table,
-                single_photo,
-            };
-
+            let (top, bottom) = visible_y.unwrap_or((0., ui.window_size().1));
+            if (r.bottom() + 40. < top || r.y - 40. > bottom) && !dragging {
+                continue;
+            }
+            let hero = thumbs.get(key).and_then(|v| v.first());
+            let photo = hero.is_some();
+            let active = hovered || dragging || upright(item, taken);
             ui.key(key, |ui| {
-                // Native Gaussian ambient drop shadow beneath every full-tabletop artifact
-                if full_table {
-                    let dark = ui.theme().is_dark();
-                    let (shadow_r, radius, fill_col) = if single_photo {
-                        (
-                            Rect::new(
-                                r.x,
-                                r.y + FULL_PHOTO_TAPE_TOP,
-                                r.w,
-                                (r.h - FULL_PHOTO_TAPE_TOP).max(16.0),
-                            ),
-                            2.5_f32,
-                            if dark { Color::hex(0x2F384E) } else { Color::hex(0xFAF8F3) },
-                        )
-                    } else if has_photo {
-                        (
-                            r,
-                            2.5_f32,
-                            if dark { Color::hex(0x2F384E) } else { Color::hex(0xFAF8F3) },
-                        )
-                    } else {
-                        match classify_item_visual(item).0 {
-                            TileVisualKind::Note => (
-                                r,
-                                4.0_f32,
-                                if dark { Color::hex(0x342D1B) } else { Color::hex(0xFFE988) },
-                            ),
-                            TileVisualKind::Pdf | TileVisualKind::Document => {
-                                (r, 3.0_f32, Color::hex(0x1646EA))
-                            }
-                            TileVisualKind::Audio => (r, 11.0_f32, Color::hex(0x282725)),
-                            _ => (r, 12.0_f32, ui.theme().surface),
-                        }
-                    };
-                    let (blur, ox, oy, alpha) = if dragging {
-                        (34.0_f32, 4.0_f32, 22.0_f32, 0.28_f32)
-                    } else if hovered {
-                        (28.0, 3.0, 16.0, 0.22)
-                    } else {
-                        (24.0, 2.0, 12.0, 0.18)
-                    };
-                    let s_col = if dark {
-                        Color::hex(0x000000).alpha(alpha * 1.4)
-                    } else {
-                        Color::hex(0x2B2010).alpha(alpha)
-                    };
-                    ui.container(
-                        Style::column()
-                            .absolute()
-                            .left(shadow_r.x)
-                            .top(shadow_r.y)
-                            .w(shadow_r.w)
-                            .h(shadow_r.h)
-                            .rounded(radius)
-                            .bg(fill_col)
-                            .box_shadow(BoxShadow::new(blur, s_col).offset(ox, oy)),
-                    )
-                    .children(|_| {});
+                if full_table && objects::show(ui, &mut board.prints, item, hero, r, active) {
+                    visible_prints.insert(key.clone());
+                } else {
+                    objects::draw_face(ui, item, hero, r, height, full_table);
                 }
                 ui.canvas(Sizing::FILL, height).paint(|p| {
-                    let theme = *p.theme();
-                    // Draw macOS-style fanned tilted sheets behind multi-file stacks
-                    if item.files.len() > 1 {
-                        paint_macos_stack_fan(p, r, &theme, item.files.len());
-                    }
-
-                    if has_photo {
-                        paint_photo_card_chrome(p, r, photo_state, landing_t);
-                    } else if full_table {
-                        paint_full_non_photo_card(p, item, r, hovered, dragging, landing_t, taken);
-                    } else {
-                        paint_non_photo_card(p, item, r, hovered, dragging, landing_t, taken);
-                    }
-                });
-                if let Some(bitmaps) = thumbs.get(key)
-                    && let Some(hero) = bitmaps.first()
-                {
-                    // If stack has 2nd/3rd real photos, peek them slightly behind left/right of hero!
-                    if let Some(back_left) = bitmaps.get(1) {
-                        let bw = (r.w * 0.80).max(52.0);
-                        let bh = (r.h * 0.80).max(52.0);
-                        ui.container(
-                            Style::column()
-                                .absolute()
-                                .left((r.x - STACK_PAD).max(2.0))
-                                .top(r.y + (r.h - bh) * 0.5 + 3.0)
-                                .w(bw)
-                                .h(bh)
-                                .rounded(8)
-                                .overflow_hidden(),
-                        )
-                        .children(|ui| {
-                            ui.image(back_left).size(bw, bh);
-                        });
-                    }
-                    if let Some(back_right) = bitmaps.get(2) {
-                        let bw = (r.w * 0.80).max(52.0);
-                        let bh = (r.h * 0.80).max(52.0);
-                        ui.container(
-                            Style::column()
-                                .absolute()
-                                .left(r.x + r.w - bw + STACK_PAD)
-                                .top(r.y + (r.h - bh) * 0.5 + 2.0)
-                                .w(bw)
-                                .h(bh)
-                                .rounded(8)
-                                .overflow_hidden(),
-                        )
-                        .children(|ui| {
-                            ui.image(back_right).size(bw, bh);
-                        });
-                    }
-
-                    // Natural-aspect-ratio hero photo inset cleanly inside the Polaroid print mat.
-                    let img_r = photo_image_rect_for(r, hero, full_table, single_photo);
-                    let img_rad = if full_table { 1.5 } else { 6.0 };
-                    ui.container(
-                        Style::column()
-                            .absolute()
-                            .left(img_r.x)
-                            .top(img_r.y)
-                            .w(img_r.w)
-                            .h(img_r.h)
-                            .rounded(img_rad)
-                            .overflow_hidden(),
-                    )
-                    .children(|ui| {
-                        ui.image(hero).size(img_r.w, img_r.h);
-                    });
-                }
-                ui.canvas(Sizing::FILL, height).paint(|p| {
-                    if has_photo {
-                        if single_photo {
-                            paint_photo_tape_overlay(p, r, full_table);
-                        }
-                        paint_photo_card_overlay(p, item, r, photo_state);
-                    } else if item.is_local && hovered && !dragging {
-                        let dot = remove_dot_rect_for(r, full_table, false);
+                    let remove = item.is_local && hovered && !dragging;
+                    if remove {
+                        let dot = remove_dot_rect_for(r, full_table);
                         p.rounded(dot, 9.0, Color::hex(0xEF4444).alpha(0.92));
                         p.icon(
                             IconName::Close,
@@ -3833,6 +2853,9 @@ fn render_coffee_table_canvas_inner(
                     }
                     if let Some(label) = &item.transfer_label {
                         paint_transfer(p, r, label, item.transfer_fraction);
+                    } else if let Some(action) = tile_action(item, hovered && !dragging, taken) {
+                        let details = if full_table { objects::raised(r) } else { r };
+                        paint_tile_details(p, item, details, action, hovered, photo);
                     }
                 });
             });
@@ -3927,6 +2950,7 @@ fn render_coffee_table_canvas_inner(
         overlay_resp = Some(resp);
     });
 
+    board.prints.retain(|key, _| visible_prints.contains(key));
     let Some(resp) = overlay_resp else {
         return false;
     };
@@ -3946,7 +2970,19 @@ fn render_coffee_table_canvas_inner(
                 .iter()
                 .enumerate()
                 .rev()
-                .find(|(_, rect)| point_in_rect(lx, ly, **rect))
+                .find(|(i, rect)| {
+                    let key = &card_rects[*i].0;
+                    if !full_table {
+                        return point_in_rect(lx, ly, **rect);
+                    }
+                    if hovered_key.as_ref() == Some(key)
+                        || board.dragging_key.as_ref() == Some(key)
+                        || upright(items[*i], board.taken_at.contains_key(key))
+                    {
+                        return point_in_rect(lx, ly, objects::raised(**rect));
+                    }
+                    objects::contains(lx, ly, **rect, objects::tilt(items[*i]))
+                })
                 .map(|(i, _)| i)
         })
     };
@@ -4103,9 +3139,7 @@ fn render_coffee_table_canvas_inner(
             let (key, base_rect) = &card_rects[idx];
             let painted_rect = anim_rects[idx];
 
-            let single_photo = thumbs.get(key).is_some_and(|v| !v.is_empty()) && item.files.len() <= 1;
-            if item.is_local
-                && point_in_rect(lx, ly, remove_dot_rect_for(painted_rect, full_table, single_photo))
+            if item.is_local && point_in_rect(lx, ly, remove_dot_rect_for(painted_rect, full_table))
             {
                 // Defer withdrawal confirmation until release inside the same close dot.
                 board.remove_press_key = Some(key.clone());
@@ -4179,25 +3213,20 @@ fn render_coffee_table_canvas_inner(
         && let Some(remove_key) = board.remove_press_key.take()
     {
         if let (Some((lx, ly)), Some(idx)) = (local_ptr, hit_index)
-            && let Some(item) = items.get(idx).filter(|it| item_storage_key(it) == remove_key)
+            && let Some(item) = items
+                .get(idx)
+                .filter(|it| item_storage_key(it) == remove_key)
             && item.is_local
+            && point_in_rect(lx, ly, remove_dot_rect_for(anim_rects[idx], full_table))
         {
-            let single_photo = thumbs.get(&remove_key).is_some_and(|v| !v.is_empty())
-                && item.files.len() <= 1;
-            if point_in_rect(
-                lx,
-                ly,
-                remove_dot_rect_for(anim_rects[idx], full_table, single_photo),
-            ) {
-                board.pending_withdrawal = Some(PendingWithdrawal {
-                    key: remove_key,
-                    circle_id: item.circle_id.clone(),
-                    from: item.source.clone(),
-                    payload_id: item.id,
-                    title: item_display_title(item),
-                });
-                ui.open_dialog(DIALOG_WITHDRAW_ITEM);
-            }
+            board.pending_withdrawal = Some(PendingWithdrawal {
+                key: remove_key,
+                circle_id: item.circle_id.clone(),
+                from: item.source.clone(),
+                payload_id: item.id,
+                title: item_display_title(item),
+            });
+            ui.open_dialog(DIALOG_WITHDRAW_ITEM);
         }
     } else if (!pressed_now || resp.released())
         && let Some(key) = board.dragging_key.take()
@@ -5477,12 +4506,11 @@ mod tests {
 
     #[test]
     fn photo_frame_stays_inside_hit_bounds_and_blocks_underlying_card() {
-        // Aspect ratio must remain exact inside the Polaroid mat (16:9 bitmap inside 176x99 card).
+        // The photo reaches the edges of its hit target.
         let wide_bmp = Bitmap::from_rgba(160, 90, vec![220; 160 * 90 * 4]).unwrap();
         let card = Rect::new(20.0, 30.0, 176.0, 99.0);
         let img = photo_image_rect(card, &wide_bmp);
-        assert!(img.x > card.x && img.y > card.y);
-        assert!(img.x + img.w < card.x + card.w && img.y + img.h < card.y + card.h);
+        assert_eq!(img, card);
         assert!(
             ((img.w / img.h) - (160.0 / 90.0)).abs() < 0.01,
             "photo aspect distorted: {img:?}"
@@ -5803,7 +4831,41 @@ mod tests {
     }
 
     #[test]
-    fn full_table_photo_rect_stays_below_tape_and_above_caption_with_exact_aspect() {
+    fn idle_table_hides_actions_but_keeps_offline_and_copy_feedback() {
+        let mut item = SharedTableItemInfo {
+            source_online: true,
+            ..Default::default()
+        };
+        assert_eq!(tile_action(&item, false, false), None);
+        assert_eq!(tile_action(&item, true, false), Some("拿取"));
+        item.source_online = false;
+        assert_eq!(tile_action(&item, false, false), Some("来源离线"));
+        item.is_text = true;
+        assert_eq!(tile_action(&item, false, false), None);
+        assert_eq!(tile_action(&item, true, false), Some("复制"));
+        assert_eq!(tile_action(&item, false, true), Some("✓ 已复制"));
+    }
+
+    #[test]
+    fn link_label_omits_query_and_fragment() {
+        assert_eq!(
+            link_parts("https://example.com/album/?ref=home#top"),
+            Some(("example.com".into(), "/album".into()))
+        );
+        assert_eq!(link_parts("https://example.com/ 和备注"), None);
+    }
+
+    #[test]
+    fn phone_preview_and_its_hover_area_have_the_same_width() {
+        let portrait = Bitmap::from_rgba(94, 200, vec![255; 94 * 200 * 4]).unwrap();
+        let (w, h) = photo_tile_size(&portrait, true);
+        let img = photo_image_rect(Rect::new(0.0, 0.0, w, h), &portrait);
+        assert!((w - img.w).abs() < 1.0 && (h - img.h).abs() < 1.0);
+        assert!((img.w / img.h - 0.47).abs() < 0.001);
+    }
+
+    #[test]
+    fn full_table_photo_reserves_caption_without_distortion() {
         let landscape = Bitmap::from_rgba(320, 200, vec![255; 320 * 200 * 4]).unwrap();
         let item = SharedTableItemInfo {
             files: vec!["Capri.jpg".into()],
@@ -5811,16 +4873,13 @@ mod tests {
         };
         let (cw, ch) = tile_visual_size_for(&item, Some(&landscape), true);
         let card = Rect::new(40.0, 80.0, cw, ch);
-        let img = photo_image_rect_for(card, &landscape, true, true);
-        assert!(img.x >= card.x + FULL_PHOTO_MAT_SIDE - 0.5);
-        assert!(img.x + img.w <= card.x + card.w - FULL_PHOTO_MAT_SIDE + 0.5);
-        assert!(img.y >= card.y + FULL_PHOTO_TAPE_TOP + FULL_PHOTO_MAT_SIDE - 0.5);
-        assert!(img.y + img.h <= card.y + card.h - FULL_PHOTO_CAPTION_H + 0.5);
+        let img = objects::photo_bounds(card, &landscape, true);
+        assert!(img.x >= card.x + 9. && img.bottom() <= card.bottom() - 32.);
         let orig_ratio = 320.0_f32 / 200.0_f32;
         let drawn_ratio = img.w / img.h;
         assert!(
             (drawn_ratio - orig_ratio).abs() < 0.02,
-            "full-table Polaroid distorted photo ratio: {drawn_ratio} vs {orig_ratio}"
+            "full-table distorted photo ratio: {drawn_ratio} vs {orig_ratio}"
         );
     }
 
@@ -6046,7 +5105,7 @@ mod tests {
         ctx.frame(&mut surface, &mut app);
 
         let card = norm_to_card_rect_in(0.0, 0.0, FULL_BOOK_W, FULL_BOOK_H, 920.0, 520.0, true);
-        let dot = remove_dot_rect_for(Rect::new(card.x, card.y - 2.5, card.w, card.h), true, false);
+        let dot = remove_dot_rect_for(Rect::new(card.x, card.y - 2.5, card.w, card.h), true);
         let dot_pt = (dot.x + dot.w * 0.5, dot.y + dot.h * 0.5);
 
         // Hover then press the close dot: must NOT send RemoveTableItem on press.
@@ -6240,7 +5299,7 @@ mod tests {
                     || b.x + b.w <= a.x
                     || a.y + a.h <= b.y
                     || b.y + b.h <= a.y;
-                assert!(disjoint, "slotted portrait Polaroids overlapped: {a:?} vs {b:?}");
+                assert!(disjoint, "slotted portrait photos overlapped: {a:?} vs {b:?}");
             }
         }
     }
@@ -6275,7 +5334,7 @@ mod tests {
         // Open the real withdrawal confirmation dialog via the card's red close dot.
         let canvas = app.drawer.board.last_canvas_rect;
         let card = norm_to_card_rect(0.0, 0.0, FILE_CARD_W, FILE_CARD_H, canvas.w, canvas.h);
-        let dot = remove_dot_rect_for(Rect::new(card.x, card.y - 2.5, card.w, card.h), false, false);
+        let dot = remove_dot_rect_for(Rect::new(card.x, card.y - 2.5, card.w, card.h), false);
         let dot_pt = (canvas.x + dot.x + dot.w * 0.5, canvas.y + dot.y + dot.h * 0.5);
         for down in [false, true, false] {
             ctx.input.pointer = Some(dot_pt);

@@ -38,6 +38,8 @@ precondition(snap.files.receivedFiles.first?.name == "photo.png", "received file
 precondition(snap.remote.interactive && snap.remote.frameSeq > 0, "remote confirmed frame mismatch")
 precondition(snap.table.allPreviewKeys == ["card-1"], "allPreviewKeys mismatch")
 precondition(snap.table.cards.first?.name == "design.png", "table card mismatch")
+precondition(snap.table.loaded && snap.table.uploads.isEmpty, "table state mismatch")
+precondition(snap.table.cards.first?.kind == "image" && snap.table.cards.first?.autoFetch == true, "table card kind mismatch")
 precondition(snap.table.invitation?.name == "Alice", "table invitation mismatch")
 print("iOS Swift MobileUiSnapshot contract test passed (engineId=\\(snap.engineId), version=\\(snap.snapshotVersion))")
 """

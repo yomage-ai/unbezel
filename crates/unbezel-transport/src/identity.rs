@@ -20,14 +20,14 @@ use rustls::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::TransportError;
+use crate::{
+    error::TransportError,
+    storage::{data_dir, write_atomic},
+};
 
 /// Default persistent Ed25519 identity path on desktop platforms (`~/.unbezel/identity.json`).
 pub fn default_identity_path() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(std::env::temp_dir, PathBuf::from);
-    home.join(".unbezel").join("identity.json")
+    data_dir().join("identity.json")
 }
 
 /// SHA-256 fingerprint of a peer's Ed25519 X.509 certificate.
@@ -178,11 +178,6 @@ impl NodeIdentity {
 
     /// Saves this identity atomically to `path` (restricting permissions to `0600` on Unix).
     pub fn save_to_file(&self, path: &Path, device_id: &str) -> Result<(), TransportError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let payload = PersistedIdentity {
             version: 1,
             device_id: device_id.to_owned(),
@@ -193,30 +188,7 @@ impl NodeIdentity {
         };
         let encoded = serde_json::to_string_pretty(&payload)
             .map_err(|e| TransportError::Tls(format!("serialize identity: {e}")))?;
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp = PathBuf::from(tmp_os);
-        #[cfg(unix)]
-        {
-            use std::{
-                io::Write as _,
-                os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
-            };
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(encoded.as_bytes())?;
-            file.sync_all()?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(&tmp, encoded)?;
-        }
-        fs::rename(&tmp, path)?;
+        write_atomic(path, encoded.as_bytes())?;
         Ok(())
     }
 

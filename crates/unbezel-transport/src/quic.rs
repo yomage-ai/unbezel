@@ -2593,6 +2593,11 @@ impl PeerSession {
         self.closed.load(Ordering::Acquire) || self.connection.close_reason().is_some()
     }
 
+    /// Waits until the primary connection is closed locally, by the remote peer, or by a timeout.
+    pub async fn closed(&self) {
+        self.connection.closed().await;
+    }
+
     /// Closes the primary interactive connection and all companion bulk connections cleanly.
     pub fn close(&self, reason: &str) {
         self.closed.store(true, Ordering::Release);
