@@ -873,19 +873,14 @@ async fn oneshot_otp_fails_closed_when_blocked_and_confirms_legacy_bulk_receipt(
     //    even though the older on-disk roster still lists Mac as a member.
     let space = iphone.client.space();
     let roster_path = space.path().to_path_buf();
-    let roster_dir = roster_path.parent().unwrap().to_path_buf();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&roster_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    }
+    // A directory in the roster's place makes the save fail on every platform.
+    let saved_roster = roster_path.with_extension("saved");
+    std::fs::rename(&roster_path, &saved_roster).unwrap();
+    std::fs::create_dir(&roster_path).unwrap();
     let remove_res = space.remove(&mac.fp);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&roster_dir, std::fs::Permissions::from_mode(0o755));
-    }
-    assert!(remove_res.is_err(), "remove must fail while roster dir is read-only");
+    std::fs::remove_dir(&roster_path).unwrap();
+    std::fs::rename(&saved_roster, &roster_path).unwrap();
+    assert!(remove_res.is_err(), "remove must fail while the roster cannot be replaced");
     assert!(space.is_blocked(), "failed roster persistence must block live space");
 
     // Live push_otp_confirmed and shared-space oneshot must both fail closed (0 delivered).

@@ -1059,6 +1059,8 @@ pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
 /// with `--apply-update` so the running app can exit cleanly while the swap proceeds.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     if let InstallTarget::WindowsSetup { ref install_dir } = staged.target {
         let mut cmd = Command::new(&staged.staged_primary);
         cmd.args([
@@ -1081,7 +1083,6 @@ pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
         return Ok(());
     }
 
-    use std::time::{SystemTime, UNIX_EPOCH};
     let current_exe =
         std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
     let applier_dir = updates_root_dir().join("applier");
