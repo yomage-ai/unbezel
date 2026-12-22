@@ -1,0 +1,2 @@
+# Replaces the workspace clippy.toml for this crate. It ships only on Android and iOS, which let
+# a file be renamed while something else has it open, so the retrying helpers are not required.

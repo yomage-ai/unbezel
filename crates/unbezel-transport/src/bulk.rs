@@ -36,6 +36,7 @@ use crate::{
         is_compressible_probe,
     },
     error::TransportError,
+    storage,
 };
 
 /// Stream tag identifying a legacy M3 raw typed bulk payload stream.
@@ -2374,11 +2375,7 @@ async fn prepare_shelf_paths(
 }
 
 async fn commit_shelf_temp_file(tmp_path: &Path, final_path: &Path) -> Result<(), TransportError> {
-    #[cfg(windows)]
-    if tokio::fs::try_exists(final_path).await.unwrap_or(false) {
-        let _ = tokio::fs::remove_file(final_path).await;
-    }
-    if let Err(e) = tokio::fs::rename(tmp_path, final_path).await {
+    if let Err(e) = storage::rename_async(tmp_path, final_path).await {
         let _ = tokio::fs::remove_file(tmp_path).await;
         return Err(e.into());
     }

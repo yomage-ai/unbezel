@@ -7,8 +7,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use unbezel_proto::PermissionPolicy;
-use unbezel_runtime::default_control_path;
-use unbezel_transport::default_owner_label;
+use unbezel_transport::{
+    default_owner_label,
+    storage::{DATA_DIR_ENV, data_dir, write_atomic},
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,10 +102,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub(crate) fn path() -> PathBuf {
-        default_control_path()
-            .parent()
-            .map_or_else(|| PathBuf::from(".unbezel"), Path::to_path_buf)
-            .join("app-config.json")
+        data_dir().join("app-config.json")
     }
 
     pub(crate) fn resolved_inbox_dir(&self) -> PathBuf {
@@ -205,19 +204,17 @@ impl AppConfig {
     }
 
     fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
-        }
         let body =
             serde_json::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, body).map_err(|e| format!("写入临时配置文件失败: {e}"))?;
-        fs::rename(&tmp, path).map_err(|e| format!("更新配置文件失败: {e}"))?;
-        Ok(())
+        write_atomic(path, body.as_bytes()).map_err(|e| format!("更新配置文件失败: {e}"))
     }
 }
 
 pub(crate) fn default_inbox_dir() -> PathBuf {
+    // An isolated instance must not write into the user's own received files.
+    if std::env::var_os(DATA_DIR_ENV).is_some_and(|dir| !dir.is_empty()) {
+        return data_dir().join("inbox");
+    }
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         return PathBuf::from(home).join("Downloads").join("Unbezel");
     }

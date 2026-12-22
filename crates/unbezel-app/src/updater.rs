@@ -8,6 +8,11 @@
 //! - Stage a detached applier copy and atomically swap `.app` bundles (macOS) or binaries
 //!   (Windows/Linux) with automatic rollback on failure.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "swapping installed files has its own retries and rollback"
+)]
+
 use std::{
     collections::HashMap,
     fs, io,
@@ -24,7 +29,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use unbezel_proto::{APP_VERSION, Platform};
-use unbezel_runtime::default_control_path;
 
 /// Default GitHub Releases manifest endpoint.
 pub(crate) const DEFAULT_MANIFEST_URL: &str =
@@ -298,10 +302,7 @@ pub(crate) fn verify_ed25519_signature(
 }
 
 fn updates_root_dir() -> PathBuf {
-    default_control_path()
-        .parent()
-        .map_or_else(|| PathBuf::from(".unbezel"), Path::to_path_buf)
-        .join("updates")
+    unbezel_transport::storage::data_dir().join("updates")
 }
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {

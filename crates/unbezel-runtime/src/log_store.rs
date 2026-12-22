@@ -19,6 +19,7 @@ use std::{
 };
 
 use unbezel_proto::UnbezelLogEntry;
+use unbezel_transport::storage::data_dir;
 
 /// Maximum entries retained in the in-memory ring buffer.
 pub const MAX_RING_LOG_ENTRIES: usize = 512;
@@ -35,10 +36,7 @@ const WRITER_QUEUE_CAPACITY: usize = 256;
 
 /// Returns the default path for Unbezel's own rotating diagnostic log file (`~/.unbezel/logs/unbezel.log`).
 pub fn default_log_file_path() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(std::env::temp_dir, PathBuf::from);
-    home.join(".unbezel").join("logs").join("unbezel.log")
+    data_dir().join("logs").join("unbezel.log")
 }
 
 fn now_epoch_ms() -> u64 {
@@ -438,6 +436,10 @@ fn append_rotating_line(path: &Path, wire_line: &str, max_bytes: u64) {
                 if !validate_leaf_file_path(path, false) {
                     return;
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a skipped rotation is retried on the next write"
+                )]
                 let _ = fs::rename(path, &rotated);
             }
         }

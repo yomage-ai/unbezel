@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 use unbezel_proto::DeviceInfo;
-use unbezel_transport::{PeerSession, QuicNode};
+use unbezel_transport::{PeerSession, QuicNode, storage::write_atomic_with};
 
 type Replica = BTreeMap<String, Arc<Board>>;
 type Emit = Arc<dyn Fn(Value) + Send + Sync>;
@@ -263,16 +263,10 @@ impl Tables {
                 .map(|(id, b)| (id.clone(), b.records.clone()))
                 .collect(),
         };
-        let tmp = tempfile::NamedTempFile::new_in(&self.0.dir).map_err(|e| e.to_string())?;
-        {
-            use std::io::{BufWriter, Write};
-            let mut writer = BufWriter::new(tmp.as_file());
-            serde_json::to_writer(&mut writer, &stored).map_err(|e| e.to_string())?;
-            writer.flush().map_err(|e| e.to_string())?;
-        }
-        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-        super::replace_file(tmp, &self.0.dir.join("catalog.json"))
-            .map_err(|e| e.to_string())?;
+        write_atomic_with(&self.0.dir.join("catalog.json"), |out| {
+            Ok(serde_json::to_writer(out, &stored)?)
+        })
+        .map_err(|e| e.to_string())?;
         for (circle, b) in old.iter() {
             for (key, (fp, _, c)) in &b.cards {
                 if fp == self.me()

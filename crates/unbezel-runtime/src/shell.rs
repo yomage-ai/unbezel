@@ -18,7 +18,7 @@ use unbezel_proto::{
     DeviceCapabilityReport, DeviceInfo, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
     OverwritePolicy, PermissionPolicy, Platform, RemoteCommandRequest, RemoteCommandResult,
 };
-use unbezel_transport::PeerSession;
+use unbezel_transport::{PeerSession, storage::rename_async};
 
 /// Maximum bytes retained per stream (`stdout` / `stderr`) in a single command result.
 const MAX_CAPTURE_BYTES: usize = 512 * 1024;
@@ -338,7 +338,7 @@ pub async fn commit_staged_file(
 
     // Try fast atomic rename first (works when staging and dest share a filesystem).
     if exists && overwrite == OverwritePolicy::Overwrite {
-        // On Windows `rename` fails if destination exists; stage sibling then swap.
+        // Stage a sibling first so the final swap stays on one filesystem.
         let sibling_tmp = dest_path.with_file_name(format!(
             ".{}.unbezel.tmp",
             dest_path
@@ -346,7 +346,7 @@ pub async fn commit_staged_file(
                 .and_then(|s| s.to_str())
                 .unwrap_or("file")
         ));
-        if tokio::fs::rename(staged_path, &sibling_tmp).await.is_err() {
+        if rename_async(staged_path, &sibling_tmp).await.is_err() {
             if let Err(e) = tokio::fs::copy(staged_path, &sibling_tmp).await {
                 let _ = tokio::fs::remove_file(staged_path).await;
                 let _ = tokio::fs::remove_file(&sibling_tmp).await;
@@ -357,8 +357,7 @@ pub async fn commit_staged_file(
             }
             let _ = tokio::fs::remove_file(staged_path).await;
         }
-        let _ = tokio::fs::remove_file(dest_path).await;
-        if let Err(e) = tokio::fs::rename(&sibling_tmp, dest_path).await {
+        if let Err(e) = rename_async(&sibling_tmp, dest_path).await {
             let _ = tokio::fs::remove_file(&sibling_tmp).await;
             return Err((
                 DenialReason::PathOutOfBounds,
@@ -368,7 +367,7 @@ pub async fn commit_staged_file(
         return Ok(());
     }
 
-    if tokio::fs::rename(staged_path, dest_path).await.is_err() {
+    if rename_async(staged_path, dest_path).await.is_err() {
         let sibling_tmp = dest_path.with_file_name(format!(
             ".{}.unbezel.tmp",
             dest_path
@@ -385,7 +384,7 @@ pub async fn commit_staged_file(
             ));
         }
         let _ = tokio::fs::remove_file(staged_path).await;
-        if let Err(e) = tokio::fs::rename(&sibling_tmp, dest_path).await {
+        if let Err(e) = rename_async(&sibling_tmp, dest_path).await {
             let _ = tokio::fs::remove_file(&sibling_tmp).await;
             return Err((
                 DenialReason::PathOutOfBounds,

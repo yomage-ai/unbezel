@@ -16,6 +16,7 @@ pub mod identity;
 pub mod quic;
 pub mod reconnect;
 pub mod space;
+pub mod storage;
 
 pub use bulk::{
     BulkPayloadKind, IncomingBulkStream, ReceivedBulkPayload, STREAM_TAG_STRIPED_BULK,

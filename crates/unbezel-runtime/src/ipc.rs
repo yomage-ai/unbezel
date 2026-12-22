@@ -30,6 +30,7 @@ use unbezel_proto::{
     ImageFormat, OverwritePolicy, PermissionPolicy, Platform, RemoteCommandRequest,
     ScreenCaptureRequest, ScreenRegion,
 };
+use unbezel_transport::storage::{data_dir, write_atomic};
 
 use crate::{
     agent_exec::execute_agent_action,
@@ -236,10 +237,7 @@ impl Drop for IpcServerGuard {
 
 /// Returns the default local control endpoint metadata path (`~/.unbezel/control.json`).
 pub fn default_control_path() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(std::env::temp_dir, PathBuf::from);
-    home.join(".unbezel").join("control.json")
+    data_dir().join("control.json")
 }
 
 /// Starts the loopback JSON-RPC control server and writes `~/.unbezel/control.json`.
@@ -1476,21 +1474,9 @@ fn generate_session_token() -> String {
 }
 
 fn write_control_file(path: &Path, info: &ControlEndpointInfo) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create control dir `{}` failed: {e}", parent.display()))?;
-    }
     let json_bytes = serde_json::to_vec_pretty(info).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &json_bytes)
-        .map_err(|e| format!("write `{}` failed: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename control file failed: {e}"))?;
-    Ok(())
+    write_atomic(path, &json_bytes)
+        .map_err(|e| format!("write control file `{}` failed: {e}", path.display()))
 }
 
 fn cleanup_control_file(path: &Path, pid: u32) {

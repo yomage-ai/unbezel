@@ -10,14 +10,12 @@ use roster::{Ids, Records, Roster, encode, sign};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use tokio::sync::watch;
 use unbezel_proto::Platform;
-use unbezel_transport::{NodeIdentity, PeerFingerprint};
+use unbezel_transport::{NodeIdentity, PeerFingerprint, storage::write_atomic};
 
 type Result<T> = std::result::Result<T, String>;
 type Receipts = BTreeMap<String, BTreeMap<String, Receipt>>;
@@ -172,44 +170,7 @@ impl State {
         if bytes.len() > MAX_BYTES {
             return Err("名册超出存储上限".into());
         }
-        let dir = path.parent().ok_or("无效的名册目录")?;
-        let save = || -> std::io::Result<()> {
-            std::fs::create_dir_all(dir)?;
-            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-            tmp.write_all(&bytes)?;
-            tmp.as_file().sync_all()?;
-            replace_file(tmp, path)?;
-            #[cfg(unix)]
-            std::fs::File::open(dir)?.sync_all()?;
-            Ok(())
-        };
-        save().map_err(|e| format!("名册保存失败，请检查存储后重试：{e}"))
-    }
-}
-
-/// Atomically replaces `path`. Windows denies this while a virus scanner or indexer briefly holds
-/// the old file open, so retry for a moment before reporting a failed save.
-fn replace_file(mut tmp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
-    const ACCESS_DENIED: i32 = 5;
-    const SHARING_VIOLATION: i32 = 32;
-    let mut delay = Duration::from_millis(5);
-    loop {
-        match tmp.persist(path) {
-            Ok(_) => return Ok(()),
-            Err(e)
-                if cfg!(windows)
-                    && delay <= Duration::from_millis(80)
-                    && matches!(
-                        e.error.raw_os_error(),
-                        Some(ACCESS_DENIED | SHARING_VIOLATION)
-                    ) =>
-            {
-                tmp = e.file;
-                std::thread::sleep(delay);
-                delay *= 2;
-            }
-            Err(e) => return Err(e.error),
-        }
+        write_atomic(path, &bytes).map_err(|e| format!("名册保存失败，请检查存储后重试：{e}"))
     }
 }
 

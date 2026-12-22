@@ -5450,13 +5450,7 @@ struct SingleInstanceGuard {
 }
 
 fn single_instance_lock_path() -> std::path::PathBuf {
-    config::AppConfig::path()
-        .parent()
-        .map_or_else(
-            || std::path::PathBuf::from(".unbezel"),
-            std::path::Path::to_path_buf,
-        )
-        .join("unbezel-app.lock")
+    unbezel_transport::storage::data_dir().join("unbezel-app.lock")
 }
 
 fn acquire_single_instance_lock_at(
