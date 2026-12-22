@@ -13,6 +13,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::watch;
 use unbezel_proto::Platform;
@@ -177,12 +178,38 @@ impl State {
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
             tmp.write_all(&bytes)?;
             tmp.as_file().sync_all()?;
-            tmp.persist(path)?;
+            replace_file(tmp, path)?;
             #[cfg(unix)]
             std::fs::File::open(dir)?.sync_all()?;
             Ok(())
         };
         save().map_err(|e| format!("名册保存失败，请检查存储后重试：{e}"))
+    }
+}
+
+/// Atomically replaces `path`. Windows denies this while a virus scanner or indexer briefly holds
+/// the old file open, so retry for a moment before reporting a failed save.
+fn replace_file(mut tmp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && delay <= Duration::from_millis(80)
+                    && matches!(
+                        e.error.raw_os_error(),
+                        Some(ACCESS_DENIED | SHARING_VIOLATION)
+                    ) =>
+            {
+                tmp = e.file;
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            Err(e) => return Err(e.error),
+        }
     }
 }
 

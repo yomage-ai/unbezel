@@ -271,7 +271,7 @@ impl Tables {
             writer.flush().map_err(|e| e.to_string())?;
         }
         tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-        tmp.persist(self.0.dir.join("catalog.json"))
+        super::replace_file(tmp, &self.0.dir.join("catalog.json"))
             .map_err(|e| e.to_string())?;
         for (circle, b) in old.iter() {
             for (key, (fp, _, c)) in &b.cards {

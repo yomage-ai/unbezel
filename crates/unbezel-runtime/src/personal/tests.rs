@@ -258,6 +258,30 @@ async fn retry_after_local_write_failure_preserves_the_blocked_removal() {
     );
 }
 
+/// Virus scanners and indexers briefly hold freshly written files open.
+#[cfg(windows)]
+#[tokio::test]
+async fn briefly_locked_roster_file_does_not_block_the_space() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let a = Peer::new("one", Platform::Windows);
+    let b = Peer::new("two", Platform::MacOs);
+    let _pair = a.connect(&b, PersonalLink::Pair).await.unwrap();
+    let scanner = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&a.space.path)
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        drop(scanner);
+    });
+    a.space.set_paused(&b.space.owner, true).unwrap();
+    release.join().unwrap();
+    assert!(!a.space.is_blocked());
+    assert!(a.reload().devices()[0].paused);
+}
+
 #[tokio::test]
 async fn interrupted_first_admission_recovers_the_same_countersigned_record() {
     let mut a = Peer::new("one", Platform::Android);
