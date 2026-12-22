@@ -21,6 +21,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 tokio.workspace = true
 unbezel-platform.workspace = true
 unbezel-proto.workspace = true

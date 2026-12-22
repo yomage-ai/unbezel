@@ -3591,6 +3591,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "tiny-skia",
  "tokio",
  "unbezel-platform",
  "unbezel-proto",

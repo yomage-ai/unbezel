@@ -1,19 +1,17 @@
 package com.yomage.unbezel.ui
 
 import android.graphics.Bitmap
-import androidx.compose.foundation.Canvas
+import android.net.Uri
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -39,34 +37,26 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.yomage.unbezel.R
 import com.yomage.unbezel.TableCardUi
 import com.yomage.unbezel.TableUploadUi
-import java.util.Locale
 
 internal fun iconForKind(kind: String): ImageVector = when (kind) {
     "files" -> Icons.Rounded.Folder
@@ -83,90 +73,7 @@ internal fun primaryIcon(card: TableCardUi): ImageVector = when {
     else -> Icons.Rounded.Download
 }
 
-/** The same objects the desktop table draws for each kind of content. */
-private enum class CardLook { PHOTO, NOTE, BOOK, CASSETTE, PAPER }
-
-private val BookTypes = setOf("pdf", "doc", "docx", "md", "txt", "rtf", "pages", "ppt", "pptx", "xls", "xlsx", "csv")
-private val AudioTypes = setOf("mp3", "wav", "flac", "m4a", "aac", "ogg")
-
-private val TableCardUi.extension get() = name.substringAfterLast('.', "").trim().lowercase(Locale.US)
-
-private val TableCardUi.look
-    get() = when {
-        isText -> CardLook.NOTE
-        kind == "image" -> CardLook.PHOTO
-        kind == "files" -> CardLook.PAPER
-        extension in BookTypes -> CardLook.BOOK
-        extension in AudioTypes -> CardLook.CASSETTE
-        else -> CardLook.PAPER
-    }
-
-@Immutable
-private class CardStyle(
-    val surface: Brush,
-    val edge: Color,
-    val shape: Shape,
-    val title: Color,
-    val meta: Color,
-    val action: Color,
-)
-
-private val Cobalt = Color(0xFF284EF5)
-private val Cream = Color(0xFFFFF9E1)
-
-private val PhotoStyle = CardStyle(
-    surface = Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFF7F6F1))),
-    edge = Color(0xFFDFD9CE),
-    shape = RoundedCornerShape(4.dp),
-    title = Color(0xFF1B1A18),
-    meta = TablePaper.muted,
-    action = Cobalt,
-)
-private val NoteStyle = CardStyle(
-    surface = Brush.verticalGradient(0f to Color(0xFFF6DF7D), 0.18f to Color(0xFFFFF19D), 1f to Color(0xFFFFE67F)),
-    edge = Color(0xFFE8D26E),
-    shape = RoundedCornerShape(3.dp),
-    title = TablePaper.ink,
-    meta = Color(0xFF6F592B),
-    action = Color(0xFF2F4CA9),
-)
-private val BookStyle = CardStyle(
-    surface = Brush.verticalGradient(0f to Color(0xFF1B4FD4), 0.58f to Color(0xFF1646EA), 1f to Color(0xFF173FCA)),
-    edge = Color(0xFF1335A8),
-    shape = RoundedCornerShape(topStart = 4.dp, topEnd = 9.dp, bottomEnd = 9.dp, bottomStart = 4.dp),
-    title = Cream,
-    meta = Cream.copy(alpha = 0.85f),
-    action = Color(0xFFFFDC71),
-)
-private val CassetteStyle = CardStyle(
-    surface = Brush.verticalGradient(0f to Color(0xFF3B3937), 0.55f to Color(0xFF272625), 1f to Color(0xFF1D1C1B)),
-    edge = Color(0xFF1D1C1B),
-    shape = RoundedCornerShape(11.dp),
-    title = Color(0xFFECE6D8),
-    meta = Color(0xFFBDB6A6),
-    action = Color(0xFFFDBA74),
-)
-private val PaperStyle = CardStyle(
-    surface = Brush.verticalGradient(listOf(Color(0xFFFDFDF9), Color(0xFFF7F4EC))),
-    edge = Color(0xFFDDD6C8),
-    shape = RoundedCornerShape(10.dp),
-    title = Color(0xFF24221C),
-    meta = TablePaper.muted,
-    action = Cobalt,
-)
-
-private fun styleOf(look: CardLook): CardStyle = when (look) {
-    CardLook.PHOTO -> PhotoStyle
-    CardLook.NOTE -> NoteStyle
-    CardLook.BOOK -> BookStyle
-    CardLook.CASSETTE -> CassetteStyle
-    CardLook.PAPER -> PaperStyle
-}
-
 private val ArtHeight = 112.dp
-
-/** A card keeps its own slight angle wherever it lies. */
-private fun tiltOf(key: String): Float = (key.hashCode() % 4) * 0.4f
 
 /**
  * Tapping the card shows it, tapping the bottom row runs the primary action.
@@ -186,8 +93,6 @@ internal fun TableCardTile(
     /** Replaces holding the card for its menu, such as dragging it in the spatial view. */
     gesture: Modifier? = null,
 ) {
-    val look = card.look
-    val style = styleOf(look)
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -200,258 +105,121 @@ internal fun TableCardTile(
             )
             .then(gesture ?: Modifier),
     ) {
-        // Tilted inside the gesture area, so a drag still follows the finger exactly.
-        Box(modifier = Modifier.graphicsLayer { rotationZ = tiltOf(card.key) }) {
-            if (card.kind == "files") SheetBehind(style)
-            CardSurface(style, selected) {
-                CardFace(card, look, style, preview)
-                when {
-                    selecting -> SelectionRow(card, selected, style)
-                    card.fraction != null -> ProgressRow(card, style)
-                    else -> PrimaryRow(card, style, onPrimaryAction, onMenu)
-                }
+        Column(
+            modifier = Modifier.fillMaxWidth()
+                .background(if (selected) UnbezelColors.cobaltSoft else Color.Transparent, RoundedCornerShape(12.dp))
+                .padding(4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            // Keep the action row and drag target level while the object tilts.
+            val angle = if (selecting) 0f else (Math.floorMod(card.key.hashCode(), 9) - 4) * 0.65f
+            CardFace(card, preview, angle)
+            when {
+                selecting -> SelectionRow(card, selected)
+                card.fraction != null -> ProgressRow(card)
+                else -> PrimaryRow(card, onPrimaryAction, onMenu)
             }
-            when (look) {
-                CardLook.PHOTO -> Tape(Modifier.align(Alignment.TopCenter))
-                CardLook.NOTE -> Pin(Modifier.align(Alignment.TopCenter))
-                else -> Unit
-            }
-            if (card.fresh) NewMark(Modifier.align(Alignment.TopEnd))
         }
+        if (card.fresh) NewMark(Modifier.align(Alignment.TopEnd))
     }
 }
 
 @Composable
-private fun CardSurface(style: CardStyle, selected: Boolean, content: @Composable ColumnScope.() -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .softShadow(8.dp, style.shape, TablePaper.shadow)
-            .clip(style.shape)
-            .background(style.surface)
-            .border(
-                width = if (selected) 3.dp else 1.dp,
-                color = if (selected) UnbezelColors.cobalt else style.edge,
-                shape = style.shape,
-            ),
-        content = content,
-    )
-}
-
-@Composable
-private fun CardFace(card: TableCardUi, look: CardLook, style: CardStyle, preview: Bitmap?) {
-    when (look) {
-        CardLook.PHOTO -> Column(modifier = Modifier.padding(start = 9.dp, end = 9.dp, top = 9.dp)) {
-            Picture(preview, iconForKind(card.kind))
-            Caption(card, style)
+private fun CardFace(card: TableCardUi, preview: Bitmap?, angle: Float) {
+    val link = remember(card.link) { card.link.takeIf { it.isNotBlank() }?.let(Uri::parse) }
+    val artwork = when {
+        card.kind == "note" -> R.drawable.table_note
+        card.isText || card.count > 1 -> null
+        else -> when (card.name.substringAfterLast('.', "").lowercase()) {
+            "pdf", "doc", "docx", "md", "txt", "rtf", "pages", "ppt", "pptx", "xls", "xlsx", "csv" -> R.drawable.table_book
+            "mp3", "wav", "flac", "m4a", "aac", "ogg" -> R.drawable.table_cassette
+            "mp4", "mov", "mkv", "webm", "avi", "m4v" -> R.drawable.table_film
+            else -> null
         }
-        CardLook.NOTE -> Column(modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 28.dp)) {
-            Text(
-                text = card.text,
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = if (card.kind == "link") style.action else style.title,
-                maxLines = 5,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.heightIn(min = 96.dp),
-            )
-            PenStroke()
-            Meta(card, style)
-        }
-        CardLook.BOOK -> Column(
-            modifier = Modifier
-                .drawBehind {
-                    drawRect(Color(0xFF09185C).copy(alpha = 0.4f), size = Size(12.dp.toPx(), size.height))
+    }
+    Box(
+        modifier = Modifier.fillMaxWidth().height(ArtHeight),
+        contentAlignment = Alignment.Center,
+    ) {
+        val paper = Modifier.rotate(angle).shadow(4.dp, RoundedCornerShape(2.dp), clip = false)
+        when {
+            preview != null -> {
+                Column(
+                    modifier = paper.background(Color(0xFFFFFDF8)).padding(5.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Image(
+                        bitmap = remember(preview) { preview.asImageBitmap() },
+                        contentDescription = card.name,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.heightIn(max = 83.dp)
+                            .aspectRatio(preview.width.toFloat() / preview.height),
+                    )
+                    Text(card.name.substringBeforeLast('.'), style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color(0xFF332D26))
                 }
-                .padding(start = 24.dp, end = 12.dp, top = 16.dp),
-        ) {
-            Column(
-                modifier = Modifier.heightIn(min = ArtHeight + 13.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = card.extension.uppercase(Locale.US),
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                    color = style.action,
-                )
-                Text(
-                    text = card.name.substringBeforeLast('.'),
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = style.title,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Box(Modifier.align(Alignment.TopCenter).rotate(angle - 3f)
+                    .size(46.dp, 11.dp).background(Color(0xBFE0D2AF)))
             }
-            Meta(card, style)
-        }
-        CardLook.CASSETTE -> Column(modifier = Modifier.padding(start = 9.dp, end = 9.dp, top = 9.dp)) {
-            Cassette(card.name.substringBeforeLast('.'))
-            Caption(card, style)
-        }
-        CardLook.PAPER -> Column(modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 9.dp)) {
-            Box(modifier = Modifier.fillMaxWidth().height(ArtHeight), contentAlignment = Alignment.Center) {
+            artwork != null -> {
+                val painter = painterResource(artwork)
+                Box(modifier = paper.aspectRatio(painter.intrinsicSize.width / painter.intrinsicSize.height)) {
+                    Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize())
+                    val note = artwork == R.drawable.table_note
+                    val book = artwork == R.drawable.table_book
+                    val film = artwork == R.drawable.table_film
+                    val label = when {
+                        note -> card.text
+                        book -> card.name.substringBeforeLast('.')
+                        else -> card.name
+                    }
+                    Text(
+                        text = label,
+                        color = if (book || film) Color.White else Color(0xFF30271F),
+                        style = if (note) MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Serif)
+                            else MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        maxLines = if (note) 4 else if (book) 2 else 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = when {
+                            note -> Modifier.padding(start = 11.dp, end = 11.dp, top = 27.dp, bottom = 21.dp)
+                            book -> Modifier.padding(horizontal = 9.dp, vertical = 19.dp)
+                            film -> Modifier.align(Alignment.BottomCenter).padding(bottom = 11.dp, start = 6.dp, end = 6.dp)
+                            else -> Modifier.align(Alignment.TopCenter).padding(horizontal = 24.dp, vertical = 9.dp)
+                        },
+                    )
+                    if (note) {
+                        Text(if (card.mine) "我" else card.owner, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            color = Color(0xFF705824), style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.align(Alignment.BottomEnd).padding(horizontal = 9.dp, vertical = 6.dp))
+                    }
+                }
+            }
+            else -> Column(
+                modifier = paper.fillMaxWidth(0.9f).background(Color(0xFFFFFCF4))
+                    .padding(horizontal = 9.dp, vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
                 Icon(
                     imageVector = iconForKind(card.kind),
                     contentDescription = null,
-                    tint = style.action,
-                    modifier = Modifier.size(44.dp),
+                    tint = Color(0xFF284EF5),
+                    modifier = Modifier.size(26.dp),
                 )
-                val badge = if (card.kind == "files") "${card.count} 项" else card.extension.take(4).uppercase(Locale.US)
-                if (badge.isNotEmpty()) {
-                    Text(
-                        text = badge,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = style.meta,
-                        modifier = Modifier.align(Alignment.TopStart),
-                    )
+                Text(link?.host ?: card.name, style = MaterialTheme.typography.labelMedium,
+                    color = Color(0xFF252423), textAlign = TextAlign.Center,
+                    maxLines = if (link == null) 2 else 1, overflow = TextOverflow.Ellipsis)
+                link?.encodedPath?.takeIf { it.length > 1 }?.let { path ->
+                    Text(path, style = MaterialTheme.typography.labelSmall, color = Color(0xFF625B51),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            Caption(card, style)
         }
-    }
-}
-
-@Composable
-private fun Picture(preview: Bitmap?, placeholder: ImageVector) {
-    val image = remember(preview) { preview?.asImageBitmap() }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(ArtHeight)
-            .clip(RoundedCornerShape(2.dp))
-            .background(Color(0xFFECE8DD)),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (image != null) {
-            Image(
-                bitmap = image,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Icon(placeholder, contentDescription = null, tint = TablePaper.muted, modifier = Modifier.size(34.dp))
+        if (card.count > 1) {
+            Text("${card.count} 项", style = MaterialTheme.typography.labelSmall, color = Color.White,
+                modifier = Modifier.align(Alignment.TopStart)
+                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 7.dp, vertical = 3.dp))
         }
-    }
-}
-
-@Composable
-private fun Caption(card: TableCardUi, style: CardStyle) {
-    Text(
-        text = card.name,
-        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-        color = style.title,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.padding(top = 8.dp),
-    )
-    Meta(card, style)
-}
-
-@Composable
-private fun Meta(card: TableCardUi, style: CardStyle) {
-    Text(
-        text = card.metaText,
-        style = MaterialTheme.typography.labelSmall,
-        color = style.meta,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-    )
-}
-
-@Composable
-private fun Cassette(title: String) {
-    Column(
-        modifier = Modifier.fillMaxWidth().height(ArtHeight),
-        verticalArrangement = Arrangement.spacedBy(9.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(58.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color(0xFFFFF8DC),
-                        0.50f to Color(0xFFFFF8DC),
-                        0.51f to Color(0xFFFE8739),
-                        0.86f to Color(0xFFF23213),
-                        0.87f to Color(0xFFEDDBB8),
-                        1f to Color(0xFFEDDBB8),
-                    ),
-                )
-                .padding(horizontal = 7.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = "A",
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                color = Color(0xFFFEF1D7),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(3.dp))
-                    .background(Color(0xFF27251F))
-                    .padding(horizontal = 5.dp),
-            )
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = Color(0xFF1D1C1A),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Canvas(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp).height(36.dp)) {
-            drawRoundRect(Color(0xFF121211), cornerRadius = CornerRadius(size.height / 2))
-            val teeth = Stroke(
-                width = 4.dp.toPx(),
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
-            )
-            listOf(size.height * 0.62f, size.width - size.height * 0.62f).forEach { x ->
-                val center = Offset(x, size.height / 2)
-                drawCircle(Color(0xFFEBDEC3), radius = 9.dp.toPx(), center = center, style = teeth)
-                drawCircle(Color(0xFFEBDEC3), radius = 3.dp.toPx(), center = center)
-            }
-        }
-    }
-}
-
-/** The blue pen line the desktop draws under every note. */
-@Composable
-private fun PenStroke() {
-    Canvas(modifier = Modifier.padding(vertical = 5.dp).size(width = 76.dp, height = 6.dp)) {
-        val line = Path().apply {
-            moveTo(2f, size.height * 0.6f)
-            cubicTo(size.width * 0.35f, 0f, size.width * 0.6f, 0f, size.width - 2f, size.height * 0.5f)
-        }
-        drawPath(line, Color(0xFF2F4CA9), style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
-    }
-}
-
-@Composable
-private fun Tape(modifier: Modifier) {
-    Box(
-        modifier = modifier
-            .offset(y = (-8).dp)
-            .graphicsLayer { rotationZ = -3f }
-            .size(width = 56.dp, height = 18.dp)
-            .background(
-                Brush.horizontalGradient(listOf(Color(0xD6D8CEB2), Color(0xD1ECE4CE), Color(0xD6DDD4B8))),
-            ),
-    )
-}
-
-@Composable
-private fun Pin(modifier: Modifier) {
-    Canvas(modifier = modifier.padding(top = 8.dp).size(14.dp)) {
-        drawCircle(Color(0xFF6B3B0A).copy(alpha = 0.3f), center = center + Offset(1.dp.toPx(), 3.dp.toPx()))
-        drawCircle(
-            Brush.radialGradient(
-                0f to Color(0xFFFFAC8F),
-                0.45f to Color(0xFFEB431D),
-                1f to Color(0xFFA81A06),
-                center = Offset(size.width * 0.35f, size.height * 0.3f),
-                radius = size.width * 0.8f,
-            ),
-        )
     }
 }
 
@@ -469,29 +237,16 @@ private fun NewMark(modifier: Modifier) {
     )
 }
 
-/** Several files lie as a small stack. */
-@Composable
-private fun BoxScope.SheetBehind(style: CardStyle) {
-    Box(
-        modifier = Modifier
-            .matchParentSize()
-            .graphicsLayer { rotationZ = 2.5f }
-            .clip(style.shape)
-            .background(style.surface)
-            .border(1.dp, style.edge, style.shape),
-    )
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PrimaryRow(card: TableCardUi, style: CardStyle, onClick: () -> Unit, onMenu: () -> Unit) {
-    val color = if (card.offline) style.meta else style.action
+private fun PrimaryRow(card: TableCardUi, onClick: () -> Unit, onMenu: () -> Unit) {
+    val color = if (card.offline) TablePaper.muted else UnbezelColors.cobalt
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .combinedClickable(enabled = !card.offline, role = Role.Button, onClick = onClick, onLongClick = onMenu)
-            .padding(start = if (card.look == CardLook.BOOK) 24.dp else 12.dp, end = 12.dp),
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -508,7 +263,7 @@ private fun PrimaryRow(card: TableCardUi, style: CardStyle, onClick: () -> Unit,
 }
 
 @Composable
-private fun ProgressRow(card: TableCardUi, style: CardStyle) {
+private fun ProgressRow(card: TableCardUi) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -519,21 +274,21 @@ private fun ProgressRow(card: TableCardUi, style: CardStyle) {
         LinearProgressIndicator(
             progress = { (card.fraction ?: 0.0).toFloat().coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth(),
-            color = style.action,
-            trackColor = style.action.copy(alpha = 0.25f),
+            color = UnbezelColors.cobalt,
+            trackColor = UnbezelColors.cobalt.copy(alpha = 0.25f),
         )
         Text(
             text = card.progressText.orEmpty(),
             style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-            color = style.meta,
+            color = TablePaper.muted,
             maxLines = 1,
         )
     }
 }
 
 @Composable
-private fun SelectionRow(card: TableCardUi, selected: Boolean, style: CardStyle) {
-    val color = if (selected) style.action else style.meta
+private fun SelectionRow(card: TableCardUi, selected: Boolean) {
+    val color = if (selected) UnbezelColors.cobalt else TablePaper.muted
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -565,25 +320,23 @@ private fun SelectionRow(card: TableCardUi, selected: Boolean, style: CardStyle)
 
 @Composable
 internal fun TableUploadTile(upload: TableUploadUi) {
-    CardSurface(PaperStyle, selected = false) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Box(modifier = Modifier.fillMaxWidth().height(ArtHeight), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
-            }
-            Text(
-                text = upload.name,
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = PaperStyle.title,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 8.dp),
-            )
-            Text(
-                text = if (upload.count > 1) "${upload.statusText} · ${upload.count} 个文件" else upload.statusText,
-                style = MaterialTheme.typography.labelSmall,
-                color = PaperStyle.meta,
-                maxLines = 1,
-            )
+    Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+        Box(modifier = Modifier.fillMaxWidth().height(ArtHeight), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
         }
+        Text(
+            text = upload.name,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = Color(0xFF24221C),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+        Text(
+            text = if (upload.count > 1) "${upload.statusText} · ${upload.count} 个文件" else upload.statusText,
+            style = MaterialTheme.typography.labelSmall,
+            color = TablePaper.muted,
+            maxLines = 1,
+        )
     }
 }

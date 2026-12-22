@@ -340,8 +340,12 @@ struct CoffeeTableView: View {
                 ForEach(table.uploads) { TableUploadTile(upload: $0) }
                 ForEach(table.cards) { card in
                     tile(card).contextMenu {
-                        cardMenu(card)
-                        if !card.files.isEmpty { ShareLink(items: card.fileURLs) }
+                        Section {
+                            cardMenu(card)
+                            if !card.files.isEmpty { ShareLink(items: card.fileURLs) }
+                        } header: {
+                            Text(card.metaText)
+                        }
                     }
                 }
             }
@@ -505,6 +509,8 @@ struct CoffeeTableView: View {
                 // Dialogs only show plain buttons, so sharing goes through the card's own page.
                 Button("查看") { viewing = Viewing(id: card.key) }
                 cardMenu(card)
+            } message: { card in
+                Text(card.metaText)
             }
             .confirmationDialog(
                 removalTitle, isPresented: present($removal), titleVisibility: .visible, presenting: removal

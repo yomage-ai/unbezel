@@ -920,6 +920,29 @@ impl UnbezelApp {
 
     fn render_ac_header_left(&mut self, ui: &mut Ui<'_>) {
         ui.image(wordmark()).size(112, 36);
+        if self.active_tab == NavTab::Table && ui.window_size().0 >= 1060. {
+            let visibility = match self.visibility_choice.as_str() {
+                "discoverable" => "可发现",
+                "trusted_only" => "仅已配对",
+                _ => "暂不接收",
+            };
+            let surface = ui.theme().surface;
+            ui.row()
+                .max_w(146)
+                .items_center()
+                .gap(5)
+                .px(8)
+                .py(4)
+                .rounded(14)
+                .bg(surface)
+                .children(|ui| {
+                    ui.text(self.snap.local_id())
+                        .text_sm()
+                        .truncate()
+                        .tooltip(self.snap.local_id());
+                    ui.text(visibility).text_sm().muted();
+                });
+        }
         if matches!(self.active_tab, NavTab::Terminal)
             && ui
                 .button("返回设备")
@@ -947,6 +970,7 @@ impl UnbezelApp {
             IconName::Inbox,
             self.active_tab == NavTab::Share,
             &share_tip,
+            self.active_tab == NavTab::Table,
         ) {
             self.active_tab = NavTab::Share;
         }
@@ -967,6 +991,7 @@ impl UnbezelApp {
             IconName::Settings,
             self.active_tab == NavTab::Settings,
             settings_tip,
+            self.active_tab == NavTab::Table,
         ) {
             self.active_tab = NavTab::Settings;
         }
@@ -983,7 +1008,7 @@ impl UnbezelApp {
             theme.surface
         };
         let capsule_bg = if self.active_tab == NavTab::Table && !theme.is_dark() {
-            Color::hex(0xEDEAE1)
+            Color::hex(0xFFFFFF)
         } else {
             theme.muted
         };
@@ -2500,7 +2525,11 @@ impl UnbezelApp {
         } else {
             Color::hex(0x665F54)
         };
-        let focus_name = self.snap.active_focus.clone();
+        let focus_name = if self.snap.active_focus.is_empty() {
+            self.snap.local_id()
+        } else {
+            &self.snap.active_focus
+        };
         let show_side_notes = ui.window_size().0 >= 960.0;
         let composer_open = self.show_table_note_composer;
         let mut do_sort = false;
@@ -5173,7 +5202,18 @@ fn header_tool_button(
     icon: IconName,
     active: bool,
     tooltip: &str,
+    compact: bool,
 ) -> bool {
+    if compact {
+        return ui
+            .button(label)
+            .icon(icon)
+            .icon_only()
+            .ghost()
+            .small()
+            .tooltip(tooltip)
+            .clicked();
+    }
     let theme = ui.theme();
     if active {
         let mut clicked = false;

@@ -560,6 +560,7 @@ fun CoffeeTableScreen(
         }
         OptionListDialog(
             title = card.name,
+            detail = card.metaText,
             options = entries.map { it.label },
             onDismiss = { contextMenuCard = null },
             onPick = { idx ->
@@ -860,6 +861,7 @@ private fun NoteSheet(
 @Composable
 private fun OptionListDialog(
     title: String,
+    detail: String = "",
     options: List<String>,
     onDismiss: () -> Unit,
     onPick: (Int) -> Unit,
@@ -872,6 +874,9 @@ private fun OptionListDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
+                if (detail.isNotBlank()) {
+                    Text(detail, style = MaterialTheme.typography.bodySmall, color = UnbezelColors.muted)
+                }
                 options.forEachIndexed { idx, label ->
                     Row(
                         modifier = Modifier
