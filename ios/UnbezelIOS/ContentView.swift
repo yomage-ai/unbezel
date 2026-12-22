@@ -1,33 +1,9 @@
 import SwiftUI
-import PhotosUI
-import Photos
-import ImageIO
-import UniformTypeIdentifiers
-
-private let unbezelCobalt = Color(red: 40.0 / 255.0, green: 78.0 / 255.0, blue: 245.0 / 255.0)
 
 struct ContentView: View {
     @EnvironmentObject private var store: UnbezelStore
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var selectedSection: AppSection = .connect
-
-    enum AppSection: String, CaseIterable, Identifiable {
-        case connect = "连接"
-        case table = "共享茶几"
-        case workspace = "剪贴板与文件"
-        case remote = "设备画面"
-
-        var id: String { rawValue }
-
-        var icon: String {
-            switch self {
-            case .connect: return "link.circle.fill"
-            case .table: return "cup.and.saucer.fill"
-            case .workspace: return "doc.on.clipboard.fill"
-            case .remote: return "display"
-            }
-        }
-    }
+    @State private var selectedSection: AppSection = .devices
 
     var body: some View {
         Group {
@@ -42,6 +18,7 @@ struct ContentView: View {
                         )
                     ) { section in
                         Label(section.rawValue, systemImage: section.icon)
+                            .badge(badge(in: section))
                             .tag(section)
                     }
                     .navigationTitle("Unbezel")
@@ -54,15 +31,21 @@ struct ContentView: View {
                     }
                 }
             } else {
-                // iPhone compact TabView layout
+                // The system bar is replaced, the TabView still keeps each page's state.
                 TabView(selection: $selectedSection) {
                     ForEach(AppSection.allCases) { section in
                         NavigationStack {
                             detailView(for: section)
+                                .safeAreaInset(edge: .bottom, spacing: 0) {
+                                    MainTabBar(
+                                        selection: $selectedSection,
+                                        onPaper: section == .table,
+                                        badge: { badge(in: $0) }
+                                    )
+                                }
+                                .toolbar(.hidden, for: .tabBar)
                         }
-                        .tabItem {
-                            Label(section.rawValue, systemImage: section.icon)
-                        }
+                        .toolbar(.hidden, for: .tabBar)
                         .tag(section)
                     }
                 }
@@ -73,7 +56,7 @@ struct ContentView: View {
             store.pasteboardDidChange()
         }
         .onChange(of: store.snapshot.personal.pending?.token) { token in
-            if token != nil { selectedSection = .connect }
+            if token != nil { selectedSection = .devices }
         }
         .alert(
             item: Binding(
@@ -101,17 +84,22 @@ struct ContentView: View {
         }
     }
 
+    /// Whatever a page announces is already in view while that page is open.
+    private func badge(in section: AppSection) -> Int {
+        guard section != selectedSection else { return 0 }
+        switch section {
+        case .devices: return 0
+        case .table: return store.snapshot.table.unreadTotal
+        case .transfers: return store.snapshot.files.parkedItems.count
+        }
+    }
+
     @ViewBuilder
     private func detailView(for section: AppSection) -> some View {
         switch section {
-        case .connect:
-            ConnectTabView()
-        case .table:
-            CoffeeTableView()
-        case .workspace:
-            WorkspaceTabView()
-        case .remote:
-            RemotePreviewTabView()
+        case .devices: DevicesView()
+        case .table: CoffeeTableView()
+        case .transfers: TransfersView()
         }
     }
 
@@ -144,279 +132,47 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Tab 1: Connect & Discovery
+// MARK: - Settings
 
-private struct DeviceTargetPicker: View {
-    let label: String
-    let selectedRoute: String?
-    let selectedLabel: String
-    let onlineTargets: [TargetOptionUi]
-    let onSelect: (String) -> Void
-
-    var body: some View {
-        Menu {
-            ForEach(onlineTargets) { device in
-                Button {
-                    onSelect(device.route)
-                } label: {
-                    if device.route == selectedRoute { Label(device.label, systemImage: "checkmark") }
-                    else { Text(device.label) }
-                }
-            }
-        } label: {
-            HStack {
-                Text(label).foregroundStyle(.primary)
-                Spacer()
-                Text(selectedLabel)
-                    .lineLimit(2).multilineTextAlignment(.trailing)
-                Image(systemName: "chevron.up.chevron.down").font(.caption)
-            }
-            .font(.subheadline)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .disabled(onlineTargets.isEmpty)
-    }
-}
-
-private struct PersonalDevicesCard: View {
+struct SettingsView: View {
     @EnvironmentObject private var store: UnbezelStore
-    @State private var updatePlan: UpdatePlanUi?
-    @State private var remove: PersonalMemberUi?
-    @State private var leaving = false
-    private var personal: PersonalUiSnapshot { store.snapshot.personal }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("我的设备", systemImage: "laptopcomputer.and.iphone").font(.headline)
-                Spacer()
-                if personal.joined { Text(personal.deviceCountText).font(.caption).foregroundStyle(.secondary) }
-            }
-            if personal.joined, let plan = personal.updates {
-                Button { updatePlan = plan } label: {
-                    HStack {
-                        Text(plan.summary)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                    }.font(.subheadline).frame(minHeight: 44).contentShape(Rectangle())
-                }
-                .sheet(item: $updatePlan) { selection in
-                    NavigationStack {
-                        ScrollView {
-                            Text(selection.details).frame(maxWidth: .infinity, alignment: .leading).padding()
-                        }
-                        .navigationTitle("设备更新")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("关闭") { updatePlan = nil }
-                            }
-                        }
-                        .safeAreaInset(edge: .bottom) {
-                            if !selection.targets.isEmpty {
-                                Button("更新 \(selection.targets.count) 台设备") {
-                                    store.installUpdates(selection)
-                                    updatePlan = nil
-                                }.buttonStyle(.borderedProminent).padding()
-                            }
-                        }
-                    }.presentationDetents([.medium, .large])
-                }
-            }
-            Text("本机配对码  \(store.fingerprint)").font(.subheadline.monospacedDigit()).textSelection(.enabled)
-            if personal.blocked {
-                Text("名册未能保存，已暂停连接。").foregroundStyle(.orange)
-                Button("重新保存") { store.dispatchAction("retry_space") }
-            } else if let invitation = personal.pending {
-                Divider()
-                Text("「\(invitation.name)」请求加入我的设备").font(.subheadline.bold())
-                Text("对方配对码  \(invitation.code)").monospacedDigit()
-                Text("请核对两端配对码。加入后将同步剪贴板，可互传文件并使用设备支持的画面和键鼠功能。请仅添加自己的设备。")
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Button("拒绝", role: .cancel) {
-                        store.dispatchAction("respond_pair", ["token": invitation.token, "accept": false])
-                    }
-                    .buttonStyle(.bordered)
-                    Button("加入我的设备") {
-                        store.dispatchAction("respond_pair", ["token": invitation.token, "accept": true])
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            } else if personal.pairing {
-                HStack { ProgressView(); Text("等待另一台设备确认…").font(.subheadline) }
-            } else if !personal.joined {
-                Text("在同一局域网打开 Unbezel，从附近设备中选择自己的设备。")
-                    .font(.subheadline).foregroundStyle(.secondary)
-            }
-            ForEach(personal.members) { member in
-                Divider()
-                HStack(spacing: 12) {
-                    Image(systemName: iconForPlatformKind(member.platformKind)).foregroundStyle(unbezelCobalt)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(member.displayName).lineLimit(2).font(.subheadline.weight(.semibold))
-                        Text("\(member.statusText) · \(member.code)").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Menu {
-                        Button(member.paused ? "恢复连接" : "暂停连接") {
-                            store.dispatchAction("pause_member", ["fingerprint": member.id, "paused": !member.paused])
-                        }
-                        Button("移除设备", role: .destructive) { remove = member }
-                    } label: {
-                        Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
-                    }.accessibilityLabel("管理" + member.displayName)
-                }
-            }
-            if personal.remaining > 0 {
-                Text("还有 \(personal.remaining) 台设备待同步").font(.caption).foregroundStyle(.secondary)
-            }
-            if !personal.message.isEmpty { Text(personal.message).font(.caption).foregroundStyle(.secondary) }
-            if personal.joined {
-                Button("本机退出个人空间", role: .destructive) { leaving = true }.font(.subheadline)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding()
-        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
-        .alert("移除「\(remove?.displayName ?? "")」？", isPresented: Binding(get: { remove != nil }, set: { if !$0 { remove = nil } }), presenting: remove) { member in
-            Button("移除", role: .destructive) { store.dispatchAction("remove_member", ["fingerprint": member.id]) }
-            Button("取消", role: .cancel) {}
-        } message: { _ in Text(personal.removeMemberWarning) }
-        .alert("本机退出个人空间？", isPresented: $leaving) {
-            Button("退出", role: .destructive) { store.dispatchAction("leave_space") }
-            Button("取消", role: .cancel) {}
-        } message: { Text(personal.leaveSpaceWarning) }
-    }
-}
-
-private struct ConnectTabView: View {
-    @EnvironmentObject private var store: UnbezelStore
-    @State private var pairing: NearbyPeerUi?
     @State private var showSmsOtpSetup = false
     @State private var shortcutsLaunchError: String?
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
-                PersonalDevicesCard()
-                discoveredPeersCard
-            }
-            .padding()
-        }
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle("Unbezel")
-        .alert("加入我的设备？", isPresented: Binding(get: { pairing != nil }, set: { if !$0 { pairing = nil } }), presenting: pairing) { device in
-            Button("加入我的设备") {
-                store.dispatchAction("pair_peer", ["id": device.id, "code": device.fingerprint, "addr": device.addr])
-            }
-            Button("取消", role: .cancel) {}
-        } message: { device in
-            Text("请在「\(device.displayName)」上核对配对码 \(device.fingerprint)。加入后将同步剪贴板，可互传文件并使用受支持的画面和键鼠功能。请仅添加自己的设备。")
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            VStack(spacing: 12) {
+                capabilitiesCard
+                smsOtpGuideCard
+                appVersionCard
+                DisclosureGroup("本机信息") {
+                    VStack(spacing: 8) {
+                        LabeledContent("设备名称", value: store.localDeviceName)
+                        LabeledContent("设备 ID", value: store.localDeviceId)
+                        LabeledContent("局域网 IP", value: store.lanIp)
+                        LabeledContent("屏幕规格", value: store.displaySummary)
+                    }
+                    .font(.subheadline).foregroundStyle(.secondary).padding(.top, 8)
+                }
+                .unbezelCard()
                 NavigationLink {
-                    ScrollView {
-                        VStack(spacing: 16) {
-                            capabilitiesCard
-                            smsOtpGuideCard
-                            appVersionCard
-                            DisclosureGroup("本机信息") {
-                                VStack(spacing: 8) {
-                                    LabeledContent("设备名称", value: store.localDeviceName)
-                                    LabeledContent("设备 ID", value: store.localDeviceId)
-                                    LabeledContent("局域网 IP", value: store.lanIp)
-                                    LabeledContent("屏幕规格", value: store.displaySummary)
-                                }
-                                .font(.subheadline).foregroundStyle(.secondary).padding(.top, 8)
-                            }
-                            .padding()
-                            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
-                            NavigationLink {
-                                LogsTabView()
-                            } label: {
-                                Label("运行日志", systemImage: "terminal")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding()
-                                    .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
-                            }
-                        }
-                        .padding()
-                    }
-                    .background(Color(.systemGroupedBackground))
-                    .navigationTitle("设置")
-                    .sheet(isPresented: $showSmsOtpSetup) {
-                        SmsOtpSetupSheet()
-                            .environmentObject(store)
-                            .presentationDetents([.large])
-                    }
+                    LogsView()
                 } label: {
-                    Image(systemName: "gearshape")
-                        .overlay(alignment: .topTrailing) {
-                            if store.hasUpdateNotice {
-                                Circle().fill(unbezelCobalt).frame(width: 8, height: 8).offset(x: 3, y: -2)
-                            }
-                        }
+                    Label("运行日志", systemImage: "terminal").unbezelCard()
                 }
-                .accessibilityLabel("设置")
-                .accessibilityValue(store.hasUpdateNotice ? "有新版本" : "")
             }
+            .padding(14)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
         }
-    }
-
-    private var discoveredPeersCard: some View {
-        let peers = store.snapshot.nearbyPeers
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("附近设备", systemImage: "dot.radiowaves.left.and.right").font(.headline)
-                Spacer()
-                Button("重新扫描") { store.refreshDiscovery() }.font(.caption.weight(.medium))
-            }
-            if peers.isEmpty {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("正在查找附近设备…")
-                            .font(.subheadline)
-                        Text("请在另一台设备上打开 Unbezel，并连接同一网络")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.vertical, 8)
-            } else {
-                ForEach(peers) { discovered in
-                    HStack(spacing: 12) {
-                        Image(systemName: iconForPlatformKind(discovered.platformKind))
-                            .font(.title3)
-                            .foregroundStyle(unbezelCobalt)
-                            .frame(width: 36, height: 36)
-                            .background(unbezelCobalt.opacity(0.1))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(discovered.displayName)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(2)
-                            Text(discovered.subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("加入我的设备") { pairing = discovered }
-                            .font(.subheadline).buttonStyle(.borderedProminent)
-                            .disabled(!discovered.canPair)
-                    }
-                    .padding(10)
-                    .background(Color(.secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-            }
+        .background(UnbezelPalette.page)
+        .navigationTitle("设置")
+        .toolbar(.hidden, for: .tabBar)
+        .sheet(isPresented: $showSmsOtpSetup) {
+            SmsOtpSetupSheet()
+                .environmentObject(store)
+                .presentationDetents([.large])
         }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
     }
 
     private var capabilitiesCard: some View {
@@ -437,9 +193,7 @@ private struct ConnectTabView: View {
             )
             .font(.subheadline)
         }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .unbezelCard()
     }
 
     private var smsOtpGuideCard: some View {
@@ -454,7 +208,7 @@ private struct ConnectTabView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(
-                        (store.lastOtpSyncSummary.isEmpty ? Color(.secondarySystemGroupedBackground) : Color.green.opacity(0.12)),
+                        (store.lastOtpSyncSummary.isEmpty ? UnbezelPalette.muted : Color.green.opacity(0.12)),
                         in: Capsule()
                     )
             }
@@ -503,9 +257,7 @@ private struct ConnectTabView: View {
                 .controlSize(.small)
             }
         }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .unbezelCard()
     }
 
     private var appVersionCard: some View {
@@ -542,9 +294,7 @@ private struct ConnectTabView: View {
             }
         }
         .frame(minHeight: 36)
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .unbezelCard()
     }
 
     private var updateStatusLine: String {
@@ -577,397 +327,9 @@ private struct ConnectTabView: View {
 
 }
 
-private func iconForPlatformKind(_ kind: String) -> String {
-    switch kind {
-    case "windows": return "desktopcomputer"
-    case "mac": return "laptopcomputer"
-    case "mobile": return "iphone"
-    default: return "server.rack"
-    }
-}
+// MARK: - Logs
 
-// MARK: - Tab 2: Clipboard & Spatial Shelf
-
-private struct WorkspaceTabView: View {
-    @EnvironmentObject private var store: UnbezelStore
-    @State private var showFileImporter = false
-    @State private var fileRecipient: String?
-    @State private var recipientChanged = false
-
-    private var clip: ClipboardUiSnapshot { store.snapshot.clipboard }
-    private var files: FilesUiSnapshot { store.snapshot.files }
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                clipboardCard
-                shelfSendCard
-                if !files.parkedItems.isEmpty {
-                    parkedShelfCard
-                }
-                receivedFilesCard
-            }
-            .padding()
-        }
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle("剪贴板与文件")
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                if let first = urls.first {
-                    guard let fileRecipient, store.snapshot.files.fileTarget == fileRecipient else {
-                        recipientChanged = true
-                        return
-                    }
-                    store.sendPickedFile(url: first, expectedTarget: fileRecipient)
-                }
-            case .failure(let error):
-                store.appendLog(level: "error", message: "选择文件失败: \(error.localizedDescription)")
-            }
-        }
-        .alert("接收设备已变更，文件未发送", isPresented: $recipientChanged) {
-            Button("好", role: .cancel) {}
-        }
-    }
-
-    private var clipboardCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("剪贴板", systemImage: "doc.on.clipboard")
-                .font(.headline)
-
-            Text(clip.statusText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 10) {
-                Button {
-                    store.pushLocalClipboard()
-                } label: {
-                    Label("共享到设备", systemImage: "arrow.up.doc")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!clip.canShare)
-
-                Button {
-                    store.pullRemoteClipboard()
-                } label: {
-                    Label("复制到本机", systemImage: "arrow.down.doc")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(!clip.canPullText)
-            }
-
-            if !clip.lastRemoteText.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("最近同步内容")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text(clip.lastRemoteText)
-                        .font(.callout)
-                        .lineLimit(4)
-                        .textSelection(.enabled)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-            }
-        }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-
-    private var shelfSendCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("发文件", systemImage: "tray.and.arrow.up.fill")
-                .font(.headline)
-
-            DeviceTargetPicker(
-                label: "接收设备",
-                selectedRoute: files.fileTarget,
-                selectedLabel: files.fileTargetLabel,
-                onlineTargets: store.snapshot.personal.onlineTargets,
-                onSelect: { store.selectFileTarget($0) }
-            )
-            if !store.snapshot.personal.message.isEmpty {
-                Text(store.snapshot.personal.message).font(.caption).foregroundStyle(.secondary)
-            }
-
-            Button {
-                fileRecipient = files.fileTarget
-                showFileImporter = true
-            } label: {
-                Label("选择文件", systemImage: "plus.circle.fill")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!files.canSendFile)
-        }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-
-    private var parkedShelfCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("待接收文件", systemImage: "tray.full.fill")
-                .font(.headline)
-
-            ForEach(files.parkedItems) { item in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.summary)
-                            .font(.subheadline.weight(.semibold))
-                        Text(item.subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button(item.actionLabel) {
-                        if item.expired {
-                            store.dispatchAction("dismiss_shelf", ["payload_id": item.payloadId])
-                        } else {
-                            store.takeShelfItem(item)
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!item.canAct)
-                }
-                .padding(10)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            }
-        }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-
-    private var receivedFilesCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("已接收文件", systemImage: "folder.fill")
-                .font(.headline)
-
-            if files.receivedFiles.isEmpty {
-                Text("暂无已接收文件")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 6)
-            } else {
-                Text("在「文件」中打开本机的 Unbezel → UnbezelInbox 文件夹。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                ForEach(files.receivedFiles) { file in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(file.name)
-                                .font(.subheadline.weight(.medium))
-                                .lineLimit(1)
-                            Text(file.sizeText)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        ShareLink(item: file.fileURL) {
-                            Image(systemName: "square.and.arrow.up")
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    .padding(10)
-                    .background(Color(.secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-            }
-        }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-}
-
-// MARK: - Tab 3: Remote Desktop Preview & Touch Control
-
-private struct RemotePreviewTabView: View {
-    @EnvironmentObject private var store: UnbezelStore
-    @State private var rightClickMode = false
-    @State private var gestureOriginRoute: String?
-    @State private var gestureOriginFrameSeq: UInt64 = 0
-    private var remote: RemoteUiSnapshot { store.snapshot.remote }
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                controlHeaderCard
-                screenshotSurfaceCard
-                if !remote.viewOnly { remoteKeyboardAndScrollCard }
-            }
-            .padding()
-        }
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle("设备画面")
-    }
-
-    private var controlHeaderCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            DeviceTargetPicker(
-                label: "查看设备",
-                selectedRoute: remote.viewTarget,
-                selectedLabel: remote.viewTargetLabel,
-                onlineTargets: store.snapshot.personal.onlineTargets,
-                onSelect: { store.selectViewTarget($0) }
-            )
-            HStack(spacing: 12) {
-                Text(remote.accessHint)
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                Button {
-                    store.refreshRemoteScreenshot()
-                } label: {
-                    if remote.isLoading { ProgressView() }
-                    else { Label("刷新画面", systemImage: "camera.viewfinder") }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!remote.canPreview || remote.isLoading)
-            }
-            if !remote.viewOnly {
-                Toggle("轻点触发右键点击（关闭为左键）", isOn: $rightClickMode)
-                    .font(.caption)
-                    .disabled(!store.canInteractWithRemote)
-            }
-        }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-
-    private var screenshotSurfaceCard: some View {
-        VStack(spacing: 10) {
-            if let err = remote.error {
-                Label(err, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            if let image = store.remoteScreenshot,
-               let renderedRoute = store.remoteScreenshotRoute {
-                let renderedSeq = store.remoteScreenshotFrameSeq
-                let aspect = max(image.size.width / max(image.size.height, 1), 0.4)
-                GeometryReader { geo in
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { _ in
-                                    if gestureOriginRoute == nil {
-                                        gestureOriginRoute = renderedRoute
-                                        gestureOriginFrameSeq = renderedSeq
-                                    }
-                                }
-                                .onEnded { value in
-                                    defer {
-                                        gestureOriginRoute = nil
-                                        gestureOriginFrameSeq = 0
-                                    }
-                                    guard gestureOriginRoute == renderedRoute,
-                                          gestureOriginFrameSeq == renderedSeq,
-                                          renderedSeq > 0 else { return }
-                                    let nx = value.location.x / max(geo.size.width, 1)
-                                    let ny = value.location.y / max(geo.size.height, 1)
-                                    store.sendRemoteClick(
-                                        expectedRoute: renderedRoute,
-                                        frameSeq: renderedSeq,
-                                        normalizedX: nx,
-                                        normalizedY: ny,
-                                        button: rightClickMode ? 1 : 0,
-                                        count: 1
-                                    )
-                                }
-                        )
-                }
-                .id("\(renderedRoute)-\(renderedSeq)")
-                .aspectRatio(aspect, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(Color(.separator), lineWidth: 1)
-                )
-            } else {
-                VStack(spacing: 10) {
-                    Image(systemName: "rectangle.dashed.and.paperclip")
-                        .font(.largeTitle)
-                        .foregroundStyle(.secondary)
-                    Text("点击「刷新画面」查看所选设备的屏幕")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 220)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            }
-        }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-
-    private var remoteKeyboardAndScrollCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("远端滚轮与键盘输入", systemImage: "keyboard")
-                .font(.headline)
-
-            HStack(spacing: 10) {
-                Button {
-                    store.sendRemoteScroll(dx: 0, dy: 5)
-                } label: {
-                    Label("向上滚动", systemImage: "arrow.up")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(!store.canInteractWithRemote)
-
-                Button {
-                    store.sendRemoteScroll(dx: 0, dy: -5)
-                } label: {
-                    Label("向下滚动", systemImage: "arrow.down")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(!store.canInteractWithRemote)
-            }
-
-            HStack(spacing: 8) {
-                TextField("输入文本发送到目标设备…", text: $store.remoteTypeInput)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(!store.canInteractWithRemote)
-                Button("发送") {
-                    store.sendRemoteText()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!store.canInteractWithRemote || store.remoteTypeInput.isEmpty)
-            }
-        }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-}
-
-// MARK: - Tab 4: Logs
-
-private struct LogsTabView: View {
+private struct LogsView: View {
     @EnvironmentObject private var store: UnbezelStore
     @State private var copied = false
 
@@ -989,6 +351,7 @@ private struct LogsTabView: View {
             .padding(.vertical, 2)
         }
         .navigationTitle("运行日志")
+        .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button(copied ? "已复制" : "复制日志") {
@@ -1049,7 +412,7 @@ private struct UpdatePromptSheet: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(12)
-                    .background(Color(.secondarySystemGroupedBackground))
+                    .background(UnbezelPalette.muted)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
 
@@ -1133,7 +496,7 @@ private struct SmsOtpSetupSheet: View {
                 }
                 .padding()
             }
-            .background(Color(.systemGroupedBackground))
+            .background(UnbezelPalette.page)
             .navigationTitle("快速配置短信同步")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1167,8 +530,7 @@ private struct SmsOtpSetupSheet: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding()
-        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
+        .unbezelCard()
     }
 
     private var templateStepsCard: some View {
@@ -1206,8 +568,7 @@ private struct SmsOtpSetupSheet: View {
             .buttonStyle(.bordered)
             .controlSize(.regular)
         }
-        .padding()
-        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
+        .unbezelCard()
     }
 
     private func stepRow(number: Int, title: String, detail: String) -> some View {
@@ -1300,8 +661,7 @@ private struct SmsOtpSetupSheet: View {
                     .foregroundStyle(unbezelCobalt)
             }
         }
-        .padding()
-        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
+        .unbezelCard()
     }
 
     private var manualFallbackCard: some View {
@@ -1329,7 +689,7 @@ private struct SmsOtpSetupSheet: View {
                             .frame(maxWidth: .infinity, minHeight: 32)
                             .padding(.horizontal, 6)
                             .background(
-                                isSelected ? unbezelCobalt : Color(.secondarySystemGroupedBackground),
+                                isSelected ? unbezelCobalt : UnbezelPalette.muted,
                                 in: RoundedRectangle(cornerRadius: 8)
                             )
                             .foregroundStyle(isSelected ? Color.white : Color.primary)
@@ -1367,8 +727,7 @@ private struct SmsOtpSetupSheet: View {
             }
         }
         .font(.subheadline.weight(.semibold))
-        .padding()
-        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16))
+        .unbezelCard()
     }
 
     private var bottomActionBar: some View {
@@ -1414,396 +773,5 @@ private struct SmsOtpSetupSheet: View {
         .padding(.bottom, 12)
         .background(.ultraThinMaterial)
         .overlay(alignment: .top) { Divider() }
-    }
-}
-
-// MARK: Shared coffee table
-private struct CoffeeTableView: View {
-    @EnvironmentObject private var store: UnbezelStore
-    @State private var creating = false
-    @State private var newName = ""
-    @State private var removal: TablePartyUi?
-    @State private var recall: TableCardUi?
-    @State private var spatial = false
-    @State private var selecting = false
-    @State private var selected: Set<String> = []
-    @State private var previewID: String?
-    @State private var pickingFile = false
-    @State private var pickingPhoto = false
-    @State private var showingNote = false
-    @State private var note = ""
-    @State private var photo: PhotosPickerItem?
-    @State private var target = ""
-    @State private var zoom: CGFloat = 1
-    @GestureState private var pinch: CGFloat = 1
-
-    private var table: CoffeeTableUiSnapshot { store.snapshot.table }
-    private var circle: String { table.activeCircleId }
-    private var items: [TableCardUi] { table.cards }
-    private var parties: [TablePartyUi] { table.members }
-    private var manages: Bool { table.manages }
-    private var candidates: [InviteCandidateUi] { table.inviteCandidates }
-
-    private func targetNow() { target = circle }
-    private func take(_ row: TableCardUi) {
-        if !row.text.isEmpty {
-            UIPasteboard.general.string = row.text
-            store.dispatchAction("table_set_message", ["circle": circle, "message": "已复制便签"])
-        } else if row.online && row.fraction == nil {
-            store.dispatchAction("table_take_card", ["circle": row.circle, "key": row.key])
-        }
-    }
-
-    private var tableHeader: some View {
-        HStack {
-            if table.canSwitchCircle {
-                Menu {
-                    ForEach(table.circles) { pair in
-                        Button(pair.title) {
-                            store.dispatchAction("table_select_circle", ["circle_id": pair.id])
-                        }
-                    }
-                } label: {
-                    Label(table.activeCircleTitle, systemImage: "chevron.down.circle").lineLimit(1)
-                }
-            } else {
-                Text(table.activeCircleTitle).font(.headline).lineLimit(1)
-            }
-            Spacer()
-            Picker("视图", selection: $spatial) {
-                Image(systemName: "square.grid.2x2").tag(false)
-                Image(systemName: "square.stack.3d.up").accessibilityLabel("空间视图").tag(true)
-            }.pickerStyle(.segmented).frame(width: 104)
-        }
-        .padding(.horizontal)
-    }
-
-    @ViewBuilder
-    private var emptyTable: some View {
-        Spacer()
-        Image(systemName: "cup.and.saucer")
-            .font(.system(size: 36)).foregroundStyle(unbezelCobalt)
-        Text(table.emptyTitle)
-            .font(.headline)
-        Text(table.emptySubtitle)
-            .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
-        if !table.ready {
-            Button("新建茶几") { creating = true }.buttonStyle(.borderedProminent)
-        }
-        Spacer()
-    }
-
-    private var cardGrid: some View {
-        let columns = [GridItem(.adaptive(minimum: 145, maximum: 230), spacing: 12)]
-        return ScrollView {
-            LazyVGrid(columns: columns, spacing: 12) {
-                ForEach(items) { item in
-                    card(item)
-                }
-            }
-            .padding(.horizontal)
-            .padding(.bottom)
-        }
-        .refreshable { store.dispatchAction("table_refresh") }
-    }
-
-    @ViewBuilder
-    private var tableFooter: some View {
-        if selecting {
-            Button("下载所选文件（\(selected.count)）") {
-                for row in items where selected.contains(row.id) { take(row) }
-                selected.removeAll(); selecting = false
-            }.buttonStyle(.borderedProminent).disabled(selected.isEmpty).padding(.bottom, 8)
-        } else if table.ready {
-            Text(table.footerHint)
-                .font(.caption).foregroundStyle(.secondary).padding(.horizontal).padding(.bottom, 6)
-        }
-    }
-
-    private var tableContent: some View {
-        VStack(spacing: 12) {
-            if table.ready {
-                tableHeader
-            }
-            if !table.message.isEmpty {
-                HStack {
-                    Text(table.message).font(.footnote)
-                    Spacer()
-                    Button {
-                        store.dispatchAction("table_set_message", ["message": ""])
-                    } label: { Image(systemName: "xmark.circle.fill") }
-                }.padding(.horizontal).foregroundStyle(.secondary)
-            }
-            if items.isEmpty {
-                emptyTable
-            } else if spatial {
-                space
-            } else {
-                cardGrid
-            }
-            tableFooter
-        }
-        .frame(maxWidth: .infinity)
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle("共享茶几")
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if selecting {
-                    Button("取消") { selected.removeAll(); selecting = false }
-                } else {
-                    if table.ready {
-                        Menu {
-                            Button("照片", systemImage: "photo") { targetNow(); pickingPhoto = true }
-                            Button("文件", systemImage: "folder") { targetNow(); pickingFile = true }
-                            Button("便签", systemImage: "note.text") { targetNow(); showingNote = true }
-                        } label: { Image(systemName: "plus.circle.fill") }
-                        .accessibilityLabel("放到茶几")
-                        tableOptions
-                    }
-                }
-            }
-        }
-        .onAppear {
-            store.dispatchAction("table_refresh")
-        }
-        .onChange(of: circle) { _ in
-            selecting = false
-            selected.removeAll()
-            previewID = nil
-            target = ""
-            showingNote = false
-            note = ""
-            removal = nil
-            recall = nil
-        }
-    }
-
-    private var previewContent: some View {
-        NavigationStack {
-            if let row = items.first(where: { $0.id == previewID }) {
-                VStack(spacing: 18) {
-                    if let url = row.fileURLs.first, let image = UIImage(contentsOfFile: url.path) {
-                        Image(uiImage: image).resizable().scaledToFit()
-                        Button { saveImage(url) } label: {
-                            Label("保存到相册", systemImage: "photo.badge.arrow.down")
-                        }
-                    } else if let image = store.tablePreviews[row.key] { Image(uiImage: image).resizable().scaledToFit() }
-                    if !row.text.isEmpty { ScrollView { Text(row.text).textSelection(.enabled) } }
-                    if !row.note.isEmpty { Text(row.note).foregroundStyle(.secondary) }
-                    action(row)
-                }.padding().navigationTitle(row.name).navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("完成") { previewID = nil } }
-            } else { Text("该内容已撤回") }
-        }
-    }
-
-    private var tableDialogs: some View {
-        tableContent
-            .alert("新建茶几", isPresented: $creating) {
-                TextField("茶几名称", text: $newName)
-                Button("取消", role: .cancel) { newName = "" }
-                Button("创建") {
-                    store.dispatchAction("table_create", ["name": newName])
-                    newName = ""
-                }.disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            } message: { Text("先在自己的设备间共享，之后可邀请其他人。") }
-            .confirmationDialog(removalTitle, isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), titleVisibility: .visible, presenting: removal) { member in
-                Button(removalTitle, role: .destructive) {
-                    store.dispatchAction("table_leave_party", ["circle": member.circle, "party": member.id])
-                }
-            } message: { member in
-                Text(member.id == member.circle ? "所有成员将失去访问权。已下载的文件会保留。" : "这会影响该成员的所有个人设备。已下载的文件会保留。")
-            }
-            .confirmationDialog("撤回这条内容？", isPresented: Binding(get: { recall != nil }, set: { if !$0 { recall = nil } }), titleVisibility: .visible, presenting: recall) { row in
-                Button("撤回", role: .destructive) {
-                    store.dispatchAction("table_recall_card", ["circle": row.circle, "key": row.key])
-                }
-            }
-            .onChange(of: items.map(\.id)) { ids in selected.formIntersection(ids) }
-    }
-
-    var body: some View {
-        tableDialogs
-            .sheet(isPresented: Binding(get: { previewID != nil }, set: { if !$0 { previewID = nil } })) {
-                previewContent
-            }
-            .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.item]) { result in
-                if case .success(let url) = result { store.postFile(url, circle: target) }
-            }
-            .photosPicker(isPresented: $pickingPhoto, selection: $photo, matching: .images)
-            .onChange(of: photo) { item in
-                guard let item else { return }
-                let destination = target
-                Task {
-                    defer { photo = nil }
-                    do {
-                        guard let data = try await item.loadTransferable(type: Data.self) else { throw CocoaError(.fileReadUnknown) }
-                        let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-                        let url = FileManager.default.temporaryDirectory.appendingPathComponent("IMG-\(UUID().uuidString.prefix(8)).\(ext)")
-                        try data.write(to: url)
-                        store.postFile(url, circle: destination, temporary: true)
-                    } catch {
-                        store.dispatchAction("table_set_message", ["circle": destination, "message": "无法读取照片"])
-                    }
-                }
-            }
-            .alert("放便签", isPresented: $showingNote) {
-                TextField("输入或粘贴文字、链接", text: $note)
-                Button("取消", role: .cancel) {}
-                Button("放到茶几") {
-                    if circle == target {
-                        store.dispatchAction("table_post_note", [
-                            "circle": target,
-                            "text": note,
-                            "request_id": UUID().uuidString,
-                        ])
-                    }
-                    note = ""
-                }.disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-    }
-
-    private var removalTitle: String {
-        guard let member = removal else { return "" }
-        if member.mine { return manages ? "解散茶几" : "退出茶几" }
-        return "移出「\(member.label)」"
-    }
-
-    private var tableOptions: some View {
-        Menu {
-            if table.hasOnlineFiles {
-                Button("选择文件", systemImage: "checkmark.circle") { selected.removeAll(); selecting = true }
-            }
-            Button("刷新", systemImage: "arrow.clockwise") { store.dispatchAction("table_refresh") }
-            Divider()
-            if manages {
-                Menu("邀请附近的人", systemImage: "person.badge.plus") {
-                    if candidates.isEmpty { Text("附近没有可邀请的设备") }
-                    ForEach(candidates) { device in
-                        Button(device.label) {
-                            store.dispatchAction("table_invite", [
-                                "circle": circle,
-                                "code": device.fingerprint,
-                                "addr": device.addr,
-                            ])
-                        }
-                    }
-                }
-            }
-            Menu("茶几成员", systemImage: "person.2") {
-                ForEach(parties) { member in
-                    if member.canRemove {
-                        Button(member.displayLabel, role: .destructive) { removal = member }
-                    } else { Text(member.displayLabel) }
-                }
-            }
-            Button("新建茶几", systemImage: "plus") { creating = true }
-            Button(manages ? "解散茶几" : "退出茶几", role: .destructive) { removal = parties.first { $0.mine } }
-        } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("茶几选项")
-    }
-
-    private func saveImage(_ url: URL) {
-        Task {
-            let access = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard access == .authorized || access == .limited else {
-                store.dispatchAction("table_set_message", ["circle": circle, "message": "请在系统设置中允许添加照片"])
-                previewID = nil
-                return
-            }
-            do {
-                try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
-                }
-                store.dispatchAction("table_set_message", ["circle": circle, "message": "已保存到相册"])
-            } catch {
-                store.dispatchAction("table_set_message", ["circle": circle, "message": "保存失败，可用分享菜单另存"])
-            }
-            previewID = nil
-        }
-    }
-
-    @ViewBuilder private func action(_ row: TableCardUi) -> some View {
-        if let fraction = row.fraction {
-            VStack(alignment: .leading, spacing: 3) {
-                ProgressView(value: fraction)
-                Text(row.progressText ?? "")
-                    .font(.caption2).monospacedDigit()
-            }
-        } else if !row.files.isEmpty {
-            ShareLink(items: row.fileURLs) { Label("已下载", systemImage: "square.and.arrow.up") }
-        } else if row.offline {
-            Text(row.statusLabel).foregroundStyle(.secondary)
-        } else {
-            Button { take(row) } label: {
-                Label(
-                    row.primaryActionLabel,
-                    systemImage: !row.text.isEmpty ? "doc.on.doc" : "arrow.down.circle.fill"
-                )
-            }
-        }
-    }
-
-    private func card(_ row: TableCardUi) -> some View {
-        let preview = store.tablePreviews[row.key]
-        return VStack(alignment: .leading, spacing: 8) {
-            Button {
-                if selecting {
-                    if row.text.isEmpty && row.online {
-                        if !selected.insert(row.id).inserted { selected.remove(row.id) }
-                    }
-                } else if preview != nil || !row.text.isEmpty || !row.files.isEmpty { previewID = row.id }
-                else { take(row) }
-            } label: {
-                VStack(alignment: .leading, spacing: 6) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10).fill(unbezelCobalt.opacity(0.06))
-                        if let image = preview { Image(uiImage: image).resizable().scaledToFit() }
-                        else if !row.text.isEmpty { Text(row.text).lineLimit(4).font(.subheadline).padding(8) }
-                        else { Image(systemName: row.count > 1 ? "folder.fill" : "doc.fill").font(.largeTitle).foregroundStyle(unbezelCobalt) }
-                    }.frame(height: 90).clipShape(RoundedRectangle(cornerRadius: 10))
-                    Text(row.name).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                    Text(row.metaText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-            if selecting {
-                if row.text.isEmpty && row.online {
-                    Button {
-                        if !selected.insert(row.id).inserted { selected.remove(row.id) }
-                    } label: {
-                        Image(systemName: selected.contains(row.id) ? "checkmark.circle.fill" : "circle")
-                        Text(selected.contains(row.id) ? "已选择" : "选择").font(.footnote)
-                    }.frame(height: 26)
-                }
-            } else { action(row).font(.footnote.weight(.medium)).frame(height: 26) }
-        }
-        .padding(10).background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
-        .contextMenu {
-            Button("复制" + (row.text.isEmpty ? "文件名" : "便签")) {
-                UIPasteboard.general.string = row.text.isEmpty ? row.name : row.text
-            }
-            if row.mine { Button("撤回", role: .destructive) { recall = row } }
-            if row.text.isEmpty && row.online {
-                Button("多选") { selecting = true; selected = [row.id] }
-                if row.files.isEmpty { Button("下载") { take(row) } }
-                else { ShareLink(items: row.fileURLs) }
-            }
-        }
-    }
-
-    private var space: some View {
-        let scale = min(2.5, max(0.45, zoom * pinch))
-        let ordered = items.sorted { $0.layer < $1.layer }
-        let height = ordered.map { CGFloat($0.spatialY) }.max() ?? 0
-        return ScrollView([.horizontal, .vertical]) {
-            ZStack(alignment: .topLeading) {
-                ForEach(ordered) { row in
-                    card(row).frame(width: 166).scaleEffect(0.83, anchor: .topLeading)
-                        .offset(x: CGFloat(row.spatialX), y: CGFloat(row.spatialY))
-                }
-            }.frame(width: 650, height: height + 200, alignment: .topLeading)
-            .scaleEffect(scale, anchor: .topLeading)
-            .frame(width: 650 * scale, height: (height + 200) * scale, alignment: .topLeading)
-        }.simultaneousGesture(MagnificationGesture().updating($pinch) { value, state, _ in state = value }
-            .onEnded { zoom = min(2.5, max(0.45, zoom * $0)) })
     }
 }

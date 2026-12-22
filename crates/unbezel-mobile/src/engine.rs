@@ -195,11 +195,12 @@ impl MobileEngine {
             MobilePlatformBridge::new(sink, config.bridge, config.local_device.display);
         let (services, _) = split_platform_bundle(bundle)?;
 
-        let ui = Arc::new(Mutex::new(MobileUiStore::with_engine_id(
-            config.ui,
-            fingerprint.clone(),
-            engine_id,
-        )));
+        let mut store = MobileUiStore::with_engine_id(config.ui, fingerprint.clone(), engine_id);
+        store.open_ledger(
+            id_path.with_file_name("table-ui-v1.json"),
+            config.inbox_dir.clone(),
+        );
+        let ui = Arc::new(Mutex::new(store));
 
         // Hook remote clipboard writes using a Weak bridge reference so dropping MobileEngine
         // never leaks a strong Arc cycle.

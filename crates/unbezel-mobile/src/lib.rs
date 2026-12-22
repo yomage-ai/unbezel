@@ -3,6 +3,7 @@
 
 pub mod bridge;
 pub mod engine;
+mod ledger;
 pub mod projection;
 
 pub use bridge::{MobileBridgeConfig, MobileHostSink, MobilePlatformBridge};

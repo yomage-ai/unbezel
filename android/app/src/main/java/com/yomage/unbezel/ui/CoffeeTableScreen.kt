@@ -1,25 +1,11 @@
 package com.yomage.unbezel.ui
 
-import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.os.Build
-import android.provider.MediaStore
-import android.webkit.MimeTypeMap
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,48 +16,51 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Coffee
-import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,494 +68,352 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChanged
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import com.yomage.unbezel.CoffeeTableUiSnapshot
+import com.yomage.unbezel.ImageFiles
 import com.yomage.unbezel.MobileActions
 import com.yomage.unbezel.TableCardUi
+import com.yomage.unbezel.TableNotifications
 import com.yomage.unbezel.TablePartyUi
-import com.yomage.unbezel.UnbezelState
 import java.io.File
-import java.util.Locale
 import java.util.UUID
-import kotlin.concurrent.thread
+import kotlinx.coroutines.delay
 
-/** External actions triggered from the shared TopAppBar while the Coffee Table tab is active. */
-class CoffeeTableController {
+private class MenuEntry(val label: String, val action: () -> Unit)
+
+/** Table UI state that outlives a tab switch. */
+class CoffeeTableController(spatial: Boolean = false) {
     var selecting by mutableStateOf(false)
-    var selectedKeys by mutableStateOf(emptySet<String>())
-    var pendingOptionsRequest by mutableStateOf(false)
         private set
+    var selectedKeys by mutableStateOf(emptySet<String>())
+    var spatial by mutableStateOf(spatial)
+    var noteDraft by mutableStateOf("")
+    private var circle = ""
 
-    fun toggleSelect() {
-        selecting = !selecting
+    fun select(keys: Set<String> = emptySet()) {
+        selecting = true
+        selectedKeys = keys
+    }
+
+    fun stopSelecting() {
+        selecting = false
         selectedKeys = emptySet()
     }
 
-    fun requestOptions() {
-        pendingOptionsRequest = true
+    fun toggle(key: String) {
+        selectedKeys = if (key in selectedKeys) selectedKeys - key else selectedKeys + key
     }
 
-    fun consumeOptionsRequest(): Boolean {
-        if (!pendingOptionsRequest) return false
-        pendingOptionsRequest = false
-        return true
+    /** A draft or selection made for one table must never reach another. */
+    fun enter(circleId: String) {
+        if (circleId == circle) return
+        circle = circleId
+        noteDraft = ""
+        stopSelecting()
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CoffeeTableScreen(
     table: CoffeeTableUiSnapshot,
     previews: Map<String, Bitmap>,
     controller: CoffeeTableController,
-    onPickUpload: (circleId: String, mimeTypes: Array<String>) -> Unit,
+    onPickPhotos: (circleId: String) -> Unit,
+    onPickFiles: (circleId: String) -> Unit,
     onSaveFileAs: (file: File) -> Unit,
     onShowMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    val config = LocalConfiguration.current
-    val cols = if (config.smallestScreenWidthDp >= 600) 3 else 2
+    val cols = if (LocalConfiguration.current.smallestScreenWidthDp >= 600) 3 else 2
+    val circle = table.activeCircleId
+    val unread = table.circles.firstOrNull { it.id == circle }?.unread ?: 0
+    val actions = remember(context) { TableCardActions(context, onShowMessage) }
 
-    var spatial by remember { mutableStateOf(false) }
-    var zoom by remember { mutableFloatStateOf(1f) }
-    var circleMenuOpen by remember { mutableStateOf(false) }
     var showCreateDialog by remember { mutableStateOf(false) }
-    var showNoteDialog by remember { mutableStateOf(false) }
+    var showNote by remember(circle) { mutableStateOf(false) }
     var showTableMenu by remember { mutableStateOf(false) }
-    var showMembersDialog by remember { mutableStateOf(false) }
-    var showInviteDialog by remember { mutableStateOf(false) }
-    var removePartyTarget by remember { mutableStateOf<TablePartyUi?>(null) }
-    var recallTarget by remember { mutableStateOf<TableCardUi?>(null) }
-    var previewCardKey by remember { mutableStateOf<String?>(null) }
-    var contextMenuCard by remember { mutableStateOf<TableCardUi?>(null) }
-    var fileChooseAction by remember { mutableStateOf<Pair<TableCardUi, (File) -> Unit>?>(null) }
-    var targetCircleForNote by remember { mutableStateOf("") }
+    var showMembersDialog by remember(circle) { mutableStateOf(false) }
+    var showInviteDialog by remember(circle) { mutableStateOf(false) }
+    var removePartyTarget by remember(circle) { mutableStateOf<TablePartyUi?>(null) }
+    var recallTarget by remember(circle) { mutableStateOf<TableCardUi?>(null) }
+    var viewerKey by remember(circle) { mutableStateOf<String?>(null) }
+    var contextMenuCard by remember(circle) { mutableStateOf<TableCardUi?>(null) }
+    var fileChooseAction by remember(circle) { mutableStateOf<Pair<TableCardUi, (File) -> Unit>?>(null) }
+    // Opening your own file first unpacks the local original, then continues here.
+    var openWhenReady by remember(circle) { mutableStateOf<String?>(null) }
 
-    // Clear selection, preview, and dialogs whenever active circle changes.
-    LaunchedEffect(table.activeCircleId) {
-        controller.selecting = false
-        controller.selectedKeys = emptySet()
-        previewCardKey = null
-        showNoteDialog = false
-        removePartyTarget = null
-        recallTarget = null
-        contextMenuCard = null
+    LaunchedEffect(circle) { controller.enter(circle) }
+
+    // Seen on this device means shown in this view. The "new" marks stay until the user leaves.
+    LaunchedEffect(circle, unread) {
+        if (circle.isNotEmpty()) TableNotifications.cancel(context, circle)
+        if (unread > 0) MobileActions.tableMarkSeen(circle, done = false)
+    }
+    DisposableEffect(circle) {
+        onDispose { if (circle.isNotEmpty()) MobileActions.tableMarkSeen(circle, done = true) }
     }
 
-    // Prune removed cards from selection & preview.
     LaunchedEffect(table.cards) {
-        val validKeys = table.cards.map { it.key }.toSet()
-        controller.selectedKeys = controller.selectedKeys.intersect(validKeys)
-        if (!table.hasOnlineFiles && controller.selecting) {
-            controller.selecting = false
-        }
-        if (previewCardKey != null && previewCardKey !in validKeys) {
-            previewCardKey = null
-        }
-    }
-
-    // React once to TopAppBar "+" button without re-opening on tab re-entry.
-    LaunchedEffect(controller.pendingOptionsRequest) {
-        if (controller.consumeOptionsRequest()) {
-            if (table.ready) showTableMenu = true else showCreateDialog = true
-        }
-    }
-
-    fun copyToClipboard(value: String) {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("共享茶几", value))
-        MobileActions.tableSetMessage(table.activeCircleId, "已复制")
-    }
-
-    fun openFile(file: File) {
-        runCatching {
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            val mime = context.contentResolver.getType(uri)
-                ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase(Locale.US))
-                ?: "*/*"
-            context.startActivity(
-                Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(uri, mime)
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
-            )
-        }.onFailure { onShowMessage("无法打开，可长按另存或分享") }
-    }
-
-    fun shareFile(file: File) {
-        runCatching {
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            val mime = MimeTypeMap.getSingleton()
-                .getMimeTypeFromExtension(file.extension.lowercase(Locale.US)) ?: "*/*"
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = mime
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val selectable = table.cards.filter { it.selectable }.map { it.key }.toSet()
+        controller.selectedKeys = controller.selectedKeys.intersect(selectable)
+        if (controller.selecting && selectable.isEmpty()) controller.stopSelecting()
+        if (viewerKey != null && table.cards.isEmpty()) viewerKey = null
+        openWhenReady?.let { key ->
+            val card = table.cards.firstOrNull { it.key == key }
+            if (card == null || card.failed) {
+                openWhenReady = null
+            } else if (card.files.isNotEmpty()) {
+                openWhenReady = null
+                actions.open(card.localFiles.first())
             }
-            context.startActivity(Intent.createChooser(intent, "分享 ${file.name}"))
-        }.onFailure { onShowMessage("无法分享文件") }
+        }
     }
+
+    LaunchedEffect(table.message) {
+        if (table.message.isNotBlank()) {
+            delay(4000L)
+            MobileActions.tableSetMessage(null, "")
+        }
+    }
+
+    BackHandler(enabled = controller.selecting) { controller.stopSelecting() }
 
     fun chooseCardFile(card: TableCardUi, action: (File) -> Unit) {
-        val files = card.files.map(::File)
+        val files = card.localFiles
         if (files.size == 1) action(files.first())
         else if (files.size > 1) fileChooseAction = card to action
     }
 
-    fun takeCard(card: TableCardUi) {
-        if (card.circle != table.activeCircleId || card.offline) return
-        if (card.text.isNotEmpty()) {
-            copyToClipboard(card.text)
-            return
-        }
-        if (card.files.isNotEmpty()) {
-            chooseCardFile(card, ::openFile)
-        } else if (card.fraction == null) {
-            MobileActions.tableTakeCard(card.circle, card.key)
+    fun take(card: TableCardUi) {
+        MobileActions.tableTakeCard(card.circle, card.key)
+    }
+
+    fun primaryAction(card: TableCardUi) {
+        when {
+            card.circle != circle || card.offline || card.fraction != null -> Unit
+            card.kind == "link" -> actions.openLink(card)
+            card.kind == "note" -> actions.copy(card)
+            card.files.isNotEmpty() ->
+                if (card.kind == "file") actions.open(card.localFiles.first()) else viewerKey = card.key
+            else -> {
+                if (card.mine) {
+                    if (card.kind == "file") openWhenReady = card.key else viewerKey = card.key
+                }
+                take(card)
+            }
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(UnbezelColors.canvasBg),
-    ) {
-        if (table.ready) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(enabled = table.canSwitchCircle) { circleMenuOpen = true }
-                            .padding(horizontal = 4.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = table.activeCircleTitle,
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (table.canSwitchCircle) UnbezelColors.cobalt else UnbezelColors.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (table.canSwitchCircle) {
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = "切换茶几",
-                                tint = UnbezelColors.cobalt,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
-                    DropdownMenu(
-                        expanded = circleMenuOpen,
-                        onDismissRequest = { circleMenuOpen = false },
-                    ) {
-                        table.circles.forEach { c ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = c.title,
-                                        fontWeight = if (c.id == table.activeCircleId) FontWeight.Bold else FontWeight.Normal,
-                                        color = if (c.id == table.activeCircleId) UnbezelColors.cobalt else UnbezelColors.ink,
-                                    )
-                                },
-                                onClick = {
-                                    circleMenuOpen = false
-                                    MobileActions.tableSelectCircle(c.id)
-                                },
-                            )
-                        }
-                    }
-                }
+    fun tap(card: TableCardUi) {
+        if (!controller.selecting) viewerKey = card.key
+        else if (card.selectable) controller.toggle(card.key)
+    }
 
-                SingleChoiceSegmentedButtonRow {
-                    SegmentedButton(
-                        selected = !spatial,
-                        onClick = { spatial = false },
-                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                        icon = {},
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.GridView,
-                            contentDescription = "网格视图",
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    SegmentedButton(
-                        selected = spatial,
-                        onClick = { spatial = true },
-                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                        icon = {},
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Layers,
-                            contentDescription = "空间视图",
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
+    Box(modifier = Modifier.fillMaxSize()) {
+        when {
+            !table.ready || (table.cards.isEmpty() && table.uploads.isEmpty()) ->
+                EmptyTable(table, onCreate = { showCreateDialog = true })
+            controller.spatial -> TableSpaceView(
+                cards = table.cards,
+                previews = previews,
+                selecting = controller.selecting,
+                selectedKeys = controller.selectedKeys,
+                onClick = ::tap,
+                onMenu = { contextMenuCard = it },
+                onPrimaryAction = ::primaryAction,
+                onMove = { card, x, y -> MobileActions.tableMoveCard(card.circle, card.key, x, y) },
+                insets = ControlInsets,
+            )
+            else -> LazyVerticalGrid(
+                columns = GridCells.Fixed(cols),
+                contentPadding = ControlInsets,
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+                modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+            ) {
+                items(table.uploads, key = { "upload:${it.id}" }) { TableUploadTile(it) }
+                items(table.cards, key = { it.key }) { card ->
+                    TableCardTile(
+                        card = card,
+                        preview = previews[card.key],
+                        selecting = controller.selecting,
+                        selected = card.key in controller.selectedKeys,
+                        onClick = { tap(card) },
+                        onMenu = { contextMenuCard = card },
+                        onPrimaryAction = { primaryAction(card) },
+                    )
                 }
+                item(key = "hint", span = { GridItemSpan(maxLineSpan) }) { AudienceHint(table.footerHint) }
             }
         }
 
-        if (table.message.isNotBlank()) {
+        Column(
+            modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(UnbezelColors.cobaltSoft)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = table.message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = UnbezelColors.cobalt,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(
-                    onClick = { MobileActions.tableSetMessage(null, "") },
-                    modifier = Modifier.size(28.dp),
+                if (controller.selecting) {
+                    PaperCapsule {
+                        Text(
+                            text = "已选择 ${controller.selectedKeys.size} 项",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = TablePaper.ink,
+                            modifier = Modifier.padding(horizontal = 18.dp),
+                        )
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    PaperCapsule {
+                        TextButton(onClick = { controller.stopSelecting() }) { Text("取消") }
+                    }
+                } else {
+                    Box(modifier = Modifier.weight(1f)) {
+                        TableNameCapsule(table, otherUnread = table.unreadTotal > unread)
+                    }
+                    if (table.ready) {
+                        MembersCapsule(
+                            table = table,
+                            onOpen = { showMembersDialog = true },
+                            onInvite = {
+                                if (table.inviteCandidates.isEmpty()) onShowMessage("附近没有可邀请的设备")
+                                else showInviteDialog = true
+                            },
+                        )
+                        PaperCapsule {
+                            IconButton(onClick = { showTableMenu = true }) {
+                                Icon(Icons.Rounded.MoreHoriz, contentDescription = "茶几选项", tint = TablePaper.ink)
+                            }
+                        }
+                    }
+                }
+            }
+            val status = table.message.ifBlank {
+                table.uploads.firstOrNull()?.takeIf { controller.spatial }
+                    ?.let { "${it.statusText} ${it.name}" }.orEmpty()
+            }
+            if (status.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = UnbezelColors.ink,
+                    shadowElevation = 4.dp,
+                    modifier = Modifier.padding(horizontal = 16.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "关闭提示",
-                        tint = UnbezelColors.cobalt,
-                        modifier = Modifier.size(16.dp),
+                    Text(
+                        text = status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = UnbezelColors.canvasBg,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     )
                 }
             }
         }
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when {
-                !table.ready || table.cards.isEmpty() -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(32.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Coffee,
-                            contentDescription = null,
-                            tint = UnbezelColors.cobalt,
-                            modifier = Modifier.size(44.dp),
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = table.emptyTitle,
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = UnbezelColors.ink,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = table.emptySubtitle,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = UnbezelColors.muted,
-                            textAlign = TextAlign.Center,
-                        )
-                        if (!table.ready) {
-                            Spacer(modifier = Modifier.height(16.dp))
-                            Button(onClick = { showCreateDialog = true }) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("新建茶几")
-                            }
-                        }
-                    }
-                }
-                spatial -> {
-                    val ordered = remember(table.cards) { table.cards.sortedBy { it.layer } }
-                    val scaledCardW = 166f * 0.86f * zoom
-                    val scaledCardH = 210f * 0.86f * zoom
-                    val canvasW = maxOf(650f * zoom, (ordered.maxOfOrNull { it.spatialX * zoom + scaledCardW } ?: 0f) + 24f)
-                    val canvasH = maxOf(360f, (ordered.maxOfOrNull { it.spatialY * zoom + scaledCardH } ?: 0f) + 64f)
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .horizontalScroll(rememberScrollState())
-                            .pointerInput(Unit) {
-                                awaitEachGesture {
-                                    awaitFirstDown(requireUnconsumed = false)
-                                    do {
-                                        val event = awaitPointerEvent()
-                                        if (event.changes.count { it.pressed } >= 2) {
-                                            val zoomChange = event.calculateZoom()
-                                            if (zoomChange != 1f && zoomChange.isFinite()) {
-                                                zoom = (zoom * zoomChange).coerceIn(0.45f, 2.5f)
-                                                event.changes.forEach {
-                                                    if (it.positionChanged()) it.consume()
-                                                }
-                                            }
-                                        }
-                                    } while (event.changes.any { it.pressed })
-                                }
-                            },
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(canvasW.dp)
-                                .height(canvasH.dp),
-                        ) {
-                            ordered.forEach { card ->
-                                Box(
-                                    modifier = Modifier
-                                        .offset(x = (card.spatialX * zoom).dp, y = (card.spatialY * zoom).dp)
-                                        .width(166.dp)
-                                        .graphicsLayer {
-                                            transformOrigin = TransformOrigin(0f, 0f)
-                                            scaleX = 0.86f * zoom
-                                            scaleY = 0.86f * zoom
-                                        },
-                                ) {
-                                    TableCardTile(
-                                        card = card,
-                                        preview = previews[card.key],
-                                        selecting = controller.selecting,
-                                        selected = card.key in controller.selectedKeys,
-                                        onClick = {
-                                            if (controller.selecting) {
-                                                if (card.text.isEmpty() && card.online) {
-                                                    controller.selectedKeys = if (card.key in controller.selectedKeys) {
-                                                        controller.selectedKeys - card.key
-                                                    } else {
-                                                        controller.selectedKeys + card.key
-                                                    }
-                                                }
-                                            } else if (previews[card.key] != null || card.text.isNotEmpty() || card.files.isNotEmpty()) {
-                                                previewCardKey = card.key
-                                            } else {
-                                                takeCard(card)
-                                            }
-                                        },
-                                        onLongClick = { contextMenuCard = card },
-                                        onPrimaryAction = { takeCard(card) },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                else -> {
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(cols),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        items(table.cards, key = { it.key }) { card ->
-                            TableCardTile(
-                                card = card,
-                                preview = previews[card.key],
-                                selecting = controller.selecting,
-                                selected = card.key in controller.selectedKeys,
-                                onClick = {
-                                    if (controller.selecting) {
-                                        if (card.text.isEmpty() && card.online) {
-                                            controller.selectedKeys = if (card.key in controller.selectedKeys) {
-                                                controller.selectedKeys - card.key
-                                            } else {
-                                                controller.selectedKeys + card.key
-                                            }
-                                        }
-                                    } else if (previews[card.key] != null || card.text.isNotEmpty() || card.files.isNotEmpty()) {
-                                        previewCardKey = card.key
-                                    } else {
-                                        takeCard(card)
-                                    }
-                                },
-                                onLongClick = { contextMenuCard = card },
-                                onPrimaryAction = { takeCard(card) },
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (controller.selecting) {
-            Button(
-                onClick = {
-                    table.cards
-                        .filter { it.key in controller.selectedKeys && it.files.isEmpty() }
-                        .forEach(::takeCard)
-                    controller.selectedKeys = emptySet()
-                    controller.selecting = false
-                },
-                enabled = controller.selectedKeys.isNotEmpty(),
-                shape = RoundedCornerShape(12.dp),
+        if (table.ready) {
+            PaperCapsule(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-                    .heightIn(min = 46.dp),
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    .widthIn(max = 480.dp),
             ) {
-                Text("下载所选文件（${controller.selectedKeys.size}）")
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (controller.selecting) {
+                        val chosen = table.cards.filter { it.key in controller.selectedKeys }
+                        val missing = chosen.filter { it.files.isEmpty() && it.fraction == null }
+                        DockButton(
+                            label = "分享",
+                            icon = Icons.Rounded.Share,
+                            enabled = chosen.isNotEmpty() && chosen.all { it.files.isNotEmpty() },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            actions.share(chosen.flatMap { it.localFiles })
+                            controller.stopSelecting()
+                        }
+                        DockButton(
+                            label = "下载（${missing.size}）",
+                            icon = Icons.Rounded.Download,
+                            primary = true,
+                            enabled = missing.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            missing.forEach(::take)
+                            controller.stopSelecting()
+                        }
+                    } else {
+                        // Arranging moves the cards for everyone, so it is offered only where that shows.
+                        if (controller.spatial) {
+                            DockButton("整理", Icons.Rounded.GridView, Modifier.weight(1f)) {
+                                MobileActions.tableArrange(circle)
+                            }
+                        }
+                        DockButton("便签", Icons.AutoMirrored.Rounded.StickyNote2, Modifier.weight(1f)) {
+                            showNote = true
+                        }
+                        DockButton("照片", Icons.Rounded.PhotoLibrary, Modifier.weight(1f)) { onPickPhotos(circle) }
+                        DockButton("放文件", Icons.Rounded.Folder, Modifier.weight(1.3f), primary = true) {
+                            onPickFiles(circle)
+                        }
+                    }
+                }
             }
-        } else if (table.ready) {
-            Text(
-                text = table.footerHint,
-                style = MaterialTheme.typography.bodySmall,
-                color = UnbezelColors.muted,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-            )
         }
     }
 
-    // Table "+" menu dialog
     if (showTableMenu && table.ready) {
-        val itemsList = buildList<Pair<String, () -> Unit>> {
-            add("照片" to { onPickUpload(table.activeCircleId, arrayOf("image/*")) })
-            add("文件" to { onPickUpload(table.activeCircleId, arrayOf("*/*")) })
-            add("便签" to {
-                targetCircleForNote = table.activeCircleId
-                showNoteDialog = true
+        val entries = buildList<MenuEntry> {
+            add(MenuEntry(if (controller.spatial) "切换到网格视图" else "切换到空间视图") {
+                controller.spatial = !controller.spatial
             })
             if (table.manages) {
-                add("邀请附近的人" to {
+                add(MenuEntry("邀请附近的人") {
                     if (table.inviteCandidates.isEmpty()) onShowMessage("附近没有可邀请的设备")
                     else showInviteDialog = true
                 })
             }
-            add("茶几成员" to { showMembersDialog = true })
-            add("新建茶几" to { showCreateDialog = true })
+            add(MenuEntry("茶几成员") { showMembersDialog = true })
+            add(MenuEntry("刷新") { MobileActions.tableRefresh() })
+            add(MenuEntry("新建茶几") { showCreateDialog = true })
             table.members.firstOrNull { it.mine }?.let { mine ->
-                val label = if (table.manages) "解散茶几" else "退出茶几"
-                add(label to { removePartyTarget = mine })
+                add(MenuEntry(if (table.manages) "解散茶几" else "退出茶几") { removePartyTarget = mine })
             }
         }
         OptionListDialog(
             title = table.activeCircleTitle,
-            options = itemsList.map { it.first },
+            options = entries.map { it.label },
             onDismiss = { showTableMenu = false },
             onPick = { idx ->
                 showTableMenu = false
-                itemsList[idx].second()
+                entries[idx].action()
+            },
+        )
+    }
+
+    if (showNote) {
+        NoteSheet(
+            title = table.activeCircleTitle,
+            draft = controller.noteDraft,
+            onDraftChange = { controller.noteDraft = it },
+            onDismiss = { showNote = false },
+            onPost = {
+                val posted = MobileActions.tablePostNote(circle, controller.noteDraft, UUID.randomUUID().toString())
+                if (posted) {
+                    controller.noteDraft = ""
+                    showNote = false
+                }
             },
         )
     }
@@ -603,39 +450,16 @@ fun CoffeeTableScreen(
         )
     }
 
-    if (showNoteDialog) {
-        var noteText by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { showNoteDialog = false },
-            title = { Text("放便签") },
-            text = {
-                OutlinedTextField(
-                    value = noteText,
-                    onValueChange = { noteText = it },
-                    placeholder = { Text("输入或粘贴文字、链接") },
-                    minLines = 3,
-                    maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                Button(
-                    enabled = noteText.isNotBlank(),
-                    onClick = {
-                        val dest = targetCircleForNote
-                        val payload = noteText
-                        showNoteDialog = false
-                        MobileActions.tablePostNote(
-                            circle = dest,
-                            text = payload,
-                            requestId = UUID.randomUUID().toString(),
-                        )
-                    },
-                ) { Text("放到茶几") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showNoteDialog = false }) { Text("取消") }
-            },
+    viewerKey?.let { key ->
+        TableCardViewer(
+            cards = table.cards,
+            initialKey = key,
+            previews = previews,
+            actions = actions,
+            onPrimaryAction = ::primaryAction,
+            onSaveAs = { chooseCardFile(it, onSaveFileAs) },
+            onRecall = { recallTarget = it },
+            onDismiss = { viewerKey = null },
         )
     }
 
@@ -715,38 +539,32 @@ fun CoffeeTableScreen(
         )
     }
 
-    // Long-press card context menu
     contextMenuCard?.let { card ->
-        val actions = buildList<Pair<String, () -> Unit>> {
-            add((if (card.text.isEmpty()) "复制文件名" else "复制便签") to {
-                copyToClipboard(card.text.ifBlank { card.name })
-            })
-            if (card.mine) {
-                add("撤回" to { recallTarget = card })
-            }
-            if (card.text.isEmpty() && card.online) {
-                add("多选" to {
-                    controller.selecting = true
-                    controller.selectedKeys = controller.selectedKeys + card.key
-                })
-            }
-            if (card.files.isNotEmpty()) {
-                add("分享" to { chooseCardFile(card, ::shareFile) })
-                add("另存到本机" to { chooseCardFile(card, onSaveFileAs) })
-                if (Build.VERSION.SDK_INT >= 29 && card.files.size == 1 && previews[card.key] != null) {
-                    add("保存到相册" to { savePhotoToGallery(context, File(card.files.first())) })
+        val entries = buildList<MenuEntry> {
+            when {
+                card.kind == "link" -> add(MenuEntry("打开链接") { actions.openLink(card) })
+                card.isText || card.offline || card.fraction != null -> Unit
+                card.files.isEmpty() -> add(MenuEntry(card.primaryActionLabel) { primaryAction(card) })
+                else -> {
+                    add(MenuEntry("打开") { chooseCardFile(card, actions::open) })
+                    add(MenuEntry("分享") { actions.share(card.localFiles) })
+                    add(MenuEntry("另存到本机") { chooseCardFile(card, onSaveFileAs) })
+                    if (actions.canSaveToGallery && card.localFiles.any(ImageFiles::isImage)) {
+                        add(MenuEntry("存到相册") { actions.saveToGallery(card.localFiles) })
+                    }
                 }
-            } else if (card.text.isEmpty() && card.online) {
-                add("下载" to { takeCard(card) })
             }
+            add(MenuEntry(if (card.isText) "复制" else "复制文件名") { actions.copy(card) })
+            if (card.selectable) add(MenuEntry("多选") { controller.select(setOf(card.key)) })
+            if (card.mine) add(MenuEntry("撤回") { recallTarget = card })
         }
         OptionListDialog(
             title = card.name,
-            options = actions.map { it.first },
+            options = entries.map { it.label },
             onDismiss = { contextMenuCard = null },
             onPick = { idx ->
                 contextMenuCard = null
-                actions[idx].second()
+                entries[idx].action()
             },
         )
     }
@@ -763,211 +581,277 @@ fun CoffeeTableScreen(
             },
         )
     }
+}
 
-    // Card preview dialog
-    previewCardKey?.let { key ->
-        val card = table.cards.firstOrNull { it.key == key }
-        if (card != null) {
-            val previewBmp = remember(card.files, previews[card.key]) {
-                card.files.firstOrNull()?.let { path ->
-                    val f = File(path)
-                    if (f.isFile) BitmapFactory.decodeFile(f.path) else null
-                } ?: previews[card.key]
-            }
-            AlertDialog(
-                onDismissRequest = { previewCardKey = null },
-                title = { Text(card.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                text = {
-                    Column(
-                        modifier = Modifier.verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        previewBmp?.let { bmp ->
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = card.name,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 260.dp)
-                                    .clip(RoundedCornerShape(10.dp)),
-                            )
-                        }
-                        if (card.text.isNotEmpty()) {
-                            SelectionContainer {
-                                Text(
-                                    text = card.text,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = UnbezelColors.ink,
-                                )
-                            }
-                        }
-                        if (card.note.isNotEmpty()) {
-                            Text(
-                                text = card.note,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = UnbezelColors.muted,
-                            )
-                        }
-                        if (card.offline) {
-                            Text(
-                                text = "来源设备离线",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = UnbezelColors.muted,
-                            )
-                        }
-                        if (card.files.isNotEmpty()) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (Build.VERSION.SDK_INT >= 29 && card.files.size == 1 && previewBmp != null) {
-                                    TextButton(onClick = { savePhotoToGallery(context, File(card.files.first())) }) {
-                                        Text("保存到相册")
-                                    }
-                                }
-                                TextButton(onClick = { chooseCardFile(card, ::shareFile) }) {
-                                    Text("分享")
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    if (!card.offline) {
-                        Button(
-                            onClick = {
-                                previewCardKey = null
-                                takeCard(card)
-                            },
-                        ) { Text(card.primaryActionLabel) }
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { previewCardKey = null }) { Text("完成") }
-                },
+/** Room for the floating header and dock. */
+private val ControlInsets = PaddingValues(top = 80.dp, bottom = 92.dp)
+
+private val AvatarColors = listOf(
+    Color(0xFFC2410C),
+    Color(0xFF067647),
+    Color(0xFF7A4E7E),
+    Color(0xFF93370D),
+    Color(0xFF1E6A8D),
+)
+
+@Composable
+private fun TableNameCapsule(table: CoffeeTableUiSnapshot, otherUnread: Boolean) {
+    var menuOpen by remember { mutableStateOf(false) }
+    PaperCapsule {
+        Row(
+            modifier = Modifier
+                .clickable(enabled = table.canSwitchCircle, onClickLabel = "切换茶几") { menuOpen = true }
+                .heightIn(min = 48.dp)
+                .padding(start = 18.dp, end = if (table.canSwitchCircle) 10.dp else 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = table.activeCircleTitle,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = TablePaper.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
+            if (table.canSwitchCircle) {
+                if (otherUnread) Badge(containerColor = UnbezelColors.cobalt)
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = TablePaper.muted,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            table.circles.forEach { circle ->
+                val active = circle.id == table.activeCircleId
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = circle.title,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                            color = if (active) UnbezelColors.cobalt else UnbezelColors.ink,
+                        )
+                    },
+                    trailingIcon = {
+                        if (circle.unread > 0) Badge(containerColor = UnbezelColors.cobalt) { Text("${circle.unread}") }
+                    },
+                    onClick = {
+                        menuOpen = false
+                        MobileActions.tableSelectCircle(circle.id)
+                    },
+                )
+            }
         }
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TableCardTile(
-    card: TableCardUi,
-    preview: Bitmap?,
-    selecting: Boolean,
-    selected: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    onPrimaryAction: () -> Unit,
-) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = UnbezelColors.cardSurface,
-        border = if (selected) BorderStroke(2.dp, UnbezelColors.cobalt) else BorderStroke(1.dp, UnbezelColors.border.copy(alpha = 0.7f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-    ) {
-        Column(modifier = Modifier.padding(10.dp)) {
-            Box(
+private fun MembersCapsule(table: CoffeeTableUiSnapshot, onOpen: () -> Unit, onInvite: () -> Unit) {
+    val shown = table.members.take(3)
+    PaperCapsule {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(90.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(UnbezelColors.cobaltSoft),
-                contentAlignment = Alignment.Center,
+                    .clickable(onClickLabel = "查看茶几成员", onClick = onOpen)
+                    .heightIn(min = 48.dp)
+                    .padding(start = 11.dp, end = if (table.manages) 2.dp else 11.dp)
+                    .clearAndSetSemantics { contentDescription = "${table.members.size} 位成员" },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy((-8).dp),
             ) {
-                val bmp = remember(preview) { preview?.asImageBitmap() }
-                when {
-                    bmp != null -> {
-                        Image(
-                            bitmap = bmp,
-                            contentDescription = card.name,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                    card.text.isNotEmpty() -> {
-                        Text(
-                            text = card.text,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = UnbezelColors.ink,
-                            maxLines = 4,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(8.dp),
-                        )
-                    }
-                    else -> {
-                        Icon(
-                            imageVector = if (card.count > 1) Icons.Rounded.Folder else Icons.Rounded.Description,
-                            contentDescription = null,
-                            tint = UnbezelColors.cobalt,
-                            modifier = Modifier.size(34.dp),
-                        )
-                    }
+                shown.forEach { member ->
+                    Avatar(
+                        text = if (member.mine) "我" else initialOf(member.label),
+                        color = if (member.mine) UnbezelColors.cobalt
+                        else AvatarColors[member.id.hashCode().mod(AvatarColors.size)],
+                    )
+                }
+                if (table.members.size > shown.size) {
+                    Avatar("+${table.members.size - shown.size}", TablePaper.muted)
                 }
             }
+            if (table.manages) {
+                IconButton(onClick = onInvite, modifier = Modifier.size(width = 40.dp, height = 48.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "邀请附近的人",
+                        tint = TablePaper.ink,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+    }
+}
 
-            Spacer(modifier = Modifier.height(8.dp))
+private fun initialOf(name: String): String {
+    val trimmed = name.trim()
+    return if (trimmed.isEmpty()) "?" else String(Character.toChars(trimmed.codePointAt(0)))
+}
+
+@Composable
+private fun Avatar(text: String, color: Color) {
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clip(CircleShape)
+            .background(TablePaper.floating)
+            .padding(2.dp)
+            .clip(CircleShape)
+            .background(color),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = Color.White,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun AudienceHint(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = TablePaper.muted,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun DockButton(
+    label: String,
+    icon: ImageVector,
+    modifier: Modifier = Modifier,
+    primary: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val color = (if (primary) Color.White else TablePaper.ink).copy(alpha = if (enabled) 1f else 0.5f)
+    val fill = when {
+        !primary -> Color.Transparent
+        enabled -> UnbezelColors.cobalt
+        else -> UnbezelColors.cobalt.copy(alpha = 0.5f)
+    }
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(24.dp))
+            .background(fill)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+    ) {
+        Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(18.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            color = color,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun EmptyTable(table: CoffeeTableUiSnapshot, onCreate: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Coffee,
+            contentDescription = null,
+            tint = UnbezelColors.cobalt,
+            modifier = Modifier.size(44.dp),
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = table.emptyTitle,
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = TablePaper.ink,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = table.emptySubtitle,
+            style = MaterialTheme.typography.bodyMedium,
+            color = TablePaper.muted,
+            textAlign = TextAlign.Center,
+        )
+        if (table.ready) {
+            Spacer(modifier = Modifier.height(16.dp))
+            AudienceHint(table.footerHint)
+        } else {
+            Spacer(modifier = Modifier.height(16.dp))
+            Button(onClick = onCreate) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("新建茶几")
+            }
+        }
+    }
+}
+
+/** Closing the sheet keeps the draft. It is dropped only after posting or switching tables. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NoteSheet(
+    title: String,
+    draft: String,
+    onDraftChange: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onPost: () -> Unit,
+) {
+    val context = LocalContext.current
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = UnbezelColors.cardSurface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(start = 20.dp, end = 20.dp, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Text(
-                text = card.name,
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                text = "写便签到「$title」",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = UnbezelColors.ink,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = card.metaText,
-                style = MaterialTheme.typography.labelSmall,
-                color = UnbezelColors.muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            OutlinedTextField(
+                value = draft,
+                onValueChange = onDraftChange,
+                placeholder = { Text("输入或粘贴文字、链接") },
+                minLines = 4,
+                maxLines = 10,
+                modifier = Modifier.fillMaxWidth(),
             )
-
-            Spacer(modifier = Modifier.height(6.dp))
-            if (!selecting && card.fraction != null) {
-                LinearProgressIndicator(
-                    progress = { card.fraction.toFloat().coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = card.progressText.orEmpty(),
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = UnbezelColors.muted,
-                    maxLines = 1,
-                )
-            } else if (selecting) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (card.text.isNotEmpty()) {
-                        Text("便签", style = MaterialTheme.typography.labelMedium, color = UnbezelColors.muted)
-                    } else {
-                        Icon(
-                            imageVector = if (selected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                            contentDescription = null,
-                            tint = if (selected) UnbezelColors.cobalt else UnbezelColors.muted,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = if (selected) "已选择" else "选择",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (selected) UnbezelColors.cobalt else UnbezelColors.muted,
-                        )
-                    }
-                }
-            } else {
-                Text(
-                    text = card.statusLabel,
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (card.offline) UnbezelColors.muted else UnbezelColors.cobalt,
-                    maxLines = 1,
-                    modifier = Modifier.clickable(enabled = !card.offline, onClick = onPrimaryAction),
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                        onDraftChange(draft + text)
+                    },
+                ) { Text("粘贴") }
+                Spacer(modifier = Modifier.weight(1f))
+                Button(onClick = onPost, enabled = draft.isNotBlank()) { Text("放到茶几") }
             }
         }
     }
@@ -1016,31 +900,4 @@ private fun OptionListDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
-}
-
-private fun savePhotoToGallery(context: Context, file: File) = thread {
-    val ok = runCatching {
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase(Locale.US))
-        require(mime != null && mime.startsWith("image/"))
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
-            put(MediaStore.Images.Media.MIME_TYPE, mime)
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Unbezel")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-        val dest = requireNotNull(
-            context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values),
-        )
-        try {
-            requireNotNull(context.contentResolver.openOutputStream(dest)).use { out ->
-                file.inputStream().use { it.copyTo(out) }
-            }
-            val ready = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-            require(context.contentResolver.update(dest, ready, null, null) > 0)
-        } catch (e: Exception) {
-            context.contentResolver.delete(dest, null, null)
-            throw e
-        }
-    }.isSuccess
-    UnbezelState.emitNotice(if (ok) "ok" else "error", if (ok) "已保存到相册" else "保存失败，请尝试另存到本机")
 }

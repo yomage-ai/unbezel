@@ -501,6 +501,30 @@ async fn table_rejects_a_declined_invite_and_does_not_replay_offline_content_aft
 }
 
 #[tokio::test]
+async fn staged_files_become_one_card_and_every_copy_is_released() {
+    let mut a = Phone::new("picker", Platform::Android);
+    let circle = a.create("photos").await;
+    let paths: Vec<_> = ["one.jpg", "two.jpg"].map(|n| a.dir.path().join(n)).into();
+    for path in &paths {
+        std::fs::write(path, b"photo").unwrap();
+    }
+    a.table(&json!({"action":"post","circle":circle,"staged":paths,"request_id":"batch"}));
+    let board = a
+        .tea("catalog", |p| !p["cards"].as_array().unwrap().is_empty())
+        .await;
+    assert_eq!(board["cards"][0]["count"], 2);
+    for path in &paths {
+        a.tea("staged", |p| p["path"] == json!(path)).await;
+    }
+    let done = a.tea("posted", |p| p["request_id"] == "batch").await;
+    assert_eq!(done["ok"], true);
+    a.table(&json!({"action":"post","circle":"missing","staged":paths,"request_id":"lost"}));
+    a.tea("staged", |_| true).await;
+    let failed = a.tea("posted", |p| p["request_id"] == "lost").await;
+    assert_eq!(failed["ok"], false);
+}
+
+#[tokio::test]
 async fn table_original_is_verified_and_retries_do_not_overwrite_existing_files() {
     let mut a = Phone::new("source", Platform::Android);
     let mut b = Phone::new("guest", Platform::Ios);
