@@ -695,7 +695,7 @@ async fn accept_bulk_stream_handle_runs_concurrent_readers_and_classifies_errors
 }
 
 #[tokio::test]
-async fn concurrent_shelf_files_same_relative_path_do_not_clobber_temp_files() {
+async fn concurrent_shelf_files_with_the_same_name_are_both_kept() {
     let dir = unique_test_dir("same-name-bulk");
     let inbox = dir.join("inbox");
     tokio::fs::create_dir_all(&inbox).await.unwrap();
@@ -757,38 +757,34 @@ async fn concurrent_shelf_files_same_relative_path_do_not_clobber_temp_files() {
         .expect("both concurrent same-name transfers finish")
         .unwrap();
 
-    let mut received_hashes = Vec::new();
+    let mut landed = Vec::new();
     for res in [r1, r2] {
         match res.expect("same-name shelf stream must not fail due to .part collision") {
-            ReceivedBulkPayload::ShelfFile { blake3_hex, .. } => received_hashes.push(blake3_hex),
+            ReceivedBulkPayload::ShelfFile {
+                saved_path,
+                blake3_hex,
+                ..
+            } => {
+                let on_disk = tokio::fs::read(&saved_path).await.unwrap();
+                assert_eq!(blake3::hash(&on_disk).to_hex().to_string(), blake3_hex);
+                landed.push(blake3_hex);
+            }
             other => panic!("unexpected payload: {other:?}"),
         }
     }
-    received_hashes.sort();
-    let mut expected_hashes = vec![hash_a.clone(), hash_b.clone()];
-    expected_hashes.sort();
-    assert_eq!(received_hashes, expected_hashes);
+    landed.sort();
+    let mut expected = vec![hash_a, hash_b];
+    expected.sort();
+    assert_eq!(landed, expected);
 
-    // Final landed file on disk must be an intact copy of either A or B, with no lingering .part files.
-    let landed_bytes = tokio::fs::read(inbox.join("shared/report.bin"))
-        .await
-        .unwrap();
-    let landed_hash = blake3::hash(&landed_bytes).to_hex().to_string();
-    assert!(
-        landed_hash == hash_a || landed_hash == hash_b,
-        "landed file must match either complete payload, got {landed_hash}"
-    );
+    // Nothing else may remain, such as a `.part` file.
+    let mut names = Vec::new();
     let mut entries = tokio::fs::read_dir(inbox.join("shared")).await.unwrap();
     while let Some(entry) = entries.next_entry().await.unwrap() {
-        let path = entry.path();
-        assert!(
-            !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("part")),
-            "no leftover .part staging file expected, found {}",
-            path.display()
-        );
+        names.push(entry.file_name().into_string().unwrap());
     }
+    names.sort();
+    assert_eq!(names, ["report (2).bin", "report.bin"]);
 
     win_node.close("done");
     mac_node.close("done");

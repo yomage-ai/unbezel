@@ -18,7 +18,7 @@ use unbezel_proto::{
     DeviceCapabilityReport, DeviceInfo, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
     OverwritePolicy, PermissionPolicy, Platform, RemoteCommandRequest, RemoteCommandResult,
 };
-use unbezel_transport::{PeerSession, storage::rename_async};
+use unbezel_transport::{PeerSession, storage::move_file_async};
 
 /// Maximum bytes retained per stream (`stdout` / `stderr`) in a single command result.
 const MAX_CAPTURE_BYTES: usize = 512 * 1024;
@@ -314,18 +314,6 @@ pub async fn commit_staged_file(
     dest_path: &Path,
     overwrite: OverwritePolicy,
 ) -> Result<(), (DenialReason, String)> {
-    let exists = tokio::fs::try_exists(dest_path).await.unwrap_or(false);
-    if exists && overwrite == OverwritePolicy::FailIfExists {
-        let _ = tokio::fs::remove_file(staged_path).await;
-        return Err((
-            DenialReason::UserDenied,
-            format!(
-                "destination `{}` already exists (overwrite policy is fail_if_exists)",
-                dest_path.display()
-            ),
-        ));
-    }
-
     if let Some(parent) = dest_path.parent()
         && let Err(e) = tokio::fs::create_dir_all(parent).await
     {
@@ -336,64 +324,24 @@ pub async fn commit_staged_file(
         ));
     }
 
-    // Try fast atomic rename first (works when staging and dest share a filesystem).
-    if exists && overwrite == OverwritePolicy::Overwrite {
-        // Stage a sibling first so the final swap stays on one filesystem.
-        let sibling_tmp = dest_path.with_file_name(format!(
-            ".{}.unbezel.tmp",
-            dest_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file")
-        ));
-        if rename_async(staged_path, &sibling_tmp).await.is_err() {
-            if let Err(e) = tokio::fs::copy(staged_path, &sibling_tmp).await {
-                let _ = tokio::fs::remove_file(staged_path).await;
-                let _ = tokio::fs::remove_file(&sibling_tmp).await;
-                return Err((
-                    DenialReason::PathOutOfBounds,
-                    format!("copy staged file failed: {e}"),
-                ));
+    let replace = overwrite == OverwritePolicy::Overwrite;
+    move_file_async(staged_path, dest_path, replace)
+        .await
+        .map_err(|e| {
+            if !replace && e.kind() == std::io::ErrorKind::AlreadyExists {
+                return (
+                    DenialReason::UserDenied,
+                    format!(
+                        "destination `{}` already exists (overwrite policy is fail_if_exists)",
+                        dest_path.display()
+                    ),
+                );
             }
-            let _ = tokio::fs::remove_file(staged_path).await;
-        }
-        if let Err(e) = rename_async(&sibling_tmp, dest_path).await {
-            let _ = tokio::fs::remove_file(&sibling_tmp).await;
-            return Err((
+            (
                 DenialReason::PathOutOfBounds,
                 format!("commit destination file failed: {e}"),
-            ));
-        }
-        return Ok(());
-    }
-
-    if rename_async(staged_path, dest_path).await.is_err() {
-        let sibling_tmp = dest_path.with_file_name(format!(
-            ".{}.unbezel.tmp",
-            dest_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file")
-        ));
-        if let Err(e) = tokio::fs::copy(staged_path, &sibling_tmp).await {
-            let _ = tokio::fs::remove_file(staged_path).await;
-            let _ = tokio::fs::remove_file(&sibling_tmp).await;
-            return Err((
-                DenialReason::PathOutOfBounds,
-                format!("copy staged file across filesystems failed: {e}"),
-            ));
-        }
-        let _ = tokio::fs::remove_file(staged_path).await;
-        if let Err(e) = rename_async(&sibling_tmp, dest_path).await {
-            let _ = tokio::fs::remove_file(&sibling_tmp).await;
-            return Err((
-                DenialReason::PathOutOfBounds,
-                format!("rename into destination failed: {e}"),
-            ));
-        }
-    }
-
-    Ok(())
+            )
+        })
 }
 
 /// Executes a single command locally with separate `stdout`/`stderr`, timeout, and cancellation.
@@ -919,6 +867,32 @@ pub fn spawn_commit_incoming_file_push(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn committing_a_file_follows_the_overwrite_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let dest = dir.path().join("new-folder").join("report");
+
+        std::fs::write(&staged, "first").unwrap();
+        commit_staged_file(&staged, &dest, OverwritePolicy::FailIfExists)
+            .await
+            .unwrap();
+
+        std::fs::write(&staged, "second").unwrap();
+        let (reason, _) = commit_staged_file(&staged, &dest, OverwritePolicy::FailIfExists)
+            .await
+            .unwrap_err();
+        assert_eq!(reason, DenialReason::UserDenied);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "first");
+        assert!(!staged.exists());
+
+        std::fs::write(&staged, "third").unwrap();
+        commit_staged_file(&staged, &dest, OverwritePolicy::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "third");
+    }
 
     #[tokio::test]
     async fn local_command_separates_stdout_stderr_and_exit_code() {

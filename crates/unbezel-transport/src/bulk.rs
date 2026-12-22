@@ -286,7 +286,9 @@ pub enum ReceivedBulkPayload {
     },
     ShelfFile {
         payload_id: PayloadId,
+        /// The name the sender announced.
         relative_path: String,
+        /// Where the file landed, numbered when that name was already taken.
         saved_path: PathBuf,
         bytes_transferred: u64,
         blake3_hex: String,
@@ -1141,11 +1143,11 @@ async fn read_typed_bulk_with_tag(
                     return Err(e);
                 }
             };
-            commit_shelf_temp_file(&tmp_path, &final_path).await?;
+            let saved_path = storage::move_to_free_name_async(&tmp_path, &final_path).await?;
             Ok(ReceivedBulkPayload::ShelfFile {
                 payload_id,
                 relative_path,
-                saved_path: final_path,
+                saved_path,
                 bytes_transferred: header.total_bytes,
                 blake3_hex: actual_hash.to_hex().to_string(),
                 elapsed: started.elapsed(),
@@ -1522,11 +1524,11 @@ async fn receive_striped_bulk(
             let final_path = final_shelf_path.ok_or_else(|| {
                 TransportError::Handshake("missing shelf destination path".to_owned())
             })?;
-            commit_shelf_temp_file(&tmp_path, &final_path).await?;
+            let saved_path = storage::move_to_free_name_async(&tmp_path, &final_path).await?;
             Ok(ReceivedBulkPayload::ShelfFile {
                 payload_id,
                 relative_path,
-                saved_path: final_path,
+                saved_path,
                 bytes_transferred: meta.total_bytes,
                 blake3_hex,
                 elapsed: started.elapsed(),
@@ -2372,14 +2374,6 @@ async fn prepare_shelf_paths(
     );
     let tmp_path = final_path.with_file_name(tmp_name);
     Ok((final_path, tmp_path))
-}
-
-async fn commit_shelf_temp_file(tmp_path: &Path, final_path: &Path) -> Result<(), TransportError> {
-    if let Err(e) = storage::rename_async(tmp_path, final_path).await {
-        let _ = tokio::fs::remove_file(tmp_path).await;
-        return Err(e.into());
-    }
-    Ok(())
 }
 
 async fn prepare_direct_staging_path(

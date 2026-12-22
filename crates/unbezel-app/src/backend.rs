@@ -3211,6 +3211,13 @@ fn send_files_to_pinned_peer(
 }
 
 // A drop or a picker result belongs to exactly the table the user saw.
+/// The announced path under the file name it was saved as, which is numbered if the name was taken.
+fn landed_name(announced: &str, saved: &Path) -> String {
+    let folder = announced.rfind(['/', '\\']).map_or("", |i| &announced[..=i]);
+    let name = saved.file_name().unwrap_or_default().to_string_lossy();
+    format!("{folder}{name}")
+}
+
 fn table_is_available(st: &mut BackendState, id: &str) -> bool {
     if tea::raw(id).is_some_and(|id| st.tea.engine.available(id)) {
         return true;
@@ -4417,9 +4424,10 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             } => {
                 let file_id = st.next_shelf_file_id;
                 st.next_shelf_file_id = st.next_shelf_file_id.saturating_add(1);
+                let landed_as = landed_name(&relative_path, &saved_path);
                 let dto = ShelfLandingDto {
                     id: file_id,
-                    relative_path: relative_path.clone(),
+                    relative_path: landed_as.clone(),
                     saved_path: saved_path.display().to_string(),
                     bytes: bytes_transferred,
                     elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
@@ -4450,14 +4458,14 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 st.push_log(
                     "ok",
                     &format!(
-                        "文件已接收：{relative_path}（{}，完整性校验通过）",
+                        "文件已接收：{landed_as}（{}，完整性校验通过）",
                         format_bytes(bytes_transferred)
                     ),
                 );
                 st.push_toast(
                     "ok",
                     "文件已保存到收件箱",
-                    &format!("{relative_path}（{}）", format_bytes(bytes_transferred)),
+                    &format!("{landed_as}（{}）", format_bytes(bytes_transferred)),
                     Some("share"),
                 );
                 st.shelf_files.insert(0, dto);
@@ -5184,6 +5192,13 @@ mod tests {
             rtt_ms: 1.5,
             connected: true,
         }
+    }
+
+    #[test]
+    fn received_files_are_listed_under_the_name_they_were_saved_as() {
+        let saved = Path::new("inbox").join("shared").join("photo (2).jpg");
+        assert_eq!(landed_name("shared/photo.jpg", &saved), "shared/photo (2).jpg");
+        assert_eq!(landed_name("photo.jpg", &saved), "photo (2).jpg");
     }
 
     #[test]
