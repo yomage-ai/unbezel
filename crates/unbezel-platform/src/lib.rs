@@ -154,6 +154,20 @@ pub fn os_drag_has_files() -> bool {
     }
 }
 
+/// Returns `true` while another app runs an OS drag-and-drop session that started at
+/// `origin_px`. Only Windows can tell; platforms with a drag pasteboard use that instead.
+pub fn os_external_drag_active(origin_px: (f32, f32)) -> bool {
+    #[cfg(windows)]
+    {
+        win::external_drag_active(origin_px)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = origin_px;
+        true
+    }
+}
+
 pub const SUPPORTS_FILE_DRAG: bool = cfg!(any(target_os = "macos", windows));
 
 /// Starts a native OS drag-and-drop session carrying local files/folders out of Unbezel's UI

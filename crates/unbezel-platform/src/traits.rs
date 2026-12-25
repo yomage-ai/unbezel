@@ -81,6 +81,12 @@ pub trait InputCapture: Send + Sync + std::fmt::Debug {
         crate::os_drag_has_files()
     }
 
+    /// Without a drag pasteboard, whether another app is running a system drag that
+    /// started at `origin_px`. Holding the button to select text is not one.
+    fn external_drag_active(&self, origin_px: (f32, f32)) -> bool {
+        crate::os_external_drag_active(origin_px)
+    }
+
     /// Returns detailed capture telemetry (backend, hook latency, tap timeouts, recenter warps).
     fn capture_diagnostics(&self) -> CaptureDiagnostics {
         CaptureDiagnostics {

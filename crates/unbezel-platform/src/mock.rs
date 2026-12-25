@@ -45,6 +45,8 @@ struct MockState {
     last_warp: Option<(f32, f32)>,
     drag_token: u64,
     drag_has_files: bool,
+    // Windows has no drag pasteboard, only "is a system drag running".
+    system_drag: Option<bool>,
     clipboard_seq: u64,
     clipboard_data: HashMap<String, Vec<u8>>,
     remote_lazy_offers: Vec<PayloadOffer>,
@@ -88,6 +90,11 @@ impl MockPlatform {
         let mut state = self.state.lock().expect("lock");
         state.drag_token += 1;
         state.drag_has_files = has_files;
+    }
+
+    /// Behave like Windows: no drag pasteboard, only whether a system drag is running.
+    pub fn set_system_drag(&self, active: bool) {
+        self.state.lock().expect("lock").system_drag = Some(active);
     }
 
     pub fn emit_event(&self, event: PlatformEvent) {
@@ -137,7 +144,12 @@ impl MockPlatform {
 
 impl InputCapture for MockPlatform {
     fn drag_pasteboard_token(&self) -> Option<u64> {
-        Some(self.state.lock().expect("lock").drag_token)
+        let state = self.state.lock().expect("lock");
+        state.system_drag.is_none().then_some(state.drag_token)
+    }
+
+    fn external_drag_active(&self, _: (f32, f32)) -> bool {
+        self.state.lock().expect("lock").system_drag == Some(true)
     }
 
     fn drag_has_files(&self) -> bool {

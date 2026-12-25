@@ -5744,8 +5744,8 @@ impl DeskHubRuntime {
                 if !near_target && placement.is_none() {
                     return;
                 }
-                #[cfg(windows)]
-                if !unbezel_platform::win::external_drag_candidate() {
+                // Selecting text also holds the button, so require a real system drag.
+                if !self.capture.external_drag_active((sx, sy)) {
                     return;
                 }
                 self.drag_confirmed_os_drag = true;
@@ -6684,6 +6684,59 @@ mod tests {
             assert!(hit(1919.0, 0.0).is_some());
             assert!(hit(1920.0, 0.0).is_none());
             assert!(hit(-1.0, 0.0).is_none());
+        }
+    }
+
+    // The same gestures with and without a system drag, on the path Windows takes.
+    #[tokio::test]
+    async fn only_a_system_drag_opens_the_table_never_text_selection() {
+        let device = make_device("win", Platform::Windows, 1920, 1080, 24.0);
+        let screen = unbezel_platform::DrawerScreen::query(device.display);
+        let center = screen.display.pixel_width as f32 / 2.0;
+        let (dx, dy) = screen.hook_origin;
+        let approach = vec![(center, 400.0), (center, 200.0), (center, 5.0)];
+        let shake = [500.0, 640.0, 360.0, 640.0, 360.0, 640.0].map(|x| (x, 600.0)).to_vec();
+        let select = vec![(500.0, 600.0), (560.0, 600.0), (620.0, 600.0)];
+        for (gesture, shift, path) in [
+            ("approach", false, approach),
+            ("shake", false, shake),
+            ("shift", true, select),
+        ] {
+            for system_drag in [false, true] {
+                let (input, bundle) = MockPlatform::create();
+                input.set_system_drag(system_drag);
+                let (services, rx) = split_platform_bundle(bundle).unwrap();
+                let mut config = HubConfig::new(Edge::Right, std::env::temp_dir());
+                config.table_drawer_edge = Some(Edge::Top);
+                let mut hub = DeskHubRuntime::spawn(device.clone(), services, rx, config).unwrap();
+                if shift {
+                    input.emit_event(PlatformEvent::Key {
+                        code: KeyCode::ShiftLeft,
+                        state: KeyState::Down,
+                        now_ms: 0,
+                    });
+                }
+                let button = |state| PlatformEvent::MouseButton { button: MouseButton::Left, state };
+                input.emit_event(button(ButtonState::Down));
+                for (step, (x, y)) in path.iter().enumerate() {
+                    input.emit_event(PlatformEvent::PointerMove {
+                        x_px: x + dx,
+                        y_px: y + dy,
+                        dx_px: 0.0,
+                        dy_px: 0.0,
+                        now_ms: step as u64 * 90,
+                    });
+                }
+                input.emit_event(button(ButtonState::Up));
+                let mut opened = false;
+                while let Ok(Some(note)) =
+                    tokio::time::timeout(Duration::from_millis(400), hub.notifications.recv()).await
+                {
+                    opened |= matches!(note, HubNotification::TableDrawerRequested { active: true, .. });
+                }
+                assert_eq!(opened, system_drag, "{gesture}");
+                hub.shutdown().await.unwrap();
+            }
         }
     }
 

@@ -383,23 +383,50 @@ pub fn pointer_on_monitor() -> Option<(usize, f32, f32)> {
     })
 }
 
-/// Windows exposes the data object only to the actual drop target. Exclude
-/// window moves, menus, and our own captured card/scroll gestures beforehand.
-pub fn external_drag_candidate() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GUI_INMENUMODE, GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
+/// Whether another app is running an OLE drag that started at `origin` (hook
+/// coordinates). Windows exposes the data object only to the actual drop target,
+/// so files and dragged text look alike here. Selecting text, scrolling, and moving
+/// windows never enter `DoDragDrop` and are not drags.
+pub fn external_drag_active(origin: (f32, f32)) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint};
+    // SAFETY: read-only queries, outside the hook. A stale window yields thread 0,
+    // which is the foreground thread and is checked anyway.
+    let source = unsafe {
+        let point = POINT {
+            x: origin.0 as i32 + GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y: origin.1 as i32 + GetSystemMetrics(SM_YVIRTUALSCREEN),
+        };
+        GetWindowThreadProcessId(WindowFromPoint(point), ptr::null_mut())
     };
-    // SAFETY: read-only queries on the foreground GUI thread, outside the hook.
+    // A file can be dragged out of a window without bringing it to the front.
+    [0, source]
+        .into_iter()
+        .any(|thread| ole_drag_process(thread).is_some_and(|pid| pid != std::process::id()))
+}
+
+/// The process running `DoDragDrop` on this thread's input queue (0 = foreground).
+/// OLE holds the mouse through its own window for the entire drag, while every
+/// other gesture is captured by a window of the app. The class name is undocumented,
+/// so a test in `drag` runs a real `DoDragDrop` against it.
+fn ole_drag_process(thread: u32) -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetClassNameW, GetGUIThreadInfo, GetWindowThreadProcessId,
+    };
+    // SAFETY: read-only queries into live, correctly sized locals.
     unsafe {
         let mut info: GUITHREADINFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-        if GetGUIThreadInfo(0, &raw mut info) == 0 || info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE) != 0 {
-            return false;
+        if GetGUIThreadInfo(thread, &raw mut info) == 0 || info.hwndCapture.is_null() {
+            return None;
+        }
+        let mut class = [0u16; 32];
+        let len = GetClassNameW(info.hwndCapture, class.as_mut_ptr(), class.len() as i32);
+        if String::from_utf16_lossy(&class[..len.max(0) as usize]) != "CLIPBRDWNDCLASS" {
+            return None;
         }
         let mut pid = 0;
-        let window = if info.hwndCapture.is_null() { info.hwndActive } else { info.hwndCapture };
-        GetWindowThreadProcessId(window, &raw mut pid);
-        pid != std::process::id()
+        GetWindowThreadProcessId(info.hwndCapture, &raw mut pid);
+        Some(pid)
     }
 }
 
