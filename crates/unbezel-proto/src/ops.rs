@@ -29,6 +29,9 @@ pub enum DenialReason {
     PathOutOfBounds,
     TargetAmbiguous,
     IdentityChanged,
+    /// The user has to confirm in the desktop app first. Only used on this device: peers running
+    /// an older version cannot decode it.
+    ApprovalRequired,
 }
 
 impl DenialReason {
@@ -42,6 +45,7 @@ impl DenialReason {
             Self::PathOutOfBounds => "path_out_of_bounds",
             Self::TargetAmbiguous => "target_ambiguous",
             Self::IdentityChanged => "identity_changed",
+            Self::ApprovalRequired => "approval_required",
         }
     }
 }
@@ -112,6 +116,29 @@ impl PermissionPolicy {
             CapabilityKind::CommandExec => self.command_exec,
         }
     }
+
+    /// Whether this policy opens anything that `current` keeps closed.
+    pub fn grants_beyond(&self, current: &Self) -> bool {
+        let opens = [
+            CapabilityKind::Screenshot,
+            CapabilityKind::Input,
+            CapabilityKind::Clipboard,
+            CapabilityKind::FileRead,
+            CapabilityKind::FileWrite,
+            CapabilityKind::CommandExec,
+        ]
+        .into_iter()
+        .any(|kind| self.allows(kind) && !current.allows(kind));
+        // An empty list stands for the default folder, so it is a grant of its own.
+        let widens_roots = if self.allowed_file_roots.is_empty() {
+            !current.allowed_file_roots.is_empty()
+        } else {
+            self.allowed_file_roots
+                .iter()
+                .any(|root| !current.allowed_file_roots.contains(root))
+        };
+        opens || widens_roots
+    }
 }
 
 /// Runtime capability & trust inspection report for a local or remote device.
@@ -163,6 +190,9 @@ pub struct ActivityRecord {
     pub timestamp_ms: u64,
     pub caller_id: String,
     pub caller_kind: CallerKind,
+    /// The device the request came from. `None` when it was made on this device.
+    #[serde(default)]
+    pub source_device: Option<String>,
     pub target_device: String,
     pub operation: String,
     pub execution_account: Option<String>,
@@ -170,6 +200,13 @@ pub struct ActivityRecord {
     pub ok: bool,
     pub denial_reason: Option<DenialReason>,
     pub summary: String,
+    /// How many times in a row this happened, for steps that repeat quickly such as screenshots.
+    #[serde(default = "one")]
+    pub count: u32,
+}
+
+const fn one() -> u32 {
+    1
 }
 
 /// Request to execute a single command on a remote peer (native QUIC shell or SSH).
@@ -247,4 +284,30 @@ pub struct FileOpResponse {
     pub blake3_hex: Option<String>,
     pub denial_reason: Option<DenialReason>,
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_policy_that_opens_something_counts_as_a_grant() {
+        let none = PermissionPolicy::default();
+        let shell = PermissionPolicy { command_exec: true, ..none.clone() };
+        assert!(shell.grants_beyond(&none));
+        assert!(!none.grants_beyond(&shell));
+        assert!(!shell.grants_beyond(&shell));
+        // Closing one thing does not excuse opening another.
+        let swap = PermissionPolicy { input: true, ..none.clone() };
+        assert!(swap.grants_beyond(&shell));
+
+        let roots = |list: &[&str]| PermissionPolicy {
+            allowed_file_roots: list.iter().map(ToString::to_string).collect(),
+            ..none.clone()
+        };
+        assert!(roots(&["/a", "/b"]).grants_beyond(&roots(&["/a"])));
+        assert!(!roots(&["/a"]).grants_beyond(&roots(&["/a", "/b"])));
+        assert!(roots(&[]).grants_beyond(&roots(&["/a"])));
+        assert!(roots(&["/a"]).grants_beyond(&roots(&[])));
+    }
 }

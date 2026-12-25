@@ -33,6 +33,8 @@ pub(crate) struct AppConfig {
     pub(crate) peer_side: String,
     pub(crate) allow_agent: bool,
     pub(crate) permission_policy: PermissionPolicy,
+    /// Whether CLI and MCP callers may reach other hosts through this user's SSH setup.
+    pub(crate) allow_ssh: bool,
     pub(crate) edge_dwell_ms: u64,
     pub(crate) auto_listen: bool,
     pub(crate) minimize_to_tray: bool,
@@ -50,6 +52,8 @@ pub(crate) struct AppConfig {
     /// Keep the last dock position even when automatic display is disabled.
     pub(crate) table_drawer_edge: String,
     pub(crate) table_drawer_mode: DrawerMode,
+    /// CLI / MCP callers the user has allowed to act.
+    pub(crate) approved_callers: Vec<String>,
     /// Revoked CLI / MCP caller IDs blocked by the local IPC server.
     pub(crate) revoked_callers: Vec<String>,
     /// Check for updates after startup and periodically while the app is running.
@@ -79,6 +83,7 @@ impl Default for AppConfig {
             // Privacy-first default: require explicit opt-in before exposing remote AI control.
             allow_agent: false,
             permission_policy: PermissionPolicy::default(),
+            allow_ssh: false,
             edge_dwell_ms: 0,
             // Discoverable & ready to accept pairings on LAN out of the box (no manual "Start Listen" hurdle).
             auto_listen: true,
@@ -90,6 +95,7 @@ impl Default for AppConfig {
             require_trusted_pairing: false,
             table_drawer_edge: "top".to_owned(),
             table_drawer_mode: DrawerMode::default(),
+            approved_callers: Vec::new(),
             revoked_callers: Vec::new(),
             auto_check_updates: true,
             allow_remote_update: true,
@@ -195,6 +201,7 @@ impl AppConfig {
         if !allow {
             self.permission_policy.file_write = false;
             self.permission_policy.command_exec = false;
+            self.allow_ssh = false;
         }
         self.sync_allow_agent_from_policy();
     }
@@ -316,6 +323,8 @@ mod tests {
         assert!(cfg.permission_policy.screenshot);
         assert!(cfg.permission_policy.input);
         assert!(cfg.permission_policy.file_read);
+        assert!(!cfg.allow_ssh);
+        cfg.allow_ssh = true;
 
         // Turning off the master toggle MUST immediately clear allow_agent & all granular flags
         // and MUST NOT trigger legacy migration.
@@ -326,6 +335,7 @@ mod tests {
         assert!(!cfg.permission_policy.file_read);
         assert!(!cfg.permission_policy.file_write);
         assert!(!cfg.permission_policy.command_exec);
+        assert!(!cfg.allow_ssh);
 
         // Simulate restart roundtrip via serde JSON.
         let serialized = serde_json::to_string(&cfg).expect("serialize");
@@ -372,6 +382,7 @@ mod tests {
             assert_eq!(cfg.device_id, "my-mac");
             assert!(cfg.personal_space_migrated);
             assert_eq!(cfg.revoked_callers, ["blocked"]);
+            assert!(cfg.approved_callers.is_empty() && !cfg.allow_ssh);
             assert!(!cfg.allow_agent);
             assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),

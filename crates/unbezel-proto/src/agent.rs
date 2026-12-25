@@ -4,6 +4,7 @@ use crate::{
     device::DeviceInfo,
     focus::FocusState,
     input::{KeyCode, MouseButton},
+    ops::CapabilityKind,
     payload::PayloadOffer,
 };
 
@@ -102,6 +103,26 @@ pub enum AgentAction {
         mime_type: String,
         bytes: Vec<u8>,
     },
+}
+
+impl AgentAction {
+    /// Name used in the activity log.
+    pub const fn operation(&self) -> &'static str {
+        match self {
+            Self::Pointer(_) => "pointer",
+            Self::Keyboard(_) => "keyboard",
+            Self::ClipboardRead { .. } => "clipboard_read",
+            Self::ClipboardWrite { .. } => "clipboard_write",
+        }
+    }
+
+    /// The permission it takes to run this.
+    pub const fn capability(&self) -> CapabilityKind {
+        match self {
+            Self::Pointer(_) | Self::Keyboard(_) => CapabilityKind::Input,
+            Self::ClipboardRead { .. } | Self::ClipboardWrite { .. } => CapabilityKind::Clipboard,
+        }
+    }
 }
 
 /// Completion result for an [`AgentAction`] request.

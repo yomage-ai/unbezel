@@ -726,9 +726,16 @@ fn permission_changes_are_explicit_and_secondary_pages_have_a_way_back() {
     desk.click(desk.center("查看画面与截屏"));
     assert!(desk.commands.try_recv().is_err());
     desk.click(desk.center("保存授权"));
-    assert!(
-        matches!(desk.commands.try_recv(),Ok(UiCommand::SetPermissionPolicy{policy}) if policy.screenshot)
-    );
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::SetPermissionPolicy { policy, allow_ssh: false }) if policy.screenshot
+    ));
+    desk.click(desk.center("通过 SSH 操作其他主机"));
+    desk.click(desk.center("保存授权"));
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::SetPermissionPolicy { allow_ssh: true, .. })
+    ));
     desk.click(desk.center("终端与 SSH 主机"));
     desk.render();
     assert_eq!(desk.app.active_tab, NavTab::Terminal);
@@ -736,6 +743,38 @@ fn permission_changes_are_explicit_and_secondary_pages_have_a_way_back() {
     assert_eq!(desk.app.active_tab, NavTab::Desk);
     desk.click(desk.center("传输记录"));
     assert_eq!(desk.app.active_tab, NavTab::Share);
+}
+
+#[test]
+fn a_new_caller_is_allowed_or_turned_away_from_any_page() {
+    for (button, allowed) in [("允许", true), ("拒绝", false)] {
+        let mut desk = Desk::new();
+        let caller = |id: &str, awaiting_approval| unbezel_runtime::CallerRecord {
+            caller_id: id.into(),
+            kind: unbezel_proto::CallerKind::McpClient,
+            label: None,
+            approved: false,
+            awaiting_approval,
+            revoked: false,
+            first_seen_ms: 0,
+            last_seen_ms: 0,
+            request_count: 1,
+        };
+        // One that only looked around does not interrupt the user.
+        desk.app.snap.callers = vec![caller("mcp:reader", false)];
+        desk.render();
+        assert!(desk.commands.try_recv().is_err());
+        desk.app.snap.callers.push(caller("mcp:codex", true));
+        desk.render();
+        desk.center("「mcp:codex」想通过 Unbezel 操作设备");
+        desk.click(desk.center(button));
+        let command = desk.commands.try_recv();
+        assert!(match command {
+            Ok(UiCommand::ApproveCaller { caller_id }) => allowed && caller_id == "mcp:codex",
+            Ok(UiCommand::RevokeCaller { caller_id }) => !allowed && caller_id == "mcp:codex",
+            _ => false,
+        });
+    }
 }
 
 #[test]

@@ -42,10 +42,10 @@ use unbezel_proto::{
     ScreenCaptureRequest, UpdateStage, UpdateTriggerRequest,
 };
 use unbezel_runtime::{
-    AppIpcRequest, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState, DeskHubClient,
+    AppIpcRequest, AuditAndCallerState, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState, DeskHubClient,
     DeskHubRuntime, DiagnosticsSnapshot,
     HubCommand, HubConfig, HubNotification, HubPeerSnapshot, IpcCommand, IpcServerGuard,
-    UnbezelLogStore, default_alignment_for_edge, default_control_path, default_log_file_path,
+    UnbezelLogStore, default_activity_path, default_alignment_for_edge, default_control_path, default_log_file_path,
     execute_agent_action, list_ssh_hosts, run_ssh_command, split_platform_bundle, start_ipc_server,
     strip_ssh_prefix,
 };
@@ -367,11 +367,13 @@ pub(crate) enum UiCommand {
     },
     SetPermissionPolicy {
         policy: PermissionPolicy,
+        allow_ssh: bool,
     },
     RevokeCaller {
         caller_id: String,
     },
-    RestoreCaller {
+    /// Allows a new caller, or one that was revoked.
+    ApproveCaller {
         caller_id: String,
     },
     ExecRemoteCommand {
@@ -774,11 +776,9 @@ async fn run_backend(
     tokio::task::spawn_blocking(init_local_tz_offset);
 
     let log_store = Arc::new(UnbezelLogStore::with_file(default_log_file_path()));
-    let daemon_state = Arc::new(DaemonControlState::new(
-        local_device.clone(),
-        config.allow_agent,
-        None,
-    ));
+    let mut daemon_state = DaemonControlState::new(local_device.clone(), config.allow_agent, None);
+    daemon_state.audit = Arc::new(AuditAndCallerState::with_file(default_activity_path()));
+    let daemon_state = Arc::new(daemon_state);
     *daemon_state.log_store.write().await = Arc::clone(&log_store);
     *daemon_state.local_fingerprint.write().await = fingerprint.clone();
     // Keep remote agent file-access fallback pinned to the dedicated Unbezel default folder,
@@ -787,8 +787,11 @@ async fn run_backend(
     // Only the explicit local permission policy enables remote automation.
     *daemon_state.permission_policy.write().await = config.permission_policy.clone();
     daemon_state
+        .allow_ssh
+        .store(config.allow_ssh, Ordering::Relaxed);
+    daemon_state
         .audit
-        .load_revoked_callers(config.revoked_callers.iter().cloned());
+        .load_callers(&config.approved_callers, &config.revoked_callers);
 
     let (app_ipc_tx, mut app_ipc_rx) = mpsc::unbounded_channel::<AppIpcRequest>();
     *daemon_state.personal.write().await = Some(personal.clone());
@@ -922,11 +925,16 @@ async fn run_backend(
     );
 
     let mut reports = st.personal.report_revision();
+    let audit = Arc::clone(&st.daemon_state.audit);
     let mut expiry = time::interval(Duration::from_secs(30));
     expiry.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = expiry.tick() => st.push_state(),
+            () = audit.approval_requested() => {
+                st.push_log("warn", "有新的调用端想操作设备，请在「设置 → 远程访问」确认");
+                st.push_state();
+            }
             Some(cmd) = ui_rx.recv() => {
                 handle_ui_command(&mut st, cmd).await;
             }
@@ -1010,6 +1018,7 @@ impl BackendState {
                     cfg.table_drawer_edge = self.tea.drawer_edge(&self.config);
                     cfg.engine_config.resistance.dwell_ms = self.edge_dwell_ms;
                     cfg.log_store = Some(Arc::clone(&self.log_store));
+                    cfg.audit = Arc::clone(&self.daemon_state.audit);
                     match DeskHubRuntime::spawn(self.local_device.clone(), services, rx, cfg) {
                         Ok(mut handle) => {
                             let client = handle.client();
@@ -1471,6 +1480,7 @@ impl BackendState {
             "require_trusted_pairing": self.config.require_trusted_pairing,
             "temp_pairing_remaining_secs": self.temp_pairing_remaining_secs(now_epoch_ms()),
             "permission_policy": self.config.permission_policy,
+            "allow_ssh": self.config.allow_ssh,
             "ssh_hosts": list_ssh_hosts(),
             "callers": self.daemon_state.audit.list_callers(),
             "activity_records": self.daemon_state.audit.recent_activity(40),
@@ -1510,6 +1520,12 @@ impl BackendState {
     fn push_state(&self) {
         self.push_event("state", &self.state_snapshot_json());
         self.push_tray_sync();
+    }
+
+    fn save_caller_decisions(&mut self) {
+        self.config.approved_callers = self.daemon_state.audit.approved_caller_ids();
+        self.config.revoked_callers = self.daemon_state.audit.revoked_caller_ids();
+        self.persist_config();
     }
 
     fn persist_config(&mut self) -> bool {
@@ -2059,6 +2075,9 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     .store(st.allow_agent, Ordering::Relaxed);
                 *st.daemon_state.permission_policy.write().await =
                     st.config.permission_policy.clone();
+                st.daemon_state
+                    .allow_ssh
+                    .store(st.config.allow_ssh, Ordering::Relaxed);
                 if let Some(ref hub) = st.hub_client {
                     let _ = hub.send(HubCommand::SetPermissionPolicy {
                         policy: st.config.permission_policy.clone(),
@@ -2598,8 +2617,10 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             st.version_mismatches.retain(|m| m.peer_id != peer_id);
             st.push_state();
         }
-        UiCommand::SetPermissionPolicy { policy } => {
+        UiCommand::SetPermissionPolicy { policy, allow_ssh } => {
             st.config.permission_policy = policy.clone();
+            st.config.allow_ssh = allow_ssh;
+            st.daemon_state.allow_ssh.store(allow_ssh, Ordering::Relaxed);
             st.config.sync_allow_agent_from_policy();
             st.allow_agent = st.config.allow_agent;
             st.daemon_state
@@ -2615,16 +2636,14 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         }
         UiCommand::RevokeCaller { caller_id } => {
             st.daemon_state.audit.revoke_caller(&caller_id);
-            st.config.revoked_callers = st.daemon_state.audit.revoked_caller_ids();
-            let _ = st.persist_config();
+            st.save_caller_decisions();
             st.push_log("warn", &format!("已撤销调用端 `{caller_id}` 的自动化授权"));
             st.push_state();
         }
-        UiCommand::RestoreCaller { caller_id } => {
-            st.daemon_state.audit.restore_caller(&caller_id);
-            st.config.revoked_callers = st.daemon_state.audit.revoked_caller_ids();
-            let _ = st.persist_config();
-            st.push_log("ok", &format!("已恢复调用端 `{caller_id}` 的自动化授权"));
+        UiCommand::ApproveCaller { caller_id } => {
+            st.daemon_state.audit.approve_caller(&caller_id);
+            st.save_caller_decisions();
+            st.push_log("ok", &format!("已允许调用端 `{caller_id}` 操作设备"));
             st.push_state();
         }
         UiCommand::ExecRemoteCommand {
@@ -2641,7 +2660,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             let daemon_state = Arc::clone(&st.daemon_state);
             let target_trimmed = target.trim().to_owned();
             let caller = CallerIdentity {
-                caller_id: "ui:desktop".to_owned(),
+                caller_id: "ui".to_owned(),
                 kind: CallerKind::HumanUi,
                 label: Some("Unbezel Desktop".to_owned()),
             };
@@ -3554,15 +3573,15 @@ async fn handle_app_ipc_request(st: &mut BackendState, req: AppIpcRequest) {
             }
         }
         IpcCommand::SetPolicy { policy } => {
-            handle_ui_command(st, UiCommand::SetPermissionPolicy { policy }).await;
+            // The user may have closed something since the request was checked.
+            if !policy.grants_beyond(&st.config.permission_policy) {
+                let allow_ssh = st.config.allow_ssh;
+                handle_ui_command(st, UiCommand::SetPermissionPolicy { policy, allow_ssh }).await;
+            }
             let _ = req.reply.send(Ok(json!({ "ok": true })));
         }
         IpcCommand::RevokeCaller { caller_id } => {
             handle_ui_command(st, UiCommand::RevokeCaller { caller_id }).await;
-            let _ = req.reply.send(Ok(json!({ "ok": true })));
-        }
-        IpcCommand::RestoreCaller { caller_id } => {
-            handle_ui_command(st, UiCommand::RestoreCaller { caller_id }).await;
             let _ = req.reply.send(Ok(json!({ "ok": true })));
         }
         IpcCommand::Diagnostics => {

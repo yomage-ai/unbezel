@@ -25,16 +25,17 @@ use tokio::{
     sync::{RwLock, mpsc, oneshot},
 };
 use unbezel_proto::{
-    AgentAction, AgentStateSnapshot, CallerIdentity, CapabilityKind, CapabilityStatus,
-    CommandOutcome, DenialReason, DeviceCapabilityReport, DeviceId, DeviceInfo, FocusState,
-    ImageFormat, OverwritePolicy, PermissionPolicy, Platform, RemoteCommandRequest,
-    ScreenCaptureRequest, ScreenRegion,
+    AgentAction, AgentActionResponse, AgentStateSnapshot, CallerIdentity, CallerKind,
+    CapabilityKind, CapabilityStatus, CommandOutcome, DenialReason, DeviceCapabilityReport,
+    DeviceId, DeviceInfo, FileOpResponse, FocusState, ImageFormat, OverwritePolicy,
+    PermissionPolicy, Platform, RemoteCommandRequest, RemoteCommandResult, ScreenCaptureRequest,
+    ScreenRegion,
 };
 use unbezel_transport::storage::{data_dir, write_atomic};
 
 use crate::{
     agent_exec::execute_agent_action,
-    audit::AuditAndCallerState,
+    audit::{AuditAndCallerState, clean_identity},
     hub::{DeskHubClient, HubCommand},
     log_store::UnbezelLogStore,
     session::{LiveControlClient, PlatformServices, RuntimeCommand},
@@ -69,9 +70,12 @@ pub struct DaemonControlState {
     pub local_device: RwLock<DeviceInfo>,
     pub allow_agent: AtomicBool,
     pub permission_policy: RwLock<PermissionPolicy>,
+    /// Whether callers may use this user's SSH setup to reach other hosts. Kept apart from
+    /// `permission_policy`, which also decides what other devices may do here.
+    pub allow_ssh: AtomicBool,
     pub local_fingerprint: RwLock<String>,
     pub inbox_dir: RwLock<PathBuf>,
-    pub audit: AuditAndCallerState,
+    pub audit: Arc<AuditAndCallerState>,
     pub log_store: RwLock<Arc<UnbezelLogStore>>,
     pub services: RwLock<Option<PlatformServices>>,
     pub active_peer: RwLock<Option<LiveControlClient>>,
@@ -90,9 +94,10 @@ impl DaemonControlState {
             local_device: RwLock::new(local_device),
             allow_agent: AtomicBool::new(allow_agent),
             permission_policy: RwLock::new(PermissionPolicy::from_allow_agent(allow_agent)),
+            allow_ssh: AtomicBool::new(false),
             local_fingerprint: RwLock::new(String::new()),
             inbox_dir: RwLock::new(std::env::temp_dir().join("unbezel-shelf-inbox")),
-            audit: AuditAndCallerState::new(),
+            audit: Arc::new(AuditAndCallerState::new()),
             log_store: RwLock::new(Arc::new(UnbezelLogStore::in_memory_only())),
             services: RwLock::new(services),
             active_peer: RwLock::new(None),
@@ -144,14 +149,12 @@ pub enum IpcCommand {
     Capabilities {
         target: String,
     },
+    /// Closes permissions. Opening one is up to the user in the desktop app.
     SetPolicy {
         policy: PermissionPolicy,
     },
     ListCallers,
     RevokeCaller {
-        caller_id: String,
-    },
-    RestoreCaller {
         caller_id: String,
     },
     ActivityLog {
@@ -364,16 +367,20 @@ async fn handle_ipc_connection(
 
     let response = match serde_json::from_str::<IpcRequest>(&line) {
         Ok(req) if req.token == expected_token => {
-            if let Err((reason, msg)) = state.audit.check_and_touch(&req.caller) {
+            let caller = caller_from_wire(&req.caller);
+            let checked = state
+                .audit
+                .check_and_touch(&caller, needs_approval(&req.command));
+            if let Err((reason, msg)) = checked {
                 state.audit.record_activity(
-                    &req.caller,
+                    &caller,
                     "local",
                     command_op_name(&req.command),
                     None,
                     "ipc",
                     false,
                     Some(reason),
-                    "caller revoked",
+                    reason.as_code(),
                 );
                 IpcResponse {
                     ok: false,
@@ -381,7 +388,7 @@ async fn handle_ipc_connection(
                     error: Some(format!("{}: {msg}", reason.as_code())),
                 }
             } else {
-                match dispatch_ipc(&state, &req.caller, req.command).await {
+                match dispatch_ipc(&state, &caller, req.command).await {
                     Ok(result) => IpcResponse {
                         ok: true,
                         result: Some(result),
@@ -414,6 +421,88 @@ async fn handle_ipc_connection(
     }
 }
 
+/// Only this app speaks for the user or for another device. Everyone here is a program.
+fn caller_from_wire(caller: &CallerIdentity) -> CallerIdentity {
+    let mut caller = clean_identity(caller);
+    if !matches!(caller.kind, CallerKind::Cli | CallerKind::McpClient) {
+        caller.kind = CallerKind::Cli;
+    }
+    caller
+}
+
+/// Whether a caller must be allowed by the user before it may do this. Looking up devices and
+/// Unbezel's own state is open, and so is everything that only takes access away.
+const fn needs_approval(cmd: &IpcCommand) -> bool {
+    match cmd {
+        IpcCommand::Screenshot { .. }
+        | IpcCommand::Action { .. }
+        | IpcCommand::Focus { .. }
+        | IpcCommand::PasteClipboard { .. }
+        | IpcCommand::StartListen { .. }
+        | IpcCommand::Disconnect { .. }
+        | IpcCommand::SetLayout { .. }
+        | IpcCommand::ExecCommand { .. }
+        | IpcCommand::FilePush { .. }
+        | IpcCommand::FilePull { .. } => true,
+        IpcCommand::Peers
+        | IpcCommand::State { .. }
+        | IpcCommand::Escape
+        | IpcCommand::Status
+        | IpcCommand::Discovered
+        | IpcCommand::Capabilities { .. }
+        | IpcCommand::SetPolicy { .. }
+        | IpcCommand::ListCallers
+        | IpcCommand::RevokeCaller { .. }
+        | IpcCommand::ActivityLog { .. }
+        | IpcCommand::SshHosts
+        | IpcCommand::Diagnostics
+        | IpcCommand::Logs { .. } => false,
+    }
+}
+
+const SSH_CLOSED: &str = "user_denied: using this device's SSH hosts is turned off \
+     (the user can allow it in the Unbezel desktop app, 设置 → 远程访问)";
+
+/// Checks what the user allows on this device itself. Remote devices check their own policy.
+async fn local_permission(state: &DaemonControlState, kind: CapabilityKind) -> Result<(), String> {
+    if state.permission_policy.read().await.allows(kind) {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: {kind:?} is turned off on this device (the user can allow it in the Unbezel desktop \
+         app, 设置 → 远程访问)",
+        DenialReason::UserDenied.as_code()
+    ))
+}
+
+fn denied_command(target_device: String, transport: &str, error: String) -> RemoteCommandResult {
+    RemoteCommandResult {
+        request_id: 0,
+        target_device,
+        transport: transport.to_owned(),
+        execution_account: current_execution_account(),
+        outcome: CommandOutcome::Denied,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        duration_ms: 0,
+        denial_reason: Some(DenialReason::UserDenied),
+        error: Some(error),
+    }
+}
+
+fn denied_ssh_file(path: &str) -> FileOpResponse {
+    FileOpResponse {
+        request_id: 0,
+        ok: false,
+        path: path.to_owned(),
+        bytes_len: 0,
+        blake3_hex: None,
+        denial_reason: Some(DenialReason::UserDenied),
+        error: Some(SSH_CLOSED.to_owned()),
+    }
+}
+
 fn command_op_name(cmd: &IpcCommand) -> &'static str {
     match cmd {
         IpcCommand::Peers => "peers",
@@ -432,7 +521,6 @@ fn command_op_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::SetPolicy { .. } => "set_policy",
         IpcCommand::ListCallers => "list_callers",
         IpcCommand::RevokeCaller { .. } => "revoke_caller",
-        IpcCommand::RestoreCaller { .. } => "restore_caller",
         IpcCommand::ActivityLog { .. } => "activity_log",
         IpcCommand::SshHosts => "ssh_hosts",
         IpcCommand::ExecCommand { .. } => "exec_command",
@@ -637,7 +725,11 @@ async fn dispatch_ipc(
             };
             let (transport, target_label, captured) = match which {
                 ResolvedTarget::Local => {
-                    let cap = if let Some(hub) = hub_opt {
+                    let cap = if let Err(e) =
+                        local_permission(state, CapabilityKind::Screenshot).await
+                    {
+                        Err(e)
+                    } else if let Some(hub) = hub_opt {
                         hub.capture_local_screen(req).await
                     } else if let Some(peer) = peer_opt {
                         peer.capture_local_screen(req).await
@@ -658,7 +750,7 @@ async fn dispatch_ipc(
                 }
                 ResolvedTarget::HubRemote(hub, id) => {
                     let lbl = id.to_string();
-                    ("quic", lbl, hub.capture_remote_screen(id, req).await)
+                    ("quic", lbl, hub.on_behalf_of(caller.clone()).capture_remote_screen(id, req).await)
                 }
                 ResolvedTarget::LegacyRemote(peer) => {
                     let lbl = peer.remote_device().id.to_string();
@@ -713,15 +805,17 @@ async fn dispatch_ipc(
         }
         IpcCommand::Action { target, action } => {
             let (which, hub_opt, peer_opt) = resolve_target(state, &target, false).await?;
-            let op_label = match &action {
-                AgentAction::Pointer(_) => "pointer",
-                AgentAction::Keyboard(_) => "keyboard",
-                AgentAction::ClipboardRead { .. } => "clipboard_read",
-                AgentAction::ClipboardWrite { .. } => "clipboard_write",
-            };
+            let op_label = action.operation();
             let (transport, target_label, resp) = match which {
                 ResolvedTarget::Local => {
-                    let r = if let Some(hub) = hub_opt {
+                    let r = if let Err(e) = local_permission(state, action.capability()).await {
+                        AgentActionResponse {
+                            request_id: 0,
+                            ok: false,
+                            error: Some(e),
+                            clipboard_bytes: None,
+                        }
+                    } else if let Some(hub) = hub_opt {
                         hub.exec_local_action(action).await?
                     } else if let Some(peer) = peer_opt {
                         peer.exec_local_action(action).await?
@@ -744,7 +838,7 @@ async fn dispatch_ipc(
                 }
                 ResolvedTarget::HubRemote(hub, id) => {
                     let lbl = id.to_string();
-                    ("quic", lbl, hub.exec_remote_action(id, action).await?)
+                    ("quic", lbl, hub.on_behalf_of(caller.clone()).exec_remote_action(id, action).await?)
                 }
                 ResolvedTarget::LegacyRemote(peer) => {
                     let lbl = peer.remote_device().id.to_string();
@@ -829,6 +923,18 @@ async fn dispatch_ipc(
             Ok(json!({ "ok": true }))
         }
         IpcCommand::PasteClipboard { mime_type } => {
+            let allowed = local_permission(state, CapabilityKind::Clipboard).await;
+            state.audit.record_activity(
+                caller,
+                "local",
+                "clipboard_paste",
+                Some(current_execution_account()),
+                "local",
+                allowed.is_ok(),
+                allowed.is_err().then_some(DenialReason::UserDenied),
+                if allowed.is_ok() { "requested" } else { "denied" },
+            );
+            allowed?;
             if let Some(hub) = state.active_hub.read().await.clone() {
                 hub.send(HubCommand::RequestRemoteClipboardPaste { mime_type })?;
                 return Ok(json!({ "ok": true }));
@@ -859,12 +965,34 @@ async fn dispatch_ipc(
                 }
                 ResolvedTarget::HubRemote(hub, id) => hub.remote_capabilities(id).await?,
                 ResolvedTarget::LegacyRemote(peer) => peer.remote_capabilities().await?,
-                ResolvedTarget::Ssh(host) => build_ssh_capability_report(&host),
+                ResolvedTarget::Ssh(host) => {
+                    build_ssh_capability_report(&host, state.allow_ssh.load(Ordering::Relaxed))
+                }
             };
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
         IpcCommand::SetPolicy { policy } => {
-            *state.permission_policy.write().await = policy.clone();
+            {
+                let mut current = state.permission_policy.write().await;
+                if policy.grants_beyond(&current) {
+                    state.audit.record_activity(
+                        caller,
+                        "local",
+                        "set_policy",
+                        None,
+                        "local",
+                        false,
+                        Some(DenialReason::ApprovalRequired),
+                        "only the user can open permissions",
+                    );
+                    return Err(format!(
+                        "{}: permissions can be closed from here but only opened by the user in \
+                         the Unbezel desktop app (设置 → 远程访问)",
+                        DenialReason::ApprovalRequired.as_code()
+                    ));
+                }
+                *current = policy.clone();
+            }
             let any_agent = policy.screenshot
                 || policy.input
                 || policy.file_read
@@ -937,30 +1065,6 @@ async fn dispatch_ipc(
             );
             Ok(json!({ "ok": true, "caller_id": caller_id, "revoked": true }))
         }
-        IpcCommand::RestoreCaller { caller_id } => {
-            state.audit.restore_caller(&caller_id);
-            if let Some(app_tx) = state.app_ipc.read().await.clone() {
-                let (tx, rx) = oneshot::channel();
-                let _ = app_tx.send(AppIpcRequest {
-                    command: IpcCommand::RestoreCaller {
-                        caller_id: caller_id.clone(),
-                    },
-                    reply: tx,
-                });
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
-            }
-            state.audit.record_activity(
-                caller,
-                "local",
-                "restore_caller",
-                None,
-                "local",
-                true,
-                None,
-                format!("restored caller `{caller_id}`"),
-            );
-            Ok(json!({ "ok": true, "caller_id": caller_id, "revoked": false }))
-        }
         IpcCommand::ActivityLog { limit } => Ok(json!({
             "records": state.audit.recent_activity(limit.unwrap_or(100)),
         })),
@@ -998,25 +1102,22 @@ async fn dispatch_ipc(
                         )
                         .await
                     } else {
-                        unbezel_proto::RemoteCommandResult {
-                            request_id: 0,
-                            target_device: state.local_device.read().await.id.to_string(),
-                            transport: "local".to_owned(),
-                            execution_account: current_execution_account(),
-                            outcome: CommandOutcome::Denied,
-                            exit_code: None,
-                            stdout: String::new(),
-                            stderr: String::new(),
-                            duration_ms: 0,
-                            denial_reason: Some(DenialReason::UserDenied),
-                            error: Some(
-                                "local command_exec is disabled in permission policy".to_owned(),
-                            ),
-                        }
+                        denied_command(
+                            state.local_device.read().await.id.to_string(),
+                            "local",
+                            "local command_exec is disabled in permission policy".to_owned(),
+                        )
                     }
                 }
-                ResolvedTarget::HubRemote(hub, id) => hub.exec_remote_command(id, req).await?,
+                ResolvedTarget::HubRemote(hub, id) => {
+                    hub.on_behalf_of(caller.clone())
+                        .exec_remote_command(id, req)
+                        .await?
+                }
                 ResolvedTarget::LegacyRemote(peer) => peer.exec_remote_command(req).await?,
+                ResolvedTarget::Ssh(host) if !state.allow_ssh.load(Ordering::Relaxed) => {
+                    denied_command(format!("ssh:{host}"), "ssh", SSH_CLOSED.to_owned())
+                }
                 ResolvedTarget::Ssh(host) => {
                     run_ssh_command(0, &host, &command, cwd.as_deref(), req.timeout_ms, None).await
                 }
@@ -1056,7 +1157,9 @@ async fn dispatch_ipc(
                     (
                         "quic",
                         lbl,
-                        hub.push_file(id, src, remote_path, overwrite).await?,
+                        hub.on_behalf_of(caller.clone())
+                            .push_file(id, src, remote_path, overwrite)
+                            .await?,
                     )
                 }
                 ResolvedTarget::LegacyRemote(peer) => {
@@ -1066,6 +1169,9 @@ async fn dispatch_ipc(
                         lbl,
                         peer.push_file(src, remote_path, overwrite).await?,
                     )
+                }
+                ResolvedTarget::Ssh(host) if !state.allow_ssh.load(Ordering::Relaxed) => {
+                    ("ssh", format!("ssh:{host}"), denied_ssh_file(&remote_path))
                 }
                 ResolvedTarget::Ssh(host) => (
                     "ssh",
@@ -1104,7 +1210,9 @@ async fn dispatch_ipc(
                     (
                         "quic",
                         lbl,
-                        hub.pull_file(id, remote_path, dst, overwrite).await?,
+                        hub.on_behalf_of(caller.clone())
+                            .pull_file(id, remote_path, dst, overwrite)
+                            .await?,
                     )
                 }
                 ResolvedTarget::LegacyRemote(peer) => {
@@ -1114,6 +1222,9 @@ async fn dispatch_ipc(
                         lbl,
                         peer.pull_file(remote_path, dst, overwrite).await?,
                     )
+                }
+                ResolvedTarget::Ssh(host) if !state.allow_ssh.load(Ordering::Relaxed) => {
+                    ("ssh", format!("ssh:{host}"), denied_ssh_file(&remote_path))
                 }
                 ResolvedTarget::Ssh(host) => (
                     "ssh",
@@ -1376,7 +1487,17 @@ fn infer_denial_reason(msg: &str) -> Option<DenialReason> {
     }
 }
 
-fn build_ssh_capability_report(host: &str) -> DeviceCapabilityReport {
+fn build_ssh_capability_report(host: &str, allowed: bool) -> DeviceCapabilityReport {
+    let via = |capability, tool: &str| CapabilityStatus {
+        capability,
+        available: allowed,
+        reason: (!allowed).then_some(DenialReason::UserDenied),
+        detail: Some(if allowed {
+            tool.to_owned()
+        } else {
+            SSH_CLOSED.to_owned()
+        }),
+    };
     DeviceCapabilityReport {
         device_id: DeviceId::new(format!("ssh:{host}")),
         platform: Platform::Linux,
@@ -1387,9 +1508,9 @@ fn build_ssh_capability_report(host: &str) -> DeviceCapabilityReport {
             screenshot: false,
             input: false,
             clipboard: false,
-            file_read: true,
-            file_write: true,
-            command_exec: true,
+            file_read: allowed,
+            file_write: allowed,
+            command_exec: allowed,
             allowed_file_roots: Vec::new(),
         },
         capabilities: vec![
@@ -1411,24 +1532,9 @@ fn build_ssh_capability_report(host: &str) -> DeviceCapabilityReport {
                 reason: Some(DenialReason::PlatformUnsupported),
                 detail: Some("SSH-only host does not provide clipboard sync".to_owned()),
             },
-            CapabilityStatus {
-                capability: CapabilityKind::FileRead,
-                available: true,
-                reason: None,
-                detail: Some("via standard scp".to_owned()),
-            },
-            CapabilityStatus {
-                capability: CapabilityKind::FileWrite,
-                available: true,
-                reason: None,
-                detail: Some("via standard scp".to_owned()),
-            },
-            CapabilityStatus {
-                capability: CapabilityKind::CommandExec,
-                available: true,
-                reason: None,
-                detail: Some("via standard ssh (~/.ssh/config)".to_owned()),
-            },
+            via(CapabilityKind::FileRead, "via standard scp"),
+            via(CapabilityKind::FileWrite, "via standard scp"),
+            via(CapabilityKind::CommandExec, "via standard ssh (~/.ssh/config)"),
         ],
     }
 }
@@ -1516,6 +1622,12 @@ mod tests {
             true,
             Some(services),
         ));
+        state.audit.approve_caller("cli");
+        *state.permission_policy.write().await = PermissionPolicy {
+            screenshot: true,
+            input: true,
+            ..PermissionPolicy::default()
+        };
         let ctl_path = std::env::temp_dir().join(format!(
             "unbezel-runtime-ipc-test-{}.json",
             std::process::id()
@@ -1597,6 +1709,233 @@ mod tests {
 
         guard.shutdown();
         assert!(!ctl_path.exists());
+    }
+
+    struct Daemon {
+        state: Arc<DaemonControlState>,
+        ctl_path: PathBuf,
+        _guard: IpcServerGuard,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Daemon {
+        async fn start() -> Self {
+            let (_mock, bundle) = MockPlatform::create();
+            let (services, _rx) = split_platform_bundle(bundle).expect("split");
+            let device = DeviceInfo::new(
+                DeviceId::new("pc"),
+                "PC",
+                Platform::Windows,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            );
+            let state = Arc::new(DaemonControlState::new(device, false, Some(services)));
+            let dir = tempfile::tempdir().expect("dir");
+            let ctl_path = dir.path().join("control.json");
+            let guard = start_ipc_server(Arc::clone(&state), 0, ctl_path.clone())
+                .await
+                .expect("start ipc");
+            Self {
+                state,
+                ctl_path,
+                _guard: guard,
+                _dir: dir,
+            }
+        }
+
+        async fn call(&self, command: IpcCommand) -> Result<Value, String> {
+            call_daemon(command, Some(&self.ctl_path)).await
+        }
+
+        async fn call_as(
+            &self,
+            id: &str,
+            kind: CallerKind,
+            command: IpcCommand,
+        ) -> Result<Value, String> {
+            let caller = CallerIdentity {
+                caller_id: id.to_owned(),
+                kind,
+                label: None,
+            };
+            call_daemon_as(command, caller, Some(&self.ctl_path)).await
+        }
+    }
+
+    fn screenshot() -> IpcCommand {
+        IpcCommand::Screenshot {
+            target: "local".to_owned(),
+            region: None,
+            max_width: None,
+        }
+    }
+
+    fn type_text() -> IpcCommand {
+        IpcCommand::Action {
+            target: "local".to_owned(),
+            action: AgentAction::Keyboard(AgentKeyboardAction::TypeText {
+                text: "x".to_owned(),
+            }),
+        }
+    }
+
+    fn exec(target: &str) -> IpcCommand {
+        IpcCommand::ExecCommand {
+            target: target.to_owned(),
+            command: "echo hi".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            timeout_ms: Some(1_000),
+            use_shell: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn this_device_obeys_its_own_permissions() {
+        let daemon = Daemon::start().await;
+        daemon.state.audit.approve_caller("cli");
+        *daemon.state.permission_policy.write().await = PermissionPolicy {
+            clipboard: false,
+            ..PermissionPolicy::default()
+        };
+
+        let shot = daemon.call(screenshot()).await.unwrap_err();
+        assert!(shot.contains("user_denied"), "{shot}");
+        let typed = daemon.call(type_text()).await.unwrap();
+        assert_eq!(typed["ok"], false);
+        assert!(typed["error"].as_str().unwrap().contains("user_denied"));
+        let read = daemon
+            .call(IpcCommand::Action {
+                target: "local".to_owned(),
+                action: AgentAction::ClipboardRead {
+                    mime_type: "text/plain".to_owned(),
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(read["ok"], false);
+        let paste = daemon
+            .call(IpcCommand::PasteClipboard {
+                mime_type: "text/plain".to_owned(),
+            })
+            .await
+            .unwrap_err();
+        assert!(paste.contains("user_denied"), "{paste}");
+
+        let denied = daemon.state.audit.recent_activity(10);
+        for operation in ["screenshot", "keyboard", "clipboard_read", "clipboard_paste"] {
+            assert!(
+                denied.iter().any(|r| r.operation == operation
+                    && !r.ok
+                    && r.denial_reason == Some(DenialReason::UserDenied)),
+                "{operation}: {denied:?}"
+            );
+        }
+
+        daemon.state.permission_policy.write().await.input = true;
+        assert_eq!(daemon.call(type_text()).await.unwrap()["ok"], true);
+        assert!(daemon.call(screenshot()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_caller_acts_only_after_the_user_allows_it() {
+        let daemon = Daemon::start().await;
+        daemon.state.permission_policy.write().await.input = true;
+        assert!(daemon.call(IpcCommand::Peers).await.is_ok());
+
+        // Claiming to be the app itself changes nothing.
+        for kind in [CallerKind::HumanUi, CallerKind::RemotePeer, CallerKind::Cli] {
+            let err = daemon.call_as("ui", kind, type_text()).await.unwrap_err();
+            assert!(err.contains("approval_required"), "{err}");
+        }
+        assert!(
+            daemon
+                .state
+                .audit
+                .list_callers()
+                .iter()
+                .any(|c| c.caller_id == "ui" && c.kind == CallerKind::Cli && c.awaiting_approval)
+        );
+
+        daemon.state.audit.approve_caller("mcp:a");
+        let kind = CallerKind::McpClient;
+        assert!(daemon.call_as("mcp:a", kind, type_text()).await.is_ok());
+        let revoke = IpcCommand::RevokeCaller {
+            caller_id: "mcp:a".to_owned(),
+        };
+        daemon.call(revoke).await.unwrap();
+        for (id, reason) in [("mcp:a", "caller_revoked"), ("mcp:b", "approval_required")] {
+            let err = daemon.call_as(id, kind, type_text()).await.unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn permissions_can_be_closed_but_not_opened_over_the_control_port() {
+        let daemon = Daemon::start().await;
+        daemon.state.audit.approve_caller("cli");
+        let open = PermissionPolicy {
+            command_exec: true,
+            ..PermissionPolicy::default()
+        };
+        let set = |policy: &PermissionPolicy| IpcCommand::SetPolicy {
+            policy: policy.clone(),
+        };
+        let err = daemon.call(set(&open)).await.unwrap_err();
+        assert!(err.contains("approval_required"), "{err}");
+        assert_eq!(
+            *daemon.state.permission_policy.read().await,
+            PermissionPolicy::default()
+        );
+        assert!(!daemon.state.allow_agent.load(Ordering::Relaxed));
+
+        *daemon.state.permission_policy.write().await = open;
+        daemon
+            .call(set(&PermissionPolicy::default()))
+            .await
+            .unwrap();
+        assert!(!daemon.state.permission_policy.read().await.command_exec);
+    }
+
+    #[tokio::test]
+    async fn ssh_stays_closed_until_the_user_opens_it() {
+        // No real host is contacted: every call is turned away first.
+        let daemon = Daemon::start().await;
+        daemon.state.audit.approve_caller("cli");
+        *daemon.state.permission_policy.write().await = PermissionPolicy {
+            file_read: true,
+            file_write: true,
+            command_exec: true,
+            ..PermissionPolicy::default()
+        };
+        let target = "ssh:unbezel-test.invalid".to_owned();
+
+        let ran = daemon.call(exec(&target)).await.unwrap();
+        assert_eq!(ran["outcome"], "denied", "{ran}");
+        assert_eq!(ran["denial_reason"], "user_denied");
+        let push = IpcCommand::FilePush {
+            target: target.clone(),
+            local_path: daemon.ctl_path.display().to_string(),
+            remote_path: "/tmp/x".to_owned(),
+            overwrite: OverwritePolicy::FailIfExists,
+        };
+        let pull = IpcCommand::FilePull {
+            target: target.clone(),
+            remote_path: "/tmp/x".to_owned(),
+            local_path: daemon.ctl_path.with_extension("copy").display().to_string(),
+            overwrite: OverwritePolicy::FailIfExists,
+        };
+        for command in [push, pull] {
+            let reply = daemon.call(command).await.unwrap();
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["denial_reason"], "user_denied");
+        }
+        let caps = daemon
+            .call(IpcCommand::Capabilities { target })
+            .await
+            .unwrap();
+        assert_eq!(caps["policy"]["command_exec"], false, "{caps}");
     }
 
     #[tokio::test]

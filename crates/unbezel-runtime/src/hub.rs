@@ -8,7 +8,7 @@ mod table_metadata;
 mod mobile;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -31,7 +31,8 @@ use unbezel_platform::{
     ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, PlatformEvent, ScreenCapture,
 };
 use unbezel_proto::{
-    AgentAction, AgentActionResponse, AgentStateSnapshot, ButtonState, CapturedScreen,
+    AgentAction, AgentActionResponse, AgentStateSnapshot, ButtonState, CallerIdentity, CallerKind,
+    CapturedScreen,
     CircleInviteOffer, CircleInviteReply, CommandOutcome, ControlLeaseInfo, ControlMessage,
     DatagramFrame, DenialReason, DeskLayoutSync, DeviceCapabilityReport, DeviceId, DeviceInfo,
     DeviceMode,
@@ -48,6 +49,7 @@ use unbezel_transport::{PeerSession, ReceivedBulkPayload};
 
 use crate::{
     agent_exec::execute_agent_action,
+    audit::{AuditAndCallerState, ServedRequest, clean_identity},
     control_writer::{
         ENTRY_WARP_CAP_PROBE, EntryWarpTracker, PeerControlTx, WarpDecision, can_coalesce_rx_delta,
         can_coalesce_rx_scroll, coalesce_platform_event_with_count, spawn_peer_control_writer,
@@ -85,6 +87,10 @@ const SPACE_SYNC_CAP_PROBE: &str = "__unbezel_cap_space_v1__";
 const LAYOUT_SYNC_CAP_PROBE: &str = "__unbezel_cap_layout_v1__";
 /// Peers without this capability would drop the connection on `ScreenActive`.
 const SCREEN_STATE_CAP_PROBE: &str = "__unbezel_cap_screen_v1__";
+/// Peers without this capability would drop the connection on `RequestCaller`.
+const REQUEST_CALLER_CAP_PROBE: &str = "__unbezel_cap_caller_v1__";
+/// Pushed files one peer may have announced but not delivered yet.
+const MAX_ANNOUNCED_PUSHES: usize = 32;
 /// Backward-compatible v3 capability probe indicating support for `ControlMessage::ClipboardInline`.
 pub(crate) const CLIPBOARD_INLINE_CAP_PROBE: &str = "__unbezel_cap_clip_inline_v1__";
 /// Backward-compatible v3 application-level acknowledgment prefix correlated to `InlineClipboard.id`
@@ -149,6 +155,8 @@ pub struct HubConfig {
     pub engine_config: EngineConfig,
     /// Optional shared Unbezel-only diagnostic log store (defaults to in-memory-only for tests).
     pub log_store: Option<Arc<UnbezelLogStore>>,
+    /// Receives a record of everything other devices do on this one.
+    pub audit: Arc<AuditAndCallerState>,
 }
 
 impl HubConfig {
@@ -178,6 +186,7 @@ impl HubConfig {
             heartbeat_interval: Duration::from_millis(100),
             engine_config,
             log_store: None,
+            audit: Arc::new(AuditAndCallerState::new()),
         }
     }
 }
@@ -364,6 +373,7 @@ pub enum HubCommand {
         reply: oneshot::Sender<Result<CapturedScreen, String>>,
     },
     CaptureRemoteScreen {
+        caller: CallerIdentity,
         target: DeviceId,
         request: ScreenCaptureRequest,
         reply: oneshot::Sender<Result<CapturedScreen, String>>,
@@ -373,6 +383,7 @@ pub enum HubCommand {
         reply: oneshot::Sender<AgentActionResponse>,
     },
     ExecuteRemoteAgentAction {
+        caller: CallerIdentity,
         target: DeviceId,
         action: AgentAction,
         reply: oneshot::Sender<Result<AgentActionResponse, String>>,
@@ -385,6 +396,7 @@ pub enum HubCommand {
         reply: oneshot::Sender<Result<DeviceCapabilityReport, String>>,
     },
     ExecRemoteCommand {
+        caller: CallerIdentity,
         target: DeviceId,
         request: RemoteCommandRequest,
         reply: oneshot::Sender<Result<RemoteCommandResult, String>>,
@@ -394,6 +406,7 @@ pub enum HubCommand {
         request_id: u64,
     },
     PushFile {
+        caller: CallerIdentity,
         target: DeviceId,
         local_path: PathBuf,
         remote_path: String,
@@ -401,6 +414,7 @@ pub enum HubCommand {
         reply: oneshot::Sender<Result<FileOpResponse, String>>,
     },
     PullFile {
+        caller: CallerIdentity,
         target: DeviceId,
         remote_path: String,
         local_path: PathBuf,
@@ -586,9 +600,17 @@ pub struct DeskHubClient {
     cmd_tx: mpsc::UnboundedSender<HubCommand>,
     local_device: DeviceInfo,
     next_req_id: Arc<AtomicU64>,
+    caller: CallerIdentity,
 }
 
 impl DeskHubClient {
+    /// Makes requests in the name of `caller`. Without this they count as the user's own.
+    #[must_use]
+    pub fn on_behalf_of(mut self, caller: CallerIdentity) -> Self {
+        self.caller = caller;
+        self
+    }
+
     pub fn local_device(&self) -> &DeviceInfo {
         &self.local_device
     }
@@ -682,6 +704,7 @@ impl DeskHubClient {
         }
         let (tx, rx) = oneshot::channel();
         self.send(HubCommand::CaptureRemoteScreen {
+            caller: self.caller.clone(),
             target,
             request,
             reply: tx,
@@ -711,6 +734,7 @@ impl DeskHubClient {
     ) -> Result<AgentActionResponse, String> {
         let (tx, rx) = oneshot::channel();
         self.send(HubCommand::ExecuteRemoteAgentAction {
+            caller: self.caller.clone(),
             target,
             action,
             reply: tx,
@@ -755,6 +779,7 @@ impl DeskHubClient {
         };
         let (tx, rx) = oneshot::channel();
         self.send(HubCommand::ExecRemoteCommand {
+            caller: self.caller.clone(),
             target,
             request,
             reply: tx,
@@ -774,6 +799,7 @@ impl DeskHubClient {
     ) -> Result<FileOpResponse, String> {
         let (tx, rx) = oneshot::channel();
         self.send(HubCommand::PushFile {
+            caller: self.caller.clone(),
             target,
             local_path,
             remote_path,
@@ -824,6 +850,7 @@ impl DeskHubClient {
     ) -> Result<FileOpResponse, String> {
         let (tx, rx) = oneshot::channel();
         self.send(HubCommand::PullFile {
+            caller: self.caller.clone(),
             target,
             remote_path,
             local_path,
@@ -1108,6 +1135,11 @@ struct ConnectedPeer {
     supports_layout_sync: bool,
     supports_clipboard_inline: bool,
     supports_screen_state: bool,
+    supports_request_caller: bool,
+    /// Who the peer says makes its next request.
+    announced_caller: Option<(u64, CallerIdentity)>,
+    /// Who announced a file that is still on its way.
+    announced_pushes: VecDeque<(u64, CallerIdentity)>,
     table_drops: TableDrops,
     conn_gen: u64,
     connected_at: Instant,
@@ -1419,6 +1451,11 @@ impl DeskHubRuntime {
             cmd_tx,
             local_device: local_device.clone(),
             next_req_id: Arc::new(AtomicU64::new(0)),
+            caller: CallerIdentity {
+                caller_id: "ui".to_owned(),
+                kind: CallerKind::HumanUi,
+                label: None,
+            },
         };
 
         let now = Instant::now();
@@ -1762,6 +1799,9 @@ impl DeskHubRuntime {
                 supports_layout_sync: false,
                 supports_clipboard_inline: false,
                 supports_screen_state: false,
+                supports_request_caller: false,
+                announced_caller: None,
+                announced_pushes: VecDeque::new(),
                 table_drops,
                 conn_gen,
                 connected_at: now,
@@ -1827,6 +1867,12 @@ impl DeskHubRuntime {
             &peer_id,
             ControlMessage::TableSyncRequest {
                 circle_id: SCREEN_STATE_CAP_PROBE.to_owned(),
+            },
+        );
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: REQUEST_CALLER_CAP_PROBE.to_owned(),
             },
         );
         // The handshake repeats the metrics the endpoint was opened with.
@@ -3132,6 +3178,7 @@ impl DeskHubRuntime {
                 });
             }
             HubCommand::CaptureRemoteScreen {
+                caller,
                 target,
                 mut request,
                 reply,
@@ -3152,6 +3199,7 @@ impl DeskHubRuntime {
                         reply,
                     },
                 );
+                self.announce_caller(&target, request_id, caller);
                 if let Err(e) = self.enqueue_control(
                     &target,
                     ControlMessage::AgentCaptureRequest(Box::new(request)),
@@ -3171,6 +3219,7 @@ impl DeskHubRuntime {
                 });
             }
             HubCommand::ExecuteRemoteAgentAction {
+                caller,
                 target,
                 action,
                 reply,
@@ -3190,6 +3239,7 @@ impl DeskHubRuntime {
                         reply,
                     },
                 );
+                self.announce_caller(&target, request_id, caller);
                 if let Err(e) = self.enqueue_control(
                     &target,
                     ControlMessage::AgentActionRequest {
@@ -3238,6 +3288,7 @@ impl DeskHubRuntime {
                 }
             }
             HubCommand::ExecRemoteCommand {
+                caller,
                 target,
                 mut request,
                 reply,
@@ -3263,6 +3314,7 @@ impl DeskHubRuntime {
                         reply,
                     },
                 );
+                self.announce_caller(&target, request_id, caller);
                 if let Err(e) = self.enqueue_control(
                     &target,
                     ControlMessage::RemoteCommandExec(Box::new(request)),
@@ -3280,6 +3332,7 @@ impl DeskHubRuntime {
                 );
             }
             HubCommand::PushFile {
+                caller,
                 target,
                 local_path,
                 remote_path,
@@ -3332,6 +3385,7 @@ impl DeskHubRuntime {
                     overwrite,
                     total_bytes: meta.len(),
                 };
+                self.announce_caller(&target, request_id, caller);
                 if let Err(e) = self.enqueue_control(
                     &target,
                     ControlMessage::FileWritePrepare(Box::new(prep_req)),
@@ -3386,6 +3440,7 @@ impl DeskHubRuntime {
                 });
             }
             HubCommand::PullFile {
+                caller,
                 target,
                 remote_path,
                 local_path,
@@ -3426,6 +3481,7 @@ impl DeskHubRuntime {
                         reply,
                     },
                 );
+                self.announce_caller(&target, request_id, caller);
                 if let Err(e) = self.enqueue_control(
                     &target,
                     ControlMessage::FileReadReq(Box::new(FileReadRequest {
@@ -3852,6 +3908,7 @@ impl DeskHubRuntime {
             }
             ControlMessage::RemoteCommandExec(req) => {
                 let effective_policy = self.effective_agent_policy_for(peer_id);
+                let served = self.begin_serving(peer_id, req.request_id, "exec_command");
                 if let Some(peer) = self.peers.get(peer_id) {
                     spawn_serve_remote_command(
                         peer.session.clone(),
@@ -3859,6 +3916,7 @@ impl DeskHubRuntime {
                         &effective_policy,
                         *req,
                         Arc::clone(&self.active_cmd_cancels),
+                        Some(served),
                     );
                 }
             }
@@ -3882,16 +3940,31 @@ impl DeskHubRuntime {
                     &req,
                 )
                 .await;
+                let served = self.begin_serving(peer_id, req.request_id, "file_push");
+                if resp.ok {
+                    // Recorded once the file has arrived.
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        if peer.announced_pushes.len() >= MAX_ANNOUNCED_PUSHES {
+                            peer.announced_pushes.pop_front();
+                        }
+                        peer.announced_pushes
+                            .push_back((req.request_id, served.caller));
+                    }
+                } else {
+                    served.finish(Err(resp.denial_reason), None, "denied");
+                }
                 let _ = self.enqueue_control(peer_id, ControlMessage::FileOpResp(Box::new(resp)));
             }
             ControlMessage::FileReadReq(req) => {
                 let effective_policy = self.effective_agent_policy_for(peer_id);
+                let served = self.begin_serving(peer_id, req.request_id, "file_pull");
                 if let Some(peer) = self.peers.get(peer_id) {
                     spawn_serve_file_read(
                         peer.session.clone(),
                         effective_policy,
                         self.config.inbox_dir.clone(),
                         *req,
+                        Some(served),
                     );
                 }
             }
@@ -3950,6 +4023,11 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::ScreenActive(active) => self.peer_screen_active(peer_id, active),
+            ControlMessage::RequestCaller { request_id, caller } => {
+                if let Some(peer) = self.peers.get_mut(peer_id) {
+                    peer.announced_caller = Some((request_id, clean_identity(&caller)));
+                }
+            }
             ControlMessage::ControlBusy {
                 holder,
                 holder_label,
@@ -3996,6 +4074,12 @@ impl DeskHubRuntime {
                     }
                     if !self.screen_active {
                         let _ = self.enqueue_control(peer_id, ControlMessage::ScreenActive(false));
+                    }
+                    return;
+                }
+                if circle_id == REQUEST_CALLER_CAP_PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.supports_request_caller = true;
                     }
                     return;
                 }
@@ -4432,10 +4516,18 @@ impl DeskHubRuntime {
                     } else {
                         let _ = std::fs::remove_file(&staged_path);
                     }
-                } else if let Some(peer) = self.peers.get(peer_id) {
+                } else if let Some(peer) = self.peers.get_mut(peer_id) {
+                    let announced = peer
+                        .announced_pushes
+                        .iter()
+                        .position(|(id, _)| *id == request_id)
+                        .and_then(|at| peer.announced_pushes.remove(at))
+                        .map(|(_, caller)| caller);
+                    let session = peer.session.clone();
                     let effective_policy = self.effective_agent_policy_for(peer_id);
+                    let served = self.served_request(peer_id, announced, "file_push");
                     spawn_commit_incoming_file_push(
-                        peer.session.clone(),
+                        session,
                         effective_policy,
                         self.config.inbox_dir.clone(),
                         request_id,
@@ -4444,6 +4536,7 @@ impl DeskHubRuntime {
                         staged_path,
                         bytes_transferred,
                         blake3_hex,
+                        Some(served),
                     );
                 } else {
                     let _ = std::fs::remove_file(&staged_path);
@@ -4529,15 +4622,71 @@ impl DeskHubRuntime {
         }
     }
 
-    fn serve_agent_capture(&self, peer_id: &DeviceId, req: ScreenCaptureRequest) {
+    /// Tells the peer who is behind the request that follows, if it understands.
+    fn announce_caller(&self, target: &DeviceId, request_id: u64, caller: CallerIdentity) {
+        if self
+            .peers
+            .get(target)
+            .is_some_and(|peer| peer.supports_request_caller)
+        {
+            let _ = self.enqueue_control(
+                target,
+                ControlMessage::RequestCaller {
+                    request_id,
+                    caller: Box::new(caller),
+                },
+            );
+        }
+    }
+
+    /// Starts the activity record of a request that just arrived from `peer_id`.
+    fn begin_serving(
+        &mut self,
+        peer_id: &DeviceId,
+        request_id: u64,
+        operation: &'static str,
+    ) -> ServedRequest {
+        let announced = self
+            .peers
+            .get_mut(peer_id)
+            .and_then(|peer| peer.announced_caller.take())
+            .filter(|(id, _)| *id == request_id)
+            .map(|(_, caller)| caller);
+        self.served_request(peer_id, announced, operation)
+    }
+
+    fn served_request(
+        &self,
+        peer_id: &DeviceId,
+        caller: Option<CallerIdentity>,
+        operation: &'static str,
+    ) -> ServedRequest {
+        ServedRequest {
+            audit: Arc::clone(&self.config.audit),
+            log: Arc::clone(&self.log_store),
+            // Older versions do not say who is asking.
+            caller: caller.unwrap_or_else(|| CallerIdentity {
+                caller_id: "unknown".to_owned(),
+                kind: CallerKind::RemotePeer,
+                label: None,
+            }),
+            source_device: peer_id.to_string(),
+            target_device: self.local_device.id.to_string(),
+            operation,
+        }
+    }
+
+    fn serve_agent_capture(&mut self, peer_id: &DeviceId, req: ScreenCaptureRequest) {
+        let request_id = req.request_id;
+        let served = self.begin_serving(peer_id, request_id, "screenshot");
         let Some(peer) = self.peers.get(peer_id) else {
             return;
         };
-        let request_id = req.request_id;
         let session = peer.session.clone();
         let control = peer.control.clone();
         let effective_policy = self.effective_agent_policy_for(peer_id);
         if !self.config.allow_agent || !effective_policy.screenshot {
+            served.finish(Err(Some(DenialReason::UserDenied)), None, "denied");
             let _ = self.enqueue_control(
                 peer_id,
                 ControlMessage::AgentCaptureError {
@@ -4555,6 +4704,14 @@ impl DeskHubRuntime {
                 .await
                 .map_err(|e| format!("screen capture task panicked: {e}"))
                 .and_then(|r| r.map_err(|e| e.to_string()));
+            served.finish(
+                result.as_ref().map(|_| ()).map_err(|_| None),
+                None,
+                result.as_ref().map_or_else(
+                    |_| "capture failed".to_owned(),
+                    |c| format!("{}x{}", c.width, c.height),
+                ),
+            );
             match result {
                 Ok(captured) => {
                     let byte_len = captured.bytes.len() as u64;
@@ -4586,6 +4743,7 @@ impl DeskHubRuntime {
         request_id: u64,
         action: AgentAction,
     ) {
+        let served = self.begin_serving(peer_id, request_id, action.operation());
         let Some(peer) = self.peers.get(peer_id) else {
             return;
         };
@@ -4600,6 +4758,7 @@ impl DeskHubRuntime {
             }
         };
         if !action_allowed {
+            served.finish(Err(Some(DenialReason::UserDenied)), None, "denied");
             let _ = self.enqueue_control(
                 peer_id,
                 ControlMessage::AgentActionResponse(Box::new(AgentActionResponse {
@@ -4619,6 +4778,11 @@ impl DeskHubRuntime {
         let clipboard = Arc::clone(&self.clipboard);
         tokio::spawn(async move {
             let resp = execute_agent_action(request_id, action, injector, clipboard).await;
+            served.finish(
+                if resp.ok { Ok(()) } else { Err(None) },
+                None,
+                if resp.ok { "ok" } else { "failed" },
+            );
             let _ = control.try_send(ControlMessage::AgentActionResponse(Box::new(resp)));
         });
     }

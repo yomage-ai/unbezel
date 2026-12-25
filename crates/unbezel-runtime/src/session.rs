@@ -1373,6 +1373,7 @@ impl LivePeerRuntime {
                     &self.config.permission_policy,
                     *req,
                     Arc::clone(&self.active_cmd_cancels),
+                    None,
                 );
             }
             ControlMessage::RemoteCommandCancel { request_id } => {
@@ -1402,6 +1403,7 @@ impl LivePeerRuntime {
                     self.config.permission_policy.clone(),
                     self.config.inbox_dir.clone(),
                     *req,
+                    None,
                 );
             }
             ControlMessage::FileOpResp(resp) => {
@@ -1445,6 +1447,7 @@ impl LivePeerRuntime {
             | ControlMessage::RemoteCommandOutput { .. }
             | ControlMessage::ControlBusy { .. }
             | ControlMessage::ScreenActive(_)
+            | ControlMessage::RequestCaller { .. }
             | ControlMessage::ControlLeaseChanged(_)
             | ControlMessage::AppUpdateStatus(_)
             | ControlMessage::AppUpdateQuery
@@ -1591,6 +1594,7 @@ impl LivePeerRuntime {
                         staged_path,
                         bytes_transferred,
                         blake3_hex,
+                        None,
                     );
                 }
             }

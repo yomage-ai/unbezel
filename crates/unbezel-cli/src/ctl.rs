@@ -39,7 +39,6 @@ pub(crate) fn run_ctl_command(args: &[String]) {
         "policy" => rt.block_on(cmd_policy(&args[1..])),
         "callers" => rt.block_on(cmd_callers(&args[1..])),
         "revoke-caller" => rt.block_on(cmd_revoke_caller(&args[1..])),
-        "restore-caller" => rt.block_on(cmd_restore_caller(&args[1..])),
         "activity" => rt.block_on(cmd_activity(&args[1..])),
         "ssh-hosts" => rt.block_on(cmd_ssh_hosts(&args[1..])),
         "exec" => rt.block_on(cmd_exec(&args[1..])),
@@ -74,11 +73,11 @@ fn print_ctl_help() {
          \x20                                                 Fetch strictly Unbezel-only diagnostic logs & perf telemetry (JSON)\n\
          \x20 discovered                                      List LAN peers discovered via mDNS + UDP beacon\n\
          \x20 capabilities [--target local|<id>|ssh:<host>]   Inspect granular capabilities & denial reasons\n\
-         \x20 policy [--screenshot true|false] [--input ...] [--clipboard ...] [--file-read ...] [--file-write ...]\n\
-         \x20        [--command-exec true|false] [--allow-root <dir>]\n\
-         \x20 callers                                         List known CLI/MCP callers and revocation state\n\
+         \x20                                                 Close permissions (only the user can open them, in the app):\n\
+         \x20 policy [--screenshot false] [--input ...] [--clipboard ...] [--file-read ...] [--file-write ...]\n\
+         \x20        [--command-exec false] [--allow-root <dir>]\n\
+         \x20 callers                                         List known CLI/MCP callers and whether the user allowed them\n\
          \x20 revoke-caller --id <caller_id>                  Revoke a specific CLI/MCP caller without affecting others\n\
-         \x20 restore-caller --id <caller_id>                 Restore a previously revoked caller\n\
          \x20 activity [--limit <n>]                          Inspect privacy-safe activity audit records\n\
          \x20 ssh-hosts                                       List hosts discovered from ~/.ssh/config\n\
          \x20 exec --target <id|ssh:host> --cmd <shell_cmd> [--cwd <dir>] [--timeout-ms <ms>]\n\
@@ -491,16 +490,6 @@ async fn cmd_revoke_caller(args: &[String]) -> Result<(), String> {
         .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
         .ok_or_else(|| "missing --id <caller_id>".to_owned())?;
     let val = call_daemon_as(IpcCommand::RevokeCaller { caller_id }, cli_caller(args), None).await?;
-    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
-    Ok(())
-}
-
-async fn cmd_restore_caller(args: &[String]) -> Result<(), String> {
-    let caller_id = parse_flag(args, "--id")
-        .or_else(|| args.first().filter(|s| !s.starts_with('-')).cloned())
-        .ok_or_else(|| "missing --id <caller_id>".to_owned())?;
-    let val =
-        call_daemon_as(IpcCommand::RestoreCaller { caller_id }, cli_caller(args), None).await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
 }

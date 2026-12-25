@@ -10,8 +10,8 @@ use std::{
 use unbezel_platform::MockPlatform;
 use unbezel_proto::{
     CallerIdentity, CallerKind, CapabilityKind, CommandOutcome, DenialReason, DeviceCapabilities,
-    DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge, OverwritePolicy, PermissionPolicy,
-    Platform, RemoteCommandRequest,
+    DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge, ImageFormat, OverwritePolicy,
+    PermissionPolicy, Platform, RemoteCommandRequest, ScreenCaptureRequest,
 };
 use unbezel_runtime::{
     DaemonControlState, DeskHubRuntime, HubCommand, HubConfig, IpcCommand, call_daemon_as,
@@ -95,6 +95,7 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
     let mut win_cfg = HubConfig::new(Edge::Left, win_inbox.clone());
     win_cfg.allow_agent = false;
     win_cfg.permission_policy = PermissionPolicy::default();
+    let win_audit = Arc::clone(&win_cfg.audit);
     win_cfg.local_fingerprint = win_id.fingerprint().short_code();
     let win_hub = DeskHubRuntime::spawn(win_dev.clone(), win_svcs, win_rx, win_cfg).unwrap();
 
@@ -117,9 +118,14 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
 
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
+    let codex = mac_hub.client().on_behalf_of(CallerIdentity {
+        caller_id: "mcp:codex".to_owned(),
+        kind: CallerKind::McpClient,
+        label: None,
+    });
+
     // 1. Capabilities check: win-worker denies command_exec by default
-    let caps = mac_hub
-        .client()
+    let caps = codex
         .remote_capabilities(DeviceId::new("win-worker"))
         .await
         .expect("query remote capabilities");
@@ -132,8 +138,7 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
     assert_eq!(cmd_cap.reason, Some(DenialReason::UserDenied));
 
     // 2. Command exec denied when command_exec=false (never falls back to keyboard!)
-    let denied_cmd = mac_hub
-        .client()
+    let denied_cmd = codex
         .exec_remote_command(
             DeviceId::new("win-worker"),
             RemoteCommandRequest {
@@ -172,8 +177,7 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
     } else {
         "echo build-ok && echo warn-line >&2"
     };
-    let ok_cmd = mac_hub
-        .client()
+    let ok_cmd = codex
         .exec_remote_command(
             DeviceId::new("win-worker"),
             RemoteCommandRequest {
@@ -198,8 +202,7 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
     let payload = b"unbezel-p1-release-binary-payload-0123456789".repeat(256);
     std::fs::write(&local_artifact, &payload).unwrap();
 
-    let oob = mac_hub
-        .client()
+    let oob = codex
         .push_file(
             DeviceId::new("win-worker"),
             local_artifact.clone(),
@@ -214,8 +217,7 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
 
     // 5. Authorized push succeeds with BLAKE3 match
     let remote_target = win_allowed.join("builds/artifact.bin");
-    let pushed = mac_hub
-        .client()
+    let pushed = codex
         .push_file(
             DeviceId::new("win-worker"),
             local_artifact.clone(),
@@ -233,8 +235,7 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
     assert_eq!(std::fs::read(&remote_target).unwrap(), payload);
 
     // 6. FailIfExists rejects second push without --overwrite
-    let conflict = mac_hub
-        .client()
+    let conflict = codex
         .push_file(
             DeviceId::new("win-worker"),
             local_artifact.clone(),
@@ -247,8 +248,7 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
 
     // 7. Pull remote file back over Lane-3 Bulk and verify identical bytes
     let pulled_dest = base.join("pulled/artifact-copy.bin");
-    let pulled = mac_hub
-        .client()
+    let pulled = codex
         .pull_file(
             DeviceId::new("win-worker"),
             remote_target.display().to_string(),
@@ -259,6 +259,46 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
         .expect("pull response");
     assert!(pulled.ok, "pull error: {:?}", pulled.error);
     assert_eq!(std::fs::read(&pulled_dest).unwrap(), payload);
+
+    // 8. The controlled device knows who did what, and from where
+    let user = mac_hub.client();
+    let shot = user.capture_remote_screen(
+        DeviceId::new("win-worker"),
+        ScreenCaptureRequest {
+            request_id: 0,
+            region: None,
+            max_width: None,
+            format: ImageFormat::Png,
+        },
+    );
+    shot.await.expect("screenshot");
+    let served = win_audit.recent_activity(50);
+    let mut seen: Vec<_> = served
+        .iter()
+        .rev()
+        .map(|r| (r.caller_id.as_str(), r.operation.as_str(), r.ok))
+        .collect();
+    assert_eq!(seen.pop(), Some(("ui", "screenshot", true)));
+    assert_eq!(
+        seen,
+        [
+            ("mcp:codex", "exec_command", false),
+            ("mcp:codex", "exec_command", true),
+            ("mcp:codex", "file_push", false),
+            ("mcp:codex", "file_push", true),
+            ("mcp:codex", "file_push", false),
+            ("mcp:codex", "file_pull", true),
+        ]
+    );
+    assert!(
+        served
+            .iter()
+            .all(|r| r.source_device.as_deref() == Some("mac-ctrl")
+                && r.target_device == "win-worker")
+    );
+    // Commands and paths stay out of the log.
+    let saved = serde_json::to_string(&served).unwrap();
+    assert!(!saved.contains("build-ok") && !saved.contains("artifact"));
 
     let _ = mac_hub.shutdown().await;
     let _ = win_hub.shutdown().await;
@@ -339,6 +379,7 @@ async fn p0_ipc_strict_multi_peer_addressing_and_caller_revocation_isolation() {
 
     let daemon_state = Arc::new(DaemonControlState::new(mac_dev, true, Some(m_svcs)));
     *daemon_state.active_hub.write().await = Some(hub.client());
+    daemon_state.audit.approve_caller("mcp:client-a");
     let ctl_path = base.join("control.json");
     let guard = start_ipc_server(Arc::clone(&daemon_state), 0, ctl_path.clone())
         .await

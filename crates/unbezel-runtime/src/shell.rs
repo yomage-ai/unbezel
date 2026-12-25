@@ -20,6 +20,8 @@ use unbezel_proto::{
 };
 use unbezel_transport::{PeerSession, storage::move_file_async};
 
+use crate::audit::ServedRequest;
+
 /// Maximum bytes retained per stream (`stdout` / `stderr`) in a single command result.
 const MAX_CAPTURE_BYTES: usize = 512 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -519,8 +521,22 @@ pub fn spawn_serve_remote_command<S: std::hash::BuildHasher + Send + 'static>(
     policy: &PermissionPolicy,
     req: RemoteCommandRequest,
     active_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>, S>>>,
+    served: Option<ServedRequest>,
 ) {
     let request_id = req.request_id;
+    let finish = move |res: &RemoteCommandResult| {
+        if let Some(served) = served {
+            let ok = res.outcome == CommandOutcome::Completed && res.exit_code == Some(0);
+            served.finish(
+                if ok { Ok(()) } else { Err(res.denial_reason) },
+                Some(res.execution_account.clone()),
+                format!(
+                    "outcome={:?} exit_code={:?} duration_ms={}",
+                    res.outcome, res.exit_code, res.duration_ms
+                ),
+            );
+        }
+    };
     let is_mobile = matches!(local_device.platform, Platform::Ios | Platform::Android);
     if is_mobile {
         tokio::spawn(async move {
@@ -537,6 +553,7 @@ pub fn spawn_serve_remote_command<S: std::hash::BuildHasher + Send + 'static>(
                 denial_reason: Some(DenialReason::PlatformUnsupported),
                 error: Some("native shell execution is not supported on mobile platforms".to_owned()),
             };
+            finish(&res);
             let _ = session
                 .send_control(&ControlMessage::RemoteCommandDone(Box::new(res)))
                 .await;
@@ -562,6 +579,7 @@ pub fn spawn_serve_remote_command<S: std::hash::BuildHasher + Send + 'static>(
                         .to_owned(),
                 ),
             };
+            finish(&res);
             let _ = session
                 .send_control(&ControlMessage::RemoteCommandDone(Box::new(res)))
                 .await;
@@ -602,6 +620,7 @@ pub fn spawn_serve_remote_command<S: std::hash::BuildHasher + Send + 'static>(
             guard.remove(&request_id);
         }
 
+        finish(&result);
         let _ = session
             .send_control(&ControlMessage::RemoteCommandDone(Box::new(result)))
             .await;
@@ -674,6 +693,37 @@ pub async fn evaluate_file_write_prepare(
     }
 }
 
+fn failed_file_op(
+    request_id: u64,
+    path: String,
+    denial_reason: Option<DenialReason>,
+    error: impl Into<String>,
+) -> FileOpResponse {
+    FileOpResponse {
+        request_id,
+        ok: false,
+        path,
+        bytes_len: 0,
+        blake3_hex: None,
+        denial_reason,
+        error: Some(error.into()),
+    }
+}
+
+fn finish_file_op(served: Option<ServedRequest>, resp: &FileOpResponse) {
+    if let Some(served) = served {
+        served.finish(
+            if resp.ok {
+                Ok(())
+            } else {
+                Err(resp.denial_reason)
+            },
+            None,
+            format!("bytes={} ok={}", resp.bytes_len, resp.ok),
+        );
+    }
+}
+
 /// Validates and streams an authorized local file back to the requesting peer over Lane-3 Bulk,
 /// or replies with a structured denial/error [`ControlMessage::FileOpResp`].
 pub fn spawn_serve_file_read(
@@ -681,100 +731,70 @@ pub fn spawn_serve_file_read(
     policy: PermissionPolicy,
     inbox_dir: PathBuf,
     req: FileReadRequest,
+    served: Option<ServedRequest>,
 ) {
     tokio::spawn(async move {
-        if !policy.file_read {
+        let resp = serve_file_read(&session, &policy, &inbox_dir, req).await;
+        finish_file_op(served, &resp);
+        // The file itself is the reply when it was sent.
+        if !resp.ok {
             let _ = session
-                .send_control(&ControlMessage::FileOpResp(Box::new(FileOpResponse {
-                    request_id: req.request_id,
-                    ok: false,
-                    path: req.path,
-                    bytes_len: 0,
-                    blake3_hex: None,
-                    denial_reason: Some(DenialReason::UserDenied),
-                    error: Some(
-                        "remote file read is disabled on this device (enable file_read explicitly)"
-                            .to_owned(),
-                    ),
-                })))
-                .await;
-            return;
-        }
-
-        let validated =
-            match validate_authorized_path(&req.path, &policy.allowed_file_roots, &inbox_dir) {
-                Ok(p) => p,
-                Err((reason, err)) => {
-                    let _ = session
-                        .send_control(&ControlMessage::FileOpResp(Box::new(FileOpResponse {
-                            request_id: req.request_id,
-                            ok: false,
-                            path: req.path,
-                            bytes_len: 0,
-                            blake3_hex: None,
-                            denial_reason: Some(reason),
-                            error: Some(err),
-                        })))
-                        .await;
-                    return;
-                }
-            };
-
-        match tokio::fs::metadata(&validated).await {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => {
-                let _ = session
-                    .send_control(&ControlMessage::FileOpResp(Box::new(FileOpResponse {
-                        request_id: req.request_id,
-                        ok: false,
-                        path: validated.display().to_string(),
-                        bytes_len: 0,
-                        blake3_hex: None,
-                        denial_reason: Some(DenialReason::PathOutOfBounds),
-                        error: Some("requested path is not a regular file".to_owned()),
-                    })))
-                    .await;
-                return;
-            }
-            Err(e) => {
-                let _ = session
-                    .send_control(&ControlMessage::FileOpResp(Box::new(FileOpResponse {
-                        request_id: req.request_id,
-                        ok: false,
-                        path: validated.display().to_string(),
-                        bytes_len: 0,
-                        blake3_hex: None,
-                        denial_reason: None,
-                        error: Some(format!("cannot open requested file: {e}")),
-                    })))
-                    .await;
-                return;
-            }
-        }
-
-        if let Err(e) = session
-            .send_direct_file_bulk(
-                req.request_id,
-                validated.display().to_string(),
-                true,
-                true,
-                &validated,
-            )
-            .await
-        {
-            let _ = session
-                .send_control(&ControlMessage::FileOpResp(Box::new(FileOpResponse {
-                    request_id: req.request_id,
-                    ok: false,
-                    path: validated.display().to_string(),
-                    bytes_len: 0,
-                    blake3_hex: None,
-                    denial_reason: None,
-                    error: Some(format!("bulk send failed: {e}")),
-                })))
+                .send_control(&ControlMessage::FileOpResp(Box::new(resp)))
                 .await;
         }
     });
+}
+
+async fn serve_file_read(
+    session: &PeerSession,
+    policy: &PermissionPolicy,
+    inbox_dir: &Path,
+    req: FileReadRequest,
+) -> FileOpResponse {
+    let id = req.request_id;
+    if !policy.file_read {
+        return failed_file_op(
+            id,
+            req.path,
+            Some(DenialReason::UserDenied),
+            "remote file read is disabled on this device (enable file_read explicitly)",
+        );
+    }
+    let validated = match validate_authorized_path(&req.path, &policy.allowed_file_roots, inbox_dir)
+    {
+        Ok(p) => p,
+        Err((reason, err)) => return failed_file_op(id, req.path, Some(reason), err),
+    };
+    let path = validated.display().to_string();
+    let bytes_len = match tokio::fs::metadata(&validated).await {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => {
+            return failed_file_op(
+                id,
+                path,
+                Some(DenialReason::PathOutOfBounds),
+                "requested path is not a regular file",
+            );
+        }
+        Err(e) => {
+            return failed_file_op(id, path, None, format!("cannot open requested file: {e}"));
+        }
+    };
+    if let Err(e) = session
+        .send_direct_file_bulk(id, path.clone(), true, true, &validated)
+        .await
+    {
+        return failed_file_op(id, path, None, format!("bulk send failed: {e}"));
+    }
+    FileOpResponse {
+        request_id: id,
+        ok: true,
+        path,
+        bytes_len,
+        blake3_hex: None,
+        denial_reason: None,
+        error: None,
+    }
 }
 
 /// Validates and atomically commits an incoming Lane-3 `DirectFile` push, sending the final
@@ -790,6 +810,7 @@ pub fn spawn_commit_incoming_file_push(
     staged_path: PathBuf,
     bytes_transferred: u64,
     blake3_hex: String,
+    served: Option<ServedRequest>,
 ) {
     tokio::spawn(async move {
         let ov = if overwrite {
@@ -797,71 +818,54 @@ pub fn spawn_commit_incoming_file_push(
         } else {
             OverwritePolicy::FailIfExists
         };
-        if !policy.file_write {
-            let _ = tokio::fs::remove_file(&staged_path).await;
-            let _ = session
-                .send_control(&ControlMessage::FileOpResp(Box::new(FileOpResponse {
-                    request_id,
-                    ok: false,
-                    path: target_path,
-                    bytes_len: 0,
-                    blake3_hex: None,
-                    denial_reason: Some(DenialReason::UserDenied),
-                    error: Some("remote file write is disabled on this device".to_owned()),
-                })))
-                .await;
-            return;
-        }
-
-        let validated =
-            match validate_authorized_path(&target_path, &policy.allowed_file_roots, &inbox_dir) {
-                Ok(p) => p,
-                Err((reason, err)) => {
-                    let _ = tokio::fs::remove_file(&staged_path).await;
-                    let _ = session
-                        .send_control(&ControlMessage::FileOpResp(Box::new(FileOpResponse {
-                            request_id,
-                            ok: false,
-                            path: target_path,
-                            bytes_len: 0,
-                            blake3_hex: None,
-                            denial_reason: Some(reason),
-                            error: Some(err),
-                        })))
-                        .await;
-                    return;
-                }
-            };
-
-        match commit_staged_file(&staged_path, &validated, ov).await {
-            Ok(()) => {
-                let _ = session
-                    .send_control(&ControlMessage::FileOpResp(Box::new(FileOpResponse {
-                        request_id,
-                        ok: true,
-                        path: validated.display().to_string(),
-                        bytes_len: bytes_transferred,
-                        blake3_hex: Some(blake3_hex),
-                        denial_reason: None,
-                        error: None,
-                    })))
-                    .await;
-            }
-            Err((reason, err)) => {
-                let _ = session
-                    .send_control(&ControlMessage::FileOpResp(Box::new(FileOpResponse {
-                        request_id,
-                        ok: false,
-                        path: validated.display().to_string(),
-                        bytes_len: 0,
-                        blake3_hex: None,
-                        denial_reason: Some(reason),
-                        error: Some(err),
-                    })))
-                    .await;
-            }
-        }
+        let resp = match commit_pushed_file(&policy, &inbox_dir, &target_path, &staged_path, ov)
+            .await
+        {
+            Ok(path) => FileOpResponse {
+                request_id,
+                ok: true,
+                path,
+                bytes_len: bytes_transferred,
+                blake3_hex: Some(blake3_hex),
+                denial_reason: None,
+                error: None,
+            },
+            Err((path, reason, err)) => failed_file_op(request_id, path, Some(reason), err),
+        };
+        finish_file_op(served, &resp);
+        let _ = session
+            .send_control(&ControlMessage::FileOpResp(Box::new(resp)))
+            .await;
     });
+}
+
+async fn commit_pushed_file(
+    policy: &PermissionPolicy,
+    inbox_dir: &Path,
+    target_path: &str,
+    staged_path: &Path,
+    overwrite: OverwritePolicy,
+) -> Result<String, (String, DenialReason, String)> {
+    let allowed = if policy.file_write {
+        validate_authorized_path(target_path, &policy.allowed_file_roots, inbox_dir)
+    } else {
+        Err((
+            DenialReason::UserDenied,
+            "remote file write is disabled on this device".to_owned(),
+        ))
+    };
+    let validated = match allowed {
+        Ok(p) => p,
+        Err((reason, err)) => {
+            let _ = tokio::fs::remove_file(staged_path).await;
+            return Err((target_path.to_owned(), reason, err));
+        }
+    };
+    let path = validated.display().to_string();
+    match commit_staged_file(staged_path, &validated, overwrite).await {
+        Ok(()) => Ok(path),
+        Err((reason, err)) => Err((path, reason, err)),
+    }
 }
 
 #[cfg(test)]

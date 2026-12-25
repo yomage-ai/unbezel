@@ -19,7 +19,7 @@
 - **Windows 和 macOS**　共用键鼠、同步剪贴板、互传文件、查看远程画面，也能邀请家人和同事使用共享茶几。接收文件默认保存在 `~/Downloads/Unbezel`，可在设置中更改。
 - **Android**　可与手机、平板或电脑配对，同步文本并互传文件，也能独立创建茶几、分享照片和便签。跨屏操控需开启本机的无障碍服务。
 - **iPhone 和 iPad**　可以独立配对、收发文件、共享文本和创建茶几，也能查看其他个人设备的画面，在支持输入的设备上点按和输入文字。
-- **CLI 与 MCP**　脚本或 AI 可复用本机的连接，按授权范围截屏、操作界面、执行命令或读写文件。远端截屏、自动化输入和命令执行默认关闭。桌面端可在「设置 → 远程访问」勾选需要的权限，点「保存授权」生效，也可查看调用记录和撤销授权。
+- **CLI 与 MCP**　脚本或 AI 可复用本机的连接，按授权范围截屏、操作界面、执行命令或读写文件。新的调用端第一次操作前，需在桌面端点「允许」。截屏、自动化输入、命令执行和使用 SSH 主机默认关闭，可在「设置 → 远程访问」勾选，点「保存授权」生效。同一页也可查看调用记录和撤销授权。脚本只能收紧权限，不能放宽。
 
 ## 常见使用场景
 
@@ -69,12 +69,16 @@ Mac、Windows、Android、iPhone 和 iPad 都可以发起共享。选择对方�
 ### 3. 让 AI（MCP）或脚本操作你的另一台真机
 在本机保持桌面端运行，在目标设备按需开启「查看画面与截屏」「远端键鼠输入」或「执行远程命令」权限。
 
-在桌面端「设置 → 远程访问 → AI 接入 · MCP」点击 **复制 MCP 配置**，粘贴到支持 stdio MCP 的客户端（如 T3 Code、Claude Desktop、Cursor 等），启动命令为本机 `unbezel-cli` 路径，参数为 `mcp`。当前提供 13 个工具：
-- 设备与状态：`unbezel_peers`、`unbezel_state`、`unbezel_capabilities`、`unbezel_ssh_hosts`、`unbezel_activity`
+在桌面端「设置 → 远程访问 → AI 接入 · MCP」点击 **复制 MCP 配置**，粘贴到支持 stdio MCP 的客户端（如 T3 Code、Claude Desktop、Cursor 等），启动命令为本机 `unbezel-cli` 路径，参数为 `mcp`。当前提供 14 个工具：
+- 设备与状态：`unbezel_peers`、`unbezel_state`、`unbezel_capabilities`、`unbezel_ssh_hosts`、`unbezel_activity`、`unbezel_logs`
 - 画面与交互：`unbezel_screenshot`、`unbezel_pointer`、`unbezel_keyboard`、`unbezel_clipboard`、`unbezel_focus`
 - 命令与文件：`unbezel_exec`、`unbezel_file_push`、`unbezel_file_pull`
 
-也可以直接用命令行 `ctl` 调用：
+客户端第一次操作设备时，桌面端顶部会询问是否允许。允许后，它可以使用本机和目标设备各自开放的权限。目标设备的调用记录会写明是哪台设备上的哪个调用端。通过 `ssh:<alias>` 操作其他主机，还需在本机勾选「通过 SSH 操作其他主机」。
+
+调用端的名称由它自己报告。这项确认用来避免误用，不能防住以你的账户运行的恶意程序。
+
+也可以直接用命令行 `ctl` 调用，第一次同样需要允许：
 
 ```bash
 # 查看已连接设备与 SSH 主机

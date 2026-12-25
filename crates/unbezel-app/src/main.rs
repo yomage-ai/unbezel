@@ -25,8 +25,9 @@ use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
 use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
 use unbezel_proto::{
-    CirclePreset, DeviceUpdateStatus, Edge, PermissionPolicy, Platform, UpdateStage,
+    CallerKind, CirclePreset, DeviceUpdateStatus, Edge, PermissionPolicy, Platform, UpdateStage,
 };
+use unbezel_runtime::CallerRecord;
 
 use crate::backend::{
     LaunchOptions, TraySnapshot, UiCommand, UiEventSink, UiPushEvent, UiTarget, spawn_backend,
@@ -206,7 +207,8 @@ struct UnbezelApp {
     // Granular Permission Policy form (live-synced when backend policy changes)
     policy_draft: PermissionPolicy,
     policy_roots_input: String,
-    policy_synced_snapshot: Option<PermissionPolicy>,
+    ssh_draft: bool,
+    policy_synced_snapshot: Option<(PermissionPolicy, bool)>,
 
     // Logs & pending notifications
     logs: Vec<LogEntryInfo>,
@@ -297,6 +299,7 @@ impl UnbezelApp {
             net_doctor_report: None,
             policy_draft: PermissionPolicy::default(),
             policy_roots_input: String::new(),
+            ssh_draft: false,
             policy_synced_snapshot: None,
             logs: Vec::new(),
             log_filter: LogFilter::All,
@@ -543,8 +546,10 @@ impl UnbezelApp {
         }
 
         // Keep unsaved choices until the backend policy itself changes.
-        if self.policy_synced_snapshot.as_ref() != Some(&next.permission_policy) {
-            self.policy_synced_snapshot = Some(next.permission_policy.clone());
+        let saved = (next.permission_policy.clone(), next.allow_ssh);
+        if self.policy_synced_snapshot.as_ref() != Some(&saved) {
+            self.policy_synced_snapshot = Some(saved);
+            self.ssh_draft = next.allow_ssh;
             self.policy_draft = next.permission_policy.clone();
             self.policy_roots_input = next.permission_policy.allowed_file_roots.join(", ");
         }
@@ -1369,6 +1374,16 @@ impl UnbezelApp {
             });
         }
 
+        if let Some(caller) = self
+            .snap
+            .callers
+            .iter()
+            .find(|c| c.awaiting_approval)
+            .cloned()
+        {
+            self.render_caller_request(ui, &caller);
+        }
+
         // Pending incoming LAN Shared Circle invitation banner
         if let Some(inv) = self.snap.pending_circle_invites.first().cloned() {
             let owner_text = if inv.inviter_owner.trim().is_empty() {
@@ -1443,6 +1458,57 @@ impl UnbezelApp {
         }
 
         self.render_inbound_request(ui);
+    }
+
+    /// A script or AI client wants to act for the first time.
+    fn render_caller_request(&mut self, ui: &mut Ui<'_>, caller: &CallerRecord) {
+        let theme = ui.theme();
+        let title = format!("「{}」想通过 Unbezel 操作设备", caller.caller_id);
+        ui.row().w_fill().px(20).pt(10).children(|ui| {
+            ui.row()
+                .w_fill()
+                .px(14)
+                .py(10)
+                .gap(10)
+                .rounded(14)
+                .bg(Color::hex(0xFFFBEB))
+                .border(1, theme.warning.alpha(0.45))
+                .shadow(12, 3, a_card_shadow())
+                .items_center()
+                .justify_between()
+                .children(|ui| {
+                    render_section_badge(
+                        ui,
+                        IconName::Shield,
+                        theme.warning.alpha(0.18),
+                        Color::hex(0xB45309),
+                    );
+                    ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                        ui.text(&title)
+                            .w_fill()
+                            .text_sm()
+                            .font_semibold()
+                            .truncate()
+                            .tooltip(&title);
+                        ui.text("允许后，它能用已开启的权限，也能操作你的其他设备。不认识就拒绝。")
+                            .w_fill()
+                            .text_sm()
+                            .muted();
+                    });
+                    ui.row().gap(6).children(|ui| {
+                        if ui.button("允许").primary().small().clicked() {
+                            self.send(UiCommand::ApproveCaller {
+                                caller_id: caller.caller_id.clone(),
+                            });
+                        }
+                        if ui.button("拒绝").danger().small().clicked() {
+                            self.send(UiCommand::RevokeCaller {
+                                caller_id: caller.caller_id.clone(),
+                            });
+                        }
+                    });
+                });
+        });
     }
 
     fn review_pair(&mut self, pair: PendingPairModal) {
@@ -3160,14 +3226,17 @@ impl UnbezelApp {
                                 .filter(|s| !s.is_empty())
                                 .map(ToOwned::to_owned)
                                 .collect();
-                            self.send(UiCommand::SetPermissionPolicy { policy });
+                            self.send(UiCommand::SetPermissionPolicy {
+                                policy,
+                                allow_ssh: self.ssh_draft,
+                            });
                         }
                     });
 
                 ui.separator();
 
                 let policy = &mut self.policy_draft;
-                ui.row().w_fill().gap(16).children(|ui| {
+                ui.row().w_fill().gap(16).items_stretch().children(|ui| {
                     ui.column()
                         .w(Sizing::FILL)
                         .p(12)
@@ -3200,6 +3269,8 @@ impl UnbezelApp {
                             ui.text("其他操作").text_sm().font_semibold().muted();
                             ui.checkbox(&mut policy.clipboard, "读写剪贴板");
                             ui.checkbox(&mut policy.command_exec, "执行远程命令");
+                            ui.checkbox(&mut self.ssh_draft, "通过 SSH 操作其他主机")
+                                .tooltip("允许脚本和 AI 使用本机的 SSH 配置执行命令、传输文件");
                         });
                 });
                 if policy.file_read || policy.file_write {
@@ -3265,11 +3336,14 @@ impl UnbezelApp {
                                             .muted();
                                         if caller.revoked {
                                             ui.badge("已撤销").danger();
+                                        } else if !caller.approved {
+                                            ui.badge("待允许").warning();
                                         }
                                     });
-                                    if caller.revoked {
-                                        if ui.button("恢复").outline().small().clicked() {
-                                            self.send(UiCommand::RestoreCaller {
+                                    if !caller.approved {
+                                        let label = if caller.revoked { "恢复" } else { "允许" };
+                                        if ui.button(label).outline().small().clicked() {
+                                            self.send(UiCommand::ApproveCaller {
                                                 caller_id: caller.caller_id.clone(),
                                             });
                                         }
@@ -3292,12 +3366,34 @@ impl UnbezelApp {
                 if !records.is_empty() {
                     ui.collapsible("查看最近操作审计记录").children(|ui| {
                         ui.column().gap(4).pt(6).children(|ui| {
-                            for rec in records.iter().take(10) {
-                                let status = if rec.ok { "允许" } else { "拒绝" };
+                            for rec in records.iter().take(20) {
+                                let status = match (rec.ok, rec.denial_reason) {
+                                    (true, _) => "成功",
+                                    (false, Some(_)) => "拒绝",
+                                    (false, None) => "失败",
+                                };
+                                let caller = match (&rec.source_device, rec.caller_kind) {
+                                    (Some(device), CallerKind::HumanUi) => {
+                                        format!("{device} 上的用户")
+                                    }
+                                    (Some(device), CallerKind::RemotePeer) => {
+                                        format!("{device}（版本较旧，未提供调用端）")
+                                    }
+                                    (Some(device), _) => {
+                                        format!("{device} 上的 {}", rec.caller_id)
+                                    }
+                                    (None, CallerKind::HumanUi) => "你".to_owned(),
+                                    (None, _) => rec.caller_id.clone(),
+                                };
+                                let times = if rec.count > 1 {
+                                    format!(" ×{}", rec.count)
+                                } else {
+                                    String::new()
+                                };
                                 ui.text(format!(
-                                    "[{}] {} -> {} · {}（{}）· {}",
+                                    "[{}] {} -> {} · {}{times}（{}）· {}",
                                     format_time_hms(rec.timestamp_ms),
-                                    rec.caller_id,
+                                    caller,
                                     rec.target_device,
                                     rec.operation,
                                     status,

@@ -14,7 +14,7 @@ description: 在真实运行的 Unbezel 桌面端上验证改动。启动一个�
 以下命令在仓库根目录执行，后文用 `V` 代指 `python .claude/skills/verify-unbezel/scripts/instance.py`。
 
 1. **构建**　`cargo build -p unbezel-app -p unbezel-cli`。改完代码要重新构建。Windows 上要先停掉实例，否则程序文件被占用。
-2. **启动**　`V start`。打印 `ready` 表示应用已能应答，不只是进程存在。桌面上会出现一个窗口。
+2. **启动**　`V start`。打印 `ready` 表示应用已能应答，不只是进程存在。桌面上会出现一个窗口。脚本不能给自己开放权限，需要时在启动前写入：`V start --approve cli --grant command_exec`，两个参数都可重复，也可用于保留的状态。
 3. **体检**　`V doctor`。确认是本次启动的进程，且路径都在隔离目录内。结果出乎意料时先跑这一步。
 4. **操作**　按[功能地图](features/README.md)选对应的功能，用 `V ctl …` 执行。
 5. **截图**　`V shot <名称>`。只画出该窗口的内容，不会截到桌面上的其他东西。仅支持 Windows。

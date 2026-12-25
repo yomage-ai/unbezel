@@ -8,7 +8,7 @@ use crate::{
     device::{DeviceId, DeviceInfo, DisplaySpec},
     diag::RemoteDiagnosticsResponse,
     ops::{
-        DeviceCapabilityReport, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
+        CallerIdentity, DeviceCapabilityReport, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
         RemoteCommandRequest, RemoteCommandResult,
     },
     payload::{InlineClipboard, PayloadId, PayloadOffer, ShelfItem},
@@ -391,4 +391,10 @@ pub enum ControlMessage {
     /// Whether this device's screen is on (negotiated via probe). The pointer cannot enter a
     /// screen that is off, while clipboard and file transfers keep working.
     ScreenActive(bool),
+    /// Who is behind the request with this ID, sent right before it (negotiated via probe).
+    /// The peer's own claim, kept for the activity log. It grants nothing.
+    RequestCaller {
+        request_id: u64,
+        caller: Box<CallerIdentity>,
+    },
 }

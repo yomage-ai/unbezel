@@ -2,6 +2,8 @@
 """Run a throwaway Unbezel desktop instance next to the user's own and collect evidence from it.
 
     instance.py start                 launch, or relaunch on the state a previous stop kept
+        --grant <permission>          open a permission first, as the user would in the settings
+        --approve <caller>            allow a CLI or MCP caller to act, likewise
     instance.py doctor                is this instance ours, alive and isolated?
     instance.py ctl <subcommand> ...  unbezel-cli ctl against it, saved as evidence
     instance.py shot <label>          capture its window, and nothing else on the screen
@@ -38,6 +40,10 @@ SAFE_CONFIG = {
     "table_drawer_mode": "off",
     "win_elevated_input": False,
 }
+
+
+# Must match PermissionPolicy. SSH is left out: it would reach the user's own hosts.
+PERMISSIONS = ["screenshot", "input", "clipboard", "file_read", "file_write", "command_exec"]
 
 
 class Instance:
@@ -96,7 +102,7 @@ class Instance:
                 found.append(f"{key} is outside the isolated folder: {status[key]}")
         return found
 
-    def start(self) -> None:
+    def start(self, grants: list[str], callers: list[str]) -> None:
         if self.pid() is not None:
             sys.exit("error: already running; use doctor, or stop it first")
         for binary in (self.app, self.cli):
@@ -105,8 +111,14 @@ class Instance:
         self.home.mkdir(parents=True, exist_ok=True)
         self.evidence.mkdir(parents=True, exist_ok=True)
         config = self.home / "app-config.json"
-        if not config.exists():
-            config.write_text(json.dumps({"device_id": self.name, **SAFE_CONFIG}), encoding="utf-8")
+        if config.exists():
+            settings = json.loads(config.read_text(encoding="utf-8"))
+        else:
+            settings = {"device_id": self.name, **SAFE_CONFIG}
+        # Only the user can open these, by hand in the window, so they are set before it runs.
+        settings.setdefault("permission_policy", {}).update(dict.fromkeys(grants, True))
+        settings["approved_callers"] = sorted({*settings.get("approved_callers", []), *callers})
+        config.write_text(json.dumps(settings), encoding="utf-8")
         with (self.evidence / "app.log").open("ab") as log:
             app = subprocess.Popen(
                 [str(self.app)], env=self.env, cwd=self.home, stdin=subprocess.DEVNULL,
@@ -259,7 +271,9 @@ def main() -> None:
     parser.add_argument("--name", default="verify", help="also the instance's device name")
     parser.add_argument("--profile", default="debug", choices=["debug", "release"])
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("start")
+    start = commands.add_parser("start")
+    start.add_argument("--grant", action="append", default=[], choices=PERMISSIONS)
+    start.add_argument("--approve", action="append", default=[], metavar="CALLER")
     commands.add_parser("doctor")
     commands.add_parser("ctl").add_argument("args", nargs=argparse.REMAINDER)
     commands.add_parser("shot").add_argument("label")
@@ -268,7 +282,7 @@ def main() -> None:
     instance = Instance(args.name, args.profile)
 
     if args.command == "start":
-        instance.start()
+        instance.start(args.grant, args.approve)
     elif args.command == "stop":
         instance.stop(args.keep_state)
     elif problems := instance.problems():

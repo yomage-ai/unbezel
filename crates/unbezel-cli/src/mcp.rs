@@ -564,7 +564,7 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "unbezel_peers",
-            "description": "List the local machine and any connected remote unbezel peer (ID, OS platform, display logical/physical geometry, and whether remote --allow-agent control is enabled).",
+            "description": "List the local machine and any connected remote unbezel peer (ID, OS platform, display logical/physical geometry, and whether the peer allows remote control).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -680,7 +680,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "unbezel_exec",
-            "description": "Execute a single command on a paired peer (native QUIC shell when enabled) or configured SSH host (`ssh:<alias>`), returning separated stdout, stderr, exit_code, execution_account, and outcome without auto-retrying.",
+            "description": "Execute a single command on a paired peer (native QUIC shell when enabled) or configured SSH host (`ssh:<alias>`, when the user allows SSH), returning separated stdout, stderr, exit_code, execution_account, and outcome without auto-retrying.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
