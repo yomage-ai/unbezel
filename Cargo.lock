@@ -3562,7 +3562,7 @@ checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unbezel-android"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "jni 0.21.1",
  "serde_json",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-app"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "base64 0.22.1",
  "cpui",
@@ -3603,7 +3603,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-cli"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
@@ -3617,7 +3617,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-core"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -3626,7 +3626,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-ios"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "serde_json",
  "tokio",
@@ -3638,7 +3638,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-mobile"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -3651,7 +3651,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-perf"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "blake3",
  "serde",
@@ -3666,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-platform"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "png",
  "serde",
@@ -3680,7 +3680,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-proto"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "postcard",
  "serde",
@@ -3689,7 +3689,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-runtime"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3710,7 +3710,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-transport"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "base64 0.22.1",
  "blake3",
