@@ -391,4 +391,6 @@ pub enum ControlMessage {
     /// Whether this device's screen is on (negotiated via probe). The pointer cannot enter a
     /// screen that is off, while clipboard and file transfers keep working.
     ScreenActive(bool),
+    /// Negotiated separately so older decoders never see this variant.
+    DesktopMonitors(DisplaySpec, Vec<crate::MonitorRect>),
 }

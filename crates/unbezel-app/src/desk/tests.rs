@@ -34,6 +34,7 @@ impl Desk {
             generation: 0,
             layout_conflict: false,
             screen_off: false,
+            monitors: Vec::new(),
             device: device("Studio", Platform::Windows),
             fingerprint: "A123".into(),
             origin_x_mm: local.display.physical_width_mm,
@@ -1362,4 +1363,44 @@ fn workspace_capsule_stays_centered_across_header_states() {
     desk.center("收回键鼠   Esc × 2");
     desk.center("传输记录");
     desk.center("设置");
+}
+
+#[test]
+fn monitor_panels_share_one_device_and_leave_the_gap_empty() {
+    use unbezel_proto::MonitorRect;
+    for (width, height) in [(920., 620.), (1180., 780.)] {
+        let mut desk = Desk::new();
+        desk.surface = cpui::Offscreen::new(width, height, 1.).unwrap();
+        desk.app.snap.connected_peers[0].monitors = vec![
+            MonitorRect { x: 0, y: 0, width: 960, height: 1080 },
+            MonitorRect { x: 960, y: 0, width: 960, height: 540 },
+        ];
+        desk.render();
+        let (x, y) = desk.center(CANVAS);
+        let scale = ((height * 0.44_f32).clamp(264., 440.) - 116.) / 1.4;
+        let right = x + scale * (1920. / 1080.) * 0.75;
+        let panel = (right, y - 6. - scale * 0.25);
+        let gap = (right, y - 6. + scale * 0.22);
+        desk.click(panel);
+        assert_eq!(desk.app.selected_peer_id.as_deref(), Some("Studio"));
+        desk.click(gap);
+        assert!(desk.app.selected_peer_id.is_none());
+        assert!(desk.commands.try_recv().is_err());
+        desk.ctx.input.pointer = Some(panel);
+        desk.ctx.input.file_hover = true;
+        desk.render();
+        desk.ctx.input.file_hover = false;
+        desk.ctx.input.dropped.push("second.txt".into());
+        desk.render();
+        assert!(matches!(desk.commands.try_recv(), Ok(UiCommand::SendFiles {recipient,..}) if recipient.id == "Studio"));
+
+        desk.ctx.input.pointer = Some(gap);
+        desk.ctx.input.file_hover = true;
+        desk.render();
+        desk.ctx.input.file_hover = false;
+        desk.ctx.input.dropped.push("gap.txt".into());
+        desk.render();
+        assert!(desk.commands.try_recv().is_err());
+        desk.click(desk.center("取消"));
+    }
 }

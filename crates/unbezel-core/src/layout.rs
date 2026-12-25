@@ -62,6 +62,7 @@ pub const fn default_alignment_for_edge(edge: Edge) -> Alignment {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlacedDevice {
     pub info: DeviceInfo,
+    monitors: Vec<unbezel_proto::MonitorRect>,
     pub origin_x_mm: f32,
     pub origin_y_mm: f32,
 }
@@ -70,9 +71,40 @@ impl PlacedDevice {
     pub fn new(info: DeviceInfo, origin_x_mm: f32, origin_y_mm: f32) -> Self {
         Self {
             info,
+            monitors: Vec::new(),
             origin_x_mm,
             origin_y_mm,
         }
+    }
+
+    pub fn monitors(&self) -> &[unbezel_proto::MonitorRect] {
+        &self.monitors
+    }
+
+    pub(crate) fn primary_center(&self) -> (f32, f32) {
+        self.monitors.first().map_or_else(
+            || (self.info.display.pixel_width as f32 * 0.5, self.info.display.pixel_height as f32 * 0.5),
+            |m| (m.x as f32 + m.width as f32 * 0.5, m.y as f32 + m.height as f32 * 0.5),
+        )
+    }
+
+    pub fn contains_pixel(&self, x: f32, y: f32) -> bool {
+        self.monitors.is_empty() || self.monitors.iter().any(|m| m.contains(x, y))
+    }
+
+    /// The OS clips motion into empty corners. Keep our relative cursor on
+    /// the current panel until it reaches an actual adjacent panel.
+    pub(crate) fn clip_motion(&self, from: (f32, f32), to: (f32, f32)) -> (f32, f32) {
+        if self.contains_pixel(to.0, to.1) {
+            return to;
+        }
+        let Some(m) = self.monitors.iter().find(|m| m.contains(from.0, from.1)) else {
+            return self.primary_center();
+        };
+        (
+            to.0.clamp(m.x as f32, (m.x + m.width - 1) as f32),
+            to.1.clamp(m.y as f32, (m.y + m.height - 1) as f32),
+        )
     }
 
     pub fn left_mm(&self) -> f32 {
@@ -256,14 +288,22 @@ impl SpaceLayout {
         id: &DeviceId,
         display: DisplaySpec,
     ) -> Result<(), CoreError> {
-        if !display.is_valid() {
+        self.update_desktop(id, display, Vec::new())
+    }
+
+    pub fn update_desktop(
+        &mut self,
+        id: &DeviceId,
+        display: DisplaySpec,
+        monitors: Vec<unbezel_proto::MonitorRect>,
+    ) -> Result<(), CoreError> {
+        if !display.is_valid() || !unbezel_proto::MonitorRect::valid_layout(&monitors, display) {
             return Err(CoreError::InvalidDisplay(id.clone()));
         }
-        let dev = self
-            .devices
-            .get_mut(id)
+        let dev = self.devices.get_mut(id)
             .ok_or_else(|| CoreError::DeviceNotFound(id.clone()))?;
         dev.info.display = display;
+        dev.monitors = monitors;
         Ok(())
     }
 
@@ -313,7 +353,12 @@ impl SpaceLayout {
             }
         };
 
-        let placed = PlacedDevice::new(device.clone(), origin_x_mm, origin_y_mm);
+        let mut placed = PlacedDevice::new(device.clone(), origin_x_mm, origin_y_mm);
+        if let Some(existing) = self.devices.get_mut(&device.id)
+            && existing.info.display == device.display
+        {
+            placed.monitors = std::mem::take(&mut existing.monitors);
+        }
         self.devices.insert(device.id, placed.clone());
         Ok(placed)
     }
@@ -337,6 +382,9 @@ impl SpaceLayout {
     ) -> Option<CrossingMatch> {
         if self.is_blocked(from_id) { return None; }
         let from = self.devices.get(from_id)?;
+        if !from.contains_pixel(cursor_x_px, cursor_y_px) {
+            return None;
+        }
         let (gx_mm, gy_mm) = from.pixel_to_global_mm(cursor_x_px, cursor_y_px);
 
         let mut best: Option<(f32, CrossingMatch)> = None;
@@ -395,6 +443,9 @@ impl SpaceLayout {
             let (mut entry_x_px, mut entry_y_px) =
                 candidate.global_mm_to_pixel(entry_x_mm, entry_y_mm);
 
+            if !candidate.contains_pixel(entry_x_px, entry_y_px) {
+                continue;
+            }
             let max_x = (candidate.info.display.pixel_width.saturating_sub(1)) as f32;
             let max_y = (candidate.info.display.pixel_height.saturating_sub(1)) as f32;
             match entry_edge {
@@ -404,6 +455,9 @@ impl SpaceLayout {
                 Edge::Bottom => entry_y_px = (max_y - ENTRY_INSET_PX).max(0.0),
             }
 
+            if !candidate.contains_pixel(entry_x_px, entry_y_px) {
+                continue;
+            }
             let matched = CrossingMatch {
                 target_device: candidate.info.id.clone(),
                 entry_edge,
@@ -436,6 +490,32 @@ mod tests {
     use unbezel_proto::{DeviceCapabilities, DeviceRole, DisplaySpec, Platform};
 
     use super::*;
+
+    #[test]
+    fn monitor_gaps_block_crossing_and_motion_but_real_edges_stay_open() {
+        use unbezel_proto::MonitorRect;
+        let mut layout = SpaceLayout::new();
+        let win = win_27_4k();
+        let mut mac = mac_14_retina();
+        mac.display = win.display;
+        layout.add_device(PlacedDevice::new(win.clone(), 0., 0.)).unwrap();
+        layout.add_device(PlacedDevice::new(mac.clone(), win.display.physical_width_mm, 0.)).unwrap();
+        let panels = vec![
+            MonitorRect { x: 0, y: 0, width: 1920, height: 2160 },
+            MonitorRect { x: 1920, y: 0, width: 1920, height: 1080 },
+        ];
+        layout.update_desktop(&win.id, win.display, panels).unwrap();
+        let desk = layout.get(&win.id).unwrap();
+        assert_eq!(desk.primary_center(), (960., 1080.));
+        assert_eq!(desk.clip_motion((1918., 1500.), (1921., 1510.)), (1919., 1510.));
+        assert_eq!(desk.clip_motion((1918., 150.), (1921., 160.)), (1921., 160.));
+        for (id, edge, x) in [(&win.id, Edge::Right, 3839.), (&mac.id, Edge::Left, 0.)] {
+            assert!(layout.find_crossing(id, edge, x, 1500.).is_none());
+            assert!(layout.find_crossing(id, edge, x, 500.).is_some());
+        }
+        layout.update_device_display(&win.id, win.display).unwrap();
+        assert!(layout.find_crossing(&mac.id, Edge::Left, 0., 1500.).is_some());
+    }
 
     fn win_27_4k() -> DeviceInfo {
         DeviceInfo::new(

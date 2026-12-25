@@ -3,6 +3,8 @@
 //! All OS-specific `unsafe` FFI calls are strictly confined to `win.rs` and `mac.rs`.
 
 pub mod capture;
+mod desktop;
+pub use desktop::{DesktopGeometry, query_desktop};
 pub mod error;
 pub mod keymap_mac;
 pub mod keymap_win;

@@ -4886,7 +4886,9 @@ impl App for UnbezelApp {
                 if already_open {
                     app.close_window(win);
                 }
-                let display = self.snap.local_device.as_ref().map(|d| d.display);
+                let display = self.snap.local_device.as_ref().map(|d| {
+                    unbezel_platform::DesktopGeometry::drawer_display(d.display, &self.snap.local_monitors)
+                });
                 self.drawer.anim_t = if self.drawer.expanded { 0.01 } else { 0.0 };
                 app.open_window(
                     win,
@@ -5778,6 +5780,7 @@ mod tests {
                     generation: 0,
                     layout_conflict: false,
                     screen_off: false,
+                    monitors: Vec::new(),
                     device: DeviceInfo::new(
                         DeviceId::new("phone"),
                         name,

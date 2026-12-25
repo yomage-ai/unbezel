@@ -3632,7 +3632,9 @@ pub(crate) fn render_table_drawer(
         state.begin_expand_transient(Instant::now());
     }
 
-    let display = snap.local_device.as_ref().map(|d| d.display);
+    let display = snap.local_device.as_ref().map(|d| {
+        unbezel_platform::DesktopGeometry::drawer_display(d.display, &snap.local_monitors)
+    });
     let (win_w, win_h) = ui.window_size();
 
     let mode = snap.table_drawer_mode;

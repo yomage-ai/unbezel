@@ -281,6 +281,7 @@ pub(crate) struct AppSnapshot {
     pub(crate) protocol_version: u16,
     pub(crate) version_mismatches: Vec<VersionMismatchNotice>,
     pub(crate) local_device: Option<DeviceInfo>,
+    pub(crate) local_monitors: Vec<unbezel_proto::MonitorRect>,
     pub(crate) fingerprint: String,
     pub(crate) owner_label: String,
     pub(crate) circles: Vec<CircleInfo>,
@@ -378,6 +379,7 @@ impl Default for AppSnapshot {
             protocol_version: PROTOCOL_VERSION,
             version_mismatches: Vec::new(),
             local_device: None,
+            local_monitors: Vec::new(),
             fingerprint: String::new(),
             owner_label: "我".to_owned(),
             circles: Vec::new(),
@@ -688,12 +690,10 @@ pub(crate) fn platform_enum_label(platform: Option<Platform>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
 
     #[test]
     fn screen_layout_excludes_pocket_unpaired_disconnected_and_paused_peers() {
-        use unbezel_proto::{
-            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
-        };
         let mut snap = AppSnapshot::default();
         for (id, role) in [
             ("desktop", DeviceRole::Control),
@@ -716,6 +716,7 @@ mod tests {
                 generation: 0,
                 layout_conflict: false,
                 screen_off: false,
+                monitors: Vec::new(),
                 device: DeviceInfo::new(
                     DeviceId::new(id),
                     id.to_owned(),
@@ -739,9 +740,6 @@ mod tests {
 
     #[test]
     fn screen_position_overlaps_ignores_invisible_pocket_and_circle_peers() {
-        use unbezel_proto::{
-            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
-        };
         let mut snap = AppSnapshot {
             local_device: Some(DeviceInfo::new(
                 DeviceId::new("小丁"),
@@ -813,6 +811,7 @@ mod tests {
                 generation: 0,
                 layout_conflict: false,
                 screen_off: false,
+                monitors: Vec::new(),
                 device: DeviceInfo::new(
                     DeviceId::new(id),
                     id,

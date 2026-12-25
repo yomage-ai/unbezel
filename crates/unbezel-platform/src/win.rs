@@ -386,6 +386,27 @@ pub fn drag_monitors() -> Vec<DragMonitor> {
     screens
 }
 
+pub(crate) fn desktop_geometry(display: DisplaySpec) -> Option<crate::DesktopGeometry> {
+    let (vx, vy, w, h, pw, ph) = query_virtual_desktop_metrics();
+    if (w, h) != (display.pixel_width, display.pixel_height) {
+        return None;
+    }
+    let rects = drag_monitors().into_iter().map(|m| (
+        m.origin.0 as i32 + vx, m.origin.1 as i32 + vy, m.size.0 as u32, m.size.1 as u32,
+    )).collect();
+    let primary = DisplaySpec {
+        physical_width_mm: pw as f32 / display.px_per_mm_x(),
+        physical_height_mm: ph as f32 / display.px_per_mm_y(),
+        ..display
+    };
+    let mut desktop = crate::DesktopGeometry::from_native(primary, rects)?;
+    if (desktop.display.pixel_width, desktop.display.pixel_height) != (w, h) {
+        return None;
+    }
+    desktop.display = display;
+    Some(desktop)
+}
+
 pub fn pointer_on_monitor() -> Option<(usize, f32, f32)> {
     let mut point = POINT { x: 0, y: 0 };
     // SAFETY: the output is a live POINT and the metrics are read-only.

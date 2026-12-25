@@ -139,6 +139,12 @@ pub trait InputInjector: Send + Sync + std::fmt::Debug {
     /// Updates cached display bounds used for cursor clamping / absolute warping.
     fn update_display_bounds(&self, _display: unbezel_proto::DisplaySpec) {}
 
+    /// Input on macOS is relative to the primary panel, even if a display
+    /// extends the desktop into negative coordinates.
+    fn update_desktop_bounds(&self, display: unbezel_proto::DisplaySpec, _primary_offset: (f32, f32)) {
+        self.update_display_bounds(display);
+    }
+
     /// Cumulative count of OS-level injection denials (e.g., Windows UIPI blocking `SendInput`).
     fn uipi_blocked_count(&self) -> u64 {
         0

@@ -30,7 +30,7 @@ use tokio::{
 use unbezel_platform::{
     PermissionKind, WindowsElevatedInputStatus, check_os_permissions,
     connect_windows_elevated_input, disconnect_windows_elevated_input, open_permission_settings,
-    query_primary_display, refresh_windows_elevated_input_status, remove_windows_elevated_input,
+    query_desktop, refresh_windows_elevated_input_status, remove_windows_elevated_input,
     request_os_permission, setup_windows_elevated_input, start_native_platform,
     windows_elevated_input_status,
 };
@@ -651,6 +651,7 @@ struct BackendState {
     proxy: UiEventSink,
     config: AppConfig,
     local_device: DeviceInfo,
+    local_monitors: Vec<unbezel_proto::MonitorRect>,
     identity: NodeIdentity,
     trust_store: TrustStore,
     fingerprint: String,
@@ -755,7 +756,8 @@ async fn run_backend(
         }
     };
     let default_id = config.device_id.clone();
-    let display = query_primary_display();
+    let desktop = query_desktop();
+    let display = desktop.display;
     let local_device = DeviceInfo::new(
         DeviceId::new(default_id.as_str()),
         format!("Unbezel ({default_id})"),
@@ -822,6 +824,7 @@ async fn run_backend(
         proxy,
         config,
         local_device,
+        local_monitors: desktop.monitors,
         identity,
         trust_store,
         fingerprint,
@@ -958,12 +961,14 @@ async fn run_backend(
                     st.try_init_platform().await;
                     maybe_auto_start_listener(&mut st).await;
                 }
-                let latest_display = query_primary_display();
-                if latest_display.is_valid() && latest_display != st.local_device.display {
+                let desktop = query_desktop();
+                let latest_display = desktop.display;
+                if latest_display.is_valid() && (latest_display != st.local_device.display || desktop.monitors != st.local_monitors) {
                     st.local_device.display = latest_display;
+                    st.local_monitors.clone_from(&desktop.monitors);
                     *st.daemon_state.local_device.write().await = st.local_device.clone();
                     if let Some(ref hub) = st.hub_client {
-                        let _ = hub.update_local_display(latest_display);
+                        let _ = hub.send(HubCommand::UpdateDesktop(desktop));
                     }
                     st.push_log(
                         "info",
@@ -1013,6 +1018,12 @@ impl BackendState {
                     match DeskHubRuntime::spawn(self.local_device.clone(), services, rx, cfg) {
                         Ok(mut handle) => {
                             let client = handle.client();
+                            if !self.local_monitors.is_empty() {
+                                let _ = client.send(HubCommand::UpdateDesktop(unbezel_platform::DesktopGeometry {
+                                    display: self.local_device.display,
+                                    monitors: self.local_monitors.clone(),
+                                }));
+                            }
                             if self.inbox_dir != default_inbox {
                                 let _ = client.send(HubCommand::SetInboxDir {
                                     path: self.inbox_dir.clone(),
@@ -1438,6 +1449,7 @@ impl BackendState {
             "protocol_version": PROTOCOL_VERSION,
             "version_mismatches": self.version_mismatches,
             "local_device": self.local_device,
+            "local_monitors": self.local_monitors,
             "fingerprint": self.fingerprint,
             "owner_label": self.config.owner_label,
             "circles": [],
@@ -5178,6 +5190,7 @@ mod tests {
             generation: 0,
             layout_conflict: false,
             screen_off: false,
+            monitors: Vec::new(),
             device: DeviceInfo::new(
                 DeviceId::new(id),
                 id,

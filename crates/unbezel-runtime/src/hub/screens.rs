@@ -5,13 +5,16 @@ use crate::personal::{
     PersonalSpace,
     layout::{Point, Screen, ScreenId},
 };
+use crate::telemetry::FlightEventKind;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 use tokio::sync::mpsc;
 use unbezel_core::EngineInput;
-use unbezel_proto::{ControlMessage, DeviceId, DisplaySpec};
+use unbezel_proto::{ControlMessage, DeviceId, DisplaySpec, MonitorRect, Platform};
+
+pub(super) const MONITOR_PROBE: &str = "__unbezel_cap_monitors_v1__";
 
 struct Job {
     screens: Vec<Screen>,
@@ -237,6 +240,129 @@ impl DeskHubRuntime {
                 target: self.local_device.id.clone(),
                 now_ms: self.now_ms(),
             });
+        }
+    }
+}
+
+impl DeskHubRuntime {
+    pub(super) fn negotiate_monitors(&mut self, id: &DeviceId) {
+        let Some(peer) = self.peers.get_mut(id) else {
+            return;
+        };
+        if peer.session.personal_link().is_none() || peer.supports_monitors {
+            return;
+        }
+        peer.supports_monitors = true;
+        if let Some(local) = self.engine.layout().get(&self.local_device.id)
+            && !local.monitors().is_empty()
+        {
+            let _ = self.enqueue_control(
+                id,
+                ControlMessage::DesktopMonitors(local.info.display, local.monitors().to_vec()),
+            );
+        }
+    }
+
+    pub(super) fn warp_desktop(&self, x: f32, y: f32) {
+        let _ = self
+            .injector
+            .warp_absolute(x - self.primary_offset.0, y - self.primary_offset.1);
+    }
+
+    pub(super) fn update_desktop(
+        &mut self,
+        desktop: unbezel_platform::DesktopGeometry,
+        now_ms: u64,
+    ) {
+        let unbezel_platform::DesktopGeometry { display, monitors } = desktop;
+
+        let local_id = self.local_device.id.clone();
+        match self
+            .engine
+            .update_desktop(&local_id, display, monitors.clone())
+        {
+            Ok(()) => {
+                self.local_device.display = display;
+                // Windows hooks already use virtual desktop coordinates. macOS
+                // hooks and screen capture use the top left of the main panel.
+                self.primary_offset = if self.local_device.platform == Platform::MacOs {
+                    monitors
+                        .first()
+                        .map_or((0., 0.), |m| (m.x as f32, m.y as f32))
+                } else {
+                    (0., 0.)
+                };
+                let drawer = unbezel_platform::DesktopGeometry::drawer_display(display, &monitors);
+                self.drawer_screen = unbezel_platform::DrawerScreen::query(drawer);
+                self.capture.update_display_bounds(display);
+                self.injector
+                    .update_desktop_bounds(display, self.primary_offset);
+                self.flight
+                    .record_display_update(now_ms, local_id.as_str(), display);
+                self.log_store.record(
+                    "info",
+                    "hub",
+                    format!(
+                        "local display updated: {}x{}px ({:.0}x{:.0}mm, scale={:.2})",
+                        display.pixel_width,
+                        display.pixel_height,
+                        display.physical_width_mm,
+                        display.physical_height_mm,
+                        display.scale_factor
+                    ),
+                );
+                for (id, peer) in &self.peers {
+                    let message = if peer.supports_monitors {
+                        ControlMessage::DesktopMonitors(display, monitors.clone())
+                    } else {
+                        ControlMessage::DisplayMetricsUpdated(display)
+                    };
+                    let _ = self.enqueue_control(id, message);
+                }
+                self.project_screens(true);
+                let _ = self
+                    .notify_tx
+                    .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+            }
+            Err(e) => {
+                let msg = format!("更新本机显示器参数失败: {e}");
+                self.flight.record_event(
+                    now_ms,
+                    FlightEventKind::Warning,
+                    Some(local_id.as_str()),
+                    msg.clone(),
+                );
+                let _ = self.notify_tx.send(HubNotification::Warning(msg));
+            }
+        }
+    }
+
+    pub(super) fn peer_desktop(
+        &mut self,
+        peer_id: &DeviceId,
+        display: DisplaySpec,
+        monitors: Vec<MonitorRect>,
+        now_ms: u64,
+    ) {
+        match self.engine.update_desktop(peer_id, display, monitors) {
+            Ok(()) => {
+                self.flight
+                    .record_display_update(now_ms, peer_id.as_str(), display);
+                self.project_screens(true);
+                let _ = self
+                    .notify_tx
+                    .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
+            }
+            Err(e) => {
+                let msg = format!("忽略来自 `{peer_id}` 的无效显示器参数更新: {e}");
+                self.flight.record_event(
+                    now_ms,
+                    FlightEventKind::Warning,
+                    Some(peer_id.as_str()),
+                    msg.clone(),
+                );
+                let _ = self.notify_tx.send(HubNotification::Warning(msg));
+            }
         }
     }
 }

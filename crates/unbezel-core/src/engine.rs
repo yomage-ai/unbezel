@@ -390,12 +390,29 @@ impl DeskEngine {
         id: &DeviceId,
         display: DisplaySpec,
     ) -> Result<(), CoreError> {
-        self.layout.update_device_display(id, display)?;
+        self.update_desktop(id, display, Vec::new())
+    }
+
+    /// Apply the union and panel bounds as one update, including changes
+    /// that preserve the total resolution but move the primary monitor.
+    pub fn update_desktop(
+        &mut self,
+        id: &DeviceId,
+        display: DisplaySpec,
+        monitors: Vec<unbezel_proto::MonitorRect>,
+    ) -> Result<(), CoreError> {
+        self.layout.update_desktop(id, display, monitors)?;
+        self.resistance.reset_push();
         if self.focus.active_device == *id {
             let max_x = display.pixel_width.saturating_sub(1) as f32;
             let max_y = display.pixel_height.saturating_sub(1) as f32;
             self.cursor_x_px = self.cursor_x_px.clamp(0.0, max_x);
             self.cursor_y_px = self.cursor_y_px.clamp(0.0, max_y);
+            if let Some(device) = self.layout.get(id)
+                && !device.contains_pixel(self.cursor_x_px, self.cursor_y_px)
+            {
+                (self.cursor_x_px, self.cursor_y_px) = device.primary_center();
+            }
         }
         Ok(())
     }
@@ -719,10 +736,18 @@ impl DeskEngine {
             None
         };
 
-        self.cursor_x_px = tentative_x.clamp(0.0, max_x);
-        self.cursor_y_px = tentative_y.clamp(0.0, max_y);
+        let from = (self.cursor_x_px, self.cursor_y_px);
+        let to = (tentative_x.clamp(0.0, max_x), tentative_y.clamp(0.0, max_y));
+        let clipped = active.clip_motion(from, to);
+        (self.cursor_x_px, self.cursor_y_px) = clipped;
+        let (dx_px, dy_px) = if clipped == to {
+            (dx_px, dy_px)
+        } else {
+            (clipped.0 - from.0, clipped.1 - from.1)
+        };
 
-        if let Some((edge, push_mm)) = overshot
+        if clipped == to
+            && let Some((edge, push_mm)) = overshot
             && let Some(crossing) =
                 self.layout
                     .find_crossing(&active_id, edge, self.cursor_x_px, self.cursor_y_px)
@@ -749,7 +774,7 @@ impl DeskEngine {
                 );
                 return;
             }
-        } else if overshot.is_none() {
+        } else {
             self.resistance.reset_push();
         }
 
@@ -894,8 +919,7 @@ impl DeskEngine {
             )));
             return;
         }
-        let center_x = placed.info.display.pixel_width as f32 * 0.5;
-        let center_y = placed.info.display.pixel_height as f32 * 0.5;
+        let (center_x, center_y) = placed.primary_center();
         self.resistance.record_manual_cross(now_ms);
         self.transition_focus(
             target.clone(),
@@ -920,8 +944,7 @@ impl DeskEngine {
         let Some(local) = self.layout.get(&self.local_device) else {
             return;
         };
-        let center_x = local.info.display.pixel_width as f32 * 0.5;
-        let center_y = local.info.display.pixel_height as f32 * 0.5;
+        let (center_x, center_y) = local.primary_center();
         self.resistance.record_manual_cross(now_ms);
         self.transition_focus(
             self.local_device.clone(),

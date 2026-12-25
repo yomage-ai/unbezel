@@ -129,6 +129,8 @@ const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    fn CGGetActiveDisplayList(max: u32, ids: *mut CGDirectDisplayID, count: *mut u32) -> i32;
+    fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGMainDisplayID() -> CGDirectDisplayID;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
@@ -876,6 +878,25 @@ pub fn global_pointer_position() -> Option<(f32, f32)> {
         let point = CGEventGetLocation(event);
         CFRelease(event);
         Some((point.x as f32, point.y as f32))
+    }
+}
+
+pub(crate) fn desktop_geometry(primary: DisplaySpec) -> Option<crate::DesktopGeometry> {
+    let mut ids = [0; unbezel_proto::MonitorRect::LIMIT + 1];
+    let mut count = 0;
+    // SAFETY: the array holds max entries. CoreGraphics uses the same global
+    // point coordinates here as CGEventGetLocation, even on a Retina panel.
+    unsafe {
+        if CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &raw mut count) != 0
+            || count as usize >= ids.len()
+        {
+            return None;
+        }
+        let rects = ids[..count as usize].iter().map(|&id| {
+            let r = CGDisplayBounds(id);
+            (r.origin.x as i32, r.origin.y as i32, r.size.width as u32, r.size.height as u32)
+        }).collect();
+        crate::DesktopGeometry::from_native(primary, rects)
     }
 }
 
@@ -1649,7 +1670,8 @@ impl InputCapture for MacInputCapture {
         }
     }
 
-    fn update_display_bounds(&self, display: DisplaySpec) {
+    fn update_display_bounds(&self, _display: DisplaySpec) {
+        let display = query_primary_display();
         self.globals.set_anchor(
             f64::from(display.pixel_width) * 0.5,
             f64::from(display.pixel_height) * 0.5,
@@ -1665,6 +1687,8 @@ const BUTTON_MASK_MIDDLE: u8 = 1 << 2;
 struct MacInputInjector {
     cursor_x_bits: AtomicU64,
     cursor_y_bits: AtomicU64,
+    min_x_bits: AtomicU64,
+    min_y_bits: AtomicU64,
     max_x_bits: AtomicU64,
     max_y_bits: AtomicU64,
     modifier_flags_cache: AtomicU64,
@@ -1684,6 +1708,8 @@ impl MacInputInjector {
         Self {
             cursor_x_bits: AtomicU64::new((max_x * 0.5).to_bits()),
             cursor_y_bits: AtomicU64::new((max_y * 0.5).to_bits()),
+            min_x_bits: AtomicU64::new(0),
+            min_y_bits: AtomicU64::new(0),
             max_x_bits: AtomicU64::new(max_x.to_bits()),
             max_y_bits: AtomicU64::new(max_y.to_bits()),
             modifier_flags_cache: AtomicU64::new(0),
@@ -1697,6 +1723,13 @@ impl MacInputInjector {
         }
     }
 
+    fn min_bounds(&self) -> (f64, f64) {
+        (
+            f64::from_bits(self.min_x_bits.load(Ordering::Acquire)),
+            f64::from_bits(self.min_y_bits.load(Ordering::Acquire)),
+        )
+    }
+
     fn max_bounds(&self) -> (f64, f64) {
         (
             f64::from_bits(self.max_x_bits.load(Ordering::Acquire)),
@@ -1704,14 +1737,14 @@ impl MacInputInjector {
         )
     }
 
-    fn add_clamped_atomic(coord: &AtomicU64, delta: f64, max_bound: f64) -> f64 {
+    fn add_clamped_atomic(coord: &AtomicU64, delta: f64, lower: f64, max_bound: f64) -> f64 {
         let upper = max_bound.max(0.0);
         if delta == 0.0 {
-            return f64::from_bits(coord.load(Ordering::Acquire)).clamp(0.0, upper);
+            return f64::from_bits(coord.load(Ordering::Acquire)).clamp(lower, upper);
         }
         let mut cur_bits = coord.load(Ordering::Relaxed);
         loop {
-            let next = (f64::from_bits(cur_bits) + delta).clamp(0.0, upper);
+            let next = (f64::from_bits(cur_bits) + delta).clamp(lower, upper);
             match coord.compare_exchange_weak(
                 cur_bits,
                 next.to_bits(),
@@ -1875,9 +1908,10 @@ impl MacInputInjector {
 impl InputInjector for MacInputInjector {
     fn move_delta(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
         let start = Instant::now();
+        let (min_x, min_y) = self.min_bounds();
         let (max_x, max_y) = self.max_bounds();
-        let nx = Self::add_clamped_atomic(&self.cursor_x_bits, f64::from(dx), max_x);
-        let ny = Self::add_clamped_atomic(&self.cursor_y_bits, f64::from(dy), max_y);
+        let nx = Self::add_clamped_atomic(&self.cursor_x_bits, f64::from(dx), min_x, max_x);
+        let ny = Self::add_clamped_atomic(&self.cursor_y_bits, f64::from(dy), min_y, max_y);
         let (ev_type, btn_num) = self.move_event_type_and_button();
         let flags = self.modifier_flags_cache.load(Ordering::Acquire);
         // SAFETY: Posts synthetic mouse move/drag event and releases CF object.
@@ -1899,9 +1933,10 @@ impl InputInjector for MacInputInjector {
 
     fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         let start = Instant::now();
+        let (min_x, min_y) = self.min_bounds();
         let (max_x, max_y) = self.max_bounds();
-        let nx = f64::from(x_px).clamp(0.0, max_x);
-        let ny = f64::from(y_px).clamp(0.0, max_y);
+        let nx = f64::from(x_px).clamp(min_x, max_x);
+        let ny = f64::from(y_px).clamp(min_y, max_y);
         self.store_cursor(nx, ny);
         let (ev_type, btn_num) = self.move_event_type_and_button();
         let flags = self.modifier_flags_cache.load(Ordering::Acquire);
@@ -2042,12 +2077,20 @@ impl InputInjector for MacInputInjector {
     }
 
     fn update_display_bounds(&self, display: DisplaySpec) {
-        let max_x = f64::from(display.pixel_width.saturating_sub(1).max(1));
-        let max_y = f64::from(display.pixel_height.saturating_sub(1).max(1));
+        self.update_desktop_bounds(display, (0., 0.));
+    }
+
+    fn update_desktop_bounds(&self, display: DisplaySpec, primary_offset: (f32, f32)) {
+        let min_x = -f64::from(primary_offset.0);
+        let min_y = -f64::from(primary_offset.1);
+        let max_x = (min_x + f64::from(display.pixel_width.saturating_sub(1))).max(0.);
+        let max_y = (min_y + f64::from(display.pixel_height.saturating_sub(1))).max(0.);
+        self.min_x_bits.store(min_x.to_bits(), Ordering::Release);
+        self.min_y_bits.store(min_y.to_bits(), Ordering::Release);
         self.max_x_bits.store(max_x.to_bits(), Ordering::Release);
         self.max_y_bits.store(max_y.to_bits(), Ordering::Release);
         let (cx, cy) = self.load_cursor();
-        self.store_cursor(cx.clamp(0.0, max_x), cy.clamp(0.0, max_y));
+        self.store_cursor(cx.clamp(min_x, max_x), cy.clamp(min_y, max_y));
     }
 }
 
@@ -3397,6 +3440,18 @@ mod tests {
     }
 
     #[test]
+    fn monitor_to_the_left_allows_negative_native_cursor_coordinates() {
+        let d = DisplaySpec::from_diagonal_inches(3200, 1200, 27., 1.);
+        let inj = MacInputInjector::new(d);
+        inj.update_desktop_bounds(d, (1280., 120.));
+        assert_eq!(inj.min_bounds(), (-1280., -120.));
+        assert_eq!(inj.max_bounds(), (1919., 1079.));
+        inj.store_cursor(-100., -20.);
+        inj.update_display_bounds(d);
+        assert_eq!(inj.cursor_position(), (0., 0.));
+    }
+
+    #[test]
     fn injector_lock_free_state_tracking_and_drain() {
         let display = DisplaySpec::from_diagonal_inches(1512, 982, 14.2, 2.0);
         let inj = MacInputInjector::new(display);
@@ -3410,21 +3465,21 @@ mod tests {
         assert!((max_x - 1511.0).abs() < 1e-6);
         assert!((max_y - 981.0).abs() < 1e-6);
         assert!(
-            (MacInputInjector::add_clamped_atomic(&inj.cursor_x_bits, -1500.0, max_x) - 0.0).abs()
+            (MacInputInjector::add_clamped_atomic(&inj.cursor_x_bits, -1500.0, 0.0, max_x) - 0.0).abs()
                 < 1e-6
         );
         assert!(
-            (MacInputInjector::add_clamped_atomic(&inj.cursor_x_bits, 5000.0, max_x) - 1511.0)
+            (MacInputInjector::add_clamped_atomic(&inj.cursor_x_bits, 5000.0, 0.0, max_x) - 1511.0)
                 .abs()
                 < 1e-6
         );
         assert!(
-            (MacInputInjector::add_clamped_atomic(&inj.cursor_x_bits, -100.0, max_x) - 1411.0)
+            (MacInputInjector::add_clamped_atomic(&inj.cursor_x_bits, -100.0, 0.0, max_x) - 1411.0)
                 .abs()
                 < 1e-6
         );
         assert!(
-            (MacInputInjector::add_clamped_atomic(&inj.cursor_y_bits, 42.5, max_y) - 533.0).abs()
+            (MacInputInjector::add_clamped_atomic(&inj.cursor_y_bits, 42.5, 0.0, max_y) - 533.0).abs()
                 < 1e-6
         );
         assert_eq!(inj.cursor_position(), (1411.0, 533.0));

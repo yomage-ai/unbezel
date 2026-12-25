@@ -14,6 +14,8 @@ pub mod device;
 pub mod diag;
 pub mod focus;
 pub mod input;
+mod monitor;
+pub use monitor::MonitorRect;
 pub mod ops;
 pub mod payload;
 pub mod stream;

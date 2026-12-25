@@ -198,7 +198,12 @@ fn form_for_platform(platform: Platform, size_mm: Point) -> DeviceForm {
     }
 }
 
+#[derive(Clone)]
 struct ScreenBox {
+    // Placement and selection are device-wide. Painting and hit testing use
+    // the actual panels inside this footprint, never the unlit corners.
+    panels: Vec<(Point, Point)>,
+    panel_number: usize,
     id: String,
     generation: u64,
     icon: IconName,
@@ -213,6 +218,44 @@ struct ScreenBox {
     origin_mm: Point,
     size_mm: Point,
     lift: f32,
+}
+
+fn monitor_geometry(display: unbezel_proto::DisplaySpec, monitors: &[unbezel_proto::MonitorRect]) -> Vec<(Point, Point)> {
+    let (sx, sy) = (display.px_per_mm_x(), display.px_per_mm_y());
+    monitors.iter().map(|m| (
+        (m.x as f32 / sx, m.y as f32 / sy),
+        (m.width as f32 / sx, m.height as f32 / sy)
+    )).collect()
+}
+
+impl ScreenBox {
+    fn panels_at(&self, origin: Point) -> impl Iterator<Item = (Point, Point)> + '_ {
+        (0..self.panels.len().max(1)).map(move |i| {
+            let ((x, y), size) = self.panels.get(i).copied().unwrap_or(((0., 0.), self.size_mm));
+            ((origin.0 + x, origin.1 + y), size)
+        })
+    }
+
+    fn touches_at(&self, origin: Point, other: &Self, other_origin: Point) -> bool {
+        screens_can_cross(origin, self.size_mm, other_origin, other.size_mm)
+            && self.panels_at(origin).any(|(a, size_a)| {
+                other.panels_at(other_origin).any(|(b, size_b)| screens_can_cross(a, size_a, b, size_b))
+            })
+    }
+
+    fn split_panels(&self) -> impl Iterator<Item = Self> + '_ {
+        self.panels_at(self.origin_mm).enumerate().map(|(index, (origin_mm, size_mm))| {
+            let mut panel = self.clone();
+            if !self.panels.is_empty() {
+                panel.panels.clear();
+                panel.panel_number = index + 1;
+                panel.origin_mm = origin_mm;
+                panel.size_mm = size_mm;
+                if index > 0 { panel.form = DeviceForm::Monitor; }
+            }
+            panel
+        })
+    }
 }
 
 fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
@@ -240,6 +283,8 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
             (d.display.physical_width_mm, d.display.physical_height_mm)
         });
     boxes.push(ScreenBox {
+        panels: local.map_or_default(|d| monitor_geometry(d.display, &snap.local_monitors)),
+        panel_number: 0,
         id: snap.local_id().to_owned(),
         generation: 0,
         icon: device_icon(local_platform),
@@ -265,6 +310,8 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
         };
         let receiving = app.delivery.highlights(id);
         boxes.push(ScreenBox {
+            panels: monitor_geometry(display, &peer.monitors),
+            panel_number: 0,
             id: id.to_owned(),
             generation: peer.generation,
             icon: device_icon(peer.device.platform),
@@ -303,6 +350,9 @@ impl UnbezelApp {
         let ghost_slots = moving
             .map_or_default(|i| compute_ghost_slots(&self.snap, &boxes, &reachable, i));
 
+        let (panels, panel_reach): (Vec<_>, Vec<_>) = boxes.iter().zip(&reachable)
+            .flat_map(|(group, &ok)| group.split_panels().map(move |panel| (panel, ok)))
+            .unzip();
         let mut seam_midpoints = Vec::new();
 
         ui.column().w_fill().h(height).children(|ui| {
@@ -321,10 +371,10 @@ impl UnbezelApp {
                     }
                     seam_midpoints = paint_stage(
                         p,
-                        &boxes,
-                        &reachable,
+                        &panels,
+                        &panel_reach,
                         view,
-                        moving,
+                        moving.map(|i| &boxes[i]),
                         blocked,
                         &ghost_slots,
                         &guides,
@@ -332,7 +382,7 @@ impl UnbezelApp {
                 });
             self.stage_drag.transform = view;
             let rect = response.rect();
-            for screen in boxes.iter().filter(|b| !b.is_local) {
+            for screen in panels.iter().filter(|b| !b.is_local) {
                 if let Some(recipient) = self.snap.file_recipient(&screen.id) {
                     let r = view.rect(screen);
                     let abs = Rect::new(r.x + rect.x, r.y + rect.y, r.w, r.h);
@@ -350,7 +400,7 @@ impl UnbezelApp {
             let inside_canvas =
                 pointer.filter(|&(x, y)| x >= 0. && y >= 0. && x <= rect.w && y <= rect.h);
             let hit = inside_canvas
-                .and_then(|(x, y)| boxes.iter().rev().find(|b| view.rect(b).contains(x, y)));
+                .and_then(|(x, y)| panels.iter().rev().find(|b| view.rect(b).contains(x, y)));
             if !ui.files_hovering() {
                 let hovered = hit.filter(|_| response.hovered());
                 self.stage_input(ui, &boxes, response, pointer, hit);
@@ -565,10 +615,11 @@ impl UnbezelApp {
             ui.tooltip(
                 response,
                 format!(
-                    "{}（{} × {} mm）· 拖动排列 · {}",
+                    "{}（{} × {} mm）· {} · {}",
                     screen.id,
                     screen.size_mm.0.round() as i32,
                     screen.size_mm.1.round() as i32,
+                    if screen.is_local { "本机" } else if screen.panel_number > 0 { "拖动整台设备" } else { "拖动排列" },
                     if screen.screen_off {
                         "已息屏，亮屏后可切换键鼠"
                     } else {
@@ -598,14 +649,15 @@ impl UnbezelApp {
         {
             self.selected_peer_id = Some(b.id.clone());
             if !b.is_local
+                && let Some(group) = boxes.iter().find(|group| group.id == b.id)
                 && let Some(generation) = self.snap.screen_generation(&b.id)
             {
                 drag.active = Some(ScreenDrag {
                     generation,
                     id: b.id.clone(),
                     start_px,
-                    start_mm: b.origin_mm,
-                    live_mm: b.origin_mm,
+                    start_mm: group.origin_mm,
+                    live_mm: group.origin_mm,
                     guides: Vec::new(),
                     moved: false,
                 });
@@ -623,7 +675,7 @@ impl UnbezelApp {
                 let anchors: Vec<_> = boxes
                     .iter()
                     .filter(|b| b.id != d.id && b.accepts_crossing)
-                    .map(|b| (b.origin_mm, b.size_mm))
+                    .flat_map(|b| b.panels_at(b.origin_mm))
                     .collect();
                 let (live_mm, guides) = snap_to_other_edges(
                     d.start_mm.0 + dx / drag.transform.scale,
@@ -1174,11 +1226,11 @@ fn reachable_with_override(
     if boxes.is_empty() {
         return visited;
     }
-    let geom = |i: usize| -> Option<(Point, Point)> {
+    let geom = |i: usize| -> Option<Point> {
         if i == target_idx {
-            override_pos.map(|pos| (pos, boxes[i].size_mm))
+            override_pos
         } else if i == 0 || boxes[i].accepts_crossing {
-            Some((boxes[i].origin_mm, boxes[i].size_mm))
+            Some(boxes[i].origin_mm)
         } else {
             None
         }
@@ -1186,15 +1238,15 @@ fn reachable_with_override(
     visited[0] = true;
     let mut queue = vec![0usize];
     while let Some(cur) = queue.pop() {
-        let Some((co, cs)) = geom(cur) else {
+        let Some(co) = geom(cur) else {
             continue;
         };
         for (next, seen) in visited.iter_mut().enumerate() {
             if *seen {
                 continue;
             }
-            if let Some((no, ns)) = geom(next)
-                && screens_can_cross(co, cs, no, ns)
+            if let Some(no) = geom(next)
+                && boxes[cur].touches_at(co, &boxes[next], no)
             {
                 *seen = true;
                 queue.push(next);
@@ -1359,7 +1411,7 @@ fn nearest_placement(
             ("贴到本机上方", (cx, ay - h)),
             ("贴到本机下方", (cx, ay + ah)),
         ] {
-            if !overlaps(snap, &target.id, origin) {
+            if !overlaps(snap, &target.id, origin) && target.touches_at(origin, anchor, anchor.origin_mm) {
                 choices.push(Placement {
                     label: if index_anchor == 0 {
                         label
@@ -1422,7 +1474,7 @@ fn compute_ghost_slots(
 
     let mut out = Vec::new();
     for origin in cands {
-        if !overlaps(snap, &mb.id, origin) {
+        if !overlaps(snap, &mb.id, origin) && mb.touches_at(origin, anchor, anchor.origin_mm) {
             let dist = (origin.0 - mb.origin_mm.0).hypot(origin.1 - mb.origin_mm.1);
             out.push(GhostSlot {
                 origin,
@@ -1540,7 +1592,7 @@ fn paint_stage(
     boxes: &[ScreenBox],
     reachable: &[bool],
     view: Transform,
-    moving: Option<usize>,
+    moving: Option<&ScreenBox>,
     blocked: bool,
     ghost_slots: &[GhostSlot],
     guides: &[SnapGuide],
@@ -1548,6 +1600,7 @@ fn paint_stage(
     let (w, h) = p.size();
     paint_stage_backdrop(p, w, h);
 
+    let dragging = |i: usize| moving.is_some_and(|b| boxes[i].id == b.id);
     let rects: Vec<_> = boxes.iter().map(|b| view.rect(b)).collect();
     let union = reachable_union_rect(&rects, reachable);
 
@@ -1557,8 +1610,9 @@ fn paint_stage(
     let mut touching_pairs = Vec::new();
     for i in 0..boxes.len() {
         for j in i + 1..boxes.len() {
-            let preview = moving == Some(i) || moving == Some(j);
-            if reachable[i]
+            let preview = dragging(i) || dragging(j);
+            if boxes[i].id != boxes[j].id
+                && reachable[i]
                 && reachable[j]
                 && !(preview && blocked)
                 && boxes_touch_mm(&boxes[i], &boxes[j])
@@ -1589,17 +1643,18 @@ fn paint_stage(
         }
     }
 
-    if let Some(mi) = moving {
-        paint_ghost_slots(p, view, ghost_slots, !blocked && reachable[mi], blocked);
+    if moving.is_some() {
+        let attached = (0..boxes.len()).any(|i| dragging(i) && reachable[i]);
+        paint_ghost_slots(p, view, ghost_slots, !blocked && attached, blocked);
     }
 
     for i in (0..boxes.len())
-        .filter(|i| Some(*i) != moving)
-        .chain(moving)
+        .filter(|&i| !dragging(i))
+        .chain((0..boxes.len()).filter(|&i| dragging(i)))
     {
         let flags = ScreenPaintFlags {
             detached: !reachable[i],
-            blocked: blocked && Some(i) == moving,
+            blocked: blocked && dragging(i),
             bottom_touching: bottom_touching[i],
             top_seam_btn: top_seam_btn[i],
             bottom_seam_btn: bottom_seam_btn[i],
@@ -1610,7 +1665,7 @@ fn paint_stage(
     if let Some(mi) = moving
         && !blocked
     {
-        paint_snap_guides(p, &boxes[mi], view, guides);
+        paint_snap_guides(p, mi, view, guides);
     }
 
     let mut midpoints = Vec::new();
@@ -2087,7 +2142,7 @@ fn paint_screen_hud(
     top_touching: bool,
     bottom_touching: bool,
 ) {
-    let layout = compute_screen_hud_layout(glass, screen.is_focused, top_touching, bottom_touching);
+    let layout = compute_screen_hud_layout(glass, screen.is_focused && screen.panel_number <= 1, top_touching, bottom_touching);
     if let Some(slot) = layout.focus {
         paint_embedded_focus(p, glass, slot);
     }
@@ -2222,7 +2277,11 @@ fn paint_embedded_plate(
 
     let font = Font::ui(11.5).bold();
     let max_w = (glass.w - 16.0).max(48.0);
-    let label = if screen.is_local {
+    let label = if screen.panel_number == 1 {
+        format!("主屏 · {}", screen.id)
+    } else if screen.panel_number > 1 {
+        format!("屏幕 {} · {}", screen.panel_number, screen.id)
+    } else if screen.is_local {
         format!("{} · 本机", screen.id)
     } else if screen.screen_off {
         format!("已息屏 · {}", screen.id)
@@ -2384,7 +2443,7 @@ fn snap_to_other_edges(
 }
 
 fn boxes_touch_mm(a: &ScreenBox, b: &ScreenBox) -> bool {
-    screens_can_cross(a.origin_mm, a.size_mm, b.origin_mm, b.size_mm)
+    a.touches_at(a.origin_mm, b, b.origin_mm)
 }
 
 fn compute_reachable_screens(boxes: &[ScreenBox]) -> Vec<bool> {
@@ -2520,6 +2579,8 @@ mod tests {
 
     fn mk_box(id: &str, origin: (f32, f32), size: (f32, f32), accepts_crossing: bool) -> ScreenBox {
         ScreenBox {
+            panels: Vec::new(),
+            panel_number: 0,
             id: id.to_owned(),
             generation: 0,
             lift: 0.,
@@ -2588,6 +2649,7 @@ mod tests {
             generation: 1,
             layout_conflict: false,
             screen_off: false,
+            monitors: Vec::new(),
             device: mk_device(id, w, h),
             fingerprint: id.into(),
             origin_x_mm: x,
@@ -2661,6 +2723,7 @@ mod tests {
             generation: 1,
             layout_conflict: false,
             screen_off: false,
+            monitors: Vec::new(),
             device: mk_device(id, w, h),
             fingerprint: id.into(),
             origin_x_mm: x,

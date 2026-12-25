@@ -116,6 +116,8 @@ pub struct HubPeerSnapshot {
     /// The peer's screen is off, so the pointer cannot enter it.
     #[serde(default)]
     pub screen_off: bool,
+    #[serde(default)]
+    pub monitors: Vec<unbezel_proto::MonitorRect>,
     pub device: DeviceInfo,
     pub fingerprint: String,
     pub origin_x_mm: f32,
@@ -408,6 +410,7 @@ pub enum HubCommand {
         reply: oneshot::Sender<Result<FileOpResponse, String>>,
     },
     UpdateLocalDisplay(DisplaySpec),
+    UpdateDesktop(unbezel_platform::DesktopGeometry),
     /// The local screen turned on or off.
     SetScreenActive(bool),
     BroadcastUpdateStatus(DeviceUpdateStatus),
@@ -1108,6 +1111,7 @@ struct ConnectedPeer {
     supports_layout_sync: bool,
     supports_clipboard_inline: bool,
     supports_screen_state: bool,
+    supports_monitors: bool,
     table_drops: TableDrops,
     conn_gen: u64,
     connected_at: Instant,
@@ -1302,6 +1306,7 @@ pub struct DeskHubRuntime {
     drawer_gesture: DrawerGesture,
     /// Metrics every handshake announces. Later changes are sent after connecting.
     hello_display: DisplaySpec,
+    primary_offset: (f32, f32),
     screen_active: bool,
     drag_baseline_token: Option<u64>,
     drag_last_probe_at: Option<Instant>,
@@ -1446,6 +1451,7 @@ impl DeskHubRuntime {
             personal_desk: config.personal_space.clone().map(|space| screens::Desk::start(space, notify_tx.clone())),
             drawer_screen: unbezel_platform::DrawerScreen::query(local_device.display),
             hello_display: local_device.display,
+            primary_offset: (0., 0.),
             screen_active: true,
             local_device,
             engine,
@@ -1715,6 +1721,10 @@ impl DeskHubRuntime {
                 .insert(peer_id.clone(), (placed.origin_x_mm, placed.origin_y_mm));
         }
 
+        // A replacement connection must advertise its own monitor list.
+        if !placed.monitors().is_empty() {
+            let _ = self.engine.update_device_display(&peer_id, remote_device.display);
+        }
         self.next_conn_gen = self.next_conn_gen.wrapping_add(1);
         self.engine.set_idle_timeout(&peer_id, None);
         let conn_gen = self.next_conn_gen;
@@ -1747,6 +1757,7 @@ impl DeskHubRuntime {
             generation: conn_gen,
             layout_conflict: false,
             screen_off: false,
+            monitors: Vec::new(),
             device: remote_device,
             fingerprint: session.peer_key(),
             origin_x_mm: placed.origin_x_mm,
@@ -1788,6 +1799,7 @@ impl DeskHubRuntime {
                 supports_layout_sync: false,
                 supports_clipboard_inline: false,
                 supports_screen_state: false,
+                supports_monitors: false,
                 table_drops,
                 conn_gen,
                 connected_at: now,
@@ -1855,6 +1867,11 @@ impl DeskHubRuntime {
                 circle_id: SCREEN_STATE_CAP_PROBE.to_owned(),
             },
         );
+        if self.peers[&peer_id].session.personal_link().is_some() {
+            let _ = self.enqueue_control(&peer_id, ControlMessage::TableSyncRequest {
+                circle_id: screens::MONITOR_PROBE.to_owned(),
+            });
+        }
         // The handshake repeats the metrics the endpoint was opened with.
         if self.local_device.display != self.hello_display {
             let _ = self.enqueue_control(
@@ -2490,8 +2507,8 @@ impl DeskHubRuntime {
                     return;
                 }
                 self.dispatch_engine(EngineInput::LocalPointerMove {
-                    x_px,
-                    y_px,
+                    x_px: x_px + self.primary_offset.0,
+                    y_px: y_px + self.primary_offset.1,
                     dx_px,
                     dy_px,
                     now_ms,
@@ -3473,45 +3490,9 @@ impl DeskHubRuntime {
                 }
             }
             HubCommand::UpdateLocalDisplay(display) => {
-                let local_id = self.local_device.id.clone();
-                match self.engine.update_device_display(&local_id, display) {
-                    Ok(()) => {
-                        self.local_device.display = display;
-                        self.drawer_screen = unbezel_platform::DrawerScreen::query(display);
-                        self.capture.update_display_bounds(display);
-                        self.injector.update_display_bounds(display);
-                        self.flight
-                            .record_display_update(now_ms, local_id.as_str(), display);
-                        self.log_store.record(
-                            "info",
-                            "hub",
-                            format!(
-                                "local display updated: {}x{}px ({:.0}x{:.0}mm, scale={:.2})",
-                                display.pixel_width,
-                                display.pixel_height,
-                                display.physical_width_mm,
-                                display.physical_height_mm,
-                                display.scale_factor
-                            ),
-                        );
-                        self.broadcast_control(&ControlMessage::DisplayMetricsUpdated(display));
-                        self.project_screens(true);
-                        let _ = self
-                            .notify_tx
-                            .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
-                    }
-                    Err(e) => {
-                        let msg = format!("更新本机显示器参数失败: {e}");
-                        self.flight.record_event(
-                            now_ms,
-                            FlightEventKind::Warning,
-                            Some(local_id.as_str()),
-                            msg.clone(),
-                        );
-                        let _ = self.notify_tx.send(HubNotification::Warning(msg));
-                    }
-                }
+                self.update_desktop(unbezel_platform::DesktopGeometry::single(display), now_ms);
             }
+            HubCommand::UpdateDesktop(desktop) => self.update_desktop(desktop, now_ms),
             HubCommand::SetScreenActive(active) => self.set_screen_active(active),
             HubCommand::BroadcastUpdateStatus(status) => {
                 self.broadcast_control(&ControlMessage::AppUpdateStatus(Box::new(status)));
@@ -3652,7 +3633,7 @@ impl DeskHubRuntime {
                 match decision {
                     WarpDecision::Accept => {
                         if self.authorize_remote_input(peer_id, true) {
-                            let _ = self.injector.warp_absolute(x_px, y_px);
+                            self.warp_desktop(x_px, y_px);
                         }
                     }
                     WarpDecision::Duplicate => {}
@@ -3732,7 +3713,7 @@ impl DeskHubRuntime {
                     peer.entry_warp.observe_entry(generation as u32)
                 };
                 if decision == WarpDecision::Accept && self.authorize_remote_input(peer_id, true) {
-                    let _ = self.injector.warp_absolute(entry_x_px, entry_y_px);
+                    self.warp_desktop(entry_x_px, entry_y_px);
                 }
             }
             ControlMessage::FocusLeave { generation, .. } => {
@@ -3961,25 +3942,11 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::DisplayMetricsUpdated(display) => {
-                match self.engine.update_device_display(peer_id, display) {
-                    Ok(()) => {
-                        self.flight
-                            .record_display_update(now_ms, peer_id.as_str(), display);
-                        self.project_screens(true);
-                        let _ = self
-                            .notify_tx
-                            .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
-                    }
-                    Err(e) => {
-                        let msg = format!("忽略来自 `{peer_id}` 的无效显示器参数更新: {e}");
-                        self.flight.record_event(
-                            now_ms,
-                            FlightEventKind::Warning,
-                            Some(peer_id.as_str()),
-                            msg.clone(),
-                        );
-                        let _ = self.notify_tx.send(HubNotification::Warning(msg));
-                    }
+                self.peer_desktop(peer_id, display, Vec::new(), now_ms);
+            }
+            ControlMessage::DesktopMonitors(display, monitors) => {
+                if self.peers.get(peer_id).is_some_and(|peer| peer.supports_monitors) {
+                    self.peer_desktop(peer_id, display, monitors, now_ms);
                 }
             }
             ControlMessage::ScreenActive(active) => self.peer_screen_active(peer_id, active),
@@ -4021,6 +3988,10 @@ impl DeskHubRuntime {
                         self.engine
                             .set_idle_timeout(peer_id, Some(heartbeat::IDLE_TIMEOUT_MS));
                     }
+                    return;
+                }
+                if circle_id == screens::MONITOR_PROBE {
+                    self.negotiate_monitors(peer_id);
                     return;
                 }
                 if circle_id == SCREEN_STATE_CAP_PROBE {
@@ -4496,6 +4467,7 @@ impl DeskHubRuntime {
                 generation: entry.conn_gen,
                 layout_conflict: self.screen_conflict(id),
                 screen_off: self.engine.layout().is_asleep(id),
+                monitors: self.engine.layout().get(id).map_or_default(|p| p.monitors().to_vec()),
                 device,
                 fingerprint: entry.session.peer_key(),
                 origin_x_mm: ox,
@@ -6252,7 +6224,9 @@ impl DeskHubRuntime {
                 warp_x_px,
                 warp_y_px,
             } => {
-                let _ = self.capture.release_and_warp(warp_x_px, warp_y_px);
+                let _ = self.capture.release_and_warp(
+                    warp_x_px - self.primary_offset.0, warp_y_px - self.primary_offset.1,
+                );
             }
             EngineEffect::SendDatagram { target, frame } => {
                 if let Some(peer) = self.peers.get(&target) {

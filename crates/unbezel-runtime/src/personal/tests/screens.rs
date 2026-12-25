@@ -625,3 +625,123 @@ async fn screen_state_is_only_sent_to_peers_that_understand_it() {
     .unwrap();
     next(|m| *m == ControlMessage::ScreenActive(false)).await;
 }
+
+#[tokio::test]
+async fn monitor_arrangement_syncs_without_resize_and_survives_reconnect() {
+    use unbezel_platform::DesktopGeometry;
+    use unbezel_proto::MonitorRect;
+    let mac = Peer::new("mac", Platform::MacOs);
+    let win = Peer::new("pc", Platform::Windows);
+    let (_a, desktop) = hub(&mac);
+    let (_b, other) = hub(&win);
+    let mut monitors = vec![
+        MonitorRect {
+            x: 540,
+            y: 0,
+            width: 540,
+            height: 1920,
+        },
+        MonitorRect {
+            x: 0,
+            y: 0,
+            width: 540,
+            height: 1080,
+        },
+    ];
+    let update = |panels: &[MonitorRect]| {
+        desktop
+            .send(HubCommand::UpdateDesktop(DesktopGeometry {
+                display: mac.info.display,
+                monitors: panels.to_vec(),
+            }))
+            .unwrap();
+    };
+    update(&monitors);
+    let (a, b) = mac.connect(&win, Pair).await.unwrap();
+    add(&desktop, a);
+    add(&other, b);
+    let initial = visible(&other, |p| p.monitors == monitors).await;
+    monitors[1].y = 840;
+    update(&monitors);
+    let changed = visible(&other, |p| p.monitors == monitors).await;
+    assert_eq!(changed.generation, initial.generation);
+    assert_eq!(changed.device.display, mac.info.display);
+    let (a, b) = mac.connect(&win, Resume).await.unwrap();
+    add(&desktop, a);
+    add(&other, b);
+    visible(&other, |p| {
+        p.generation != initial.generation && p.monitors == monitors
+    })
+    .await;
+    update(&[]);
+    visible(&other, |p| p.monitors.is_empty()).await;
+}
+
+#[tokio::test]
+async fn monitor_details_wait_for_the_remote_capability() {
+    use unbezel_platform::DesktopGeometry;
+    use unbezel_platform::InputInjector;
+    use unbezel_proto::MonitorRect;
+    let mac = Peer::new("mac", Platform::MacOs);
+    let win = Peer::new("pc", Platform::Windows);
+    let (mock, desktop) = hub(&mac);
+    let (a, old) = mac.connect(&win, Pair).await.unwrap();
+    add(&desktop, a);
+    visible(&desktop, |_| true).await;
+    let monitors = vec![
+        MonitorRect {
+            x: 540,
+            y: 0,
+            width: 540,
+            height: 1920,
+        },
+        MonitorRect {
+            x: 0,
+            y: 0,
+            width: 540,
+            height: 1080,
+        },
+    ];
+    desktop
+        .send(HubCommand::UpdateDesktop(DesktopGeometry {
+            display: mac.info.display,
+            monitors: monitors.clone(),
+        }))
+        .unwrap();
+    timeout(PATIENCE, async {
+        loop {
+            match old.recv_control().await.unwrap().unwrap() {
+                ControlMessage::DesktopMonitors(..) => panic!("unknown message sent to old peer"),
+                ControlMessage::DisplayMetricsUpdated(_) => break,
+                _ => {}
+            }
+        }
+        old.send_control(&ControlMessage::TableSyncRequest {
+            circle_id: "__unbezel_cap_monitors_v1__".into(),
+        })
+        .await
+        .unwrap();
+        loop {
+            if let ControlMessage::DesktopMonitors(display, panels) =
+                old.recv_control().await.unwrap().unwrap()
+            {
+                assert_eq!(display, mac.info.display);
+                assert_eq!(panels, monitors);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // The left-hand panel occupies negative native points on macOS.
+    old.send_control(&ControlMessage::FocusEnter {
+        target: mac.info.id.clone(),
+        entry_x_px: 100.,
+        entry_y_px: 40.,
+        generation: 1,
+    })
+    .await
+    .unwrap();
+    eventually(|| mock.cursor_position() == (-440., 40.)).await;
+}
