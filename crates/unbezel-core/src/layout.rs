@@ -131,6 +131,7 @@ pub struct CrossingMatch {
 pub struct SpaceLayout {
     devices: BTreeMap<DeviceId, PlacedDevice>,
     blocked: std::collections::BTreeSet<DeviceId>,
+    asleep: std::collections::BTreeSet<DeviceId>,
 }
 
 impl SpaceLayout {
@@ -146,6 +147,20 @@ impl SpaceLayout {
 
     pub fn is_blocked(&self, id: &DeviceId) -> bool {
         !self.blocked.is_empty() && self.blocked.contains(id)
+    }
+
+    /// A screen that is off keeps its place but cannot be entered. Unlike a
+    /// blocked one there is nothing to repair, and leaving it stays possible.
+    pub fn set_screen_asleep(&mut self, id: &DeviceId, asleep: bool) {
+        if !asleep {
+            self.asleep.remove(id);
+        } else if self.devices.contains_key(id) {
+            self.asleep.insert(id.clone());
+        }
+    }
+
+    pub fn is_asleep(&self, id: &DeviceId) -> bool {
+        !self.asleep.is_empty() && self.asleep.contains(id)
     }
 
     pub fn add_device(&mut self, placed: PlacedDevice) -> Result<(), CoreError> {
@@ -254,6 +269,7 @@ impl SpaceLayout {
 
     pub fn remove_device(&mut self, id: &DeviceId) -> Option<PlacedDevice> {
         self.blocked.remove(id);
+        self.asleep.remove(id);
         self.devices.remove(id)
     }
 
@@ -328,6 +344,7 @@ impl SpaceLayout {
         for candidate in self.devices.values() {
             if candidate.info.id == *from_id || !candidate.info.role.accepts_edge_crossing()
                 || self.is_blocked(&candidate.info.id)
+                || self.is_asleep(&candidate.info.id)
             {
                 continue;
             }
@@ -468,6 +485,12 @@ mod tests {
         layout.set_blocked_screens([mac.clone()]);
         assert_eq!(crosses(&layout), (false, false));
         layout.set_blocked_screens([]);
+        assert_eq!(crosses(&layout), (true, true));
+        // The pointer can always leave a screen that just went dark.
+        layout.set_screen_asleep(&mac, true);
+        assert_eq!(crosses(&layout), (false, true));
+        assert!(!layout.is_blocked(&mac));
+        layout.set_screen_asleep(&mac, false);
         assert_eq!(crosses(&layout), (true, true));
     }
 

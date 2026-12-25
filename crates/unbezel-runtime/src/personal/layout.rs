@@ -3,6 +3,8 @@
 use super::{PersonalSpace, Result, Roster, State, encode, sign};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use unbezel_core::SEAM_EPSILON_MM;
+use unbezel_proto::{DeviceInfo, Platform};
 use unbezel_transport::NodeIdentity;
 
 pub(crate) type Point = (f32, f32);
@@ -189,6 +191,24 @@ impl Layout {
 pub(crate) struct Screen {
     pub id: ScreenId,
     pub size: Point,
+    /// A phone or tablet held sideways. Its signed position always describes the
+    /// upright screen, so turning it never rewrites the shared layout.
+    pub sideways: bool,
+}
+
+impl Screen {
+    pub(crate) fn new(id: ScreenId, device: &DeviceInfo) -> Self {
+        let size = (
+            device.display.physical_width_mm,
+            device.display.physical_height_mm,
+        );
+        let handheld = matches!(device.platform, Platform::Android | Platform::Ios);
+        Self {
+            id,
+            size,
+            sideways: handheld && size.0 > size.1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -206,21 +226,100 @@ pub(crate) fn overlaps(a: Point, size: Point, b: Point, other: Point) -> bool {
         && b.1 + 0.01 < a.1 + size.1
 }
 
+/// Slide the centred new span so it keeps up to 5 mm of the shared edge. Sizes come
+/// from peers, so this must hold for any length.
+fn regrip(start: f32, len: f32, new_len: f32, (from, to): Point) -> f32 {
+    let grip = (to - from).min(new_len).clamp(0., 5.);
+    (start + (len - new_len) / 2.)
+        .min(to - grip)
+        .max(from - new_len + grip)
+}
+
+/// Turn a rectangle a quarter while keeping the edge it shares with a neighbour,
+/// centred where it was as far as that edge allows. A detached one keeps its origin.
+fn turn((x, y): Point, (w, h): Point, neighbours: &[(Point, Point)]) -> Point {
+    let mut longest = None;
+    for &((nx, ny), (nw, nh)) in neighbours {
+        let shared_y = (y.max(ny), (y + h).min(ny + nh));
+        let shared_x = (x.max(nx), (x + w).min(nx + nw));
+        // After the turn the width is `h` and the height is `w`.
+        for (gap, shared, vertical_edge, fixed) in [
+            (x - (nx + nw), shared_y, true, nx + nw),
+            (x + w - nx, shared_y, true, nx - h),
+            (y - (ny + nh), shared_x, false, ny + nh),
+            (y + h - ny, shared_x, false, ny - w),
+        ] {
+            let length = shared.1 - shared.0;
+            if gap.abs() > SEAM_EPSILON_MM
+                || length < -SEAM_EPSILON_MM
+                || longest.is_some_and(|(best, _)| length <= best)
+            {
+                continue;
+            }
+            let to = if vertical_edge {
+                (fixed, regrip(y, h, w, shared))
+            } else {
+                (regrip(x, w, h, shared), fixed)
+            };
+            longest = Some((length, to));
+        }
+    }
+    longest.map_or((x, y), |(_, to)| to)
+}
+
 impl Layout {
-    fn project(&self, local: &ScreenId, screens: &[Screen]) -> Projection {
-        let Some(anchor) = self.positions.get(local).map(Position::xy) else {
+    // Only screens that are not sideways themselves can hold a turned one in
+    // place, so every device derives the same result in any order.
+    fn neighbours(&self, id: &ScreenId, screens: &[Screen]) -> Vec<(Point, Point)> {
+        screens
+            .iter()
+            .filter(|s| s.id != *id && !s.sideways)
+            .filter_map(|s| Some((self.positions.get(&s.id)?.xy(), s.size)))
+            .collect()
+    }
+
+    /// Where the screen is right now, in the shared frame.
+    fn place(&self, screen: &Screen, screens: &[Screen]) -> Option<Point> {
+        let xy = self.positions.get(&screen.id)?.xy();
+        Some(if screen.sideways {
+            let (w, h) = screen.size;
+            turn(xy, (h, w), &self.neighbours(&screen.id, screens))
+        } else {
+            xy
+        })
+    }
+
+    /// The upright position to sign for a screen the user sees at `xy`.
+    fn upright(&self, screen: &Screen, xy: Point, screens: &[Screen]) -> Point {
+        if screen.sideways {
+            turn(xy, screen.size, &self.neighbours(&screen.id, screens))
+        } else {
+            xy
+        }
+    }
+
+    pub(crate) fn project(&self, local: &ScreenId, screens: &[Screen]) -> Projection {
+        let Some(anchor) = screens
+            .iter()
+            .find(|s| s.id == *local)
+            .and_then(|s| self.place(s, screens))
+        else {
             return Projection::new();
         };
         let mut ordered: Vec<_> = screens
             .iter()
-            .filter_map(|s| Some((s, self.positions.get(&s.id)?)))
+            .filter_map(|s| Some((s, self.positions.get(&s.id)?, self.place(s, screens)?)))
             .collect();
-        ordered
-            .sort_by(|(a, x), (b, y)| y.version().cmp(&x.version()).then_with(|| a.id.cmp(&b.id)));
+        // Turning a phone may leave no room for it, but never disables another screen.
+        ordered.sort_by(|(a, x, _), (b, y, _)| {
+            a.sideways
+                .cmp(&b.sideways)
+                .then_with(|| y.version().cmp(&x.version()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let mut result = Projection::new();
         let mut occupied = vec![];
-        for (s, p) in ordered {
-            let xy = p.xy();
+        for (s, _, xy) in ordered {
             let blocked = occupied
                 .iter()
                 .any(|&(o, size)| overlaps(xy, s.size, o, size));
@@ -241,7 +340,7 @@ impl Layout {
     fn vacant(&self, target: &Screen, screens: &[Screen]) -> Point {
         let occupied: Vec<_> = screens
             .iter()
-            .filter_map(|s| Some((self.positions.get(&s.id)?.xy(), s.size)))
+            .filter_map(|s| Some((self.place(s, screens)?, s.size)))
             .collect();
         let (w, h) = target.size;
         for &((x, y), (aw, ah)) in &occupied {
@@ -297,16 +396,20 @@ impl PersonalSpace {
                     .iter()
                     .find(|s| s.id == id)
                     .ok_or("目标屏幕已离线")?;
-                let anchor = layout.positions.get(&local).ok_or("本机位置尚未同步")?.xy();
+                let anchor = screens
+                    .iter()
+                    .find(|s| s.id == local)
+                    .and_then(|s| layout.place(s, &screens))
+                    .ok_or("本机位置尚未同步")?;
                 let xy = (anchor.0 + delta.0, anchor.1 + delta.1);
                 if screens.iter().filter(|s| s.id != id).any(|s| {
                     layout
-                        .positions
-                        .get(&s.id)
-                        .is_some_and(|p| overlaps(xy, target.size, p.xy(), s.size))
+                        .place(s, &screens)
+                        .is_some_and(|at| overlaps(xy, target.size, at, s.size))
                 }) {
                     return Err("屏幕位置重叠，已保留原位置".into());
                 }
+                let xy = layout.upright(target, xy, &screens);
                 return layout.write(&state.roster, &self.identity, id, xy, true);
             }
             // A new device receives its first position from a peer already
@@ -319,6 +422,7 @@ impl PersonalSpace {
             for screen in &screens {
                 if !layout.positions.contains_key(&screen.id) {
                     let xy = layout.vacant(screen, &screens);
+                    let xy = layout.upright(screen, xy, &screens);
                     layout.write(&state.roster, &self.identity, screen.id.clone(), xy, false)?;
                 }
             }

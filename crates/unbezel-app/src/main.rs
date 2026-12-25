@@ -1472,9 +1472,7 @@ impl UnbezelApp {
                 }
                 if self.snap.screen_peers().any(|p| p.device.id.as_str() == id) {
                     if ui.menu_item("切换键鼠焦点").clicked() {
-                        self.send(UiCommand::FocusDevice {
-                            device_id: id.to_owned(),
-                        });
+                        self.focus_screen(ui, id);
                     }
                     ui.menu_separator();
                     for (edge, label) in [
@@ -5779,6 +5777,7 @@ mod tests {
                 .push(unbezel_runtime::HubPeerSnapshot {
                     generation: 0,
                     layout_conflict: false,
+                    screen_off: false,
                     device: DeviceInfo::new(
                         DeviceId::new("phone"),
                         name,

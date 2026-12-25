@@ -5,13 +5,15 @@ use crate::{
     split_platform_bundle,
 };
 use PersonalLink::{Pair, Resume};
+use unbezel_core::screens_can_cross;
 use unbezel_platform::MockPlatform;
-use unbezel_proto::Edge;
+use unbezel_proto::{ControlMessage, DeviceId, Edge};
 
 fn screen(p: &Peer) -> Screen {
     Screen {
         id: p.space.local_screen(),
         size: (100., 80.),
+        sideways: false,
     }
 }
 
@@ -366,4 +368,258 @@ async fn failed_screen_save_preserves_the_last_position_and_personal_sessions() 
     place(&mac.space, &screens, &screen(&win), (400., 0.));
     wait_layout(&win.space, &read_layout(&mac.space)).await;
     assert_eq!(read_layout(&mac.reload()), read_layout(&win.space));
+}
+
+fn sized(p: &Peer, size: Point) -> Screen {
+    Screen { size, ..screen(p) }
+}
+
+fn turned(s: &Screen) -> Screen {
+    Screen {
+        size: (s.size.1, s.size.0),
+        sideways: !s.sideways,
+        ..s.clone()
+    }
+}
+
+#[tokio::test]
+async fn turning_a_phone_keeps_its_edge_and_never_rewrites_the_layout() {
+    let pc = Peer::new("pc", Platform::Windows);
+    let phone = Peer::new("phone", Platform::Android);
+    let _link = pc.connect(&phone, Pair).await.unwrap();
+    let space = pc.reload();
+    let desk = sized(&pc, (500., 300.));
+    let upright = sized(&phone, (70., 150.));
+    let sideways = turned(&upright);
+    let (before, after) = (
+        [desk.clone(), upright.clone()],
+        [desk.clone(), sideways.clone()],
+    );
+    space.place_screens(before.to_vec(), None).unwrap();
+    // Stored upright origin, and where the turned screen belongs.
+    for (xy, expected) in [
+        ((500., 50.), (500., 90.)),
+        ((-70., 50.), (-150., 90.)),
+        ((200., 300.), (160., 300.)),
+        ((200., -150.), (160., -70.)),
+        // Held by its tip only, so it slides until it still touches.
+        ((500., 290.), (500., 295.)),
+    ] {
+        place(&space, &before, &upright, xy);
+        let layout = read_layout(&space);
+        let shown = space.project(&after)[&sideways.id];
+        assert_eq!((shown.origin, shown.blocked), (expected, false));
+        assert!(screens_can_cross(
+            (0., 0.),
+            desk.size,
+            shown.origin,
+            sideways.size
+        ));
+        assert_eq!(read_layout(&space), layout);
+        assert_eq!(space.project(&before)[&upright.id].origin, xy);
+
+        // Seen from the phone, both directions agree on the same seam.
+        let from_phone = layout_view(&space, &sideways, &after);
+        assert_eq!(from_phone[&desk.id].origin, (-expected.0, -expected.1));
+    }
+    // Moved while sideways: it stays where it was dropped and still touches upright.
+    for xy in [(500., 20.), (-150., 200.), (300., 300.), (-60., -70.)] {
+        place(&space, &after, &sideways, xy);
+        assert_eq!(space.project(&after)[&sideways.id].origin, xy);
+        let back = space.project(&before)[&upright.id].origin;
+        assert!(screens_can_cross((0., 0.), desk.size, back, upright.size));
+    }
+    // Detached screens have no edge to keep.
+    place(&space, &before, &upright, (900., 900.));
+    assert_eq!(space.project(&after)[&sideways.id].origin, (900., 900.));
+}
+
+fn layout_view(
+    space: &PersonalSpace,
+    local: &Screen,
+    screens: &[Screen],
+) -> crate::personal::layout::Projection {
+    read_layout(space).project(&local.id, screens)
+}
+
+#[tokio::test]
+async fn turning_a_phone_never_disables_another_screen() {
+    let pc = Peer::new("pc", Platform::Windows);
+    let mac = Peer::new("mac", Platform::MacOs);
+    let phone = Peer::new("phone", Platform::Android);
+    let _a = pc.connect(&mac, Pair).await.unwrap();
+    let _b = pc.connect(&phone, Pair).await.unwrap();
+    pc.wait(2).await;
+    let space = pc.reload();
+    let (desk, side) = (sized(&pc, (500., 300.)), sized(&mac, (300., 200.)));
+    let upright = sized(&phone, (70., 150.));
+    let all = [desk.clone(), side.clone(), upright.clone()];
+    space.place_screens(all.to_vec(), None).unwrap();
+    place(&space, &all, &side, (570., 0.));
+    // The phone holds the newest record and fits exactly between the two.
+    place(&space, &all, &upright, (500., 0.));
+    let view = space.project(&[desk, side.clone(), turned(&upright)]);
+    assert!(view[&upright.id].blocked);
+    assert!(!view[&side.id].blocked);
+    assert!(space.project(&all).values().all(|p| !p.blocked));
+}
+
+/// Sizes arrive from peers. A sliver must not break the arithmetic.
+#[tokio::test]
+async fn a_sliver_of_a_screen_can_be_turned() {
+    let pc = Peer::new("pc", Platform::Windows);
+    let phone = Peer::new("phone", Platform::Android);
+    let _link = pc.connect(&phone, Pair).await.unwrap();
+    let space = pc.reload();
+    let desk = sized(&pc, (0.02, 0.02));
+    let upright = sized(&phone, (0.02, 0.03));
+    let all = [desk.clone(), upright.clone()];
+    space.place_screens(all.to_vec(), None).unwrap();
+    assert_eq!(space.project(&[desk, turned(&upright)]).len(), 2);
+}
+
+fn landscape(peer: &Peer) -> unbezel_proto::DisplaySpec {
+    let d = peer.info.display;
+    unbezel_proto::DisplaySpec {
+        pixel_width: d.pixel_height,
+        pixel_height: d.pixel_width,
+        physical_width_mm: d.physical_height_mm,
+        physical_height_mm: d.physical_width_mm,
+        ..d
+    }
+}
+
+#[tokio::test]
+async fn a_turned_phone_reaches_the_desktop_live_and_after_reconnecting() {
+    let mac = Peer::new("mac", Platform::MacOs);
+    let phone = Peer::new("android", Platform::Android);
+    let (_a, desktop) = hub(&mac);
+    let (_b, mobile) = hub(&phone);
+    let (a, b) = mac.connect(&phone, Pair).await.unwrap();
+    add(&desktop, a);
+    add(&mobile, b);
+    visible(&desktop, |_| true).await;
+    desktop
+        .send(HubCommand::PlacePeerRelative {
+            device_id: phone.info.id.clone(),
+            edge: Edge::Left,
+            alignment: unbezel_core::Alignment::Center,
+        })
+        .unwrap();
+    let narrow = phone.info.display.physical_width_mm;
+    visible(&desktop, |p| (p.origin_x_mm + narrow).abs() < 0.01).await;
+    visible(&mobile, |p| (p.origin_x_mm - narrow).abs() < 0.01).await;
+
+    let wide = landscape(&phone);
+    mobile.client().update_local_display(wide).unwrap();
+    let width = wide.physical_width_mm;
+    let is_wide =
+        |p: &HubPeerSnapshot| p.device.display == wide && (p.origin_x_mm + width).abs() < 0.01;
+    let live = visible(&desktop, is_wide).await;
+    visible(&mobile, |p| (p.origin_x_mm - width).abs() < 0.01).await;
+
+    // The new handshake still announces the size the endpoint was opened with.
+    let (a, b) = mac.connect(&phone, Resume).await.unwrap();
+    assert_eq!(a.remote_device().display, phone.info.display);
+    add(&desktop, a);
+    add(&mobile, b);
+    let again = visible(&desktop, |p| p.generation != live.generation && is_wide(p)).await;
+    assert_eq!(again.origin_y_mm, live.origin_y_mm);
+}
+
+#[tokio::test]
+async fn a_dark_phone_returns_the_pointer_and_refuses_it_until_it_wakes() {
+    let mac = Peer::new("mac", Platform::MacOs);
+    let phone = Peer::new("android", Platform::Android);
+    let (_a, desktop) = hub(&mac);
+    let (_b, mobile) = hub(&phone);
+    let (a, b) = mac.connect(&phone, Pair).await.unwrap();
+    add(&desktop, a);
+    add(&mobile, b);
+    visible(&desktop, |_| true).await;
+    let focus = || {
+        desktop
+            .send(HubCommand::FocusDevice {
+                target: phone.info.id.clone(),
+            })
+            .unwrap();
+    };
+    let focused = async |on: &DeviceId| {
+        timeout(PATIENCE, async {
+            while desktop
+                .client()
+                .local_state()
+                .await
+                .unwrap()
+                .focus
+                .active_device
+                != *on
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the pointer is on the wrong screen");
+    };
+    focus();
+    focused(&phone.info.id).await;
+    mobile.client().set_screen_active(false).unwrap();
+    let dark = visible(&desktop, |p| p.screen_off).await;
+    focused(&mac.info.id).await;
+    focus();
+    // Commands run in order, so this state already includes the refused request.
+    let state = desktop.client().local_state().await.unwrap();
+    assert_eq!(state.focus.active_device, mac.info.id);
+
+    // A new connection learns about it again.
+    let (a, b) = mac.connect(&phone, Resume).await.unwrap();
+    add(&desktop, a);
+    add(&mobile, b);
+    visible(&desktop, |p| {
+        p.generation != dark.generation && p.screen_off
+    })
+    .await;
+
+    mobile.client().set_screen_active(true).unwrap();
+    visible(&desktop, |p| !p.screen_off).await;
+    focus();
+    focused(&phone.info.id).await;
+}
+
+#[tokio::test]
+async fn screen_state_is_only_sent_to_peers_that_understand_it() {
+    let mac = Peer::new("mac", Platform::MacOs);
+    let phone = Peer::new("android", Platform::Android);
+    let (_b, mobile) = hub(&phone);
+    // A desktop released before screen states existed: it never sends the probe.
+    let (old, b) = mac.connect(&phone, Pair).await.unwrap();
+    add(&mobile, b);
+    visible(&mobile, |_| true).await;
+    mobile.client().set_screen_active(false).unwrap();
+    // Control messages keep their order, so this one closes the window to look at.
+    mobile
+        .client()
+        .update_local_display(landscape(&phone))
+        .unwrap();
+    let next = async |wanted: fn(&ControlMessage) -> bool| {
+        timeout(PATIENCE, async {
+            let mut skipped_state = false;
+            loop {
+                let msg = old.recv_control().await.unwrap().expect("still connected");
+                if wanted(&msg) {
+                    return skipped_state;
+                }
+                skipped_state |= matches!(msg, ControlMessage::ScreenActive(_));
+            }
+        })
+        .await
+        .unwrap()
+    };
+    assert!(!next(|m| matches!(m, ControlMessage::DisplayMetricsUpdated(_))).await);
+    old.send_control(&ControlMessage::TableSyncRequest {
+        circle_id: "__unbezel_cap_screen_v1__".into(),
+    })
+    .await
+    .unwrap();
+    next(|m| *m == ControlMessage::ScreenActive(false)).await;
 }

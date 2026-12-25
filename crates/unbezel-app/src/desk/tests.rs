@@ -33,6 +33,7 @@ impl Desk {
         let remote = HubPeerSnapshot {
             generation: 0,
             layout_conflict: false,
+            screen_off: false,
             device: device("Studio", Platform::Windows),
             fingerprint: "A123".into(),
             origin_x_mm: local.display.physical_width_mm,
@@ -206,6 +207,44 @@ fn overlapping_screen_waits_for_confirmation_and_stale_drags_are_discarded() {
     desk.app.apply_snapshot(next);
     desk.pointer((x + 110., y), false);
     assert!(desk.commands.try_recv().is_err());
+}
+
+#[test]
+fn dark_screen_keeps_its_place_without_offering_a_way_in() {
+    for (w, h) in [(920., 620.), (1180., 780.)] {
+        let mut desk = Desk::new();
+        desk.surface = cpui::Offscreen::new(w, h, 1.).unwrap();
+        desk.render();
+        desk.center("切换键鼠到 Studio");
+        desk.app.snap.connected_peers[0].screen_off = true;
+        desk.render();
+        desk.center("对方屏幕已息屏，亮屏后即可滑入");
+        let missing = |desk: &Desk, text: &str| {
+            !desk.ctx.accessibility().nodes.iter().any(|(_, n)| {
+                [n.label(), n.value()]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t.contains(text))
+            })
+        };
+        assert!(missing(&desk, "切换键鼠到 Studio"));
+        assert!(missing(&desk, "鼠标暂时无法滑入"));
+        assert!(!missing(&desk, "Windows  ·  已息屏"));
+
+        // Asking anyway explains why nothing happens.
+        let (x, y) = desk.center(CANVAS);
+        desk.click((x + 70., y));
+        desk.click((x + 70., y));
+        desk.render();
+        assert!(!missing(&desk, "「Studio」已息屏"));
+        assert!(desk.commands.try_recv().is_err());
+
+        // It can still be arranged, and the way in returns when it wakes.
+        desk.center("取消选中");
+        desk.app.snap.connected_peers[0].screen_off = false;
+        desk.render();
+        desk.center("切换键鼠到 Studio");
+    }
 }
 
 #[test]

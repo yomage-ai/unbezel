@@ -388,4 +388,7 @@ pub enum ControlMessage {
     DeskLayoutSync(Box<crate::DeskLayoutSync>),
     /// Instant 1-RTT inline text clipboard push (negotiated via probe; used for OTP / short sensitive text).
     ClipboardInline(Box<InlineClipboard>),
+    /// Whether this device's screen is on (negotiated via probe). The pointer cannot enter a
+    /// screen that is off, while clipboard and file transfers keep working.
+    ScreenActive(bool),
 }

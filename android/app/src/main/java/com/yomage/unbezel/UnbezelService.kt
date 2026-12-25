@@ -5,13 +5,16 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
+import android.hardware.display.DisplayManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
@@ -19,10 +22,12 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PersistableBundle
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Base64
 import android.util.DisplayMetrics
-import android.view.WindowManager
+import android.view.Display
+import android.view.Surface
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
@@ -181,9 +186,42 @@ class UnbezelService : Service(), UnbezelCallback {
         }
     }
 
+    private data class Screen(
+        val widthPx: Int,
+        val heightPx: Int,
+        val physWMm: Float,
+        val physHMm: Float,
+        val density: Float,
+        val active: Boolean
+    ) {
+        val summary get() = "${widthPx}×${heightPx}px · ${physWMm.toInt()}×${physHMm.toInt()}mm"
+    }
+
+    private var reportedScreen: Screen? = null
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) reportScreen()
+        }
+    }
+
+    private val screenPowerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) = reportScreen()
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        getSystemService(DisplayManager::class.java)
+            .registerDisplayListener(displayListener, mainHandler)
+        ContextCompat.registerReceiver(
+            this,
+            screenPowerReceiver,
+            IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) },
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         discardLegacyConnections(prefs)
         UnbezelState.addListener(discoveryObserver)
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -263,6 +301,8 @@ class UnbezelService : Service(), UnbezelCallback {
     }
 
     override fun onDestroy() {
+        getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
+        unregisterReceiver(screenPowerReceiver)
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.removePrimaryClipChangedListener(clipListener)
         smsInboxObserver?.let { observer ->
@@ -285,6 +325,7 @@ class UnbezelService : Service(), UnbezelCallback {
 
     private fun shutdownEngine() {
         initializedRole = null
+        reportedScreen = null
         currentEngineId = 0L
         personalPort = 0
         AppUpdater.removeListener(updateReporter)
@@ -328,10 +369,7 @@ class UnbezelService : Service(), UnbezelCallback {
             nsdManager?.unregisterService()
             shutdownEngine()
         }
-        val dm = resources.displayMetrics
-        val (widthPx, heightPx) = resolveRealDisplaySizePx(dm)
-        val physWMm = if (dm.xdpi > 40f) (widthPx / dm.xdpi) * 25.4f else 70f
-        val physHMm = if (dm.ydpi > 40f) (heightPx / dm.ydpi) * 25.4f else 150f
+        val screen = currentScreen()
         val inboxDir = File(
             getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir,
             "Unbezel"
@@ -339,11 +377,11 @@ class UnbezelService : Service(), UnbezelCallback {
 
         val raw = UnbezelNative.nativeInit(
             deviceId = deviceId,
-            widthPx = widthPx,
-            heightPx = heightPx,
-            physWMm = physWMm,
-            physHMm = physHMm,
-            scaleFactor = dm.density,
+            widthPx = screen.widthPx,
+            heightPx = screen.heightPx,
+            physWMm = screen.physWMm,
+            physHMm = screen.physHMm,
+            scaleFactor = screen.density,
             role = role,
             inboxDir = inboxDir.absolutePath,
             callback = this
@@ -354,7 +392,7 @@ class UnbezelService : Service(), UnbezelCallback {
             currentEngineId = obj.optLong("engine_id", 0L)
             UnbezelState.localDeviceId = deviceId
             UnbezelState.localDeviceName = Build.MODEL.orEmpty().ifBlank { "Android" }
-            UnbezelState.displaySummary = "${widthPx}×${heightPx}px · ${physWMm.toInt()}×${physHMm.toInt()}mm"
+            reportScreen()
             UnbezelState.lanIp = UnbezelNative.nativeDetectLanIp().ifBlank { "未检测到局域网 IP" }
             UnbezelState.fingerprint = obj.optString("fingerprint", "")
             val info = obj.getJSONObject("personal")
@@ -381,25 +419,46 @@ class UnbezelService : Service(), UnbezelCallback {
         }
     }
 
-    private fun resolveRealDisplaySizePx(fallback: DisplayMetrics): Pair<Int, Int> {
-        val wm = getSystemService(WINDOW_SERVICE) as? WindowManager
-        if (wm != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bounds = wm.maximumWindowMetrics.bounds
-                if (bounds.width() > 0 && bounds.height() > 0) {
-                    return bounds.width() to bounds.height()
-                }
-            } else {
-                @Suppress("DEPRECATION")
-                val realDm = DisplayMetrics()
-                @Suppress("DEPRECATION")
-                wm.defaultDisplay?.getRealMetrics(realDm)
-                if (realDm.widthPixels > 0 && realDm.heightPixels > 0) {
-                    return realDm.widthPixels to realDm.heightPixels
-                }
-            }
-        }
-        return fallback.widthPixels.coerceAtLeast(1) to fallback.heightPixels.coerceAtLeast(1)
+    /** Tells the engine, and through it the computers, about the screen as it is now. */
+    private fun reportScreen() {
+        if (initializedRole == null) return
+        val screen = currentScreen()
+        if (screen == reportedScreen) return
+        reportedScreen = screen
+        UnbezelState.displaySummary = screen.summary
+        UnbezelNative.nativeSetScreen(
+            widthPx = screen.widthPx,
+            heightPx = screen.heightPx,
+            physWMm = screen.physWMm,
+            physHMm = screen.physHMm,
+            scaleFactor = screen.density,
+            active = screen.active
+        )
+    }
+
+    private fun currentScreen(): Screen {
+        val display = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        val dm = DisplayMetrics().apply { setTo(resources.displayMetrics) }
+        @Suppress("DEPRECATION")
+        display?.getRealMetrics(dm)
+        // The densities describe the panel in its natural orientation, while the pixel size
+        // follows the rotation. Swapping them keeps the millimetres identical after a turn.
+        val turned = display?.rotation == Surface.ROTATION_90 || display?.rotation == Surface.ROTATION_270
+        val xdpi = if (turned) dm.ydpi else dm.xdpi
+        val ydpi = if (turned) dm.xdpi else dm.ydpi
+        val widthPx = dm.widthPixels.coerceAtLeast(1)
+        val heightPx = dm.heightPixels.coerceAtLeast(1)
+        val known = xdpi > 40f && ydpi > 40f
+        val upright = widthPx <= heightPx
+        return Screen(
+            widthPx = widthPx,
+            heightPx = heightPx,
+            physWMm = if (known) widthPx / xdpi * 25.4f else if (upright) 70f else 150f,
+            physHMm = if (known) heightPx / ydpi * 25.4f else if (upright) 150f else 70f,
+            density = dm.density,
+            // False while an always-on display shows the time: input would go nowhere.
+            active = getSystemService(PowerManager::class.java).isInteractive
+        )
     }
 
     private fun readLocalClipboardText(): String {

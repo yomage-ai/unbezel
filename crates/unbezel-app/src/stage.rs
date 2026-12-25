@@ -208,6 +208,8 @@ struct ScreenBox {
     is_selected: bool,
     is_receiving: bool,
     accepts_crossing: bool,
+    /// In place, but dark. The pointer cannot enter until it wakes.
+    screen_off: bool,
     origin_mm: Point,
     size_mm: Point,
     lift: f32,
@@ -247,6 +249,7 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
         is_selected: selected == Some(snap.local_id()),
         is_receiving: false,
         accepts_crossing: true,
+        screen_off: false,
         origin_mm: (0., 0.),
         size_mm: local_size,
         lift: 0.,
@@ -271,6 +274,7 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
             is_selected: selected == Some(id) || receiving,
             is_receiving: receiving,
             accepts_crossing: !peer.layout_conflict || pos.is_some(),
+            screen_off: peer.screen_off,
             origin_mm: pos.map_or((peer.origin_x_mm, peer.origin_y_mm), |d| d.live_mm),
             size_mm,
             lift: ui.animate(("screen lift", id), if pos.is_some() { 1. } else { 0. }),
@@ -561,10 +565,15 @@ impl UnbezelApp {
             ui.tooltip(
                 response,
                 format!(
-                    "{}（{} × {} mm）· 拖动排列 · 双击切换键鼠",
+                    "{}（{} × {} mm）· 拖动排列 · {}",
                     screen.id,
                     screen.size_mm.0.round() as i32,
-                    screen.size_mm.1.round() as i32
+                    screen.size_mm.1.round() as i32,
+                    if screen.screen_off {
+                        "已息屏，亮屏后可切换键鼠"
+                    } else {
+                        "双击切换键鼠"
+                    }
                 ),
             );
         }
@@ -658,9 +667,7 @@ impl UnbezelApp {
                 && same_screen
                 && let Some(b) = hit
             {
-                self.send(UiCommand::FocusDevice {
-                    device_id: b.id.clone(),
-                });
+                self.focus_screen(ui, &b.id);
             }
             ui.request_repaint();
         }
@@ -1297,6 +1304,9 @@ fn compute_quick_placement(
 }
 
 fn crossing_hint(boxes: &[ScreenBox]) -> (IconName, &'static str) {
+    if boxes.len() > 1 && boxes[1..].iter().all(|b| b.screen_off) {
+        return (IconName::Moon, "对方屏幕已息屏，亮屏后即可滑入");
+    }
     if let [a, b] = boxes
         && (a.is_focused || b.is_focused)
     {
@@ -1554,7 +1564,9 @@ fn paint_stage(
                 && boxes_touch_mm(&boxes[i], &boxes[j])
             {
                 let (ai, aj) = (&boxes[i], &boxes[j]);
-                let has_h_btn = moving.is_none() && seam_button_allowed(rects[i], rects[j], false);
+                let awake = preview || !(ai.screen_off || aj.screen_off);
+                let has_h_btn =
+                    awake && moving.is_none() && seam_button_allowed(rects[i], rects[j], false);
                 if (aj.origin_mm.1 - (ai.origin_mm.1 + ai.size_mm.1)).abs() <= SEAM_EPSILON_MM {
                     bottom_touching[i] = true;
                     if has_h_btn {
@@ -1570,7 +1582,9 @@ fn paint_stage(
                         bottom_seam_btn[j] = true;
                     }
                 }
-                touching_pairs.push((i, j, preview));
+                if awake {
+                    touching_pairs.push((i, j, preview));
+                }
             }
         }
     }
@@ -1779,7 +1793,18 @@ fn paint_screen(
     );
 
     // 5. Inner 2D panoramic screen glass (continuous cobalt caustics when reachable, desaturated slate when detached!)
-    if detached || blocked {
+    if screen.screen_off {
+        p.fill_gradient(
+            glass,
+            glass_r,
+            GradientShape::Linear(155.),
+            &[
+                ColorStop::new(Color::hex(0x5B6372).alpha(bezel_alpha), 0.0),
+                ColorStop::new(Color::hex(0x3B414D).alpha(bezel_alpha), 0.55),
+                ColorStop::new(Color::hex(0x2A2F39).alpha(bezel_alpha), 1.0),
+            ],
+        );
+    } else if detached || blocked {
         p.fill_gradient(
             glass,
             glass_r,
@@ -2167,6 +2192,11 @@ fn paint_embedded_plate(
         Color::hex(0xFFFFFF).alpha(0.18)
     };
 
+    let icon = if screen.screen_off {
+        IconName::Moon
+    } else {
+        screen.icon
+    };
     if slot.compact {
         let size = slot.h.min(glass.w - 4.0).max(16.0);
         let rect = Rect::new(glass.x + (glass.w - size) * 0.5, slot.y, size, slot.h);
@@ -2178,7 +2208,7 @@ fn paint_embedded_plate(
         );
         let icon_s = (size - 7.0).clamp(10.0, 13.0);
         p.icon(
-            screen.icon,
+            icon,
             Rect::new(
                 rect.x + (rect.w - icon_s) * 0.5,
                 rect.y + (rect.h - icon_s) * 0.5,
@@ -2194,6 +2224,8 @@ fn paint_embedded_plate(
     let max_w = (glass.w - 16.0).max(48.0);
     let label = if screen.is_local {
         format!("{} · 本机", screen.id)
+    } else if screen.screen_off {
+        format!("已息屏 · {}", screen.id)
     } else {
         screen.id.clone()
     };
@@ -2211,7 +2243,7 @@ fn paint_embedded_plate(
         plate_bg,
     );
     p.icon(
-        screen.icon,
+        icon,
         Rect::new(px + 7.5, py + 5.0, 13.0, 13.0),
         Color::hex(0xFFFFFF).alpha(0.92),
     );
@@ -2498,6 +2530,7 @@ mod tests {
             is_selected: false,
             is_receiving: false,
             accepts_crossing,
+            screen_off: false,
             origin_mm: origin,
             size_mm: size,
         }
@@ -2554,6 +2587,7 @@ mod tests {
         let mk_peer = |id: &str, x: f32, y: f32, w: f32, h: f32| HubPeerSnapshot {
             generation: 1,
             layout_conflict: false,
+            screen_off: false,
             device: mk_device(id, w, h),
             fingerprint: id.into(),
             origin_x_mm: x,
@@ -2626,6 +2660,7 @@ mod tests {
         let mk_peer = |id: &str, x: f32, y: f32, w: f32, h: f32| HubPeerSnapshot {
             generation: 1,
             layout_conflict: false,
+            screen_off: false,
             device: mk_device(id, w, h),
             fingerprint: id.into(),
             origin_x_mm: x,

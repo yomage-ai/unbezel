@@ -5177,6 +5177,7 @@ mod tests {
         HubPeerSnapshot {
             generation: 0,
             layout_conflict: false,
+            screen_off: false,
             device: DeviceInfo::new(
                 DeviceId::new(id),
                 id,

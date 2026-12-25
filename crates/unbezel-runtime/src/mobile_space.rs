@@ -19,7 +19,7 @@ use tokio::{
     time::{self, Instant, timeout},
 };
 use unbezel_proto::{
-    ControlMessage, DeviceId, DeviceInfo, Edge, ImageFormat, InlineClipboard, PROTOCOL_VERSION,
+    ControlMessage, DeviceId, DeviceInfo, DisplaySpec, Edge, ImageFormat, InlineClipboard, PROTOCOL_VERSION,
     PayloadId, PayloadKind, PayloadOffer, PermissionPolicy, ScreenCaptureRequest,
 };
 use unbezel_transport::{
@@ -125,6 +125,10 @@ enum Request {
 
 enum ActorCmd {
     Json(Request),
+    Screen {
+        display: DisplaySpec,
+        active: bool,
+    },
     PushOtp {
         code: String,
         sender: Option<String>,
@@ -317,6 +321,16 @@ impl MobileSpace {
         Ok(json!({"ok":true}))
     }
 
+    /// The phone was turned, folded, or its screen went on or off.
+    pub fn set_screen(&self, display: DisplaySpec, active: bool) -> Result<()> {
+        if !display.is_valid() {
+            return Err("屏幕尺寸无效".into());
+        }
+        self.tx
+            .send(ActorCmd::Screen { display, active })
+            .map_err(|_| "个人空间已停止".into())
+    }
+
     /// Sends an SMS verification code to currently connected Personal peers using pinned
     /// connection generations and bounded ordered-stream delivery acknowledgments.
     pub async fn push_otp_confirmed(
@@ -465,6 +479,15 @@ struct Actor {
 }
 
 impl Actor {
+    fn set_screen(&mut self, display: DisplaySpec, active: bool) {
+        let hub = self.hub.client();
+        if self.local.display != display {
+            self.local.display = display;
+            let _ = hub.update_local_display(display);
+        }
+        let _ = hub.set_screen_active(active);
+    }
+
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ActorCmd>) {
         let mut tick = time::interval(Duration::from_millis(400));
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -485,6 +508,7 @@ impl Actor {
                                 self.error(&error);
                             }
                         }
+                        ActorCmd::Screen { display, active } => self.set_screen(display, active),
                         ActorCmd::PushOtp {
                             code,
                             sender,

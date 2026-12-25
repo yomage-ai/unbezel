@@ -14,7 +14,7 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::runtime::{Handle, Runtime};
-use unbezel_proto::DeviceInfo;
+use unbezel_proto::{DeviceInfo, DisplaySpec};
 use unbezel_runtime::{
     mobile_space::{MobileSpace, OtpDeliveryReport},
     personal::PersonalSpace,
@@ -365,6 +365,12 @@ impl MobileEngine {
             if allow { "warn" } else { "info" },
             if allow { enabled_log } else { disabled_log },
         );
+    }
+
+    /// Reports the screen as it is now, after the device was turned, folded, or its
+    /// screen went on or off.
+    pub fn set_screen(&self, display: DisplaySpec, active: bool) -> Result<(), String> {
+        self.personal.set_screen(display, active)
     }
 
     pub fn complete_screenshot(
