@@ -1445,6 +1445,7 @@ impl LivePeerRuntime {
             | ControlMessage::StreamRouteUpdate(_)
             | ControlMessage::RemoteCommandOutput { .. }
             | ControlMessage::ControlBusy { .. }
+            | ControlMessage::ScreenActive(_)
             | ControlMessage::ControlLeaseChanged(_)
             | ControlMessage::AppUpdateStatus(_)
             | ControlMessage::AppUpdateQuery

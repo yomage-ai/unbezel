@@ -11,7 +11,7 @@ use std::sync::{
 };
 use tokio::sync::mpsc;
 use unbezel_core::EngineInput;
-use unbezel_proto::{DeviceId, DisplaySpec};
+use unbezel_proto::{ControlMessage, DeviceId, DisplaySpec};
 
 struct Job {
     screens: Vec<Screen>,
@@ -103,10 +103,7 @@ impl DeskHubRuntime {
         if !self.local_device.role.accepts_edge_crossing() || !desk.space.joined() {
             return screens;
         }
-        screens.push(Screen {
-            id: desk.space.local_screen(),
-            size: size(self.local_device.display),
-        });
+        screens.push(Screen::new(desk.space.local_screen(), &self.local_device));
         for (id, peer) in &self.peers {
             if peer.session.personal_link().is_none() || peer.session.is_closed() {
                 continue;
@@ -116,10 +113,7 @@ impl DeskHubRuntime {
                 && placed.info.role.accepts_edge_crossing()
                 && desk.space.allows(&fp)
             {
-                screens.push(Screen {
-                    id: ScreenId::desktop(fp),
-                    size: size(placed.info.display),
-                });
+                screens.push(Screen::new(ScreenId::desktop(fp), &placed.info));
             }
         }
         screens
@@ -141,6 +135,35 @@ impl DeskHubRuntime {
             desk.submit(screens, Some((key, xy)));
         }
         true
+    }
+
+    /// Tell peers that understand it whether this screen can take the pointer.
+    pub(super) fn set_screen_active(&mut self, active: bool) {
+        if std::mem::replace(&mut self.screen_active, active) == active {
+            return;
+        }
+        for (id, peer) in &self.peers {
+            if peer.supports_screen_state {
+                let _ = self.enqueue_control(id, ControlMessage::ScreenActive(active));
+            }
+        }
+    }
+
+    pub(super) fn peer_screen_active(&mut self, id: &DeviceId, active: bool) {
+        if self.engine.layout().is_asleep(id) != active {
+            return;
+        }
+        self.engine.set_screen_asleep(id, !active);
+        // Nothing is visible or clickable over there. Bring the pointer home.
+        if !active && self.engine.focus().active_device == *id {
+            self.dispatch_engine(EngineInput::FocusDevice {
+                target: self.local_device.id.clone(),
+                now_ms: self.now_ms(),
+            });
+        }
+        let _ = self
+            .notify_tx
+            .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
     }
 
     pub(super) fn poll_screens(&mut self) {

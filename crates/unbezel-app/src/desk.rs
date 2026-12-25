@@ -111,6 +111,21 @@ impl DeskRow<'_> {
 }
 
 impl UnbezelApp {
+    pub(super) fn focus_screen(&self, ui: &mut Ui<'_>, id: &str) {
+        if self
+            .snap
+            .connected_peers
+            .iter()
+            .any(|p| p.screen_off && p.device.id.as_str() == id)
+        {
+            ui.toast(format!("「{id}」已息屏，亮屏后再切换键鼠"));
+            return;
+        }
+        self.send(UiCommand::FocusDevice {
+            device_id: id.to_owned(),
+        });
+    }
+
     pub(super) fn remote_focus_active(&self) -> bool {
         let focus = self.snap.active_focus.as_str();
         !focus.is_empty()
@@ -368,7 +383,12 @@ impl UnbezelApp {
                             })
                             .cloned()
                         {
-                            reveal |= self.desk_row(ui, &peer.device, "在线".into());
+                            let state = if peer.screen_off {
+                                "已息屏"
+                            } else {
+                                "在线"
+                            };
+                            reveal |= self.desk_row(ui, &peer.device, state.into());
                         } else {
                             self.offline_member(ui, &member);
                         }

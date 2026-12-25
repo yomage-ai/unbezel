@@ -30,6 +30,16 @@ object UnbezelNative {
         callback: UnbezelCallback
     ): String
 
+    /** Reports the display after it was turned, folded, or went on or off. */
+    external fun nativeSetScreen(
+        widthPx: Int,
+        heightPx: Int,
+        physWMm: Float,
+        physHMm: Float,
+        scaleFactor: Float,
+        active: Boolean
+    )
+
     external fun nativeDispatchAction(actionJson: String): String
     external fun nativeGetSnapshot(): String
     external fun nativePersonal(request: String): String

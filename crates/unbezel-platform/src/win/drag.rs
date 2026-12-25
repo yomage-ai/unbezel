@@ -430,4 +430,84 @@ mod tests {
             assert!(requested.load(Ordering::Acquire));
         }
     }
+
+    #[implement(IDropSource)]
+    struct CancelAtOnce;
+
+    impl IDropSource_Impl for CancelAtOnce_Impl {
+        fn QueryContinueDrag(&self, _: BOOL, _: MODIFIERKEYS_FLAGS) -> HRESULT {
+            DRAGDROP_S_CANCEL
+        }
+        fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+
+    // The test source is in this process. Use PID 0 as the excluded process
+    // so the same probe as production can observe our test window.
+    fn ole_drag_process(thread: u32) -> Option<u32> {
+        // SAFETY: read-only query of a GUI thread, which may already have exited.
+        let sample = unsafe { crate::win::sample_gui_thread(thread, 0) }?;
+        sample.capture_pid.filter(|_| sample.capture_is_ole_drag)
+    }
+
+    // Guards the undocumented window class that tells a system drag from selecting text.
+    #[test]
+    fn a_real_ole_drag_is_recognized_and_plain_mouse_capture_is_not() {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::{
+            Input::KeyboardAndMouse::SetCapture,
+            WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GUITHREADINFO, GetGUIThreadInfo, WM_MOUSEMOVE,
+            },
+        };
+
+        let (send, thread) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: this thread owns its apartment, window and capture. The drop
+            // source cancels before any window is offered the data.
+            unsafe {
+                OleInitialize(None).unwrap();
+                let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+                let window = CreateWindowExW(
+                    0, class.as_ptr(), ptr::null(), 0, 0, 0, 10, 10,
+                    ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null(),
+                );
+                assert!(!window.is_null());
+                SetCapture(window);
+                assert_eq!(GetCapture(), window);
+                let selecting = ole_drag_process(GetCurrentThreadId());
+                ReleaseCapture();
+                send.send(GetCurrentThreadId()).unwrap();
+                let object: IDataObject = FileData::new(Files::Local(vec![0, 0])).unwrap().into();
+                let source: IDropSource = CancelAtOnce.into();
+                let mut effect = DROPEFFECT::default();
+                let result = DoDragDrop(&object, &source, DROPEFFECT_COPY, &raw mut effect);
+                DestroyWindow(window);
+                drop((object, source));
+                OleUninitialize();
+                (selecting, result)
+            }
+        });
+        let thread = thread.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = None;
+        while !worker.is_finished() && Instant::now() < deadline {
+            seen = seen.or_else(|| ole_drag_process(thread));
+            if seen.is_some() {
+                // OLE only consults the drop source when input arrives. Nudge it to cancel.
+                // SAFETY: the query fills a live local, and the message carries no pointers.
+                unsafe {
+                    let mut info: GUITHREADINFO = std::mem::zeroed();
+                    info.cbSize = size_of::<GUITHREADINFO>() as u32;
+                    GetGUIThreadInfo(thread, &raw mut info);
+                    PostMessageW(info.hwndCapture, WM_MOUSEMOVE, 0, 0);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(seen, Some(std::process::id()));
+        assert!(worker.is_finished(), "the drag never ended");
+        assert_eq!(worker.join().unwrap(), (None, DRAGDROP_S_CANCEL));
+    }
 }

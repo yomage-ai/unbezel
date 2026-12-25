@@ -286,6 +286,10 @@ impl DeskEngine {
         self.layout.set_blocked_screens(ids);
     }
 
+    pub fn set_screen_asleep(&mut self, id: &DeviceId, asleep: bool) {
+        self.layout.set_screen_asleep(id, asleep);
+    }
+
     pub fn layout(&self) -> &SpaceLayout {
         &self.layout
     }
@@ -873,6 +877,12 @@ impl DeskEngine {
             )));
             return;
         };
+        if *target != self.local_device && self.layout.is_asleep(target) {
+            effects.push(EngineEffect::DiagnosticWarning(format!(
+                "cannot focus device `{target}` (screen is off)"
+            )));
+            return;
+        }
         if *target != self.local_device
             && (!placed.info.role.accepts_edge_crossing()
                 || self.layout.is_blocked(target)

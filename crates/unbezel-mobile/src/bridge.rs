@@ -73,7 +73,7 @@ pub trait MobileHostSink: Send + Sync + std::fmt::Debug {
 pub struct MobilePlatformBridge {
     sink: Arc<dyn MobileHostSink>,
     config: MobileBridgeConfig,
-    display: DisplaySpec,
+    display: Mutex<DisplaySpec>,
     locked: AtomicBool,
     cursor: Mutex<(f32, f32)>,
     held_keys: Mutex<Vec<KeyCode>>,
@@ -104,7 +104,7 @@ impl MobilePlatformBridge {
         let bridge = Arc::new(Self {
             sink,
             config,
-            display,
+            display: Mutex::new(display),
             locked: AtomicBool::new(false),
             cursor: Mutex::new((cx, cy)),
             held_keys: Mutex::new(Vec::with_capacity(8)),
@@ -122,6 +122,14 @@ impl MobilePlatformBridge {
             events: rx,
         };
         (bridge, bundle)
+    }
+
+    fn clamp_to_screen(&self, x: f32, y: f32) -> (f32, f32) {
+        let display = *self.display.lock().expect("display lock");
+        (
+            x.clamp(0.0, display.pixel_width.saturating_sub(1) as f32),
+            y.clamp(0.0, display.pixel_height.saturating_sub(1) as f32),
+        )
     }
 
     pub fn set_clipboard_write_hook(&self, hook: ClipboardWriteHook) {
@@ -210,12 +218,9 @@ impl InputCapture for MobilePlatformBridge {
 
 impl InputInjector for MobilePlatformBridge {
     fn move_delta(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
-        let max_x = (self.display.pixel_width.saturating_sub(1)) as f32;
-        let max_y = (self.display.pixel_height.saturating_sub(1)) as f32;
         let (nx, ny) = {
             let mut guard = self.cursor.lock().expect("cursor lock");
-            guard.0 = (guard.0 + dx).clamp(0.0, max_x);
-            guard.1 = (guard.1 + dy).clamp(0.0, max_y);
+            *guard = self.clamp_to_screen(guard.0 + dx, guard.1 + dy);
             *guard
         };
         self.sink.on_pointer_move(nx, ny, true);
@@ -223,9 +228,7 @@ impl InputInjector for MobilePlatformBridge {
     }
 
     fn warp_absolute(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
-        let max_x = (self.display.pixel_width.saturating_sub(1)) as f32;
-        let max_y = (self.display.pixel_height.saturating_sub(1)) as f32;
-        let (nx, ny) = (x_px.clamp(0.0, max_x), y_px.clamp(0.0, max_y));
+        let (nx, ny) = self.clamp_to_screen(x_px, y_px);
         *self.cursor.lock().expect("cursor lock") = (nx, ny);
         self.sink.on_pointer_move(nx, ny, true);
         Ok(())
@@ -273,6 +276,13 @@ impl InputInjector for MobilePlatformBridge {
 
     fn type_text(&self, text: &str) -> Result<(), PlatformError> {
         self.sink.on_type_text(text)
+    }
+
+    /// The controlling desktop clamps its pointer to the new metrics the same way.
+    fn update_display_bounds(&self, display: DisplaySpec) {
+        *self.display.lock().expect("display lock") = display;
+        let mut cursor = self.cursor.lock().expect("cursor lock");
+        *cursor = self.clamp_to_screen(cursor.0, cursor.1);
     }
 
     fn release_all(&self) -> Result<(), PlatformError> {
@@ -408,13 +418,14 @@ impl ScreenCapture for MobilePlatformBridge {
 
         match recv {
             Ok(Ok((width, height, bytes))) => {
-                let scale_factor = (width as f32) / (self.display.pixel_width.max(1) as f32);
+                let display = *self.display.lock().expect("display lock");
+                let scale_factor = (width as f32) / (display.pixel_width.max(1) as f32);
                 Ok(CapturedScreen {
                     request_id: req.request_id,
                     width,
                     height,
-                    logical_width: self.display.pixel_width,
-                    logical_height: self.display.pixel_height,
+                    logical_width: display.pixel_width,
+                    logical_height: display.pixel_height,
                     scale_factor,
                     mime_type: "image/png".to_owned(),
                     bytes,
@@ -471,6 +482,20 @@ mod tests {
             DisplaySpec::from_diagonal_inches(1080, 2400, 6.5, 3.0),
         );
         bridge
+    }
+
+    #[test]
+    fn turning_the_phone_changes_how_far_the_pointer_can_go() {
+        let bridge = test_bridge(Arc::new(CountingSink::default()));
+        let cursor = || *bridge.cursor.lock().unwrap();
+        bridge.warp_absolute(5000., 5000.).unwrap();
+        assert_eq!(cursor(), (1079., 2399.));
+        let mut wide = *bridge.display.lock().unwrap();
+        std::mem::swap(&mut wide.pixel_width, &mut wide.pixel_height);
+        InputInjector::update_display_bounds(&*bridge, wide);
+        assert_eq!(cursor(), (1079., 1079.));
+        bridge.move_delta(5000., 5000.).unwrap();
+        assert_eq!(cursor(), (2399., 1079.));
     }
 
     #[test]

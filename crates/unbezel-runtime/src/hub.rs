@@ -83,6 +83,8 @@ const DIAG_CAP_PROBE: &str = "__unbezel_cap_diag_v1__";
 const SPACE_SYNC_CAP_PROBE: &str = "__unbezel_cap_space_v1__";
 /// Backward-compatible v3 capability probe indicating support for `ControlMessage::DeskLayoutSync`.
 const LAYOUT_SYNC_CAP_PROBE: &str = "__unbezel_cap_layout_v1__";
+/// Peers without this capability would drop the connection on `ScreenActive`.
+const SCREEN_STATE_CAP_PROBE: &str = "__unbezel_cap_screen_v1__";
 /// Backward-compatible v3 capability probe indicating support for `ControlMessage::ClipboardInline`.
 pub(crate) const CLIPBOARD_INLINE_CAP_PROBE: &str = "__unbezel_cap_clip_inline_v1__";
 /// Backward-compatible v3 application-level acknowledgment prefix correlated to `InlineClipboard.id`
@@ -111,6 +113,9 @@ pub struct HubPeerSnapshot {
     pub generation: u64,
     #[serde(default)]
     pub layout_conflict: bool,
+    /// The peer's screen is off, so the pointer cannot enter it.
+    #[serde(default)]
+    pub screen_off: bool,
     pub device: DeviceInfo,
     pub fingerprint: String,
     pub origin_x_mm: f32,
@@ -403,6 +408,8 @@ pub enum HubCommand {
         reply: oneshot::Sender<Result<FileOpResponse, String>>,
     },
     UpdateLocalDisplay(DisplaySpec),
+    /// The local screen turned on or off.
+    SetScreenActive(bool),
     BroadcastUpdateStatus(DeviceUpdateStatus),
     SendUpdateStatus {
         target: DeviceId,
@@ -833,6 +840,10 @@ impl DeskHubClient {
         self.send(HubCommand::UpdateLocalDisplay(display))
     }
 
+    pub fn set_screen_active(&self, active: bool) -> Result<(), String> {
+        self.send(HubCommand::SetScreenActive(active))
+    }
+
     pub fn set_peer_policy(
         &self,
         device_id: DeviceId,
@@ -1096,6 +1107,7 @@ struct ConnectedPeer {
     supports_space_sync: bool,
     supports_layout_sync: bool,
     supports_clipboard_inline: bool,
+    supports_screen_state: bool,
     table_drops: TableDrops,
     conn_gen: u64,
     connected_at: Instant,
@@ -1288,6 +1300,9 @@ pub struct DeskHubRuntime {
     #[cfg(all(windows, test))]
     test_drag_monitors: Option<Vec<unbezel_platform::win::DragMonitor>>,
     drawer_gesture: DrawerGesture,
+    /// Metrics every handshake announces. Later changes are sent after connecting.
+    hello_display: DisplaySpec,
+    screen_active: bool,
     drag_baseline_token: Option<u64>,
     drag_last_probe_at: Option<Instant>,
     pending_drag_probe: Option<PendingDragProbe>,
@@ -1430,6 +1445,8 @@ impl DeskHubRuntime {
         let runtime = Self {
             personal_desk: config.personal_space.clone().map(|space| screens::Desk::start(space, notify_tx.clone())),
             drawer_screen: unbezel_platform::DrawerScreen::query(local_device.display),
+            hello_display: local_device.display,
+            screen_active: true,
             local_device,
             engine,
             effects_buf: Vec::with_capacity(32),
@@ -1729,6 +1746,7 @@ impl DeskHubRuntime {
         let mut snap = HubPeerSnapshot {
             generation: conn_gen,
             layout_conflict: false,
+            screen_off: false,
             device: remote_device,
             fingerprint: session.peer_key(),
             origin_x_mm: placed.origin_x_mm,
@@ -1769,6 +1787,7 @@ impl DeskHubRuntime {
                 supports_space_sync: false,
                 supports_layout_sync: false,
                 supports_clipboard_inline: false,
+                supports_screen_state: false,
                 table_drops,
                 conn_gen,
                 connected_at: now,
@@ -1782,6 +1801,8 @@ impl DeskHubRuntime {
             },
         );
 
+        // The new connection reports a dark screen again if it still is.
+        self.engine.set_screen_asleep(&peer_id, false);
         self.project_screens(true);
         if let Some(placed) = self.engine.layout().get(&peer_id) {
             snap.origin_x_mm = placed.origin_x_mm;
@@ -1828,6 +1849,19 @@ impl DeskHubRuntime {
                 circle_id: CLIPBOARD_INLINE_CAP_PROBE.to_owned(),
             },
         );
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: SCREEN_STATE_CAP_PROBE.to_owned(),
+            },
+        );
+        // The handshake repeats the metrics the endpoint was opened with.
+        if self.local_device.display != self.hello_display {
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::DisplayMetricsUpdated(self.local_device.display),
+            );
+        }
 
         if self.peers[&peer_id].session.personal_link().is_some() {
             let _ = self.notify_tx.send(HubNotification::PersonalConnected {
@@ -3478,6 +3512,7 @@ impl DeskHubRuntime {
                     }
                 }
             }
+            HubCommand::SetScreenActive(active) => self.set_screen_active(active),
             HubCommand::BroadcastUpdateStatus(status) => {
                 self.broadcast_control(&ControlMessage::AppUpdateStatus(Box::new(status)));
             }
@@ -3947,6 +3982,7 @@ impl DeskHubRuntime {
                     }
                 }
             }
+            ControlMessage::ScreenActive(active) => self.peer_screen_active(peer_id, active),
             ControlMessage::ControlBusy {
                 holder,
                 holder_label,
@@ -3984,6 +4020,15 @@ impl DeskHubRuntime {
                         peer.heartbeat.negotiated = true;
                         self.engine
                             .set_idle_timeout(peer_id, Some(heartbeat::IDLE_TIMEOUT_MS));
+                    }
+                    return;
+                }
+                if circle_id == SCREEN_STATE_CAP_PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.supports_screen_state = true;
+                    }
+                    if !self.screen_active {
+                        let _ = self.enqueue_control(peer_id, ControlMessage::ScreenActive(false));
                     }
                     return;
                 }
@@ -4450,6 +4495,7 @@ impl DeskHubRuntime {
             out.push(HubPeerSnapshot {
                 generation: entry.conn_gen,
                 layout_conflict: self.screen_conflict(id),
+                screen_off: self.engine.layout().is_asleep(id),
                 device,
                 fingerprint: entry.session.peer_key(),
                 origin_x_mm: ox,
@@ -6841,6 +6887,60 @@ mod tests {
             assert!(hit(1919.0, 0.0).is_some());
             assert!(hit(1920.0, 0.0).is_none());
             assert!(hit(-1.0, 0.0).is_none());
+        }
+    }
+
+    // The same gestures with and without a system drag, on the path Windows takes.
+    #[tokio::test]
+    async fn only_a_system_drag_opens_the_table_never_text_selection() {
+        let device = make_device("win", Platform::Windows, 1920, 1080, 24.0);
+        let screen = unbezel_platform::DrawerScreen::query(device.display);
+        let center = screen.display.pixel_width as f32 / 2.0;
+        let (dx, dy) = screen.hook_origin;
+        let approach = vec![(center, 400.0), (center, 200.0), (center, 5.0)];
+        let shake = [500.0, 640.0, 360.0, 640.0, 360.0, 640.0].map(|x| (x, 600.0)).to_vec();
+        let select = vec![(500.0, 600.0), (560.0, 600.0), (620.0, 600.0)];
+        for (gesture, shift, path) in [
+            ("approach", false, approach),
+            ("shake", false, shake),
+            ("shift", true, select),
+        ] {
+            for system_drag in [false, true] {
+                let (input, bundle) = MockPlatform::create();
+                input.set_drag_pasteboard_supported(false);
+                input.set_external_drag_candidate(system_drag);
+                let (services, rx) = split_platform_bundle(bundle).unwrap();
+                let mut config = HubConfig::new(Edge::Right, std::env::temp_dir());
+                config.table_drawer_edge = Some(Edge::Top);
+                let mut hub = DeskHubRuntime::spawn(device.clone(), services, rx, config).unwrap();
+                if shift {
+                    input.emit_event(PlatformEvent::Key {
+                        code: KeyCode::ShiftLeft,
+                        state: KeyState::Down,
+                        now_ms: 0,
+                    });
+                }
+                let button = |state| PlatformEvent::MouseButton { button: MouseButton::Left, state };
+                input.emit_event(button(ButtonState::Down));
+                for (step, (x, y)) in path.iter().enumerate() {
+                    input.emit_event(PlatformEvent::PointerMove {
+                        x_px: x + dx,
+                        y_px: y + dy,
+                        dx_px: 0.0,
+                        dy_px: 0.0,
+                        now_ms: step as u64 * 90,
+                    });
+                }
+                input.emit_event(button(ButtonState::Up));
+                let mut opened = false;
+                while let Ok(Some(note)) =
+                    tokio::time::timeout(Duration::from_millis(400), hub.notifications.recv()).await
+                {
+                    opened |= matches!(note, HubNotification::TableDrawerRequested { active: true, .. });
+                }
+                assert_eq!(opened, system_drag, "{gesture}");
+                hub.shutdown().await.unwrap();
+            }
         }
     }
 

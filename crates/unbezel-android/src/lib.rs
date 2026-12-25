@@ -93,6 +93,40 @@ fn android_device(id_str: &str, role_str: &str, display: DisplaySpec) -> DeviceI
     )
 }
 
+fn display_spec(
+    width_px: jint,
+    height_px: jint,
+    phys_w_mm: jfloat,
+    phys_h_mm: jfloat,
+    scale_factor: jfloat,
+) -> DisplaySpec {
+    DisplaySpec {
+        pixel_width: width_px.max(1) as u32,
+        pixel_height: height_px.max(1) as u32,
+        physical_width_mm: phys_w_mm.max(30.0),
+        physical_height_mm: phys_h_mm.max(30.0),
+        scale_factor: scale_factor.max(0.5),
+    }
+}
+
+/// The display was turned, folded, or went on or off.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetScreen(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    width_px: jint,
+    height_px: jint,
+    phys_w_mm: jfloat,
+    phys_h_mm: jfloat,
+    scale_factor: jfloat,
+    active: jboolean,
+) {
+    if let Ok(eng) = current_engine() {
+        let display = display_spec(width_px, height_px, phys_w_mm, phys_h_mm, scale_factor);
+        let _ = eng.set_screen(display, active != 0);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn init_inner(
     env: &mut JNIEnv<'_>,
@@ -123,13 +157,7 @@ fn init_inner(
         .new_global_ref(callback)
         .map_err(|e| format!("new_global_ref: {e}"))?;
 
-    let display = DisplaySpec {
-        pixel_width: width_px.max(1) as u32,
-        pixel_height: height_px.max(1) as u32,
-        physical_width_mm: phys_w_mm.max(30.0),
-        physical_height_mm: phys_h_mm.max(30.0),
-        scale_factor: scale_factor.max(0.5),
-    };
+    let display = display_spec(width_px, height_px, phys_w_mm, phys_h_mm, scale_factor);
     let local_device = android_device(&id_str, &role_str, display);
     let startup_log = format!(
         "Unbezel Android 引擎就绪 | ID={id_str} | {}x{}px ({:.0}x{:.0}mm) | FP={{fp}}",
