@@ -1160,13 +1160,9 @@ static int32_t pixel_buffer_read_packed_4ch(
                 const int32_t y_off = full_range ? 0 : 16;
 
                 run_striped_rows(h, ^(size_t y0, size_t y1) {
-                    const uint8x16_t alpha_ff =
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                        vdupq_n_u8(255);
-#else
-                        0;
+                    const uint8x16_t alpha_ff = vdupq_n_u8(255);
 #endif
-                    (void)alpha_ff;
                     for (size_t y = y0; y < y1; y++) {
                         const uint8_t *y_row = y_plane + y * y_stride;
                         size_t cy = (y >> 1);
@@ -1412,13 +1408,9 @@ static int32_t pixel_buffer_read_packed_4ch(
                 const int32_t y_off = full_range ? 0 : 16;
 
                 run_striped_rows(h, ^(size_t y0, size_t y1) {
-                    const uint8x16_t alpha_ff =
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                        vdupq_n_u8(255);
-#else
-                        0;
+                    const uint8x16_t alpha_ff = vdupq_n_u8(255);
 #endif
-                    (void)alpha_ff;
                     for (size_t y = y0; y < y1; y++) {
                         const uint8_t *y_row = y_plane + y * y_stride;
                         const uint8_t *uv_row = uv_plane + y * uv_stride;
