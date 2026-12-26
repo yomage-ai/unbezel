@@ -627,6 +627,15 @@ pub(crate) fn format_rtt_us(rtt_us: u64) -> String {
     }
 }
 
+pub(crate) fn format_prep_us(prep_us: u64) -> String {
+    if prep_us < 1_000 {
+        format!("{prep_us} µs")
+    } else {
+        let ms = (prep_us as f64) / 1000.0;
+        format!("{ms:.1} ms")
+    }
+}
+
 pub(crate) fn format_time_hms(ts_ms: u64) -> String {
     let offset = LOCAL_TZ_OFFSET_SECS.load(Ordering::Relaxed);
     let unix_secs = i64::try_from(ts_ms / 1000).unwrap_or(0);

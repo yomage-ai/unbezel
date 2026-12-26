@@ -3,18 +3,20 @@
 //! Decouples live remote screen viewing & interactive control from the main CPUI control center:
 //! - Runs in its own top-level desktop window (`REMOTE_VIEWER_WINDOW`) so it can be resized,
 //!   moved to another display, pinned always-on-top, or toggled fullscreen independently.
-//! - Supports 0-RTT encrypted USP (`unbezel-stream`) live streaming delivering decoded BGRA8 frames
-//!   directly into `cpui::Bitmap::from_rgba` (zero PNG roundtrip, zero base64, zero `WebView`),
-//!   alongside live telemetry (`FPS · 码率 · RTT`) and adaptive mode switching.
+//! - Supports 0-RTT encrypted USP (`unbezel-stream`) live streaming delivering pre-converted
+//!   opaque RGBA8 `Arc<[u8]>` frames zero-copy straight into `cpui::Bitmap::from_rgba` (zero PNG
+//!   roundtrip, zero UI-thread pixel copy, zero `WebView`), alongside native high-res / `HiDPI`
+//!   presets (`1600`, `2560`, `3840`/原生), live telemetry (`模式 · FPS · 码率 · RTT · FEC · 静默`),
+//!   and pixel-accurate cursor coordinate overlay.
 //! - Preserves legacy manual/polling PNG `CaptureScreen` fallback seamlessly.
 
 use std::time::{Duration, Instant};
 
-use cpui::{Bitmap, Color, CursorIcon, IconName, Options, Sizing, Style, Theme, Ui, Window};
+use cpui::{Bitmap, Color, CursorIcon, IconName, Options, Rect, Sizing, Style, Theme, Ui, Window};
 use unbezel_runtime::{StreamTelemetrySnapshot, UspStreamMode};
 
 use crate::backend::{ScreenshotFrame, UiCommand, UiTarget, UspUiFrame};
-use crate::state::{AppSnapshot, format_bitrate_kbps, format_bytes, format_rtt_us};
+use crate::state::{AppSnapshot, format_bitrate_kbps, format_bytes, format_prep_us, format_rtt_us};
 
 pub(crate) fn viewer_window() -> Window {
     Window::named("unbezel_remote_screen")
@@ -67,6 +69,25 @@ impl LiveRefreshRate {
     }
 }
 
+/// Upper width presets for USP live streaming (`1600`, `2560`, or native up to `3840` / 4K).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum StreamResolutionPreset {
+    Standard1600,
+    Qhd2560,
+    #[default]
+    Native4K,
+}
+
+impl StreamResolutionPreset {
+    pub(crate) const fn max_width(self) -> u32 {
+        match self {
+            Self::Standard1600 => 1600,
+            Self::Qhd2560 => 2560,
+            Self::Native4K => 3840,
+        }
+    }
+}
+
 /// Lifecycle state of an active USP live stream inside the viewer window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum UspStreamStatus {
@@ -89,21 +110,6 @@ pub(crate) struct DecodedRemoteFrame {
     pub(crate) received_at: Instant,
 }
 
-/// Converts tightly packed BGRA8 screen pixels into opaque RGBA8 for `cpui::Bitmap::from_rgba`
-/// with zero PNG roundtrip.
-pub(crate) fn bgra_to_rgba_opaque(bgra: &[u8]) -> Vec<u8> {
-    let mut rgba = vec![0u8; bgra.len()];
-    let (src_chunks, _) = bgra.as_chunks::<4>();
-    let (dst_chunks, _) = rgba.as_chunks_mut::<4>();
-    for (src, dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-        dst[3] = 0xFF;
-    }
-    rgba
-}
-
 /// Formats the compact USP live telemetry pill (`FPS · 码率 · RTT`).
 pub(crate) fn format_usp_telemetry_badge(tel: &StreamTelemetrySnapshot) -> String {
     format!(
@@ -114,6 +120,101 @@ pub(crate) fn format_usp_telemetry_badge(tel: &StreamTelemetrySnapshot) -> Strin
     )
 }
 
+/// Formats secondary live telemetry shown inline on wider viewer windows (FEC, idle ratio, loss,
+/// transport fallback, and receiver frame-prep latency).
+pub(crate) fn format_usp_telemetry_secondary(
+    tel: &StreamTelemetrySnapshot,
+    include_prep: bool,
+) -> String {
+    let idle_pct = (tel.idle_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let mut parts = Vec::with_capacity(5);
+    if tel.quic_fallback {
+        parts.push(tel.transport_label().to_owned());
+    }
+    if tel.loss_pct >= 0.1 {
+        parts.push(format!("丢包 {:.1}%", tel.loss_pct));
+    }
+    parts.push(format!("FEC {}", tel.fec_recovered));
+    parts.push(format!("静默 {idle_pct}%"));
+    if include_prep && tel.frame_prep_us > 0 {
+        parts.push(format!("准备 {}", format_prep_us(tel.frame_prep_us)));
+    }
+    parts.join(" · ")
+}
+
+/// Formats full USP telemetry details for badge hover tooltip so every metric stays inspectable
+/// even in compact 640×420 windows.
+pub(crate) fn format_usp_telemetry_detail(tel: &StreamTelemetrySnapshot) -> String {
+    let idle_pct = (tel.idle_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let transport = tel.transport_label();
+    format!(
+        "{} ({transport}) · {:.1} fps · {} · RTT {} · 丢包 {:.1}% · FEC 恢复 {} · 静默省流 {idle_pct}% · 帧准备 {}",
+        tel.mode_label,
+        tel.fps.max(0.0),
+        format_bitrate_kbps(tel.bitrate_kbps),
+        format_rtt_us(tel.rtt_us),
+        tel.loss_pct.max(0.0),
+        tel.fec_recovered,
+        format_prep_us(tel.frame_prep_us),
+    )
+}
+
+/// Computes aspect-preserving fitted logical surface size snapped cleanly to the display's `HiDPI`
+/// physical pixel grid so 1080p, 2K, 3440×1440, Retina, and 4K frames render sharply within bounds.
+pub(crate) fn compute_fitted_surface_size(
+    bitmap_w: u32,
+    bitmap_h: u32,
+    max_w: f32,
+    max_h: f32,
+    scale_factor: f32,
+) -> (f32, f32) {
+    let bw = bitmap_w.max(1) as f32;
+    let bh = bitmap_h.max(1) as f32;
+    let bound_w = max_w.max(120.0);
+    let bound_h = max_h.max(80.0);
+    let aspect = bw / bh;
+    let (mut draw_w, mut draw_h) = (bound_w, bound_w / aspect);
+    if draw_h > bound_h {
+        draw_h = bound_h;
+        draw_w = draw_h * aspect;
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let snap = |v: f32| ((v * scale).floor() / scale).max(1.0);
+    (snap(draw_w).min(bound_w), snap(draw_h).min(bound_h))
+}
+
+/// Maps a CPUI window-logical pointer position over the interactive remote frame `rect` into
+/// remote OS logical pointer coordinates clamped to `0..=logical_width-1 × 0..=logical_height-1`.
+pub(crate) fn map_pointer_to_remote_logical(
+    pointer: (f32, f32),
+    rect: Rect,
+    subtree_scale: f32,
+    logical_width: u32,
+    logical_height: u32,
+) -> Option<(f32, f32, f32, f32)> {
+    let scale = if subtree_scale.is_finite() && subtree_scale > 0.0 {
+        subtree_scale
+    } else {
+        1.0
+    };
+    let local_w = rect.w / scale;
+    let local_h = rect.h / scale;
+    if local_w <= 1.0 || local_h <= 1.0 || logical_width == 0 || logical_height == 0 {
+        return None;
+    }
+    let local_x = ((pointer.0 - rect.x) / scale).clamp(0.0, local_w);
+    let local_y = ((pointer.1 - rect.y) / scale).clamp(0.0, local_h);
+    let nx = (local_x / local_w).clamp(0.0, 1.0);
+    let ny = (local_y / local_h).clamp(0.0, 1.0);
+    let max_x = logical_width.saturating_sub(1) as f32;
+    let max_y = logical_height.saturating_sub(1) as f32;
+    Some((nx * max_x, ny * max_y, local_x, local_y))
+}
+
 /// State for the dedicated Remote Screen Viewer window.
 #[derive(Debug)]
 pub(crate) struct RemoteViewerState {
@@ -121,6 +222,7 @@ pub(crate) struct RemoteViewerState {
     pub(crate) click_mode: ClickMode,
     pub(crate) refresh_rate: LiveRefreshRate,
     pub(crate) stream_mode: UspStreamMode,
+    pub(crate) resolution_preset: StreamResolutionPreset,
     pub(crate) stream_status: UspStreamStatus,
     pub(crate) next_stream_request_id: u64,
     pub(crate) active_stream_request_id: u64,
@@ -138,6 +240,8 @@ pub(crate) struct RemoteViewerState {
     pub(crate) last_frame: Option<DecodedRemoteFrame>,
     pub(crate) last_error: Option<String>,
     pub(crate) hover_coords: Option<(f32, f32)>,
+    pub(crate) hover_local_pos: Option<(f32, f32)>,
+    pub(crate) last_click_feedback: Option<(f32, f32, Instant)>,
     pub(crate) measured_fps: f32,
 }
 
@@ -148,6 +252,7 @@ impl Default for RemoteViewerState {
             click_mode: ClickMode::Left,
             refresh_rate: LiveRefreshRate::Manual,
             stream_mode: UspStreamMode::HybridAdaptive,
+            resolution_preset: StreamResolutionPreset::Native4K,
             stream_status: UspStreamStatus::Idle,
             next_stream_request_id: 1,
             active_stream_request_id: 0,
@@ -165,6 +270,8 @@ impl Default for RemoteViewerState {
             last_frame: None,
             last_error: None,
             hover_coords: None,
+            hover_local_pos: None,
+            last_click_feedback: None,
             measured_fps: 0.0,
         }
     }
@@ -182,12 +289,15 @@ impl RemoteViewerState {
         self.last_frame = None;
         self.last_error = None;
         self.hover_coords = None;
+        self.hover_local_pos = None;
+        self.last_click_feedback = None;
         self.measured_fps = 0.0;
         self.pending_action_refresh_at = None;
         self.stream_telemetry = None;
     }
 
-    /// Starts a 0-RTT USP live stream to the current target in `self.stream_mode`.
+    /// Starts a 0-RTT USP live stream to the current target in `self.stream_mode` with
+    /// `self.resolution_preset.max_width()`.
     pub(crate) fn start_stream(&mut self) -> Option<UiCommand> {
         let target = self.target.clone()?;
         let req_id = self.next_stream_request_id;
@@ -204,6 +314,7 @@ impl RemoteViewerState {
             request_id: req_id,
             target,
             mode: self.stream_mode,
+            max_width: self.resolution_preset.max_width(),
         })
     }
 
@@ -304,11 +415,13 @@ impl RemoteViewerState {
         let expected_len = (frame.width as usize)
             .saturating_mul(frame.height as usize)
             .saturating_mul(4);
-        if frame.width == 0 || frame.height == 0 || frame.bgra.len() != expected_len {
+        if frame.width == 0 || frame.height == 0 || frame.rgba.len() != expected_len {
             return;
         }
-        let rgba = bgra_to_rgba_opaque(&frame.bgra);
-        let Some(bitmap) = Bitmap::from_rgba(frame.width, frame.height, rgba) else {
+        let bytes_len = frame.rgba.len();
+        // Zero-copy handoff: `frame.rgba` is already opaque RGBA8 in `Arc<[u8]>`, accepted
+        // directly by `cpui::Bitmap::from_rgba` with zero UI-thread allocation or pixel copy.
+        let Some(bitmap) = Bitmap::from_rgba(frame.width, frame.height, frame.rgba) else {
             self.last_error = Some("构建 USP 实时画面位图失败".to_owned());
             return;
         };
@@ -326,7 +439,7 @@ impl RemoteViewerState {
             height: frame.height,
             logical_width: frame.logical_width.max(1),
             logical_height: frame.logical_height.max(1),
-            bytes_len: frame.bgra.len(),
+            bytes_len,
             received_at: now,
         });
     }
@@ -530,6 +643,11 @@ pub(crate) fn render_viewer_window(
         (UspStreamMode::UltraLowLatencyVideo, "极速视频"),
         (UspStreamMode::SharpDesktop, "锐利办公"),
     ];
+    let resolution_options = [
+        (StreamResolutionPreset::Native4K, "原生 4K"),
+        (StreamResolutionPreset::Qhd2560, "2K 2560"),
+        (StreamResolutionPreset::Standard1600, "轻量 1600"),
+    ];
 
     ui.column()
         .w_fill()
@@ -650,7 +768,7 @@ pub(crate) fn render_viewer_window(
                                 }
                             });
 
-                        // Row 2: USP live stream toggle, mode selector, live telemetry badge & meta
+                        // Row 2: USP live stream toggle, mode & resolution cap selectors, live telemetry & meta
                         ui.row()
                             .w_fill()
                             .gap(if compact { 6 } else { 8 })
@@ -676,7 +794,18 @@ pub(crate) fn render_viewer_window(
                                 if ui
                                     .select(&mut viewer.stream_mode, &stream_mode_options)
                                     .small()
-                                    .w(if compact { 104 } else { 116 })
+                                    .w(if compact { 96 } else { 112 })
+                                    .changed()
+                                    && viewer.is_usp_active()
+                                    && let Some(cmd) = viewer.start_stream()
+                                {
+                                    commands.push(cmd);
+                                }
+
+                                if ui
+                                    .select(&mut viewer.resolution_preset, &resolution_options)
+                                    .small()
+                                    .w(if compact { 84 } else { 94 })
                                     .changed()
                                     && viewer.is_usp_active()
                                     && let Some(cmd) = viewer.start_stream()
@@ -690,13 +819,13 @@ pub(crate) fn render_viewer_window(
                                     }
                                     UspStreamStatus::Streaming => {
                                         if let Some(ref tel) = viewer.stream_telemetry {
-                                            ui.badge(format_usp_telemetry_badge(tel)).success();
-                                            if win_w >= 880.0
-                                                && (tel.loss_pct >= 0.1 || tel.fec_recovered > 0)
-                                            {
-                                                ui.text(format!(
-                                                    "丢包 {:.1}% · FEC {}",
-                                                    tel.loss_pct, tel.fec_recovered
+                                            ui.badge(format_usp_telemetry_badge(tel))
+                                                .success()
+                                                .tooltip(format_usp_telemetry_detail(tel));
+                                            if win_w >= 860.0 {
+                                                ui.text(format_usp_telemetry_secondary(
+                                                    tel,
+                                                    win_w >= 1060.0,
                                                 ))
                                                 .text_sm()
                                                 .mono()
@@ -708,7 +837,7 @@ pub(crate) fn render_viewer_window(
                                         }
                                     }
                                     UspStreamStatus::Idle => {
-                                        if win_w >= 760.0 {
+                                        if win_w >= 820.0 {
                                             ui.text("USP 0-RTT 加密低延迟串流")
                                                 .text_sm()
                                                 .muted()
@@ -729,7 +858,16 @@ pub(crate) fn render_viewer_window(
                                     && let Some(ref frame) = viewer.last_frame
                                 {
                                     let meta = if viewer.is_usp_active() {
-                                        format!("{}×{}", frame.width, frame.height)
+                                        let hidpi = (frame.width as f32)
+                                            / (frame.logical_width.max(1) as f32);
+                                        if hidpi >= 1.45 {
+                                            format!(
+                                                "{}×{} · {:.1}×",
+                                                frame.width, frame.height, hidpi
+                                            )
+                                        } else {
+                                            format!("{}×{}", frame.width, frame.height)
+                                        }
                                     } else if viewer.measured_fps >= 0.8
                                         && viewer.refresh_rate != LiveRefreshRate::Manual
                                     {
@@ -869,6 +1007,98 @@ fn render_viewer_empty_stage(
             }
         });
     viewer.hover_coords = None;
+    viewer.hover_local_pos = None;
+}
+
+fn paint_cursor_overlay(
+    p: &mut cpui::Painter<'_>,
+    hover_local: Option<(f32, f32)>,
+    click_ripple: Option<(f32, f32, f32)>,
+    accent: Color,
+    accent_fg: Color,
+) {
+    if let Some((lx, ly)) = hover_local {
+        let (w, h) = p.size();
+        if lx >= 0.0 && lx <= w && ly >= 0.0 && ly <= h {
+            p.rounded(
+                Rect::new(lx - 6.0, ly - 6.0, 12.0, 12.0),
+                6.0,
+                accent_fg.alpha(0.32),
+            );
+            p.rounded(
+                Rect::new(lx - 4.0, ly - 4.0, 8.0, 8.0),
+                4.0,
+                accent.alpha(0.88),
+            );
+            p.rounded(Rect::new(lx - 1.5, ly - 1.5, 3.0, 3.0), 1.5, accent_fg);
+        }
+    }
+    if let Some((cx, cy, alpha)) = click_ripple {
+        let radius = 6.0 + (1.0 - alpha) * 10.0;
+        p.rounded(
+            Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
+            radius,
+            accent.alpha(0.45 * alpha),
+        );
+    }
+}
+
+fn handle_frame_surface_pointer(
+    ui: &mut Ui<'_>,
+    resp: &cpui::Response,
+    viewer: &mut RemoteViewerState,
+    frame: &DecodedRemoteFrame,
+    subtree_scale: f32,
+    now: Instant,
+    commands: &mut Vec<UiCommand>,
+) {
+    if !resp.hovered() {
+        viewer.hover_coords = None;
+        viewer.hover_local_pos = None;
+        return;
+    }
+    ui.set_cursor(CursorIcon::Crosshair);
+    let Some(ptr) = ui.pointer() else {
+        return;
+    };
+    let Some((lx, ly, local_x, local_y)) = map_pointer_to_remote_logical(
+        ptr,
+        resp.rect(),
+        subtree_scale,
+        frame.logical_width,
+        frame.logical_height,
+    ) else {
+        return;
+    };
+    viewer.hover_coords = Some((lx, ly));
+    viewer.hover_local_pos = Some((local_x, local_y));
+
+    if resp.secondary_clicked() {
+        viewer.last_click_feedback = Some((local_x, local_y, now));
+        commands.push(UiCommand::RemoteClick {
+            target: frame.target.clone(),
+            x_px: lx,
+            y_px: ly,
+            button: Some("right".to_owned()),
+            count: Some(1),
+        });
+        viewer.schedule_post_action_refresh();
+    } else if resp.clicked() {
+        viewer.last_click_feedback = Some((local_x, local_y, now));
+        let (button, count) = match viewer.click_mode {
+            ClickMode::Left => ("left", 1),
+            ClickMode::Double => ("left", 2),
+            ClickMode::Right => ("right", 1),
+        };
+        commands.push(UiCommand::RemoteClick {
+            target: frame.target.clone(),
+            x_px: lx,
+            y_px: ly,
+            button: Some(button.to_owned()),
+            count: Some(count),
+        });
+        viewer.schedule_post_action_refresh();
+    }
 }
 
 fn render_interactive_frame_surface(
@@ -912,63 +1142,43 @@ fn render_interactive_frame_surface(
     };
 
     let (bw, bh) = frame.bitmap.size();
-    let aspect = (bw.max(1) as f32) / (bh.max(1) as f32);
-    let mut draw_w = max_w.max(120.0);
-    let mut draw_h = draw_w / aspect;
-    if draw_h > max_h.max(80.0) {
-        draw_h = max_h.max(80.0);
-        draw_w = draw_h * aspect;
+    let (draw_w, draw_h) = compute_fitted_surface_size(bw, bh, max_w, max_h, ui.scale_factor());
+
+    // Keep click feedback visible for ~180 ms (aligned with DESIGN.md 150-190 ms motion baseline).
+    let now = Instant::now();
+    let click_ripple = viewer.last_click_feedback.and_then(|(cx, cy, at)| {
+        let elapsed_ms = now.saturating_duration_since(at).as_secs_f32() * 1000.0;
+        if elapsed_ms < 180.0 {
+            ui.request_repaint_after(Duration::from_millis(16));
+            Some((cx, cy, 1.0 - elapsed_ms / 180.0))
+        } else {
+            None
+        }
+    });
+    if click_ripple.is_none() {
+        viewer.last_click_feedback = None;
     }
 
-    let resp = ui
-        .image(&frame.bitmap)
-        .size(draw_w, draw_h)
-        .alt(format!(
-            "{} 远端实时画面",
-            frame.target.display_label(snap.local_id())
-        ))
-        .response();
+    let hover_local = viewer.hover_local_pos;
+    let accent = ui.theme().accent;
+    let accent_fg = ui.theme().accent_foreground;
+    let subtree_scale = ui.subtree_scale();
+    let alt_text = format!(
+        "{} 远端实时画面",
+        frame.target.display_label(snap.local_id())
+    );
 
-    let rect = resp.rect();
-    if resp.hovered() {
-        ui.set_cursor(CursorIcon::Crosshair);
-        if let Some((px, py)) = ui.pointer()
-            && rect.w > 1.0
-            && rect.h > 1.0
-        {
-            let nx = ((px - rect.x) / rect.w).clamp(0.0, 1.0);
-            let ny = ((py - rect.y) / rect.h).clamp(0.0, 1.0);
-            let lx = nx * (frame.logical_width as f32);
-            let ly = ny * (frame.logical_height as f32);
-            viewer.hover_coords = Some((lx, ly));
+    let mut overlay_resp = None;
+    ui.stack().w(draw_w).h(draw_h).children(|ui| {
+        ui.image(&frame.bitmap).size(draw_w, draw_h).alt(&alt_text);
+        let resp = ui.canvas(draw_w, draw_h).track_pointer().paint(move |p| {
+            paint_cursor_overlay(p, hover_local, click_ripple, accent, accent_fg);
+        });
+        overlay_resp = Some(resp);
+    });
 
-            if resp.secondary_clicked() {
-                commands.push(UiCommand::RemoteClick {
-                    target: frame.target.clone(),
-                    x_px: lx,
-                    y_px: ly,
-                    button: Some("right".to_owned()),
-                    count: Some(1),
-                });
-                viewer.schedule_post_action_refresh();
-            } else if resp.clicked() {
-                let (button, count) = match viewer.click_mode {
-                    ClickMode::Left => ("left", 1),
-                    ClickMode::Double => ("left", 2),
-                    ClickMode::Right => ("right", 1),
-                };
-                commands.push(UiCommand::RemoteClick {
-                    target: frame.target.clone(),
-                    x_px: lx,
-                    y_px: ly,
-                    button: Some(button.to_owned()),
-                    count: Some(count),
-                });
-                viewer.schedule_post_action_refresh();
-            }
-        }
-    } else {
-        viewer.hover_coords = None;
+    if let Some(resp) = overlay_resp {
+        handle_frame_surface_pointer(ui, &resp, viewer, &frame, subtree_scale, now, commands);
     }
 }
 
@@ -1118,8 +1328,39 @@ mod tests {
         }
     }
 
+    fn assert_labels_in_bounds(
+        app: &mut impl cpui::App,
+        w: f32,
+        h: f32,
+        scale: f32,
+        labels: &[&str],
+    ) {
+        let mut ctx = cpui::Context::new(crate::unbezel_theme());
+        let mut surface = cpui::Offscreen::new(w, h, scale).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut surface, app);
+        }
+        let nodes = ctx.accessibility().nodes;
+        for &label in labels {
+            let rect = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| {
+                    panic!("missing streaming control/telemetry {label:?} at {w}x{h}@{scale}x")
+                });
+            assert!(
+                rect.x0 >= -0.5
+                    && rect.x1 <= f64::from(w) + 0.5
+                    && rect.y0 >= -0.5
+                    && rect.y1 <= f64::from(h) + 0.5,
+                "streaming control {label:?} overflowed {w}x{h} bounds: {rect:?}"
+            );
+        }
+    }
+
     #[test]
-    fn usp_streaming_toolbar_telemetry_and_bgra_frame_stay_in_bounds_at_640x420() {
+    fn usp_streaming_toolbar_telemetry_and_zero_copy_rgba_frame_stay_in_bounds() {
         #[derive(Default)]
         struct ViewerTest(RemoteViewerState);
         impl cpui::App for ViewerTest {
@@ -1128,39 +1369,42 @@ mod tests {
             }
         }
 
-        // Verify exact BGRA -> opaque RGBA pixel conversion (zero PNG roundtrip).
-        let rgba = bgra_to_rgba_opaque(&[0x11, 0x22, 0x33, 0x00, 0xAA, 0xBB, 0xCC, 0x44]);
-        assert_eq!(rgba, vec![0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0xFF]);
-
         let mut app = ViewerTest::default();
         app.0.select_target(UiTarget::Local);
+        assert_eq!(app.0.resolution_preset, StreamResolutionPreset::Native4K);
         let start_cmd = app.0.start_stream().expect("start stream cmd");
         let UiCommand::StartUspStream {
             request_id: req_id,
             target: UiTarget::Local,
             mode: UspStreamMode::HybridAdaptive,
+            max_width,
         } = start_cmd
         else {
-            panic!("expected StartUspStream(Local, HybridAdaptive)");
+            panic!("expected StartUspStream(Local, HybridAdaptive, 3840)");
         };
+        assert_eq!(max_width, 3840);
         app.0
             .on_usp_started(req_id, 42, &UiTarget::Local, UspStreamMode::HybridAdaptive);
 
-        // Deliver a live BGRA8 USP frame directly (zero PNG encoding).
+        // Deliver a live pre-converted opaque RGBA8 `Arc<[u8]>` frame directly (zero UI copy).
         let telemetry = StreamTelemetrySnapshot {
             session_id: 42,
             fps: 60.0,
             bitrate_kbps: 4_200,
             rtt_us: 1_200,
             loss_pct: 0.0,
-            fec_recovered: 0,
-            idle_ratio: 0.0,
+            fec_recovered: 3,
+            idle_ratio: 0.25,
             mode_label: "混合自适应".to_owned(),
+            frame_prep_us: 240,
+            quic_fallback: false,
         };
-        let mut bgra = vec![0u8; 160 * 90 * 4];
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&[0xF5, 0x4E, 0x28, 0xFF]);
+        let mut rgba_vec = vec![0u8; 160 * 90 * 4];
+        for px in rgba_vec.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[0x28, 0x4E, 0xF5, 0xFF]);
         }
+        let rgba_arc: Arc<[u8]> = Arc::from(rgba_vec);
+        let src_ptr = rgba_arc.as_ptr();
         app.0.on_usp_frame(UspUiFrame {
             request_id: req_id,
             session_id: 42,
@@ -1169,42 +1413,114 @@ mod tests {
             height: 90,
             logical_width: 1600,
             logical_height: 900,
-            bgra: Arc::new(bgra),
+            rgba: rgba_arc,
             telemetry: telemetry.clone(),
         });
         assert_eq!(app.0.stream_status, UspStreamStatus::Streaming);
-        assert!(app.0.last_frame.is_some());
+        let stored = app.0.last_frame.as_ref().expect("stored bitmap frame");
+        assert_eq!(
+            stored.bitmap.rgba().as_ptr(),
+            src_ptr,
+            "Bitmap::from_rgba must share the exact Arc<[u8]> buffer with ZERO extra copy"
+        );
 
         let expected_badge = format_usp_telemetry_badge(&telemetry);
         assert_eq!(expected_badge, "60 fps · 4.2 Mbps · 1.2 ms");
+        let secondary = format_usp_telemetry_secondary(&telemetry, true);
+        assert_eq!(secondary, "FEC 3 · 静默 25% · 准备 240 µs");
+        let detail = format_usp_telemetry_detail(&telemetry);
+        assert!(detail.contains("混合自适应 (UDP)"));
+        assert!(detail.contains("FEC 恢复 3"));
+        assert!(detail.contains("静默省流 25%"));
+        assert!(detail.contains("240 µs"));
 
-        let mut ctx = cpui::Context::new(crate::unbezel_theme());
-        let mut surface = cpui::Offscreen::new(640., 420., 1.).unwrap();
-        for _ in 0..3 {
-            ctx.frame(&mut surface, &mut app);
-        }
-        let nodes = ctx.accessibility().nodes;
-        for label in [
-            "停止串流",
-            "混合自适应",
-            expected_badge.as_str(),
-            "刷新画面",
-            "发送文本",
-            "收回焦点",
-            "全屏",
+        // 1. Compact 640x420 bounds check (including new resolution preset selector).
+        assert_labels_in_bounds(
+            &mut app,
+            640.,
+            420.,
+            1.,
+            &[
+                "停止串流",
+                "混合自适应",
+                "原生 4K",
+                expected_badge.as_str(),
+                "刷新画面",
+                "发送文本",
+                "收回焦点",
+                "全屏",
+            ],
+        );
+
+        // 2. Standard 1120x720@2x bounds check: secondary telemetry (FEC, idle, prep) visible.
+        assert_labels_in_bounds(
+            &mut app,
+            1120.,
+            720.,
+            2.,
+            &[
+                "停止串流",
+                "混合自适应",
+                "原生 4K",
+                expected_badge.as_str(),
+                secondary.as_str(),
+                "发送文本",
+                "收回焦点",
+            ],
+        );
+    }
+
+    #[test]
+    fn hidpi_surface_fitting_pointer_mapping_and_resolution_presets() {
+        // Verify all three resolution presets map cleanly.
+        assert_eq!(StreamResolutionPreset::Standard1600.max_width(), 1600);
+        assert_eq!(StreamResolutionPreset::Qhd2560.max_width(), 2560);
+        assert_eq!(StreamResolutionPreset::Native4K.max_width(), 3840);
+
+        let mut viewer = RemoteViewerState::default();
+        viewer.select_target(UiTarget::Local);
+        for (preset, expected_w) in [
+            (StreamResolutionPreset::Standard1600, 1600),
+            (StreamResolutionPreset::Qhd2560, 2560),
+            (StreamResolutionPreset::Native4K, 3840),
         ] {
-            let rect = nodes
-                .iter()
-                .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
-                .and_then(|(_, n)| n.bounds())
-                .unwrap_or_else(|| {
-                    panic!("missing streaming control/telemetry {label:?} at 640x420")
-                });
-            assert!(
-                rect.x0 >= -0.5 && rect.x1 <= 640.5 && rect.y0 >= -0.5 && rect.y1 <= 420.5,
-                "streaming control {label:?} overflowed 640x420 bounds: {rect:?}"
-            );
+            viewer.resolution_preset = preset;
+            let UiCommand::StartUspStream { max_width, .. } = viewer.start_stream().unwrap() else {
+                panic!("expected StartUspStream");
+            };
+            assert_eq!(max_width, expected_w);
         }
+
+        // Verify HiDPI surface snapping preserves aspect ratio and never overflows bounds.
+        for (bw, bh, scale) in [
+            (3024u32, 1964u32, 2.0f32),
+            (3440, 1440, 1.5),
+            (3840, 2160, 2.0),
+        ] {
+            let (dw, dh) = compute_fitted_surface_size(bw, bh, 1080.0, 540.0, scale);
+            assert!(dw <= 1080.0 && dh <= 540.0);
+            let src_ar = (bw as f32) / (bh as f32);
+            let dst_ar = dw / dh;
+            assert!((src_ar - dst_ar).abs() < 0.02, "{bw}x{bh} -> {dw}x{dh}");
+        }
+
+        // Verify pointer mapping across HiDPI Retina logical coordinates (1512x982) & 4K (3840x2160).
+        let rect = Rect::new(40.0, 100.0, 1000.0, 650.0);
+        let (lx0, ly0, _, _) =
+            map_pointer_to_remote_logical((40.0, 100.0), rect, 1.0, 1512, 982).unwrap();
+        assert_eq!((lx0, ly0), (0.0, 0.0));
+
+        let (lx_mid, ly_mid, local_x, local_y) =
+            map_pointer_to_remote_logical((540.0, 425.0), rect, 1.0, 1512, 982).unwrap();
+        assert!((lx_mid - 755.5).abs() < 0.1);
+        assert!((ly_mid - 490.5).abs() < 0.1);
+        assert!((local_x - 500.0).abs() < 0.1);
+        assert!((local_y - 325.0).abs() < 0.1);
+
+        // Right/bottom edge must clamp to `logical_width - 1` x `logical_height - 1` (never OOB).
+        let (lx_max, ly_max, _, _) =
+            map_pointer_to_remote_logical((1040.0, 750.0), rect, 1.0, 3840, 2160).unwrap();
+        assert_eq!((lx_max, ly_max), (3839.0, 2159.0));
     }
 
     #[test]
@@ -1233,7 +1549,7 @@ mod tests {
             height: 4,
             logical_width: 4,
             logical_height: 4,
-            bgra: Arc::new(vec![0xFF; 4 * 4 * 4]),
+            rgba: Arc::from(vec![0xFF; 4 * 4 * 4]),
             telemetry: StreamTelemetrySnapshot {
                 session_id: 999,
                 fps: 30.0,
@@ -1243,6 +1559,8 @@ mod tests {
                 fec_recovered: 0,
                 idle_ratio: 0.0,
                 mode_label: "锐利办公".to_owned(),
+                frame_prep_us: 15,
+                quic_fallback: false,
             },
         });
         assert!(viewer.last_frame.is_none());
@@ -1334,6 +1652,8 @@ mod tests {
             fec_recovered: 0,
             idle_ratio: 0.0,
             mode_label: "混合自适应".to_owned(),
+            frame_prep_us: 30,
+            quic_fallback: false,
         };
         viewer.on_usp_frame(UspUiFrame {
             request_id: req1,
@@ -1343,7 +1663,7 @@ mod tests {
             height: 4,
             logical_width: 4,
             logical_height: 4,
-            bgra: Arc::new(vec![0xAA; 4 * 4 * 4]),
+            rgba: Arc::from(vec![0xAA; 4 * 4 * 4]),
             telemetry: stale_tel.clone(),
         });
         viewer.on_usp_telemetry(req1, &peer, stale_tel);
@@ -1365,6 +1685,8 @@ mod tests {
             fec_recovered: 0,
             idle_ratio: 0.0,
             mode_label: "锐利办公".to_owned(),
+            frame_prep_us: 20,
+            quic_fallback: true,
         };
         viewer.on_usp_frame(UspUiFrame {
             request_id: req2,
@@ -1374,10 +1696,14 @@ mod tests {
             height: 4,
             logical_width: 4,
             logical_height: 4,
-            bgra: Arc::new(vec![0xBB; 4 * 4 * 4]),
+            rgba: Arc::from(vec![0xBB; 4 * 4 * 4]),
             telemetry: fresh_tel,
         });
         assert!(viewer.last_frame.is_some());
         assert_eq!(viewer.stream_telemetry.as_ref().unwrap().session_id, 11);
+        assert_eq!(
+            viewer.stream_telemetry.as_ref().unwrap().transport_label(),
+            "QUIC"
+        );
     }
 }
