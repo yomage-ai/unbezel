@@ -1440,6 +1440,14 @@ impl LivePeerRuntime {
             | ControlMessage::TableItemRemoved { .. }
             | ControlMessage::TableMetadata(_)
             | ControlMessage::TableItemTake { .. }) => { if self.is_mobile(){self.table_message(msg);} }
+            ControlMessage::StreamOffer { session_id, .. } => {
+                let reason = if !self.config.allow_agent || !self.config.permission_policy.screenshot {
+                    "user_denied: remote screen viewing is disabled on this peer".to_owned()
+                } else {
+                    "unsupported: USP live streaming requires DeskHubRuntime".to_owned()
+                };
+                let _ = self.enqueue_control(ControlMessage::StreamRejected { session_id, reason });
+            }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
             | ControlMessage::StreamRouteUpdate(_)
@@ -1447,6 +1455,9 @@ impl LivePeerRuntime {
             | ControlMessage::ControlBusy { .. }
             | ControlMessage::ScreenActive(_)
             | ControlMessage::DesktopMonitors(..)
+            | ControlMessage::StreamAccept { .. }
+            | ControlMessage::StreamStop { .. }
+            | ControlMessage::StreamRejected { .. }
             | ControlMessage::ControlLeaseChanged(_)
             | ControlMessage::AppUpdateStatus(_)
             | ControlMessage::AppUpdateQuery

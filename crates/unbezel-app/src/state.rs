@@ -610,6 +610,23 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     }
 }
 
+pub(crate) fn format_bitrate_kbps(kbps: u32) -> String {
+    if kbps >= 1_000 {
+        format!("{:.1} Mbps", f64::from(kbps) / 1000.0)
+    } else {
+        format!("{kbps} kbps")
+    }
+}
+
+pub(crate) fn format_rtt_us(rtt_us: u64) -> String {
+    let ms = (rtt_us as f64) / 1000.0;
+    if ms < 10.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{ms:.0} ms")
+    }
+}
+
 pub(crate) fn format_time_hms(ts_ms: u64) -> String {
     let offset = LOCAL_TZ_OFFSET_SECS.load(Ordering::Relaxed);
     let unix_secs = i64::try_from(ts_ms / 1000).unwrap_or(0);
@@ -859,6 +876,11 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_bitrate_kbps(0), "0 kbps");
+        assert_eq!(format_bitrate_kbps(640), "640 kbps");
+        assert_eq!(format_bitrate_kbps(12_400), "12.4 Mbps");
+        assert_eq!(format_rtt_us(400), "0.4 ms");
+        assert_eq!(format_rtt_us(15_200), "15 ms");
     }
 
     #[test]

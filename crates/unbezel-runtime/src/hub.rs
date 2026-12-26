@@ -61,6 +61,11 @@ use crate::{
     },
     table_drop::{DropReply, TableDrops},
     telemetry::{ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder},
+    usp_stream::{
+        IncomingOfferParams, PreparedRemoteOffer, RemoteOfferParams, StartedLocalStream,
+        StreamTelemetrySnapshot, UspCaptureMode, UspDecodedFrame, UspStreamManager, UspStreamMode,
+        UspStreamRequest,
+    },
 };
 
 const PENDING_RPC_TTL: Duration = Duration::from_secs(20);
@@ -151,6 +156,8 @@ pub struct HubConfig {
     pub engine_config: EngineConfig,
     /// Optional shared Unbezel-only diagnostic log store (defaults to in-memory-only for tests).
     pub log_store: Option<Arc<UnbezelLogStore>>,
+    /// Screen frame acquisition strategy for USP live streaming sender sessions.
+    pub usp_capture_mode: UspCaptureMode,
 }
 
 impl HubConfig {
@@ -180,6 +187,7 @@ impl HubConfig {
             heartbeat_interval: Duration::from_millis(100),
             engine_config,
             log_store: None,
+            usp_capture_mode: UspCaptureMode::Native,
         }
     }
 }
@@ -438,6 +446,22 @@ pub enum HubCommand {
         log_limit: u32,
         reply: oneshot::Sender<Result<RemoteDiagnosticsResponse, String>>,
     },
+    /// Starts a 0-RTT USP live screen stream (`target: None` = local loopback self-test,
+    /// `target: Some(peer)` = remote peer over mTLS QUIC control + encrypted UDP).
+    StartUspStream {
+        target: Option<DeviceId>,
+        request: UspStreamRequest,
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
+    /// Stops an active or pending USP live screen stream (`session_id: None` stops any active viewer stream).
+    StopUspStream {
+        session_id: Option<u64>,
+        reason: Option<String>,
+    },
+    /// Queries the number of currently active USP worker threads (for diagnostics & leak verification).
+    GetUspActiveWorkers {
+        reply: oneshot::Sender<usize>,
+    },
     Shutdown,
 }
 
@@ -579,6 +603,28 @@ pub enum HubNotification {
     UipiBlocked {
         count: u64,
     },
+    /// A USP live screen stream was negotiated and started.
+    UspStreamStarted {
+        session_id: u64,
+        target: Option<DeviceId>,
+        width: u32,
+        height: u32,
+        mode: UspStreamMode,
+    },
+    /// A decoded BGRA8 live screen frame + telemetry snapshot arrived from USP.
+    UspStreamFrame(UspDecodedFrame),
+    /// Periodic live USP telemetry update (also emitted during 0-byte static idle periods).
+    UspStreamTelemetry {
+        target: Option<DeviceId>,
+        telemetry: StreamTelemetrySnapshot,
+    },
+    /// A USP live screen stream stopped cleanly or failed/was rejected.
+    UspStreamStopped {
+        session_id: u64,
+        target: Option<DeviceId>,
+        reason: String,
+        is_error: bool,
+    },
     Warning(String),
 }
 
@@ -693,6 +739,38 @@ impl DeskHubClient {
             .await
             .map_err(|_| "remote screenshot timed out after 20s".to_owned())?
             .map_err(|_| "hub closed before remote screenshot reply".to_owned())?
+    }
+
+    pub async fn start_usp_stream(
+        &self,
+        target: Option<DeviceId>,
+        request: UspStreamRequest,
+    ) -> Result<u64, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::StartUspStream {
+            target,
+            request,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(12), rx)
+            .await
+            .map_err(|_| "starting USP stream timed out after 12s".to_owned())?
+            .map_err(|_| "hub closed before USP stream start reply".to_owned())?
+    }
+
+    pub fn stop_usp_stream(
+        &self,
+        session_id: Option<u64>,
+        reason: Option<String>,
+    ) -> Result<(), String> {
+        self.send(HubCommand::StopUspStream { session_id, reason })
+    }
+
+    pub async fn usp_active_workers(&self) -> Result<usize, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::GetUspActiveWorkers { reply: tx })?;
+        rx.await
+            .map_err(|_| "hub closed before USP worker count reply".to_owned())
     }
 
     pub async fn exec_local_action(
@@ -1331,6 +1409,7 @@ pub struct DeskHubRuntime {
     flight: FlightRecorder,
     log_store: Arc<UnbezelLogStore>,
     perf_state: PerfLogState,
+    usp_streams: UspStreamManager,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
 
@@ -1523,6 +1602,7 @@ impl DeskHubRuntime {
             flight: FlightRecorder::with_default_capacity(),
             log_store,
             perf_state: PerfLogState::new(now),
+            usp_streams: UspStreamManager::new(notify_tx.clone()),
             notify_tx,
         };
         Ok((runtime, client, cmd_rx, wire_rx, notify_rx))
@@ -1978,6 +2058,7 @@ impl DeskHubRuntime {
                 .retain(|(id, _, _, _), _| id != peer_id);
             self.fail_pending_inline_acks_for_peer(peer_id);
             self.fail_pending_rpcs_for_peer(peer_id, reason);
+        self.usp_streams.stop_all_for_peer(peer_id, reason);
             if release_inputs && self.engine.focus().active_device == *peer_id {
                 self.dispatch_engine(EngineInput::PeerDisconnected {
                     device: peer_id.clone(),
@@ -2182,6 +2263,7 @@ impl DeskHubRuntime {
         }
 
         self.fail_pending_rpcs_for_peer(peer_id, reason);
+        self.usp_streams.stop_all_for_peer(peer_id, reason);
 
         let now_ms = self.now_ms();
         self.flight.remove_peer_rtt(peer_id.as_str());
@@ -2806,6 +2888,7 @@ impl DeskHubRuntime {
                 self.config.permission_policy.screenshot = allow;
                 self.config.permission_policy.input = allow;
                 self.config.permission_policy.file_read = allow;
+                self.enforce_usp_sender_permissions();
             }
             HubCommand::SetPermissionPolicy { policy } => {
                 self.config.allow_agent = policy.screenshot
@@ -2814,6 +2897,7 @@ impl DeskHubRuntime {
                     || policy.file_write
                     || policy.command_exec;
                 self.config.permission_policy = policy;
+                self.enforce_usp_sender_permissions();
             }
             HubCommand::SetPeerPolicy { device_id, policy } => {
                 let prev_input = self
@@ -2824,6 +2908,7 @@ impl DeskHubRuntime {
                 let shared_table = policy.shared_table;
                 let allows_clip_fetch = policy.allows_clipboard_fetch();
                 self.peer_policies.insert(device_id.clone(), policy);
+                self.enforce_usp_sender_permissions();
                 if !allows_clip_fetch
                     && self
                         .pending_inline_clipboard
@@ -3596,6 +3681,29 @@ impl DeskHubRuntime {
                         .send(Err(format!("send diagnostics request failed: {e}")));
                 }
             }
+            HubCommand::StartUspStream {
+                target,
+                request,
+                reply,
+            } => {
+                self.handle_start_usp_stream(target, request, reply);
+            }
+            HubCommand::StopUspStream { session_id, reason } => {
+                let msg = reason.unwrap_or_else(|| "viewer stopped stream".to_owned());
+                if let Some((peer_id, sid)) = self.usp_streams.stop_viewer_stream(session_id, &msg)
+                {
+                    let _ = self.enqueue_control(
+                        &peer_id,
+                        ControlMessage::StreamStop {
+                            session_id: sid,
+                            reason: Some(msg),
+                        },
+                    );
+                }
+            }
+            HubCommand::GetUspActiveWorkers { reply } => {
+                let _ = reply.send(self.usp_streams.active_worker_count());
+            }
             HubCommand::Shutdown => return true,
         }
         false
@@ -3948,6 +4056,51 @@ impl DeskHubRuntime {
                 if self.peers.get(peer_id).is_some_and(|peer| peer.supports_monitors) {
                     self.peer_desktop(peer_id, display, monitors, now_ms);
                 }
+            }
+            ControlMessage::StreamOffer {
+                session_id,
+                udp_port,
+                offer_bytes,
+            } => {
+                self.serve_usp_stream_offer(peer_id, session_id, udp_port, offer_bytes);
+            }
+            ControlMessage::StreamAccept {
+                session_id,
+                udp_port,
+                accept_bytes,
+            } => {
+                match self
+                    .usp_streams
+                    .handle_incoming_accept(peer_id, session_id, udp_port, &accept_bytes)
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = self.enqueue_control(
+                            peer_id,
+                            ControlMessage::StreamStop {
+                                session_id,
+                                reason: Some("stale stream accept".to_owned()),
+                            },
+                        );
+                    }
+                    Err(reason) => {
+                        let _ = self.enqueue_control(
+                            peer_id,
+                            ControlMessage::StreamStop {
+                                session_id,
+                                reason: Some(reason),
+                            },
+                        );
+                    }
+                }
+            }
+            ControlMessage::StreamStop { session_id, reason } => {
+                self.usp_streams
+                    .handle_incoming_stop(peer_id, session_id, reason);
+            }
+            ControlMessage::StreamRejected { session_id, reason } => {
+                self.usp_streams
+                    .handle_incoming_rejected(peer_id, session_id, reason);
             }
             ControlMessage::ScreenActive(active) => self.peer_screen_active(peer_id, active),
             ControlMessage::ControlBusy {
@@ -4534,6 +4687,172 @@ impl DeskHubRuntime {
         }
     }
 
+    fn handle_start_usp_stream(
+        &mut self,
+        target: Option<DeviceId>,
+        request: UspStreamRequest,
+        reply: oneshot::Sender<Result<u64, String>>,
+    ) {
+        let Some(peer_id) = target else {
+            match self.usp_streams.start_local_loopback(
+                &self.local_device.id,
+                self.local_device.display,
+                &self.config.local_fingerprint,
+                self.config.usp_capture_mode,
+                Arc::clone(&self.screen_capture),
+                request,
+            ) {
+                Ok(StartedLocalStream {
+                    session_id,
+                    prev_remote_stop,
+                }) => {
+                    if let Some((prev_peer, prev_sid)) = prev_remote_stop {
+                        let _ = self.enqueue_control(
+                            &prev_peer,
+                            ControlMessage::StreamStop {
+                                session_id: prev_sid,
+                                reason: Some("replaced by local stream".to_owned()),
+                            },
+                        );
+                    }
+                    let _ = reply.send(Ok(session_id));
+                }
+                Err(err) => {
+                    let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                        session_id: 0,
+                        target: None,
+                        reason: err.clone(),
+                        is_error: true,
+                    });
+                    let _ = reply.send(Err(err));
+                }
+            }
+            return;
+        };
+
+        let Some(peer) = self.peers.get(&peer_id) else {
+            let _ = reply.send(Err(format!("peer `{peer_id}` is not connected")));
+            return;
+        };
+        let target_display = peer.session.remote_device().display;
+        let remote_addr = peer.session.remote_addr();
+        let remote_cert_fp = peer.session.remote_fingerprint();
+        let initial_rtt_us = u64::try_from(peer.session.rtt().as_micros()).unwrap_or(1_000);
+
+        match self.usp_streams.start_remote_offer(RemoteOfferParams {
+            viewer_id: self.local_device.id.clone(),
+            target_peer: peer_id.clone(),
+            target_display,
+            remote_addr,
+            remote_cert_fp,
+            initial_rtt_us,
+            request,
+            reply,
+        }) {
+            Ok(PreparedRemoteOffer {
+                session_id,
+                udp_port,
+                offer_bytes,
+                prev_remote_stop,
+            }) => {
+                if let Some((prev_peer, prev_sid)) = prev_remote_stop {
+                    let _ = self.enqueue_control(
+                        &prev_peer,
+                        ControlMessage::StreamStop {
+                            session_id: prev_sid,
+                            reason: Some("replaced by new stream".to_owned()),
+                        },
+                    );
+                }
+                if let Err(e) = self.enqueue_control(
+                    &peer_id,
+                    ControlMessage::StreamOffer {
+                        session_id,
+                        udp_port,
+                        offer_bytes,
+                    },
+                ) {
+                    self.usp_streams
+                        .abort_pending_offer(session_id, format!("send stream offer failed: {e}"));
+                }
+            }
+            Err(err) => {
+                let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                    session_id: 0,
+                    target: Some(peer_id),
+                    reason: err,
+                    is_error: true,
+                });
+            }
+        }
+    }
+
+    fn serve_usp_stream_offer(
+        &mut self,
+        peer_id: &DeviceId,
+        session_id: u64,
+        udp_port: u16,
+        offer_bytes: Vec<u8>,
+    ) {
+        let Some(peer) = self.peers.get(peer_id) else {
+            return;
+        };
+        // Enforce the EXACT same screen-capture permission policy as `serve_agent_capture`.
+        let effective_policy = self.effective_agent_policy_for(peer_id);
+        if !self.config.allow_agent || !effective_policy.screenshot {
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::StreamRejected {
+                    session_id,
+                    reason: "user_denied: remote screen viewing is disabled on this peer"
+                        .to_owned(),
+                },
+            );
+            return;
+        }
+        let viewer_ip = peer.session.remote_addr().ip();
+        let control = peer.control.clone();
+        self.usp_streams.handle_incoming_offer(IncomingOfferParams {
+            viewer_peer: peer_id.clone(),
+            viewer_ip,
+            viewer_udp_port: udp_port,
+            session_id,
+            offer_bytes,
+            local_device_id: self.local_device.id.clone(),
+            local_display: self.local_device.display,
+            local_fingerprint: self.config.local_fingerprint.clone(),
+            capture_mode: self.config.usp_capture_mode,
+            screen_capture: Arc::clone(&self.screen_capture),
+            control,
+        });
+    }
+
+    fn enforce_usp_sender_permissions(&mut self) {
+        let allow_agent = self.config.allow_agent;
+        let base_policy = self.config.permission_policy.clone();
+        let peer_policies = self.peer_policies.clone();
+        let revoked = self.usp_streams.enforce_sender_permissions(|peer_id| {
+            let eff = peer_policies
+                .get(peer_id)
+                .cloned()
+                .unwrap_or_default()
+                .effective_agent_policy(&base_policy);
+            allow_agent && eff.screenshot
+        });
+        for (peer_id, session_id) in revoked {
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::StreamStop {
+                    session_id,
+                    reason: Some(
+                        "permission_revoked: remote screen viewing was disabled on this peer"
+                            .to_owned(),
+                    ),
+                },
+            );
+        }
+    }
+
     fn serve_agent_capture(&self, peer_id: &DeviceId, req: ScreenCaptureRequest) {
         let Some(peer) = self.peers.get(peer_id) else {
             return;
@@ -4652,11 +4971,23 @@ impl DeskHubRuntime {
             }
             if input || !peer.heartbeat.negotiated || sweep {
                 peer.table_drops.sweep(now);
+                let rtt = peer.session.rtt();
                 self.flight
-                    .observe_peer_rtt(peer_id.as_str(), peer.session.rtt().as_secs_f64() * 1000.0);
+                    .observe_peer_rtt(peer_id.as_str(), rtt.as_secs_f64() * 1000.0);
+                self.usp_streams
+                    .observe_peer_rtt(peer_id, u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX));
             }
         }
         self.sweep_expired_pending_rpcs(now);
+        for (peer_id, session_id) in self.usp_streams.sweep_expired_offers(now) {
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::StreamStop {
+                    session_id,
+                    reason: Some("stream negotiation timed out".to_owned()),
+                },
+            );
+        }
 
         // Receiver-side dead-man's switch: if local injector holds synthetic keys/buttons and
         // the controlling peer has gone silent beyond heartbeat_timeout_ms, force-release all.
@@ -6357,6 +6688,7 @@ impl DeskHubRuntime {
     }
 
     fn shutdown_all_peers(&mut self) {
+        self.usp_streams.shutdown_all();
         for (_, entry) in self.pending_captures.drain() {
             let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }

@@ -393,4 +393,28 @@ pub enum ControlMessage {
     ScreenActive(bool),
     /// Negotiated separately so older decoders never see this variant.
     DesktopMonitors(DisplaySpec, Vec<crate::MonitorRect>),
+    /// Initiates a 0-RTT USP live screen stream over encrypted UDP negotiated via the
+    /// authenticated QUIC control lane.
+    StreamOffer {
+        session_id: u64,
+        udp_port: u16,
+        offer_bytes: Vec<u8>,
+    },
+    /// Accepts a [`ControlMessage::StreamOffer`] with the responder's bound UDP media port
+    /// and negotiated stream parameters.
+    StreamAccept {
+        session_id: u64,
+        udp_port: u16,
+        accept_bytes: Vec<u8>,
+    },
+    /// Cleanly terminates an active or pending USP live stream session.
+    StreamStop {
+        session_id: u64,
+        reason: Option<String>,
+    },
+    /// Rejects a [`ControlMessage::StreamOffer`] (e.g., permission denied or unsupported mode).
+    StreamRejected {
+        session_id: u64,
+        reason: String,
+    },
 }

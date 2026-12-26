@@ -24,6 +24,7 @@ const MOBILE_PROBE: &str = "\0unbezel/mobile-table/1";
 const META_PROBE: &str = "\0unbezel/table-metadata/1";
 pub use table_drop::{DropReply, StagedTableFiles, TableMeter};
 pub mod telemetry;
+pub mod usp_stream;
 
 pub use agent_exec::execute_agent_action;
 pub use audit::{AuditAndCallerState, CallerRecord};
@@ -52,6 +53,10 @@ pub use ssh::{
 pub use telemetry::{
     DEFAULT_FLIGHT_RING_CAPACITY, DiagnosticsSnapshot, FlightEvent, FlightEventKind,
     FlightRecorder, PeerRttStats, TelemetryCounters,
+};
+pub use usp_stream::{
+    StreamTelemetrySnapshot, UspCaptureMode, UspDecodedFrame, UspStreamMode, UspStreamRequest,
+    derive_usp_exporter_secret, stream_mode_label,
 };
 pub use unbezel_core::{
     Alignment, ExtractedOtp, SEAM_EPSILON_MM, default_alignment_for_edge, extract_sms_otp,

@@ -3711,6 +3711,10 @@ dependencies = [
  "unbezel-core",
  "unbezel-platform",
  "unbezel-proto",
+ "unbezel-stream",
+ "unbezel-stream-hw",
+ "unbezel-stream-proto",
+ "unbezel-stream-transport",
  "unbezel-transport",
 ]
 

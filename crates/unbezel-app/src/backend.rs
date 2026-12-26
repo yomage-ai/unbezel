@@ -43,11 +43,11 @@ use unbezel_proto::{
 };
 use unbezel_runtime::{
     AppIpcRequest, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState, DeskHubClient,
-    DeskHubRuntime, DiagnosticsSnapshot,
-    HubCommand, HubConfig, HubNotification, HubPeerSnapshot, IpcCommand, IpcServerGuard,
-    UnbezelLogStore, default_alignment_for_edge, default_control_path, default_log_file_path,
+    DeskHubRuntime, DiagnosticsSnapshot, HubCommand, HubConfig, HubNotification, HubPeerSnapshot,
+    IpcCommand, IpcServerGuard, StreamTelemetrySnapshot, UnbezelLogStore, UspStreamMode,
+    UspStreamRequest, default_alignment_for_edge, default_control_path, default_log_file_path,
     execute_agent_action, list_ssh_hosts, run_ssh_command, split_platform_bundle, start_ipc_server,
-    strip_ssh_prefix,
+    stream_mode_label, strip_ssh_prefix,
 };
 use unbezel_transport::{
     DiscoveredPeer, DiscoveryEvent, DiscoveryProfile, DiscoveryService, NodeIdentity, PeerSession,
@@ -117,6 +117,19 @@ pub(crate) struct ScreenshotFrame {
     pub(crate) png_bytes: Vec<u8>,
 }
 
+/// Decoded live USP BGRA8 frame delivered directly from the runtime to CPUI with zero PNG roundtrip.
+#[derive(Debug, Clone)]
+pub(crate) struct UspUiFrame {
+    pub(crate) session_id: u64,
+    pub(crate) target: UiTarget,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) logical_width: u32,
+    pub(crate) logical_height: u32,
+    pub(crate) bgra: Arc<Vec<u8>>,
+    pub(crate) telemetry: StreamTelemetrySnapshot,
+}
+
 /// Thread-safe event sink pushing backend updates to the CPUI event loop and waking it.
 #[derive(Debug, Clone)]
 pub(crate) struct UiEventSink {
@@ -181,6 +194,22 @@ pub(crate) struct OtpHudEvent {
 pub(crate) enum UiPushEvent {
     Json(String),
     Screenshot(ScreenshotFrame),
+    UspStreamStarted {
+        session_id: u64,
+        target: UiTarget,
+        mode: UspStreamMode,
+    },
+    UspStreamFrame(UspUiFrame),
+    UspStreamTelemetry {
+        target: UiTarget,
+        telemetry: StreamTelemetrySnapshot,
+    },
+    UspStreamStopped {
+        session_id: Option<u64>,
+        target: UiTarget,
+        reason: Option<String>,
+        is_error: bool,
+    },
     TraySync(TraySnapshot),
     AttentionPendingInbound,
     TableDrawer {
@@ -390,6 +419,13 @@ pub(crate) enum UiCommand {
         target: UiTarget,
         max_width: Option<u32>,
         request_id: u64,
+    },
+    StartUspStream {
+        target: UiTarget,
+        mode: UspStreamMode,
+    },
+    StopUspStream {
+        session_id: Option<u64>,
     },
     RemoteClick {
         target: UiTarget,
@@ -2731,6 +2767,9 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             });
         }
         UiCommand::StopSession => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.stop_usp_stream(None, Some("session stopped".to_owned()));
+            }
             st.reconnect_paused = true;
             st.stop_listener(true).await;
             st.disconnect_all_peers();
@@ -2784,6 +2823,14 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             request_id,
         } => {
             handle_capture_screen(st, &target, max_width, request_id).await;
+        }
+        UiCommand::StartUspStream { target, mode } => {
+            handle_start_usp_stream(st, target, mode);
+        }
+        UiCommand::StopUspStream { session_id } => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.stop_usp_stream(session_id, Some("viewer stopped".to_owned()));
+            }
         }
         UiCommand::RemoteClick {
             target,
@@ -4557,6 +4604,72 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 );
                 st.push_permissions();
             }
+            HubNotification::UspStreamStarted {
+                session_id,
+                target,
+                width,
+                height,
+                mode,
+            } => {
+                let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let label = ui_target.display_label(st.local_device.id.as_str()).to_owned();
+                st.push_log(
+                    "ok",
+                    &format!(
+                        "USP 极速串流已建立：{label} · {width}×{height} · {}",
+                        stream_mode_label(mode)
+                    ),
+                );
+                let _ = st.proxy.send_event(UiPushEvent::UspStreamStarted {
+                    session_id,
+                    target: ui_target,
+                    mode,
+                });
+            }
+            HubNotification::UspStreamFrame(frame) => {
+                let ui_target = frame
+                    .source
+                    .map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let _ = st.proxy.send_event(UiPushEvent::UspStreamFrame(UspUiFrame {
+                    session_id: frame.session_id,
+                    target: ui_target,
+                    width: frame.width,
+                    height: frame.height,
+                    logical_width: frame.logical_width,
+                    logical_height: frame.logical_height,
+                    bgra: frame.bgra,
+                    telemetry: frame.telemetry,
+                }));
+            }
+            HubNotification::UspStreamTelemetry { target, telemetry } => {
+                let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let _ = st.proxy.send_event(UiPushEvent::UspStreamTelemetry {
+                    target: ui_target,
+                    telemetry,
+                });
+            }
+            HubNotification::UspStreamStopped {
+                session_id,
+                target,
+                reason,
+                is_error,
+            } => {
+                let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let display_reason = if is_error {
+                    let formatted = format_usp_stream_error(&reason);
+                    let label = ui_target.display_label(st.local_device.id.as_str()).to_owned();
+                    st.push_log("error", &format!("USP 串流中断（{label}）：{formatted}"));
+                    Some(formatted)
+                } else {
+                    None
+                };
+                let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
+                    session_id: (session_id > 0).then_some(session_id),
+                    target: ui_target,
+                    reason: display_reason,
+                    is_error,
+                });
+            }
             HubNotification::Warning(w) => {
                 if w.contains("bulk") || w.contains("shelf") {
                     for item in &mut st.parked_shelf {
@@ -4827,6 +4940,79 @@ async fn handle_capture_screen(
             );
         }
     }
+}
+
+fn format_usp_stream_error(reason: &str) -> String {
+    if reason.contains("user_denied") {
+        "对端未开启远端查看权限，请在对方「设置 → 远程访问」中允许查看画面".to_owned()
+    } else if reason.contains("permission_revoked") {
+        "对端已关闭远端查看权限，极速串流已自动停止".to_owned()
+    } else if reason.contains("missing_os_permission") {
+        "目标设备缺少系统「屏幕录制」权限，请先在系统设置中授予后重试".to_owned()
+    } else if reason.contains("timed out") {
+        "建立 USP 串流超时，请确认对端版本支持极速串流且局域网 UDP 未被拦截".to_owned()
+    } else {
+        reason.to_owned()
+    }
+}
+
+fn handle_start_usp_stream(st: &mut BackendState, target: UiTarget, mode: UspStreamMode) {
+    let target_label = target.display_label(st.local_device.id.as_str()).to_owned();
+    let resolved = match resolve_ui_target(&st.connected_peers, &target) {
+        Ok(r) => r,
+        Err(e) => {
+            st.push_log("error", &format!("启动 {target_label} USP 串流失败: {e}"));
+            let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
+                session_id: None,
+                target,
+                reason: Some(e),
+                is_error: true,
+            });
+            return;
+        }
+    };
+    let Some(hub) = st.hub_client.clone() else {
+        let err = "桌面引擎尚未就绪，请先在「设置 → 系统权限」授予权限".to_owned();
+        st.push_log("error", &format!("启动 {target_label} USP 串流失败: {err}"));
+        let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
+            session_id: None,
+            target,
+            reason: Some(err),
+            is_error: true,
+        });
+        return;
+    };
+    let proxy = st.proxy.clone();
+    st.push_log(
+        "info",
+        &format!(
+            "正在启动 USP 极速串流：{target_label}（{}）",
+            stream_mode_label(mode)
+        ),
+    );
+    tokio::spawn(async move {
+        let req = UspStreamRequest {
+            mode,
+            max_width: 1600,
+            target_fps: 60,
+        };
+        if let Err(err) = hub.start_usp_stream(resolved, req).await {
+            // Hub emits UspStreamStopped for rejected/negotiation failures; send fallback notice
+            // here only for pre-flight errors so the viewer never stays stuck in "连接串流中…".
+            if err.contains("not connected")
+                || err.contains("timed out")
+                || err.contains("hub closed")
+                || err.contains("shut down")
+            {
+                let _ = proxy.send_event(UiPushEvent::UspStreamStopped {
+                    session_id: None,
+                    target,
+                    reason: Some(format_usp_stream_error(&err)),
+                    is_error: true,
+                });
+            }
+        }
+    });
 }
 
 async fn run_action_for_target(

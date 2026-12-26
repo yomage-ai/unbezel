@@ -20,6 +20,10 @@ tokio.workspace = true
 unbezel-core.workspace = true
 unbezel-platform.workspace = true
 unbezel-proto.workspace = true
+unbezel-stream.workspace = true
+unbezel-stream-hw.workspace = true
+unbezel-stream-proto.workspace = true
+unbezel-stream-transport.workspace = true
 unbezel-transport.workspace = true
 
 [dev-dependencies]

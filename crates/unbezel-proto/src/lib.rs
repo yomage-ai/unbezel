@@ -279,4 +279,81 @@ mod tests {
             assert_eq!(decoded, msg);
         }
     }
+
+    #[test]
+    fn usp_stream_control_variants_append_only_and_roundtrip() {
+        // Verify existing postcard discriminants did NOT shift.
+        let hb_bytes = encode_frame(&ControlMessage::Heartbeat { sent_at_ms: 1 }).unwrap();
+        assert_eq!(hb_bytes[0], 1, "Heartbeat variant index must remain 1");
+        let release_bytes = encode_frame(&ControlMessage::ReleaseAllInputs).unwrap();
+        assert_eq!(
+            release_bytes,
+            vec![7],
+            "ReleaseAllInputs variant index must remain 7"
+        );
+        let screen_active_bytes = encode_frame(&ControlMessage::ScreenActive(true)).unwrap();
+        assert_eq!(
+            screen_active_bytes[0], 51,
+            "ScreenActive variant index must remain 51"
+        );
+        let desktop_monitors_bytes = encode_frame(&ControlMessage::DesktopMonitors(
+            DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+            Vec::new(),
+        ))
+        .unwrap();
+        assert_eq!(
+            desktop_monitors_bytes[0], 52,
+            "DesktopMonitors variant index must remain 52"
+        );
+
+        let usp_msgs: [(u8, ControlMessage); 5] = [
+            (
+                53,
+                ControlMessage::StreamOffer {
+                    session_id: 0x1122_3344_5566_7788,
+                    udp_port: 54_800,
+                    offer_bytes: vec![1, 2, 3, 4, 5],
+                },
+            ),
+            (
+                54,
+                ControlMessage::StreamAccept {
+                    session_id: 0x1122_3344_5566_7788,
+                    udp_port: 54_801,
+                    accept_bytes: vec![9, 8, 7],
+                },
+            ),
+            (
+                55,
+                ControlMessage::StreamStop {
+                    session_id: 0x1122_3344_5566_7788,
+                    reason: Some("viewer closed".to_owned()),
+                },
+            ),
+            (
+                55,
+                ControlMessage::StreamStop {
+                    session_id: 99,
+                    reason: None,
+                },
+            ),
+            (
+                56,
+                ControlMessage::StreamRejected {
+                    session_id: 0x1122_3344_5566_7788,
+                    reason: "user_denied: remote screen viewing disabled".to_owned(),
+                },
+            ),
+        ];
+
+        for (expected_tag, msg) in usp_msgs {
+            let bytes = encode_frame(&msg).expect("encode USP control message");
+            assert_eq!(
+                bytes[0], expected_tag,
+                "USP variant discriminant shifted for {msg:?}"
+            );
+            let decoded: ControlMessage = decode_frame(&bytes).expect("decode USP control message");
+            assert_eq!(decoded, msg);
+        }
+    }
 }

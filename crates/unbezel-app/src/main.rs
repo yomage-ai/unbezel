@@ -326,12 +326,44 @@ impl UnbezelApp {
         let _ = self.backend_tx.send(cmd);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn drain_backend_events(&mut self, app: &mut AppControl<'_>) {
+        let mut latest_usp_frame = None;
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
                 UiPushEvent::Json(raw) => self.handle_json_event(&raw),
                 UiPushEvent::Screenshot(frame) => {
                     self.viewer.on_frame(frame);
+                }
+                UiPushEvent::UspStreamStarted {
+                    session_id,
+                    target,
+                    mode,
+                } => {
+                    self.viewer.on_usp_started(session_id, &target, mode);
+                }
+                UiPushEvent::UspStreamFrame(frame) => {
+                    // Coalesce burst frames within a single UI tick so we only convert the newest
+                    // BGRA frame to RGBA and stay locked to the display's refresh cadence.
+                    latest_usp_frame = Some(frame);
+                }
+                UiPushEvent::UspStreamTelemetry { target, telemetry } => {
+                    self.viewer.on_usp_telemetry(&target, telemetry);
+                }
+                UiPushEvent::UspStreamStopped {
+                    session_id,
+                    target,
+                    reason,
+                    is_error,
+                } => {
+                    if latest_usp_frame
+                        .as_ref()
+                        .is_some_and(|f| f.target == target && session_id.is_none_or(|id| f.session_id == id))
+                    {
+                        latest_usp_frame = None;
+                    }
+                    self.viewer
+                        .on_usp_stopped(session_id, &target, reason, is_error);
                 }
                 UiPushEvent::TraySync(snap) => {
                     self.tray_snapshot = snap;
@@ -420,6 +452,9 @@ impl UnbezelApp {
                     self.open_otp_hud_requested = true;
                 }
             }
+        }
+        if let Some(frame) = latest_usp_frame {
+            self.viewer.on_usp_frame(frame);
         }
     }
 
@@ -586,7 +621,9 @@ impl UnbezelApp {
             self.exec_cwd_input.clear();
         }
 
-        self.viewer.sync_target_from_snapshot(&next);
+        if let Some(cmd) = self.viewer.sync_target_from_snapshot(&next) {
+            self.send(cmd);
+        }
         self.drawer.sync_from_snapshot(&next);
         // Payload counters can be reused after a publisher restarts.
         for old in &self.snap.shared_table_items {
@@ -719,7 +756,9 @@ impl UnbezelApp {
     }
 
     fn open_remote_viewer(&mut self, id: &str) {
-        self.viewer.select_target(UiTarget::Peer(id.to_owned()));
+        if let Some(stop_cmd) = self.viewer.select_target(UiTarget::Peer(id.to_owned())) {
+            self.send(stop_cmd);
+        }
         self.open_viewer_requested = true;
         if let Some(cmd) = self.viewer.request_capture(None) {
             self.send(cmd);
@@ -4818,6 +4857,9 @@ impl App for UnbezelApp {
             self.viewer.refresh_rate = LiveRefreshRate::Manual;
             self.viewer.fullscreen = false;
             self.viewer.always_on_top = false;
+            if let Some(cmd) = self.viewer.stop_stream() {
+                self.send(cmd);
+            }
             return true;
         }
         if window == drawer_window() {
