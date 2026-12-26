@@ -76,15 +76,122 @@ impl FramePacketizer {
         })
     }
 
-    /// Returns the maximum plaintext payload bytes that fit inside a single USP FEC block
-    /// given `transport`'s current MTU.
-    pub fn max_frame_payload_bytes(&self, transport: &dyn MediaDatagramTransport) -> usize {
+    /// Returns the maximum source symbol data bytes (excluding the 2B FEC length prefix)
+    /// that fit in one transport datagram.
+    #[inline]
+    pub fn max_symbol_chunk_bytes(&self, transport: &dyn MediaDatagramTransport) -> usize {
         let mtu_payload = transport
             .max_datagram_payload()
             .min(self.max_symbol_bytes)
             .max(64);
-        let max_chunk = mtu_payload.saturating_sub(FEC_SYMBOL_PREFIX_LEN);
+        mtu_payload.saturating_sub(FEC_SYMBOL_PREFIX_LEN)
+    }
+
+    /// Returns the maximum plaintext payload bytes that fit inside a single USP FEC block
+    /// given `transport`'s current MTU.
+    pub fn max_frame_payload_bytes(&self, transport: &dyn MediaDatagramTransport) -> usize {
+        let max_chunk = self.max_symbol_chunk_bytes(transport);
         self.max_data_k.saturating_mul(max_chunk)
+    }
+
+    /// Packetizes a single block slice with explicit `wire_slice_id` and `is_end_of_slice` control,
+    /// supporting oversized multi-block Annex-B video IDR splitting across consecutive FEC blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn packetize_and_send_block(
+        &mut self,
+        transport: &dyn MediaDatagramTransport,
+        stream_id: u8,
+        packet_type: PacketType,
+        codec_mode: CodecMode,
+        base_flags: PacketFlags,
+        frame_id: u32,
+        capture_ts_us: u32,
+        seq_counter: &mut u16,
+        wire_slice_id: u8,
+        is_end_of_slice: bool,
+        payload: &[u8],
+        requested_parity_m: u8,
+    ) -> StreamResult<PacketizeSummary> {
+        if payload.is_empty() {
+            return Ok(PacketizeSummary::default());
+        }
+
+        let mtu_payload = transport
+            .max_datagram_payload()
+            .min(self.max_symbol_bytes)
+            .max(64);
+        let parity_m = usize::from(requested_parity_m).min(self.max_parity_m);
+        let is_jumbo = transport.active_mtu() > 1500;
+        let jumbo_flag = if is_jumbo {
+            PacketFlags::JUMBO_MTU
+        } else {
+            PacketFlags::EMPTY
+        };
+        let clamped_slice_id = wire_slice_id.min(15);
+
+        // Fast uncoded RFC §5 §2 path: single chunk fits in 1 packet with M == 0 -> zero 2B prefix!
+        if parity_m == 0 && payload.len() <= mtu_payload {
+            let seq = next_seq(seq_counter);
+            let mut flags = base_flags | jumbo_flag;
+            if is_end_of_slice {
+                flags |= PacketFlags::END_OF_SLICE;
+            }
+            let hdr = PacketHeader::new(
+                packet_type,
+                flags,
+                stream_id,
+                0,
+                clamped_slice_id,
+                codec_mode,
+                seq,
+                frame_id,
+                0,
+                1,
+                0,
+                capture_ts_us,
+            );
+            send_usp_packet(transport, &hdr, payload)?;
+            return Ok(PacketizeSummary {
+                data_k: 1,
+                parity_m: 0,
+                payload_bytes: payload.len(),
+                wire_bytes: payload.len() + MEDIA_OVERHEAD_LEN,
+            });
+        }
+
+        let max_chunk = mtu_payload.saturating_sub(FEC_SYMBOL_PREFIX_LEN);
+        if max_chunk == 0 {
+            return Err(StreamError::InvalidConfig(
+                "transport MTU too small for FEC framing",
+            ));
+        }
+
+        let (data_k, fec_sym_len) = self.stage_single_block_symbols(
+            payload,
+            clamped_slice_id,
+            is_end_of_slice,
+            max_chunk,
+            parity_m,
+        )?;
+        if data_k == 0 {
+            return Ok(PacketizeSummary::default());
+        }
+
+        self.transmit_staged_symbols(
+            transport,
+            stream_id,
+            packet_type,
+            codec_mode,
+            base_flags | jumbo_flag,
+            frame_id,
+            capture_ts_us,
+            seq_counter,
+            data_k,
+            parity_m,
+            fec_sym_len,
+            clamped_slice_id,
+            is_end_of_slice,
+        )
     }
 
     /// Packetizes one or more sub-frame `slices` into a single frame-wide USP v1 FEC block,
@@ -160,6 +267,7 @@ impl FramePacketizer {
             return Ok(PacketizeSummary::default());
         }
 
+        let first_slice_id = self.sym_meta.first().map_or(0, |m| m.0);
         self.transmit_staged_symbols(
             transport,
             stream_id,
@@ -172,7 +280,62 @@ impl FramePacketizer {
             data_k,
             parity_m,
             fec_sym_len,
+            first_slice_id,
+            true,
         )
+    }
+
+    fn stage_single_block_symbols(
+        &mut self,
+        payload: &[u8],
+        slice_id: u8,
+        is_end_of_slice: bool,
+        max_chunk: usize,
+        parity_m: usize,
+    ) -> StreamResult<(usize, usize)> {
+        self.sym_meta.clear();
+        let chunk_count = payload.len().div_ceil(max_chunk);
+        if chunk_count > self.max_data_k {
+            return Err(StreamError::FrameTooLarge {
+                bytes: payload.len(),
+                max_bytes: self.max_data_k * max_chunk,
+            });
+        }
+
+        let mut max_wire_sym_len = FEC_SYMBOL_PREFIX_LEN;
+        let mut offset = 0usize;
+        for c in 0..chunk_count {
+            let end = (offset + max_chunk).min(payload.len());
+            let chunk = &payload[offset..end];
+            let wire_len = FEC_SYMBOL_PREFIX_LEN + chunk.len();
+            let sym_off = c * self.stride;
+            encode_fec_symbol_len_into(chunk.len() as u16, &mut self.fec_buf[sym_off..])?;
+            self.fec_buf[sym_off + FEC_SYMBOL_PREFIX_LEN..sym_off + wire_len]
+                .copy_from_slice(chunk);
+            max_wire_sym_len = max_wire_sym_len.max(wire_len);
+            self.sym_meta
+                .push((slice_id, wire_len, is_end_of_slice && c + 1 == chunk_count));
+            offset = end;
+        }
+
+        if chunk_count > 0 && parity_m > 0 {
+            for (idx, &(_, wire_len, _)) in self.sym_meta.iter().enumerate() {
+                if wire_len < max_wire_sym_len {
+                    let sym_off = idx * self.stride;
+                    self.fec_buf[sym_off + wire_len..sym_off + max_wire_sym_len].fill(0);
+                }
+            }
+            let (data_buf, parity_buf) = self.fec_buf.split_at_mut(chunk_count * self.stride);
+            self.fec.encode_parity_contiguous(
+                data_buf,
+                parity_buf,
+                chunk_count,
+                parity_m,
+                max_wire_sym_len,
+                self.stride,
+            )?;
+        }
+        Ok((chunk_count, max_wire_sym_len))
     }
 
     fn stage_fec_symbols(
@@ -251,11 +414,15 @@ impl FramePacketizer {
         data_k: usize,
         parity_m: usize,
         fec_sym_len: usize,
+        parity_slice_id: u8,
+        parity_end_of_slice: bool,
     ) -> StreamResult<PacketizeSummary> {
         let k_u8 = data_k as u8;
         let m_u8 = parity_m as u8;
         let has_eof = flags_with_jumbo.contains(PacketFlags::END_OF_FRAME);
-        let common_flags = flags_with_jumbo.without(PacketFlags::END_OF_FRAME);
+        let common_flags = flags_with_jumbo
+            .without(PacketFlags::END_OF_FRAME)
+            .without(PacketFlags::END_OF_SLICE);
 
         let mut payload_bytes = 0usize;
         let mut wire_bytes = 0usize;
@@ -290,17 +457,19 @@ impl FramePacketizer {
 
         for p in 0..parity_m {
             let idx = data_k + p;
-            let flags = if has_eof {
-                common_flags | PacketFlags::END_OF_FRAME
-            } else {
-                common_flags
-            };
+            let mut flags = common_flags;
+            if parity_end_of_slice {
+                flags |= PacketFlags::END_OF_SLICE;
+            }
+            if has_eof {
+                flags |= PacketFlags::END_OF_FRAME;
+            }
             let hdr = PacketHeader::new(
                 PacketType::FecParity,
                 flags,
                 stream_id,
                 0,
-                0,
+                parity_slice_id,
                 codec_mode,
                 next_seq(seq_counter),
                 frame_id,
@@ -528,6 +697,113 @@ fn next_seq(seq_counter: &mut u16) -> u16 {
     seq
 }
 
+/// Splits an oversized Annex-B video slice/keyframe payload cleanly into consecutive
+/// `(start, end)` block ranges, each guaranteed `<= max_block_bytes`, preferring exact Annex-B
+/// NALU start-code boundaries (`00 00 00 01` / `00 00 01`) whenever doing so adds zero extra
+/// FEC blocks and avoiding mid-start-code splits on giant single-NALU IDRs.
+///
+/// Reuses `out`'s existing capacity (zero steady-state heap allocations).
+pub fn split_annexb_into_blocks(
+    data: &[u8],
+    max_block_bytes: usize,
+    out: &mut Vec<(usize, usize)>,
+) -> StreamResult<()> {
+    out.clear();
+    if data.is_empty() {
+        return Ok(());
+    }
+    if max_block_bytes < 8 {
+        return Err(StreamError::InvalidConfig(
+            "max_block_bytes must be >= 8 for video block splitting",
+        ));
+    }
+    if data.len() <= max_block_bytes {
+        out.push((0, data.len()));
+        return Ok(());
+    }
+
+    let mut block_start = 0usize;
+    while block_start < data.len() {
+        let limit = (block_start + max_block_bytes).min(data.len());
+        if limit == data.len() {
+            out.push((block_start, data.len()));
+            break;
+        }
+
+        // Look for the latest Annex-B NALU start code within `(block_start + 1)..=limit`.
+        let best_nalu_split = find_last_annexb_start_code(data, block_start + 1, limit);
+        let min_rem_blocks = (data.len() - limit).div_ceil(max_block_bytes);
+
+        let split_at = if let Some(sc) = best_nalu_split
+            && (data.len() - sc).div_ceil(max_block_bytes) <= min_rem_blocks
+        {
+            sc
+        } else {
+            avoid_mid_start_code_split(data, block_start, limit)
+        };
+
+        out.push((block_start, split_at));
+        block_start = split_at;
+    }
+    Ok(())
+}
+
+/// Scans backwards from `limit` down to `min_pos` for the last Annex-B NALU start code
+/// (`00 00 00 01` or `00 00 01`), returning the starting byte index of that start code.
+fn find_last_annexb_start_code(data: &[u8], min_pos: usize, limit: usize) -> Option<usize> {
+    if data.len() < 3 || min_pos > limit {
+        return None;
+    }
+    let search_end = limit.min(data.len() - 3);
+    let mut i = search_end;
+    loop {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                // If preceded by a 0x00 byte that is still >= min_pos, include it as 4-byte code.
+                if i > min_pos && data[i - 1] == 0 {
+                    return Some(i - 1);
+                }
+                return Some(i);
+            }
+            if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                return Some(i);
+            }
+        }
+        if i <= min_pos {
+            break;
+        }
+        i -= 1;
+    }
+    None
+}
+
+/// If `limit` would cut through the middle of an Annex-B start code (`00 00 01` or `00 00 00 01`),
+/// backs up 1..=3 bytes to keep the start code intact inside the next block.
+fn avoid_mid_start_code_split(data: &[u8], block_start: usize, limit: usize) -> usize {
+    for back in 1usize..=3 {
+        if limit <= block_start + back {
+            break;
+        }
+        let p = limit - back;
+        if p + 3 <= data.len() && data[p] == 0 && data[p + 1] == 0 && data[p + 2] == 1 {
+            return if p > block_start + 1 && data[p - 1] == 0 {
+                p - 1
+            } else {
+                p
+            };
+        }
+        if p + 4 <= data.len()
+            && data[p] == 0
+            && data[p + 1] == 0
+            && data[p + 2] == 0
+            && data[p + 3] == 1
+        {
+            return p;
+        }
+    }
+    limit
+}
+
 fn alloc_with_backpressure(
     transport: &dyn MediaDatagramTransport,
     deadline: Instant,
@@ -540,5 +816,37 @@ fn alloc_with_backpressure(
             return Err(StreamError::Transport(TransportError::PoolExhausted));
         }
         thread::yield_now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_annexb_prefers_nalu_boundaries_and_handles_giant_single_idr() {
+        // Case 1: Multi-NALU IDR where clean NALU split adds 0 extra blocks.
+        let mut multi = Vec::new();
+        multi.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01]);
+        multi.resize(120, 0x11);
+        let nalu2_start = multi.len();
+        multi.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01]);
+        multi.resize(260, 0x22);
+        let mut ranges = Vec::new();
+        split_annexb_into_blocks(&multi, 180, &mut ranges).unwrap();
+        assert_eq!(ranges, vec![(0, nalu2_start), (nalu2_start, 260)]);
+
+        // Case 2: Single giant 400 KB IDR NALU exceeding 181.5 KB block ceiling.
+        let mut giant = vec![0xAAu8; 400_000];
+        giant[0..4].copy_from_slice(&[0, 0, 0, 1]);
+        giant[40..44].copy_from_slice(&[0, 0, 0, 1]);
+        split_annexb_into_blocks(&giant, 181_504, &mut ranges).unwrap();
+        assert_eq!(ranges.len(), 3);
+        let mut reassembled = Vec::new();
+        for &(s, e) in &ranges {
+            assert!(e > s && e - s <= 181_504);
+            reassembled.extend_from_slice(&giant[s..e]);
+        }
+        assert_eq!(reassembled, giant);
     }
 }

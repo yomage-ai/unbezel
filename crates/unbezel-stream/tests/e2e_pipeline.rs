@@ -22,9 +22,11 @@ use std::time::{Duration, Instant};
 static E2E_BENCH_LOCK: Mutex<()> = Mutex::new(());
 
 use unbezel_stream::{
-    ChaosDropConfig, ChaosTransport, CipherSuite, HybridPixelFormat, MediaDatagramTransport,
-    ReceivedFrame, ReceiverConfig, SenderConfig, SessionCredentials, StreamCapabilities,
-    StreamMode, UspReceiver, UspSender, VideoCodec, build_stream_offer, negotiate_stream_accept,
+    AUDIO_SAMPLE_RATE_HZ, AUDIO_SAMPLES_2_5MS, AUDIO_SAMPLES_5MS, AudioCodecTag, CURSOR_MOVE_LEN,
+    ChaosDropConfig, ChaosTransport, CipherSuite, CursorShape, DEFAULT_AV_SYNC_BUDGET_US,
+    HybridPixelFormat, MediaDatagramTransport, ReceivedFrame, ReceiverConfig, SenderConfig,
+    SessionCredentials, StreamCapabilities, StreamMode, UspReceiver, UspSender, VideoCodec,
+    build_stream_offer, negotiate_stream_accept,
 };
 use unbezel_stream_hw::{
     DecodeConfig, EncodeConfig, HardwareVideoDecoder, HardwareVideoEncoder, SyntheticCaptureSource,
@@ -445,6 +447,7 @@ fn e2e_hybrid_adaptive_video_routing_settle_refinement_and_idle() {
                         settle_desktop_rx += 1;
                     }
                 }
+                ReceivedFrame::Audio { .. } | ReceivedFrame::Cursor { .. } => {}
             }
         }
         assert!(got_any, "non-idle step {step} must deliver frame");
@@ -899,6 +902,89 @@ mod macos_videotoolbox_e2e {
         sender.shutdown();
         receiver.shutdown();
     }
+
+    #[test]
+    fn e2e_macos_ultrawide_3440x1440_hevc_idr_multi_block_over_1452b_mtu() {
+        let _guard = E2E_BENCH_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let width = 3440u32;
+        let height = 1440u32;
+        let fps = 60u32;
+        let creds = test_credentials(94);
+
+        let (frames, ref_bgra) = prepare_nv12_iosurface_frames(width, height, fps, 6);
+
+        let mut enc_cfg = EncodeConfig::low_latency(width, height, fps, VideoCodec::Hevc);
+        enc_cfg.bitrate_bps = 25_000_000;
+        let hw_enc = MacVideoToolboxEncoder::new(enc_cfg).expect("init 3440x1440 VT encoder");
+        let dec_cfg = DecodeConfig::low_latency(width, height, VideoCodec::Hevc);
+        let hw_dec = MacVideoToolboxDecoder::new(dec_cfg).expect("init 3440x1440 VT decoder");
+
+        // Cap FEC block at K=32 (~45 KB) on 1452B MTU so a real Apple Silicon 3440x1440 HEVC IDR
+        // is guaranteed to span multiple VideoSlice FEC blocks and prove ZERO FrameTooLarge!
+        let mut sender_cfg =
+            SenderConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
+        sender_cfg.initial_mtu = 1452;
+        sender_cfg.max_fec_data_k = 32;
+        sender_cfg.min_fec_parity_m = 2;
+        sender_cfg.cc.initial_bitrate_bps = 25_000_000;
+        sender_cfg.pool_capacity = 2048;
+
+        let mut recv_cfg =
+            ReceiverConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
+        recv_cfg.max_symbol_bytes = 1500;
+        recv_cfg.max_fec_data_k = 32;
+        recv_cfg.reassembler_slots = 32;
+        recv_cfg.pool_capacity = 2048;
+
+        let (mut sender, mut receiver) = bind_loopback_pair(
+            &sender_cfg,
+            &recv_cfg,
+            &creds,
+            Some(Box::new(hw_enc)),
+            Some(Box::new(hw_dec)),
+        );
+
+        let mut multi_block_seen = false;
+        for (idx, frame) in frames.iter().enumerate() {
+            let rep = sender
+                .send_captured_frame(frame)
+                .expect("3440x1440 HEVC over 1452B MTU must never return FrameTooLarge");
+            if rep.blocks_sent >= 2 {
+                multi_block_seen = true;
+            }
+            let rx = receiver
+                .poll_frame(Duration::from_secs(3))
+                .expect("poll 3440x1440 frame")
+                .expect("3440x1440 frame must arrive and decode");
+            let ReceivedFrame::Video { decoded, .. } = rx else {
+                panic!("expected Video");
+            };
+            assert_eq!((decoded.width, decoded.height), (width, height));
+            assert!(decoded.surface.iosurface_id().is_some());
+            if idx == 0 {
+                let dec_bgra = decoded.surface.read_bgra().expect("readback 3440x1440");
+                let psnr = compute_rgb_psnr_db(&ref_bgra[0].1, &dec_bgra);
+                assert!(
+                    psnr >= 26.0,
+                    "3440x1440 multi-block IDR PSNR too low: {psnr:.2} dB"
+                );
+                println!(
+                    "[E2E-BENCH] macOS 3440x1440 HEVC IDR over 1452B MTU: payload={} B, blocks={}, PSNR={psnr:.2} dB",
+                    rep.payload_bytes, rep.blocks_sent
+                );
+            }
+        }
+        assert!(
+            multi_block_seen,
+            "3440x1440 HEVC IDR should exercise multi-block Annex-B splitting"
+        );
+        assert!(receiver.stats().video_multi_block_frames_reassembled >= 1);
+
+        sender.shutdown();
+        receiver.shutdown();
+    }
 }
 
 #[test]
@@ -973,7 +1059,7 @@ fn sharp_desktop_large_frame_chunks_across_blocks_losslessly() {
         ReceivedFrame::Desktop { tiles_applied, .. } => {
             assert!(tiles_applied > 0);
         }
-        other @ ReceivedFrame::Video { .. } => panic!("expected Desktop frame, got {other:?}"),
+        other => panic!("expected Desktop frame, got {other:?}"),
     }
     assert_eq!(
         receiver.compositor().expect("compositor").framebuffer(),
@@ -1210,8 +1296,13 @@ fn receiver_requests_keyframe_when_decoder_awaits_parameter_sets() {
     let creds = test_credentials(93);
 
     let enc = Box::new(
-        SyntheticVideoEncoder::new(EncodeConfig::low_latency(width, height, fps, VideoCodec::Hevc))
-            .expect("enc"),
+        SyntheticVideoEncoder::new(EncodeConfig::low_latency(
+            width,
+            height,
+            fps,
+            VideoCodec::Hevc,
+        ))
+        .expect("enc"),
     );
     let dec_cfg = DecodeConfig::low_latency(width, height, VideoCodec::Hevc);
     let dec = Box::new(WaitForKeyframeDecoder {
@@ -1272,6 +1363,885 @@ fn receiver_requests_keyframe_when_decoder_awaits_parameter_sets() {
     );
 
     let _ = cap.stop();
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+fn synth_stereo_sine_pcm(frame_samples: usize, start_sample: usize) -> Vec<i16> {
+    let mut out = Vec::with_capacity(frame_samples * 2);
+    for i in 0..frame_samples {
+        let t = ((start_sample + i) as f64) / f64::from(AUDIO_SAMPLE_RATE_HZ);
+        let l = ((t * 440.0 * std::f64::consts::TAU).sin() * 20_000.0) as i16;
+        let r = ((t * 660.0 * std::f64::consts::TAU).sin() * 16_000.0) as i16;
+        out.push(l);
+        out.push(r);
+    }
+    out
+}
+
+fn compute_pcm_snr_db(orig: &[i16], dec: &[i16]) -> f64 {
+    assert_eq!(orig.len(), dec.len());
+    let mut sig = 0.0f64;
+    let mut err = 0.0f64;
+    for (&o, &d) in orig.iter().zip(dec.iter()) {
+        let of = f64::from(o);
+        let df = f64::from(o) - f64::from(d);
+        sig += of * of;
+        err += df * df;
+    }
+    if err <= 1e-9 {
+        return 99.0;
+    }
+    10.0 * (sig / err).log10()
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn e2e_low_latency_audio_track_pcm_adpcm_plc_and_av_sync() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let width = 320u32;
+    let height = 240u32;
+    let fps = 60u32;
+    let creds = test_credentials(41);
+
+    // Wire real AES-128-GCM UDP with ChaosTransport on sender so we can inject exact audio drops.
+    let placeholder = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+    let tx_cipher = creds.derive_cipher(SessionRole::Initiator).unwrap();
+    let rx_cipher = creds.derive_cipher(SessionRole::Responder).unwrap();
+
+    let mut tx_udp_cfg = UdpTransportConfig::new(loopback_ephemeral(), placeholder);
+    tx_udp_cfg.pool_capacity = 512;
+    tx_udp_cfg.pool_buf_size = LAN_JUMBO_MTU_BYTES;
+    let tx_udp = Arc::new(UdpMediaTransport::bind(tx_udp_cfg, tx_cipher).unwrap());
+
+    let mut rx_udp_cfg = UdpTransportConfig::new(loopback_ephemeral(), tx_udp.local_addr());
+    rx_udp_cfg.pool_capacity = 512;
+    rx_udp_cfg.pool_buf_size = LAN_JUMBO_MTU_BYTES;
+    let rx_udp = Arc::new(UdpMediaTransport::bind(rx_udp_cfg, rx_cipher).unwrap());
+    tx_udp.set_peer_addr(rx_udp.local_addr());
+
+    let chaos = Arc::new(ChaosTransport::new(
+        Arc::clone(&tx_udp) as Arc<dyn MediaDatagramTransport>,
+        ChaosDropConfig::default(),
+    ));
+
+    let sender_cfg = SenderConfig::new(width, height, fps, StreamMode::SharpDesktop);
+    let recv_cfg = ReceiverConfig::new(width, height, fps, StreamMode::SharpDesktop);
+    let mut sender = UspSender::with_transport(
+        sender_cfg,
+        Arc::clone(&chaos) as Arc<dyn MediaDatagramTransport>,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut receiver = UspReceiver::with_transport(
+        recv_cfg,
+        Arc::clone(&rx_udp) as Arc<dyn MediaDatagramTransport>,
+        None,
+    )
+    .unwrap();
+
+    // 1. Test 2.5 ms (120 samples) + 5 ms (240 samples) 48 kHz stereo with ImaAdpcm (~4:1).
+    sender.set_audio_codec(AudioCodecTag::ImaAdpcm);
+    let mut sample_cursor = 0usize;
+    for &(samples, expected_max_payload) in &[
+        (AUDIO_SAMPLES_2_5MS as usize, 150usize),
+        (AUDIO_SAMPLES_5MS as usize, 270usize),
+    ] {
+        let pcm = synth_stereo_sine_pcm(samples, sample_cursor);
+        sample_cursor += samples;
+        let ts = monotonic_now_us() as u32;
+        let rep = sender
+            .send_audio_frame(&pcm, 2, AUDIO_SAMPLE_RATE_HZ, ts)
+            .expect("send ImaAdpcm audio frame");
+        assert_eq!(rep.codec, AudioCodecTag::ImaAdpcm);
+        assert!(
+            rep.payload_bytes <= expected_max_payload,
+            "expected ~4:1 ADPCM payload <= {expected_max_payload} B, got {} B",
+            rep.payload_bytes
+        );
+
+        let rx = receiver
+            .poll_frame(Duration::from_secs(1))
+            .expect("poll audio")
+            .expect("audio frame must arrive");
+        let ReceivedFrame::Audio {
+            channels,
+            sample_rate_hz,
+            frame_samples,
+            is_plc,
+            pcm: dec_pcm,
+            ..
+        } = rx
+        else {
+            panic!("expected ReceivedFrame::Audio");
+        };
+        assert!(!is_plc);
+        assert_eq!(channels, 2);
+        assert_eq!(sample_rate_hz, AUDIO_SAMPLE_RATE_HZ);
+        assert_eq!(usize::from(frame_samples), samples);
+        let snr = compute_pcm_snr_db(&pcm, &dec_pcm);
+        assert!(snr >= 30.0, "ADPCM E2E SNR {snr:.2} dB below 30 dB");
+    }
+
+    // 2. Test Pcm16 lossless bit-exact roundtrip.
+    sender.set_audio_codec(AudioCodecTag::Pcm16);
+    let pcm_exact = synth_stereo_sine_pcm(AUDIO_SAMPLES_5MS as usize, sample_cursor);
+    sample_cursor += AUDIO_SAMPLES_5MS as usize;
+    let _ = sender
+        .send_audio_frame(
+            &pcm_exact,
+            2,
+            AUDIO_SAMPLE_RATE_HZ,
+            monotonic_now_us() as u32,
+        )
+        .expect("send Pcm16 audio");
+    let rx_pcm = receiver
+        .poll_frame(Duration::from_secs(1))
+        .unwrap()
+        .expect("Pcm16 frame must arrive");
+    let ReceivedFrame::Audio {
+        is_plc,
+        pcm: dec_exact,
+        ..
+    } = rx_pcm
+    else {
+        panic!("expected Audio");
+    };
+    assert!(!is_plc);
+    assert_eq!(dec_exact, pcm_exact, "Pcm16 must roundtrip bit-exact");
+
+    // 3. Drop one audio packet via ChaosTransport -> verify deterministic PLC fires automatically!
+    sender.set_audio_codec(AudioCodecTag::ImaAdpcm);
+    chaos.set_config(ChaosDropConfig {
+        random_loss_rate: 1.0,
+        ..ChaosDropConfig::default()
+    });
+    let dropped_pcm = synth_stereo_sine_pcm(AUDIO_SAMPLES_5MS as usize, sample_cursor);
+    sample_cursor += AUDIO_SAMPLES_5MS as usize;
+    let _ = sender
+        .send_audio_frame(
+            &dropped_pcm,
+            2,
+            AUDIO_SAMPLE_RATE_HZ,
+            monotonic_now_us() as u32,
+        )
+        .expect("send dropped audio");
+
+    // Restore link and send next audio frame -> receiver emits PLC for dropped seq, then real frame!
+    chaos.set_config(ChaosDropConfig::default());
+    let next_pcm = synth_stereo_sine_pcm(AUDIO_SAMPLES_5MS as usize, sample_cursor);
+    sample_cursor += AUDIO_SAMPLES_5MS as usize;
+    let _ = sender
+        .send_audio_frame(
+            &next_pcm,
+            2,
+            AUDIO_SAMPLE_RATE_HZ,
+            monotonic_now_us() as u32,
+        )
+        .expect("send post-drop audio");
+
+    let plc_rx = receiver
+        .poll_frame(Duration::from_secs(1))
+        .unwrap()
+        .expect("expected PLC concealed frame");
+    let ReceivedFrame::Audio {
+        is_plc,
+        pcm: plc_pcm,
+        ..
+    } = plc_rx
+    else {
+        panic!("expected PLC Audio frame");
+    };
+    assert!(
+        is_plc,
+        "missing audio packet must trigger deterministic PLC"
+    );
+    assert_eq!(plc_pcm.len(), (AUDIO_SAMPLES_5MS as usize) * 2);
+    assert!(
+        plc_pcm.iter().any(|&s| s != 0),
+        "PLC frame must extrapolate non-zero smooth waveform"
+    );
+
+    let recovered_rx = receiver
+        .poll_frame(Duration::from_secs(1))
+        .unwrap()
+        .expect("expected real audio frame after PLC");
+    let ReceivedFrame::Audio {
+        is_plc,
+        pcm: rec_pcm,
+        ..
+    } = recovered_rx
+    else {
+        panic!("expected recovered Audio frame");
+    };
+    assert!(!is_plc);
+    assert!(
+        compute_pcm_snr_db(&next_pcm, &rec_pcm) >= 30.0,
+        "self-contained ADPCM must recover cleanly with 0 predictor drift after packet drop"
+    );
+
+    // 4. Interleave Desktop + Audio frames with real capture_ts_us -> verify A/V sync skew <= 5 ms!
+    let mut scene = DesktopScene::new(width, height, HybridPixelFormat::Bgra8);
+    for step in 0..8u32 {
+        scene.render_ide(step * 4, step as usize, false, None, None);
+        let ts_v = monotonic_now_us() as u32;
+        let _ = sender
+            .send_desktop_frame(scene.view(), &[], ts_v)
+            .expect("send desktop");
+        let pcm = synth_stereo_sine_pcm(AUDIO_SAMPLES_5MS as usize, sample_cursor);
+        sample_cursor += AUDIO_SAMPLES_5MS as usize;
+        let ts_a = monotonic_now_us() as u32;
+        let _ = sender
+            .send_audio_frame(&pcm, 2, AUDIO_SAMPLE_RATE_HZ, ts_a)
+            .expect("send synced audio");
+
+        let mut got_video = false;
+        let mut got_audio = false;
+        while !(got_video && got_audio) {
+            let rx = receiver
+                .poll_frame(Duration::from_secs(1))
+                .unwrap()
+                .expect("expected synced desktop + audio frames");
+            match rx {
+                ReceivedFrame::Desktop { .. } => got_video = true,
+                ReceivedFrame::Audio { .. } => got_audio = true,
+                _ => {}
+            }
+        }
+    }
+
+    let av = receiver.av_sync().snapshot();
+    assert!(av.samples >= 8);
+    assert!(
+        receiver
+            .av_sync()
+            .is_within_budget_us(DEFAULT_AV_SYNC_BUDGET_US),
+        "A/V sync skew exceeded 5 ms budget: smoothed={:.1} us, max={} us",
+        av.smoothed_skew_us,
+        av.max_abs_skew_us
+    );
+    let r_stats = receiver.stats();
+    let s_stats = sender.stats();
+    assert!(s_stats.audio_frames_sent >= 13);
+    assert!(r_stats.audio_frames_received >= 12);
+    assert_eq!(r_stats.audio_plc_frames, 1);
+
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn e2e_hardware_cursor_separation_16b_move_and_lru_shape_cache() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let width = 640u32;
+    let height = 360u32;
+    let fps = 60u32;
+    let creds = test_credentials(42);
+
+    let sender_cfg = SenderConfig::new(width, height, fps, StreamMode::SharpDesktop);
+    let recv_cfg = ReceiverConfig::new(width, height, fps, StreamMode::SharpDesktop);
+    let (mut sender, mut receiver) = bind_loopback_pair(&sender_cfg, &recv_cfg, &creds, None, None);
+
+    // Deliver initial desktop frame so we can verify cursor updates touch ZERO screen pixels!
+    let mut scene = DesktopScene::new(width, height, HybridPixelFormat::Bgra8);
+    scene.render_ide(0, 0, false, None, None);
+    let _ = sender
+        .send_desktop_frame(scene.view(), &[], monotonic_now_us() as u32)
+        .expect("send initial desktop");
+    let init = receiver
+        .poll_frame(Duration::from_secs(1))
+        .unwrap()
+        .expect("initial desktop");
+    assert!(matches!(init, ReceivedFrame::Desktop { .. }));
+    assert_eq!(
+        count_pixel_errors(scene.pixels(), receiver.compositor().unwrap().framebuffer()),
+        0
+    );
+
+    // Construct two distinct cursor shapes (32x32 arrow & 16x32 I-beam).
+    let mut arrow_px = vec![0u8; 32 * 32 * 4];
+    for y in 0..18usize {
+        for x in 0..=y.min(10) {
+            let off = (y * 32 + x) * 4;
+            arrow_px[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let arrow = CursorShape::new(32, 32, 0, 0, arrow_px).unwrap();
+    let mut ibeam_px = vec![0u8; 16 * 32 * 4];
+    for y in 0..32usize {
+        let off = (y * 16 + 8) * 4;
+        ibeam_px[off..off + 4].copy_from_slice(&[200, 220, 255, 255]);
+    }
+    let ibeam = CursorShape::new(16, 32, 8, 16, ibeam_px).unwrap();
+
+    // 1. First upload of `arrow` -> LRU cache MISS -> transmitted on wire.
+    let rep_a1 = sender
+        .send_cursor_shape(&arrow, monotonic_now_us() as u32)
+        .expect("send arrow shape");
+    assert!(rep_a1.sent && !rep_a1.cache_hit);
+    assert!(rep_a1.payload_bytes > 0);
+    let rx_a = receiver
+        .poll_frame(Duration::from_secs(1))
+        .unwrap()
+        .expect("arrow shape must arrive");
+    match rx_a {
+        ReceivedFrame::Cursor {
+            shape_id, shape, ..
+        } => {
+            assert_eq!(shape_id, arrow.shape_id);
+            let received_shape = shape.expect("shape payload must be decoded");
+            assert_eq!(received_shape.pixels, arrow.pixels);
+            assert_eq!((received_shape.width, received_shape.height), (32, 32));
+        }
+        other => panic!("expected Cursor shape, got {other:?}"),
+    }
+
+    // 2. Second upload of `arrow` -> LRU cache HIT -> 0 wire bytes!
+    let rep_a2 = sender
+        .send_cursor_shape(&arrow, monotonic_now_us() as u32)
+        .expect("cached arrow hit");
+    assert!(!rep_a2.sent && rep_a2.cache_hit);
+    assert_eq!(rep_a2.payload_bytes, 0);
+    assert_eq!(rep_a2.wire_bytes, 0);
+
+    // 3. Upload `ibeam` -> cache miss -> arrives cleanly.
+    let rep_i = sender
+        .send_cursor_shape(&ibeam, monotonic_now_us() as u32)
+        .expect("send ibeam shape");
+    assert!(rep_i.sent && !rep_i.cache_hit);
+    let rx_i = receiver
+        .poll_frame(Duration::from_secs(1))
+        .unwrap()
+        .expect("ibeam shape must arrive");
+    assert!(matches!(rx_i, ReceivedFrame::Cursor { shape: Some(_), .. }));
+
+    // 4. Send 50 rapid hardware cursor moves (alternating shapes by ID) -> fixed 16B payload each,
+    //    0 screen bytes, compositor framebuffer 100% untouched!
+    let hybrid_frames_before = sender.stats().hybrid_frames_sent;
+    for step in 0..50i16 {
+        let shape_id = if step % 2 == 0 {
+            arrow.shape_id
+        } else {
+            ibeam.shape_id
+        };
+        let x = 100 + step * 5;
+        let y = 50 + step * 3;
+        let mrep = sender
+            .send_cursor_move(x, y, true, shape_id, monotonic_now_us() as u32)
+            .expect("send 16B cursor move");
+        assert_eq!(mrep.payload_bytes, CURSOR_MOVE_LEN);
+        assert!(mrep.sent);
+
+        let rx = receiver
+            .poll_frame(Duration::from_secs(1))
+            .unwrap()
+            .expect("cursor move must arrive");
+        match rx {
+            ReceivedFrame::Cursor {
+                x: rx_x,
+                y: rx_y,
+                visible,
+                shape_id: rx_sid,
+                shape,
+                ..
+            } => {
+                assert_eq!((rx_x, rx_y), (i32::from(x), i32::from(y)));
+                assert!(visible);
+                assert_eq!(rx_sid, shape_id);
+                assert!(shape.is_none());
+            }
+            other => panic!("expected Cursor move, got {other:?}"),
+        }
+    }
+
+    assert_eq!(sender.stats().hybrid_frames_sent, hybrid_frames_before);
+    assert_eq!(sender.stats().cursor_moves_sent, 50);
+    assert_eq!(sender.stats().cursor_shapes_sent, 2);
+    assert_eq!(sender.stats().cursor_cache_hits, 1);
+    assert_eq!(receiver.stats().cursor_updates_received, 52);
+    assert_eq!(receiver.cursor_state().x, 100 + 49 * 5);
+    assert_eq!(receiver.cursor_state().y, 50 + 49 * 3);
+    assert_eq!(
+        receiver.cursor_state().active_shape_id,
+        Some(ibeam.shape_id)
+    );
+    assert!(
+        receiver.cursor_cache().hits() >= 50,
+        "receiver LRU cursor cache must serve shape switches from cache"
+    );
+    assert_eq!(
+        count_pixel_errors(scene.pixels(), receiver.compositor().unwrap().framebuffer()),
+        0,
+        "hardware cursor updates must never alter desktop framebuffer pixels"
+    );
+
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+#[derive(Debug)]
+struct OversizedAnnexBMockEncoder {
+    cfg: EncodeConfig,
+    idr_payload: Vec<u8>,
+    frame_idx: usize,
+    force_key: bool,
+}
+
+impl HardwareVideoEncoder for OversizedAnnexBMockEncoder {
+    fn config(&self) -> &EncodeConfig {
+        &self.cfg
+    }
+    fn is_hardware_accelerated(&self) -> bool {
+        false
+    }
+    fn set_bitrate(&mut self, bps: u32) -> unbezel_stream_hw::HwResult<()> {
+        self.cfg.bitrate_bps = bps;
+        Ok(())
+    }
+    fn force_keyframe(&mut self) {
+        self.force_key = true;
+    }
+    fn encode_frame(
+        &mut self,
+        frame: &unbezel_stream_hw::CapturedFrame,
+    ) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+        let is_kf = self.force_key || self.frame_idx == 0;
+        self.force_key = false;
+        self.frame_idx += 1;
+        let payload = if is_kf {
+            self.idr_payload.clone()
+        } else {
+            let mut p = vec![0x55u8; 4_096];
+            p[0..4].copy_from_slice(&[0, 0, 0, 1]);
+            p
+        };
+        Ok(vec![unbezel_stream_hw::EncodedSlice {
+            frame_id: frame.frame_id,
+            slice_id: 0,
+            slice_count: 1,
+            codec: self.cfg.codec,
+            format: unbezel_stream_hw::BitstreamFormat::AnnexB,
+            is_keyframe: is_kf,
+            is_ltr: is_kf,
+            capture_ts_us: frame.capture_ts_us,
+            encode_done_ts_us: monotonic_now_us(),
+            encode_latency_us: 100,
+            payload,
+            parameter_sets: None,
+        }])
+    }
+    fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Debug)]
+struct VerifyingAnnexBMockDecoder {
+    cfg: DecodeConfig,
+    expected_idr: Vec<u8>,
+    lossy_fill_byte: u8,
+    matched_idrs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl HardwareVideoDecoder for VerifyingAnnexBMockDecoder {
+    fn config(&self) -> &DecodeConfig {
+        &self.cfg
+    }
+    fn is_hardware_accelerated(&self) -> bool {
+        false
+    }
+    fn decode_slice(
+        &mut self,
+        slice: &unbezel_stream_hw::EncodedSlice,
+    ) -> unbezel_stream_hw::HwResult<Option<unbezel_stream_hw::DecodedFrame>> {
+        if slice.is_keyframe {
+            assert_eq!(
+                slice.payload.len(),
+                self.expected_idr.len(),
+                "reassembled oversized Annex-B IDR length must match exactly"
+            );
+            assert_eq!(
+                slice.payload, self.expected_idr,
+                "reassembled oversized Annex-B IDR bytes must match bit-exact"
+            );
+            self.matched_idrs
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        // Output intentionally lossy pixels (`lossy_fill_byte`) to verify HybridAdaptive
+        // SettleRefine restores exact `0` pixel errors (`PSNR = inf`) after video fallback!
+        let bgra =
+            vec![self.lossy_fill_byte; (self.cfg.width as usize) * (self.cfg.height as usize) * 4];
+        let surface = Arc::new(unbezel_stream_hw::CpuFrameSurface::from_bgra(
+            self.cfg.width,
+            self.cfg.height,
+            bgra,
+        )?);
+        Ok(Some(unbezel_stream_hw::DecodedFrame {
+            frame_id: slice.frame_id,
+            capture_ts_us: slice.capture_ts_us,
+            decode_done_ts_us: monotonic_now_us(),
+            decode_latency_us: 50,
+            width: self.cfg.width,
+            height: self.cfg.height,
+            pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
+            surface,
+        }))
+    }
+    fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::DecodedFrame>> {
+        Ok(Vec::new())
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn e2e_oversized_4k_idr_multi_block_split_and_hybrid_settle_to_lossless() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let width = 320u32;
+    let height = 240u32;
+    let fps = 60u32;
+    let creds = test_credentials(43);
+
+    // Build a realistic 420 KB multi-NALU Annex-B 4K/3440x1440 IDR (> 2x 181.5 KB 1452B MTU cap!).
+    let mut big_idr = Vec::with_capacity(420_000);
+    big_idr.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01]); // VPS
+    big_idr.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01, 0x60]); // SPS
+    big_idr.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x72]); // PPS
+    // Slice 0 (~140 KB)
+    big_idr.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01]);
+    for i in 0..140_000usize {
+        big_idr.push(((i * 31 + 7) & 0xFF) as u8);
+    }
+    // Slice 1 (~280 KB, itself > 181.5 KB -> exercises BOTH NALU split AND chunk split across 3 blocks!)
+    big_idr.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01]);
+    for i in 0..280_000usize {
+        big_idr.push(((i * 17 + 13) & 0xFF) as u8);
+    }
+
+    let matched_idrs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let enc = Box::new(OversizedAnnexBMockEncoder {
+        cfg: EncodeConfig::low_latency(width, height, fps, VideoCodec::Hevc),
+        idr_payload: big_idr.clone(),
+        frame_idx: 0,
+        force_key: true,
+    });
+    let dec = Box::new(VerifyingAnnexBMockDecoder {
+        cfg: DecodeConfig::low_latency(width, height, VideoCodec::Hevc),
+        expected_idr: big_idr,
+        lossy_fill_byte: 0x33,
+        matched_idrs: Arc::clone(&matched_idrs),
+    });
+
+    // Standard 1452B Ethernet MTU (`max_frame_payload_bytes == 181_504 B`), HybridAdaptive with
+    // `settle_delay_frames = 8` (~133 ms @ 60 Hz)!
+    let mut sender_cfg = SenderConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    sender_cfg.initial_mtu = 1452;
+    sender_cfg.min_fec_parity_m = 2;
+    sender_cfg.pool_capacity = 2048;
+    sender_cfg.hybrid.classifier.settle_delay_frames = 8;
+
+    let mut recv_cfg = ReceiverConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    recv_cfg.max_symbol_bytes = 1500;
+    recv_cfg.reassembler_slots = 32;
+    recv_cfg.pool_capacity = 2048;
+
+    let (mut sender, mut receiver) =
+        bind_loopback_pair(&sender_cfg, &recv_cfg, &creds, Some(enc), Some(dec));
+
+    // Build a high-entropy desktop frame whose lossless tiles exceed a small K cap — wait: on
+    // 320x240 raw is 307 KB so a noisy frame easily exceeds 181.5 KB (triggering AutoHybrid video
+    // fallback with our 360 KB oversized IDR -> multi-block split, ZERO FrameTooLarge!).
+    let mut noisy = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut prng = 0x9E37_79B9_7F4A_7C15_u64;
+    for px in noisy.as_chunks_mut::<4>().0 {
+        prng = prng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        px[0] = (prng >> 56) as u8;
+        px[1] = (prng >> 48) as u8;
+        px[2] = (prng >> 40) as u8;
+        px[3] = 255;
+    }
+    let view = unbezel_stream_hybrid::tile::FrameView::new(
+        &noisy,
+        width,
+        height,
+        HybridPixelFormat::Bgra8,
+    )
+    .unwrap();
+
+    // Frame 0: AutoHybrid falls back to video -> 360 KB IDR splits cleanly across 3 FEC blocks!
+    let rep0 = sender
+        .send_desktop_frame(view, &[], monotonic_now_us() as u32)
+        .expect("360 KB oversized IDR over 1452B MTU must succeed with ZERO FrameTooLarge");
+    assert!(
+        rep0.blocks_sent >= 3,
+        "expected >= 3 VideoSlice FEC blocks for 360 KB IDR over 1452B MTU, got {}",
+        rep0.blocks_sent
+    );
+    assert_eq!(sender.stats().video_frames_sent, 1);
+    assert_eq!(sender.stats().video_multi_block_frames, 1);
+    assert_eq!(
+        sender.stats().hybrid_frames_sent,
+        0,
+        "must NOT fall back to lossless tiles on oversized video IDR"
+    );
+
+    let rx0 = receiver
+        .poll_frame(Duration::from_secs(3))
+        .expect("poll multi-block video IDR")
+        .expect("reassembled 360 KB IDR must arrive and decode");
+    assert!(matches!(rx0, ReceivedFrame::Video { .. }));
+    assert_eq!(
+        matched_idrs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "decoder must receive bit-exact reassembled 360 KB Annex-B IDR"
+    );
+    assert_eq!(receiver.stats().video_multi_block_frames_reassembled, 1);
+
+    // Compositor currently holds lossy video fill (`0x33`) -> pixel errors > 0 before settle!
+    assert!(
+        count_pixel_errors(&noisy, receiver.compositor().unwrap().framebuffer()) > 0,
+        "expected lossy video pixels before SettleRefine"
+    );
+
+    // Static frames 1..=7 (< settle_delay_frames = 8): ZERO wire bytes while waiting!
+    for step in 1..=7 {
+        let rep = sender
+            .send_desktop_frame(view, &[], monotonic_now_us() as u32)
+            .expect("send pre-settle static frame");
+        assert!(
+            rep.is_idle && rep.wire_bytes == 0,
+            "step {step} before settle_delay_frames=8 must emit 0 bytes"
+        );
+    }
+
+    // Static frame 8 (== settle_delay_frames): emits lossless 4:4:4 SettleRefine DamageTiles!
+    let rep_settle = sender
+        .send_desktop_frame(view, &[], monotonic_now_us() as u32)
+        .expect("send SettleRefine frame");
+    assert!(!rep_settle.is_idle);
+    assert!(rep_settle.damage_tile_count > 0);
+    assert_eq!(
+        sender.stats().video_frames_sent,
+        1,
+        "SettleRefine must NOT re-trigger lossy video fallback"
+    );
+
+    let rx_settle = receiver
+        .poll_frame(Duration::from_secs(3))
+        .expect("poll SettleRefine desktop frame")
+        .expect("SettleRefine frame must arrive");
+    assert!(matches!(rx_settle, ReceivedFrame::Desktop { .. }));
+    assert_eq!(
+        count_pixel_errors(&noisy, receiver.compositor().unwrap().framebuffer()),
+        0,
+        "post-SettleRefine compositor MUST converge to exact 0 pixel errors (PSNR = inf)!"
+    );
+
+    // Static frame 9: settled -> returns cleanly to 0-byte Idle!
+    let rep_idle = sender
+        .send_desktop_frame(view, &[], monotonic_now_us() as u32)
+        .expect("post-settle idle");
+    assert!(rep_idle.is_idle && rep_idle.wire_bytes == 0);
+
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn e2e_four_slice_subframe_and_5pct_burst_loss_ltr_adaptive_fec_recovery() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let width = 640u32;
+    let height = 360u32;
+    let fps = 60u32;
+    let creds = test_credentials(44);
+
+    let mut enc_cfg = EncodeConfig::low_latency(width, height, fps, VideoCodec::Hevc);
+    enc_cfg.slice_count = 4;
+    let encoder = SyntheticVideoEncoder::new(enc_cfg).expect("4-slice encoder");
+    let decoder =
+        SyntheticVideoDecoder::new(DecodeConfig::low_latency(width, height, VideoCodec::Hevc))
+            .expect("decoder");
+
+    // Live encrypted AES-128-GCM loopback UDP wrapped in ChaosTransport.
+    let placeholder = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+    let tx_cipher = creds.derive_cipher(SessionRole::Initiator).unwrap();
+    let rx_cipher = creds.derive_cipher(SessionRole::Responder).unwrap();
+
+    let mut tx_udp_cfg = UdpTransportConfig::new(loopback_ephemeral(), placeholder);
+    tx_udp_cfg.pool_capacity = 2048;
+    tx_udp_cfg.pool_buf_size = LAN_JUMBO_MTU_BYTES;
+    tx_udp_cfg.mtu = MtuConfig {
+        initial_mtu: 8952,
+        ..MtuConfig::default()
+    };
+    let tx_udp = Arc::new(UdpMediaTransport::bind(tx_udp_cfg, tx_cipher).unwrap());
+
+    let mut rx_udp_cfg = UdpTransportConfig::new(loopback_ephemeral(), tx_udp.local_addr());
+    rx_udp_cfg.pool_capacity = 2048;
+    rx_udp_cfg.pool_buf_size = LAN_JUMBO_MTU_BYTES;
+    let rx_udp = Arc::new(UdpMediaTransport::bind(rx_udp_cfg, rx_cipher).unwrap());
+    tx_udp.set_peer_addr(rx_udp.local_addr());
+
+    let chaos = Arc::new(ChaosTransport::new(
+        Arc::clone(&tx_udp) as Arc<dyn MediaDatagramTransport>,
+        ChaosDropConfig::default(),
+    ));
+
+    let mut sender_cfg = SenderConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
+    sender_cfg.initial_mtu = 8952;
+    sender_cfg.min_fec_parity_m = 0; // Start at 0 parity so adaptive FEC + LTR both prove themselves!
+    sender_cfg.ltr.refresh_interval_frames = 10;
+    sender_cfg.pool_capacity = 2048;
+
+    let mut recv_cfg = ReceiverConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
+    recv_cfg.max_symbol_bytes = 8952;
+    recv_cfg.feedback_interval = Duration::from_millis(1);
+    recv_cfg.pool_capacity = 2048;
+
+    let mut sender = UspSender::with_transport(
+        sender_cfg,
+        Arc::clone(&chaos) as Arc<dyn MediaDatagramTransport>,
+        None,
+        Some(Box::new(encoder)),
+    )
+    .unwrap();
+    let mut receiver = UspReceiver::with_transport(
+        recv_cfg,
+        Arc::clone(&rx_udp) as Arc<dyn MediaDatagramTransport>,
+        Some(Box::new(decoder)),
+    )
+    .unwrap();
+
+    let mut capture = SyntheticCaptureSource::with_resolution(width, height, fps).unwrap();
+    capture.start().unwrap();
+
+    // Phase 1: Deliver initial 4-slice IDR + 2 clean frames so LTR slot 0 is confirmed via FeedbackAck!
+    for _ in 0..3 {
+        let f = capture.next_frame(Duration::from_millis(50)).unwrap();
+        let rep = sender.send_captured_frame(&f).expect("send clean 4-slice");
+        assert!(rep.packets_sent >= 4, "expected 4-slice packetization");
+        let rx = receiver
+            .poll_frame(Duration::from_secs(2))
+            .unwrap()
+            .expect("clean 4-slice frame must arrive");
+        let ReceivedFrame::Video { decoded, .. } = rx else {
+            panic!("expected Video");
+        };
+        assert_eq!(
+            f.surface.read_bgra().unwrap(),
+            decoded.surface.read_bgra().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(3));
+        let _ = sender.poll_feedback();
+    }
+    assert!(
+        sender.stats().ltr_confirmations >= 1,
+        "initial LTR anchor must be confirmed via FeedbackAck before loss injection"
+    );
+
+    // Phase 2: Inject 5% burst loss (2-packet burst every 40 packets = 5% burst loss).
+    // First burst hits while parity_m == 0 -> unrecoverable frame triggers 1-RTT LTR recovery
+    // (`ltr_recoveries >= 1`, `idr_fallbacks == 0`) AND ramps adaptive Cauchy RS FEC (`parity_m > 0`)!
+    chaos.set_config(ChaosDropConfig {
+        seed: 0x5050_BEEF_CAFE_0007,
+        random_loss_rate: 0.0,
+        burst_period_packets: 40,
+        burst_drop_len: 2,
+        protect_control: true,
+    });
+
+    let mut saw_ltr_recovery = false;
+    let mut saw_adaptive_fec_parity = false;
+    for _ in 0..45 {
+        let f = capture.next_frame(Duration::from_millis(50)).unwrap();
+        let rep = sender
+            .send_captured_frame(&f)
+            .expect("send 4-slice under 5% burst loss");
+        if rep.is_ltr_recovery {
+            saw_ltr_recovery = true;
+        }
+        if rep.parity_packets_sent > 0 {
+            saw_adaptive_fec_parity = true;
+        }
+        let _ = receiver.poll_frame(Duration::from_millis(15)).unwrap();
+        let _ = sender.poll_feedback();
+    }
+
+    // Phase 3: Restore clean link and verify next 4-slice frame decodes 100% bit-exact!
+    chaos.set_config(ChaosDropConfig::default());
+    let mut final_exact = false;
+    for _ in 0..5 {
+        let f = capture.next_frame(Duration::from_millis(50)).unwrap();
+        let _ = sender.send_captured_frame(&f).unwrap();
+        if let Some(ReceivedFrame::Video { decoded, .. }) =
+            receiver.poll_frame(Duration::from_millis(200)).unwrap()
+            && f.surface.read_bgra().unwrap() == decoded.surface.read_bgra().unwrap()
+        {
+            final_exact = true;
+            break;
+        }
+        let _ = sender.poll_feedback();
+    }
+
+    let s_stats = sender.stats();
+    let r_stats = receiver.stats();
+    let c_stats = chaos.stats();
+    println!(
+        "[E2E-BENCH] 4-Slice Video + 5% Burst-Loss ChaosTransport (LTR + Adaptive FEC):\n  \
+         dropped={}/{} | ltr_confirmations={} ltr_recoveries={} idr_fallbacks={} | \
+         fec_parity_tx={} fec_frames_recovered={} fec_syms_recovered={} | final_exact={final_exact}",
+        c_stats.total_dropped,
+        c_stats.total_submitted,
+        s_stats.ltr_confirmations,
+        s_stats.ltr_recoveries,
+        s_stats.idr_fallbacks,
+        s_stats.fec_parity_packets_sent,
+        r_stats.reassembler.frames_fec_recovered,
+        r_stats.reassembler.symbols_fec_recovered,
+    );
+
+    assert!(
+        c_stats.total_dropped > 0,
+        "ChaosTransport must drop packets"
+    );
+    assert!(
+        saw_ltr_recovery && s_stats.ltr_recoveries >= 1,
+        "expected UspSender to honor EncodeDirective::RecoverFromLtr cleanly (stats={s_stats:?})"
+    );
+    assert_eq!(
+        s_stats.idr_fallbacks, 0,
+        "confirmed LTR anchor should prevent IDR fallback"
+    );
+    assert!(
+        sender.last_ltr_recovery().is_some(),
+        "last_ltr_recovery should record the confirmed LTR anchor slot"
+    );
+    assert!(
+        saw_adaptive_fec_parity && s_stats.fec_parity_packets_sent > 0,
+        "UspCc must autonomously ramp adaptive Cauchy RS FEC parity under 5% burst loss"
+    );
+    assert!(
+        r_stats.reassembler.frames_fec_recovered > 0,
+        "adaptive FEC must recover subsequent 5% burst drops at 0-RTT"
+    );
+    assert!(
+        final_exact,
+        "4-slice stream must converge bit-exact post-loss"
+    );
+
+    capture.stop().unwrap();
     sender.shutdown();
     receiver.shutdown();
 }

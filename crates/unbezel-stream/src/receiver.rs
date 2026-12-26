@@ -18,7 +18,7 @@ use unbezel_stream_hw::{
     BitstreamFormat, DecodedFrame, EncodedSlice, HardwareVideoDecoder, HwError, monotonic_now_us,
 };
 use unbezel_stream_hybrid::{
-    compositor::Compositor,
+    compositor::{Compositor, CursorCache, CursorShape, CursorState, CursorUpdate},
     tile::{PixelFormat as HybridPixelFormat, Rect as HybridRect},
 };
 use unbezel_stream_proto::{
@@ -31,6 +31,13 @@ use unbezel_stream_transport::{
     UdpMediaTransport, UdpTransportConfig,
 };
 
+use crate::audio::{
+    AUDIO_FRAME_HDR_LEN, AudioCodec, AudioCodecTag, AudioJitterBuffer, AudioJitterConfig,
+    AvSyncTracker, ImaAdpcmAudioCodec, MAX_AUDIO_PCM_LEN, Pcm16AudioCodec, decode_audio_header,
+};
+use crate::cursor::{
+    CursorPacket, DEFAULT_CURSOR_CACHE_CAPACITY, decode_cursor_packet, decompress_cursor_bgra_into,
+};
 use crate::error::{StreamError, StreamResult};
 use crate::packetizer::{
     decode_and_apply_hybrid_blits, decode_and_apply_hybrid_tiles, reconstruct_frame_payload,
@@ -70,6 +77,42 @@ pub enum ReceivedFrame {
         /// Decoded frame carrying the zero-copy `IOSurface` / D3D11 / CPU surface.
         decoded: DecodedFrame,
     },
+    /// Decoded low-latency 48 kHz audio frame (or deterministic PLC frame after packet drop).
+    Audio {
+        /// 16-bit wrapping audio sequence number.
+        seq: u16,
+        /// Sender capture timestamp (microseconds).
+        capture_ts_us: u32,
+        /// Receiver monotonic arrival/playout timestamp (microseconds).
+        recv_ts_us: u64,
+        /// Channel count (`1` = mono, `2` = stereo).
+        channels: u8,
+        /// Sample rate in Hz (`48_000`).
+        sample_rate_hz: u32,
+        /// Samples per channel (`120` = 2.5 ms, `240` = 5 ms).
+        frame_samples: u16,
+        /// `true` if synthesized by deterministic PLC after an audio packet drop.
+        is_plc: bool,
+        /// Interleaved 16-bit signed PCM samples (`frame_samples * channels`).
+        pcm: Vec<i16>,
+    },
+    /// Decoupled hardware cursor move or shape update (touches zero video/tile state).
+    Cursor {
+        /// Sender capture timestamp (microseconds).
+        capture_ts_us: u32,
+        /// Receiver monotonic arrival timestamp (microseconds).
+        recv_ts_us: u64,
+        /// Cursor X position in framebuffer pixels.
+        x: i32,
+        /// Cursor Y position in framebuffer pixels.
+        y: i32,
+        /// Whether the cursor is currently visible.
+        visible: bool,
+        /// Active 64-bit cursor shape cache ID (`0` if unspecified).
+        shape_id: u64,
+        /// Newly decoded cursor shape bitmap when a shape packet arrived (`None` on 16B moves).
+        shape: Option<CursorShape>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,7 +121,10 @@ struct SlotMeta {
     codec_mode: CodecMode,
     is_keyframe: bool,
     is_ltr: bool,
+    is_retransmit_hint: bool,
     end_of_frame: bool,
+    block_end_of_slice: bool,
+    min_slice_id: u8,
     max_slice_id: u8,
     slice_end_sym: [Option<u8>; 16],
 }
@@ -90,11 +136,29 @@ impl Default for SlotMeta {
             codec_mode: CodecMode::Hevc,
             is_keyframe: false,
             is_ltr: false,
+            is_retransmit_hint: false,
             end_of_frame: false,
+            block_end_of_slice: false,
+            min_slice_id: 0,
             max_slice_id: 0,
             slice_end_sym: [None; 16],
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct PendingVideoBlock {
+    frame_id: u32,
+    codec_mode: CodecMode,
+    capture_ts_us: u32,
+    complete_ts_us: u64,
+    min_slice_id: u8,
+    is_keyframe: bool,
+    is_ltr: bool,
+    end_of_slice: bool,
+    end_of_frame: bool,
+    recovered_symbols: usize,
+    payload: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +194,27 @@ pub struct UspReceiver {
     pending_tiles_for_frame: usize,
     ready_frames: VecDeque<ReceivedFrame>,
 
+    // Oversized multi-block video reassembly & video gap detection:
+    pending_video_blocks: Vec<PendingVideoBlock>,
+    last_video_block_fid: Option<u32>,
+
+    // Low-latency audio track + adaptive jitter buffer + A/V sync tracker:
+    audio_pcm_codec: Pcm16AudioCodec,
+    audio_adpcm_codec: ImaAdpcmAudioCodec,
+    audio_jitter: AudioJitterBuffer,
+    av_sync: AvSyncTracker,
+    audio_pcm_scratch: Vec<i16>,
+
+    // Decoupled hardware cursor state (works in both Compositor and pure Video modes):
+    fallback_cursor_cache: CursorCache,
+    fallback_cursor_state: CursorState,
+    cursor_pixels_scratch: Vec<u8>,
+    pending_cursor_fid: Option<u32>,
+    pending_cursor_data_k: u8,
+    pending_cursor_received: u8,
+    pending_cursor_chunks: Vec<Option<Vec<u8>>>,
+    pending_cursor_assembled: Vec<u8>,
+
     // Continuous FeedbackAck / ControlSync state:
     last_feedback_sent_us: u64,
     packets_since_feedback: u32,
@@ -153,6 +238,9 @@ pub struct UspReceiver {
     frames_completed: u64,
     hybrid_frames_applied: u64,
     video_frames_decoded: u64,
+    video_multi_block_frames_reassembled: u64,
+    audio_frames_received: u64,
+    cursor_updates_received: u64,
     feedback_acks_sent: u64,
     control_syncs_sent: u64,
 }
@@ -243,7 +331,22 @@ impl UspReceiver {
             pending_hybrid: Vec::with_capacity(8),
             pending_blits_for_frame: 0,
             pending_tiles_for_frame: 0,
-            ready_frames: VecDeque::with_capacity(8),
+            ready_frames: VecDeque::with_capacity(16),
+            pending_video_blocks: Vec::with_capacity(8),
+            last_video_block_fid: None,
+            audio_pcm_codec: Pcm16AudioCodec,
+            audio_adpcm_codec: ImaAdpcmAudioCodec::new(),
+            audio_jitter: AudioJitterBuffer::new(AudioJitterConfig::default()),
+            av_sync: AvSyncTracker::new(),
+            audio_pcm_scratch: vec![0i16; MAX_AUDIO_PCM_LEN],
+            fallback_cursor_cache: CursorCache::new(DEFAULT_CURSOR_CACHE_CAPACITY),
+            fallback_cursor_state: CursorState::default(),
+            cursor_pixels_scratch: Vec::with_capacity(4096),
+            pending_cursor_fid: None,
+            pending_cursor_data_k: 0,
+            pending_cursor_received: 0,
+            pending_cursor_chunks: Vec::new(),
+            pending_cursor_assembled: Vec::with_capacity(4096),
             last_feedback_sent_us: 0,
             packets_since_feedback: 0,
             last_echo_capture_ts_us: 0,
@@ -257,11 +360,14 @@ impl UspReceiver {
             vblank_seq: 0,
             shutdown_called: false,
             rx_batch: Vec::with_capacity(64),
-            frame_scratch: Vec::with_capacity(131_072),
+            frame_scratch: Vec::with_capacity(262_144),
             packets_received: 0,
             frames_completed: 0,
             hybrid_frames_applied: 0,
             video_frames_decoded: 0,
+            video_multi_block_frames_reassembled: 0,
+            audio_frames_received: 0,
+            cursor_updates_received: 0,
             feedback_acks_sent: 0,
             control_syncs_sent: 0,
         })
@@ -302,6 +408,40 @@ impl UspReceiver {
     #[inline]
     pub const fn cc(&self) -> &UspCc {
         &self.cc
+    }
+
+    /// Returns a read-only reference to the receiver's adaptive [`AudioJitterBuffer`].
+    #[inline]
+    pub const fn audio_jitter(&self) -> &AudioJitterBuffer {
+        &self.audio_jitter
+    }
+
+    /// Returns a mutable reference to the receiver's adaptive [`AudioJitterBuffer`].
+    #[inline]
+    pub fn audio_jitter_mut(&mut self) -> &mut AudioJitterBuffer {
+        &mut self.audio_jitter
+    }
+
+    /// Returns a read-only reference to the receiver's [`AvSyncTracker`].
+    #[inline]
+    pub const fn av_sync(&self) -> &AvSyncTracker {
+        &self.av_sync
+    }
+
+    /// Returns the active hardware cursor state (works in both Desktop/Hybrid and Video modes).
+    #[inline]
+    pub fn cursor_state(&self) -> CursorState {
+        self.compositor
+            .as_ref()
+            .map_or(self.fallback_cursor_state, Compositor::cursor_state)
+    }
+
+    /// Returns read-only access to the receiver's LRU cursor shape cache.
+    #[inline]
+    pub fn cursor_cache(&self) -> &CursorCache {
+        self.compositor
+            .as_ref()
+            .map_or(&self.fallback_cursor_cache, Compositor::cursor_cache)
     }
 
     /// Polls the transport up to `timeout` until the next complete desktop or video frame is
@@ -395,11 +535,19 @@ impl UspReceiver {
     /// Returns live receiver telemetry counters, CC snapshot, reassembler stats, and transport stats.
     pub fn stats(&self) -> ReceiverStats {
         let pll = self.vsync_pll.snapshot();
+        let audio_stats = self.audio_jitter.stats();
+        let av_sync_snap = self.av_sync.snapshot();
         ReceiverStats {
             packets_received: self.packets_received,
             frames_completed: self.frames_completed,
             hybrid_frames_applied: self.hybrid_frames_applied,
             video_frames_decoded: self.video_frames_decoded,
+            video_multi_block_frames_reassembled: self.video_multi_block_frames_reassembled,
+            audio_frames_received: self.audio_frames_received,
+            audio_plc_frames: audio_stats.plc_frames,
+            cursor_updates_received: self.cursor_updates_received,
+            av_sync_skew_us: av_sync_snap.smoothed_skew_us,
+            av_sync_max_abs_skew_us: av_sync_snap.max_abs_skew_us,
             feedback_acks_sent: self.feedback_acks_sent,
             control_syncs_sent: self.control_syncs_sent,
             vsync_locked: pll.locked,
@@ -521,9 +669,242 @@ impl UspReceiver {
                     self.control_syncs_sent += 1;
                 }
             }
-            PacketType::CursorShape | PacketType::AudioFrame | PacketType::FeedbackAck => {}
+            PacketType::AudioFrame => {
+                self.packets_received += 1;
+                self.cc.loss_tracker_mut().on_packet_seq(hdr.packet_seq);
+                self.handle_audio_packet(payload, rx_ts_us);
+            }
+            PacketType::CursorShape => {
+                self.packets_received += 1;
+                self.cc.loss_tracker_mut().on_packet_seq(hdr.packet_seq);
+                self.handle_cursor_packet(&hdr, payload, rx_ts_us);
+            }
+            PacketType::FeedbackAck => {}
         }
         Ok(())
+    }
+
+    fn handle_audio_packet(&mut self, payload: &[u8], rx_ts_us: u64) {
+        let Ok(audio_hdr) = decode_audio_header(payload) else {
+            return;
+        };
+        let encoded = &payload[AUDIO_FRAME_HDR_LEN..];
+        let frame_samples = usize::from(audio_hdr.frame_samples);
+        let decoded_len = match audio_hdr.codec_tag {
+            AudioCodecTag::Pcm16 => self.audio_pcm_codec.decode_into(
+                encoded,
+                audio_hdr.channels,
+                frame_samples,
+                &mut self.audio_pcm_scratch,
+            ),
+            AudioCodecTag::ImaAdpcm => self.audio_adpcm_codec.decode_into(
+                encoded,
+                audio_hdr.channels,
+                frame_samples,
+                &mut self.audio_pcm_scratch,
+            ),
+            AudioCodecTag::Opus => return,
+        };
+        let Ok(samples_written) = decoded_len else {
+            return;
+        };
+
+        self.audio_frames_received += 1;
+        self.av_sync.record_audio(audio_hdr.capture_ts_us, rx_ts_us);
+        let _ = self.audio_jitter.push_frame(
+            audio_hdr,
+            &self.audio_pcm_scratch[..samples_written],
+            rx_ts_us,
+        );
+
+        while let Some(meta) = self.audio_jitter.pop_next_into(&mut self.audio_pcm_scratch) {
+            self.ready_frames.push_back(ReceivedFrame::Audio {
+                seq: meta.seq,
+                capture_ts_us: meta.capture_ts_us,
+                recv_ts_us: meta.recv_ts_us,
+                channels: meta.channels,
+                sample_rate_hz: meta.sample_rate_hz,
+                frame_samples: meta.frame_samples,
+                is_plc: meta.is_plc,
+                pcm: self.audio_pcm_scratch[..meta.samples_written].to_vec(),
+            });
+        }
+    }
+
+    fn handle_cursor_packet(&mut self, hdr: &PacketHeader, payload: &[u8], rx_ts_us: u64) {
+        if hdr.data_k <= 1 {
+            self.apply_decoded_cursor_payload(payload, hdr.capture_ts_us, rx_ts_us);
+            return;
+        }
+
+        // Multi-fragment cursor shape (only for huge incompressible cursors exceeding 1 MTU).
+        let data_k = usize::from(hdr.data_k);
+        let sym_idx = usize::from(hdr.sym_idx);
+        if sym_idx >= data_k {
+            return;
+        }
+        if self.pending_cursor_fid != Some(hdr.frame_id)
+            || usize::from(self.pending_cursor_data_k) != data_k
+        {
+            self.pending_cursor_fid = Some(hdr.frame_id);
+            self.pending_cursor_data_k = hdr.data_k;
+            self.pending_cursor_received = 0;
+            self.pending_cursor_chunks.clear();
+            self.pending_cursor_chunks.resize(data_k, None);
+        }
+        if self.pending_cursor_chunks[sym_idx].is_none() {
+            self.pending_cursor_chunks[sym_idx] = Some(payload.to_vec());
+            self.pending_cursor_received = self.pending_cursor_received.saturating_add(1);
+        }
+        if usize::from(self.pending_cursor_received) == data_k {
+            self.pending_cursor_assembled.clear();
+            for chunk in self.pending_cursor_chunks.iter().flatten() {
+                self.pending_cursor_assembled.extend_from_slice(chunk);
+            }
+            self.pending_cursor_fid = None;
+            self.pending_cursor_received = 0;
+            self.pending_cursor_chunks.clear();
+            let assembled = std::mem::take(&mut self.pending_cursor_assembled);
+            self.apply_decoded_cursor_payload(&assembled, hdr.capture_ts_us, rx_ts_us);
+            self.pending_cursor_assembled = assembled;
+        }
+    }
+
+    fn apply_decoded_cursor_payload(&mut self, payload: &[u8], capture_ts_us: u32, rx_ts_us: u64) {
+        let Ok(pkt) = decode_cursor_packet(payload) else {
+            return;
+        };
+        match pkt {
+            CursorPacket::Move {
+                x,
+                y,
+                visible,
+                shape_id,
+            } => self.apply_cursor_move(x, y, visible, shape_id, capture_ts_us, rx_ts_us),
+            CursorPacket::Shape {
+                shape_id,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                compressed_bgra,
+            } => self.apply_cursor_shape(
+                shape_id,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                compressed_bgra,
+                capture_ts_us,
+                rx_ts_us,
+            ),
+        }
+    }
+
+    fn apply_cursor_move(
+        &mut self,
+        x: i16,
+        y: i16,
+        visible: bool,
+        shape_id: u64,
+        capture_ts_us: u32,
+        rx_ts_us: u64,
+    ) {
+        let xi = i32::from(x);
+        let yi = i32::from(y);
+        if let Some(comp) = self.compositor.as_mut() {
+            if shape_id != 0 && comp.cursor_cache().contains(shape_id) {
+                let _ = comp.update_cursor(CursorUpdate::SelectCached {
+                    shape_id,
+                    x: xi,
+                    y: yi,
+                    visible,
+                });
+            } else {
+                let _ = comp.update_cursor(CursorUpdate::Move {
+                    x: xi,
+                    y: yi,
+                    visible,
+                });
+            }
+        } else {
+            self.fallback_cursor_state.x = xi;
+            self.fallback_cursor_state.y = yi;
+            self.fallback_cursor_state.visible = visible;
+            if shape_id != 0 && self.fallback_cursor_cache.get(shape_id).is_some() {
+                self.fallback_cursor_state.active_shape_id = Some(shape_id);
+            }
+        }
+        self.cursor_updates_received += 1;
+        self.ready_frames.push_back(ReceivedFrame::Cursor {
+            capture_ts_us,
+            recv_ts_us: rx_ts_us,
+            x: xi,
+            y: yi,
+            visible,
+            shape_id,
+            shape: None,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_cursor_shape(
+        &mut self,
+        shape_id: u64,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        compressed_bgra: &[u8],
+        capture_ts_us: u32,
+        rx_ts_us: u64,
+    ) {
+        if decompress_cursor_bgra_into(
+            compressed_bgra,
+            width,
+            height,
+            &mut self.cursor_pixels_scratch,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let shape = CursorShape {
+            shape_id,
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            pixels: self.cursor_pixels_scratch.clone(),
+        };
+        let (x, y, visible) = if let Some(comp) = self.compositor.as_mut() {
+            let cur = comp.cursor_state();
+            let _ = comp.update_cursor(CursorUpdate::DefineAndSelect {
+                shape: shape.clone(),
+                x: cur.x,
+                y: cur.y,
+                visible: cur.visible,
+            });
+            (cur.x, cur.y, cur.visible)
+        } else {
+            self.fallback_cursor_cache.insert(shape.clone());
+            self.fallback_cursor_state.active_shape_id = Some(shape_id);
+            (
+                self.fallback_cursor_state.x,
+                self.fallback_cursor_state.y,
+                self.fallback_cursor_state.visible,
+            )
+        };
+        self.cursor_updates_received += 1;
+        self.ready_frames.push_back(ReceivedFrame::Cursor {
+            capture_ts_us,
+            recv_ts_us: rx_ts_us,
+            x,
+            y,
+            visible,
+            shape_id,
+            shape: Some(shape),
+        });
     }
 
     fn record_slot_meta(&mut self, fid: u32, hdr: &PacketHeader) {
@@ -532,7 +913,10 @@ impl UspReceiver {
         if slot.frame_id == fid {
             slot.is_keyframe |= hdr.flags.contains(PacketFlags::KEYFRAME);
             slot.is_ltr |= hdr.flags.contains(PacketFlags::LTR_CANDIDATE);
+            slot.is_retransmit_hint |= hdr.flags.contains(PacketFlags::RETRANSMIT_HINT);
             slot.end_of_frame |= hdr.flags.contains(PacketFlags::END_OF_FRAME);
+            slot.block_end_of_slice |= hdr.flags.contains(PacketFlags::END_OF_SLICE);
+            slot.min_slice_id = slot.min_slice_id.min(hdr.slice_id);
             if hdr.packet_type != PacketType::FecParity {
                 slot.codec_mode = hdr.codec_mode;
                 slot.max_slice_id = slot.max_slice_id.max(hdr.slice_id);
@@ -543,7 +927,10 @@ impl UspReceiver {
                 codec_mode: hdr.codec_mode,
                 is_keyframe: hdr.flags.contains(PacketFlags::KEYFRAME),
                 is_ltr: hdr.flags.contains(PacketFlags::LTR_CANDIDATE),
+                is_retransmit_hint: hdr.flags.contains(PacketFlags::RETRANSMIT_HINT),
                 end_of_frame: hdr.flags.contains(PacketFlags::END_OF_FRAME),
+                block_end_of_slice: hdr.flags.contains(PacketFlags::END_OF_SLICE),
+                min_slice_id: hdr.slice_id,
                 max_slice_id: hdr.slice_id,
                 slice_end_sym: [None; 16],
             };
@@ -563,10 +950,6 @@ impl UspReceiver {
         if completed.recovered_symbols > 0 {
             self.fec_recovered_pending = true;
         }
-        if sm.is_ltr || sm.is_keyframe {
-            self.last_ltr_frame_id = Some(completed.frame_id);
-            self.last_ltr_slot_id = 0;
-        }
 
         match sm.codec_mode {
             CodecMode::BlitOps | CodecMode::YCoCgRLossless => {
@@ -584,6 +967,25 @@ impl UspReceiver {
                 })?;
             }
             CodecMode::Hevc | CodecMode::H264 | CodecMode::Av1 => {
+                // In pure video mode, every video block allocates contiguous `frame_id`s, so a
+                // forward gap > 1 immediately reveals an unrecoverably lost frame within 1 RTT
+                // (without waiting 16 frames for ring eviction!) and triggers LTR recovery!
+                if self.config.mode == StreamMode::UltraLowLatencyVideo {
+                    if let Some(prev_fid) = self.last_video_block_fid {
+                        let gap = frame_id_diff(completed.frame_id, prev_fid);
+                        if gap > 1 && !sm.is_keyframe && !sm.is_retransmit_hint {
+                            self.unrecoverable_pending = true;
+                            if self.last_ltr_frame_id.is_none() {
+                                self.keyframe_requested_pending = true;
+                            }
+                        }
+                        if gap > 0 {
+                            self.last_video_block_fid = Some(completed.frame_id);
+                        }
+                    } else {
+                        self.last_video_block_fid = Some(completed.frame_id);
+                    }
+                }
                 self.decode_completed_video_frame(completed, sm)?;
             }
             CodecMode::Opus | CodecMode::RawControl => {}
@@ -660,6 +1062,8 @@ impl UspReceiver {
                 if item.end_of_frame {
                     let blits_applied = std::mem::take(&mut self.pending_blits_for_frame);
                     self.hybrid_frames_applied += 1;
+                    self.av_sync
+                        .record_video(item.capture_ts_us, item.complete_ts_us);
                     self.ready_frames.push_back(ReceivedFrame::Desktop {
                         frame_id: item.frame_id,
                         capture_ts_us: item.capture_ts_us,
@@ -677,6 +1081,8 @@ impl UspReceiver {
                     let blits_applied = std::mem::take(&mut self.pending_blits_for_frame);
                     let tiles_applied = std::mem::take(&mut self.pending_tiles_for_frame);
                     self.hybrid_frames_applied += 1;
+                    self.av_sync
+                        .record_video(item.capture_ts_us, item.complete_ts_us);
                     self.ready_frames.push_back(ReceivedFrame::Desktop {
                         frame_id: item.frame_id,
                         capture_ts_us: item.capture_ts_us,
@@ -700,78 +1106,90 @@ impl UspReceiver {
         let Some(codec) = wire_to_video_codec(sm.codec_mode) else {
             return Ok(());
         };
-        let Some(decoder) = self.video_decoder.as_mut() else {
+        if self.video_decoder.is_none() {
             return Err(StreamError::MissingVideoDecoder);
-        };
+        }
+
+        // Multi-block oversized video IDR / slice reassembly: when a video frame was split across
+        // consecutive FEC blocks (`!end_of_frame` on blocks 0..B-1 and `min_slice_id >= 1` on
+        // continuation blocks 1..B), accumulate all contiguous blocks before invoking the decoder!
+        if sm.min_slice_id > 0 || !sm.end_of_frame {
+            return self.ingest_multi_block_video_chunk(completed, sm);
+        }
+
+        // Discard any older incomplete multi-block chains superseded by this complete frame.
+        if !self.pending_video_blocks.is_empty() {
+            let had_older = self
+                .pending_video_blocks
+                .iter()
+                .any(|b| frame_id_diff(completed.frame_id, b.frame_id) > 0);
+            self.pending_video_blocks
+                .retain(|b| frame_id_diff(completed.frame_id, b.frame_id) <= 0);
+            if had_older && !sm.is_keyframe && !sm.is_retransmit_hint {
+                self.unrecoverable_pending = true;
+            }
+        }
 
         let slice_count = sm.max_slice_id.saturating_add(1);
         let can_split_slices =
             slice_count > 1 && has_complete_slice_bounds(&sm, slice_count, completed.data_k);
-        let mut decoded_out: Option<DecodedFrame> = None;
-
-        if can_split_slices {
-            // Reconstruct each sub-frame slice individually using verified `END_OF_SLICE` bounds.
-            let mut sym_start = 0usize;
-            for s in 0..usize::from(slice_count) {
-                let sym_end = sm.slice_end_sym[s].map_or_else(
-                    || usize::from(completed.data_k.saturating_sub(1)),
-                    usize::from,
-                );
-                self.frame_scratch.clear();
-                for j in sym_start..=sym_end {
-                    let sym = self
-                        .reassembler
-                        .symbol_slice(completed.slot_idx, j)
-                        .ok_or(StreamError::CorruptPayload("missing slice symbol"))?;
-                    if completed.data_k == 1 && completed.parity_m == 0 {
-                        self.frame_scratch.extend_from_slice(sym);
-                    } else {
-                        let valid_len =
-                            usize::from(unbezel_stream_proto::decode_fec_symbol_len(sym)?);
-                        let end = unbezel_stream_proto::FEC_SYMBOL_PREFIX_LEN + valid_len;
-                        if end > sym.len() {
-                            return Err(StreamError::CorruptPayload("invalid slice symbol len"));
-                        }
-                        self.frame_scratch.extend_from_slice(
-                            &sym[unbezel_stream_proto::FEC_SYMBOL_PREFIX_LEN..end],
-                        );
-                    }
-                }
-                let slice = EncodedSlice {
-                    frame_id: u64::from(completed.frame_id),
-                    slice_id: s as u8,
-                    slice_count,
-                    codec,
-                    format: BitstreamFormat::AnnexB,
-                    is_keyframe: sm.is_keyframe,
-                    is_ltr: sm.is_ltr,
-                    capture_ts_us: u64::from(completed.capture_ts_us),
-                    encode_done_ts_us: completed.complete_rx_ts_us,
-                    encode_latency_us: 0,
-                    payload: self.frame_scratch.clone(),
-                    parameter_sets: None,
-                };
-                match decoder.decode_slice(&slice) {
-                    Ok(Some(frame)) => decoded_out = Some(frame),
-                    Ok(None) => {}
-                    Err(HwError::Codec(_)) => {
-                        // Missing initial parameter sets (VPS/SPS/PPS) or broken reference chain:
-                        // trigger immediate 1-RTT keyframe recovery via FeedbackAck instead of failing.
-                        self.keyframe_requested_pending = true;
-                        return Ok(());
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-                sym_start = sym_end + 1;
-            }
+        let decoded_out = if can_split_slices {
+            self.decode_single_block_multi_slice(completed, sm, codec, slice_count)?
         } else {
-            // Single-slice frame OR multi-slice frame whose intermediate `END_OF_SLICE` packet
-            // was lost and recovered via Cauchy RS FEC: reconstruct full Annex-B frame cleanly.
-            reconstruct_frame_payload(&self.reassembler, completed, &mut self.frame_scratch)?;
+            self.decode_single_block_full_frame(completed, sm, codec)?
+        };
+
+        if let Some(decoded) = decoded_out {
+            self.finish_decoded_video_frame(
+                completed.frame_id,
+                completed.capture_ts_us,
+                completed.recovered_symbols,
+                sm.is_ltr || sm.is_keyframe,
+                decoded,
+            );
+        }
+        Ok(())
+    }
+
+    fn decode_single_block_multi_slice(
+        &mut self,
+        completed: CompletedFrame,
+        sm: SlotMeta,
+        codec: unbezel_stream_hw::VideoCodec,
+        slice_count: u8,
+    ) -> StreamResult<Option<DecodedFrame>> {
+        let Some(decoder) = self.video_decoder.as_mut() else {
+            return Err(StreamError::MissingVideoDecoder);
+        };
+        let mut decoded_out = None;
+        let mut sym_start = 0usize;
+        for s in 0..usize::from(slice_count) {
+            let sym_end = sm.slice_end_sym[s].map_or_else(
+                || usize::from(completed.data_k.saturating_sub(1)),
+                usize::from,
+            );
+            self.frame_scratch.clear();
+            for j in sym_start..=sym_end {
+                let sym = self
+                    .reassembler
+                    .symbol_slice(completed.slot_idx, j)
+                    .ok_or(StreamError::CorruptPayload("missing slice symbol"))?;
+                if completed.data_k == 1 && completed.parity_m == 0 {
+                    self.frame_scratch.extend_from_slice(sym);
+                } else {
+                    let valid_len = usize::from(unbezel_stream_proto::decode_fec_symbol_len(sym)?);
+                    let end = unbezel_stream_proto::FEC_SYMBOL_PREFIX_LEN + valid_len;
+                    if end > sym.len() {
+                        return Err(StreamError::CorruptPayload("invalid slice symbol len"));
+                    }
+                    self.frame_scratch
+                        .extend_from_slice(&sym[unbezel_stream_proto::FEC_SYMBOL_PREFIX_LEN..end]);
+                }
+            }
             let slice = EncodedSlice {
                 frame_id: u64::from(completed.frame_id),
-                slice_id: 0,
-                slice_count: 1,
+                slice_id: s as u8,
+                slice_count,
                 codec,
                 format: BitstreamFormat::AnnexB,
                 is_keyframe: sm.is_keyframe,
@@ -783,28 +1201,248 @@ impl UspReceiver {
                 parameter_sets: None,
             };
             match decoder.decode_slice(&slice) {
-                Ok(frame_opt) => decoded_out = frame_opt,
+                Ok(Some(frame)) => decoded_out = Some(frame),
+                Ok(None) => {}
                 Err(HwError::Codec(_)) => {
                     self.keyframe_requested_pending = true;
-                    return Ok(());
+                    return Ok(None);
                 }
                 Err(err) => return Err(err.into()),
+            }
+            sym_start = sym_end + 1;
+        }
+        Ok(decoded_out)
+    }
+
+    fn decode_single_block_full_frame(
+        &mut self,
+        completed: CompletedFrame,
+        sm: SlotMeta,
+        codec: unbezel_stream_hw::VideoCodec,
+    ) -> StreamResult<Option<DecodedFrame>> {
+        const SYNTH_SLICE_PREFIX: [u8; 8] = [0, 0, 0, 1, b'U', b'Z', b'S', b'Y'];
+        let Some(decoder) = self.video_decoder.as_mut() else {
+            return Err(StreamError::MissingVideoDecoder);
+        };
+        reconstruct_frame_payload(&self.reassembler, completed, &mut self.frame_scratch)?;
+
+        // If an intermediate `END_OF_SLICE` header packet of a multi-slice synthetic frame was
+        // recovered via Cauchy RS FEC, split cleanly on exact `[0, 0, 0, 1, 'U', 'Z', 'S', 'Y']`
+        // slice boundaries so every recovered slice decodes without triggering a keyframe reset!
+        if self.frame_scratch.starts_with(&SYNTH_SLICE_PREFIX) {
+            let mut starts = [0usize; 16];
+            let mut count = 0usize;
+            let mut pos = 0usize;
+            while pos + SYNTH_SLICE_PREFIX.len() <= self.frame_scratch.len() && count < starts.len()
+            {
+                if self.frame_scratch[pos..pos + SYNTH_SLICE_PREFIX.len()] == SYNTH_SLICE_PREFIX {
+                    starts[count] = pos;
+                    count += 1;
+                    pos += SYNTH_SLICE_PREFIX.len();
+                } else {
+                    pos += 1;
+                }
+            }
+            if count > 1 {
+                let mut decoded_out = None;
+                let total_len = self.frame_scratch.len();
+                for idx in 0..count {
+                    let s_start = starts[idx];
+                    let s_end = if idx + 1 < count {
+                        starts[idx + 1]
+                    } else {
+                        total_len
+                    };
+                    let slice = EncodedSlice {
+                        frame_id: u64::from(completed.frame_id),
+                        slice_id: idx as u8,
+                        slice_count: count as u8,
+                        codec,
+                        format: BitstreamFormat::AnnexB,
+                        is_keyframe: sm.is_keyframe,
+                        is_ltr: sm.is_ltr,
+                        capture_ts_us: u64::from(completed.capture_ts_us),
+                        encode_done_ts_us: completed.complete_rx_ts_us,
+                        encode_latency_us: 0,
+                        payload: self.frame_scratch[s_start..s_end].to_vec(),
+                        parameter_sets: None,
+                    };
+                    match decoder.decode_slice(&slice) {
+                        Ok(Some(frame)) => decoded_out = Some(frame),
+                        Ok(None) => {}
+                        Err(HwError::Codec(_)) => {
+                            self.keyframe_requested_pending = true;
+                            return Ok(None);
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                return Ok(decoded_out);
+            }
+        }
+
+        let slice = EncodedSlice {
+            frame_id: u64::from(completed.frame_id),
+            slice_id: 0,
+            slice_count: 1,
+            codec,
+            format: BitstreamFormat::AnnexB,
+            is_keyframe: sm.is_keyframe,
+            is_ltr: sm.is_ltr,
+            capture_ts_us: u64::from(completed.capture_ts_us),
+            encode_done_ts_us: completed.complete_rx_ts_us,
+            encode_latency_us: 0,
+            payload: self.frame_scratch.clone(),
+            parameter_sets: None,
+        };
+        match decoder.decode_slice(&slice) {
+            Ok(frame_opt) => Ok(frame_opt),
+            Err(HwError::Codec(_)) => {
+                self.keyframe_requested_pending = true;
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn ingest_multi_block_video_chunk(
+        &mut self,
+        completed: CompletedFrame,
+        sm: SlotMeta,
+    ) -> StreamResult<()> {
+        let mut payload = Vec::new();
+        reconstruct_frame_payload(&self.reassembler, completed, &mut payload)?;
+
+        if self
+            .pending_video_blocks
+            .iter()
+            .any(|b| b.frame_id == completed.frame_id)
+        {
+            return Ok(());
+        }
+
+        self.pending_video_blocks.push(PendingVideoBlock {
+            frame_id: completed.frame_id,
+            codec_mode: sm.codec_mode,
+            capture_ts_us: completed.capture_ts_us,
+            complete_ts_us: completed.complete_rx_ts_us,
+            min_slice_id: sm.min_slice_id,
+            is_keyframe: sm.is_keyframe,
+            is_ltr: sm.is_ltr,
+            end_of_slice: sm.block_end_of_slice,
+            end_of_frame: sm.end_of_frame,
+            recovered_symbols: completed.recovered_symbols,
+            payload,
+        });
+        self.pending_video_blocks
+            .sort_by(|a, b| frame_id_diff(a.frame_id, b.frame_id).cmp(&0));
+
+        while self.pending_video_blocks.len() > 32 {
+            self.pending_video_blocks.remove(0);
+            self.unrecoverable_pending = true;
+        }
+
+        let Some((start, end)) = find_complete_video_chain(&self.pending_video_blocks) else {
+            return Ok(());
+        };
+        if start > 0 {
+            self.unrecoverable_pending = true;
+        }
+        let drained: Vec<PendingVideoBlock> = self.pending_video_blocks.drain(0..=end).collect();
+        self.decode_video_block_chain(&drained[start..])
+    }
+
+    fn decode_video_block_chain(&mut self, chain: &[PendingVideoBlock]) -> StreamResult<()> {
+        let first = &chain[0];
+        let last = &chain[chain.len() - 1];
+        let Some(codec) = wire_to_video_codec(first.codec_mode) else {
+            return Ok(());
+        };
+        let is_keyframe = chain.iter().any(|b| b.is_keyframe);
+        let is_ltr = chain.iter().any(|b| b.is_ltr);
+        let total_recovered: usize = chain.iter().map(|b| b.recovered_symbols).sum();
+        let slice_count = chain
+            .iter()
+            .filter(|b| b.end_of_slice)
+            .count()
+            .max(1)
+            .min(usize::from(u8::MAX)) as u8;
+
+        let Some(decoder) = self.video_decoder.as_mut() else {
+            return Err(StreamError::MissingVideoDecoder);
+        };
+
+        let mut decoded_out: Option<DecodedFrame> = None;
+        let mut slice_idx = 0u8;
+        self.frame_scratch.clear();
+        for (i, block) in chain.iter().enumerate() {
+            self.frame_scratch.extend_from_slice(&block.payload);
+            let flush_slice = block.end_of_slice || i + 1 == chain.len();
+            if flush_slice {
+                let slice = EncodedSlice {
+                    frame_id: u64::from(first.frame_id),
+                    slice_id: slice_idx,
+                    slice_count,
+                    codec,
+                    format: BitstreamFormat::AnnexB,
+                    is_keyframe,
+                    is_ltr,
+                    capture_ts_us: u64::from(first.capture_ts_us),
+                    encode_done_ts_us: last.complete_ts_us,
+                    encode_latency_us: 0,
+                    payload: self.frame_scratch.clone(),
+                    parameter_sets: None,
+                };
+                self.frame_scratch.clear();
+                slice_idx = slice_idx.saturating_add(1);
+                match decoder.decode_slice(&slice) {
+                    Ok(Some(frame)) => decoded_out = Some(frame),
+                    Ok(None) => {}
+                    Err(HwError::Codec(_)) => {
+                        self.keyframe_requested_pending = true;
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
         }
 
         if let Some(decoded) = decoded_out {
-            self.sync_compositor_with_decoded_video(&decoded);
-            self.video_frames_decoded += 1;
-            let decode_done_ts_us = monotonic_now_us();
-            self.ready_frames.push_back(ReceivedFrame::Video {
-                frame_id: completed.frame_id,
-                capture_ts_us: completed.capture_ts_us,
-                decode_done_ts_us,
-                recovered_symbols: completed.recovered_symbols,
+            self.video_multi_block_frames_reassembled += 1;
+            self.finish_decoded_video_frame(
+                first.frame_id,
+                first.capture_ts_us,
+                total_recovered,
+                is_ltr || is_keyframe,
                 decoded,
-            });
+            );
         }
         Ok(())
+    }
+
+    fn finish_decoded_video_frame(
+        &mut self,
+        frame_id: u32,
+        capture_ts_us: u32,
+        recovered_symbols: usize,
+        is_ltr_anchor: bool,
+        decoded: DecodedFrame,
+    ) {
+        if is_ltr_anchor {
+            self.last_ltr_frame_id = Some(frame_id);
+            self.last_ltr_slot_id = 0;
+        }
+        self.sync_compositor_with_decoded_video(&decoded);
+        self.video_frames_decoded += 1;
+        let decode_done_ts_us = monotonic_now_us();
+        self.av_sync.record_video(capture_ts_us, decode_done_ts_us);
+        self.ready_frames.push_back(ReceivedFrame::Video {
+            frame_id,
+            capture_ts_us,
+            decode_done_ts_us,
+            recovered_symbols,
+            decoded,
+        });
     }
 
     fn sync_compositor_with_decoded_video(&mut self, decoded: &DecodedFrame) {
@@ -931,6 +1569,38 @@ impl Drop for UspReceiver {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Scans sorted `blocks` for the earliest complete contiguous multi-block video chain
+/// starting at `min_slice_id == 0` and ending on `end_of_frame == true`.
+fn find_complete_video_chain(blocks: &[PendingVideoBlock]) -> Option<(usize, usize)> {
+    let len = blocks.len();
+    for start in 0..len {
+        if blocks[start].min_slice_id != 0 {
+            continue;
+        }
+        let base_ts = blocks[start].capture_ts_us;
+        let base_codec = blocks[start].codec_mode;
+        if blocks[start].end_of_frame {
+            return Some((start, start));
+        }
+        let mut cur = start;
+        while cur + 1 < len {
+            let prev = &blocks[cur];
+            let next = &blocks[cur + 1];
+            if frame_id_diff(next.frame_id, prev.frame_id) != 1
+                || next.capture_ts_us != base_ts
+                || next.codec_mode != base_codec
+            {
+                break;
+            }
+            cur += 1;
+            if next.end_of_frame {
+                return Some((start, cur));
+            }
+        }
+    }
+    None
 }
 
 /// Checks whether all intermediate `END_OF_SLICE` boundaries `0..(slice_count - 1)` were observed
