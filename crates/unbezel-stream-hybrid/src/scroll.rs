@@ -49,6 +49,16 @@ impl MoveRect {
 /// Compact 16-byte wire `BlitOp` instructing the receiver to copy
 /// `(src_x, src_y, width, height)` to `(dst_x, dst_y, width, height)`
 /// on its persistent framebuffer before decoding `DamageTile` patches.
+///
+/// Exact USP v1 little-endian wire layout (matches `unbezel-stream-proto` RFC §4.3):
+/// - `0..2`: `src_x: u16`
+/// - `2..4`: `src_y: u16`
+/// - `4..6`: `dst_x: u16`
+/// - `6..8`: `dst_y: u16`
+/// - `8..10`: `width: u16`
+/// - `10..12`: `height: u16`
+/// - `12..14`: `surface_id: u16`
+/// - `14..16`: `flags: u16`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlitOp {
     /// Source X coordinate in pixels.
@@ -63,17 +73,17 @@ pub struct BlitOp {
     pub width: u16,
     /// Height in pixels.
     pub height: u16,
-    /// Bitflags (reserved for future use, 0 in USP v1).
+    /// Target surface identifier (`0` for primary desktop surface).
+    pub surface_id: u16,
+    /// Bitflags (`0` in USP v1).
     pub flags: u16,
-    /// Reserved padding for 16-byte alignment (0 in USP v1).
-    pub reserved: u16,
 }
 
 impl BlitOp {
     /// Exact little-endian wire size in bytes.
     pub const WIRE_SIZE: usize = 16;
 
-    /// Constructs a `BlitOp` with default zeroed flags and reserved field.
+    /// Constructs a `BlitOp` for the primary surface (`surface_id = 0, flags = 0`).
     #[inline]
     pub const fn new(
         src_x: u16,
@@ -90,8 +100,8 @@ impl BlitOp {
             dst_y,
             width,
             height,
+            surface_id: 0,
             flags: 0,
-            reserved: 0,
         }
     }
 
@@ -104,8 +114,8 @@ impl BlitOp {
         dst[6..8].copy_from_slice(&self.dst_y.to_le_bytes());
         dst[8..10].copy_from_slice(&self.width.to_le_bytes());
         dst[10..12].copy_from_slice(&self.height.to_le_bytes());
-        dst[12..14].copy_from_slice(&self.flags.to_le_bytes());
-        dst[14..16].copy_from_slice(&self.reserved.to_le_bytes());
+        dst[12..14].copy_from_slice(&self.surface_id.to_le_bytes());
+        dst[14..16].copy_from_slice(&self.flags.to_le_bytes());
     }
 
     /// Decodes a `BlitOp` from a 16-byte little-endian buffer.
@@ -118,8 +128,8 @@ impl BlitOp {
             dst_y: u16::from_le_bytes([src[6], src[7]]),
             width: u16::from_le_bytes([src[8], src[9]]),
             height: u16::from_le_bytes([src[10], src[11]]),
-            flags: u16::from_le_bytes([src[12], src[13]]),
-            reserved: u16::from_le_bytes([src[14], src[15]]),
+            surface_id: u16::from_le_bytes([src[12], src[13]]),
+            flags: u16::from_le_bytes([src[14], src[15]]),
         }
     }
 
@@ -1479,9 +1489,14 @@ mod tests {
     #[test]
     fn blit_op_wire_roundtrip_16_bytes() {
         assert_eq!(BlitOp::WIRE_SIZE, 16);
-        let op = BlitOp::new(100, 200, 100, 184, 1500, 900);
+        let mut op = BlitOp::new(100, 200, 100, 184, 1500, 900);
+        op.surface_id = 0x1234;
+        op.flags = 0xABCD;
         let mut wire = [0u8; BlitOp::WIRE_SIZE];
         op.encode_into(&mut wire);
+        // Verify exact USP v1 RFC §4.3 byte offsets: 12..14 = surface_id LE, 14..16 = flags LE.
+        assert_eq!(&wire[12..14], &0x1234u16.to_le_bytes());
+        assert_eq!(&wire[14..16], &0xABCDu16.to_le_bytes());
         assert_eq!(BlitOp::decode_from(&wire), op);
     }
 

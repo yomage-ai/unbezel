@@ -1407,6 +1407,9 @@ fn reconstruct_i16_plane(
                 for _col_x in 0..width {
                     let diff = read_signed_9bit(residuals, &mut rpos)?;
                     let val = unwrap_val_9bit(prev, diff);
+                    if !(-255..=255).contains(&val) {
+                        return Err(CodecError::CorruptStream("decoded chroma out of range"));
+                    }
                     out.push(val);
                     prev = val;
                 }
@@ -1415,14 +1418,22 @@ fn reconstruct_i16_plane(
         Predictor::Up => {
             for _col_x in 0..width {
                 let diff = read_signed_9bit(residuals, &mut rpos)?;
-                out.push(unwrap_val_9bit(0, diff));
+                let val = unwrap_val_9bit(0, diff);
+                if !(-255..=255).contains(&val) {
+                    return Err(CodecError::CorruptStream("decoded chroma out of range"));
+                }
+                out.push(val);
             }
             for row_y in 1..height {
                 let base = row_y * width;
                 for col_x in 0..width {
                     let up = out[base - width + col_x];
                     let diff = read_signed_9bit(residuals, &mut rpos)?;
-                    out.push(unwrap_val_9bit(up, diff));
+                    let val = unwrap_val_9bit(up, diff);
+                    if !(-255..=255).contains(&val) {
+                        return Err(CodecError::CorruptStream("decoded chroma out of range"));
+                    }
+                    out.push(val);
                 }
             }
         }
@@ -1442,7 +1453,11 @@ fn reconstruct_i16_plane(
                         0
                     };
                     let diff = read_signed_9bit(residuals, &mut rpos)?;
-                    out.push(unwrap_val_9bit(paeth_i16(left, up, up_left), diff));
+                    let val = unwrap_val_9bit(paeth_i16(left, up, up_left), diff);
+                    if !(-255..=255).contains(&val) {
+                        return Err(CodecError::CorruptStream("decoded chroma out of range"));
+                    }
+                    out.push(val);
                 }
             }
         }
@@ -1889,6 +1904,49 @@ mod tests {
                         &mut scratch
                     )
                     .is_err()
+            );
+        }
+
+        // Corrupt 1x1 PredictiveYCoCgR tile with Co diff = -256 (`[255, 1]`), which unwraps
+        // from pred=0 to +256 (outside valid `[-255, +255]`): must fail for ALL 4 predictors.
+        let hdr_1x1 = DamageTileHeader::new(0, 0, 1, 1, 0);
+        for pred in [
+            Predictor::None,
+            Predictor::Left,
+            Predictor::Up,
+            Predictor::Paeth,
+        ] {
+            let co_tag = PLANE_RAW | ((pred as u8) << 2);
+            let corrupt = [
+                MODE_PREDICTIVE_YCOCGR,
+                PLANE_CONSTANT,
+                128, // Y = 128
+                co_tag,
+                2, // raw_len = 2 bytes
+                255,
+                1, // zigzag 511 -> diff = -256 -> unwrap(0, -256) = +256 (invalid!)
+                PLANE_CONSTANT,
+                0,
+                0, // Cg = 0
+                PLANE_CONSTANT,
+                255, // A = 255
+            ];
+            let err = codec
+                .decode_tile_into(
+                    hdr_1x1,
+                    &corrupt,
+                    &mut dst,
+                    64,
+                    64,
+                    64 * 4,
+                    PixelFormat::Bgra8,
+                    &mut scratch,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                CodecError::CorruptStream("decoded chroma out of range"),
+                "predictor {pred:?} failed to reject out-of-range chroma"
             );
         }
     }

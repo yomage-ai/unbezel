@@ -551,7 +551,8 @@ fn encode_core_fields(
 
     // Step 1: Ultra-fast sequential row-streaming 64-bit tile hashing & diff.
     let dirty_count = grid.diff_frame(curr)?;
-    if dirty_count == 0 && !classifier.has_active_video() {
+    let pending_settle = config.enable_video_routing && classifier.has_active_video();
+    if dirty_count == 0 && !pending_settle {
         return Ok(true);
     }
 
@@ -569,35 +570,19 @@ fn encode_core_fields(
         }
     }
 
-    // Step 3: Content-adaptive region classification (TextUi vs MotionVideo vs SettleRefine).
-    let classified = classifier.classify_frame(curr, grid, blits);
-
-    for tile in classified {
-        match tile.class {
-            TileClass::MotionVideo if config.enable_video_routing => {
-                video_regions.push(tile.rect);
-            }
-            TileClass::SettleRefine => {
-                // Must cover full tile because receiver currently holds lossy 4:2:0 video.
-                settle_rects.push(tile.rect);
-            }
-            TileClass::TextUi | TileClass::MotionVideo => {
-                if let Some(prev_view) = prev {
-                    if config.tighten_dirty_rects {
-                        if let Some(tight) =
-                            tighten_dirty_rect_after_blits(prev_view, curr, tile.rect, blits)
-                        {
-                            text_rects.push(tight);
-                        }
-                    } else {
-                        text_rects.push(tile.rect);
-                    }
-                } else {
-                    text_rects.push(tile.rect);
-                }
-            }
-        }
-    }
+    // Step 3: Content-adaptive region routing (bypassed in pure 4:4:4 lossless mode so
+    // `classifier` never tracks `was_video` or emits spurious `SettleRefine` tiles).
+    route_frame_tiles(
+        config,
+        grid,
+        classifier,
+        prev,
+        curr,
+        blits,
+        text_rects,
+        settle_rects,
+        video_regions,
+    );
 
     // Step 4: Merge/coalesce adjacent dirty rects to eliminate header & palette fragmentation.
     coalesce_nearby_rects(
@@ -629,30 +614,117 @@ fn encode_core_fields(
     }
 
     // Step 5: Encode lossless 4:4:4 YCoCg-R DamageTiles into contiguous zero-alloc arena.
-    for &rect in text_rects.iter() {
-        let header = codec.encode_tile(curr, rect, codec_scratch, tile_tmp_buf)?;
-        let offset = tile_payload_arena.len();
-        tile_payload_arena.extend_from_slice(tile_tmp_buf);
-        damage_tiles.push(EncodedTileRef {
-            header,
-            offset,
-            len: tile_tmp_buf.len(),
-            is_settle_refine: false,
-        });
-    }
-    for &rect in settle_rects.iter() {
-        let header = codec.encode_tile(curr, rect, codec_scratch, tile_tmp_buf)?;
-        let offset = tile_payload_arena.len();
-        tile_payload_arena.extend_from_slice(tile_tmp_buf);
-        damage_tiles.push(EncodedTileRef {
-            header,
-            offset,
-            len: tile_tmp_buf.len(),
-            is_settle_refine: true,
-        });
-    }
+    encode_rect_batch(
+        codec,
+        curr,
+        text_rects,
+        false,
+        codec_scratch,
+        tile_tmp_buf,
+        tile_payload_arena,
+        damage_tiles,
+    )?;
+    encode_rect_batch(
+        codec,
+        curr,
+        settle_rects,
+        true,
+        codec_scratch,
+        tile_tmp_buf,
+        tile_payload_arena,
+        damage_tiles,
+    )?;
 
     Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_rect_batch(
+    codec: TileCodec,
+    curr: FrameView<'_>,
+    rects: &[Rect],
+    is_settle_refine: bool,
+    codec_scratch: &mut TileCodecScratch,
+    tile_tmp_buf: &mut Vec<u8>,
+    tile_payload_arena: &mut Vec<u8>,
+    damage_tiles: &mut Vec<EncodedTileRef>,
+) -> Result<(), HybridError> {
+    for &rect in rects {
+        let header = codec.encode_tile(curr, rect, codec_scratch, tile_tmp_buf)?;
+        let offset = tile_payload_arena.len();
+        tile_payload_arena.extend_from_slice(tile_tmp_buf);
+        damage_tiles.push(EncodedTileRef {
+            header,
+            offset,
+            len: tile_tmp_buf.len(),
+            is_settle_refine,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_frame_tiles(
+    config: &HybridConfig,
+    grid: &TileGrid,
+    classifier: &mut TileClassifier,
+    prev: Option<FrameView<'_>>,
+    curr: FrameView<'_>,
+    blits: &[BlitOp],
+    text_rects: &mut Vec<Rect>,
+    settle_rects: &mut Vec<Rect>,
+    video_regions: &mut Vec<Rect>,
+) {
+    if config.enable_video_routing {
+        for tile in classifier.classify_frame(curr, grid, blits) {
+            match tile.class {
+                TileClass::MotionVideo => video_regions.push(tile.rect),
+                TileClass::SettleRefine => settle_rects.push(tile.rect),
+                TileClass::TextUi => push_lossless_tile_rect(
+                    prev,
+                    curr,
+                    tile.rect,
+                    blits,
+                    config.tighten_dirty_rects,
+                    text_rects,
+                ),
+            }
+        }
+    } else {
+        for &coord in grid.dirty_tiles() {
+            let rect = grid.tile_rect(coord.tx, coord.ty);
+            push_lossless_tile_rect(
+                prev,
+                curr,
+                rect,
+                blits,
+                config.tighten_dirty_rects,
+                text_rects,
+            );
+        }
+    }
+}
+
+#[inline]
+fn push_lossless_tile_rect(
+    prev: Option<FrameView<'_>>,
+    curr: FrameView<'_>,
+    rect: Rect,
+    blits: &[BlitOp],
+    tighten: bool,
+    out: &mut Vec<Rect>,
+) {
+    if let Some(prev_view) = prev {
+        if tighten {
+            if let Some(tight) = tighten_dirty_rect_after_blits(prev_view, curr, rect, blits) {
+                out.push(tight);
+            }
+        } else {
+            out.push(rect);
+        }
+    } else {
+        out.push(rect);
+    }
 }
 
 fn copy_frame_into_tight(dst: &mut [u8], src: FrameView<'_>) {

@@ -1234,6 +1234,61 @@ mod tests {
     }
 
     #[test]
+    fn pure_lossless_mode_immediate_idle_after_high_entropy_motion() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let mut scene = DesktopScene::new(w, h, PixelFormat::Bgra8);
+        let mut encoder = HybridEncoder::new(
+            w,
+            h,
+            PixelFormat::Bgra8,
+            HybridConfig {
+                enable_video_routing: false,
+                ..HybridConfig::default()
+            },
+        )
+        .unwrap();
+        let mut compositor = Compositor::new(w, h, PixelFormat::Bgra8).unwrap();
+
+        // Animate high-entropy embedded video pane for 6 frames (> motion_streak_threshold=3).
+        for step in 0..=6u32 {
+            scene.render_ide(0, 0, false, None, Some(step));
+            let plan = encoder.encode_frame(scene.view(), &[]).unwrap();
+            match plan {
+                FramePlan::Idle => panic!("animated frame {step} should not be idle"),
+                FramePlan::Update(u) => {
+                    assert!(
+                        u.video_regions().is_empty(),
+                        "enable_video_routing=false must never emit video_regions"
+                    );
+                    assert_eq!(
+                        u.settle_refine_count(),
+                        0,
+                        "enable_video_routing=false must never emit SettleRefine"
+                    );
+                }
+            }
+            apply_frame_plan(&mut compositor, plan).unwrap();
+            assert_eq!(
+                compositor.pixel_diff_count(scene.pixels()),
+                0,
+                "pure lossless frame {step} must be 100% bit-exact"
+            );
+        }
+
+        // First stationary frame immediately after high-entropy motion stops MUST emit
+        // FramePlan::Idle (0 bytes), with zero spurious SettleRefine tiles!
+        let idle_plan = encoder.encode_frame(scene.view(), &[]).unwrap();
+        assert!(
+            idle_plan.is_idle(),
+            "first stationary frame in pure lossless mode must be FramePlan::Idle"
+        );
+        assert_eq!(idle_plan.wire_bytes(), 0);
+        apply_frame_plan(&mut compositor, idle_plan).unwrap();
+        assert_eq!(compositor.pixel_diff_count(scene.pixels()), 0);
+    }
+
+    #[test]
     fn steady_state_zero_buffer_reallocations() {
         let w = 1920u32;
         let h = 1080u32;
