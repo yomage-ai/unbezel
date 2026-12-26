@@ -6,6 +6,7 @@ members = [
     "crates/unbezel-stream-core",
     "crates/unbezel-core",
     "crates/unbezel-transport",
+    "crates/unbezel-stream-transport",
     "crates/unbezel-platform",
     "crates/unbezel-runtime",
     "crates/unbezel-cli",
@@ -79,6 +80,7 @@ unbezel-stream-proto = { path = "crates/unbezel-stream-proto" }
 unbezel-stream-core = { path = "crates/unbezel-stream-core" }
 unbezel-core = { path = "crates/unbezel-core" }
 unbezel-transport = { path = "crates/unbezel-transport" }
+unbezel-stream-transport = { path = "crates/unbezel-stream-transport" }
 unbezel-platform = { path = "crates/unbezel-platform" }
 unbezel-runtime = { path = "crates/unbezel-runtime" }
 unbezel-mobile = { path = "crates/unbezel-mobile" }
