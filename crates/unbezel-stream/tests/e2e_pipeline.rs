@@ -301,6 +301,9 @@ fn e2e_desktop_hybrid_encrypted_loopback_udp() {
 
 #[test]
 fn e2e_synthetic_multi_slice_video_and_vsync_pll_over_encrypted_udp() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let width = 640u32;
     let height = 360u32;
     let fps = 60u32;
@@ -382,6 +385,9 @@ fn e2e_synthetic_multi_slice_video_and_vsync_pll_over_encrypted_udp() {
 
 #[test]
 fn e2e_hybrid_adaptive_video_routing_settle_refinement_and_idle() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // 640x416 keeps uncompressed SyntheticVideoEncoder keyframes (~1.06 MB) inside the
     // 128-symbol Jumbo FEC block ceiling while comfortably hosting DesktopScene's video pane.
     let width = 640u32;
@@ -469,6 +475,9 @@ fn e2e_hybrid_adaptive_video_routing_settle_refinement_and_idle() {
 #[allow(clippy::too_many_lines)]
 #[test]
 fn e2e_loss_resilience_fec_recovery_and_feedback_loop() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let width = 1280u32;
     let height = 720u32;
     let fps = 60u32;

@@ -840,25 +840,43 @@ impl UspCc {
         self.last_control_ts_us = recv_ts_us;
     }
 
+    /// Applies sender-side delay & delivery-rate feedback WITHOUT mutating the local
+    /// Gilbert-Elliott loss tracker (use when exact wire SACK bitmaps already drive
+    /// [`Self::loss_tracker_mut`] directly, avoiding `clean_streak` reset / parity latch).
+    #[inline]
+    pub fn on_rate_feedback(
+        &mut self,
+        recv_ts_us: u64,
+        queue_delay_us: f64,
+        delay_gradient: f64,
+        delivery_rate_bps: u64,
+    ) {
+        let dt_us = recv_ts_us
+            .saturating_sub(self.last_control_ts_us)
+            .max(self.config.control_interval_us);
+        self.prev_smoothed_queue_us = self.smoothed_queue_us;
+        self.smoothed_queue_us = queue_delay_us.max(0.0);
+        self.trendline_slope = delay_gradient;
+        if delivery_rate_bps > 0 {
+            self.delivery_rate_bps = delivery_rate_bps;
+        }
+        self.apply_rate_control(dt_us, recv_ts_us);
+        self.last_control_ts_us = recv_ts_us;
+    }
+
     /// Applies sender-side feedback received in a USP `FeedbackAck` packet.
     ///
     /// Propagates delay gradient, delivery rate, loss rate, and burst telemetry
     /// into the bitrate controller and adaptive FEC tracker with zero heap allocations.
     pub fn on_feedback(&mut self, fb: CcFeedback) {
-        let dt_us = fb
-            .recv_ts_us
-            .saturating_sub(self.last_control_ts_us)
-            .max(self.config.control_interval_us);
-        self.prev_smoothed_queue_us = self.smoothed_queue_us;
-        self.smoothed_queue_us = fb.queue_delay_us.max(0.0);
-        self.trendline_slope = fb.delay_gradient;
-        if fb.delivery_rate_bps > 0 {
-            self.delivery_rate_bps = fb.delivery_rate_bps;
-        }
         self.loss_tracker
             .apply_remote_feedback(fb.loss_rate, fb.recent_max_burst);
-        self.apply_rate_control(dt_us, fb.recv_ts_us);
-        self.last_control_ts_us = fb.recv_ts_us;
+        self.on_rate_feedback(
+            fb.recv_ts_us,
+            fb.queue_delay_us,
+            fb.delay_gradient,
+            fb.delivery_rate_bps,
+        );
     }
 
     /// Computes ordinary least-squares slope of `q_ms` over `t_ms` in the ring window.

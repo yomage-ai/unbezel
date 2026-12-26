@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use unbezel_stream_core::{
-    CcFeedback, DecoderFeedback, EncodeDirective, LtrController, UspCc, VsyncPll, VsyncPllSnapshot,
+    DecoderFeedback, EncodeDirective, LtrController, UspCc, VsyncPll, VsyncPllSnapshot,
     frame_id_wrapping_add,
 };
 use unbezel_stream_hw::{
@@ -23,7 +23,7 @@ use unbezel_stream_hybrid::{
 use unbezel_stream_proto::{
     CONTROL_SYNC_LEN, CodecMode, ControlSync, FeedbackAck, FeedbackFlags, HEADER_LEN, PacketFlags,
     PacketHeader, PacketType, StreamMode, decode_control_sync, decode_feedback_ack, decode_header,
-    encode_control_sync_into,
+    encode_control_sync_into, frame_id_wrapping_sub,
 };
 use unbezel_stream_transport::{
     LAN_JUMBO_MTU_BYTES, MediaDatagramTransport, MicrosecondPacer, MtuConfig, NoopPacer, PacerHook,
@@ -705,18 +705,22 @@ impl UspSender {
     fn handle_feedback_ack(&mut self, ack: FeedbackAck, now_us: u64) {
         // 1. Feed exact SACK bitmap sequence observations into the sender's Gilbert-Elliott tracker.
         {
-            let tracker = self.cc.loss_tracker_mut();
             let high = ack.highest_packet_seq;
-            if let Some(prev) = self.last_sack_high {
-                let jump = unbezel_stream_core::seq_diff(high, prev);
-                if jump > 64 {
-                    // Sequences older than `high - 64` aged out of the 64-bit SACK window without
-                    // explicit evidence of loss; reset only the sequence watermark via reset?
-                    // Instead, mark the out-of-window prefix as observed so only actual SACK holes
-                    // inside `[high - 64 ..= high]` count as losses.
+            let jump = self
+                .last_sack_high
+                .map(|prev| unbezel_stream_core::seq_diff(high, prev));
+
+            // Ignore ancient out-of-order FeedbackAcks entirely so we never rewind `last_sack_high`
+            // or corrupt sequence-window state.
+            if jump.is_none_or(|d| d >= -64) {
+                let tracker = self.cc.loss_tracker_mut();
+                if let Some(d) = jump
+                    && d > 64
+                    && let Some(prev) = self.last_sack_high
+                {
                     let unseen_end = high.wrapping_sub(64);
                     let mut seq = prev.wrapping_add(1);
-                    let steps = (jump - 64).min(256);
+                    let steps = (d - 64).min(256);
                     for _ in 0..steps {
                         tracker.on_packet_seq(seq);
                         if seq == unseen_end {
@@ -725,42 +729,39 @@ impl UspSender {
                         seq = seq.wrapping_add(1);
                     }
                 }
-            }
-            for back in (1u16..=64).rev() {
-                if ((ack.sack_bitmap >> (back - 1)) & 1) != 0 {
-                    tracker.on_packet_seq(high.wrapping_sub(back));
+                for back in (1u16..=64).rev() {
+                    if ((ack.sack_bitmap >> (back - 1)) & 1) != 0 {
+                        tracker.on_packet_seq(high.wrapping_sub(back));
+                    }
                 }
-            }
-            tracker.on_packet_seq(high);
-            self.last_sack_high = Some(high);
+                tracker.on_packet_seq(high);
 
-            // If receiver explicitly signaled FEC recovery or unrecoverable loss before the reorder
-            // window finalized a gap, record an immediate loss event so adaptive FEC ramps immediately.
-            let explicit_loss = ack.flags.contains(FeedbackFlags::FEC_RECOVERED)
-                || ack.flags.contains(FeedbackFlags::REQUEST_LTR_RECOVERY);
-            if explicit_loss && tracker.estimated_loss_rate() < 0.01 {
-                tracker.observe_finalized(true);
+                if jump.is_none_or(|d| d > 0) {
+                    self.last_sack_high = Some(high);
+                }
+
+                // If receiver explicitly signaled FEC recovery or unrecoverable loss before the
+                // reorder window finalized a gap, record an immediate loss event so adaptive FEC
+                // ramps immediately.
+                let explicit_loss = ack.flags.contains(FeedbackFlags::FEC_RECOVERED)
+                    || ack.flags.contains(FeedbackFlags::REQUEST_LTR_RECOVERY);
+                if explicit_loss && tracker.estimated_loss_rate() < 0.01 {
+                    tracker.observe_finalized(true);
+                }
             }
         }
 
-        // 2. Drive UspCc delay-gradient bitrate controller while preserving SACK loss estimates.
-        let loss_rate = self.cc.loss_tracker().estimated_loss_rate();
-        let max_burst = self.cc.loss_tracker().recent_max_burst();
+        // 2. Drive UspCc delay-gradient & rate controller WITHOUT clobbering the SACK-driven
+        //    Gilbert-Elliott tracker's `clean_streak` / Markov / EWMA decay state.
         let queue_delay_us = f64::from(ack.owd_gradient_us.max(0));
         let delay_gradient = if ack.flags.contains(FeedbackFlags::CONGESTION_WARNING) {
             0.12
         } else {
             0.0
         };
-        let cc_fb = CcFeedback {
-            recv_ts_us: now_us,
-            queue_delay_us,
-            delay_gradient,
-            delivery_rate_bps: u64::from(ack.recv_rate_kbps).saturating_mul(1_000),
-            loss_rate,
-            recent_max_burst: max_burst,
-        };
-        self.cc.on_feedback(cc_fb);
+        let delivery_rate_bps = u64::from(ack.recv_rate_kbps).saturating_mul(1_000);
+        self.cc
+            .on_rate_feedback(now_us, queue_delay_us, delay_gradient, delivery_rate_bps);
 
         if let Some(pacer) = self.pacer.as_ref() {
             let paced = (self.cc.target_bitrate_bps() * 115) / 100;
@@ -774,7 +775,7 @@ impl UspSender {
             None
         };
         let unrecoverable = if ack.flags.contains(FeedbackFlags::REQUEST_LTR_RECOVERY) {
-            Some(self.next_frame_id.saturating_sub(1))
+            Some(frame_id_wrapping_sub(self.next_frame_id, 1))
         } else {
             None
         };
@@ -811,7 +812,7 @@ impl UspSender {
                     DecoderFeedback {
                         last_good_frame_id: base_ltr_frame_id,
                         acked_ltr_frame_id: Some(base_ltr_frame_id),
-                        unrecoverable_frame_id: Some(self.next_frame_id.saturating_sub(1)),
+                        unrecoverable_frame_id: Some(frame_id_wrapping_sub(self.next_frame_id, 1)),
                         decoder_reset: force_idr,
                     },
                     now_us,
@@ -889,5 +890,147 @@ fn copy_view_to_bgra(frame: HybridFrameView<'_>, dst: &mut [u8]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unbezel_stream_proto::MAX_FRAME_ID;
+    use unbezel_stream_transport::{
+        InMemoryQuicDatagramPair, QuicDatagramConfig, QuicDatagramFallback,
+    };
+
+    #[test]
+    fn feedback_ack_recovery_wraps_24bit_frame_id_cleanly() {
+        let (client_backend, _server_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cfg = SenderConfig::new(64, 64, 60, StreamMode::SharpDesktop);
+        let mut sender = UspSender::with_transport(cfg, transport, None, None).unwrap();
+
+        // Simulate 24-bit wraparound: last transmitted frame was `0x00FF_FFFF`, so `next_frame_id`
+        // wrapped to `0`.
+        sender.next_frame_id = 0;
+        let ack = FeedbackAck {
+            highest_packet_seq: 10,
+            decode_queue_depth: 0,
+            flags: FeedbackFlags::LTR_ACK_VALID | FeedbackFlags::REQUEST_LTR_RECOVERY,
+            echo_capture_ts_us: 1000,
+            sack_bitmap: u64::MAX,
+            owd_gradient_us: 0,
+            ltr_frame_id: MAX_FRAME_ID - 5,
+            ltr_slot_id: 0,
+            recv_rate_kbps: 10_000,
+        };
+        // Prime an LTR slot first so recovery request is observed cleanly without wraparound bugs.
+        let _ = sender.ltr.on_encode_frame(MAX_FRAME_ID - 5, 100, false);
+        sender.handle_feedback_ack(ack, 200);
+        assert_eq!(frame_id_wrapping_sub(sender.next_frame_id, 1), MAX_FRAME_ID);
+        assert!(sender.ltr.recovery_pending());
+    }
+
+    #[test]
+    fn fec_parity_ramps_on_loss_and_decays_to_zero_after_clean_sacks() {
+        let (client_backend, _server_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = SenderConfig::new(64, 64, 60, StreamMode::SharpDesktop);
+        cfg.cc.loss_tracker.clean_hold_packets = 200;
+        let mut sender = UspSender::with_transport(cfg, transport, None, None).unwrap();
+
+        assert_eq!(sender.cc().recommend_fec(16).parity_m, 0);
+
+        // Deliver seq 0..=20 with a 2-packet burst missing (seq 5 and 6 dropped).
+        let mut sack_loss = (1u64 << 20) - 1;
+        sack_loss &= !(1u64 << (20 - 5 - 1));
+        sack_loss &= !(1u64 << (20 - 6 - 1));
+        let ack_loss = FeedbackAck {
+            highest_packet_seq: 20,
+            decode_queue_depth: 0,
+            flags: FeedbackFlags::FEC_RECOVERED,
+            echo_capture_ts_us: 1_000,
+            sack_bitmap: sack_loss,
+            owd_gradient_us: 100,
+            ltr_frame_id: 0,
+            ltr_slot_id: 0xFF,
+            recv_rate_kbps: 20_000,
+        };
+        sender.handle_feedback_ack(ack_loss, 10_000);
+        assert!(
+            sender.cc().recommend_fec(16).parity_m > 0,
+            "parity_m must ramp immediately on SACK-reported burst loss"
+        );
+
+        // Deliver 560 clean packets across 35 consecutive FeedbackAcks (16 pkts each, matching
+        // live per-frame ACKs). Verify `clean_streak` advances and parity decays all the way to 0!
+        let mut high = 20u16;
+        let mut ts = 20_000u64;
+        for _ in 0..35 {
+            high = high.wrapping_add(16);
+            ts += 16_000;
+            let clean_ack = FeedbackAck {
+                highest_packet_seq: high,
+                decode_queue_depth: 0,
+                flags: FeedbackFlags::NONE,
+                echo_capture_ts_us: ts as u32,
+                sack_bitmap: u64::MAX,
+                owd_gradient_us: 50,
+                ltr_frame_id: 0,
+                ltr_slot_id: 0xFF,
+                recv_rate_kbps: 20_000,
+            };
+            sender.handle_feedback_ack(clean_ack, ts);
+        }
+        assert_eq!(
+            sender.cc().recommend_fec(16).parity_m,
+            0,
+            "parity_m must decay cleanly back to 0 after >= clean_hold_packets clean SACKs"
+        );
+    }
+
+    #[test]
+    fn out_of_order_feedback_ack_never_rewinds_last_sack_high() {
+        let (client_backend, _server_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cfg = SenderConfig::new(64, 64, 60, StreamMode::SharpDesktop);
+        let mut sender = UspSender::with_transport(cfg, transport, None, None).unwrap();
+
+        let ack_new = FeedbackAck {
+            highest_packet_seq: 200,
+            sack_bitmap: u64::MAX,
+            ..FeedbackAck::default()
+        };
+        sender.handle_feedback_ack(ack_new, 10_000);
+        assert_eq!(sender.last_sack_high, Some(200));
+
+        // Slightly delayed ACK (190 < 200) must not rewind `last_sack_high`.
+        let ack_delayed = FeedbackAck {
+            highest_packet_seq: 190,
+            sack_bitmap: u64::MAX,
+            ..FeedbackAck::default()
+        };
+        sender.handle_feedback_ack(ack_delayed, 11_000);
+        assert_eq!(sender.last_sack_high, Some(200));
+
+        // Ancient ACK (50, > 64 packets behind) must be ignored cleanly without rewinding.
+        let ack_ancient = FeedbackAck {
+            highest_packet_seq: 50,
+            sack_bitmap: 0,
+            ..FeedbackAck::default()
+        };
+        sender.handle_feedback_ack(ack_ancient, 12_000);
+        assert_eq!(sender.last_sack_high, Some(200));
+        assert_eq!(sender.cc().recommend_fec(16).parity_m, 0);
     }
 }

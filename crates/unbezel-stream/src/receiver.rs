@@ -452,35 +452,19 @@ impl UspReceiver {
                 let meta = PacketMeta::from(&hdr);
                 self.cc.on_packet_received(meta, rx_ts_us, payload.len());
 
-                let slot_idx = (meta.frame_id_u24() as usize) & (self.slot_meta.len() - 1);
-                let slot = &mut self.slot_meta[slot_idx];
-                if slot.frame_id == meta.frame_id_u24() {
-                    slot.is_keyframe |= hdr.flags.contains(PacketFlags::KEYFRAME);
-                    slot.is_ltr |= hdr.flags.contains(PacketFlags::LTR_CANDIDATE);
-                    slot.end_of_frame |= hdr.flags.contains(PacketFlags::END_OF_FRAME);
-                    if hdr.packet_type != PacketType::FecParity {
-                        slot.codec_mode = hdr.codec_mode;
-                        slot.max_slice_id = slot.max_slice_id.max(hdr.slice_id);
-                    }
-                } else {
-                    *slot = SlotMeta {
-                        frame_id: meta.frame_id_u24(),
-                        codec_mode: hdr.codec_mode,
-                        is_keyframe: hdr.flags.contains(PacketFlags::KEYFRAME),
-                        is_ltr: hdr.flags.contains(PacketFlags::LTR_CANDIDATE),
-                        end_of_frame: hdr.flags.contains(PacketFlags::END_OF_FRAME),
-                        max_slice_id: hdr.slice_id,
-                        slice_end_sym: [None; 16],
-                    };
-                }
-                if hdr.packet_type != PacketType::FecParity
-                    && hdr.flags.contains(PacketFlags::END_OF_SLICE)
-                    && usize::from(hdr.slice_id) < 16
-                {
-                    slot.slice_end_sym[usize::from(hdr.slice_id)] = Some(hdr.sym_idx);
-                }
-
                 let event = self.reassembler.ingest_packet(meta, payload, rx_ts_us)?;
+
+                // Only update slot metadata on newly accepted packets (`Buffered`, `SliceReady`,
+                // `FrameReady`) — never on `IgnoredStale` or `Duplicate` — so a stale packet from
+                // `F - slot_count` can never clobber active frame `F`'s metadata.
+                if matches!(
+                    event,
+                    IngestEvent::Buffered { .. }
+                        | IngestEvent::SliceReady(_)
+                        | IngestEvent::FrameReady(_)
+                ) {
+                    self.record_slot_meta(meta.frame_id_u24(), &hdr);
+                }
 
                 if self.reassembler.take_last_evicted_incomplete().is_some() {
                     self.unrecoverable_pending = true;
@@ -537,6 +521,37 @@ impl UspReceiver {
         Ok(())
     }
 
+    fn record_slot_meta(&mut self, fid: u32, hdr: &PacketHeader) {
+        let slot_idx = (fid as usize) & (self.slot_meta.len() - 1);
+        let slot = &mut self.slot_meta[slot_idx];
+        if slot.frame_id == fid {
+            slot.is_keyframe |= hdr.flags.contains(PacketFlags::KEYFRAME);
+            slot.is_ltr |= hdr.flags.contains(PacketFlags::LTR_CANDIDATE);
+            slot.end_of_frame |= hdr.flags.contains(PacketFlags::END_OF_FRAME);
+            if hdr.packet_type != PacketType::FecParity {
+                slot.codec_mode = hdr.codec_mode;
+                slot.max_slice_id = slot.max_slice_id.max(hdr.slice_id);
+            }
+        } else if slot.frame_id == u32::MAX || frame_id_diff(fid, slot.frame_id) > 0 {
+            *slot = SlotMeta {
+                frame_id: fid,
+                codec_mode: hdr.codec_mode,
+                is_keyframe: hdr.flags.contains(PacketFlags::KEYFRAME),
+                is_ltr: hdr.flags.contains(PacketFlags::LTR_CANDIDATE),
+                end_of_frame: hdr.flags.contains(PacketFlags::END_OF_FRAME),
+                max_slice_id: hdr.slice_id,
+                slice_end_sym: [None; 16],
+            };
+        }
+        if slot.frame_id == fid
+            && hdr.packet_type != PacketType::FecParity
+            && hdr.flags.contains(PacketFlags::END_OF_SLICE)
+            && usize::from(hdr.slice_id) < 16
+        {
+            slot.slice_end_sym[usize::from(hdr.slice_id)] = Some(hdr.sym_idx);
+        }
+    }
+
     fn on_frame_completed(&mut self, completed: CompletedFrame) -> StreamResult<()> {
         self.frames_completed += 1;
         let sm = self.slot_meta[completed.slot_idx];
@@ -583,9 +598,16 @@ impl UspReceiver {
             return self.apply_hybrid_payload(&frame);
         }
 
-        if self.next_hybrid_frame_id.is_none() {
+        if let Some(expected) = self.next_hybrid_frame_id {
+            // Never apply a stale delayed hybrid delta on top of newer framebuffer pixels or
+            // rewind `next_hybrid_frame_id`.
+            if frame_id_diff(frame.frame_id, expected) < 0 {
+                return Ok(());
+            }
+        } else {
             self.next_hybrid_frame_id = Some(frame.frame_id);
         }
+
         self.pending_hybrid.push(frame);
         self.pending_hybrid
             .sort_by(|a, b| frame_id_diff(a.frame_id, b.frame_id).cmp(&0));
@@ -595,9 +617,13 @@ impl UspReceiver {
                 break;
             };
             let diff = frame_id_diff(first.frame_id, expected);
+            if diff < 0 {
+                self.pending_hybrid.remove(0);
+                continue;
+            }
             // Defer ONLY when `diff == 1` (a DamageTile arrived one packet ahead of its BlitOp).
             // Any gap `diff > 1` means earlier frames were lost; advance immediately without stalling.
-            if diff <= 0 || diff > 1 || self.pending_hybrid.len() >= 4 {
+            if diff == 0 || diff > 1 || self.pending_hybrid.len() >= 4 {
                 let item = self.pending_hybrid.remove(0);
                 self.next_hybrid_frame_id = Some(frame_id_wrapping_add(item.frame_id, 1));
                 self.apply_hybrid_payload(&item)?;
@@ -669,36 +695,18 @@ impl UspReceiver {
         };
 
         let slice_count = sm.max_slice_id.saturating_add(1);
+        let can_split_slices =
+            slice_count > 1 && has_complete_slice_bounds(&sm, slice_count, completed.data_k);
         let mut decoded_out: Option<DecodedFrame> = None;
 
-        if slice_count <= 1 {
-            reconstruct_frame_payload(&self.reassembler, completed, &mut self.frame_scratch)?;
-            let slice = EncodedSlice {
-                frame_id: u64::from(completed.frame_id),
-                slice_id: 0,
-                slice_count: 1,
-                codec,
-                format: BitstreamFormat::AnnexB,
-                is_keyframe: sm.is_keyframe,
-                is_ltr: sm.is_ltr,
-                capture_ts_us: u64::from(completed.capture_ts_us),
-                encode_done_ts_us: completed.complete_rx_ts_us,
-                encode_latency_us: 0,
-                payload: self.frame_scratch.clone(),
-                parameter_sets: None,
-            };
-            decoded_out = decoder.decode_slice(&slice)?;
-        } else {
-            // Reconstruct each sub-frame slice individually using recorded `END_OF_SLICE` bounds.
+        if can_split_slices {
+            // Reconstruct each sub-frame slice individually using verified `END_OF_SLICE` bounds.
             let mut sym_start = 0usize;
             for s in 0..usize::from(slice_count) {
-                let sym_end = if let Some(end) = sm.slice_end_sym[s] {
-                    usize::from(end)
-                } else if s + 1 == usize::from(slice_count) {
-                    usize::from(completed.data_k.saturating_sub(1))
-                } else {
-                    break;
-                };
+                let sym_end = sm.slice_end_sym[s].map_or_else(
+                    || usize::from(completed.data_k.saturating_sub(1)),
+                    usize::from,
+                );
                 self.frame_scratch.clear();
                 for j in sym_start..=sym_end {
                     let sym = self
@@ -738,6 +746,25 @@ impl UspReceiver {
                 }
                 sym_start = sym_end + 1;
             }
+        } else {
+            // Single-slice frame OR multi-slice frame whose intermediate `END_OF_SLICE` packet
+            // was lost and recovered via Cauchy RS FEC: reconstruct full Annex-B frame cleanly.
+            reconstruct_frame_payload(&self.reassembler, completed, &mut self.frame_scratch)?;
+            let slice = EncodedSlice {
+                frame_id: u64::from(completed.frame_id),
+                slice_id: 0,
+                slice_count: 1,
+                codec,
+                format: BitstreamFormat::AnnexB,
+                is_keyframe: sm.is_keyframe,
+                is_ltr: sm.is_ltr,
+                capture_ts_us: u64::from(completed.capture_ts_us),
+                encode_done_ts_us: completed.complete_rx_ts_us,
+                encode_latency_us: 0,
+                payload: self.frame_scratch.clone(),
+                parameter_sets: None,
+            };
+            decoded_out = decoder.decode_slice(&slice)?;
         }
 
         if let Some(decoded) = decoded_out {
@@ -852,5 +879,325 @@ impl UspReceiver {
 impl Drop for UspReceiver {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Checks whether all intermediate `END_OF_SLICE` boundaries `0..(slice_count - 1)` were observed
+/// and form a valid strictly ascending partition of `0..data_k`.
+fn has_complete_slice_bounds(sm: &SlotMeta, slice_count: u8, data_k: u8) -> bool {
+    if slice_count <= 1 || data_k == 0 {
+        return false;
+    }
+    let mut prev_end: Option<u8> = None;
+    for (s, &recorded_end) in sm
+        .slice_end_sym
+        .iter()
+        .enumerate()
+        .take(usize::from(slice_count))
+    {
+        let end = if let Some(e) = recorded_end {
+            e
+        } else if s + 1 == usize::from(slice_count) {
+            data_k - 1
+        } else {
+            return false;
+        };
+        if end >= data_k {
+            return false;
+        }
+        if let Some(prev) = prev_end
+            && end <= prev
+        {
+            return false;
+        }
+        prev_end = Some(end);
+    }
+    prev_end == Some(data_k - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use unbezel_stream_core::FecEncoder;
+    use unbezel_stream_hw::{CpuFrameSurface, DecodeConfig, VideoCodec};
+    use unbezel_stream_proto::encode_fec_symbol_len_into;
+    use unbezel_stream_transport::{
+        InMemoryQuicDatagramPair, QuicDatagramConfig, QuicDatagramFallback,
+    };
+
+    #[derive(Debug)]
+    struct CapturingDecoder {
+        cfg: DecodeConfig,
+        received_slices: Vec<(u8, u8, Vec<u8>)>,
+    }
+
+    impl HardwareVideoDecoder for CapturingDecoder {
+        fn config(&self) -> &DecodeConfig {
+            &self.cfg
+        }
+
+        fn is_hardware_accelerated(&self) -> bool {
+            false
+        }
+
+        fn decode_slice(
+            &mut self,
+            slice: &EncodedSlice,
+        ) -> unbezel_stream_hw::HwResult<Option<DecodedFrame>> {
+            self.received_slices
+                .push((slice.slice_id, slice.slice_count, slice.payload.clone()));
+            let bgra = vec![0u8; (self.cfg.width * self.cfg.height * 4) as usize];
+            let surface = Arc::new(CpuFrameSurface::from_bgra(
+                self.cfg.width,
+                self.cfg.height,
+                bgra,
+            )?);
+            Ok(Some(DecodedFrame {
+                frame_id: slice.frame_id,
+                capture_ts_us: slice.capture_ts_us,
+                decode_done_ts_us: monotonic_now_us(),
+                decode_latency_us: 0,
+                width: self.cfg.width,
+                height: self.cfg.height,
+                pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
+                surface,
+            }))
+        }
+
+        fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<DecodedFrame>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn make_raw_packet(hdr: &PacketHeader, payload: &[u8]) -> ReceivedPacket {
+        let pool = unbezel_stream_transport::PacketPool::new(4, 1500);
+        let mut buf = pool.try_acquire().unwrap();
+        hdr.encode_into(&mut buf.as_full_mut()[..HEADER_LEN])
+            .unwrap();
+        buf.as_full_mut()[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
+        buf.set_len(HEADER_LEN + payload.len());
+        ReceivedPacket {
+            buf,
+            from: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234),
+            recv_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn stale_packet_cannot_clobber_active_slot_meta() {
+        let (client_backend, _server_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = ReceiverConfig::new(64, 64, 60, StreamMode::UltraLowLatencyVideo);
+        cfg.reassembler_slots = 16;
+        let dec = CapturingDecoder {
+            cfg: DecodeConfig::low_latency(64, 64, VideoCodec::Hevc),
+            received_slices: Vec::new(),
+        };
+        let mut rx = UspReceiver::with_transport(cfg, transport, Some(Box::new(dec))).unwrap();
+
+        // Symbol 0 of active frame F = 16 (lands in ring slot 16 & 15 == 0).
+        let mut sym0 = [0u8; 6];
+        encode_fec_symbol_len_into(4, &mut sym0).unwrap();
+        sym0[2..6].copy_from_slice(b"ABCD");
+        let hdr_f16_s0 = PacketHeader::new(
+            PacketType::VideoSlice,
+            PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE,
+            0,
+            0,
+            0,
+            CodecMode::Hevc,
+            100,
+            16,
+            0,
+            2,
+            0,
+            1000,
+        );
+        rx.process_received_packet(&make_raw_packet(&hdr_f16_s0, &sym0))
+            .unwrap();
+        assert_eq!(rx.slot_meta[0].frame_id, 16);
+        assert!(rx.slot_meta[0].is_keyframe);
+        assert_eq!(rx.slot_meta[0].codec_mode, CodecMode::Hevc);
+
+        // Inject a stale packet from F - slot_count = 0 (collides on slot_idx 0!) with conflicting
+        // CodecMode::H264 and no keyframe/LTR flags: reassembler returns IgnoredStale and slot_meta
+        // for active frame 16 must remain completely untouched!
+        let hdr_stale_f0 = PacketHeader::new(
+            PacketType::VideoSlice,
+            PacketFlags::END_OF_FRAME,
+            0,
+            0,
+            3,
+            CodecMode::H264,
+            1,
+            0,
+            0,
+            2,
+            0,
+            10,
+        );
+        rx.process_received_packet(&make_raw_packet(&hdr_stale_f0, &sym0))
+            .unwrap();
+        assert_eq!(rx.slot_meta[0].frame_id, 16);
+        assert_eq!(rx.slot_meta[0].codec_mode, CodecMode::Hevc);
+        assert!(rx.slot_meta[0].is_keyframe);
+        assert!(rx.slot_meta[0].is_ltr);
+        assert_eq!(rx.slot_meta[0].max_slice_id, 0);
+
+        // Complete frame 16 with symbol 1 and verify full frame decodes cleanly.
+        let mut sym1 = [0u8; 6];
+        encode_fec_symbol_len_into(4, &mut sym1).unwrap();
+        sym1[2..6].copy_from_slice(b"EFGH");
+        let hdr_f16_s1 = PacketHeader::new(
+            PacketType::VideoSlice,
+            PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME,
+            0,
+            0,
+            0,
+            CodecMode::Hevc,
+            101,
+            16,
+            1,
+            2,
+            0,
+            1000,
+        );
+        rx.process_received_packet(&make_raw_packet(&hdr_f16_s1, &sym1))
+            .unwrap();
+        assert_eq!(rx.video_frames_decoded, 1);
+    }
+
+    #[test]
+    fn multi_slice_fec_recovery_missing_end_of_slice_falls_back_to_full_frame() {
+        let (client_backend, _server_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cfg = ReceiverConfig::new(64, 64, 60, StreamMode::UltraLowLatencyVideo);
+        let dec = CapturingDecoder {
+            cfg: DecodeConfig::low_latency(64, 64, VideoCodec::Hevc),
+            received_slices: Vec::new(),
+        };
+        let mut rx = UspReceiver::with_transport(cfg, transport, Some(Box::new(dec))).unwrap();
+
+        // Build 2-slice frame (K=2, M=1): slice 0 = sym 0 (LOST!), slice 1 = sym 1, parity = sym 2.
+        let mut data = [0u8; 12]; // 2 symbols x 6 bytes
+        encode_fec_symbol_len_into(4, &mut data[0..6]).unwrap();
+        data[2..6].copy_from_slice(b"SLC0");
+        encode_fec_symbol_len_into(4, &mut data[6..12]).unwrap();
+        data[8..12].copy_from_slice(b"SLC1");
+
+        let mut parity = [0u8; 6];
+        let mut fec = FecEncoder::new(2, 1).unwrap();
+        fec.encode_parity_contiguous(&data, &mut parity, 2, 1, 6, 6)
+            .unwrap();
+
+        // Deliver ONLY slice 1 (sym 1) + parity (sym 2); sym 0 (slice 0 END_OF_SLICE) was dropped!
+        let hdr_s1 = PacketHeader::new(
+            PacketType::VideoSlice,
+            PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME,
+            0,
+            0,
+            1,
+            CodecMode::Hevc,
+            11,
+            5,
+            1,
+            2,
+            1,
+            5000,
+        );
+        let hdr_p0 = PacketHeader::new(
+            PacketType::FecParity,
+            PacketFlags::END_OF_FRAME,
+            0,
+            0,
+            0,
+            CodecMode::Hevc,
+            12,
+            5,
+            2,
+            2,
+            1,
+            5000,
+        );
+        rx.process_received_packet(&make_raw_packet(&hdr_s1, &data[6..12]))
+            .unwrap();
+        rx.process_received_packet(&make_raw_packet(&hdr_p0, &parity))
+            .unwrap();
+
+        // FEC recovers sym 0 and falls back to full-frame Annex-B delivery (`SLC0SLC1`) without
+        // silently dropping either slice!
+        assert_eq!(rx.video_frames_decoded, 1);
+        assert_eq!(rx.reassembler.stats().frames_fec_recovered, 1);
+        assert_eq!(rx.frame_scratch, b"SLC0SLC1");
+    }
+
+    #[test]
+    fn stale_delayed_hybrid_frame_is_dropped_without_corrupting_compositor() {
+        let (client_backend, _server_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cfg = ReceiverConfig::new(16, 16, 60, StreamMode::SharpDesktop);
+        let mut rx = UspReceiver::with_transport(cfg, transport, None).unwrap();
+
+        let make_solid_tile_payload = |bgra: [u8; 4]| -> Vec<u8> {
+            let hdr = unbezel_stream_proto::DamageTileHeader {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+                encoding: unbezel_stream_proto::TileEncoding::SolidFill,
+                flags: unbezel_stream_proto::TileFlags::BGR_ORDER,
+                payload_len: 4,
+            };
+            let mut out = vec![0u8; unbezel_stream_proto::DAMAGE_TILE_HEADER_LEN + 4];
+            hdr.encode_into(&mut out).unwrap();
+            out[unbezel_stream_proto::DAMAGE_TILE_HEADER_LEN..].copy_from_slice(&bgra);
+            out
+        };
+
+        // Apply newer frame 10 (solid green).
+        let green = [0x00, 0xFF, 0x00, 0xFF];
+        rx.enqueue_hybrid_frame(PendingHybridFrame {
+            frame_id: 10,
+            codec_mode: CodecMode::YCoCgRLossless,
+            is_keyframe: false,
+            end_of_frame: true,
+            capture_ts_us: 1000,
+            complete_ts_us: 1010,
+            recovered_symbols: 0,
+            payload: make_solid_tile_payload(green),
+        })
+        .unwrap();
+        assert_eq!(rx.next_hybrid_frame_id, Some(11));
+        assert_eq!(&rx.compositor().unwrap().framebuffer()[..4], &green);
+
+        // Now deliver a stale delayed older frame 8 (solid red): must be dropped cleanly without
+        // overwriting green pixels OR rewinding `next_hybrid_frame_id`!
+        let red = [0x00, 0x00, 0xFF, 0xFF];
+        rx.enqueue_hybrid_frame(PendingHybridFrame {
+            frame_id: 8,
+            codec_mode: CodecMode::YCoCgRLossless,
+            is_keyframe: false,
+            end_of_frame: true,
+            capture_ts_us: 800,
+            complete_ts_us: 1020,
+            recovered_symbols: 0,
+            payload: make_solid_tile_payload(red),
+        })
+        .unwrap();
+        assert_eq!(rx.next_hybrid_frame_id, Some(11));
+        assert_eq!(&rx.compositor().unwrap().framebuffer()[..4], &green);
     }
 }
