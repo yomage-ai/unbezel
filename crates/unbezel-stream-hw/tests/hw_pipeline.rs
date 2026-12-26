@@ -542,6 +542,26 @@ mod macos_hw_tests {
             Err(HwError::Unsupported(_))
         ));
 
+        // Mismatched surface vs CapturedFrame dimensions must be rejected cleanly.
+        let small_surface = Arc::new(
+            MacSurface::from_bgra(320, 180, &vec![0u8; 320 * 180 * 4]).expect("small surface"),
+        );
+        let mismatched = CapturedFrame {
+            frame_id: 999,
+            capture_ts_us: 0,
+            width: 640,
+            height: 360,
+            pixel_format: PixelFormat::Bgra8,
+            dirty_rects: Vec::new(),
+            move_rects: Vec::new(),
+            surface: small_surface,
+            is_idle: false,
+        };
+        assert!(matches!(
+            encoder.encode_frame(&mismatched),
+            Err(HwError::InvalidInput(_))
+        ));
+
         for _ in 0..5 {
             let cpu_frame = capture
                 .next_frame(Duration::from_millis(50))

@@ -153,6 +153,12 @@ static uint8_t clamp_u8(int32_t v) {
     return (uint8_t)v;
 }
 
+static inline uint16_t read_u16_ne(const uint8_t *ptr) {
+    uint16_t val = 0;
+    memcpy(&val, ptr, sizeof(val));
+    return val;
+}
+
 void unbezel_vt_free(void *ptr) {
     free(ptr);
 }
@@ -634,12 +640,12 @@ int32_t unbezel_vt_pixel_buffer_read_bgra(
                 const int32_t c_bu = full_range ? 1900 : 2163;
 
                 for (size_t y = 0; y < h; y++) {
-                    const uint16_t *y_row = (const uint16_t *)(y_plane + y * y_stride);
+                    const uint8_t *y_row = y_plane + y * y_stride;
                     size_t cy = (y >> 1);
                     if (cy >= uv_h) {
                         cy = uv_h - 1;
                     }
-                    const uint16_t *uv_row = (const uint16_t *)(uv_plane + cy * uv_stride);
+                    const uint8_t *uv_row = uv_plane + cy * uv_stride;
                     uint8_t *out_row = dst + y * row_bytes;
 
                     for (size_t x = 0; x < w; x++) {
@@ -647,9 +653,12 @@ int32_t unbezel_vt_pixel_buffer_read_bgra(
                         if (cx >= uv_w) {
                             cx = uv_w - 1;
                         }
-                        int32_t yv = (int32_t)(y_row[x] >> 8) - y_off;
-                        int32_t u = (int32_t)(uv_row[cx * 2] >> 8) - 128;
-                        int32_t v = (int32_t)(uv_row[cx * 2 + 1] >> 8) - 128;
+                        uint16_t y_raw = read_u16_ne(y_row + x * 2);
+                        uint16_t u_raw = read_u16_ne(uv_row + cx * 4);
+                        uint16_t v_raw = read_u16_ne(uv_row + cx * 4 + 2);
+                        int32_t yv = (int32_t)(y_raw >> 8) - y_off;
+                        int32_t u = (int32_t)(u_raw >> 8) - 128;
+                        int32_t v = (int32_t)(v_raw >> 8) - 128;
 
                         int32_t y_scaled = c_y * yv + 512;
                         int32_t r = (y_scaled + c_rv * v) >> 10;
@@ -665,12 +674,14 @@ int32_t unbezel_vt_pixel_buffer_read_bgra(
             }
         }
     } else {
-        snprintf(
-            err_buf,
-            err_buf_len,
-            "unsupported CVPixelBuffer pixel format 0x%08x",
-            (unsigned int)fmt
-        );
+        if (err_buf != NULL && err_buf_len > 0) {
+            snprintf(
+                err_buf,
+                err_buf_len,
+                "unsupported CVPixelBuffer pixel format 0x%08x",
+                (unsigned int)fmt
+            );
+        }
         result = UNBEZEL_VT_UNAVAILABLE;
     }
 
@@ -1075,10 +1086,19 @@ int32_t unbezel_vt_encoder_create(
     if (st == noErr && session != NULL) {
         hw_required_succeeded = true;
     } else {
+        if (session != NULL) {
+            VTCompressionSessionInvalidate(session);
+            CFRelease(session);
+            session = NULL;
+        }
         // Fallback for virtualized macOS hosts lacking a hardware media engine.
         st = create_vt_compression_session(enc, false, &session);
     }
     if (st != noErr || session == NULL) {
+        if (session != NULL) {
+            VTCompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
         pthread_cond_destroy(&enc->cond);
         pthread_mutex_destroy(&enc->lock);
         free(enc);
@@ -1264,13 +1284,23 @@ int32_t unbezel_vt_encoder_encode(
     }
 
     // Wait for the low-latency hardware encode callback without forcing a full pipeline drain.
-    // Fall back to `VTCompressionSessionCompleteFrames` only if a frame is buffered beyond 50ms.
+    // Loop against a monotonic 50ms deadline to handle spurious wakeups cleanly; fall back to
+    // `VTCompressionSessionCompleteFrames` only if a frame remains buffered past the deadline.
     pthread_mutex_lock(&enc->lock);
-    if (!enc->callback_fired) {
+    uint64_t wait_deadline_ns = monotonic_now_ns() + (50ULL * 1000000ULL);
+    while (!enc->callback_fired) {
+        uint64_t now_ns = monotonic_now_ns();
+        if (now_ns >= wait_deadline_ns) {
+            break;
+        }
+        uint64_t rem_ns = wait_deadline_ns - now_ns;
         struct timespec rel;
-        rel.tv_sec = 0;
-        rel.tv_nsec = 50L * 1000000L;
-        (void)pthread_cond_timedwait_relative_np(&enc->cond, &enc->lock, &rel);
+        rel.tv_sec = (time_t)(rem_ns / 1000000000ULL);
+        rel.tv_nsec = (long)(rem_ns % 1000000000ULL);
+        int wait_rc = pthread_cond_timedwait_relative_np(&enc->cond, &enc->lock, &rel);
+        if (wait_rc == ETIMEDOUT) {
+            break;
+        }
     }
     bool done = enc->callback_fired;
     pthread_mutex_unlock(&enc->lock);
@@ -1372,7 +1402,6 @@ typedef struct UnbezelVtDecoder {
     bool is_hardware;
 
     pthread_mutex_t lock;
-    pthread_cond_t cond;
     bool callback_fired;
     OSStatus callback_status;
     uint64_t decode_done_ns;
@@ -1560,7 +1589,11 @@ static int32_t decoder_install_format_desc(
     if (st == noErr && session != NULL) {
         hw_required_succeeded = true;
     } else {
-        session = NULL;
+        if (session != NULL) {
+            VTDecompressionSessionInvalidate(session);
+            CFRelease(session);
+            session = NULL;
+        }
         CFDictionaryRemoveValue(
             spec,
             kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
@@ -1584,6 +1617,10 @@ static int32_t decoder_install_format_desc(
     CFRelease(spec);
 
     if (st != noErr || session == NULL) {
+        if (session != NULL) {
+            VTDecompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
         CFRelease(new_fmt);
         write_osstatus_err(err_buf, err_buf_len, "VTDecompressionSessionCreate failed", st);
         return UNBEZEL_VT_CODEC_ERROR;
@@ -2051,11 +2088,16 @@ API_AVAILABLE(macos(12.3))
             if (!parsed || CGRectIsEmpty(r)) {
                 continue;
             }
+            if (!isfinite(r.origin.x) || !isfinite(r.origin.y) ||
+                !isfinite(r.size.width) || !isfinite(r.size.height)) {
+                continue;
+            }
             double rx = fmax(0.0, floor(r.origin.x));
             double ry = fmax(0.0, floor(r.origin.y));
             double rw = ceil(r.origin.x + r.size.width) - rx;
             double rh = ceil(r.origin.y + r.size.height) - ry;
-            if (rw <= 0.0 || rh <= 0.0 || rx >= (double)w || ry >= (double)h) {
+            if (!isfinite(rx) || !isfinite(ry) || !isfinite(rw) || !isfinite(rh) ||
+                rw <= 0.0 || rh <= 0.0 || rx >= (double)w || ry >= (double)h) {
                 continue;
             }
             uint32_t ux = (uint32_t)rx;
@@ -2485,6 +2527,10 @@ void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
                                                 type:SCStreamOutputTypeScreen
                                                error:&rem_err];
                 }
+            }
+            // Drain any in-flight sample callback on our serial queue before returning.
+            if (handle.sampleQueue != nil) {
+                dispatch_sync(handle.sampleQueue, ^{});
             }
             if (handle.state != nil) {
                 [handle.state markStoppedAndDrain];

@@ -1116,6 +1116,15 @@ impl HardwareVideoEncoder for MacVideoToolboxEncoder {
                 frame.width, frame.height, self.config.width, self.config.height
             )));
         }
+        if frame.surface.width() != frame.width || frame.surface.height() != frame.height {
+            return Err(HwError::InvalidInput(format!(
+                "surface dimensions {}x{} do not match frame metadata {}x{}",
+                frame.surface.width(),
+                frame.surface.height(),
+                frame.width,
+                frame.height
+            )));
+        }
 
         // Fast zero-copy path when the surface is already an IOSurface-backed `MacSurface`.
         let uploaded;

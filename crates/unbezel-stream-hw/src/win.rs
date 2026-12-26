@@ -23,7 +23,7 @@ mod ffi {
     use std::mem::{ManuallyDrop, size_of};
     use std::ptr;
     use std::slice;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use windows::Win32::Foundation::{HMODULE, RECT};
@@ -89,14 +89,15 @@ mod ffi {
         (u64::from(high) << 32) | u64::from(low)
     }
 
-    /// RAII guard balancing `CoInitializeEx` on the owning thread when newly initialized.
-    struct ComGuard {
+    /// Per-thread COM MTA initializer so `CoUninitialize()` always runs on the exact same
+    /// thread that called `CoInitializeEx()` (never across threads on `Send` struct drops).
+    struct ThreadComGuard {
         should_uninit: bool,
     }
 
-    impl ComGuard {
-        fn init_multithreaded() -> Self {
-            // SAFETY: Standard COM MTA initialization.
+    impl ThreadComGuard {
+        fn init_mta() -> Self {
+            // SAFETY: Standard per-thread COM MTA initialization.
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             Self {
                 should_uninit: hr.is_ok(),
@@ -104,13 +105,21 @@ mod ffi {
         }
     }
 
-    impl Drop for ComGuard {
+    impl Drop for ThreadComGuard {
         fn drop(&mut self) {
             if self.should_uninit {
-                // SAFETY: Balances the matching `CoInitializeEx` call that returned `S_OK`/`S_FALSE`.
+                // SAFETY: Balances the matching `CoInitializeEx` on this exact OS thread.
                 unsafe { CoUninitialize() };
             }
         }
+    }
+
+    thread_local! {
+        static THREAD_COM_APARTMENT: ThreadComGuard = ThreadComGuard::init_mta();
+    }
+
+    fn ensure_thread_com_initialized() {
+        THREAD_COM_APARTMENT.with(|_| {});
     }
 
     /// RAII guard balancing `MFStartup` / `MFShutdown`.
@@ -202,19 +211,19 @@ mod ffi {
     }
 
     pub(super) struct D3d11SurfaceInner {
-        device: ID3D11Device,
-        context: Mutex<ID3D11DeviceContext>,
         texture: ID3D11Texture2D,
+        context: Arc<Mutex<ID3D11DeviceContext>>,
+        device: ID3D11Device,
         width: u32,
         height: u32,
         pixel_format: PixelFormat,
         adapter_luid: u64,
     }
 
-    // SAFETY: D3D11 devices and immutable textures are free-threaded; immediate context access is
-    // serialized through `self.context: Mutex<ID3D11DeviceContext>`.
+    // SAFETY: D3D11 devices and immutable textures are free-threaded; all operations on the single
+    // shared immediate `ID3D11DeviceContext` are serialized through `Arc<Mutex<ID3D11DeviceContext>>`.
     unsafe impl Send for D3d11SurfaceInner {}
-    // SAFETY: Same invariant — immediate context operations are mutex-guarded.
+    // SAFETY: Same invariant — immediate context operations across capture & surfaces share one mutex.
     unsafe impl Sync for D3d11SurfaceInner {}
 
     impl D3d11SurfaceInner {
@@ -313,16 +322,16 @@ mod ffi {
     }
 
     pub(super) struct DxgiCaptureInner {
-        _com: ComGuard,
-        device: ID3D11Device,
-        context: ID3D11DeviceContext,
+        // Drop order: duplication -> context -> device (children before parent device).
         duplication: IDXGIOutputDuplication,
+        context: Arc<Mutex<ID3D11DeviceContext>>,
+        device: ID3D11Device,
         adapter_luid: u64,
         dirty_buf: Vec<RECT>,
         move_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     }
 
-    // SAFETY: Unique ownership; all methods take `&mut self`.
+    // SAFETY: Unique ownership (`&mut self`); shared immediate context is mutex-guarded via `Arc<Mutex<_>>`.
     unsafe impl Send for DxgiCaptureInner {}
 
     pub(super) struct DxgiCapturedRaw {
@@ -334,7 +343,7 @@ mod ffi {
 
     impl DxgiCaptureInner {
         pub(super) fn start(display_index: u32) -> HwResult<Self> {
-            let com = ComGuard::init_multithreaded();
+            ensure_thread_com_initialized();
             let (device, context, adapter_luid) = create_d3d11_device()?;
 
             let dxgi_dev: IDXGIDevice = device
@@ -354,10 +363,9 @@ mod ffi {
                 .map_err(|e| map_win_err("IDXGIOutput1::DuplicateOutput failed", &e))?;
 
             Ok(Self {
-                _com: com,
-                device,
-                context,
                 duplication,
+                context: Arc::new(Mutex::new(context)),
+                device,
                 adapter_luid,
                 dirty_buf: Vec::with_capacity(64),
                 move_buf: Vec::with_capacity(32),
@@ -514,17 +522,24 @@ mod ffi {
             .map_err(|e| map_win_err("CreateTexture2D GPU copy failed", &e))?;
             let owned_tex = owned_tex
                 .ok_or_else(|| HwError::Surface("CreateTexture2D returned null texture".into()))?;
-            // SAFETY: Both textures live on `self.device` with identical dimensions/format.
-            unsafe { self.context.CopyResource(&owned_tex, &desktop_tex) };
+            {
+                let ctx = self
+                    .context
+                    .lock()
+                    .map_err(|_| HwError::Surface("D3D11 context mutex poisoned".to_owned()))?;
+                // SAFETY: Both textures live on `self.device` with identical dimensions/format;
+                // immediate context access is serialized with all `D3d11SurfaceInner` readbacks.
+                unsafe { ctx.CopyResource(&owned_tex, &desktop_tex) };
+            }
 
             let is_idle =
                 info.AccumulatedFrames == 0 && dirty_rects.is_empty() && move_rects.is_empty();
 
             Ok(DxgiCapturedRaw {
                 surface: D3d11SurfaceInner {
-                    device: self.device.clone(),
-                    context: Mutex::new(self.context.clone()),
                     texture: owned_tex,
+                    context: Arc::clone(&self.context),
+                    device: self.device.clone(),
                     width: src_desc.Width,
                     height: src_desc.Height,
                     pixel_format: PixelFormat::Bgra8,
@@ -560,20 +575,22 @@ mod ffi {
         .map_err(|e| map_win_err("MFTEnumEx failed", &e))?;
 
         let mut selected: Option<IMFTransform> = None;
-        if !activates.is_null() && count > 0 {
-            // SAFETY: `MFTEnumEx` allocated an array of `count` `IMFActivate` pointers via COM allocator.
-            let slice = unsafe { slice::from_raw_parts_mut(activates, count as usize) };
-            for slot in slice.iter_mut() {
-                if let Some(act) = slot.take()
-                    && selected.is_none()
-                {
-                    // SAFETY: Activating the enumerated hardware MFT.
-                    if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
-                        selected = Some(mft);
+        if !activates.is_null() {
+            if count > 0 {
+                // SAFETY: `MFTEnumEx` allocated an array of `count` `IMFActivate` pointers via COM allocator.
+                let slice = unsafe { slice::from_raw_parts_mut(activates, count as usize) };
+                for slot in slice.iter_mut() {
+                    if let Some(act) = slot.take()
+                        && selected.is_none()
+                    {
+                        // SAFETY: Activating the enumerated hardware MFT.
+                        if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
+                            selected = Some(mft);
+                        }
                     }
                 }
             }
-            // SAFETY: Frees the array pointer returned by `MFTEnumEx`.
+            // SAFETY: Always free the non-null array pointer returned by `MFTEnumEx` (even if `count == 0`).
             unsafe { CoTaskMemFree(Some(activates.cast())) };
         }
 
@@ -582,12 +599,91 @@ mod ffi {
         })
     }
 
+    fn prepare_mft_output_buffer(mft: &IMFTransform) -> HwResult<MFT_OUTPUT_DATA_BUFFER> {
+        // SAFETY: Queries whether the MFT allocates its own output samples.
+        let info = unsafe { mft.GetOutputStreamInfo(0) }
+            .map_err(|e| map_win_err("GetOutputStreamInfo failed", &e))?;
+        let provides = (info.dwFlags
+            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
+            != 0;
+        let sample = if provides {
+            None
+        } else {
+            let alloc_size = info.cbSize.max(65_536);
+            // SAFETY: Allocates caller-owned output sample required by sync MFTs.
+            let s = unsafe { MFCreateSample() }
+                .map_err(|e| map_win_err("MFCreateSample (output) failed", &e))?;
+            let b = unsafe { MFCreateMemoryBuffer(alloc_size) }
+                .map_err(|e| map_win_err("MFCreateMemoryBuffer (output) failed", &e))?;
+            unsafe { s.AddBuffer(&b) }
+                .map_err(|e| map_win_err("IMFSample::AddBuffer (output) failed", &e))?;
+            Some(s)
+        };
+        Ok(MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: 0,
+            pSample: ManuallyDrop::new(sample),
+            dwStatus: 0,
+            pEvents: ManuallyDrop::new(None),
+        })
+    }
+
+    fn clamp_u8(v: i32) -> u8 {
+        v.clamp(0, 255) as u8
+    }
+
+    fn nv12_to_bgra(nv12: &[u8], width: u32, height: u32) -> HwResult<Vec<u8>> {
+        let width_px = width as usize;
+        let height_px = height as usize;
+        let y_len = width_px
+            .checked_mul(height_px)
+            .ok_or_else(|| HwError::Surface("NV12 plane dimensions overflow".to_owned()))?;
+        let uv_h = height_px.div_ceil(2);
+        let uv_stride = width_px.div_ceil(2) * 2;
+        let needed = y_len
+            .checked_add(uv_h * uv_stride)
+            .ok_or_else(|| HwError::Surface("NV12 buffer length overflow".to_owned()))?;
+        if nv12.len() < needed {
+            return Err(HwError::Surface(format!(
+                "decoded NV12 buffer too short: need {needed}, got {}",
+                nv12.len()
+            )));
+        }
+
+        let bgra_len = PixelFormat::bgra_byte_len(width, height)?;
+        let mut bgra = vec![0u8; bgra_len];
+        let y_plane = &nv12[..y_len];
+        let uv_plane = &nv12[y_len..];
+
+        // BT.709 video-range Q10 fixed-point NV12 -> BGRA8 conversion.
+        for row in 0..height_px {
+            let y_row = &y_plane[row * width_px..(row + 1) * width_px];
+            let uv_row = &uv_plane[(row >> 1) * uv_stride..];
+            let out_row = &mut bgra[row * width_px * 4..(row + 1) * width_px * 4];
+            for col in 0..width_px {
+                let cx = col >> 1;
+                let luma = i32::from(y_row[col]) - 16;
+                let cb = i32::from(uv_row[cx * 2]) - 128;
+                let cr = i32::from(uv_row[cx * 2 + 1]) - 128;
+                let y_scaled = 1192 * luma + 512;
+                let red = (y_scaled + 1836 * cr) >> 10;
+                let green = (y_scaled - 218 * cb - 546 * cr) >> 10;
+                let blue = (y_scaled + 2163 * cb) >> 10;
+                out_row[col * 4] = clamp_u8(blue);
+                out_row[col * 4 + 1] = clamp_u8(green);
+                out_row[col * 4 + 2] = clamp_u8(red);
+                out_row[col * 4 + 3] = 255;
+            }
+        }
+        Ok(bgra)
+    }
+
     pub(super) struct MfEncoderInner {
-        _com: ComGuard,
-        _mf: MfSessionGuard,
-        _device: ID3D11Device,
-        _dxgi_mgr: IMFDXGIDeviceManager,
+        // Drop order: release MFT, DXGI device manager, and D3D11 device BEFORE `MFShutdown()`.
         mft: IMFTransform,
+        _dxgi_mgr: IMFDXGIDeviceManager,
+        _device: ID3D11Device,
+        _mf: MfSessionGuard,
         width: u32,
         height: u32,
         fps: u32,
@@ -671,7 +767,7 @@ mod ffi {
             bitrate_bps: u32,
             low_latency: bool,
         ) -> HwResult<Self> {
-            let com = ComGuard::init_multithreaded();
+            ensure_thread_com_initialized();
             let mf = MfSessionGuard::startup()?;
             let (device, _ctx, _luid) = create_d3d11_device()?;
 
@@ -723,11 +819,10 @@ mod ffi {
             }
 
             Ok(Self {
-                _com: com,
-                _mf: mf,
-                _device: device,
-                _dxgi_mgr: dxgi_mgr,
                 mft,
+                _dxgi_mgr: dxgi_mgr,
+                _device: device,
+                _mf: mf,
                 width,
                 height,
                 fps,
@@ -765,35 +860,6 @@ mod ffi {
                     codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &raw const val)
                 };
             }
-        }
-
-        fn prepare_output_buffer(&self) -> HwResult<MFT_OUTPUT_DATA_BUFFER> {
-            // SAFETY: Queries whether the MFT allocates its own output samples.
-            let info = unsafe { self.mft.GetOutputStreamInfo(0) }
-                .map_err(|e| map_win_err("GetOutputStreamInfo failed", &e))?;
-            let provides = (info.dwFlags
-                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
-                != 0;
-            let sample = if provides {
-                None
-            } else {
-                let alloc_size = info.cbSize.max(65_536);
-                // SAFETY: Allocates caller-owned output sample required by sync MFTs.
-                let s = unsafe { MFCreateSample() }
-                    .map_err(|e| map_win_err("MFCreateSample (output) failed", &e))?;
-                let b = unsafe { MFCreateMemoryBuffer(alloc_size) }
-                    .map_err(|e| map_win_err("MFCreateMemoryBuffer (output) failed", &e))?;
-                unsafe { s.AddBuffer(&b) }
-                    .map_err(|e| map_win_err("IMFSample::AddBuffer (output) failed", &e))?;
-                Some(s)
-            };
-            Ok(MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(sample),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            })
         }
 
         pub(super) fn encode_texture_or_bgra(
@@ -860,7 +926,7 @@ mod ffi {
                     .map_err(|e| map_win_err("IMFTransform::ProcessInput failed", &e))?;
             }
 
-            let mut out_sample_buf = self.prepare_output_buffer()?;
+            let mut out_sample_buf = prepare_mft_output_buffer(&self.mft)?;
             let mut status = 0u32;
             // SAFETY: Polling MFT output sample.
             let out_res = unsafe {
@@ -915,26 +981,53 @@ mod ffi {
     }
 
     pub(super) struct MfDecoderInner {
-        _com: ComGuard,
-        _mf: MfSessionGuard,
-        _device: ID3D11Device,
-        _dxgi_mgr: IMFDXGIDeviceManager,
+        // Drop order: release MFT, DXGI device manager, and D3D11 device BEFORE `MFShutdown()`.
         mft: IMFTransform,
+        _dxgi_mgr: IMFDXGIDeviceManager,
+        _device: ID3D11Device,
+        _mf: MfSessionGuard,
         width: u32,
         height: u32,
+        output_is_nv12: bool,
     }
 
     // SAFETY: Unique ownership; all mutating methods require `&mut self`.
     unsafe impl Send for MfDecoderInner {}
 
     impl MfDecoderInner {
+        fn select_output_type(mft: &IMFTransform) -> HwResult<bool> {
+            // Prefer ARGB32 (packed BGRA8) when natively offered; fall back to NV12 with
+            // explicit BT.709 software conversion on CPU readback.
+            for (preferred_guid, is_nv12) in
+                [(MFVideoFormat_ARGB32, false), (MFVideoFormat_NV12, true)]
+            {
+                let mut idx = 0u32;
+                loop {
+                    // SAFETY: Enumerating available decoder output types.
+                    let Ok(cand) = (unsafe { mft.GetOutputAvailableType(0, idx) }) else {
+                        break;
+                    };
+                    if let Ok(sub) = unsafe { cand.GetGUID(&MF_MT_SUBTYPE) }
+                        && sub == preferred_guid
+                        && unsafe { mft.SetOutputType(0, &cand, 0) }.is_ok()
+                    {
+                        return Ok(is_nv12);
+                    }
+                    idx = idx.saturating_add(1);
+                }
+            }
+            Err(HwError::Codec(
+                "Windows MF hardware decoder offered neither ARGB32 nor NV12 output".to_owned(),
+            ))
+        }
+
         pub(super) fn create(
             codec: VideoCodec,
             width: u32,
             height: u32,
             low_latency: bool,
         ) -> HwResult<Self> {
-            let com = ComGuard::init_multithreaded();
+            ensure_thread_com_initialized();
             let mf = MfSessionGuard::startup()?;
             let (device, _ctx, _luid) = create_d3d11_device()?;
 
@@ -966,12 +1059,13 @@ mod ffi {
             // SAFETY: Setting compressed input media type on hardware decoder MFT.
             let in_type = unsafe { MFCreateMediaType() }
                 .map_err(|e| map_win_err("MFCreateMediaType (decoder input) failed", &e))?;
+            let codec_guid = codec_to_mf_guid(codec);
             unsafe {
                 in_type
                     .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                     .map_err(|e| map_win_err("SetGUID MAJOR_TYPE", &e))?;
                 in_type
-                    .SetGUID(&MF_MT_SUBTYPE, &codec_to_mf_guid(codec))
+                    .SetGUID(&MF_MT_SUBTYPE, &raw const codec_guid)
                     .map_err(|e| map_win_err("SetGUID SUBTYPE", &e))?;
                 in_type
                     .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_pair(width, height))
@@ -980,21 +1074,7 @@ mod ffi {
                     .map_err(|e| map_win_err("decoder SetInputType failed", &e))?;
             }
 
-            // Select first supported NV12 / ARGB32 output media type.
-            let mut idx = 0u32;
-            loop {
-                // SAFETY: Enumerating available decoder output types.
-                let Ok(cand) = (unsafe { mft.GetOutputAvailableType(0, idx) }) else {
-                    break;
-                };
-                if let Ok(sub) = unsafe { cand.GetGUID(&MF_MT_SUBTYPE) }
-                    && (sub == MFVideoFormat_NV12 || sub == MFVideoFormat_ARGB32)
-                    && unsafe { mft.SetOutputType(0, &cand, 0) }.is_ok()
-                {
-                    break;
-                }
-                idx = idx.saturating_add(1);
-            }
+            let output_is_nv12 = Self::select_output_type(&mft)?;
 
             // SAFETY: Notifying decoder MFT that streaming has started.
             unsafe {
@@ -1003,13 +1083,13 @@ mod ffi {
             }
 
             Ok(Self {
-                _com: com,
-                _mf: mf,
-                _device: device,
-                _dxgi_mgr: dxgi_mgr,
                 mft,
+                _dxgi_mgr: dxgi_mgr,
+                _device: device,
+                _mf: mf,
                 width,
                 height,
+                output_is_nv12,
             })
         }
 
@@ -1048,12 +1128,7 @@ mod ffi {
                     .map_err(|e| map_win_err("decoder ProcessInput failed", &e))?;
             }
 
-            let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(None),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            };
+            let mut out_buf = prepare_mft_output_buffer(&self.mft)?;
             let mut status = 0u32;
             // SAFETY: Polling decoded frame from hardware MFT.
             let out_res = unsafe {
@@ -1066,10 +1141,9 @@ mod ffi {
 
             match out_res {
                 Ok(()) => {}
-                Err(e)
-                    if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT
-                        || e.code() == MF_E_TRANSFORM_STREAM_CHANGE =>
-                {
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    self.output_is_nv12 = Self::select_output_type(&self.mft)?;
                     return Ok(None);
                 }
                 Err(e) => return Err(map_win_err("decoder ProcessOutput failed", &e)),
@@ -1094,11 +1168,18 @@ mod ffi {
             // SAFETY: Paired unlock.
             let _ = unsafe { contiguous.Unlock() };
 
-            let bgra_len = PixelFormat::bgra_byte_len(self.width, self.height)?;
-            let mut bgra = vec![0u8; bgra_len];
-            if raw.len() >= bgra_len {
-                bgra.copy_from_slice(&raw[..bgra_len]);
-            }
+            let bgra = if self.output_is_nv12 {
+                nv12_to_bgra(&raw, self.width, self.height)?
+            } else {
+                let bgra_len = PixelFormat::bgra_byte_len(self.width, self.height)?;
+                if raw.len() < bgra_len {
+                    return Err(HwError::Surface(format!(
+                        "decoded ARGB32 buffer too short: need {bgra_len}, got {}",
+                        raw.len()
+                    )));
+                }
+                raw[..bgra_len].to_vec()
+            };
 
             let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
             Ok(Some(MfDecodedRaw {
@@ -1306,6 +1387,15 @@ impl HardwareVideoEncoder for WinMfVideoEncoder {
             return Err(HwError::InvalidInput(format!(
                 "frame dimensions {}x{} do not match encoder {}x{}",
                 frame.width, frame.height, self.config.width, self.config.height
+            )));
+        }
+        if frame.surface.width() != frame.width || frame.surface.height() != frame.height {
+            return Err(HwError::InvalidInput(format!(
+                "surface dimensions {}x{} do not match frame metadata {}x{}",
+                frame.surface.width(),
+                frame.surface.height(),
+                frame.width,
+                frame.height
             )));
         }
 
