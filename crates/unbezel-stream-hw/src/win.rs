@@ -2046,8 +2046,16 @@ mod ffi {
 
         pub(super) fn flush(&mut self) {
             self.pending_need_input = 0;
-            // SAFETY: Standard MFT flush command.
-            let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+            // SAFETY: Standard MFT flush command; restart async MFTs so they resume emitting
+            // `METransformNeedInput` on the next frame instead of blocking forever on `GetEvent`.
+            unsafe {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                if self.async_gen.is_some() {
+                    let _ = self
+                        .mft
+                        .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                }
+            }
         }
     }
 
@@ -3028,8 +3036,16 @@ mod ffi {
             self.pending_need_input = 0;
             self.pending_have_output = 0;
             self.produced_any_frame = false;
-            // SAFETY: Standard MFT flush command to reset decoder state for next GOP.
-            let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+            // SAFETY: Standard MFT flush command; restart async decoder MFTs so they resume
+            // emitting `METransformNeedInput` on the next access unit.
+            unsafe {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                if self.async_gen.is_some() {
+                    let _ = self
+                        .mft
+                        .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                }
+            }
             drained
         }
     }
@@ -3344,7 +3360,9 @@ impl WinMfVideoEncoder {
                 else {
                     return Ok(Vec::new());
                 };
-                (bytes, latency_us, force_mf_idr, mark_ltr_slot.is_some())
+                // Media Foundation MFTs do not mark P-frames as hardware LTR references; keyframes
+                // still receive `is_ltr = true` inside `package_annex_b_slices`.
+                (bytes, latency_us, force_mf_idr, false)
             }
         };
 
@@ -3455,13 +3473,79 @@ impl HardwareVideoEncoder for WinMfVideoEncoder {
     }
 }
 
+/// Order-safe multi-slice Annex-B access-unit reassembler for [`WinMfVideoDecoder`].
+#[derive(Default)]
+struct MultiSliceAuReassembler {
+    frame_id: Option<u64>,
+    expected_slices: u8,
+    received_slices: u8,
+    slots: Vec<Option<Vec<u8>>>,
+    assembled: Vec<u8>,
+}
+
+impl MultiSliceAuReassembler {
+    fn clear(&mut self) {
+        self.frame_id = None;
+        self.expected_slices = 0;
+        self.received_slices = 0;
+        self.slots.clear();
+        self.assembled.clear();
+    }
+
+    /// Inserts one slice of a multi-slice frame into its `slice_id` slot.
+    ///
+    /// Returns `Ok(Some(&[u8]))` only once all `0..slice_count` slices for `frame_id` have
+    /// arrived, concatenated in exact slice order `0..slice_count`. Out-of-order arrivals are
+    /// reordered transparently; missing slices never trigger an incomplete decode.
+    fn push(
+        &mut self,
+        frame_id: u64,
+        slice_id: u8,
+        slice_count: u8,
+        payload: &[u8],
+    ) -> HwResult<Option<&[u8]>> {
+        if slice_count == 0 || slice_id >= slice_count {
+            return Err(HwError::InvalidInput(format!(
+                "invalid slice header: slice_id={slice_id} for slice_count={slice_count}"
+            )));
+        }
+
+        if self.frame_id != Some(frame_id) || self.expected_slices != slice_count {
+            self.frame_id = Some(frame_id);
+            self.expected_slices = slice_count;
+            self.received_slices = 0;
+            self.slots.clear();
+            self.slots.resize_with(usize::from(slice_count), || None);
+        }
+
+        let slot = &mut self.slots[usize::from(slice_id)];
+        if slot.is_none() {
+            self.received_slices = self.received_slices.saturating_add(1);
+        }
+        *slot = Some(payload.to_vec());
+
+        if self.received_slices < slice_count {
+            return Ok(None);
+        }
+
+        self.assembled.clear();
+        for part in self.slots.iter().flatten() {
+            self.assembled.extend_from_slice(part);
+        }
+        self.frame_id = None;
+        self.expected_slices = 0;
+        self.received_slices = 0;
+        self.slots.clear();
+        Ok(Some(&self.assembled))
+    }
+}
+
 /// Windows Media Foundation + D3D11 async low-latency hardware video decoder.
 pub struct WinMfVideoDecoder {
     config: DecodeConfig,
     inner: ffi::MfDecoderInner,
-    /// Reusable access-unit reassembly buffer used only when `slice.slice_count > 1`.
-    au_buf: Vec<u8>,
-    au_frame_id: Option<u64>,
+    /// Order-safe access-unit reassembler used only when `slice.slice_count > 1`.
+    au_reassembler: MultiSliceAuReassembler,
     /// FIFO correlation queue pairing submitted access units with decoded frames across async DPB delay.
     in_flight_meta: VecDeque<(u64, u64)>,
     last_frame_id: u64,
@@ -3492,8 +3576,7 @@ impl WinMfVideoDecoder {
         Ok(Self {
             config,
             inner,
-            au_buf: Vec::new(),
-            au_frame_id: None,
+            au_reassembler: MultiSliceAuReassembler::default(),
             in_flight_meta: VecDeque::with_capacity(8),
             last_frame_id: 0,
             last_capture_ts_us: 0,
@@ -3555,33 +3638,35 @@ impl HardwareVideoDecoder for WinMfVideoDecoder {
                 slice.codec, self.config.codec
             )));
         }
+        if slice.slice_count == 0 || slice.slice_id >= slice.slice_count {
+            return Err(HwError::InvalidInput(format!(
+                "invalid slice index: slice_id={} for slice_count={}",
+                slice.slice_id, slice.slice_count
+            )));
+        }
 
         self.last_frame_id = slice.frame_id;
         self.last_capture_ts_us = slice.capture_ts_us;
 
-        let decoded = if slice.slice_count <= 1 {
-            self.au_buf.clear();
-            self.au_frame_id = None;
-            self.record_in_flight(slice.frame_id, slice.capture_ts_us);
-            self.inner
-                .decode_annex_b(&slice.payload, slice.capture_ts_us)?
-        } else {
-            // Reassemble multi-slice frames into a complete Annex-B access unit before feeding
-            // Windows MF hardware decoders (zero copy for single-slice streams above).
-            if self.au_frame_id != Some(slice.frame_id) {
-                self.au_buf.clear();
-                self.au_frame_id = Some(slice.frame_id);
-            }
-            self.au_buf.extend_from_slice(&slice.payload);
-            if slice.slice_id.saturating_add(1) < slice.slice_count {
-                return Ok(None);
-            }
-            self.au_frame_id = None;
-            self.record_in_flight(slice.frame_id, slice.capture_ts_us);
+        let decoded = if slice.slice_count == 1 {
+            self.au_reassembler.clear();
             let res = self
                 .inner
-                .decode_annex_b(&self.au_buf, slice.capture_ts_us)?;
-            self.au_buf.clear();
+                .decode_annex_b(&slice.payload, slice.capture_ts_us)?;
+            self.record_in_flight(slice.frame_id, slice.capture_ts_us);
+            res
+        } else {
+            let Some(assembled) = self.au_reassembler.push(
+                slice.frame_id,
+                slice.slice_id,
+                slice.slice_count,
+                &slice.payload,
+            )?
+            else {
+                return Ok(None);
+            };
+            let res = self.inner.decode_annex_b(assembled, slice.capture_ts_us)?;
+            self.record_in_flight(slice.frame_id, slice.capture_ts_us);
             res
         };
 
@@ -3593,8 +3678,7 @@ impl HardwareVideoDecoder for WinMfVideoDecoder {
     }
 
     fn flush(&mut self) -> HwResult<Vec<DecodedFrame>> {
-        self.au_buf.clear();
-        self.au_frame_id = None;
+        self.au_reassembler.clear();
         let drained = self.inner.flush();
         let mut frames = Vec::with_capacity(drained.len());
         for raw in drained {
@@ -3603,5 +3687,37 @@ impl HardwareVideoDecoder for WinMfVideoDecoder {
         }
         self.in_flight_meta.clear();
         Ok(frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_slice_reassembler_reorders_and_rejects_invalid_or_incomplete() {
+        let mut r = MultiSliceAuReassembler::default();
+        assert!(r.push(1, 0, 0, &[1]).is_err());
+        assert!(r.push(1, 4, 4, &[1]).is_err());
+
+        // Out-of-order slices (2, 0, 3, 1) reassemble strictly as 0, 1, 2, 3.
+        assert!(r.push(10, 2, 4, b"CC").expect("s2").is_none());
+        assert!(r.push(10, 0, 4, b"AA").expect("s0").is_none());
+        assert!(r.push(10, 3, 4, b"DD").expect("s3").is_none());
+        // Duplicate slice_id 3 must not prematurely trigger decode.
+        assert!(r.push(10, 3, 4, b"DD").expect("s3 dup").is_none());
+        let complete = r.push(10, 1, 4, b"BB").expect("s1").expect("assembled");
+        assert_eq!(complete, b"AABBCCDD");
+
+        // Dropped slice 0 followed by slice 1..3 must NOT emit an incomplete frame.
+        assert!(r.push(11, 1, 4, b"1").expect("f11 s1").is_none());
+        assert!(r.push(11, 2, 4, b"2").expect("f11 s2").is_none());
+        assert!(r.push(11, 3, 4, b"3").expect("f11 s3").is_none());
+        // New frame resets incomplete frame 11 cleanly.
+        assert!(r.push(12, 0, 2, b"X").expect("f12 s0").is_none());
+        assert_eq!(
+            r.push(12, 1, 2, b"Y").expect("f12 s1").expect("f12 done"),
+            b"XY"
+        );
     }
 }

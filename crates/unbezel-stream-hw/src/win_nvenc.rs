@@ -282,9 +282,10 @@ mod ffi {
         ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
-        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
-        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_RATIONAL,
+        DXGI_SAMPLE_DESC,
     };
     use windows_core::{GUID, Interface};
 
@@ -699,7 +700,8 @@ mod ffi {
         encode_config: *mut NvEncConfig,
         max_encode_width: u32,
         max_encode_height: u32,
-        max_me_hint_counts_per_block: [u32; 2],
+        /// Two 16-byte `NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE` structs (32 bytes total).
+        max_me_hint_counts_per_block: [u32; 8],
         tuning_info: u32,
         buffer_format: u32,
         reserved: [u32; 287],
@@ -764,7 +766,6 @@ mod ffi {
     struct NvEncTimeCode {
         display_pic_struct: u32,
         clock_timestamp: [NvEncClockTimestampSet; 3],
-        skip_clock_timestamp_insertion: u32,
     }
 
     #[repr(C)]
@@ -772,6 +773,11 @@ mod ffi {
     struct NvEncPicParamsH264 {
         display_poc_syntax: u32,
         reserved3: u32,
+        ref_pic_flag: u32,
+        colour_plane_id: u32,
+        force_intra_refresh_with_frame_cnt: u32,
+        /// Bit 0: constrainedFrame, Bit 1: sliceModeDataUpdate,
+        /// Bit 2: ltrMarkFrame, Bit 3: ltrUseFrames.
         bitfields: u32,
         slice_type_data: *mut u8,
         slice_type_array_cnt: u32,
@@ -786,7 +792,7 @@ mod ffi {
         force_intra_slice_idx: *mut u32,
         h264_ext_pic_params: [u32; 32],
         time_code: NvEncTimeCode,
-        reserved: [u32; 202],
+        reserved: [u32; 203],
         reserved2: [*mut c_void; 61],
     }
 
@@ -794,6 +800,11 @@ mod ffi {
     #[derive(Clone, Copy)]
     struct NvEncPicParamsHevc {
         display_poc_syntax: u32,
+        ref_pic_flag: u32,
+        temporal_id: u32,
+        force_intra_refresh_with_frame_cnt: u32,
+        /// Bit 0: constrainedFrame, Bit 1: sliceModeDataUpdate,
+        /// Bit 2: ltrMarkFrame, Bit 3: ltrUseFrames.
         bitfields: u32,
         slice_type_data: *mut u8,
         slice_type_array_cnt: u32,
@@ -806,13 +817,8 @@ mod ffi {
         reserved: u32,
         sei_payload_array: *mut c_void,
         time_code: NvEncTimeCode,
-        num_temporal_layers: u32,
-        view_id: u32,
-        p_3d_reference_display_info: *mut c_void,
-        p_max_cll: *mut c_void,
-        p_mastering_display: *mut c_void,
-        reserved2: [u32; 234],
-        reserved3: [*mut c_void; 58],
+        reserved2: [u32; 237],
+        reserved3: [*mut c_void; 61],
     }
 
     #[repr(C)]
@@ -820,6 +826,8 @@ mod ffi {
     union NvEncCodecPicParams {
         h264_pic_params: NvEncPicParamsH264,
         hevc_pic_params: NvEncPicParamsHevc,
+        /// Matches `NV_ENC_PIC_PARAMS_AV1` union size (1552 bytes) in API 12.0.
+        av1_pad: [u64; 194],
         reserved: [u32; 256],
     }
 
@@ -840,11 +848,11 @@ mod ffi {
         picture_struct: u32,
         picture_type: u32,
         codec_pic_params: NvEncCodecPicParams,
-        me_hint_counts_per_block: [u32; 2],
+        /// Two 16-byte `NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE` structs (32 bytes total).
+        me_hint_counts_per_block: [u32; 8],
         me_external_hints: *mut c_void,
         reserved1: [u32; 6],
         reserved2: [*mut c_void; 2],
-        reserved5: [*mut c_void; 2],
         qp_delta_map: *mut i8,
         qp_delta_map_size: u32,
         reserved_bit_fields: u32,
@@ -852,10 +860,8 @@ mod ffi {
         alpha_buffer: *mut c_void,
         me_external_sb_hints: *mut c_void,
         me_sb_hints_count: u32,
-        state_buffer_idx: u32,
-        output_recon_buffer: *mut c_void,
-        reserved3: [u32; 284],
-        reserved6: [*mut c_void; 57],
+        reserved3: [u32; 285],
+        reserved4: [*mut c_void; 58],
     }
 
     #[repr(C)]
@@ -884,26 +890,43 @@ mod ffi {
         average_mv_x: i32,
         average_mv_y: i32,
         alpha_layer_size_in_bytes: u32,
-        output_stats_ptr_size: u32,
-        reserved_pad: u32,
-        output_stats_ptr: *mut c_void,
-        frame_idx_display: u32,
-        reserved1: [u32; 219],
-        reserved2: [*mut c_void; 63],
+        reserved1: [u32; 218],
+        reserved2: [*mut c_void; 64],
     }
 
-    // Compile-time ABI layout invariants against NVIDIA Video Codec SDK v12/v13 C headers.
+    // Compile-time ABI layout & field-offset assertions verified against `nvEncodeAPI.h` v12.0
+    // on `x86_64-pc-windows-msvc`.
     const _: () = {
-        assert!(std::mem::size_of::<NvEncRcParams>() == 128);
-        assert!(std::mem::size_of::<NvEncVuiParameters>() == 112);
-        assert!(std::mem::size_of::<NvEncTimeCode>() == 32);
-        assert!(std::mem::size_of::<NvEncConfigH264>() == 1792);
-        assert!(std::mem::size_of::<NvEncConfigHevc>() == 1560);
-        assert!(std::mem::size_of::<NvEncConfig>() == 3584);
-        assert!(std::mem::size_of::<NvEncPicParamsH264>() == 1528);
-        assert!(std::mem::size_of::<NvEncPicParamsHevc>() == 1520);
-        assert!(std::mem::size_of::<NvEncPicParams>() == 3328);
-        assert!(std::mem::size_of::<NvEncLockBitstream>() == 1560);
+        use std::mem::{offset_of, size_of};
+
+        assert!(size_of::<NvEncRcParams>() == 128);
+        assert!(size_of::<NvEncVuiParameters>() == 112);
+        assert!(size_of::<NvEncTimeCode>() == 28);
+        assert!(size_of::<NvEncConfigH264>() == 1792);
+        assert!(size_of::<NvEncConfigHevc>() == 1560);
+        assert!(size_of::<NvEncConfig>() == 3584);
+
+        assert!(size_of::<NvEncInitializeParams>() == 1808);
+        assert!(offset_of!(NvEncInitializeParams, tuning_info) == 136);
+        assert!(offset_of!(NvEncInitializeParams, buffer_format) == 140);
+        assert!(size_of::<NvEncReconfigureParams>() == 1824);
+
+        assert!(size_of::<NvEncPicParamsH264>() == 1536);
+        assert!(offset_of!(NvEncPicParamsH264, slice_mode) == 48);
+        assert!(offset_of!(NvEncPicParamsH264, ltr_mark_frame_idx) == 56);
+        assert!(offset_of!(NvEncPicParamsH264, ltr_use_frame_bitmap) == 60);
+
+        assert!(size_of::<NvEncPicParamsHevc>() == 1536);
+        assert!(offset_of!(NvEncPicParamsHevc, slice_mode) == 36);
+        assert!(offset_of!(NvEncPicParamsHevc, ltr_mark_frame_idx) == 44);
+        assert!(offset_of!(NvEncPicParamsHevc, ltr_use_frame_bitmap) == 48);
+
+        assert!(size_of::<NvEncCodecPicParams>() == 1552);
+        assert!(size_of::<NvEncPicParams>() == 3360);
+        assert!(offset_of!(NvEncPicParams, codec_pic_params) == 80);
+        assert!(offset_of!(NvEncPicParams, me_hint_counts_per_block) == 1632);
+
+        assert!(size_of::<NvEncLockBitstream>() == 1544);
     };
 
     fn map_nvenc_err(ctx: &str, status: NvencStatus) -> HwError {
@@ -993,9 +1016,9 @@ mod ffi {
                 api,
                 config: nvenc_struct_version_ext(api, 8),
                 init_params: nvenc_struct_version_ext(api, 5),
-                register_res: nvenc_struct_version(api, 3),
-                pic_params: nvenc_struct_version_ext(api, 4),
-                lock_bitstream: nvenc_struct_version(api, 1),
+                register_res: nvenc_struct_version(api, 4),
+                pic_params: nvenc_struct_version_ext(api, 6),
+                lock_bitstream: nvenc_struct_version(api, 2),
             }
         }
     }
@@ -1126,6 +1149,7 @@ mod ffi {
             width: u32,
             height: u32,
             fps: u32,
+            output_is_rgb: bool,
             hdr: bool,
         ) -> HwResult<Self> {
             let video_device: ID3D11VideoDevice = device
@@ -1160,10 +1184,15 @@ mod ffi {
             let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
                 .map_err(|e| map_win_err("NVENC CreateVideoProcessor", &e))?;
 
-            // RGB full-range (0..255) -> YCbCr BT.709 studio-range (or Rec.2020 PQ via VideoContext1).
+            // Input is always full-range RGB BGRA8; output is full-range RGB for `R10G10B10A2`
+            // (`VpAbgr10`) or studio-range YCbCr BT.709 for `NV12`/`P010`.
             let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
-            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                _bitfield: (1 << 2) | (1 << 4),
+            let out_cs = if output_is_rgb {
+                D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 }
+            } else {
+                D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (1 << 4),
+                }
             };
             // SAFETY: Valid processor and color space structs.
             unsafe {
@@ -1171,6 +1200,11 @@ mod ffi {
                 video_ctx.VideoProcessorSetOutputColorSpace(&processor, &raw const out_cs);
             }
             if hdr && let Ok(video_ctx1) = video_ctx.cast::<ID3D11VideoContext1>() {
+                let hdr_out_cs = if output_is_rgb {
+                    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                } else {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+                };
                 // SAFETY: Configures Rec.2020 PQ output colorimetry on D3D11.1+ drivers.
                 unsafe {
                     video_ctx1.VideoProcessorSetStreamColorSpace1(
@@ -1178,10 +1212,7 @@ mod ffi {
                         0,
                         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                     );
-                    video_ctx1.VideoProcessorSetOutputColorSpace1(
-                        &processor,
-                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
-                    );
+                    video_ctx1.VideoProcessorSetOutputColorSpace1(&processor, hdr_out_cs);
                 }
             }
 
@@ -1760,6 +1791,7 @@ mod ffi {
                     config.width,
                     config.height,
                     config.fps,
+                    true,
                     color_profile.hdr,
                 )?;
                 (NvencInputMode::VpAbgr10, Some(gpu_vp))
@@ -1772,6 +1804,7 @@ mod ffi {
                     config.width,
                     config.height,
                     config.fps,
+                    false,
                     color_profile.hdr,
                 )?;
                 (NvencInputMode::VpP010, Some(gpu_vp))
@@ -1782,6 +1815,7 @@ mod ffi {
                     config.width,
                     config.height,
                     config.fps,
+                    false,
                     color_profile.hdr,
                 ) {
                     Ok(gpu_vp) => (NvencInputMode::VpNv12, Some(gpu_vp)),
@@ -1892,8 +1926,8 @@ mod ffi {
                 let mut reg_status = NV_ENC_ERR_INVALID_VERSION;
                 let candidate_vers = if slot_idx == 0 {
                     [
-                        nvenc_struct_version(versions.api, 3),
                         nvenc_struct_version(versions.api, 4),
+                        nvenc_struct_version(versions.api, 3),
                         nvenc_struct_version(versions.api, 5),
                     ]
                 } else {
@@ -2286,11 +2320,11 @@ mod ffi {
                         h264.slice_mode_data = u32::from(self.slice_count);
                     }
                     if let Some((_, ltr_idx)) = mark_ltr_idx {
-                        h264.bitfields |= 1u32 << 6; // ltrMarkFrame
+                        h264.bitfields |= 1u32 << 2; // ltrMarkFrame (bit 2)
                         h264.ltr_mark_frame_idx = ltr_idx;
                     }
                     if use_ltr_bitmap != 0 && !effective_force_idr {
-                        h264.bitfields |= 1u32 << 7; // ltrUseFrames
+                        h264.bitfields |= 1u32 << 3; // ltrUseFrames (bit 3)
                         h264.ltr_use_frame_bitmap = use_ltr_bitmap;
                     }
                 }
@@ -2302,11 +2336,11 @@ mod ffi {
                         hevc.slice_mode_data = u32::from(self.slice_count);
                     }
                     if let Some((_, ltr_idx)) = mark_ltr_idx {
-                        hevc.bitfields |= 1u32 << 7; // ltrMarkFrame (HEVC bit 7)
+                        hevc.bitfields |= 1u32 << 2; // ltrMarkFrame (bit 2)
                         hevc.ltr_mark_frame_idx = ltr_idx;
                     }
                     if use_ltr_bitmap != 0 && !effective_force_idr {
-                        hevc.bitfields |= 1u32 << 8; // ltrUseFrames (HEVC bit 8)
+                        hevc.bitfields |= 1u32 << 3; // ltrUseFrames (bit 3)
                         hevc.ltr_use_frame_bitmap = use_ltr_bitmap;
                     }
                 }
@@ -2317,7 +2351,7 @@ mod ffi {
             let pic_vers = if self.frame_idx == 0 {
                 [
                     self.versions.pic_params,
-                    nvenc_struct_version_ext(self.versions.api, 6),
+                    nvenc_struct_version_ext(self.versions.api, 4),
                     nvenc_struct_version_ext(self.versions.api, 7),
                 ]
             } else {
@@ -2353,10 +2387,15 @@ mod ffi {
             let lock_vers = if self.frame_idx == 0 {
                 [
                     self.versions.lock_bitstream,
+                    nvenc_struct_version(self.versions.api, 1),
                     nvenc_struct_version_ext(self.versions.api, 2),
                 ]
             } else {
-                [self.versions.lock_bitstream, self.versions.lock_bitstream]
+                [
+                    self.versions.lock_bitstream,
+                    self.versions.lock_bitstream,
+                    self.versions.lock_bitstream,
+                ]
             };
             let mut lock_status = NV_ENC_ERR_INVALID_VERSION;
             for ver in lock_vers {
