@@ -37,7 +37,7 @@ use unbezel_runtime::{
 };
 use unbezel_transport::{NodeIdentity, PeerSession, QuicConfig, QuicNode, TrustStore};
 
-use crate::budget::{GateCategory, GateCheckResult, GateStatus, M0Budget};
+use crate::budget::{GateCategory, GateCheckResult, GateStatus, GateValue, M0Budget};
 
 const ZERO_RTT_CYCLES: u32 = 3;
 const ZERO_RTT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -71,10 +71,10 @@ pub fn run_wave2_gates(budget: &M0Budget, enforce_in_debug: bool) -> Vec<GateChe
         return vec![GateCheckResult {
             name: "wave2.release_required".to_owned(),
             category: GateCategory::Stability,
-            measured: 0,
+            measured: GateValue::ZERO,
             unit: "-".to_owned(),
-            target: 0,
-            hard_gate: 0,
+            target: GateValue::ZERO,
+            hard_gate: GateValue::ZERO,
             lower_is_better: true,
             detail: "run with `cargo perf-gate` (--release) to enforce Wave-2 gates".to_owned(),
             status: GateStatus::SkippedDebug,
@@ -94,14 +94,7 @@ pub fn run_wave2_gates(budget: &M0Budget, enforce_in_debug: bool) -> Vec<GateChe
         let glare = measure_glare_reconnect_convergence(budget).await;
         let native_cap = measure_native_capture(budget).await;
 
-        vec![
-            zero_rtt,
-            compressible,
-            large_64mb,
-            chaos,
-            glare,
-            native_cap,
-        ]
+        vec![zero_rtt, compressible, large_64mb, chaos, glare, native_cap]
     })
 }
 
@@ -321,7 +314,8 @@ async fn run_shelf_file_transfer_gate(
     target_mib_s: u64,
     min_mib_s: u64,
 ) -> GateCheckResult {
-    let temp_dir = std::env::temp_dir().join(format!("unbezel-perf-{dir_tag}-{}", std::process::id()));
+    let temp_dir =
+        std::env::temp_dir().join(format!("unbezel-perf-{dir_tag}-{}", std::process::id()));
     let win_inbox = temp_dir.join("win-inbox");
     let mac_inbox = temp_dir.join("mac-inbox");
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -806,9 +800,8 @@ fn enqueue_chaos_packet(
     }
 
     let now = time::Instant::now();
-    let base_jitter = Duration::from_millis(
-        CHAOS_JITTER_MIN_MS + (rng.next_u64() % CHAOS_JITTER_SPAN_MS),
-    );
+    let base_jitter =
+        Duration::from_millis(CHAOS_JITTER_MIN_MS + (rng.next_u64() % CHAOS_JITTER_SPAN_MS));
     let max_normal = now + Duration::from_millis(CHAOS_JITTER_MIN_MS + CHAOS_JITTER_SPAN_MS - 1);
     // Preserve FIFO ordering across the 95% non-reordered packets while applying 2-8ms jitter,
     // so reordering rate stays faithfully ~5% rather than degrading bursts into ~50% chaos.
@@ -1050,8 +1043,8 @@ async fn run_chaos_workload(
     // 150 PointerDelta(dx=1.0, dy=0.5) from (800, 600) with ~3% drop lands near (~945, ~672).
     // Stale PointerWarp(seq=20) targets (10, 10); rejecting it keeps cursor cleanly inside expected band.
     let deltas_progressed = final_cursor.0 > 850.0 && final_cursor.1 > 625.0;
-    let stale_cursor = !(800.0..=1_000.0).contains(&final_cursor.0)
-        || !(600.0..=720.0).contains(&final_cursor.1);
+    let stale_cursor =
+        !(800.0..=1_000.0).contains(&final_cursor.0) || !(600.0..=720.0).contains(&final_cursor.1);
     let stale_warp_anomalies =
         u64::from(!warp_50_applied || saw_stale_jump || stale_cursor || !deltas_progressed);
 
@@ -1328,9 +1321,7 @@ async fn measure_glare_reconnect_convergence(budget: &M0Budget) -> GateCheckResu
     };
 
     let detail = if let Some(err) = first_failure {
-        format!(
-            "failed={failed_rounds}/{GLARE_ROUNDS} | rounds={round_results:?}ms | {err}"
-        )
+        format!("failed={failed_rounds}/{GLARE_ROUNDS} | rounds={round_results:?}ms | {err}")
     } else {
         format!(
             "3/3 simultaneous glare races converged cleanly | rounds={round_results:?}ms (includes 50ms cascade settle + bidirectional GetRemoteState)"
@@ -1632,9 +1623,7 @@ async fn connect_pair(
     peer_node: &QuicNode,
 ) -> (PeerSession, PeerSession) {
     let (accepted, connected) = tokio::join!(hub_node.accept(), peer_node.connect(hub_addr));
-    let hub_side = accepted
-        .expect("hub accept")
-        .expect("hub accepted session");
+    let hub_side = accepted.expect("hub accept").expect("hub accepted session");
     let peer_side = connected.expect("peer connect");
     (hub_side, peer_side)
 }
@@ -1716,10 +1705,10 @@ fn eval_upper(
     GateCheckResult {
         name: name.to_owned(),
         category,
-        measured,
+        measured: GateValue::Int(measured),
         unit: unit.to_owned(),
-        target,
-        hard_gate,
+        target: GateValue::Int(target),
+        hard_gate: GateValue::Int(hard_gate),
         lower_is_better: true,
         detail: detail.into(),
         status,
@@ -1745,10 +1734,10 @@ fn eval_lower(
     GateCheckResult {
         name: name.to_owned(),
         category,
-        measured,
+        measured: GateValue::Int(measured),
         unit: unit.to_owned(),
-        target,
-        hard_gate,
+        target: GateValue::Int(target),
+        hard_gate: GateValue::Int(hard_gate),
         lower_is_better: false,
         detail: detail.into(),
         status,
@@ -1766,10 +1755,10 @@ fn skipped_unavailable(
     GateCheckResult {
         name: name.to_owned(),
         category,
-        measured: 0,
+        measured: GateValue::ZERO,
         unit: unit.to_owned(),
-        target,
-        hard_gate,
+        target: GateValue::Int(target),
+        hard_gate: GateValue::Int(hard_gate),
         lower_is_better: true,
         detail: detail.into(),
         status: GateStatus::SkippedUnavailable,
@@ -1839,8 +1828,11 @@ mod tests {
             let mut seqs = Vec::new();
             let mut buf = [0u8; 64];
             let deadline = time::Instant::now() + Duration::from_millis(600);
-            while let Ok(Ok((n, _))) =
-                timeout(deadline.saturating_duration_since(time::Instant::now()), server.recv_from(&mut buf)).await
+            while let Ok(Ok((n, _))) = timeout(
+                deadline.saturating_duration_since(time::Instant::now()),
+                server.recv_from(&mut buf),
+            )
+            .await
             {
                 if n >= 4 {
                     seqs.push(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]));
@@ -1861,8 +1853,14 @@ mod tests {
         proxy.shutdown();
 
         assert!(fwd >= 250, "expected most packets forwarded, got {fwd}");
-        assert!(dropped > 0, "expected deterministic ~3% packet drops, got 0");
-        assert!(reordered > 0, "expected deterministic ~5% packet reorders, got 0");
+        assert!(
+            dropped > 0,
+            "expected deterministic ~3% packet drops, got 0"
+        );
+        assert!(
+            reordered > 0,
+            "expected deterministic ~5% packet reorders, got 0"
+        );
         let inversions = received.windows(2).filter(|w| w[0] > w[1]).count();
         assert!(
             inversions > 0,

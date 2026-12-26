@@ -14,6 +14,12 @@ unbezel-core.workspace = true
 unbezel-platform.workspace = true
 unbezel-proto.workspace = true
 unbezel-runtime.workspace = true
+unbezel-stream.workspace = true
+unbezel-stream-core.workspace = true
+unbezel-stream-hw.workspace = true
+unbezel-stream-hybrid.workspace = true
+unbezel-stream-proto.workspace = true
+unbezel-stream-transport.workspace = true
 unbezel-transport.workspace = true
 
 [lints]

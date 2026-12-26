@@ -32,7 +32,7 @@ use unbezel_runtime::{
 };
 use unbezel_transport::{NodeIdentity, PeerSession, QuicConfig, QuicNode, TrustStore};
 
-use crate::budget::{GateCategory, GateCheckResult, GateStatus, M0Budget};
+use crate::budget::{GateCategory, GateCheckResult, GateStatus, GateValue, M0Budget};
 
 const CONCURRENT_BULK_BYTES: usize = 32 * 1024 * 1024;
 const SLOW_PEER_TIMEOUT_MS: u64 = 3_000;
@@ -49,10 +49,10 @@ pub fn run_stability_and_platform_gates(
         return vec![GateCheckResult {
             name: "stability.release_required".to_owned(),
             category: GateCategory::Stability,
-            measured: 0,
+            measured: GateValue::ZERO,
             unit: "-".to_owned(),
-            target: 0,
-            hard_gate: 0,
+            target: GateValue::ZERO,
+            hard_gate: GateValue::ZERO,
             lower_is_better: true,
             detail: "run with `cargo perf-gate` (--release) to enforce stability & platform gates"
                 .to_owned(),
@@ -150,8 +150,8 @@ async fn measure_bulk_concurrent_screenshot(budget: &M0Budget) -> GateCheckResul
         timeout(Duration::from_secs(5), file_task).await,
         Ok(Ok(Ok(_)))
     );
-    let file_landed = wait_for_shelf_received(&mut hub, PayloadId(7001), Duration::from_secs(5))
-        .await;
+    let file_landed =
+        wait_for_shelf_received(&mut hub, PayloadId(7001), Duration::from_secs(5)).await;
     let file_ms = file_start.elapsed().as_millis();
 
     peer_responder.abort();
@@ -233,7 +233,10 @@ fn format_concurrent_screenshot_outcome<E: std::fmt::Display>(
             5_000,
             "screenshot payload returned empty bytes during 32MiB bulk transfer".to_owned(),
         ),
-        Ok(Err(e)) => (5_000, format!("screenshot RPC failed during 32MiB bulk: {e}")),
+        Ok(Err(e)) => (
+            5_000,
+            format!("screenshot RPC failed during 32MiB bulk: {e}"),
+        ),
         Err(_) => (
             5_000,
             format!(
@@ -299,11 +302,7 @@ async fn measure_bulk_fault_recovery(budget: &M0Budget) -> GateCheckResult {
     let send_ok = matches!(
         timeout(
             Duration::from_secs(2),
-            peer_side.send_clipboard_bulk(
-                PayloadId(9003),
-                "text/plain".to_owned(),
-                valid_payload,
-            ),
+            peer_side.send_clipboard_bulk(PayloadId(9003), "text/plain".to_owned(), valid_payload,),
         )
         .await,
         Ok(Ok(_))
@@ -530,8 +529,7 @@ async fn measure_stale_warp_and_stuck_key_free(budget: &M0Budget) -> GateCheckRe
     let hub_addr = hub_node.local_addr().expect("hub addr");
     let bystander_node = bind_loopback_node(&bystander_dev);
 
-    let (hub_bystander, peer_bystander) =
-        connect_pair(&hub_node, hub_addr, &bystander_node).await;
+    let (hub_bystander, peer_bystander) = connect_pair(&hub_node, hub_addr, &bystander_node).await;
     let (hub_mock, hub) = spawn_mock_hub(&hub_dev, &std::env::temp_dir());
     hub.send(HubCommand::AddPeer {
         session: hub_bystander,
@@ -772,7 +770,10 @@ async fn check_rpc_disconnect_cleanup(
     rpc_node.close("disconnect during pending RPC");
 
     let mut anomalies = 0u64;
-    if !matches!(timeout(Duration::from_secs(2), cap_task).await, Ok(Ok(Err(_)))) {
+    if !matches!(
+        timeout(Duration::from_secs(2), cap_task).await,
+        Ok(Ok(Err(_)))
+    ) {
         anomalies += 1;
     }
     if !matches!(
@@ -895,7 +896,8 @@ fn build_synthetic_4k_desktop_rgba(width: u32, height: u32) -> Vec<u8> {
         for px in 0..width_us {
             let offset = row + px * 4;
             if is_text_band && px >= 480 && px < width_us - 480 {
-                let ink = u8::from((px.wrapping_mul(37) ^ py.wrapping_mul(17)).trailing_zeros() >= 3);
+                let ink =
+                    u8::from((px.wrapping_mul(37) ^ py.wrapping_mul(17)).trailing_zeros() >= 3);
                 let luma = if ink == 1 { 235 } else { 30 };
                 rgba[offset] = luma;
                 rgba[offset + 1] = luma;
@@ -936,9 +938,7 @@ async fn connect_pair(
     peer_node: &QuicNode,
 ) -> (PeerSession, PeerSession) {
     let (accepted, connected) = tokio::join!(hub_node.accept(), peer_node.connect(hub_addr));
-    let hub_side = accepted
-        .expect("hub accept")
-        .expect("hub accepted session");
+    let hub_side = accepted.expect("hub accept").expect("hub accepted session");
     let peer_side = connected.expect("peer connect");
     (hub_side, peer_side)
 }
@@ -1102,10 +1102,10 @@ fn eval_upper(
     GateCheckResult {
         name: name.to_owned(),
         category,
-        measured,
+        measured: GateValue::Int(measured),
         unit: unit.to_owned(),
-        target,
-        hard_gate,
+        target: GateValue::Int(target),
+        hard_gate: GateValue::Int(hard_gate),
         lower_is_better: true,
         detail: detail.into(),
         status,
@@ -1131,10 +1131,10 @@ fn eval_lower(
     GateCheckResult {
         name: name.to_owned(),
         category,
-        measured,
+        measured: GateValue::Int(measured),
         unit: unit.to_owned(),
-        target,
-        hard_gate,
+        target: GateValue::Int(target),
+        hard_gate: GateValue::Int(hard_gate),
         lower_is_better: false,
         detail: detail.into(),
         status,
@@ -1152,10 +1152,10 @@ fn skipped_unavailable(
     GateCheckResult {
         name: name.to_owned(),
         category,
-        measured: 0,
+        measured: GateValue::ZERO,
         unit: unit.to_owned(),
-        target,
-        hard_gate,
+        target: GateValue::Int(target),
+        hard_gate: GateValue::Int(hard_gate),
         lower_is_better: true,
         detail: detail.into(),
         status: GateStatus::SkippedUnavailable,

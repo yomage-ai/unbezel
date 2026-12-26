@@ -17,21 +17,18 @@ use unbezel_transport::{
     TrustStore,
 };
 
-use crate::budget::{GateCategory, GateCheckResult, GateStatus, M0Budget};
+use crate::budget::{GateCategory, GateCheckResult, GateStatus, GateValue, M0Budget};
 
 /// Runs M1 real loopback QUIC latency, 3-lane bulk isolation, and self-heal reconnect gates.
-pub fn run_m1_transport_gates(
-    budget: &M0Budget,
-    enforce_in_debug: bool,
-) -> Vec<GateCheckResult> {
+pub fn run_m1_transport_gates(budget: &M0Budget, enforce_in_debug: bool) -> Vec<GateCheckResult> {
     if cfg!(debug_assertions) && !enforce_in_debug {
         return vec![GateCheckResult {
             name: "net.m1_release_required".to_owned(),
             category: GateCategory::TransportM1,
-            measured: 0,
+            measured: GateValue::ZERO,
             unit: "-".to_owned(),
-            target: 0,
-            hard_gate: 0,
+            target: GateValue::ZERO,
+            hard_gate: GateValue::ZERO,
             lower_is_better: true,
             detail: "run with `cargo perf-gate` (--release) to enforce M1 QUIC transport gates"
                 .to_owned(),
@@ -336,10 +333,10 @@ fn eval_upper(
     GateCheckResult {
         name: name.to_owned(),
         category: GateCategory::TransportM1,
-        measured,
+        measured: GateValue::Int(measured),
         unit: unit.to_owned(),
-        target,
-        hard_gate,
+        target: GateValue::Int(target),
+        hard_gate: GateValue::Int(hard_gate),
         lower_is_better: true,
         detail: detail.into(),
         status,

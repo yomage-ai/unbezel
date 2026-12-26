@@ -83,6 +83,41 @@
 | :--- | :---: | :---: | :--- |
 | 端到端音频延迟（采集 → Opus → QUIC → 播放） | `<= 35 ms` | `<= 50 ms` | 视频会议与日常音画同步无违和感 |
 
+### USP 极限串流协议性能预算与门控（已激活 2 项确定性门控 + 10 项 Release 门控）
+
+USP（Unbezel Stream Protocol v1，见 [usp-protocol-rfc.md](usp-protocol-rfc.md)）通过独立加密 UDP 媒体面、固定 16B 小端帧头 + 0B 线缆 Nonce、0-RTT HKDF-SHA256 密钥派生、纯安全 Rust 系统化 Cauchy Reed-Solomon FEC、以及 `BlitOp + 4:4:4 YCoCg-R` 桌面混合编码，与 Unbezel 既有 mTLS QUIC 键鼠控制面完全隔离。以下 12 项门控已永久接入 `crates/unbezel-perf` 与 `scripts/gate.*`：
+
+| 指标项 | Target（目标） | Hard Gate（阻断阈值） | 门控类型 | 设计与实测验证依据 |
+| :--- | :---: | :---: | :---: | :--- |
+| USP 线缆帧头字节数（`usp.header_wire_bytes`） | `<= 16 B` | **`<= 16 B`** | Deterministic | 精确 16B Little-Endian 帧头 + 16B AEAD Tag + 0B 线缆 Nonce（总加密开销 32B，校验完整编解码往返） |
+| USP 稳态热路径堆分配（`usp.zero_alloc_hot_path`） | `0 allocs` | **`0 allocs`** | Deterministic | `CountingAlloc`（配正例分配金丝雀测试）覆盖 Header+Nonce、AES-128-GCM 原地加解密、Cauchy RS FEC、`FrameRingReassembler + UspCc`、`HybridEncoder` 1080p 滚动/静止 + `Compositor` |
+| 帧头 + 确定性 Nonce 编解码吞吐（`usp.header_throughput_mpps`） | `>= 100.0 M/s` | **`>= 30.0 M/s`** | Release Gate | `black_box` 下 500 万次 `encode_header_into + build_aead_nonce_from_wire + decode_header` 吞吐 |
+| Cauchy RS FEC 四丢包恢复吞吐（`usp.fec_cauchy_k16_m4_gbps`） | `>= 2.0 GB/s` | **`>= 0.8 GB/s`** | Release Gate | `K=16, M=4, 1452B` 符号 4 处擦除重建吞吐，校验重建结果逐字节一致（`#![forbid(unsafe_code)]`） |
+| 帧重组器 + 拥塞控制包处理速率（`usp.reassembler_cc_mpps`） | `>= 10.0 M/s` | **`>= 3.0 M/s`** | Release Gate | `FrameRingReassembler + UspCc` 80 万包（50,000 帧）连续处理速率 |
+| 1080p60 IDE 滚动带宽压缩比 vs 20 Mbps 视频（`usp.hybrid_scroll_vs_20mbps_x`） | `>= 150.0 x` | **`>= 100.0 x`** | Release Gate | 60 帧 1080p60 代码滚动 `BlitOp + 4:4:4 YCoCg-R` 实测线缆字节数对比 20 Mbps 全帧视频，强制校验 `0` 像素误差与静止帧 `0 B/f` |
+| 1080p60 IDE 滚动带宽压缩比 vs 旧版 PNG（`usp.hybrid_scroll_vs_png_x`） | `>= 500.0 x` | **`>= 200.0 x`** | Release Gate | 同源 1080p60 滚动帧直接对比 Unbezel 既有 `encode_rgba_png` 输出体积，校验 PNG 有效性与 `0` 像素误差 |
+| 0-RTT 加密 UDP 媒体通道建连延迟（`usp.udp_zero_rtt_setup_ms`） | `<= 2.0 ms` | **`<= 5.0 ms`** | Release Gate | 9 轮中位数：双端 HKDF-SHA256 派生 + 调优 UDP 绑定 + 线程就绪 + 首包 AES-128-GCM 鉴权送达 |
+| 加密 UDP 回环往返尾延迟（`usp.udp_encrypted_rtt_p99_us`） | `p99 <= 200 µs` | **`p99 <= 500 µs`** | Release Gate | 500×1200B AES-128-GCM UDP 回环回显 `p99`，强制 `decrypt_err == 0` 与 `replay_drop == 0` |
+| 10,000 帧 5% 丢包 + 5ms 抖动混沌卡顿帧数（`usp.chaos_5pct_freeze_frames`） | `<= 0 frz` | **`<= 0 frz`** | Release Gate | 同信道种子对比：USP（0-RTT Cauchy FEC + USP-CC + LTR）逐帧比特一致交付 vs 同参数 NACK+PLI 基准卡顿统计 |
+| 并发 200+ Mbps 加密串流下光标隔离延迟（`usp.concurrent_pointer_isolation_p99_us`） | `p99 <= 300 µs` | **`p99 <= 1000 µs`** | Release Gate | 持续发送 `>= 200 Mbps`（实测 ~500 Mbps）AES-128-GCM USP UDP 洪流，同时运行真实 mTLS QUIC `DatagramFrame::PointerDelta` RTT 探测，验证键鼠零拖卡 |
+| macOS 硬件 VideoToolbox HEVC 端到端中位延迟（`usp.e2e_hw_videotoolbox_p50_ms`） | `p50 <= 5.0 ms` | **`p50 <= 10.0 ms`** | Release Gate (macOS HW) | 真实 1080p60 NV12 `IOSurface` → `MacVideoToolboxEncoder` (HEVC) → Cauchy FEC + AES-128-GCM UDP → `MacVideoToolboxDecoder` → `IOSurface` 稳态 E2E `p50`（校验 `IOSurface` 零拷贝与 `PSNR >= 26 dB`；非 macOS 或无硬编宿主自动 `SKIP(n/a)`） |
+
+#### 诚实横向基线对比（USP v1 vs 旧版 PNG vs WebRTC/NACK+PLI vs Moonlight/Parsec）
+
+> **口径说明：** USP 与 Unbezel 旧版 PNG、NACK+PLI 同信道仿真数据均来自本仓库 Apple Silicon `--release` `cargo perf-gate` 实测复现；WebRTC 与 Moonlight/Parsec 列为公开协议架构特性及典型局域网公开量级（非同机重跑），以便客观评估优劣与适用边界。
+
+| 对比维度 | **Unbezel USP v1（本仓实测）** | **Unbezel 旧版 PNG 轮询（本仓实测）** | **WebRTC（NACK + PLI，同信道仿真 / 公开架构）** | **Moonlight / Parsec（公开架构 / 典型 LAN 量级）** |
+| :--- | :--- | :--- | :--- | :--- |
+| **建连与加密握手** | 复用既有 mTLS QUIC 导出密钥，0-RTT HKDF-SHA256 + AES-128-GCM：**`0.14 ms` p50** | 复用已有 QUIC 控制流，按次 RPC 抓图 | ICE + DTLS-SRTP 多轮握手，典型 **`100–400 ms`**（公网穿透优势强） | 独立控制握手 + RTSP/ENet/自定义会话协商，典型 **`50–300 ms`** |
+| **包头与加密线缆开销** | 固定 **16B LE 帧头 + 16B Tag + 0B Nonce（32B）** | QUIC + postcard + 完整 PNG 容器 | RTP(12B+) + SRTP + DTLS/ICE 封装，变长扩展头 | 自定义 UDP/ENet/RTP 封装（约 16–36B） |
+| **1080p60 IDE 滚动带宽** | **`185.7 B/帧`（`89.1 kbps`）**，`224×` 优于 20 Mbps 视频，**`1,306×` 优于旧版 PNG** | **`236.9 KB/帧`**（60fps 需 **`~113.7 Mbps`**） | 全帧 H.264/VP8/AV1 视频流，典型 **`8–25 Mbps`** | 全帧硬编视频流，典型 **`15–50 Mbps`**（无 `BlitOp` 滚动指令） |
+| **静止办公画面流量** | **`0 B/帧`**（严格零包静默） | 仅手动刷新发包；若连续轮询则全帧重传 | 持续保活/关键帧刷新，非严格 0B | 仍需维持最低码率与周期帧刷新 |
+| **文字 / 代码清晰度** | **4:4:4 无损 `YCoCg-R`（`0` 像素误差，PSNR = ∞）** | 无损 RGBA PNG（高清晰但带宽/帧率受限） | 默认 4:2:0 色度抽样，细字发虚 | 默认 4:2:0（部分付费/高配模式支持 4:4:4，码率更高） |
+| **5% 丢包 + 5ms 抖动（10,000 帧 @ 12ms RTT）** | **`0 / 10,000` 卡顿帧**（`9,998` 帧 0-RTT FEC 恢复，`0` IDR 尖峰，p99 `11.7 ms`） | 依赖可靠流重传，丢包触发队头阻塞 | 同信道仿真：**`7,194 / 10,000` 卡顿帧**（`3,597` 次 PLI/IDR 尖峰，p99 `32.7 ms`） | Moonlight 有 FEC，但 Parsec/部分实现以重传与降码率为主 |
+| **1080p60 硬件端到端处理延迟（不含显示器扫描）** | macOS VideoToolbox HEVC NV12 + FEC + AES-128-GCM 回环：**`p50 = 3.9–4.0 ms`**（编 `3.15 ms` + 传解 `0.78 ms`） | 仅适合按需截图（非连续 60fps 媒体流） | 典型软件/JitterBuffer 管线 **`20–60 ms`** | 典型局域网端到端 **`5–15 ms`**（硬件直出成熟度高） |
+| **并发大流量串流下的键鼠隔离** | 独立 UDP 媒体面 + mTLS QUIC 键鼠面：**500 Mbps 并发下 `PointerDelta` p99 = `93–94 µs`** | 大图走 Lane-3 Bulk，与 Datagram 隔离 | DataChannel 与媒体共享拥塞/ICE 通道时更易受抖动影响 | 仅限远程单会话内部输入通道，非多机桌面无感漫游架构 |
+| **当前边界与诚实限制** | Windows DXGI/MF 硬件门控需在真机 Windows GPU 上实测；浏览器/强 NAT 穿透场景不如 WebRTC 成熟 | 适合 CLI / MCP / 单帧离线留证，继续保留作为回退路径 | 浏览器零安装与复杂 NAT/TURN 穿透生态最成熟 | 跨平台游戏/远程桌面客户端生态与手柄支持极成熟 |
+
 ---
 
 ## 三、运行性能门控

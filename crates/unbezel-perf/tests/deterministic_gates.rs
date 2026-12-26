@@ -4,10 +4,13 @@
 //! and independent of host CPU load, these checks run on every single test invocation
 //! without flakiness.
 
+use std::hint::black_box;
+
 use unbezel_perf::{
-    alloc_counter::CountingAlloc,
-    budget::M0Budget,
+    alloc_counter::{CountingAlloc, measure_allocations},
+    budget::{GateCategory, GateCheckResult, GateReport, GateStatus, GateValue, M0Budget},
     gates::{run_wire_size_gates, run_zero_alloc_gates},
+    usp_gates::{run_usp_deterministic_gates, run_usp_release_gates},
 };
 
 #[global_allocator]
@@ -45,4 +48,78 @@ fn m0_deterministic_zero_allocation_hot_path_gates() {
             r.detail
         );
     }
+}
+
+#[test]
+fn counting_alloc_positive_canary_detects_heap_allocations() {
+    let (buf, stats) = measure_allocations(|| {
+        let mut v = Vec::<u8>::with_capacity(black_box(128));
+        v.push(black_box(0xA5));
+        black_box(v)
+    });
+    assert_eq!(buf.len(), 1);
+    assert!(
+        stats.alloc_count >= 1 && stats.alloc_bytes >= 128,
+        "CountingAlloc positive canary failed to detect real heap allocation: {stats:?}"
+    );
+}
+
+#[test]
+fn usp_deterministic_wire_and_zero_allocation_gates() {
+    let budget = M0Budget::default();
+    let results = run_usp_deterministic_gates(&budget);
+    assert!(
+        results.iter().any(|r| r.name == "usp.header_wire_bytes"),
+        "missing usp.header_wire_bytes deterministic gate"
+    );
+    assert!(
+        results.iter().any(|r| r.name == "usp.zero_alloc_hot_path"),
+        "missing usp.zero_alloc_hot_path deterministic gate"
+    );
+    for r in results {
+        assert!(
+            !r.status.is_failure(),
+            "USP deterministic gate failed for `{}`: measured={} {} (hard gate <= {} {}, detail: {})",
+            r.name,
+            r.measured,
+            r.unit,
+            r.hard_gate,
+            r.unit,
+            r.detail
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn usp_release_gates_skip_gracefully_in_debug_profile() {
+    let budget = M0Budget::default();
+    let results = run_usp_release_gates(&budget, false);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, GateStatus::SkippedDebug);
+}
+
+#[test]
+fn gate_report_json_roundtrip_preserves_int_and_float_values() {
+    let budget = M0Budget::default();
+    let mut checks = run_usp_deterministic_gates(&budget);
+    checks.push(GateCheckResult {
+        name: "usp.fec_cauchy_k16_m4_gbps".to_owned(),
+        category: GateCategory::StreamUsp,
+        measured: GateValue::Float(3.46),
+        unit: "GB/s".to_owned(),
+        target: GateValue::Float(2.0),
+        hard_gate: GateValue::Float(0.8),
+        lower_is_better: false,
+        detail: "synthetic json roundtrip sample".to_owned(),
+        status: GateStatus::PassTarget,
+    });
+    let report = GateReport::build("test", budget, checks);
+    let json = serde_json::to_string(&report).expect("serialize GateReport");
+    let decoded: GateReport = serde_json::from_str(&json).expect("deserialize GateReport");
+    assert!(decoded.passed);
+    assert_eq!(decoded.checks.len(), 3);
+    assert_eq!(decoded.checks[0].measured, GateValue::Int(16));
+    assert_eq!(decoded.checks[2].measured, GateValue::Float(3.46));
+    assert_eq!(decoded.checks[2].hard_gate, GateValue::Float(0.8));
 }

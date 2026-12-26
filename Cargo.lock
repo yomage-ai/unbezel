@@ -3661,6 +3661,12 @@ dependencies = [
  "unbezel-platform",
  "unbezel-proto",
  "unbezel-runtime",
+ "unbezel-stream",
+ "unbezel-stream-core",
+ "unbezel-stream-hw",
+ "unbezel-stream-hybrid",
+ "unbezel-stream-proto",
+ "unbezel-stream-transport",
  "unbezel-transport",
 ]
 

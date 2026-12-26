@@ -10,7 +10,7 @@ use unbezel_proto::{
 
 use crate::{
     alloc_counter::{AllocStats, measure_allocations},
-    budget::{GateCategory, GateCheckResult, GateStatus, M0Budget},
+    budget::{GateCategory, GateCheckResult, GateStatus, GateValue, M0Budget},
     fixtures::build_standard_engine,
 };
 
@@ -109,7 +109,15 @@ pub fn run_wire_size_gates(budget: &M0Budget) -> Vec<GateCheckResult> {
     cases
         .into_iter()
         .map(|(name, measured, target, hard, detail)| {
-            eval_upper_bound(name, GateCategory::WireSize, measured, "B", target, hard, detail)
+            eval_upper_bound(
+                name,
+                GateCategory::WireSize,
+                measured,
+                "B",
+                target,
+                hard,
+                detail,
+            )
         })
         .collect()
 }
@@ -158,10 +166,20 @@ pub fn run_zero_alloc_gates(budget: &M0Budget) -> Vec<GateCheckResult> {
     let hard = budget.max_hot_path_allocs as u64;
     vec![
         alloc_check("alloc.local_pointer_move", local_stats, hard, ALLOC_ITERS),
-        alloc_check("alloc.remote_pointer_delta", remote_stats, hard, ALLOC_ITERS),
+        alloc_check(
+            "alloc.remote_pointer_delta",
+            remote_stats,
+            hard,
+            ALLOC_ITERS,
+        ),
         alloc_check("alloc.local_key_win_mac", key_stats, hard, ALLOC_ITERS * 4),
         alloc_check("alloc.local_mouse_button", btn_stats, hard, ALLOC_ITERS * 2),
-        alloc_check("alloc.wire_hot_roundtrip", wire_stats, hard, ALLOC_ITERS * 2),
+        alloc_check(
+            "alloc.wire_hot_roundtrip",
+            wire_stats,
+            hard,
+            ALLOC_ITERS * 2,
+        ),
     ]
 }
 
@@ -539,10 +557,10 @@ fn eval_upper_bound(
     GateCheckResult {
         name: name.to_owned(),
         category,
-        measured,
+        measured: GateValue::Int(measured),
         unit: unit.to_owned(),
-        target,
-        hard_gate,
+        target: GateValue::Int(target),
+        hard_gate: GateValue::Int(hard_gate),
         lower_is_better: true,
         detail: detail.into(),
         status,
@@ -568,10 +586,10 @@ fn eval_lower_bound(
     GateCheckResult {
         name: name.to_owned(),
         category,
-        measured,
+        measured: GateValue::Int(measured),
         unit: unit.to_owned(),
-        target,
-        hard_gate,
+        target: GateValue::Int(target),
+        hard_gate: GateValue::Int(hard_gate),
         lower_is_better: false,
         detail: detail.into(),
         status,
@@ -582,10 +600,10 @@ fn skipped_debug(name: &str, category: GateCategory, detail: &str) -> GateCheckR
     GateCheckResult {
         name: name.to_owned(),
         category,
-        measured: 0,
+        measured: GateValue::ZERO,
         unit: "-".to_owned(),
-        target: 0,
-        hard_gate: 0,
+        target: GateValue::ZERO,
+        hard_gate: GateValue::ZERO,
         lower_is_better: true,
         detail: detail.into(),
         status: GateStatus::SkippedDebug,

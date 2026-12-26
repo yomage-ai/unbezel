@@ -80,6 +80,30 @@ pub struct M0Budget {
     pub max_glare_reconnect_convergence_ms: u64,
     pub target_native_capture_ms: u64,
     pub max_native_capture_ms: u64,
+
+    // USP (Unbezel Stream Protocol) deterministic & release gates (synced with docs/perf-budget.md)
+    pub max_usp_header_wire_bytes: usize,
+    pub max_usp_hot_path_allocs: usize,
+    pub target_usp_header_throughput_mpps: f64,
+    pub min_usp_header_throughput_mpps: f64,
+    pub target_usp_fec_cauchy_k16_m4_gbps: f64,
+    pub min_usp_fec_cauchy_k16_m4_gbps: f64,
+    pub target_usp_reassembler_cc_mpps: f64,
+    pub min_usp_reassembler_cc_mpps: f64,
+    pub target_usp_hybrid_scroll_vs_20mbps_x: f64,
+    pub min_usp_hybrid_scroll_vs_20mbps_x: f64,
+    pub target_usp_hybrid_scroll_vs_png_x: f64,
+    pub min_usp_hybrid_scroll_vs_png_x: f64,
+    pub target_usp_udp_zero_rtt_setup_ms: f64,
+    pub max_usp_udp_zero_rtt_setup_ms: f64,
+    pub target_usp_udp_encrypted_rtt_p99_us: u64,
+    pub max_usp_udp_encrypted_rtt_p99_us: u64,
+    pub target_usp_chaos_5pct_freeze_frames: u64,
+    pub max_usp_chaos_5pct_freeze_frames: u64,
+    pub target_usp_concurrent_pointer_isolation_p99_us: u64,
+    pub max_usp_concurrent_pointer_isolation_p99_us: u64,
+    pub target_usp_e2e_hw_videotoolbox_p50_ms: f64,
+    pub max_usp_e2e_hw_videotoolbox_p50_ms: f64,
 }
 
 impl Default for M0Budget {
@@ -149,6 +173,29 @@ impl Default for M0Budget {
             max_glare_reconnect_convergence_ms: 500,
             target_native_capture_ms: 50,
             max_native_capture_ms: 120,
+
+            max_usp_header_wire_bytes: 16,
+            max_usp_hot_path_allocs: 0,
+            target_usp_header_throughput_mpps: 100.0,
+            min_usp_header_throughput_mpps: 30.0,
+            target_usp_fec_cauchy_k16_m4_gbps: 2.0,
+            min_usp_fec_cauchy_k16_m4_gbps: 0.8,
+            target_usp_reassembler_cc_mpps: 10.0,
+            min_usp_reassembler_cc_mpps: 3.0,
+            target_usp_hybrid_scroll_vs_20mbps_x: 150.0,
+            min_usp_hybrid_scroll_vs_20mbps_x: 100.0,
+            target_usp_hybrid_scroll_vs_png_x: 500.0,
+            min_usp_hybrid_scroll_vs_png_x: 200.0,
+            target_usp_udp_zero_rtt_setup_ms: 2.0,
+            max_usp_udp_zero_rtt_setup_ms: 5.0,
+            target_usp_udp_encrypted_rtt_p99_us: 200,
+            max_usp_udp_encrypted_rtt_p99_us: 500,
+            target_usp_chaos_5pct_freeze_frames: 0,
+            max_usp_chaos_5pct_freeze_frames: 0,
+            target_usp_concurrent_pointer_isolation_p99_us: 300,
+            max_usp_concurrent_pointer_isolation_p99_us: 1_000,
+            target_usp_e2e_hw_videotoolbox_p50_ms: 5.0,
+            max_usp_e2e_hw_videotoolbox_p50_ms: 10.0,
         }
     }
 }
@@ -163,6 +210,54 @@ pub enum GateCategory {
     PlatformM2,
     PayloadM3,
     Stability,
+    StreamUsp,
+}
+
+/// Numeric metric value supporting exact integer counts/bytes/microseconds and
+/// floating-point rates/ratios/milliseconds in table reports and JSON output.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GateValue {
+    Int(u64),
+    Float(f64),
+}
+
+impl GateValue {
+    pub const ZERO: Self = Self::Int(0);
+
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(v) => v as f64,
+            Self::Float(v) => v,
+        }
+    }
+}
+
+impl From<u64> for GateValue {
+    fn from(value: u64) -> Self {
+        Self::Int(value)
+    }
+}
+
+impl From<f64> for GateValue {
+    fn from(value: f64) -> Self {
+        Self::Float(value)
+    }
+}
+
+impl std::fmt::Display for GateValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Int(v) => write!(f, "{v}"),
+            Self::Float(v) => {
+                if v.abs() >= 100.0 || (v * 10.0).fract().abs() < 1e-6 {
+                    write!(f, "{v:.1}")
+                } else {
+                    write!(f, "{v:.2}")
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,10 +279,10 @@ impl GateStatus {
 pub struct GateCheckResult {
     pub name: String,
     pub category: GateCategory,
-    pub measured: u64,
+    pub measured: GateValue,
     pub unit: String,
-    pub target: u64,
-    pub hard_gate: u64,
+    pub target: GateValue,
+    pub hard_gate: GateValue,
     pub lower_is_better: bool,
     pub detail: String,
     pub status: GateStatus,
@@ -202,7 +297,11 @@ pub struct GateReport {
 }
 
 impl GateReport {
-    pub fn build(profile: impl Into<String>, budget: M0Budget, checks: Vec<GateCheckResult>) -> Self {
+    pub fn build(
+        profile: impl Into<String>,
+        budget: M0Budget,
+        checks: Vec<GateCheckResult>,
+    ) -> Self {
         let passed = checks.iter().all(|c| !c.status.is_failure());
         Self {
             profile: profile.into(),

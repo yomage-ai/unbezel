@@ -18,7 +18,7 @@ use unbezel_proto::{
 use unbezel_runtime::{LivePeerRuntime, RuntimeCommand, RuntimeConfig, RuntimeNotification};
 use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
 
-use crate::budget::{GateCategory, GateCheckResult, GateStatus, M0Budget};
+use crate::budget::{GateCategory, GateCheckResult, GateStatus, GateValue, M0Budget};
 
 /// Runs M2 hook callback latency and M3 lazy clipboard + BLAKE3 shelf throughput gates.
 pub fn run_m2_m3_gates(budget: &M0Budget, enforce_in_debug: bool) -> Vec<GateCheckResult> {
@@ -26,10 +26,10 @@ pub fn run_m2_m3_gates(budget: &M0Budget, enforce_in_debug: bool) -> Vec<GateChe
         return vec![GateCheckResult {
             name: "m2_m3.release_required".to_owned(),
             category: GateCategory::PayloadM3,
-            measured: 0,
+            measured: GateValue::ZERO,
             unit: "-".to_owned(),
-            target: 0,
-            hard_gate: 0,
+            target: GateValue::ZERO,
+            hard_gate: GateValue::ZERO,
             lower_is_better: true,
             detail: "run with `cargo perf-gate` (--release) to enforce M2+M3 gates".to_owned(),
             status: GateStatus::SkippedDebug,
@@ -84,8 +84,12 @@ async fn measure_m3_lazy_and_shelf_gates(budget: &M0Budget) -> (GateCheckResult,
     let win_inbox = temp_dir.join("win-inbox");
     let mac_inbox = temp_dir.join("mac-inbox");
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    tokio::fs::create_dir_all(&win_inbox).await.expect("mkdir win");
-    tokio::fs::create_dir_all(&mac_inbox).await.expect("mkdir mac");
+    tokio::fs::create_dir_all(&win_inbox)
+        .await
+        .expect("mkdir win");
+    tokio::fs::create_dir_all(&mac_inbox)
+        .await
+        .expect("mkdir mac");
 
     let win_dev = perf_device("win", Platform::Windows);
     let mac_dev = perf_device("mac", Platform::MacOs);
@@ -124,12 +128,14 @@ async fn measure_m3_lazy_and_shelf_gates(budget: &M0Budget) -> (GateCheckResult,
     let mut mac_cfg = RuntimeConfig::new(Edge::Left, mac_inbox);
     mac_cfg.poll_local_clipboard = false;
 
-    let win_handle = LivePeerRuntime::spawn(win_dev, win_session, win_bundle, win_cfg).expect("win");
-    let mut mac_handle = LivePeerRuntime::spawn(mac_dev, mac_session, mac_bundle, mac_cfg).expect("mac");
+    let win_handle =
+        LivePeerRuntime::spawn(win_dev, win_session, win_bundle, win_cfg).expect("win");
+    let mut mac_handle =
+        LivePeerRuntime::spawn(mac_dev, mac_session, mac_bundle, mac_cfg).expect("mac");
 
-    let lazy_check = run_lazy_clipboard_check(budget, &win_mock, &win_handle, &mut mac_handle).await;
-    let shelf_check =
-        run_shelf_file_check(budget, &temp_dir, &win_handle, &mut mac_handle).await;
+    let lazy_check =
+        run_lazy_clipboard_check(budget, &win_mock, &win_handle, &mut mac_handle).await;
+    let shelf_check = run_shelf_file_check(budget, &temp_dir, &win_handle, &mut mac_handle).await;
 
     win_handle.shutdown().await;
     mac_handle.shutdown().await;
@@ -281,10 +287,10 @@ fn eval_upper(
     GateCheckResult {
         name: name.to_owned(),
         category,
-        measured,
+        measured: GateValue::Int(measured),
         unit: unit.to_owned(),
-        target,
-        hard_gate,
+        target: GateValue::Int(target),
+        hard_gate: GateValue::Int(hard_gate),
         lower_is_better: true,
         detail: detail.into(),
         status,
@@ -310,10 +316,10 @@ fn eval_lower(
     GateCheckResult {
         name: name.to_owned(),
         category,
-        measured,
+        measured: GateValue::Int(measured),
         unit: unit.to_owned(),
-        target,
-        hard_gate,
+        target: GateValue::Int(target),
+        hard_gate: GateValue::Int(hard_gate),
         lower_is_better: false,
         detail: detail.into(),
         status,
