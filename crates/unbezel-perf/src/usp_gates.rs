@@ -1,11 +1,18 @@
-//! USP (Unbezel Stream Protocol v1) deterministic, performance, isolation, and hardware gates.
+//! USP (Unbezel Stream Protocol v1 & v2) deterministic, performance, isolation, and hardware gates.
 //!
 //! - **Deterministic USP Gates** (always enforced in `cargo test -p unbezel-perf` & `unbezel-perf`):
 //!   - `usp.header_wire_bytes`: exact 16-byte Little-Endian wire header (`<= 16 B`)
-//!   - `usp.zero_alloc_hot_path`: strict `0 allocs` across steady-state USP header/nonce,
-//!     AES-128-GCM in-place seal/open, Cauchy RS FEC, `FrameRingReassembler` + `UspCc`,
-//!     and `HybridEncoder` scroll/idle + `Compositor`
-//! - **Release USP Performance & Comparative Gates** (enforced in `--release` via `cargo perf-gate`):
+//!   - `usp.zero_alloc_hot_path`: strict `0 allocs` across steady-state USP header/nonce +
+//!     `FeedbackAck`, AES-128-GCM in-place seal/open, Cauchy RS FEC, `FrameRingReassembler` +
+//!     `UspCc`, `HybridEncoder` scroll/idle + `Compositor`, `CursorPacket` Move/Shape + LRU cache,
+//!     `AudioFrameHeader` + `ImaAdpcmAudioCodec` + `AudioJitterBuffer` + PLC + `AvSyncTracker`,
+//!     and `split_annexb_into_blocks` multi-block IDR splitting
+//!   - `usp.autohybrid_settle_lossless_px_err`: oversized `>250 KB` 4K/ultrawide Annex-B IDR
+//!     multi-block split over 1452B MTU (`0 FrameTooLarge`, bit-exact reassembly) + `AutoHybrid`
+//!     video fallback -> `settle_delay_frames` -> `SettleRefine` (`0` px err, `0 B` post-settle idle)
+//!   - `usp.cursor_move_wire_bytes`: 60 `CursorPacket::Move` updates + 2 identical `CursorPacket::Shape`
+//!     uploads over encrypted UDP (`<= 64 B` avg move wire, `0` screen pixel frames, LRU hit `0 B`)
+//! - **Release USP Performance, Chaos & Hardware Gates** (enforced in `--release` via `cargo perf-gate`):
 //!   - `usp.header_throughput_mpps`: header + deterministic AEAD nonce encode/decode rate (`M/s`)
 //!   - `usp.fec_cauchy_k16_m4_gbps`: 4-erasure Cauchy RS FEC recovery throughput (`GB/s`)
 //!   - `usp.reassembler_cc_mpps`: `FrameRingReassembler` + `UspCc` packet rate (`M/s`)
@@ -16,13 +23,20 @@
 //!   - `usp.chaos_5pct_freeze_frames`: 10,000-frame 5% loss + 5 ms jitter chaos sim vs NACK+PLI
 //!   - `usp.concurrent_pointer_isolation_p99_us`: real QUIC `PointerDelta` RTT p99 under concurrent >= 200 Mbps encrypted USP UDP stream
 //!   - `usp.e2e_hw_videotoolbox_p50_ms`: macOS hardware `VideoToolbox` HEVC 1080p60 NV12 -> AES-128-GCM UDP -> `IOSurface` E2E p50 (`ms`)
+//!   - `usp.gpu_metal_iosurface_present_p99_us`: macOS `MacMetalSurfacePresenter` 1080p `NV12`/`P010`/`YUV444` zero-copy `IOSurface -> MTLTexture` bind p99 (`us`)
+//!   - `usp.viewer_rgba_prep_1080p_us`: cross-platform 1080p single-pass BGRA->RGBA viewer prep + pooled `Arc<[u8]>` zero-realloc verification (`us`)
+//!   - `usp.mac_surface_nv12_rgba_1080p_us`: macOS `MacSurface` 1080p NV12 direct single-pass `read_rgba_into` into pooled `Arc<[u8]>` (`us`)
+//!   - `usp.hevc_444_10bit_hw_e2e_p50_ms`: macOS Apple Silicon `VideoToolbox` HEVC YUV 4:4:4 10-bit 1080p60 E2E through `UspSender -> AES-128-GCM UDP -> UspReceiver` (`ms`)
+//!   - `usp.audio_low_latency_p99_us`: 200×2.5 ms 48 kHz stereo `ImaAdpcm` E2E audio RTT p99 + `SNR >= 30 dB` + PLC recovery + `AvSyncTracker <= 5 ms` (`us`)
+//!   - `usp.chaos_5pct_ltr_idr_count`: 4-slice video + LTR + adaptive FEC under 5% burst loss (`0` freezes, `idr_fallbacks <= 2`)
 
 use std::{
+    f64::consts::TAU,
     hint::black_box,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -33,25 +47,45 @@ use unbezel_platform::capture::encode_rgba_png;
 use unbezel_proto::{
     DatagramFrame, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
 };
+use unbezel_runtime::usp_stream::bgra_to_rgba_opaque_into;
+use unbezel_stream::{
+    AUDIO_FLAG_NONE, AUDIO_FRAME_HDR_LEN, AUDIO_SAMPLE_RATE_HZ, AUDIO_SAMPLE_RATE_KHZ,
+    AUDIO_SAMPLES_2_5MS, AUDIO_SAMPLES_5MS, AudioCodec, AudioCodecTag, AudioFrameHeader,
+    AudioJitterBuffer, AudioJitterConfig, AvSyncTracker, CURSOR_MOVE_LEN, ChaosDropConfig,
+    ChaosTransport, CipherSuite as StreamCipherSuite, CursorPacket, CursorSenderCache, CursorShape,
+    DEFAULT_AV_SYNC_BUDGET_US, HybridPixelFormat, ImaAdpcmAudioCodec, MediaDatagramTransport,
+    Pcm16AudioCodec, ReceivedFrame, ReceiverConfig, SenderConfig, SessionCredentials, StreamMode,
+    UspReceiver, UspSender, VideoCodec, compress_cursor_bgra_into, decode_audio_header,
+    decode_cursor_packet, decompress_cursor_bgra_into, encode_audio_header_into,
+    encode_cursor_move_into, encode_cursor_shape_into, packetizer::split_annexb_into_blocks,
+    synthesize_plc_waveform,
+};
 use unbezel_stream_core::{
     CcFeedback, ChaosConfig, ChaosNetwork, DecoderFeedback, FLAG_END_OF_FRAME, FLAG_END_OF_SLICE,
     FecDecoder, FecEncoder, FrameRingReassembler, IngestEvent, LinkProfile, LtrConfig,
     LtrController, PacketMeta, ReassemblerConfig, SlicePacer, UspCc, UspCcConfig, XorShift64Star,
 };
+use unbezel_stream_hw::{
+    BitstreamFormat, CpuFrameSurface, DecodeConfig, DecodedFrame, EncodeConfig, EncodedSlice,
+    FrameSurface, HardwareVideoDecoder, HardwareVideoEncoder, HwResult,
+    PixelFormat as HwPixelFormat, SyntheticCaptureSource, SyntheticVideoDecoder,
+    SyntheticVideoEncoder, VideoCaptureSource, monotonic_now_us,
+};
 use unbezel_stream_hybrid::{
     HybridConfig, HybridEncoder, apply_frame_plan,
     compositor::Compositor,
-    tile::PixelFormat,
+    tile::{FrameView, PixelFormat},
     workload::{BASELINE_VIDEO_BPS, DesktopScene},
 };
 use unbezel_stream_proto::{
-    CodecMode, HEADER_LEN, MEDIA_OVERHEAD_LEN, PacketFlags, PacketHeader, PacketType,
-    build_aead_nonce_from_wire, decode_header, encode_header_into, frame_id_wrapping_add,
+    CodecMode, FEEDBACK_ACK_LEN, FeedbackAck, FeedbackFlags, HEADER_LEN, MEDIA_OVERHEAD_LEN,
+    PacketFlags, PacketHeader, PacketType, build_aead_nonce_from_wire, decode_feedback_ack,
+    decode_header, encode_feedback_ack_into, encode_header_into, frame_id_wrapping_add,
 };
 use unbezel_stream_transport::{
-    CipherSuite, MediaCipher, MicrosecondPacer, PacerHook, PacketPool, PollMode, RX_BURST_MAX,
-    STANDARD_MTU_BYTES, SessionRole, USP_HEADER_LEN, UdpMediaTransport, UdpTransportConfig,
-    WireHeader,
+    CipherSuite, LAN_JUMBO_MTU_BYTES, MediaCipher, MicrosecondPacer, MtuConfig, PacerHook,
+    PacketPool, PollMode, RX_BURST_MAX, STANDARD_MTU_BYTES, SessionRole, USP_HEADER_LEN,
+    UdpMediaTransport, UdpTransportConfig, WireHeader,
 };
 use unbezel_transport::{NodeIdentity, PeerSession, QuicConfig, QuicNode, TrustStore};
 
@@ -68,11 +102,13 @@ pub fn run_usp_deterministic_gates(budget: &M0Budget) -> Vec<GateCheckResult> {
     vec![
         check_usp_header_wire_bytes(budget),
         check_usp_zero_alloc_hot_path(budget),
+        check_usp_autohybrid_settle_lossless(budget),
+        check_usp_cursor_move_wire_bytes(budget),
     ]
 }
 
 /// Runs release-mode USP throughput, comparative compression, network, chaos,
-/// cross-plane isolation, and macOS hardware pipeline gates.
+/// cross-plane isolation, viewer prep, audio, LTR chaos, and macOS hardware pipeline gates.
 pub fn run_usp_release_gates(budget: &M0Budget, enforce_in_debug: bool) -> Vec<GateCheckResult> {
     if cfg!(debug_assertions) && !enforce_in_debug {
         return vec![GateCheckResult {
@@ -98,6 +134,12 @@ pub fn run_usp_release_gates(budget: &M0Budget, enforce_in_debug: bool) -> Vec<G
     let chaos_freezes = measure_chaos_5pct_freeze_frames(budget);
     let pointer_iso = measure_concurrent_pointer_isolation(budget);
     let hw_vt_e2e = measure_e2e_hw_videotoolbox(budget);
+    let metal_present = measure_gpu_metal_iosurface_present(budget);
+    let viewer_rgba = measure_viewer_rgba_prep_1080p(budget);
+    let mac_nv12_rgba = measure_mac_surface_nv12_rgba_1080p(budget);
+    let hw_444_10bit_e2e = measure_hevc_444_10bit_hw_e2e(budget);
+    let audio_p99 = measure_audio_low_latency_p99(budget);
+    let chaos_ltr_idr = measure_chaos_5pct_ltr_idr_count(budget);
 
     vec![
         hdr_tput,
@@ -110,6 +152,12 @@ pub fn run_usp_release_gates(budget: &M0Budget, enforce_in_debug: bool) -> Vec<G
         chaos_freezes,
         pointer_iso,
         hw_vt_e2e,
+        metal_present,
+        viewer_rgba,
+        mac_nv12_rgba,
+        hw_444_10bit_e2e,
+        audio_p99,
+        chaos_ltr_idr,
     ]
 }
 
@@ -168,19 +216,29 @@ fn check_usp_zero_alloc_hot_path(budget: &M0Budget) -> GateCheckResult {
     let fec_stats = audit_usp_fec_allocs();
     let core_stats = audit_usp_reassembler_cc_allocs();
     let (hybrid_stats, hybrid_ok) = audit_usp_hybrid_allocs();
+    let (cursor_stats, cursor_ok) = audit_usp_cursor_allocs();
+    let (audio_stats, audio_ok) = audit_usp_audio_allocs();
+    let (annexb_stats, annexb_ok) = audit_usp_annexb_split_allocs();
 
     let total_allocs = hdr_stats.alloc_count
         + aead_stats.alloc_count
         + fec_stats.alloc_count
         + core_stats.alloc_count
-        + hybrid_stats.alloc_count;
+        + hybrid_stats.alloc_count
+        + cursor_stats.alloc_count
+        + audio_stats.alloc_count
+        + annexb_stats.alloc_count;
     let total_bytes = hdr_stats.alloc_bytes
         + aead_stats.alloc_bytes
         + fec_stats.alloc_bytes
         + core_stats.alloc_bytes
-        + hybrid_stats.alloc_bytes;
+        + hybrid_stats.alloc_bytes
+        + cursor_stats.alloc_bytes
+        + audio_stats.alloc_bytes
+        + annexb_stats.alloc_bytes;
 
-    let measured = if hybrid_ok {
+    let all_ok = hybrid_ok && cursor_ok && audio_ok && annexb_ok;
+    let measured = if all_ok {
         total_allocs as u64
     } else {
         u64::MAX
@@ -195,12 +253,15 @@ fn check_usp_zero_alloc_hot_path(budget: &M0Budget) -> GateCheckResult {
         0,
         hard,
         format!(
-            "hdr={} aead={} fec={} reasm+cc={} hybrid={} ({total_bytes} B, hybrid_bit_exact={hybrid_ok})",
+            "hdr+fb={} aead={} fec={} reasm+cc={} hybrid={} cursor={} audio={} annexb={} ({total_bytes} B, ok={all_ok})",
             hdr_stats.alloc_count,
             aead_stats.alloc_count,
             fec_stats.alloc_count,
             core_stats.alloc_count,
             hybrid_stats.alloc_count,
+            cursor_stats.alloc_count,
+            audio_stats.alloc_count,
+            annexb_stats.alloc_count,
         ),
     )
 }
@@ -220,8 +281,20 @@ fn audit_usp_header_allocs() -> AllocStats {
         4,
         1_000,
     );
+    let mut fb = FeedbackAck {
+        highest_packet_seq: 100,
+        decode_queue_depth: 1,
+        flags: FeedbackFlags::LTR_ACK_VALID | FeedbackFlags::FEC_RECOVERED,
+        echo_capture_ts_us: 12_345,
+        sack_bitmap: 0xFFFF_FFFF_FFFF_FFFE,
+        owd_gradient_us: -42,
+        ltr_frame_id: 99,
+        ltr_slot_id: 0,
+        recv_rate_kbps: 24_000,
+    };
     let salt = [0x11, 0x22, 0x33, 0x44];
     let mut wire = [0u8; HEADER_LEN];
+    let mut fb_wire = [0u8; FEEDBACK_ACK_LEN];
 
     let (acc, stats) = measure_allocations(|| {
         let mut acc = 0u64;
@@ -234,9 +307,17 @@ fn audit_usp_header_allocs() -> AllocStats {
                 .expect("encode USP header");
             let nonce = build_aead_nonce_from_wire(black_box(&wire), salt);
             let dec = decode_header(black_box(&wire[..n])).expect("decode USP header");
+
+            fb.highest_packet_seq = i as u16;
+            fb.echo_capture_ts_us = header.capture_ts_us;
+            let fn_len = encode_feedback_ack_into(black_box(&fb), black_box(&mut fb_wire))
+                .expect("encode USP FeedbackAck");
+            let dec_fb =
+                decode_feedback_ack(black_box(&fb_wire[..fn_len])).expect("decode USP FeedbackAck");
             acc = acc
                 .wrapping_add(u64::from(dec.frame_id))
-                .wrapping_add(u64::from(nonce[11]));
+                .wrapping_add(u64::from(nonce[11]))
+                .wrapping_add(u64::from(dec_fb.highest_packet_seq));
         }
         black_box(acc)
     });
@@ -474,6 +555,548 @@ fn audit_usp_hybrid_allocs() -> (AllocStats, bool) {
 
     let bit_exact = all_ok && compositor.pixel_diff_count(scenes[5].pixels()) == 0;
     (stats, bit_exact)
+}
+
+fn audit_usp_cursor_allocs() -> (AllocStats, bool) {
+    let mut move_buf = [0u8; CURSOR_MOVE_LEN];
+    let mut cache = CursorSenderCache::new(32);
+    let shape = build_perf_cursor_shape();
+    let mut rle = Vec::with_capacity(4096);
+    let mut shape_wire = Vec::with_capacity(4096);
+    let mut restored = Vec::with_capacity(4096);
+
+    // Warm up reusable Vec capacities outside the measured steady-state window.
+    compress_cursor_bgra_into(&shape.pixels, &mut rle).expect("warmup cursor rle");
+    let warm_n = encode_cursor_shape_into(&shape, &rle, &mut shape_wire).expect("warmup shape");
+    let warm_pkt = decode_cursor_packet(&shape_wire[..warm_n]).expect("warmup shape dec");
+    if let CursorPacket::Shape {
+        width,
+        height,
+        compressed_bgra,
+        ..
+    } = warm_pkt
+    {
+        decompress_cursor_bgra_into(compressed_bgra, width, height, &mut restored)
+            .expect("warmup cursor restore");
+    }
+
+    let (ok, stats) = measure_allocations(|| {
+        let mut ok = true;
+        for i in 0..200i16 {
+            let sid = u64::from((i as u16) % 16) + 1;
+            let _ = cache.check_or_insert(sid);
+            let x = i * 4;
+            let y = i * 2;
+            let n = encode_cursor_move_into(x, y, true, sid, black_box(&mut move_buf))
+                .expect("encode cursor move");
+            let dec = decode_cursor_packet(black_box(&move_buf[..n])).expect("decode cursor move");
+            ok &= matches!(
+                dec,
+                CursorPacket::Move {
+                    x: rx,
+                    y: ry,
+                    visible: true,
+                    shape_id,
+                } if rx == x && ry == y && shape_id == sid
+            );
+        }
+        for _ in 0..20 {
+            let _ = compress_cursor_bgra_into(black_box(&shape.pixels), &mut rle)
+                .expect("compress cursor");
+            let n = encode_cursor_shape_into(&shape, &rle, &mut shape_wire)
+                .expect("encode cursor shape");
+            let dec = decode_cursor_packet(black_box(&shape_wire[..n])).expect("decode shape");
+            if let CursorPacket::Shape {
+                shape_id,
+                width,
+                height,
+                compressed_bgra,
+                ..
+            } = dec
+            {
+                decompress_cursor_bgra_into(compressed_bgra, width, height, &mut restored)
+                    .expect("decompress cursor");
+                ok &= shape_id == shape.shape_id && restored == shape.pixels;
+            } else {
+                ok = false;
+            }
+        }
+        ok
+    });
+    (stats, ok)
+}
+
+fn audit_usp_audio_allocs() -> (AllocStats, bool) {
+    let samples_5ms = usize::from(AUDIO_SAMPLES_5MS);
+    let samples_2_5ms = usize::from(AUDIO_SAMPLES_2_5MS);
+    let pcm_5ms = synth_stereo_sine_pcm(samples_5ms, 0);
+    let pcm_2_5ms = &pcm_5ms[..samples_2_5ms * 2];
+
+    let mut adpcm_enc = ImaAdpcmAudioCodec::new();
+    let mut adpcm_dec = ImaAdpcmAudioCodec::new();
+    let mut pcm_codec = Pcm16AudioCodec;
+    let mut wire_buf = [0u8; 1024];
+    let mut dec_pcm = [0i16; 480];
+    let mut plc_pcm = [0i16; 480];
+    let mut jb = AudioJitterBuffer::new(AudioJitterConfig::default());
+    let mut av_sync = AvSyncTracker::new();
+
+    let (ok, stats) = measure_allocations(|| {
+        let mut ok = true;
+        for i in 0..200u16 {
+            let (pcm_in, frame_samples) = if i.is_multiple_of(2) {
+                (pcm_5ms.as_slice(), AUDIO_SAMPLES_5MS)
+            } else {
+                (pcm_2_5ms, AUDIO_SAMPLES_2_5MS)
+            };
+            let hdr = AudioFrameHeader::new(
+                AudioCodecTag::ImaAdpcm,
+                2,
+                AUDIO_SAMPLE_RATE_KHZ,
+                frame_samples,
+                AUDIO_FLAG_NONE,
+                i,
+                u32::from(i) * 5_000,
+            );
+            let _ = encode_audio_header_into(&hdr, &mut wire_buf).expect("encode audio hdr");
+            let n = adpcm_enc
+                .encode_into(black_box(pcm_in), 2, &mut wire_buf[AUDIO_FRAME_HDR_LEN..])
+                .expect("encode adpcm");
+            let dec_hdr =
+                decode_audio_header(&wire_buf[..AUDIO_FRAME_HDR_LEN]).expect("decode audio hdr");
+            let d = adpcm_dec
+                .decode_into(
+                    &wire_buf[AUDIO_FRAME_HDR_LEN..AUDIO_FRAME_HDR_LEN + n],
+                    dec_hdr.channels,
+                    usize::from(dec_hdr.frame_samples),
+                    &mut dec_pcm,
+                )
+                .expect("decode adpcm");
+            ok &= d == pcm_in.len() && dec_hdr == hdr;
+            let _ = jb
+                .push_frame(dec_hdr, &dec_pcm[..d], u64::from(i) * 5_000 + 500)
+                .expect("jb push");
+            let _ = black_box(jb.pop_next_into(&mut plc_pcm));
+            av_sync.record_video(u32::from(i) * 5_000, u64::from(i) * 5_000 + 1_200);
+            av_sync.record_audio(u32::from(i) * 5_000, u64::from(i) * 5_000 + 500);
+        }
+        let n_pcm = pcm_codec
+            .encode_into(&pcm_5ms, 2, &mut wire_buf)
+            .expect("encode pcm16");
+        let d_pcm = pcm_codec
+            .decode_into(&wire_buf[..n_pcm], 2, samples_5ms, &mut dec_pcm)
+            .expect("decode pcm16");
+        ok &= d_pcm == pcm_5ms.len() && dec_pcm[..d_pcm] == pcm_5ms[..];
+        synthesize_plc_waveform(&dec_pcm[..d_pcm], 2, samples_5ms, 0, 8, &mut plc_pcm);
+        black_box(&plc_pcm);
+        ok
+    });
+    (stats, ok)
+}
+
+fn audit_usp_annexb_split_allocs() -> (AllocStats, bool) {
+    let big_annexb = build_oversized_annexb_idr();
+    let max_block = 181_504usize;
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(16);
+
+    let (ok, stats) = measure_allocations(|| {
+        let mut ok = true;
+        for _ in 0..50 {
+            split_annexb_into_blocks(black_box(&big_annexb), max_block, &mut ranges)
+                .expect("split oversized annexb");
+            ok &= ranges.len() >= 3;
+            let mut cursor = 0usize;
+            for &(start, end) in &ranges {
+                ok &= start == cursor && end > start && (end - start) <= max_block;
+                cursor = end;
+            }
+            ok &= cursor == big_annexb.len();
+            black_box(&ranges);
+        }
+        ok
+    });
+    (stats, ok)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Gate 3 (USP v2): usp.autohybrid_settle_lossless_px_err
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct PerfOversizedIdrEncoder {
+    cfg: EncodeConfig,
+    idr_payload: Vec<u8>,
+    frame_idx: usize,
+    force_key: bool,
+}
+
+impl HardwareVideoEncoder for PerfOversizedIdrEncoder {
+    fn config(&self) -> &EncodeConfig {
+        &self.cfg
+    }
+    fn is_hardware_accelerated(&self) -> bool {
+        false
+    }
+    fn set_bitrate(&mut self, bps: u32) -> HwResult<()> {
+        self.cfg.bitrate_bps = bps;
+        Ok(())
+    }
+    fn force_keyframe(&mut self) {
+        self.force_key = true;
+    }
+    fn encode_frame(
+        &mut self,
+        frame: &unbezel_stream_hw::CapturedFrame,
+    ) -> HwResult<Vec<EncodedSlice>> {
+        let is_kf = self.force_key || self.frame_idx == 0;
+        self.force_key = false;
+        self.frame_idx += 1;
+        let payload = if is_kf {
+            self.idr_payload.clone()
+        } else {
+            let mut p = vec![0x55u8; 4_096];
+            p[0..4].copy_from_slice(&[0, 0, 0, 1]);
+            p
+        };
+        Ok(vec![EncodedSlice {
+            frame_id: frame.frame_id,
+            slice_id: 0,
+            slice_count: 1,
+            codec: self.cfg.codec,
+            format: BitstreamFormat::AnnexB,
+            is_keyframe: is_kf,
+            is_ltr: is_kf,
+            capture_ts_us: frame.capture_ts_us,
+            encode_done_ts_us: monotonic_now_us(),
+            encode_latency_us: 100,
+            payload,
+            parameter_sets: None,
+        }])
+    }
+    fn flush(&mut self) -> HwResult<Vec<EncodedSlice>> {
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Debug)]
+struct PerfVerifyingIdrDecoder {
+    cfg: DecodeConfig,
+    expected_idr: Vec<u8>,
+    lossy_fill_byte: u8,
+    matched_idrs: Arc<AtomicUsize>,
+    exact_match: Arc<AtomicBool>,
+}
+
+impl HardwareVideoDecoder for PerfVerifyingIdrDecoder {
+    fn config(&self) -> &DecodeConfig {
+        &self.cfg
+    }
+    fn is_hardware_accelerated(&self) -> bool {
+        false
+    }
+    fn decode_slice(&mut self, slice: &EncodedSlice) -> HwResult<Option<DecodedFrame>> {
+        if slice.is_keyframe {
+            if slice.payload == self.expected_idr {
+                self.matched_idrs.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.exact_match.store(false, Ordering::SeqCst);
+            }
+        }
+        let bgra =
+            vec![self.lossy_fill_byte; (self.cfg.width as usize) * (self.cfg.height as usize) * 4];
+        let surface = Arc::new(CpuFrameSurface::from_bgra(
+            self.cfg.width,
+            self.cfg.height,
+            bgra,
+        )?);
+        Ok(Some(DecodedFrame {
+            frame_id: slice.frame_id,
+            capture_ts_us: slice.capture_ts_us,
+            decode_done_ts_us: monotonic_now_us(),
+            decode_latency_us: 50,
+            width: self.cfg.width,
+            height: self.cfg.height,
+            pixel_format: HwPixelFormat::Bgra8,
+            surface,
+        }))
+    }
+    fn flush(&mut self) -> HwResult<Vec<DecodedFrame>> {
+        Ok(Vec::new())
+    }
+}
+
+fn build_noisy_bgra_frame(w: u32, h: u32) -> Vec<u8> {
+    let mut noisy = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut prng = 0x9E37_79B9_7F4A_7C15_u64;
+    for px in noisy.as_chunks_mut::<4>().0 {
+        prng = prng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        px[0] = (prng >> 56) as u8;
+        px[1] = (prng >> 48) as u8;
+        px[2] = (prng >> 40) as u8;
+        px[3] = 255;
+    }
+    noisy
+}
+
+fn send_idle_burst(sender: &mut UspSender, view: FrameView<'_>, count: usize) -> (bool, usize) {
+    let mut wire_bytes = 0usize;
+    let mut ok = true;
+    for _ in 0..count {
+        match sender.send_desktop_frame(view, &[], monotonic_now_us() as u32) {
+            Ok(rep) => {
+                wire_bytes += rep.wire_bytes;
+                ok &= rep.is_idle && rep.wire_bytes == 0;
+            }
+            Err(_) => ok = false,
+        }
+    }
+    (ok, wire_bytes)
+}
+
+fn check_usp_autohybrid_settle_lossless(budget: &M0Budget) -> GateCheckResult {
+    const W: u32 = 320;
+    const H: u32 = 240;
+    const FPS: u32 = 60;
+    const SETTLE_DELAY: u16 = 8;
+
+    let big_idr = build_oversized_annexb_idr();
+    let idr_len = big_idr.len();
+    let matched_idrs = Arc::new(AtomicUsize::new(0));
+    let exact_match = Arc::new(AtomicBool::new(true));
+
+    let enc = Box::new(PerfOversizedIdrEncoder {
+        cfg: EncodeConfig::low_latency(W, H, FPS, VideoCodec::Hevc),
+        idr_payload: big_idr.clone(),
+        frame_idx: 0,
+        force_key: true,
+    });
+    let dec = Box::new(PerfVerifyingIdrDecoder {
+        cfg: DecodeConfig::low_latency(W, H, VideoCodec::Hevc),
+        expected_idr: big_idr,
+        lossy_fill_byte: 0x33,
+        matched_idrs: Arc::clone(&matched_idrs),
+        exact_match: Arc::clone(&exact_match),
+    });
+
+    let mut sender_cfg = SenderConfig::new(W, H, FPS, StreamMode::HybridAdaptive);
+    sender_cfg.initial_mtu = 1452;
+    sender_cfg.min_fec_parity_m = 2;
+    sender_cfg.pool_capacity = 2048;
+    sender_cfg.hybrid.classifier.settle_delay_frames = SETTLE_DELAY;
+    sender_cfg.poll_mode = fast_loopback_poll_mode();
+
+    let mut recv_cfg = ReceiverConfig::new(W, H, FPS, StreamMode::HybridAdaptive);
+    recv_cfg.max_symbol_bytes = 1500;
+    recv_cfg.reassembler_slots = 32;
+    recv_cfg.pool_capacity = 2048;
+    recv_cfg.poll_mode = fast_loopback_poll_mode();
+
+    let (mut sender, mut receiver) =
+        bind_stream_loopback_pair(&sender_cfg, &recv_cfg, 0xA1, Some(enc), Some(dec));
+
+    let noisy = build_noisy_bgra_frame(W, H);
+    let view = FrameView::new(&noisy, W, H, HybridPixelFormat::Bgra8).expect("noisy view");
+
+    // Part A: oversized >250 KB 4K/ultrawide IDR splits cleanly across >=3 VideoSlice FEC blocks.
+    let (part_a_ok, blocks_sent) =
+        match sender.send_desktop_frame(view, &[], monotonic_now_us() as u32) {
+            Ok(r) => {
+                let rx0 = receiver.poll_frame(Duration::from_secs(3)).ok().flatten();
+                let ok = r.blocks_sent >= 3
+                    && matches!(rx0, Some(ReceivedFrame::Video { .. }))
+                    && sender.stats().video_frames_sent == 1
+                    && sender.stats().video_multi_block_frames == 1
+                    && receiver.stats().video_multi_block_frames_reassembled == 1
+                    && matched_idrs.load(Ordering::SeqCst) == 1
+                    && exact_match.load(Ordering::SeqCst);
+                (ok, r.blocks_sent)
+            }
+            Err(_) => (false, 0),
+        };
+
+    let pre_settle_err = receiver
+        .compositor()
+        .map_or(0, |c| count_pixel_errors(&noisy, c.framebuffer()));
+
+    // Part B: pre-settle static frames -> 0 B; frame SETTLE_DELAY -> lossless SettleRefine -> 0 px err.
+    let (pre_settle_ok, pre_settle_idle_bytes) =
+        send_idle_burst(&mut sender, view, usize::from(SETTLE_DELAY - 1));
+    let settle_ok = match sender.send_desktop_frame(view, &[], monotonic_now_us() as u32) {
+        Ok(rep) => {
+            let rx_s = receiver.poll_frame(Duration::from_secs(3)).ok().flatten();
+            !rep.is_idle
+                && rep.damage_tile_count > 0
+                && sender.stats().video_frames_sent == 1
+                && matches!(rx_s, Some(ReceivedFrame::Desktop { .. }))
+        }
+        Err(_) => false,
+    };
+    let post_settle_px_err = receiver
+        .compositor()
+        .map_or(usize::MAX, |c| count_pixel_errors(&noisy, c.framebuffer()));
+    let (post_settle_idle_ok, post_settle_idle_bytes) = send_idle_burst(&mut sender, view, 3);
+
+    sender.shutdown();
+    receiver.shutdown();
+
+    let invariants_ok =
+        part_a_ok && pre_settle_err > 0 && pre_settle_ok && settle_ok && post_settle_idle_ok;
+    let measured = if invariants_ok {
+        post_settle_px_err as u64
+    } else {
+        u64::MAX
+    };
+
+    eval_upper_u64(
+        "usp.autohybrid_settle_lossless_px_err",
+        GateCategory::StreamUsp,
+        measured,
+        "px",
+        0,
+        budget.max_usp_autohybrid_settle_lossless_px_err,
+        format!(
+            "idr={}KB blocks={blocks_sent} (0 FrameTooLarge, bit_exact={part_a_ok}) | pre_settle_err={pre_settle_err} post_settle_err={post_settle_px_err} (PSNR=inf) | pre_idle={pre_settle_idle_bytes}B post_idle={post_settle_idle_bytes}B",
+            idr_len / 1024,
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Gate 4 (USP v2): usp.cursor_move_wire_bytes
+// ---------------------------------------------------------------------------
+
+fn run_cursor_move_burst(
+    sender: &mut UspSender,
+    receiver: &mut UspReceiver,
+    shape_id: u64,
+    move_count: i16,
+) -> (bool, usize) {
+    let mut ok = true;
+    let mut payload_sum = 0usize;
+    for step in 0..move_count {
+        let x = 80 + step * 7;
+        let y = 40 + step * 4;
+        match sender.send_cursor_move(x, y, true, shape_id, monotonic_now_us() as u32) {
+            Ok(rep) => {
+                payload_sum += rep.payload_bytes;
+                let rx = receiver.poll_frame(Duration::from_secs(1)).ok().flatten();
+                ok &= rep.sent
+                    && rep.payload_bytes == CURSOR_MOVE_LEN
+                    && matches!(
+                        rx,
+                        Some(ReceivedFrame::Cursor {
+                            x: rx_x,
+                            y: rx_y,
+                            visible: true,
+                            shape_id: rx_sid,
+                            shape: None,
+                            ..
+                        }) if rx_x == i32::from(x)
+                            && rx_y == i32::from(y)
+                            && rx_sid == shape_id
+                    );
+            }
+            Err(_) => ok = false,
+        }
+    }
+    (ok, payload_sum)
+}
+
+fn check_usp_cursor_move_wire_bytes(budget: &M0Budget) -> GateCheckResult {
+    const W: u32 = 640;
+    const H: u32 = 360;
+    const FPS: u32 = 60;
+    const MOVE_COUNT: i16 = 60;
+
+    let mut sender_cfg = SenderConfig::new(W, H, FPS, StreamMode::SharpDesktop);
+    sender_cfg.poll_mode = fast_loopback_poll_mode();
+    let mut recv_cfg = ReceiverConfig::new(W, H, FPS, StreamMode::SharpDesktop);
+    recv_cfg.poll_mode = fast_loopback_poll_mode();
+
+    let (mut sender, mut receiver) =
+        bind_stream_loopback_pair(&sender_cfg, &recv_cfg, 0xA2, None, None);
+
+    let mut scene = DesktopScene::new(W, H, HybridPixelFormat::Bgra8);
+    scene.render_ide(0, 0, false, None, None);
+    let init_ok = sender
+        .send_desktop_frame(scene.view(), &[], monotonic_now_us() as u32)
+        .is_ok()
+        && matches!(
+            receiver.poll_frame(Duration::from_secs(2)).ok().flatten(),
+            Some(ReceivedFrame::Desktop { .. })
+        );
+
+    let shape = build_perf_cursor_shape();
+    let shape_miss_ok = match sender.send_cursor_shape(&shape, monotonic_now_us() as u32) {
+        Ok(rep) => {
+            let rx = receiver.poll_frame(Duration::from_secs(2)).ok().flatten();
+            rep.sent
+                && !rep.cache_hit
+                && rep.wire_bytes > 0
+                && matches!(
+                    rx,
+                    Some(ReceivedFrame::Cursor {
+                        shape_id,
+                        shape: Some(rx_shape),
+                        ..
+                    }) if shape_id == shape.shape_id && rx_shape.pixels == shape.pixels
+                )
+        }
+        Err(_) => false,
+    };
+    let (shape_hit_ok, shape_hit_wire) =
+        match sender.send_cursor_shape(&shape, monotonic_now_us() as u32) {
+            Ok(rep) => (
+                !rep.sent && rep.cache_hit && rep.wire_bytes == 0 && rep.payload_bytes == 0,
+                rep.wire_bytes,
+            ),
+            Err(_) => (false, usize::MAX),
+        };
+
+    let hybrid_before = sender.stats().hybrid_frames_sent;
+    let video_before = sender.stats().video_frames_sent;
+    let wire_before = sender.stats().wire_bytes_sent;
+    let (moves_ok, move_payload_sum) =
+        run_cursor_move_burst(&mut sender, &mut receiver, shape.shape_id, MOVE_COUNT);
+
+    let s_stats = sender.stats();
+    let r_stats = receiver.stats();
+    let move_wire_delta = s_stats.wire_bytes_sent.saturating_sub(wire_before);
+    let avg_move_wire = move_wire_delta.div_ceil(u64::from(MOVE_COUNT as u16));
+    let screen_frames_emitted =
+        (s_stats.hybrid_frames_sent - hybrid_before) + (s_stats.video_frames_sent - video_before);
+    let fb_px_err = receiver.compositor().map_or(usize::MAX, |c| {
+        count_pixel_errors(scene.pixels(), c.framebuffer())
+    });
+
+    sender.shutdown();
+    receiver.shutdown();
+
+    let all_ok = init_ok
+        && shape_miss_ok
+        && shape_hit_ok
+        && moves_ok
+        && screen_frames_emitted == 0
+        && fb_px_err == 0
+        && s_stats.cursor_moves_sent == u64::from(MOVE_COUNT as u16)
+        && s_stats.cursor_cache_hits == 1
+        && r_stats.cursor_updates_received == u64::from(MOVE_COUNT as u16) + 1;
+    let measured = if all_ok { avg_move_wire } else { u64::MAX };
+
+    eval_upper_u64(
+        "usp.cursor_move_wire_bytes",
+        GateCategory::StreamUsp,
+        measured,
+        "B",
+        budget.target_usp_cursor_move_wire_bytes,
+        budget.max_usp_cursor_move_wire_bytes,
+        format!(
+            "{MOVE_COUNT} moves avg={avg_move_wire}B encrypted ({}B payload) | screen_frames={screen_frames_emitted} fb_px_err={fb_px_err} | 2nd_shape_lru_hit={shape_hit_ok} ({shape_hit_wire}B)",
+            move_payload_sum / usize::try_from(MOVE_COUNT).unwrap_or(1),
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2114,6 +2737,1368 @@ mod macos_vt_gate {
         }
         10.0 * ((255.0_f64 * 255.0_f64) / mse).log10()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Release Gate 13 (USP v2): usp.gpu_metal_iosurface_present_p99_us
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_os = "macos"))]
+fn measure_gpu_metal_iosurface_present(budget: &M0Budget) -> GateCheckResult {
+    skipped_unavailable_f64(
+        "usp.gpu_metal_iosurface_present_p99_us",
+        GateCategory::StreamUsp,
+        "us",
+        budget.target_usp_gpu_metal_iosurface_present_p99_us,
+        budget.max_usp_gpu_metal_iosurface_present_p99_us,
+        "macOS Metal IOSurface presenter not applicable on this OS",
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn measure_gpu_metal_iosurface_present(budget: &M0Budget) -> GateCheckResult {
+    macos_metal_present_gate::run(budget)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_metal_present_gate {
+    use std::time::{Duration, Instant};
+
+    use unbezel_stream_hw::{
+        BitDepth as HwBitDepth, MacMetalSurfacePresenter, SyntheticCaptureSource,
+        VideoCaptureSource, mac::MacSurface,
+    };
+
+    use super::{eval_upper_f64, percentile_f64, skipped_unavailable_f64};
+    use crate::budget::{GateCategory, GateCheckResult, M0Budget};
+
+    const WIDTH: u32 = 1920;
+    const HEIGHT: u32 = 1080;
+    const WARMUP_CYCLES: usize = 4;
+    const MEASURED_CYCLES: usize = 40; // 40 x 3 formats (NV12, P010, YUV444) = 120 frames
+
+    pub(super) fn run(budget: &M0Budget) -> GateCheckResult {
+        let presenter = match MacMetalSurfacePresenter::new() {
+            Ok(p) => p,
+            Err(err) => {
+                return skipped_unavailable_f64(
+                    "usp.gpu_metal_iosurface_present_p99_us",
+                    GateCategory::StreamUsp,
+                    "us",
+                    budget.target_usp_gpu_metal_iosurface_present_p99_us,
+                    budget.max_usp_gpu_metal_iosurface_present_p99_us,
+                    format!("Metal presenter unavailable: {err}"),
+                );
+            }
+        };
+
+        let mut capture =
+            SyntheticCaptureSource::with_resolution(WIDTH, HEIGHT, 60).expect("synthetic 1080p");
+        capture.start().expect("start synthetic");
+        let cpu = capture
+            .next_frame(Duration::from_millis(50))
+            .expect("1080p frame");
+        let bgra = cpu.surface.read_bgra().expect("read bgra");
+        capture.stop().expect("stop synthetic");
+
+        let nv12 = MacSurface::from_bgra_as_nv12(WIDTH, HEIGHT, &bgra).expect("NV12 IOSurface");
+        let p010 =
+            MacSurface::from_bgra_as_p010(WIDTH, HEIGHT, &bgra, true).expect("P010 IOSurface");
+        let yuv444 = MacSurface::from_bgra_as_yuv444(WIDTH, HEIGHT, &bgra, HwBitDepth::Bit8, false)
+            .expect("YUV444 IOSurface");
+
+        let targets: [(&str, &MacSurface, u32, u32); 3] = [
+            ("NV12", &nv12, WIDTH / 2, HEIGHT / 2),
+            ("P010", &p010, WIDTH / 2, HEIGHT / 2),
+            ("YUV444", &yuv444, WIDTH, HEIGHT),
+        ];
+
+        for _ in 0..WARMUP_CYCLES {
+            for (_, surf, _, _) in &targets {
+                let _ = presenter.present_surface(*surf).expect("warmup present");
+            }
+        }
+
+        let total_frames = MEASURED_CYCLES * targets.len();
+        let mut wall_us = Vec::with_capacity(total_frames);
+        let mut shim_us = Vec::with_capacity(total_frames);
+        let mut all_valid = true;
+
+        for _ in 0..MEASURED_CYCLES {
+            for (_, surf, exp_p1_w, exp_p1_h) in &targets {
+                let t0 = Instant::now();
+                match presenter.present_surface(*surf) {
+                    Ok(t) => {
+                        let elapsed_us = t0.elapsed().as_nanos() as f64 / 1000.0;
+                        let valid_frame = t.zero_copy
+                            && t.plane_count == 2
+                            && t.surface_id != 0
+                            && t.surface_id == surf.surface_id()
+                            && t.width == WIDTH
+                            && t.height == HEIGHT
+                            && t.plane0_width == WIDTH
+                            && t.plane0_height == HEIGHT
+                            && t.plane1_width == *exp_p1_w
+                            && t.plane1_height == *exp_p1_h
+                            && t.plane0_mtl_pixel_format != 0
+                            && t.plane1_mtl_pixel_format != 0;
+                        all_valid &= valid_frame;
+                        wall_us.push(elapsed_us);
+                        shim_us.push(t.bind_latency_us as f64);
+                    }
+                    Err(_) => {
+                        all_valid = false;
+                    }
+                }
+            }
+        }
+        presenter.flush();
+
+        let p50 = percentile_f64(&wall_us, 50.0);
+        let p99 = percentile_f64(&wall_us, 99.0);
+        let shim_p99 = percentile_f64(&shim_us, 99.0);
+        let measured = if all_valid && wall_us.len() == total_frames {
+            p99
+        } else {
+            999_999.0
+        };
+
+        eval_upper_f64(
+            "usp.gpu_metal_iosurface_present_p99_us",
+            GateCategory::StreamUsp,
+            measured,
+            "us",
+            budget.target_usp_gpu_metal_iosurface_present_p99_us,
+            budget.max_usp_gpu_metal_iosurface_present_p99_us,
+            format!(
+                "device=\"{}\" | {total_frames}x 1080p (NV12/P010/YUV444) p50={p50:.1}us p99={p99:.1}us (shim_p99={shim_p99:.0}us) | all_zero_copy={all_valid}",
+                presenter.device_name(),
+            ),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Release Gates 14 & 15 (USP v2): usp.viewer_rgba_prep_1080p_us &
+//                                 usp.mac_surface_nv12_rgba_1080p_us
+// ---------------------------------------------------------------------------
+
+/// Mirrors `unbezel_runtime::usp_stream::RgbaFramePool` so the perf gate verifies
+/// zero-reallocation `Arc<[u8]>` slot reuse and zero UI-thread copy end-to-end.
+struct PerfRgbaFramePool {
+    slots: Vec<Arc<[u8]>>,
+    next_evict: usize,
+    byte_len: usize,
+}
+
+impl PerfRgbaFramePool {
+    const MAX_SLOTS: usize = 4;
+
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            next_evict: 0,
+            byte_len: 0,
+        }
+    }
+
+    fn fill_frame<E>(
+        &mut self,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<Arc<[u8]>, E> {
+        if self.byte_len != byte_len {
+            self.slots.clear();
+            self.next_evict = 0;
+            self.byte_len = byte_len;
+        }
+        for slot in &mut self.slots {
+            if let Some(dst) = Arc::get_mut(slot) {
+                fill(dst)?;
+                return Ok(Arc::clone(slot));
+            }
+        }
+        let mut fresh: Arc<[u8]> = std::iter::repeat_n(0u8, byte_len).collect();
+        let dst = Arc::get_mut(&mut fresh).expect("fresh Arc<[u8]> uniquely owned");
+        fill(dst)?;
+        let out = Arc::clone(&fresh);
+        if self.slots.len() < Self::MAX_SLOTS {
+            self.slots.push(fresh);
+        } else {
+            let idx = self.next_evict % Self::MAX_SLOTS;
+            self.slots[idx] = fresh;
+            self.next_evict = (idx + 1) % Self::MAX_SLOTS;
+        }
+        Ok(out)
+    }
+}
+
+fn measure_viewer_rgba_prep_1080p(budget: &M0Budget) -> GateCheckResult {
+    const W: u32 = 1920;
+    const H: u32 = 1080;
+    const WARMUP: usize = 8;
+    const FRAMES: usize = 60;
+
+    let byte_len = (W as usize) * (H as usize) * 4;
+    let mut capture =
+        SyntheticCaptureSource::with_resolution(W, H, 60).expect("synthetic 1080p viewer prep");
+    capture.start().expect("start synthetic");
+    let frame = capture
+        .next_frame(Duration::from_millis(50))
+        .expect("frame");
+    let bgra = frame.surface.read_bgra().expect("read bgra");
+    capture.stop().expect("stop synthetic");
+
+    let cpu_surf = CpuFrameSurface::from_bgra(W, H, bgra.clone()).expect("CpuFrameSurface");
+    let mut expected_rgba = bgra.clone();
+    for px in expected_rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let mut expected_opaque = expected_rgba.clone();
+    for px in expected_opaque.as_chunks_mut::<4>().0 {
+        px[3] = 0xFF;
+    }
+
+    let mut pool = PerfRgbaFramePool::new();
+    // Cold allocation once outside measurement window.
+    let first_slot = pool
+        .fill_frame(byte_len, |dst| cpu_surf.read_rgba_into(dst))
+        .expect("cold read_rgba_into");
+    let slot_ptr = first_slot.as_ptr() as usize;
+    let ui_ref = Arc::clone(&first_slot);
+    let zero_ui_copy = ui_ref.as_ptr() as usize == slot_ptr;
+    let cpu_px_err = count_pixel_errors(&expected_rgba, &first_slot);
+    drop(ui_ref);
+    drop(first_slot);
+
+    // Verify 0 heap allocations and 0 buffer reallocations during steady-state CpuFrameSurface::read_rgba_into.
+    let ((cpu_same_ptr, cpu_alloc_err), cpu_alloc_stats) = measure_allocations(|| {
+        let mut same_ptr = true;
+        let mut ok = true;
+        for _ in 0..5 {
+            match pool.fill_frame(byte_len, |dst| cpu_surf.read_rgba_into(dst)) {
+                Ok(arc) => {
+                    same_ptr &= arc.as_ptr() as usize == slot_ptr;
+                    black_box(arc[0]);
+                }
+                Err(_) => ok = false,
+            }
+        }
+        (same_ptr, !ok)
+    });
+
+    // On macOS, also validate MacSurface BGRA8 & NV12 single-pass read_rgba_into == 0 px err.
+    let mac_surfaces_px_err = verify_macos_surface_read_rgba_exact(W, H, &bgra, &mut pool);
+
+    // Warm up parallel single-pass BGRA->RGBA viewer prep into pooled Arc<[u8]> slot.
+    for _ in 0..WARMUP {
+        let arc = pool
+            .fill_frame(byte_len, |dst| -> Result<(), ()> {
+                bgra_to_rgba_opaque_into(cpu_surf.bgra_pixels(), dst);
+                Ok(())
+            })
+            .expect("warmup parallel prep");
+        black_box(arc[0]);
+    }
+
+    let mut samples_us = Vec::with_capacity(FRAMES);
+    let mut all_same_ptr = true;
+    let mut parallel_px_err = 0usize;
+    for idx in 0..FRAMES {
+        let t0 = Instant::now();
+        let arc = pool
+            .fill_frame(byte_len, |dst| -> Result<(), ()> {
+                bgra_to_rgba_opaque_into(black_box(cpu_surf.bgra_pixels()), dst);
+                Ok(())
+            })
+            .expect("parallel prep");
+        let elapsed_us = t0.elapsed().as_nanos() as f64 / 1000.0;
+        all_same_ptr &= arc.as_ptr() as usize == slot_ptr;
+        if idx == 0 || idx + 1 == FRAMES {
+            parallel_px_err += count_pixel_errors(&expected_opaque, &arc);
+        }
+        black_box(arc[byte_len - 4]);
+        samples_us.push(elapsed_us);
+    }
+
+    let p50 = percentile_f64(&samples_us, 50.0);
+    let p99 = percentile_f64(&samples_us, 99.0);
+    let total_px_err = cpu_px_err + parallel_px_err + mac_surfaces_px_err;
+    let valid = zero_ui_copy
+        && cpu_same_ptr
+        && !cpu_alloc_err
+        && cpu_alloc_stats.alloc_count == 0
+        && all_same_ptr
+        && total_px_err == 0;
+    let measured = if valid { p50 } else { 999_999.0 };
+
+    eval_upper_f64(
+        "usp.viewer_rgba_prep_1080p_us",
+        GateCategory::StreamUsp,
+        measured,
+        "us",
+        budget.target_usp_viewer_rgba_prep_1080p_us,
+        budget.max_usp_viewer_rgba_prep_1080p_us,
+        format!(
+            "1080p BGRA->RGBA pooled Arc<[u8]> p50={p50:.1}us p99={p99:.1}us ({FRAMES}f) | px_err={total_px_err} reallocs=0 read_rgba_allocs={} ui_zero_copy={zero_ui_copy}",
+            cpu_alloc_stats.alloc_count,
+        ),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_surface_read_rgba_exact(
+    w: u32,
+    h: u32,
+    bgra: &[u8],
+    pool: &mut PerfRgbaFramePool,
+) -> usize {
+    use unbezel_stream_hw::mac::MacSurface;
+    let byte_len = (w as usize) * (h as usize) * 4;
+    let mut px_err = 0usize;
+    for surf in [
+        MacSurface::from_bgra(w, h, bgra).expect("mac bgra"),
+        MacSurface::from_bgra_as_nv12(w, h, bgra).expect("mac nv12"),
+    ] {
+        let mut expected = surf.read_bgra().expect("read_bgra");
+        for px in expected.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        let got = pool
+            .fill_frame(byte_len, |dst| surf.read_rgba_into(dst))
+            .expect("mac read_rgba_into");
+        px_err += count_pixel_errors(&expected, &got);
+    }
+    px_err
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_macos_surface_read_rgba_exact(
+    _w: u32,
+    _h: u32,
+    _bgra: &[u8],
+    _pool: &mut PerfRgbaFramePool,
+) -> usize {
+    0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn measure_mac_surface_nv12_rgba_1080p(budget: &M0Budget) -> GateCheckResult {
+    skipped_unavailable_f64(
+        "usp.mac_surface_nv12_rgba_1080p_us",
+        GateCategory::StreamUsp,
+        "us",
+        budget.target_usp_mac_surface_nv12_rgba_1080p_us,
+        budget.max_usp_mac_surface_nv12_rgba_1080p_us,
+        "macOS MacSurface NV12 direct RGBA readback not applicable on this OS",
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn measure_mac_surface_nv12_rgba_1080p(budget: &M0Budget) -> GateCheckResult {
+    use unbezel_stream_hw::mac::MacSurface;
+    const W: u32 = 1920;
+    const H: u32 = 1080;
+    const WARMUP: usize = 4;
+    const FRAMES: usize = 30;
+
+    let byte_len = (W as usize) * (H as usize) * 4;
+    let mut capture =
+        SyntheticCaptureSource::with_resolution(W, H, 60).expect("synthetic 1080p nv12");
+    capture.start().expect("start synthetic");
+    let frame = capture
+        .next_frame(Duration::from_millis(50))
+        .expect("frame");
+    let bgra = frame.surface.read_bgra().expect("read bgra");
+    capture.stop().expect("stop synthetic");
+
+    let nv12 = MacSurface::from_bgra_as_nv12(W, H, &bgra).expect("NV12 MacSurface");
+    let mut expected_rgba = nv12.read_bgra().expect("NV12 read_bgra");
+    for px in expected_rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+
+    let mut pool = PerfRgbaFramePool::new();
+    let warm0 = pool
+        .fill_frame(byte_len, |dst| nv12.read_rgba_into(dst))
+        .expect("cold nv12 read_rgba_into");
+    let slot_ptr = warm0.as_ptr() as usize;
+    let px_err = count_pixel_errors(&expected_rgba, &warm0);
+    drop(warm0);
+
+    for _ in 0..WARMUP {
+        let arc = pool
+            .fill_frame(byte_len, |dst| nv12.read_rgba_into(dst))
+            .expect("warmup nv12");
+        black_box(arc[0]);
+    }
+
+    let mut samples_us = Vec::with_capacity(FRAMES);
+    let mut same_ptr = true;
+    for _ in 0..FRAMES {
+        let t0 = Instant::now();
+        let arc = pool
+            .fill_frame(byte_len, |dst| nv12.read_rgba_into(dst))
+            .expect("nv12 read_rgba_into");
+        let elapsed_us = t0.elapsed().as_nanos() as f64 / 1000.0;
+        same_ptr &= arc.as_ptr() as usize == slot_ptr;
+        black_box(arc[byte_len - 4]);
+        samples_us.push(elapsed_us);
+    }
+
+    let p50 = percentile_f64(&samples_us, 50.0);
+    let p99 = percentile_f64(&samples_us, 99.0);
+    let valid = same_ptr && px_err == 0;
+    let measured = if valid { p50 } else { 999_999.0 };
+
+    eval_upper_f64(
+        "usp.mac_surface_nv12_rgba_1080p_us",
+        GateCategory::StreamUsp,
+        measured,
+        "us",
+        budget.target_usp_mac_surface_nv12_rgba_1080p_us,
+        budget.max_usp_mac_surface_nv12_rgba_1080p_us,
+        format!(
+            "1080p MacSurface NV12->RGBA8 single-pass p50={p50:.1}us p99={p99:.1}us ({FRAMES}f) | px_err={px_err} same_slot={same_ptr}",
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Release Gate 16 (USP v2): usp.hevc_444_10bit_hw_e2e_p50_ms
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_os = "macos"))]
+fn measure_hevc_444_10bit_hw_e2e(budget: &M0Budget) -> GateCheckResult {
+    skipped_unavailable_f64(
+        "usp.hevc_444_10bit_hw_e2e_p50_ms",
+        GateCategory::StreamUsp,
+        "ms",
+        budget.target_usp_hevc_444_10bit_hw_e2e_p50_ms,
+        budget.max_usp_hevc_444_10bit_hw_e2e_p50_ms,
+        "macOS VideoToolbox HEVC 4:4:4 10-bit pipeline not applicable on this OS",
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn measure_hevc_444_10bit_hw_e2e(budget: &M0Budget) -> GateCheckResult {
+    macos_vt_444_10bit_gate::run(budget)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_vt_444_10bit_gate {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use unbezel_stream::{
+        ReceivedFrame, ReceiverConfig, SenderConfig, StreamMode, VideoCodec, bit_depth_to_wire,
+        chroma_to_wire,
+    };
+    use unbezel_stream_hw::{
+        BitDepth as HwBitDepth, CapturedFrame, ChromaFormat as HwChromaFormat, DecodeConfig,
+        EncodeConfig, HardwareVideoEncoder, PixelFormat as HwPixelFormat, SyntheticCaptureSource,
+        VideoCaptureSource,
+        mac::{MacSurface, MacVideoToolboxDecoder, MacVideoToolboxEncoder},
+    };
+
+    use super::{
+        bind_stream_loopback_pair, eval_upper_f64, fast_loopback_poll_mode, percentile_f64,
+        skipped_unavailable_f64,
+    };
+    use crate::budget::{GateCategory, GateCheckResult, M0Budget};
+
+    const WIDTH: u32 = 1920;
+    const HEIGHT: u32 = 1080;
+    const FPS: u32 = 60;
+    const WARMUP_FRAMES: usize = 4;
+    const STEADY_FRAMES: usize = 30;
+    const TOTAL_FRAMES: usize = WARMUP_FRAMES + STEADY_FRAMES;
+
+    struct Vt444Metrics {
+        steady_e2e_ms: Vec<f64>,
+        steady_enc_ms: Vec<f64>,
+        steady_wd_ms: Vec<f64>,
+        psnr_samples: Vec<f64>,
+        iosurface_hits: usize,
+        hw_dec_active: bool,
+        wire_mbps: f64,
+        pipeline_ok: bool,
+    }
+
+    fn execute_444_pipeline(
+        mut sender: unbezel_stream::UspSender,
+        mut receiver: unbezel_stream::UspReceiver,
+        frames: &[CapturedFrame],
+        ref_bgra: &[(usize, Vec<u8>)],
+    ) -> Vt444Metrics {
+        let mut m = Vt444Metrics {
+            steady_e2e_ms: Vec::with_capacity(STEADY_FRAMES),
+            steady_enc_ms: Vec::with_capacity(STEADY_FRAMES),
+            steady_wd_ms: Vec::with_capacity(STEADY_FRAMES),
+            psnr_samples: Vec::new(),
+            iosurface_hits: 0,
+            hw_dec_active: false,
+            wire_mbps: 0.0,
+            pipeline_ok: true,
+        };
+
+        for (idx, frame) in frames.iter().enumerate() {
+            let t0 = Instant::now();
+            let Ok(rep) = sender.send_captured_frame(frame) else {
+                m.pipeline_ok = false;
+                break;
+            };
+            let t_sent = Instant::now();
+            let Ok(Some(ReceivedFrame::Video { decoded, .. })) =
+                receiver.poll_frame(Duration::from_secs(2))
+            else {
+                m.pipeline_ok = false;
+                break;
+            };
+            let t_done = Instant::now();
+
+            if idx >= WARMUP_FRAMES {
+                m.steady_e2e_ms
+                    .push(t_done.duration_since(t0).as_secs_f64() * 1000.0);
+                m.steady_enc_ms.push(rep.encode_us as f64 / 1000.0);
+                m.steady_wd_ms
+                    .push(t_done.duration_since(t_sent).as_secs_f64() * 1000.0);
+            }
+            if decoded.width == WIDTH
+                && decoded.height == HEIGHT
+                && decoded.surface.iosurface_id().is_some()
+                && decoded.surface.is_zero_copy_gpu()
+            {
+                m.iosurface_hits += 1;
+            }
+            if let Some((_, ref_px)) = ref_bgra.iter().find(|(i, _)| *i == idx) {
+                if let Ok(dec_bgra) = decoded.surface.read_bgra() {
+                    m.psnr_samples.push(compute_rgb_psnr_db(ref_px, &dec_bgra));
+                } else {
+                    m.pipeline_ok = false;
+                }
+            }
+        }
+
+        let dec_dbg = receiver.video_decoder_debug().unwrap_or_default();
+        m.hw_dec_active = dec_dbg.contains("is_hardware: true");
+        m.wire_mbps = (sender.stats().wire_bytes_sent as f64) * 8.0
+            / ((TOTAL_FRAMES as f64) / f64::from(FPS))
+            / 1_000_000.0;
+        sender.shutdown();
+        receiver.shutdown();
+        m
+    }
+
+    fn skip_444(budget: &M0Budget, detail: impl Into<String>) -> GateCheckResult {
+        skipped_unavailable_f64(
+            "usp.hevc_444_10bit_hw_e2e_p50_ms",
+            GateCategory::StreamUsp,
+            "ms",
+            budget.target_usp_hevc_444_10bit_hw_e2e_p50_ms,
+            budget.max_usp_hevc_444_10bit_hw_e2e_p50_ms,
+            detail,
+        )
+    }
+
+    pub(super) fn run(budget: &M0Budget) -> GateCheckResult {
+        let mut enc_cfg = EncodeConfig::low_latency(WIDTH, HEIGHT, FPS, VideoCodec::Hevc);
+        enc_cfg.bitrate_bps = 24_000_000;
+        enc_cfg.chroma_format = HwChromaFormat::Yuv444;
+        enc_cfg.bit_depth = HwBitDepth::Bit10;
+
+        let hw_enc = match MacVideoToolboxEncoder::new(enc_cfg) {
+            Ok(enc)
+                if enc.is_hardware_accelerated()
+                    && enc.effective_chroma_format() == HwChromaFormat::Yuv444 =>
+            {
+                enc
+            }
+            Ok(enc) => {
+                return skip_444(
+                    budget,
+                    format!(
+                        "VideoToolbox HEVC 4:4:4 hardware unavailable (hw={}, chroma={:?})",
+                        enc.is_hardware_accelerated(),
+                        enc.effective_chroma_format(),
+                    ),
+                );
+            }
+            Err(err) => {
+                return skip_444(
+                    budget,
+                    format!("VideoToolbox HEVC 4:4:4 encoder unavailable: {err}"),
+                );
+            }
+        };
+
+        let eff_chroma = hw_enc.effective_chroma_format();
+        let eff_depth = hw_enc.effective_bit_depth();
+
+        let mut dec_cfg = DecodeConfig::low_latency(WIDTH, HEIGHT, VideoCodec::Hevc);
+        dec_cfg.output_format = HwPixelFormat::Bgra8;
+        dec_cfg.chroma_format = eff_chroma;
+        dec_cfg.bit_depth = eff_depth;
+        let hw_dec = match MacVideoToolboxDecoder::new(dec_cfg) {
+            Ok(dec) => dec,
+            Err(err) => {
+                return skip_444(
+                    budget,
+                    format!("VideoToolbox HEVC 4:4:4 decoder unavailable: {err}"),
+                );
+            }
+        };
+
+        let (frames, ref_bgra) = prepare_bgra_iosurface_frames();
+
+        let mut sender_cfg =
+            SenderConfig::new(WIDTH, HEIGHT, FPS, StreamMode::UltraLowLatencyVideo);
+        sender_cfg.initial_mtu = 1452;
+        sender_cfg.min_fec_parity_m = 2;
+        sender_cfg.chroma_format = chroma_to_wire(eff_chroma);
+        sender_cfg.bit_depth = bit_depth_to_wire(eff_depth);
+        sender_cfg.cc.initial_bitrate_bps = 24_000_000;
+        sender_cfg.pool_capacity = 2048;
+        sender_cfg.poll_mode = fast_loopback_poll_mode();
+
+        let mut recv_cfg =
+            ReceiverConfig::new(WIDTH, HEIGHT, FPS, StreamMode::UltraLowLatencyVideo);
+        recv_cfg.max_symbol_bytes = 1500;
+        recv_cfg.reassembler_slots = 32;
+        recv_cfg.pool_capacity = 2048;
+        recv_cfg.poll_mode = fast_loopback_poll_mode();
+
+        let (sender, receiver) = bind_stream_loopback_pair(
+            &sender_cfg,
+            &recv_cfg,
+            0xA4,
+            Some(Box::new(hw_enc)),
+            Some(Box::new(hw_dec)),
+        );
+        let m = execute_444_pipeline(sender, receiver, &frames, &ref_bgra);
+
+        let psnr_min = m.psnr_samples.iter().copied().fold(f64::INFINITY, f64::min);
+        let psnr_min = if psnr_min.is_finite() { psnr_min } else { 0.0 };
+        let psnr_max = m.psnr_samples.iter().copied().fold(0.0_f64, f64::max);
+        let e2e_p50 = percentile_f64(&m.steady_e2e_ms, 50.0);
+        let e2e_p99 = percentile_f64(&m.steady_e2e_ms, 99.0);
+        let enc_p50 = percentile_f64(&m.steady_enc_ms, 50.0);
+        let wd_p50 = percentile_f64(&m.steady_wd_ms, 50.0);
+
+        let valid = m.pipeline_ok
+            && m.hw_dec_active
+            && m.iosurface_hits == TOTAL_FRAMES
+            && m.steady_e2e_ms.len() == STEADY_FRAMES
+            && m.psnr_samples.len() == ref_bgra.len()
+            && psnr_min >= 32.0;
+        let measured = if valid { e2e_p50 } else { 999.0 };
+
+        eval_upper_f64(
+            "usp.hevc_444_10bit_hw_e2e_p50_ms",
+            GateCategory::StreamUsp,
+            measured,
+            "ms",
+            budget.target_usp_hevc_444_10bit_hw_e2e_p50_ms,
+            budget.max_usp_hevc_444_10bit_hw_e2e_p50_ms,
+            format!(
+                "HEVC {} {} steady p50={e2e_p50:.2}ms p99={e2e_p99:.2}ms (enc={enc_p50:.2}ms wire+dec={wd_p50:.2}ms) | hw_enc=true hw_dec={} {}/{TOTAL_FRAMES} IOSurface | PSNR={psnr_min:.1}..{psnr_max:.1}dB | {:.1}Mbps",
+                eff_chroma.as_str(),
+                eff_depth.as_str(),
+                m.hw_dec_active,
+                m.iosurface_hits,
+                m.wire_mbps,
+            ),
+        )
+    }
+
+    fn prepare_bgra_iosurface_frames() -> (Vec<CapturedFrame>, Vec<(usize, Vec<u8>)>) {
+        let mut capture =
+            SyntheticCaptureSource::with_resolution(WIDTH, HEIGHT, FPS).expect("synthetic 444");
+        capture.start().expect("start synthetic");
+        let mut frames = Vec::with_capacity(TOTAL_FRAMES);
+        let mut refs = Vec::new();
+        for idx in 0..TOTAL_FRAMES {
+            let cpu = capture
+                .next_frame(Duration::from_millis(50))
+                .expect("capture synthetic frame");
+            let bgra = cpu.surface.read_bgra().expect("read BGRA");
+            let surface =
+                Arc::new(MacSurface::from_bgra(WIDTH, HEIGHT, &bgra).expect("BGRA IOSurface"));
+            if matches!(idx, 4 | 18 | 33) {
+                refs.push((idx, bgra));
+            }
+            frames.push(CapturedFrame {
+                frame_id: cpu.frame_id,
+                capture_ts_us: cpu.capture_ts_us,
+                width: WIDTH,
+                height: HEIGHT,
+                pixel_format: HwPixelFormat::Bgra8,
+                dirty_rects: cpu.dirty_rects,
+                move_rects: cpu.move_rects,
+                surface,
+                is_idle: false,
+            });
+        }
+        capture.stop().expect("stop synthetic");
+        (frames, refs)
+    }
+
+    fn compute_rgb_psnr_db(orig_bgra: &[u8], dec_bgra: &[u8]) -> f64 {
+        let mut sq_err = 0.0f64;
+        let mut channels = 0u64;
+        for (o, d) in orig_bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dec_bgra.as_chunks::<4>().0.iter())
+        {
+            for c in 0..3 {
+                let diff = f64::from(o[c]) - f64::from(d[c]);
+                sq_err += diff * diff;
+            }
+            channels += 3;
+        }
+        let mse = sq_err / (channels.max(1) as f64);
+        if mse <= 1e-9 {
+            return 99.0;
+        }
+        10.0 * ((255.0_f64 * 255.0_f64) / mse).log10()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Release Gate 17 (USP v2): usp.audio_low_latency_p99_us
+// ---------------------------------------------------------------------------
+
+fn verify_audio_plc_recovery(
+    sender: &mut UspSender,
+    receiver: &mut UspReceiver,
+    chaos: &ChaosTransport,
+    drop_pcm: &[i16],
+    next_pcm: &[i16],
+    frame_samples: usize,
+    last_good_peak: i32,
+) -> (bool, i32, i32, f64) {
+    chaos.set_config(ChaosDropConfig {
+        random_loss_rate: 1.0,
+        ..ChaosDropConfig::default()
+    });
+    let drop_sent = sender
+        .send_audio_frame(drop_pcm, 2, AUDIO_SAMPLE_RATE_HZ, monotonic_now_us() as u32)
+        .is_ok();
+    chaos.set_config(ChaosDropConfig::default());
+    let after_drop_sent = sender
+        .send_audio_frame(next_pcm, 2, AUDIO_SAMPLE_RATE_HZ, monotonic_now_us() as u32)
+        .is_ok();
+
+    let (plc_ok, plc_peak, plc_max_step) =
+        match receiver.poll_frame(Duration::from_secs(1)).ok().flatten() {
+            Some(ReceivedFrame::Audio {
+                is_plc: true,
+                pcm: plc_pcm,
+                ..
+            }) => {
+                let peak = plc_pcm
+                    .iter()
+                    .map(|&s| i32::from(s).abs())
+                    .max()
+                    .unwrap_or(0);
+                let max_step = max_channel_step(&plc_pcm, 2);
+                let bounded = plc_pcm.len() == frame_samples * 2
+                    && peak > 0
+                    && peak <= last_good_peak.saturating_add(1024)
+                    && max_step <= 8_000;
+                (bounded, peak, max_step)
+            }
+            _ => (false, 0, i32::MAX),
+        };
+
+    let post_plc_snr = match receiver.poll_frame(Duration::from_secs(1)).ok().flatten() {
+        Some(ReceivedFrame::Audio {
+            is_plc: false,
+            pcm: rec_pcm,
+            ..
+        }) if rec_pcm.len() == next_pcm.len() => compute_pcm_snr_db(next_pcm, &rec_pcm),
+        _ => 0.0,
+    };
+
+    (
+        drop_sent && after_drop_sent && plc_ok,
+        plc_peak,
+        plc_max_step,
+        post_plc_snr,
+    )
+}
+
+fn run_timed_audio_loop(
+    sender: &mut UspSender,
+    receiver: &mut UspReceiver,
+    scene: &mut DesktopScene,
+    pcm_frames: &[Vec<i16>],
+    frame_samples: usize,
+) -> (Vec<u64>, f64, i32, bool) {
+    let mut rtts_us = Vec::with_capacity(pcm_frames.len());
+    let mut min_snr_db = f64::INFINITY;
+    let mut last_good_peak = 0i32;
+    let mut frames_ok = true;
+
+    for (i, pcm) in pcm_frames.iter().enumerate() {
+        if i.is_multiple_of(20) {
+            scene.render_ide((i as u32) + 1, i / 20, false, None, None);
+            let sync_ts = monotonic_now_us() as u32;
+            let _ = sender.send_desktop_frame(scene.view(), &[], sync_ts);
+            let _ = receiver.poll_frame(Duration::from_secs(1));
+        }
+
+        let ts = monotonic_now_us() as u32;
+        let t0 = Instant::now();
+        if sender
+            .send_audio_frame(pcm, 2, AUDIO_SAMPLE_RATE_HZ, ts)
+            .is_err()
+        {
+            frames_ok = false;
+            break;
+        }
+        let rx = receiver.poll_frame(Duration::from_secs(1)).ok().flatten();
+        let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        if let Some(ReceivedFrame::Audio {
+            channels,
+            sample_rate_hz,
+            frame_samples: rx_samples,
+            is_plc: false,
+            pcm: dec_pcm,
+            ..
+        }) = rx
+        {
+            frames_ok &= channels == 2
+                && sample_rate_hz == AUDIO_SAMPLE_RATE_HZ
+                && usize::from(rx_samples) == frame_samples
+                && dec_pcm.len() == pcm.len();
+            min_snr_db = min_snr_db.min(compute_pcm_snr_db(pcm, &dec_pcm));
+            last_good_peak = dec_pcm
+                .iter()
+                .map(|&s| i32::from(s).abs())
+                .max()
+                .unwrap_or(0);
+            rtts_us.push(elapsed_us);
+        } else {
+            frames_ok = false;
+            break;
+        }
+    }
+
+    (rtts_us, min_snr_db, last_good_peak, frames_ok)
+}
+
+fn measure_audio_low_latency_p99(budget: &M0Budget) -> GateCheckResult {
+    const W: u32 = 320;
+    const H: u32 = 240;
+    const FPS: u32 = 60;
+    const WARMUP: usize = 20;
+    const SAMPLES: usize = 200;
+    const FRAME_SAMPLES: usize = AUDIO_SAMPLES_2_5MS as usize;
+
+    let mut sender_cfg = SenderConfig::new(W, H, FPS, StreamMode::SharpDesktop);
+    sender_cfg.poll_mode = fast_loopback_poll_mode();
+    sender_cfg.pool_capacity = 512;
+
+    let mut recv_cfg = ReceiverConfig::new(W, H, FPS, StreamMode::SharpDesktop);
+    recv_cfg.poll_mode = fast_loopback_poll_mode();
+    recv_cfg.pool_capacity = 512;
+
+    let (mut sender, mut receiver, chaos) =
+        bind_stream_chaos_pair(&sender_cfg, &recv_cfg, 0xA5, None, None);
+    sender.set_audio_codec(AudioCodecTag::ImaAdpcm);
+
+    let pcm_frames: Vec<Vec<i16>> = (0..(WARMUP + SAMPLES + 4))
+        .map(|i| synth_stereo_sine_pcm_hz(FRAME_SAMPLES, i * FRAME_SAMPLES, 1_000.0, 2_000.0))
+        .collect();
+
+    let mut warmup_ok = true;
+    for pcm in &pcm_frames[..WARMUP] {
+        let ok_tx = sender
+            .send_audio_frame(pcm, 2, AUDIO_SAMPLE_RATE_HZ, monotonic_now_us() as u32)
+            .is_ok();
+        let ok_rx = matches!(
+            receiver.poll_frame(Duration::from_secs(1)).ok().flatten(),
+            Some(ReceivedFrame::Audio { is_plc: false, .. })
+        );
+        if !ok_tx || !ok_rx {
+            warmup_ok = false;
+            break;
+        }
+    }
+
+    let mut scene = DesktopScene::new(W, H, HybridPixelFormat::Bgra8);
+    scene.render_ide(0, 0, false, None, None);
+    let _ = sender.send_desktop_frame(scene.view(), &[], monotonic_now_us() as u32);
+    let _ = receiver.poll_frame(Duration::from_secs(1));
+
+    let (mut rtts_us, min_snr_db, last_good_peak, frames_ok) = run_timed_audio_loop(
+        &mut sender,
+        &mut receiver,
+        &mut scene,
+        &pcm_frames[WARMUP..WARMUP + SAMPLES],
+        FRAME_SAMPLES,
+    );
+    let (plc_ok, plc_peak, plc_max_step, post_plc_snr) = verify_audio_plc_recovery(
+        &mut sender,
+        &mut receiver,
+        &chaos,
+        &pcm_frames[WARMUP + SAMPLES],
+        &pcm_frames[WARMUP + SAMPLES + 1],
+        FRAME_SAMPLES,
+        last_good_peak,
+    );
+
+    let av = receiver.av_sync().snapshot();
+    let av_ok = av.samples >= 8
+        && receiver
+            .av_sync()
+            .is_within_budget_us(DEFAULT_AV_SYNC_BUDGET_US)
+        && av.max_abs_skew_us <= DEFAULT_AV_SYNC_BUDGET_US;
+
+    sender.shutdown();
+    receiver.shutdown();
+
+    rtts_us.sort_unstable();
+    let p50 = percentile_u64(&rtts_us, 50);
+    let p99 = percentile_u64(&rtts_us, 99);
+    let max_us = *rtts_us.last().unwrap_or(&0);
+
+    let all_ok = warmup_ok
+        && frames_ok
+        && rtts_us.len() == SAMPLES
+        && min_snr_db >= 30.0
+        && plc_ok
+        && post_plc_snr >= 30.0
+        && av_ok;
+    let measured = if all_ok { p99 } else { u64::MAX };
+
+    eval_upper_u64(
+        "usp.audio_low_latency_p99_us",
+        GateCategory::StreamUsp,
+        measured,
+        "us",
+        budget.target_usp_audio_low_latency_p99_us,
+        budget.max_usp_audio_low_latency_p99_us,
+        format!(
+            "{SAMPLES}x 2.5ms 48kHz IMA-ADPCM p50={p50}us p99={p99}us max={max_us}us | min_snr={min_snr_db:.1}dB post_plc_snr={post_plc_snr:.1}dB | plc_ok={plc_ok} (peak={plc_peak}, step={plc_max_step}) | av_skew_max={}us ({} samples)",
+            av.max_abs_skew_us, av.samples,
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Release Gate 18 (USP v2): usp.chaos_5pct_ltr_idr_count
+// ---------------------------------------------------------------------------
+
+struct ChaosLtrRunOutcome {
+    decoded_count: usize,
+    max_consecutive_misses: usize,
+    freezes: u64,
+    saw_non_idr_ltr: bool,
+    final_exact: bool,
+}
+
+fn run_chaos_4slice_ltr_loop(
+    sender: &mut UspSender,
+    receiver: &mut UspReceiver,
+    chaos: &ChaosTransport,
+    capture: &mut SyntheticCaptureSource,
+    frames: usize,
+) -> ChaosLtrRunOutcome {
+    chaos.set_config(ChaosDropConfig {
+        seed: 0x5050_BEEF_CAFE_0007,
+        random_loss_rate: 0.0,
+        burst_period_packets: 40,
+        burst_drop_len: 2,
+        protect_control: true,
+    });
+
+    let mut decoded_count = 0usize;
+    let mut consecutive_misses = 0usize;
+    let mut max_consecutive_misses = 0usize;
+    let mut freezes = 0u64;
+    let mut saw_non_idr_ltr = false;
+
+    for _ in 0..frames {
+        let f = capture.next_frame(Duration::from_millis(50)).expect("f");
+        let Ok(rep) = sender.send_captured_frame(&f) else {
+            freezes += 1;
+            break;
+        };
+        if rep.is_ltr_recovery && !rep.is_keyframe {
+            saw_non_idr_ltr = true;
+        }
+        let mut got_frame = false;
+        if let Ok(Some(ReceivedFrame::Video { .. })) = receiver.poll_frame(Duration::from_millis(4))
+        {
+            got_frame = true;
+            decoded_count += 1;
+            while matches!(
+                receiver.poll_frame(Duration::ZERO).ok().flatten(),
+                Some(ReceivedFrame::Video { .. })
+            ) {
+                decoded_count += 1;
+            }
+        }
+        if got_frame {
+            consecutive_misses = 0;
+        } else {
+            consecutive_misses += 1;
+            max_consecutive_misses = max_consecutive_misses.max(consecutive_misses);
+            if consecutive_misses == 3 {
+                freezes += 1;
+            }
+        }
+        let _ = sender.poll_feedback();
+    }
+
+    chaos.set_config(ChaosDropConfig::default());
+    let mut final_exact = false;
+    for _ in 0..5 {
+        let f = capture.next_frame(Duration::from_millis(50)).expect("f");
+        let _ = sender.send_captured_frame(&f);
+        if let Ok(Some(ReceivedFrame::Video { decoded, .. })) =
+            receiver.poll_frame(Duration::from_millis(200))
+            && f.surface.read_bgra().ok() == decoded.surface.read_bgra().ok()
+        {
+            final_exact = true;
+            break;
+        }
+        let _ = sender.poll_feedback();
+    }
+
+    ChaosLtrRunOutcome {
+        decoded_count,
+        max_consecutive_misses,
+        freezes,
+        saw_non_idr_ltr,
+        final_exact,
+    }
+}
+
+fn prime_clean_4slice_ltr(
+    sender: &mut UspSender,
+    receiver: &mut UspReceiver,
+    capture: &mut SyntheticCaptureSource,
+) -> bool {
+    let mut ok = true;
+    for _ in 0..3 {
+        let f = capture.next_frame(Duration::from_millis(50)).expect("f");
+        if let Ok(rep) = sender.send_captured_frame(&f) {
+            ok &= rep.packets_sent >= 4;
+        } else {
+            return false;
+        }
+        if let Ok(Some(ReceivedFrame::Video { decoded, .. })) =
+            receiver.poll_frame(Duration::from_secs(2))
+        {
+            ok &= f.surface.read_bgra().ok() == decoded.surface.read_bgra().ok();
+        } else {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(2));
+        let _ = sender.poll_feedback();
+    }
+    ok && sender.stats().ltr_confirmations >= 1
+}
+
+fn measure_chaos_5pct_ltr_idr_count(budget: &M0Budget) -> GateCheckResult {
+    const W: u32 = 320;
+    const H: u32 = 180;
+    const FPS: u32 = 60;
+    const CHAOS_FRAMES: usize = 360;
+
+    let mut enc_cfg = EncodeConfig::low_latency(W, H, FPS, VideoCodec::Hevc);
+    enc_cfg.slice_count = 4;
+    enc_cfg.max_keyframe_interval = 0;
+    let encoder = SyntheticVideoEncoder::new(enc_cfg).expect("4-slice synthetic encoder");
+    let decoder = SyntheticVideoDecoder::new(DecodeConfig::low_latency(W, H, VideoCodec::Hevc))
+        .expect("synthetic decoder");
+
+    let mut sender_cfg = SenderConfig::new(W, H, FPS, StreamMode::UltraLowLatencyVideo);
+    sender_cfg.initial_mtu = 8952;
+    sender_cfg.min_fec_parity_m = 0;
+    sender_cfg.preferred_slices_per_frame = 4;
+    sender_cfg.ltr.refresh_interval_frames = 10;
+    sender_cfg.pool_capacity = 2048;
+    sender_cfg.poll_mode = fast_loopback_poll_mode();
+
+    let mut recv_cfg = ReceiverConfig::new(W, H, FPS, StreamMode::UltraLowLatencyVideo);
+    recv_cfg.max_symbol_bytes = 8952;
+    recv_cfg.reassembler_slots = 32;
+    recv_cfg.feedback_interval = Duration::from_millis(1);
+    recv_cfg.pool_capacity = 2048;
+    recv_cfg.poll_mode = fast_loopback_poll_mode();
+
+    let (mut sender, mut receiver, chaos) = bind_stream_chaos_pair(
+        &sender_cfg,
+        &recv_cfg,
+        0xA6,
+        Some(Box::new(encoder)),
+        Some(Box::new(decoder)),
+    );
+    sender.set_ltr_native_recovery(true);
+
+    let mut capture = SyntheticCaptureSource::with_resolution(W, H, FPS).expect("synthetic cap");
+    capture.start().expect("start cap");
+
+    let prime_ok = prime_clean_4slice_ltr(&mut sender, &mut receiver, &mut capture);
+    let out = run_chaos_4slice_ltr_loop(
+        &mut sender,
+        &mut receiver,
+        &chaos,
+        &mut capture,
+        CHAOS_FRAMES,
+    );
+
+    let s_stats = sender.stats();
+    let r_stats = receiver.stats();
+    let c_stats = chaos.stats();
+    let _ = capture.stop();
+    sender.shutdown();
+    receiver.shutdown();
+
+    let invariants_ok = prime_ok
+        && c_stats.total_dropped > 0
+        && out.freezes == 0
+        && s_stats.ltr_confirmations > 0
+        && s_stats.ltr_recoveries > 0
+        && r_stats.reassembler.frames_fec_recovered > 0
+        && out.final_exact;
+    let measured = if invariants_ok {
+        s_stats.idr_fallbacks
+    } else {
+        u64::MAX
+    };
+
+    eval_upper_u64(
+        "usp.chaos_5pct_ltr_idr_count",
+        GateCategory::StreamUsp,
+        measured,
+        "idr",
+        budget.target_usp_chaos_5pct_ltr_idr_count,
+        budget.max_usp_chaos_5pct_ltr_idr_count,
+        format!(
+            "{CHAOS_FRAMES}f 4-slice 5% burst loss (dropped={}/{}) | decoded={} freezes={} (max_miss_run={}) | ltr_conf={} ltr_rec={} (non_idr={}) fec_rec={} idr={} | exact={}",
+            c_stats.total_dropped,
+            c_stats.total_submitted,
+            out.decoded_count,
+            out.freezes,
+            out.max_consecutive_misses,
+            s_stats.ltr_confirmations,
+            s_stats.ltr_recoveries,
+            out.saw_non_idr_ltr,
+            r_stats.reassembler.frames_fec_recovered,
+            s_stats.idr_fallbacks,
+            out.final_exact,
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// USP v2 Gate Helper Functions
+// ---------------------------------------------------------------------------
+
+fn fast_loopback_poll_mode() -> PollMode {
+    PollMode::SpinYield {
+        spin_iters: 1024,
+        yield_iters: 16,
+        idle_sleep: Duration::from_micros(50),
+    }
+}
+
+fn bind_stream_loopback_pair(
+    sender_cfg: &SenderConfig,
+    recv_cfg: &ReceiverConfig,
+    session_salt: u8,
+    encoder: Option<Box<dyn HardwareVideoEncoder>>,
+    decoder: Option<Box<dyn HardwareVideoDecoder>>,
+) -> (UspSender, UspReceiver) {
+    let mut sid = [0x29u8; 16];
+    sid[15] = session_salt;
+    let creds = SessionCredentials::new([0x47u8; 32], sid, 0)
+        .expect("creds")
+        .with_cipher_suite(StreamCipherSuite::Aes128Gcm);
+
+    let loopback_zero = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let placeholder = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+
+    let sender = UspSender::bind_udp(*sender_cfg, &creds, loopback_zero, placeholder, encoder)
+        .expect("bind USP sender");
+    let sender_addr = sender.local_addr().expect("sender addr");
+    let receiver = UspReceiver::bind_udp(*recv_cfg, &creds, loopback_zero, sender_addr, decoder)
+        .expect("bind USP receiver");
+    sender.set_peer_addr(receiver.local_addr().expect("recv addr"));
+    (sender, receiver)
+}
+
+fn bind_stream_chaos_pair(
+    sender_cfg: &SenderConfig,
+    recv_cfg: &ReceiverConfig,
+    session_salt: u8,
+    encoder: Option<Box<dyn HardwareVideoEncoder>>,
+    decoder: Option<Box<dyn HardwareVideoDecoder>>,
+) -> (UspSender, UspReceiver, Arc<ChaosTransport>) {
+    let mut sid = [0x5Cu8; 16];
+    sid[15] = session_salt;
+    let creds = SessionCredentials::new([0x47u8; 32], sid, 0)
+        .expect("creds")
+        .with_cipher_suite(StreamCipherSuite::Aes128Gcm);
+
+    let loopback_zero = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let placeholder = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+    let tx_cipher = creds
+        .derive_cipher(SessionRole::Initiator)
+        .expect("tx cipher");
+    let rx_cipher = creds
+        .derive_cipher(SessionRole::Responder)
+        .expect("rx cipher");
+
+    let mut tx_udp_cfg = UdpTransportConfig::new(loopback_zero, placeholder);
+    tx_udp_cfg.poll_mode = sender_cfg.poll_mode;
+    tx_udp_cfg.pool_capacity = sender_cfg.pool_capacity;
+    tx_udp_cfg.pool_buf_size = sender_cfg.initial_mtu.max(LAN_JUMBO_MTU_BYTES);
+    tx_udp_cfg.mtu = MtuConfig {
+        initial_mtu: sender_cfg.initial_mtu,
+        ..MtuConfig::default()
+    };
+    let tx_udp = Arc::new(UdpMediaTransport::bind(tx_udp_cfg, tx_cipher).expect("bind tx udp"));
+
+    let mut rx_udp_cfg = UdpTransportConfig::new(loopback_zero, tx_udp.local_addr());
+    rx_udp_cfg.poll_mode = recv_cfg.poll_mode;
+    rx_udp_cfg.pool_capacity = recv_cfg.pool_capacity;
+    rx_udp_cfg.pool_buf_size = recv_cfg.max_symbol_bytes.max(LAN_JUMBO_MTU_BYTES);
+    let rx_udp = Arc::new(UdpMediaTransport::bind(rx_udp_cfg, rx_cipher).expect("bind rx udp"));
+    tx_udp.set_peer_addr(rx_udp.local_addr());
+
+    let chaos = Arc::new(ChaosTransport::new(
+        Arc::clone(&tx_udp) as Arc<dyn MediaDatagramTransport>,
+        ChaosDropConfig::default(),
+    ));
+    let sender = UspSender::with_transport(
+        *sender_cfg,
+        Arc::clone(&chaos) as Arc<dyn MediaDatagramTransport>,
+        None,
+        encoder,
+    )
+    .expect("create chaos sender");
+    let receiver = UspReceiver::with_transport(
+        *recv_cfg,
+        Arc::clone(&rx_udp) as Arc<dyn MediaDatagramTransport>,
+        decoder,
+    )
+    .expect("create chaos receiver");
+    (sender, receiver, chaos)
+}
+
+fn build_oversized_annexb_idr() -> Vec<u8> {
+    // 420 KB multi-NALU Annex-B 4K/3440x1440 IDR (> 2x 181.5 KB 1452B MTU FEC block cap).
+    let mut big_idr = Vec::with_capacity(420_050);
+    big_idr.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01]); // VPS
+    big_idr.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01, 0x60]); // SPS
+    big_idr.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x72]); // PPS
+    big_idr.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01]); // Slice 0 (~140 KB)
+    for i in 0..140_000usize {
+        big_idr.push(((i * 31 + 7) & 0xFF) as u8);
+    }
+    big_idr.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01]); // Slice 1 (~280 KB)
+    for i in 0..280_000usize {
+        big_idr.push(((i * 17 + 13) & 0xFF) as u8);
+    }
+    big_idr
+}
+
+fn build_perf_cursor_shape() -> CursorShape {
+    let mut pixels = vec![0u8; 32 * 32 * 4];
+    for y in 0..20usize {
+        for x in 0..=y.min(12) {
+            let off = (y * 32 + x) * 4;
+            if x == 0 || x == y.min(12) || y == 19 {
+                pixels[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            } else {
+                pixels[off..off + 4].copy_from_slice(&[235, 118, 37, 255]);
+            }
+        }
+    }
+    CursorShape::new(32, 32, 0, 0, pixels).expect("valid perf cursor shape")
+}
+
+fn synth_stereo_sine_pcm(frame_samples: usize, start_sample: usize) -> Vec<i16> {
+    synth_stereo_sine_pcm_hz(frame_samples, start_sample, 440.0, 660.0)
+}
+
+fn synth_stereo_sine_pcm_hz(
+    frame_samples: usize,
+    start_sample: usize,
+    left_hz: f64,
+    right_hz: f64,
+) -> Vec<i16> {
+    let mut out = Vec::with_capacity(frame_samples * 2);
+    for i in 0..frame_samples {
+        let t = ((start_sample + i) as f64) / f64::from(AUDIO_SAMPLE_RATE_HZ);
+        let left = ((t * left_hz * TAU).sin() * 20_000.0) as i16;
+        let right = ((t * right_hz * TAU).sin() * 16_000.0) as i16;
+        out.push(left);
+        out.push(right);
+    }
+    out
+}
+
+fn compute_pcm_snr_db(orig: &[i16], dec: &[i16]) -> f64 {
+    let mut sig = 0.0f64;
+    let mut err = 0.0f64;
+    for (&o, &d) in orig.iter().zip(dec.iter()) {
+        let of = f64::from(o);
+        let df = of - f64::from(d);
+        sig += of * of;
+        err += df * df;
+    }
+    if err <= 1e-9 {
+        return 99.0;
+    }
+    10.0 * (sig / err).log10()
+}
+
+fn max_channel_step(pcm: &[i16], channels: usize) -> i32 {
+    if channels == 0 || pcm.len() <= channels {
+        return 0;
+    }
+    let mut max_step = 0i32;
+    for i in channels..pcm.len() {
+        let diff = (i32::from(pcm[i]) - i32::from(pcm[i - channels])).abs();
+        max_step = max_step.max(diff);
+    }
+    max_step
+}
+
+fn count_pixel_errors(expected: &[u8], actual: &[u8]) -> usize {
+    if expected.len() != actual.len() {
+        return expected.len().max(actual.len()) / 4;
+    }
+    expected
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(actual.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count()
+}
+
+fn percentile_f64(samples: &[f64], pct: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let max_idx = sorted.len() - 1;
+    let idx = ((max_idx as f64) * pct / 100.0).round() as usize;
+    sorted[idx.min(max_idx)]
 }
 
 // ---------------------------------------------------------------------------

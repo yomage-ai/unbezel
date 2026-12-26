@@ -68,14 +68,17 @@ fn counting_alloc_positive_canary_detects_heap_allocations() {
 fn usp_deterministic_wire_and_zero_allocation_gates() {
     let budget = M0Budget::default();
     let results = run_usp_deterministic_gates(&budget);
-    assert!(
-        results.iter().any(|r| r.name == "usp.header_wire_bytes"),
-        "missing usp.header_wire_bytes deterministic gate"
-    );
-    assert!(
-        results.iter().any(|r| r.name == "usp.zero_alloc_hot_path"),
-        "missing usp.zero_alloc_hot_path deterministic gate"
-    );
+    for required in [
+        "usp.header_wire_bytes",
+        "usp.zero_alloc_hot_path",
+        "usp.autohybrid_settle_lossless_px_err",
+        "usp.cursor_move_wire_bytes",
+    ] {
+        assert!(
+            results.iter().any(|r| r.name == required),
+            "missing {required} deterministic gate"
+        );
+    }
     for r in results {
         assert!(
             !r.status.is_failure(),
@@ -115,11 +118,13 @@ fn gate_report_json_roundtrip_preserves_int_and_float_values() {
         status: GateStatus::PassTarget,
     });
     let report = GateReport::build("test", budget, checks);
+    let expected_len = report.checks.len();
     let json = serde_json::to_string(&report).expect("serialize GateReport");
     let decoded: GateReport = serde_json::from_str(&json).expect("deserialize GateReport");
     assert!(decoded.passed);
-    assert_eq!(decoded.checks.len(), 3);
+    assert_eq!(decoded.checks.len(), expected_len);
     assert_eq!(decoded.checks[0].measured, GateValue::Int(16));
-    assert_eq!(decoded.checks[2].measured, GateValue::Float(3.46));
-    assert_eq!(decoded.checks[2].hard_gate, GateValue::Float(0.8));
+    let last = decoded.checks.last().expect("pushed float gate");
+    assert_eq!(last.measured, GateValue::Float(3.46));
+    assert_eq!(last.hard_gate, GateValue::Float(0.8));
 }

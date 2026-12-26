@@ -83,14 +83,14 @@
 | :--- | :---: | :---: | :--- |
 | 端到端音频延迟（采集 → Opus → QUIC → 播放） | `<= 35 ms` | `<= 50 ms` | 视频会议与日常音画同步无违和感 |
 
-### USP 极限串流协议性能预算与门控（已激活 2 项确定性门控 + 10 项 Release 门控）
+### USP 极限串流协议性能预算与门控（USP v1 + v2：4 项确定性门控 + 16 项 Release/硬件门控）
 
-USP（Unbezel Stream Protocol v1，见 [usp-protocol-rfc.md](usp-protocol-rfc.md)）通过独立加密 UDP 媒体面、固定 16B 小端帧头 + 0B 线缆 Nonce、0-RTT HKDF-SHA256 密钥派生、纯安全 Rust 系统化 Cauchy Reed-Solomon FEC、以及 `BlitOp + 4:4:4 YCoCg-R` 桌面混合编码，与 Unbezel 既有 mTLS QUIC 键鼠控制面完全隔离。以下 12 项门控已永久接入 `crates/unbezel-perf` 与 `scripts/gate.*`：
+USP（Unbezel Stream Protocol v1/v2，见 [usp-protocol-rfc.md](usp-protocol-rfc.md)）通过独立加密 UDP 媒体面、固定 16B 小端帧头 + 0B 线缆 Nonce、0-RTT HKDF-SHA256 密钥派生、纯安全 Rust 系统化 Cauchy Reed-Solomon FEC、以及 `BlitOp + 4:4:4 YCoCg-R` 桌面混合编码，与 Unbezel 既有 mTLS QUIC 键鼠控制面完全隔离。以下 20 项门控（12 项 USP v1 + 8 项 USP v2 新增/升级）已永久接入 `crates/unbezel-perf` 与 `scripts/gate.*`：
 
 | 指标项 | Target（目标） | Hard Gate（阻断阈值） | 门控类型 | 设计与实测验证依据 |
 | :--- | :---: | :---: | :---: | :--- |
 | USP 线缆帧头字节数（`usp.header_wire_bytes`） | `<= 16 B` | **`<= 16 B`** | Deterministic | 精确 16B Little-Endian 帧头 + 16B AEAD Tag + 0B 线缆 Nonce（总加密开销 32B，校验完整编解码往返） |
-| USP 稳态热路径堆分配（`usp.zero_alloc_hot_path`） | `0 allocs` | **`0 allocs`** | Deterministic | `CountingAlloc`（配正例分配金丝雀测试）覆盖 Header+Nonce、AES-128-GCM 原地加解密、Cauchy RS FEC、`FrameRingReassembler + UspCc`、`HybridEncoder` 1080p 滚动/静止 + `Compositor` |
+| USP 稳态热路径堆分配（`usp.zero_alloc_hot_path`，v2 扩展） | `0 allocs` | **`0 allocs`** | Deterministic | `CountingAlloc`（配正例分配金丝雀测试）覆盖 Header+Nonce+`FeedbackAck`、AES-128-GCM 原地加解密、Cauchy RS FEC、`FrameRingReassembler + UspCc`、`HybridEncoder` 1080p 滚动/静止 + `Compositor`、`CursorPacket::Move/Shape` + LRU、`AudioFrameHeader` + `ImaAdpcmAudioCodec` + `AudioJitterBuffer` + PLC + `AvSyncTracker`、`split_annexb_into_blocks` |
 | 帧头 + 确定性 Nonce 编解码吞吐（`usp.header_throughput_mpps`） | `>= 100.0 M/s` | **`>= 30.0 M/s`** | Release Gate | `black_box` 下 500 万次 `encode_header_into + build_aead_nonce_from_wire + decode_header` 吞吐 |
 | Cauchy RS FEC 四丢包恢复吞吐（`usp.fec_cauchy_k16_m4_gbps`） | `>= 2.0 GB/s` | **`>= 0.8 GB/s`** | Release Gate | `K=16, M=4, 1452B` 符号 4 处擦除重建吞吐，校验重建结果逐字节一致（`#![forbid(unsafe_code)]`） |
 | 帧重组器 + 拥塞控制包处理速率（`usp.reassembler_cc_mpps`） | `>= 10.0 M/s` | **`>= 3.0 M/s`** | Release Gate | `FrameRingReassembler + UspCc` 80 万包（50,000 帧）连续处理速率 |
@@ -101,6 +101,20 @@ USP（Unbezel Stream Protocol v1，见 [usp-protocol-rfc.md](usp-protocol-rfc.md
 | 10,000 帧 5% 丢包 + 5ms 抖动混沌卡顿帧数（`usp.chaos_5pct_freeze_frames`） | `<= 0 frz` | **`<= 0 frz`** | Release Gate | 同信道种子对比：USP（0-RTT Cauchy FEC + USP-CC + LTR）逐帧比特一致交付 vs 同参数 NACK+PLI 基准卡顿统计 |
 | 并发 200+ Mbps 加密串流下光标隔离延迟（`usp.concurrent_pointer_isolation_p99_us`） | `p99 <= 300 µs` | **`p99 <= 1000 µs`** | Release Gate | 持续发送 `>= 200 Mbps`（实测 ~500 Mbps）AES-128-GCM USP UDP 洪流，同时运行真实 mTLS QUIC `DatagramFrame::PointerDelta` RTT 探测，验证键鼠零拖卡 |
 | macOS 硬件 VideoToolbox HEVC 端到端中位延迟（`usp.e2e_hw_videotoolbox_p50_ms`） | `p50 <= 5.0 ms` | **`p50 <= 10.0 ms`** | Release Gate (macOS HW) | 真实 1080p60 NV12 `IOSurface` → `MacVideoToolboxEncoder` (HEVC) → Cauchy FEC + AES-128-GCM UDP → `MacVideoToolboxDecoder` → `IOSurface` 稳态 E2E `p50`（校验 `IOSurface` 零拷贝与 `PSNR >= 26 dB`；非 macOS 或无硬编宿主自动 `SKIP(n/a)`） |
+
+#### USP v2 专项门控总表（覆盖全部 9 项 P0–P2 优化）
+
+| 指标项（Metric） | 单位 | Target（目标） | Hard Gate（阻断阈值） | 门控类型 | Apple M4 Pro 实测基线 | 防回归覆盖范围与设计依据 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `usp.zero_alloc_hot_path`（v2 扩展） | `allocs` | `<= 0` | **`<= 0`** | Deterministic | **`0 allocs`（0 B）** | 防止 `FeedbackAck`、`CursorPacket::Move/Shape` + LRU 缓存、`AudioFrameHeader` + `ImaAdpcmAudioCodec` + `AudioJitterBuffer` + PLC、`split_annexb_into_blocks` 多块切分在热路径引入堆分配 |
+| `usp.autohybrid_settle_lossless_px_err` | `px` | `<= 0` | **`<= 0`** | Deterministic | **`0 px`（410 KB IDR → 3 块, PSNR = ∞）** | Part A：1452B MTU 加密 UDP 传输 `> 250 KB` 4K/超宽屏 Annex-B IDR，强制 `0` `FrameTooLarge` 且比特一致重组；Part B：`AutoHybrid` 视频回退 → `settle_delay_frames` → `SettleRefine` 后精确 `0` 像素误差且静止帧 `0 B` |
+| `usp.cursor_move_wire_bytes` | `B` | `<= 64` | **`<= 64`** | Deterministic | **`48 B`（16B 载荷 + 32B 帧头/Tag）** | 60 次 `CursorPacket::Move` + 2 次相同 `CursorPacket::Shape` 上传：防止光标移动触发屏幕像素重绘（`0` 屏幕帧 / `0` 像素改动）及防止形状 LRU 缓存失效（第 2 次相同形状精确 `0 B`） |
+| `usp.gpu_metal_iosurface_present_p99_us` | `us` | `<= 150.0` | **`<= 500.0`** | Release Gate (macOS HW) | **`1.83 us` p99（`1.6 us` p50）** | 实机 Apple Silicon `MacMetalSurfacePresenter::present_surface` 连续 120 帧绑定 1080p `NV12` / `P010` / `YUV444` `IOSurface` 到 `MTLTexture`，强制每帧 `zero_copy == true`、2 平面且 `surface_id != 0`（非 macOS 自动 `SKIP(n/a)`） |
+| `usp.viewer_rgba_prep_1080p_us` | `us` | `<= 400.0` | **`<= 1200.0`** | Release Gate | **`115.7 us` p50（`139.5 us` p99）** | 1080p `CpuFrameSurface` BGRA → 复用池 `Arc<[u8]>` 槽位单趟并行转换（`bgra_to_rgba_opaque_into`）+ `FrameSurface::read_rgba_into` 零稳态分配/零重分配/零 UI 拷贝校验，强制 `0` 像素误差（macOS 同步核对 `MacSurface` BGRA8/NV12 逐像素精确） |
+| `usp.mac_surface_nv12_rgba_1080p_us` | `us` | `<= 3500.0` | **`<= 6000.0`** | Release Gate (macOS HW) | **`3333.1 us` p50（`3441.8 us` p99）** | macOS 1080p `MacSurface` NV12 → RGBA8 单趟直读进复用 `Arc<[u8]>` 槽位，防止退化为两次 readback + CPU 换通道拷贝（非 macOS 自动 `SKIP(n/a)`） |
+| `usp.hevc_444_10bit_hw_e2e_p50_ms` | `ms` | `<= 7.0` | **`<= 12.0`** | Release Gate (macOS HW) | **`6.34 ms` p50（PSNR `38.3..44.7 dB`）** | Apple Silicon VideoToolbox HEVC `YUV 4:4:4` 10-bit 1080p60 完整链路（`UspSender → AES-128-GCM UDP → UspReceiver`，预热后 30 帧），强制 `hw_enc == true`、`hw_dec == true`、`34/34 IOSurface` 且 `PSNR >= 32.0 dB`（非 macOS 自动 `SKIP(n/a)`） |
+| `usp.audio_low_latency_p99_us` | `us` | `<= 300` | **`<= 1000`** | Release Gate | **`54 us` p99（`34 us` p50, SNR `35.9 dB`）** | 200 帧 2.5 ms（120 样本 @ 48 kHz 立体声）`ImaAdpcmAudioCodec` + `UspSender` + AES-GCM UDP + `UspReceiver` + `AudioJitterBuffer` + 确定性丢包 PLC 恢复 + `AvSyncTracker`，强制 `SNR >= 30 dB`、PLC 有界无爆音且 A/V 偏斜 `<= 5.0 ms`（实测 `153 us`） |
+| `usp.chaos_5pct_ltr_idr_count` | `idr` | `<= 0` | **`<= 2`** | Release Gate (Chaos) | **`0 idr`（`0` 卡顿, `9` 次非 IDR LTR 恢复, `59` 帧 FEC 恢复）** | 360 帧 4-slice 子帧视频 + 原生非 IDR LTR + 自适应 Cauchy FEC 在确定性 5% 突发丢包（`ChaosTransport`）下验证 `0` 冻结、`ltr_confirmations > 0`、`ltr_recoveries > 0`、`fec_frames_recovered > 0` 且避免 IDR 带宽尖峰 |
 
 #### 诚实横向基线对比（USP v1 vs 旧版 PNG vs WebRTC/NACK+PLI vs Moonlight/Parsec）
 

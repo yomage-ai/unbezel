@@ -104,6 +104,23 @@ pub struct M0Budget {
     pub max_usp_concurrent_pointer_isolation_p99_us: u64,
     pub target_usp_e2e_hw_videotoolbox_p50_ms: f64,
     pub max_usp_e2e_hw_videotoolbox_p50_ms: f64,
+
+    // USP v2 deterministic, release & Apple Silicon hardware gates (synced with docs/perf-budget.md)
+    pub target_usp_gpu_metal_iosurface_present_p99_us: f64,
+    pub max_usp_gpu_metal_iosurface_present_p99_us: f64,
+    pub target_usp_viewer_rgba_prep_1080p_us: f64,
+    pub max_usp_viewer_rgba_prep_1080p_us: f64,
+    pub target_usp_mac_surface_nv12_rgba_1080p_us: f64,
+    pub max_usp_mac_surface_nv12_rgba_1080p_us: f64,
+    pub target_usp_hevc_444_10bit_hw_e2e_p50_ms: f64,
+    pub max_usp_hevc_444_10bit_hw_e2e_p50_ms: f64,
+    pub max_usp_autohybrid_settle_lossless_px_err: u64,
+    pub target_usp_cursor_move_wire_bytes: u64,
+    pub max_usp_cursor_move_wire_bytes: u64,
+    pub target_usp_audio_low_latency_p99_us: u64,
+    pub max_usp_audio_low_latency_p99_us: u64,
+    pub target_usp_chaos_5pct_ltr_idr_count: u64,
+    pub max_usp_chaos_5pct_ltr_idr_count: u64,
 }
 
 impl Default for M0Budget {
@@ -196,6 +213,22 @@ impl Default for M0Budget {
             max_usp_concurrent_pointer_isolation_p99_us: 1_000,
             target_usp_e2e_hw_videotoolbox_p50_ms: 5.0,
             max_usp_e2e_hw_videotoolbox_p50_ms: 10.0,
+
+            target_usp_gpu_metal_iosurface_present_p99_us: 150.0,
+            max_usp_gpu_metal_iosurface_present_p99_us: 500.0,
+            target_usp_viewer_rgba_prep_1080p_us: 400.0,
+            max_usp_viewer_rgba_prep_1080p_us: 1_200.0,
+            target_usp_mac_surface_nv12_rgba_1080p_us: 3_500.0,
+            max_usp_mac_surface_nv12_rgba_1080p_us: 6_000.0,
+            target_usp_hevc_444_10bit_hw_e2e_p50_ms: 7.0,
+            max_usp_hevc_444_10bit_hw_e2e_p50_ms: 12.0,
+            max_usp_autohybrid_settle_lossless_px_err: 0,
+            target_usp_cursor_move_wire_bytes: 64,
+            max_usp_cursor_move_wire_bytes: 64,
+            target_usp_audio_low_latency_p99_us: 300,
+            max_usp_audio_low_latency_p99_us: 1_000,
+            target_usp_chaos_5pct_ltr_idr_count: 0,
+            max_usp_chaos_5pct_ltr_idr_count: 2,
         }
     }
 }
