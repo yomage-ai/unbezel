@@ -748,6 +748,7 @@ struct VideoHwLanReport {
     resolution: String,
     fps: u32,
     gpu_nv12_active: bool,
+    gpu_nv12_diag: String,
     frames_target: usize,
     frames_processed: usize,
     wall_ms: f64,
@@ -777,7 +778,6 @@ fn run_video_hw_mode(args: &CliArgs) {
             let mut enc_cfg = EncodeConfig::low_latency(width, height, fps, args.codec);
             enc_cfg.bitrate_bps = args.bitrate_mbps * 1_000_000;
             let hw_enc = create_hardware_encoder(enc_cfg).expect("create hardware video encoder");
-            let gpu_nv12_active = format!("{hw_enc:?}").contains("uses_gpu_nv12: true");
 
             let mut s_cfg = SenderConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
             s_cfg.video_codec = args.codec;
@@ -864,6 +864,8 @@ fn run_video_hw_mode(args: &CliArgs) {
             std::thread::sleep(Duration::from_millis(100));
             let _ = sender.poll_feedback();
             let stats = sender.stats();
+            let enc_dbg = sender.video_encoder_debug().unwrap_or_default();
+            let gpu_nv12_active = enc_dbg.contains("uses_gpu_nv12: true");
             let sent_bytes = stats.wire_bytes_sent.saturating_sub(wire_start);
             let wire_mbps = (sent_bytes as f64) * 8.0 / (wall_ms / 1000.0).max(1e-6) / 1_000_000.0;
 
@@ -874,6 +876,7 @@ fn run_video_hw_mode(args: &CliArgs) {
                 resolution: format!("{width}x{height}"),
                 fps,
                 gpu_nv12_active,
+                gpu_nv12_diag: enc_dbg,
                 frames_target: args.frames,
                 frames_processed: enc_us.len(),
                 wall_ms,
@@ -983,6 +986,7 @@ fn run_video_hw_mode(args: &CliArgs) {
                 resolution: format!("{width}x{height}"),
                 fps,
                 gpu_nv12_active: false,
+                gpu_nv12_diag: String::new(),
                 frames_target: args.frames,
                 frames_processed: steady_rx,
                 wall_ms,
@@ -1017,6 +1021,7 @@ struct LiveDxgiReport {
     resolution: String,
     mode: &'static str,
     gpu_nv12_active: bool,
+    gpu_nv12_diag: String,
     duration_ms: f64,
     total_ticks: usize,
     idle_ticks: usize,
@@ -1065,9 +1070,6 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             let mut enc_cfg = EncodeConfig::low_latency(w, h, fps, args.codec);
             enc_cfg.bitrate_bps = args.bitrate_mbps * 1_000_000;
             let hw_enc = create_hardware_encoder(enc_cfg).ok();
-            let gpu_nv12_active = hw_enc
-                .as_ref()
-                .is_some_and(|e| format!("{e:?}").contains("uses_gpu_nv12: true"));
             let mode = if hw_enc.is_some() {
                 StreamMode::HybridAdaptive
             } else {
@@ -1090,7 +1092,9 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             let mut synced = false;
             while Instant::now() < deadline {
                 sender.request_keyframe();
-                let _ = sender.send_captured_frame(&first);
+                if let Err(e) = sender.send_captured_frame(&first) {
+                    eprintln!("[live-dxgi] handshake send err: {e}");
+                }
                 let w_end = Instant::now() + Duration::from_millis(300);
                 while Instant::now() < w_end {
                     let _ = sender.poll_feedback();
@@ -1148,6 +1152,8 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             std::thread::sleep(Duration::from_millis(60));
             let _ = sender.poll_feedback();
             let stats = sender.stats();
+            let enc_dbg = sender.video_encoder_debug().unwrap_or_default();
+            let gpu_nv12_active = enc_dbg.contains("uses_gpu_nv12: true");
             let sent = stats.wire_bytes_sent.saturating_sub(wire_start);
             let avg_kbps = (sent as f64) * 8.0 / (dur_ms / 1000.0).max(1e-6) / 1000.0;
             let rep = LiveDxgiReport {
@@ -1160,6 +1166,7 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                     "SharpDesktop"
                 },
                 gpu_nv12_active,
+                gpu_nv12_diag: enc_dbg,
                 duration_ms: dur_ms,
                 total_ticks: args.frames,
                 idle_ticks,
@@ -1263,6 +1270,7 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                     "SharpDesktop"
                 },
                 gpu_nv12_active: false,
+                gpu_nv12_diag: String::new(),
                 duration_ms: dur_ms,
                 total_ticks: args.frames,
                 idle_ticks: 0,

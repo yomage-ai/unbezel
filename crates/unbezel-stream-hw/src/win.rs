@@ -684,6 +684,58 @@ mod ffi {
     }
 
     #[allow(clippy::many_single_char_names)]
+    fn bgra_to_nv12_bt709_stripe(
+        width: usize,
+        bgra_stripe: &[u8],
+        y_stripe: &mut [u8],
+        uv_stripe: &mut [u8],
+    ) {
+        let row_bytes = width * 4;
+        let pair_count = uv_stripe.len() / width;
+        for pair in 0..pair_count {
+            let r0 = &bgra_stripe[(pair * 2) * row_bytes..(pair * 2 + 1) * row_bytes];
+            let r1 = &bgra_stripe[(pair * 2 + 1) * row_bytes..(pair * 2 + 2) * row_bytes];
+            let (y0, y1) = y_stripe[(pair * 2) * width..(pair * 2 + 2) * width].split_at_mut(width);
+            let uv = &mut uv_stripe[pair * width..(pair + 1) * width];
+
+            for col2 in 0..(width / 2) {
+                let p0 = col2 * 8;
+                let p1 = p0 + 4;
+
+                let b00 = i32::from(r0[p0]);
+                let g00 = i32::from(r0[p0 + 1]);
+                let r00 = i32::from(r0[p0 + 2]);
+                let b01 = i32::from(r0[p1]);
+                let g01 = i32::from(r0[p1 + 1]);
+                let r01 = i32::from(r0[p1 + 2]);
+
+                let b10 = i32::from(r1[p0]);
+                let g10 = i32::from(r1[p0 + 1]);
+                let r10 = i32::from(r1[p0 + 2]);
+                let b11 = i32::from(r1[p1]);
+                let g11 = i32::from(r1[p1 + 1]);
+                let r11 = i32::from(r1[p1 + 2]);
+
+                // BT.709 limited-range integer matrix (matches Apple VideoToolbox NV12).
+                let c0 = col2 * 2;
+                y0[c0] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y0[c0 + 1] =
+                    (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y1[c0] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y1[c0 + 1] =
+                    (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+                let b = (b00 + b01 + b10 + b11 + 2) >> 2;
+                let g = (g00 + g01 + g10 + g11 + 2) >> 2;
+                let r = (r00 + r01 + r10 + r11 + 2) >> 2;
+                let u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
+                let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
+                uv[c0] = u.clamp(16, 240) as u8;
+                uv[c0 + 1] = v.clamp(16, 240) as u8;
+            }
+        }
+    }
+
     fn bgra_to_nv12_bt709(width: u32, height: u32, bgra: &[u8], out_nv12: &mut Vec<u8>) {
         let w = width as usize;
         let h = height as usize;
@@ -694,49 +746,29 @@ mod ffi {
             out_nv12.resize(total, 0);
         }
         let (y_plane, uv_plane) = out_nv12.split_at_mut(y_len);
-        // BT.709 limited-range integer matrix (matches Apple VideoToolbox NV12).
-        for row in 0..h {
-            let src_row = &bgra[row * w * 4..(row + 1) * w * 4];
-            let y_row = &mut y_plane[row * w..(row + 1) * w];
-            for (y_out, px) in y_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
-                let b = i32::from(px[0]);
-                let g = i32::from(px[1]);
-                let r = i32::from(px[2]);
-                let y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-                *y_out = y.clamp(16, 235) as u8;
-            }
+        let total_pairs = h / 2;
+        if total_pairs < 64 {
+            bgra_to_nv12_bt709_stripe(w, bgra, y_plane, uv_plane);
+            return;
         }
-        for row2 in 0..(h / 2) {
-            let r0 = &bgra[(row2 * 2) * w * 4..(row2 * 2 + 1) * w * 4];
-            let r1 = &bgra[(row2 * 2 + 1) * w * 4..(row2 * 2 + 2) * w * 4];
-            let uv_row = &mut uv_plane[row2 * w..(row2 + 1) * w];
-            for col2 in 0..(w / 2) {
-                let p0 = (col2 * 2) * 4;
-                let p1 = p0 + 4;
-                let b = (i32::from(r0[p0])
-                    + i32::from(r0[p1])
-                    + i32::from(r1[p0])
-                    + i32::from(r1[p1])
-                    + 2)
-                    >> 2;
-                let g = (i32::from(r0[p0 + 1])
-                    + i32::from(r0[p1 + 1])
-                    + i32::from(r1[p0 + 1])
-                    + i32::from(r1[p1 + 1])
-                    + 2)
-                    >> 2;
-                let r = (i32::from(r0[p0 + 2])
-                    + i32::from(r0[p1 + 2])
-                    + i32::from(r1[p0 + 2])
-                    + i32::from(r1[p1 + 2])
-                    + 2)
-                    >> 2;
-                let u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-                uv_row[col2 * 2] = u.clamp(16, 240) as u8;
-                uv_row[col2 * 2 + 1] = v.clamp(16, 240) as u8;
+        let stripes = 8usize.min(total_pairs);
+        let pairs_per_stripe = total_pairs.div_ceil(stripes);
+        let bgra_chunk_len = pairs_per_stripe * 2 * w * 4;
+        let y_chunk_len = pairs_per_stripe * 2 * w;
+        let uv_chunk_len = pairs_per_stripe * w;
+
+        std::thread::scope(|scope| {
+            let mut bgra_iter = bgra.chunks(bgra_chunk_len);
+            let mut y_iter = y_plane.chunks_mut(y_chunk_len);
+            let mut uv_iter = uv_plane.chunks_mut(uv_chunk_len);
+            for _ in 0..stripes {
+                if let (Some(b), Some(y), Some(uv)) =
+                    (bgra_iter.next(), y_iter.next(), uv_iter.next())
+                {
+                    scope.spawn(move || bgra_to_nv12_bt709_stripe(w, b, y, uv));
+                }
             }
-        }
+        });
     }
 
     fn prepare_mft_output_buffer(mft: &IMFTransform) -> HwResult<MFT_OUTPUT_DATA_BUFFER> {
@@ -850,7 +882,9 @@ mod ffi {
             ov_desc: &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
         ) -> HwResult<GpuNv12Slot> {
             let fallback_len = width.saturating_mul(height).saturating_mul(3) / 2;
-            let mut nv12_desc = D3D11_TEXTURE2D_DESC {
+            // Per D3D11 Video spec, `DXGI_FORMAT_NV12` used with `CreateVideoProcessorOutputView`
+            // should use `D3D11_BIND_RENDER_TARGET` alone (NVIDIA rejects `SHADER_RESOURCE` on VP OV).
+            let nv12_desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
                 Height: height,
                 MipLevels: 1,
@@ -861,22 +895,14 @@ mod ffi {
                     Quality: 0,
                 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
             let mut nv12_tex: Option<ID3D11Texture2D> = None;
             // SAFETY: Valid NV12 render-target texture descriptor.
-            if unsafe { device.CreateTexture2D(&raw const nv12_desc, None, Some(&raw mut nv12_tex)) }
-                .is_err()
-            {
-                nv12_desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
-                // SAFETY: Fallback with `D3D11_BIND_RENDER_TARGET` only.
-                unsafe {
-                    device.CreateTexture2D(&raw const nv12_desc, None, Some(&raw mut nv12_tex))
-                }
+            unsafe { device.CreateTexture2D(&raw const nv12_desc, None, Some(&raw mut nv12_tex)) }
                 .map_err(|e| map_win_err("CreateTexture2D (NV12) failed", &e))?;
-            }
             let nv12_tex = nv12_tex
                 .ok_or_else(|| HwError::Surface("NV12 pool texture returned null".into()))?;
 
@@ -917,54 +943,66 @@ mod ffi {
             width: u32,
             height: u32,
         ) -> HwResult<(ID3D11Texture2D, ID3D11VideoProcessorInputView)> {
-            let bgra_desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut bgra_upload_tex: Option<ID3D11Texture2D> = None;
-            // SAFETY: Valid BGRA texture descriptor on `device`.
-            unsafe {
-                device.CreateTexture2D(&raw const bgra_desc, None, Some(&raw mut bgra_upload_tex))
-            }
-            .map_err(|e| map_win_err("CreateTexture2D (BGRA upload) failed", &e))?;
-            let bgra_upload_tex = bgra_upload_tex
-                .ok_or_else(|| HwError::Surface("BGRA upload texture returned null".into()))?;
-
-            let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
+            let mut last_err = None;
+            for bind_flags in [0u32, D3D11_BIND_SHADER_RESOURCE.0 as u32] {
+                let bgra_desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
                     },
-                },
-            };
-            let mut bgra_upload_view: Option<ID3D11VideoProcessorInputView> = None;
-            // SAFETY: Valid BGRA texture and input view descriptor.
-            unsafe {
-                video_device.CreateVideoProcessorInputView(
-                    &bgra_upload_tex,
-                    enumerator,
-                    &raw const iv_desc,
-                    Some(&raw mut bgra_upload_view),
-                )
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: bind_flags,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut bgra_upload_tex: Option<ID3D11Texture2D> = None;
+                // SAFETY: Valid BGRA texture descriptor on `device`.
+                let tex_res = unsafe {
+                    device.CreateTexture2D(&raw const bgra_desc, None, Some(&raw mut bgra_upload_tex))
+                };
+                let Ok(()) = tex_res else {
+                    last_err = tex_res.err().map(|e| map_win_err("CreateTexture2D (BGRA)", &e));
+                    continue;
+                };
+                let Some(bgra_upload_tex) = bgra_upload_tex else {
+                    continue;
+                };
+                let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
+                    },
+                };
+                let mut bgra_upload_view: Option<ID3D11VideoProcessorInputView> = None;
+                // SAFETY: Valid BGRA texture and input view descriptor.
+                let iv_res = unsafe {
+                    video_device.CreateVideoProcessorInputView(
+                        &bgra_upload_tex,
+                        enumerator,
+                        &raw const iv_desc,
+                        Some(&raw mut bgra_upload_view),
+                    )
+                };
+                match (iv_res, bgra_upload_view) {
+                    (Ok(()), Some(view)) => return Ok((bgra_upload_tex, view)),
+                    (Err(e), _) => {
+                        last_err = Some(map_win_err("CreateVideoProcessorInputView (BGRA)", &e));
+                    }
+                    _ => {}
+                }
             }
-            .map_err(|e| map_win_err("CreateVideoProcessorInputView (BGRA) failed", &e))?;
-            let bgra_upload_view = bgra_upload_view
-                .ok_or_else(|| HwError::Surface("BGRA input view returned null".into()))?;
-            Ok((bgra_upload_tex, bgra_upload_view))
+            Err(last_err.unwrap_or_else(|| {
+                HwError::Surface("BGRA input view creation returned null".into())
+            }))
         }
 
         fn new(
@@ -1180,6 +1218,7 @@ mod ffi {
         async_gen: Option<IMFMediaEventGenerator>,
         mft: IMFTransform,
         gpu_nv12: Option<GpuBgraToNv12>,
+        gpu_nv12_diag: String,
         _dxgi_mgr: IMFDXGIDeviceManager,
         context: ID3D11DeviceContext,
         device: ID3D11Device,
@@ -1301,10 +1340,9 @@ mod ffi {
 
             // Bind D3D11 manager for zero-copy hardware surface input (best-effort).
             // SAFETY: Passing `IMFDXGIDeviceManager` raw interface pointer per MF spec.
-            let d3d_mgr_ok = unsafe {
+            let mut d3d_mgr_res = unsafe {
                 mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dxgi_mgr.as_raw() as usize)
-            }
-            .is_ok();
+            };
 
             if low_latency {
                 // SAFETY: Setting `MF_LOW_LATENCY` and low-latency `ICodecAPI` knobs on the MFT.
@@ -1347,11 +1385,24 @@ mod ffi {
             let input_is_nv12 =
                 Self::configure_mft_types(&mft, codec, width, height, fps, bitrate_bps)?;
 
+            if d3d_mgr_res.is_err() {
+                // Retry binding D3D11 manager after media types are set (some MFTs require this order).
+                // SAFETY: Valid `IMFDXGIDeviceManager` raw pointer.
+                d3d_mgr_res = unsafe {
+                    mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dxgi_mgr.as_raw() as usize)
+                };
+            }
+
             // Build GPU D3D11 VideoProcessor BGRA -> NV12 converter when the MFT accepts DXGI NV12.
-            let gpu_nv12 = if input_is_nv12 && d3d_mgr_ok {
-                GpuBgraToNv12::new(&device, &context, width, height, fps).ok()
+            let (gpu_nv12, gpu_nv12_diag) = if !input_is_nv12 {
+                (None, "input_not_nv12".to_owned())
+            } else if let Err(ref e) = d3d_mgr_res {
+                (None, format!("set_d3d_mgr_err={e}"))
             } else {
-                None
+                match GpuBgraToNv12::new(&device, &context, width, height, fps) {
+                    Ok(vp) => (Some(vp), "ok".to_owned()),
+                    Err(e) => (None, format!("vp_init_err={e}")),
+                }
             };
 
             // SAFETY: Notifying MFT that streaming is starting.
@@ -1364,6 +1415,7 @@ mod ffi {
                 async_gen,
                 mft,
                 gpu_nv12,
+                gpu_nv12_diag,
                 _dxgi_mgr: dxgi_mgr,
                 context,
                 device,
@@ -1381,6 +1433,10 @@ mod ffi {
 
         pub(super) const fn uses_gpu_nv12(&self) -> bool {
             self.gpu_nv12.is_some()
+        }
+
+        pub(super) fn gpu_nv12_diag(&self) -> &str {
+            &self.gpu_nv12_diag
         }
 
         fn build_cpu_input_buffer(
@@ -1573,6 +1629,7 @@ mod ffi {
                 if used_gpu_nv12 {
                     // Driver MFT rejected DXGI NV12 surface sample: disable GPU VP and retry via CPU buffer.
                     self.gpu_nv12 = None;
+                    self.gpu_nv12_diag = format!("runtime_process_input_err={err}");
                     let cpu_buf = self.build_cpu_input_buffer(d3d_surface, bgra)?;
                     submit_sample(&self.mft, &cpu_buf)?;
                 } else {
@@ -2010,6 +2067,7 @@ impl fmt::Debug for WinMfVideoEncoder {
         f.debug_struct("WinMfVideoEncoder")
             .field("config", &self.config)
             .field("uses_gpu_nv12", &self.inner.uses_gpu_nv12())
+            .field("gpu_nv12_diag", &self.inner.gpu_nv12_diag())
             .field("force_next_keyframe", &self.force_next_keyframe)
             .field("has_cached_param_sets", &self.cached_param_sets.is_some())
             .finish_non_exhaustive()

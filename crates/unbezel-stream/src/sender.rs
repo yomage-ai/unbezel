@@ -271,6 +271,12 @@ impl UspSender {
         self.vsync_pll.snapshot()
     }
 
+    /// Returns a debug summary of the attached hardware video encoder (if any), useful for
+    /// verifying GPU zero-copy pipeline status in benchmarks and diagnostics.
+    pub fn video_encoder_debug(&self) -> Option<String> {
+        self.video_encoder.as_ref().map(|e| format!("{e:?}"))
+    }
+
     /// Forces the next encoded video frame to emit an IDR keyframe and resets the hybrid
     /// reference frame if in hybrid/desktop mode.
     pub fn request_keyframe(&mut self) {
@@ -394,17 +400,27 @@ impl UspSender {
                 // AutoHybrid oversized-delta fallback: when a large full-screen redraw / high-motion
                 // burst exceeds a single lossless FEC block and a hardware video encoder is attached,
                 // seamlessly fall back to the hardware video track (zero-copy GPU when captured).
+                // If an ultra-high-resolution video keyframe itself exceeds the single-block FEC cap,
+                // gracefully fall back to multi-block chunked lossless tiles instead of erroring.
                 if self.config.mode == StreamMode::HybridAdaptive
                     && self.video_encoder.is_some()
                     && self.tile_payload_buf.len() > max_block_bytes
                 {
-                    self.pending_hybrid_keyframe = false;
-                    let mut video_rep = match captured_gpu {
-                        Some(c) => self.send_video_captured_frame(c)?,
-                        None => self.send_view_as_video(frame, capture_ts_us)?,
+                    let video_res = match captured_gpu {
+                        Some(c) => self.send_video_captured_frame(c),
+                        None => self.send_view_as_video(frame, capture_ts_us),
                     };
-                    video_rep.encode_us = video_rep.encode_us.saturating_add(encode_us);
-                    return Ok(video_rep);
+                    match video_res {
+                        Ok(mut video_rep) => {
+                            self.pending_hybrid_keyframe = false;
+                            video_rep.encode_us = video_rep.encode_us.saturating_add(encode_us);
+                            return Ok(video_rep);
+                        }
+                        Err(StreamError::FrameTooLarge { .. }) => {
+                            // Fall through to chunked lossless tile transmission below.
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
 
                 let mut report = SendFrameReport {
