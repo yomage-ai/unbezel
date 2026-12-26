@@ -76,6 +76,17 @@ impl FramePacketizer {
         })
     }
 
+    /// Returns the maximum plaintext payload bytes that fit inside a single USP FEC block
+    /// given `transport`'s current MTU.
+    pub fn max_frame_payload_bytes(&self, transport: &dyn MediaDatagramTransport) -> usize {
+        let mtu_payload = transport
+            .max_datagram_payload()
+            .min(self.max_symbol_bytes)
+            .max(64);
+        let max_chunk = mtu_payload.saturating_sub(FEC_SYMBOL_PREFIX_LEN);
+        self.max_data_k.saturating_mul(max_chunk)
+    }
+
     /// Packetizes one or more sub-frame `slices` into a single frame-wide USP v1 FEC block,
     /// generates `parity_m` Cauchy RS parity symbols if `parity_m > 0`, and transmits all
     /// packets through `transport`.
@@ -396,6 +407,55 @@ pub fn encode_hybrid_tiles(update: FrameUpdate<'_>, out: &mut Vec<u8>) -> Stream
         out.extend_from_slice(tile_payload);
     }
     Ok(out.len())
+}
+
+/// Splits a packed `[12B DamageTileHeader | tile_bytes]*` buffer along exact tile record
+/// boundaries into consecutive `(start, end)` byte ranges, each guaranteed `<= max_batch_bytes`.
+pub fn split_encoded_tiles_into_batches(
+    payload: &[u8],
+    max_batch_bytes: usize,
+) -> StreamResult<Vec<(usize, usize)>> {
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
+    if payload.len() <= max_batch_bytes {
+        return Ok(vec![(0, payload.len())]);
+    }
+
+    let mut batches = Vec::new();
+    let mut batch_start = 0usize;
+    let mut pos = 0usize;
+
+    while pos < payload.len() {
+        if payload.len() - pos < DAMAGE_TILE_HEADER_LEN {
+            return Err(StreamError::CorruptPayload(
+                "truncated DamageTileHeader while batching tiles",
+            ));
+        }
+        let proto_hdr = decode_damage_tile_header(&payload[pos..pos + DAMAGE_TILE_HEADER_LEN])?;
+        let record_len = DAMAGE_TILE_HEADER_LEN + usize::from(proto_hdr.payload_len);
+        if pos + record_len > payload.len() {
+            return Err(StreamError::CorruptPayload(
+                "truncated tile payload while batching tiles",
+            ));
+        }
+        if record_len > max_batch_bytes {
+            return Err(StreamError::FrameTooLarge {
+                bytes: record_len,
+                max_bytes: max_batch_bytes,
+            });
+        }
+        if pos > batch_start && (pos - batch_start) + record_len > max_batch_bytes {
+            batches.push((batch_start, pos));
+            batch_start = pos;
+        }
+        pos += record_len;
+    }
+
+    if batch_start < pos {
+        batches.push((batch_start, pos));
+    }
+    Ok(batches)
 }
 
 /// Decodes packed RFC §4.4 `[12B DamageTileHeader | tile_bytes]*` records and applies

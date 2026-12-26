@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{HwError, HwResult};
-use crate::nalu::parse_annex_b_to_avcc;
+use crate::nalu::ensure_annex_b_keyframe_parameter_sets;
 use crate::traits::{HardwareVideoDecoder, HardwareVideoEncoder, VideoCaptureSource};
 use crate::types::{
     BitstreamFormat, CaptureConfig, CapturedFrame, CpuFrameSurface, DecodeConfig, DecodedFrame,
-    EncodeConfig, EncodedSlice, FrameSurface, NativeSurfaceHandle, PixelFormat, VideoCodec,
+    EncodeConfig, EncodedSlice, FrameSurface, NativeSurfaceHandle, ParameterSets, PixelFormat,
     monotonic_now_us,
 };
 
@@ -26,24 +26,38 @@ mod ffi {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
-    use windows::Win32::Foundation::{HMODULE, RECT};
+    use windows::Win32::Foundation::{HANDLE, HMODULE, RECT};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION,
+        D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+        D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
+        ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+        ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+        ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+        ID3D11VideoProcessorOutputView,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    };
     use windows::Win32::Graphics::Dxgi::{
         DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
         DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
     };
     use windows::Win32::Media::MediaFoundation::{
-        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncVideoForceKeyFrame,
-        CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
+        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+        ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
         IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
         MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput, METransformNeedInput,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
@@ -59,6 +73,7 @@ mod ffi {
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
         MFVideoFormat_ARGB32, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
         MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+        eAVEncCommonRateControlMode_LowDelayVBR,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -198,6 +213,15 @@ mod ffi {
         let context = context
             .ok_or_else(|| HwError::Capture("D3D11CreateDevice returned null context".into()))?;
 
+        // Enable D3D11 multithread protection (required when sharing the device with async
+        // Media Foundation hardware MFTs such as NVIDIA NVENC / AMD AMF / Intel QSV).
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            // SAFETY: Valid COM interface on newly created D3D11 device.
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+
         let dxgi_dev: IDXGIDevice = device
             .cast()
             .map_err(|e| map_win_err("ID3D11Device -> IDXGIDevice cast failed", &e))?;
@@ -221,6 +245,7 @@ mod ffi {
         height: u32,
         pixel_format: PixelFormat,
         adapter_luid: u64,
+        shared_handle: usize,
     }
 
     // SAFETY: D3D11 devices and immutable textures are free-threaded; all operations on the single
@@ -244,6 +269,10 @@ mod ffi {
 
         pub(super) const fn adapter_luid(&self) -> u64 {
             self.adapter_luid
+        }
+
+        pub(super) const fn shared_handle(&self) -> usize {
+            self.shared_handle
         }
 
         pub(super) fn texture(&self) -> &ID3D11Texture2D {
@@ -460,6 +489,75 @@ mod ffi {
             (dirty_rects, move_rects)
         }
 
+        fn copy_desktop_texture(
+            &self,
+            desktop_tex: &ID3D11Texture2D,
+            src_desc: &D3D11_TEXTURE2D_DESC,
+        ) -> HwResult<(ID3D11Texture2D, usize)> {
+            // Copy desktop frame into an owned GPU texture so `ReleaseFrame()` can run immediately.
+            // Prefer `D3D11_RESOURCE_MISC_SHARED` so `WinMfVideoEncoder` can open it zero-copy on
+            // its D3D11 video device without any CPU readback.
+            let mut copy_desc = D3D11_TEXTURE2D_DESC {
+                Width: src_desc.Width,
+                Height: src_desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: src_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+            };
+            let mut owned_tex: Option<ID3D11Texture2D> = None;
+            // SAFETY: Valid texture descriptor on `self.device`.
+            let created_shared = unsafe {
+                self.device
+                    .CreateTexture2D(&raw const copy_desc, None, Some(&raw mut owned_tex))
+            }
+            .is_ok();
+            if !created_shared {
+                copy_desc.MiscFlags = 0;
+                // SAFETY: Fallback without cross-device shared flag on virtual adapters.
+                unsafe {
+                    self.device
+                        .CreateTexture2D(&raw const copy_desc, None, Some(&raw mut owned_tex))
+                }
+                .map_err(|e| map_win_err("CreateTexture2D GPU copy failed", &e))?;
+            }
+            let owned_tex = owned_tex
+                .ok_or_else(|| HwError::Surface("CreateTexture2D returned null texture".into()))?;
+            let shared_handle = if created_shared {
+                owned_tex
+                    .cast::<IDXGIResource>()
+                    .ok()
+                    // SAFETY: `owned_tex` was created with `D3D11_RESOURCE_MISC_SHARED`.
+                    .and_then(|res| unsafe { res.GetSharedHandle() }.ok())
+                    .map_or(0, |h| h.0 as usize)
+            } else {
+                0
+            };
+            {
+                let ctx = self
+                    .context
+                    .lock()
+                    .map_err(|_| HwError::Surface("D3D11 context mutex poisoned".to_owned()))?;
+                // SAFETY: Both textures live on `self.device` with identical dimensions/format;
+                // immediate context access is serialized with all `D3d11SurfaceInner` readbacks.
+                unsafe {
+                    ctx.CopyResource(&owned_tex, desktop_tex);
+                    if shared_handle != 0 {
+                        // Ensure cross-device `OpenSharedResource` consumers observe the completed copy.
+                        ctx.Flush();
+                    }
+                }
+            }
+            Ok((owned_tex, shared_handle))
+        }
+
         pub(super) fn next_frame(&mut self, timeout_ms: u32) -> HwResult<DxgiCapturedRaw> {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
@@ -499,41 +597,7 @@ mod ffi {
                 &mut self.move_buf,
                 info.TotalMetadataBufferSize as usize,
             );
-
-            // Copy desktop frame into an owned GPU texture so `ReleaseFrame()` can run immediately.
-            let copy_desc = D3D11_TEXTURE2D_DESC {
-                Width: src_desc.Width,
-                Height: src_desc.Height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: src_desc.Format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut owned_tex: Option<ID3D11Texture2D> = None;
-            // SAFETY: Valid texture descriptor on `self.device`.
-            unsafe {
-                self.device
-                    .CreateTexture2D(&raw const copy_desc, None, Some(&raw mut owned_tex))
-            }
-            .map_err(|e| map_win_err("CreateTexture2D GPU copy failed", &e))?;
-            let owned_tex = owned_tex
-                .ok_or_else(|| HwError::Surface("CreateTexture2D returned null texture".into()))?;
-            {
-                let ctx = self
-                    .context
-                    .lock()
-                    .map_err(|_| HwError::Surface("D3D11 context mutex poisoned".to_owned()))?;
-                // SAFETY: Both textures live on `self.device` with identical dimensions/format;
-                // immediate context access is serialized with all `D3d11SurfaceInner` readbacks.
-                unsafe { ctx.CopyResource(&owned_tex, &desktop_tex) };
-            }
+            let (owned_tex, shared_handle) = self.copy_desktop_texture(&desktop_tex, &src_desc)?;
 
             let is_idle =
                 info.AccumulatedFrames == 0 && dirty_rects.is_empty() && move_rects.is_empty();
@@ -547,6 +611,7 @@ mod ffi {
                     height: src_desc.Height,
                     pixel_format: PixelFormat::Bgra8,
                     adapter_luid: self.adapter_luid,
+                    shared_handle,
                 },
                 dirty_rects,
                 move_rects,
@@ -753,12 +818,371 @@ mod ffi {
         Ok(bgra)
     }
 
+    struct GpuNv12Slot {
+        output_view: ID3D11VideoProcessorOutputView,
+        texture: ID3D11Texture2D,
+        contig_len: u32,
+    }
+
+    /// D3D11 `ID3D11VideoProcessor`-backed GPU BGRA8 -> NV12 (BT.709) converter feeding
+    /// zero-copy `MFCreateDXGISurfaceBuffer` textures directly into hardware NVENC/AMF/QSV MFTs.
+    struct GpuBgraToNv12 {
+        // Drop children before video_ctx / video_device.
+        nv12_slots: Vec<GpuNv12Slot>,
+        bgra_upload_view: ID3D11VideoProcessorInputView,
+        bgra_upload_tex: ID3D11Texture2D,
+        processor: ID3D11VideoProcessor,
+        enumerator: ID3D11VideoProcessorEnumerator,
+        video_ctx: ID3D11VideoContext,
+        video_device: ID3D11VideoDevice,
+        next_slot: usize,
+        width: u32,
+        height: u32,
+    }
+
+    impl GpuBgraToNv12 {
+        fn create_nv12_slot(
+            device: &ID3D11Device,
+            video_device: &ID3D11VideoDevice,
+            enumerator: &ID3D11VideoProcessorEnumerator,
+            width: u32,
+            height: u32,
+            ov_desc: &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+        ) -> HwResult<GpuNv12Slot> {
+            let fallback_len = width.saturating_mul(height).saturating_mul(3) / 2;
+            let mut nv12_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut nv12_tex: Option<ID3D11Texture2D> = None;
+            // SAFETY: Valid NV12 render-target texture descriptor.
+            if unsafe { device.CreateTexture2D(&raw const nv12_desc, None, Some(&raw mut nv12_tex)) }
+                .is_err()
+            {
+                nv12_desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+                // SAFETY: Fallback with `D3D11_BIND_RENDER_TARGET` only.
+                unsafe {
+                    device.CreateTexture2D(&raw const nv12_desc, None, Some(&raw mut nv12_tex))
+                }
+                .map_err(|e| map_win_err("CreateTexture2D (NV12) failed", &e))?;
+            }
+            let nv12_tex = nv12_tex
+                .ok_or_else(|| HwError::Surface("NV12 pool texture returned null".into()))?;
+
+            let mut output_view: Option<ID3D11VideoProcessorOutputView> = None;
+            // SAFETY: Valid NV12 texture and output view descriptor.
+            unsafe {
+                video_device.CreateVideoProcessorOutputView(
+                    &nv12_tex,
+                    enumerator,
+                    ov_desc,
+                    Some(&raw mut output_view),
+                )
+            }
+            .map_err(|e| map_win_err("CreateVideoProcessorOutputView (NV12) failed", &e))?;
+            let output_view = output_view
+                .ok_or_else(|| HwError::Surface("NV12 output view returned null".into()))?;
+
+            // Probe exact Media Foundation 2D contiguous length once per slot.
+            // SAFETY: Wraps `nv12_tex` in a temporary DXGI surface buffer to query length.
+            let contig_len =
+                unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &nv12_tex, 0, false) }
+                    .ok()
+                    .and_then(|b| b.cast::<IMF2DBuffer>().ok())
+                    .and_then(|b2d| unsafe { b2d.GetContiguousLength() }.ok())
+                    .unwrap_or(fallback_len);
+
+            Ok(GpuNv12Slot {
+                output_view,
+                texture: nv12_tex,
+                contig_len,
+            })
+        }
+
+        fn create_bgra_upload_input(
+            device: &ID3D11Device,
+            video_device: &ID3D11VideoDevice,
+            enumerator: &ID3D11VideoProcessorEnumerator,
+            width: u32,
+            height: u32,
+        ) -> HwResult<(ID3D11Texture2D, ID3D11VideoProcessorInputView)> {
+            let bgra_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut bgra_upload_tex: Option<ID3D11Texture2D> = None;
+            // SAFETY: Valid BGRA texture descriptor on `device`.
+            unsafe {
+                device.CreateTexture2D(&raw const bgra_desc, None, Some(&raw mut bgra_upload_tex))
+            }
+            .map_err(|e| map_win_err("CreateTexture2D (BGRA upload) failed", &e))?;
+            let bgra_upload_tex = bgra_upload_tex
+                .ok_or_else(|| HwError::Surface("BGRA upload texture returned null".into()))?;
+
+            let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut bgra_upload_view: Option<ID3D11VideoProcessorInputView> = None;
+            // SAFETY: Valid BGRA texture and input view descriptor.
+            unsafe {
+                video_device.CreateVideoProcessorInputView(
+                    &bgra_upload_tex,
+                    enumerator,
+                    &raw const iv_desc,
+                    Some(&raw mut bgra_upload_view),
+                )
+            }
+            .map_err(|e| map_win_err("CreateVideoProcessorInputView (BGRA) failed", &e))?;
+            let bgra_upload_view = bgra_upload_view
+                .ok_or_else(|| HwError::Surface("BGRA input view returned null".into()))?;
+            Ok((bgra_upload_tex, bgra_upload_view))
+        }
+
+        fn new(
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            width: u32,
+            height: u32,
+            fps: u32,
+        ) -> HwResult<Self> {
+            let video_device: ID3D11VideoDevice = device
+                .cast()
+                .map_err(|e| map_win_err("ID3D11Device -> ID3D11VideoDevice failed", &e))?;
+            let video_ctx: ID3D11VideoContext = context
+                .cast()
+                .map_err(|e| map_win_err("ID3D11DeviceContext -> ID3D11VideoContext failed", &e))?;
+
+            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: fps.max(1),
+                    Denominator: 1,
+                },
+                InputWidth: width,
+                InputHeight: height,
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: fps.max(1),
+                    Denominator: 1,
+                },
+                OutputWidth: width,
+                OutputHeight: height,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            };
+
+            // SAFETY: Valid D3D11 video processor content descriptor.
+            let enumerator =
+                unsafe { video_device.CreateVideoProcessorEnumerator(&raw const content_desc) }
+                    .map_err(|e| map_win_err("CreateVideoProcessorEnumerator failed", &e))?;
+            // SAFETY: Creates hardware video processor instance 0.
+            let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
+                .map_err(|e| map_win_err("CreateVideoProcessor failed", &e))?;
+
+            // Configure RGB full-range (0..255) -> YCbCr BT.709 studio-range (16..235) to match
+            // Apple VideoToolbox NV12 BT.709 colorimetry.
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (1 << 4),
+            };
+            // SAFETY: Valid color space structs for active `processor`.
+            unsafe {
+                video_ctx.VideoProcessorSetStreamColorSpace(&processor, 0, &raw const in_cs);
+                video_ctx.VideoProcessorSetOutputColorSpace(&processor, &raw const out_cs);
+            }
+
+            let (bgra_upload_tex, bgra_upload_view) = Self::create_bgra_upload_input(
+                device,
+                &video_device,
+                &enumerator,
+                width,
+                height,
+            )?;
+
+            // Ring pool of 4 NV12 textures so pipelined async NVENC frames never overwrite an
+            // in-flight reference surface.
+            let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut nv12_slots = Vec::with_capacity(4);
+            for _ in 0..4 {
+                nv12_slots.push(Self::create_nv12_slot(
+                    device,
+                    &video_device,
+                    &enumerator,
+                    width,
+                    height,
+                    &ov_desc,
+                )?);
+            }
+
+            Ok(Self {
+                nv12_slots,
+                bgra_upload_view,
+                bgra_upload_tex,
+                processor,
+                enumerator,
+                video_ctx,
+                video_device,
+                next_slot: 0,
+                width,
+                height,
+            })
+        }
+
+        fn blt_view_to_nv12_buffer(
+            &mut self,
+            context: &ID3D11DeviceContext,
+            input_view: &ID3D11VideoProcessorInputView,
+        ) -> HwResult<IMFMediaBuffer> {
+            let slot_idx = self.next_slot;
+            self.next_slot = (self.next_slot + 1) % self.nv12_slots.len();
+            let slot = &self.nv12_slots[slot_idx];
+
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: ManuallyDrop::new(Some(input_view.clone())),
+                ..D3D11_VIDEO_PROCESSOR_STREAM::default()
+            };
+            // SAFETY: Valid video processor, output view, and single enabled input stream.
+            let blt_res = unsafe {
+                self.video_ctx.VideoProcessorBlt(
+                    &self.processor,
+                    &slot.output_view,
+                    0,
+                    slice::from_ref(&stream),
+                )
+            };
+            // SAFETY: Release our `ManuallyDrop` reference unconditionally to avoid COM leaks.
+            let _ = unsafe { ManuallyDrop::take(&mut stream.pInputSurface) };
+            blt_res.map_err(|e| map_win_err("ID3D11VideoContext::VideoProcessorBlt failed", &e))?;
+
+            // Flush immediate context so async NVENC MFT threads observe completed NV12 writes.
+            // SAFETY: Valid immediate D3D11 context.
+            unsafe { context.Flush() };
+
+            // SAFETY: Wraps the converted GPU NV12 texture zero-copy into an `IMFMediaBuffer`.
+            let buf =
+                unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &slot.texture, 0, false) }
+                    .map_err(|e| map_win_err("MFCreateDXGISurfaceBuffer (NV12) failed", &e))?;
+            // SAFETY: `MFCreateDXGISurfaceBuffer` initializes current length to 0; set exact 2D length.
+            unsafe { buf.SetCurrentLength(slot.contig_len) }
+                .map_err(|e| map_win_err("IMFMediaBuffer::SetCurrentLength (NV12) failed", &e))?;
+            Ok(buf)
+        }
+
+        fn convert_bgra_slice(
+            &mut self,
+            context: &ID3D11DeviceContext,
+            bgra: &[u8],
+        ) -> HwResult<IMFMediaBuffer> {
+            let needed = PixelFormat::bgra_byte_len(self.width, self.height)?;
+            if bgra.len() < needed {
+                return Err(HwError::InvalidInput(format!(
+                    "BGRA slice too small for GPU upload: need {needed}, got {}",
+                    bgra.len()
+                )));
+            }
+            // SAFETY: Uploads tightly-packed BGRA8 frame directly to VRAM texture (`UpdateSubresource`).
+            unsafe {
+                context.UpdateSubresource(
+                    &self.bgra_upload_tex,
+                    0,
+                    None,
+                    bgra.as_ptr().cast(),
+                    self.width * 4,
+                    0,
+                );
+            }
+            let view = self.bgra_upload_view.clone();
+            self.blt_view_to_nv12_buffer(context, &view)
+        }
+
+        fn convert_shared_dxgi(
+            &mut self,
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            shared_handle: usize,
+        ) -> HwResult<IMFMediaBuffer> {
+            if shared_handle == 0 {
+                return Err(HwError::Surface("surface has no shared DXGI handle".into()));
+            }
+            let mut shared_tex: Option<ID3D11Texture2D> = None;
+            // SAFETY: Opens cross-device shared BGRA texture produced by `WinDxgiCaptureSource`.
+            unsafe {
+                device.OpenSharedResource(HANDLE(shared_handle as *mut _), &raw mut shared_tex)
+            }
+            .map_err(|e| map_win_err("ID3D11Device::OpenSharedResource failed", &e))?;
+            let shared_tex = shared_tex
+                .ok_or_else(|| HwError::Surface("OpenSharedResource returned null".into()))?;
+
+            let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
+            // SAFETY: Creates transient input view for the shared DXGI texture.
+            unsafe {
+                self.video_device.CreateVideoProcessorInputView(
+                    &shared_tex,
+                    &self.enumerator,
+                    &raw const iv_desc,
+                    Some(&raw mut input_view),
+                )
+            }
+            .map_err(|e| map_win_err("CreateVideoProcessorInputView (shared) failed", &e))?;
+            let input_view = input_view
+                .ok_or_else(|| HwError::Surface("shared DXGI input view returned null".into()))?;
+
+            self.blt_view_to_nv12_buffer(context, &input_view)
+        }
+    }
+
     pub(super) struct MfEncoderInner {
-        // Drop order: release event generator, MFT, DXGI device manager, and D3D11 device BEFORE `MFShutdown()`.
+        // Drop order: release event generator, MFT, GPU converter, DXGI device manager, context,
+        // and D3D11 device BEFORE `MFShutdown()`.
         async_gen: Option<IMFMediaEventGenerator>,
         mft: IMFTransform,
+        gpu_nv12: Option<GpuBgraToNv12>,
         _dxgi_mgr: IMFDXGIDeviceManager,
-        _device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        device: ID3D11Device,
         _mf: MfSessionGuard,
         width: u32,
         height: u32,
@@ -850,10 +1274,11 @@ mod ffi {
             fps: u32,
             bitrate_bps: u32,
             low_latency: bool,
+            max_keyframe_interval: u32,
         ) -> HwResult<Self> {
             ensure_thread_com_initialized();
             let mf = MfSessionGuard::startup()?;
-            let (device, _ctx, _luid) = create_d3d11_device()?;
+            let (device, context, _luid) = create_d3d11_device()?;
 
             let mut reset_token = 0u32;
             let mut dxgi_mgr: Option<IMFDXGIDeviceManager> = None;
@@ -876,19 +1301,42 @@ mod ffi {
 
             // Bind D3D11 manager for zero-copy hardware surface input (best-effort).
             // SAFETY: Passing `IMFDXGIDeviceManager` raw interface pointer per MF spec.
-            let _ = unsafe {
+            let d3d_mgr_ok = unsafe {
                 mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dxgi_mgr.as_raw() as usize)
-            };
+            }
+            .is_ok();
 
             if low_latency {
-                // SAFETY: Setting `MF_LOW_LATENCY` and `CODECAPI_AVLowLatencyMode` on the MFT.
+                // SAFETY: Setting `MF_LOW_LATENCY` and low-latency `ICodecAPI` knobs on the MFT.
                 if let Ok(attrs) = unsafe { mft.GetAttributes() } {
                     let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
                 }
                 if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-                    let val = VARIANT::from(true);
-                    let _ =
-                        unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &raw const val) };
+                    let ll_val = VARIANT::from(true);
+                    let _ = unsafe {
+                        codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &raw const ll_val)
+                    };
+                    let bframes_val = VARIANT::from(0u32);
+                    let _ = unsafe {
+                        codec_api
+                            .SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &raw const bframes_val)
+                    };
+                    let speed_val = VARIANT::from(0u32);
+                    let _ = unsafe {
+                        codec_api
+                            .SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &raw const speed_val)
+                    };
+                    let rc_val = VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32);
+                    let _ = unsafe {
+                        codec_api
+                            .SetValue(&CODECAPI_AVEncCommonRateControlMode, &raw const rc_val)
+                    };
+                    if max_keyframe_interval > 0 {
+                        let gop_val = VARIANT::from(max_keyframe_interval);
+                        let _ = unsafe {
+                            codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &raw const gop_val)
+                        };
+                    }
                     let br_val = VARIANT::from(bitrate_bps);
                     let _ = unsafe {
                         codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &raw const br_val)
@@ -899,6 +1347,13 @@ mod ffi {
             let input_is_nv12 =
                 Self::configure_mft_types(&mft, codec, width, height, fps, bitrate_bps)?;
 
+            // Build GPU D3D11 VideoProcessor BGRA -> NV12 converter when the MFT accepts DXGI NV12.
+            let gpu_nv12 = if input_is_nv12 && d3d_mgr_ok {
+                GpuBgraToNv12::new(&device, &context, width, height, fps).ok()
+            } else {
+                None
+            };
+
             // SAFETY: Notifying MFT that streaming is starting.
             unsafe {
                 let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -908,8 +1363,10 @@ mod ffi {
             Ok(Self {
                 async_gen,
                 mft,
+                gpu_nv12,
                 _dxgi_mgr: dxgi_mgr,
-                _device: device,
+                context,
+                device,
                 _mf: mf,
                 width,
                 height,
@@ -920,6 +1377,59 @@ mod ffi {
                 bgra_scratch: Vec::new(),
                 nv12_scratch: Vec::new(),
             })
+        }
+
+        pub(super) const fn uses_gpu_nv12(&self) -> bool {
+            self.gpu_nv12.is_some()
+        }
+
+        fn build_cpu_input_buffer(
+            &mut self,
+            d3d_surface: Option<&D3d11SurfaceInner>,
+            bgra: Option<&[u8]>,
+        ) -> HwResult<IMFMediaBuffer> {
+            let bgra_slice: &[u8] = if let Some(b) = bgra {
+                b
+            } else if let Some(surf) = d3d_surface {
+                let needed = PixelFormat::bgra_byte_len(self.width, self.height)?;
+                if self.bgra_scratch.len() != needed {
+                    self.bgra_scratch.resize(needed, 0);
+                }
+                surf.read_bgra_into(&mut self.bgra_scratch)?;
+                &self.bgra_scratch
+            } else {
+                return Err(HwError::InvalidInput(
+                    "missing BGRA/D3D11 input for MF encoder".to_owned(),
+                ));
+            };
+
+            let upload_bytes: &[u8] = if self.input_is_nv12 {
+                bgra_to_nv12_bt709(self.width, self.height, bgra_slice, &mut self.nv12_scratch);
+                &self.nv12_scratch
+            } else {
+                bgra_slice
+            };
+
+            let len_u32 = u32::try_from(upload_bytes.len())
+                .map_err(|_| HwError::InvalidInput("frame exceeds u32::MAX bytes".to_owned()))?;
+            // SAFETY: Allocates MF memory buffer, locks it, copies pixels, and unlocks.
+            let mem = unsafe { MFCreateMemoryBuffer(len_u32) }
+                .map_err(|e| map_win_err("MFCreateMemoryBuffer failed", &e))?;
+            let mut ptr_out: *mut u8 = ptr::null_mut();
+            unsafe { mem.Lock(&raw mut ptr_out, None, None) }
+                .map_err(|e| map_win_err("IMFMediaBuffer::Lock failed", &e))?;
+            if !ptr_out.is_null() {
+                // SAFETY: Buffer was allocated for `len_u32` bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(upload_bytes.as_ptr(), ptr_out, upload_bytes.len());
+                }
+            }
+            unsafe {
+                let _ = mem.Unlock();
+                mem.SetCurrentLength(len_u32)
+                    .map_err(|e| map_win_err("SetCurrentLength failed", &e))?;
+            }
+            Ok(mem)
         }
 
         pub(super) fn set_bitrate(&mut self, bitrate_bps: u32) -> HwResult<()> {
@@ -961,9 +1471,7 @@ mod ffi {
             bgra: Option<&[u8]>,
         ) -> HwResult<Option<(Vec<u8>, u64)>> {
             let start = Instant::now();
-            // SAFETY: Creating MF sample and attaching either zero-copy DXGI surface or memory buffer.
-            let sample: IMFSample = unsafe { MFCreateSample() }
-                .map_err(|e| map_win_err("MFCreateSample failed", &e))?;
+            let mut used_gpu_nv12 = false;
 
             let buf: IMFMediaBuffer = if !self.input_is_nv12
                 && let Some(surf) = d3d_surface
@@ -973,54 +1481,47 @@ mod ffi {
                     MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, surf.texture(), 0, false)
                 }
                 .map_err(|e| map_win_err("MFCreateDXGISurfaceBuffer failed", &e))?
-            } else {
-                let bgra_slice: &[u8] = if let Some(b) = bgra {
-                    b
+            } else if self.input_is_nv12 && self.gpu_nv12.is_some() {
+                let gpu_res = if let Some(surf) = d3d_surface
+                    && surf.shared_handle() != 0
+                {
+                    let handle = surf.shared_handle();
+                    self.gpu_nv12
+                        .as_mut()
+                        .expect("checked is_some")
+                        .convert_shared_dxgi(&self.device, &self.context, handle)
+                } else if let Some(b) = bgra {
+                    self.gpu_nv12
+                        .as_mut()
+                        .expect("checked is_some")
+                        .convert_bgra_slice(&self.context, b)
                 } else if let Some(surf) = d3d_surface {
                     let needed = PixelFormat::bgra_byte_len(self.width, self.height)?;
                     if self.bgra_scratch.len() != needed {
                         self.bgra_scratch.resize(needed, 0);
                     }
                     surf.read_bgra_into(&mut self.bgra_scratch)?;
-                    &self.bgra_scratch
+                    self.gpu_nv12
+                        .as_mut()
+                        .expect("checked is_some")
+                        .convert_bgra_slice(&self.context, &self.bgra_scratch)
                 } else {
-                    return Err(HwError::InvalidInput(
+                    Err(HwError::InvalidInput(
                         "missing BGRA/D3D11 input for MF encoder".to_owned(),
-                    ));
+                    ))
                 };
-
-                let upload_bytes: &[u8] = if self.input_is_nv12 {
-                    bgra_to_nv12_bt709(self.width, self.height, bgra_slice, &mut self.nv12_scratch);
-                    &self.nv12_scratch
-                } else {
-                    bgra_slice
-                };
-
-                let len_u32 = u32::try_from(upload_bytes.len()).map_err(|_| {
-                    HwError::InvalidInput("frame exceeds u32::MAX bytes".to_owned())
-                })?;
-                // SAFETY: Allocates MF memory buffer, locks it, copies pixels, and unlocks.
-                let mem = unsafe { MFCreateMemoryBuffer(len_u32) }
-                    .map_err(|e| map_win_err("MFCreateMemoryBuffer failed", &e))?;
-                let mut ptr_out: *mut u8 = ptr::null_mut();
-                unsafe { mem.Lock(&raw mut ptr_out, None, None) }
-                    .map_err(|e| map_win_err("IMFMediaBuffer::Lock failed", &e))?;
-                if !ptr_out.is_null() {
-                    // SAFETY: Buffer was allocated for `len_u32` bytes.
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            upload_bytes.as_ptr(),
-                            ptr_out,
-                            upload_bytes.len(),
-                        );
+                match gpu_res {
+                    Ok(gpu_buf) => {
+                        used_gpu_nv12 = true;
+                        gpu_buf
+                    }
+                    Err(_) => {
+                        // Fall back seamlessly to CPU BT.709 NV12 conversion if GPU VP fails.
+                        self.build_cpu_input_buffer(d3d_surface, bgra)?
                     }
                 }
-                unsafe {
-                    let _ = mem.Unlock();
-                    mem.SetCurrentLength(len_u32)
-                        .map_err(|e| map_win_err("SetCurrentLength failed", &e))?;
-                }
-                mem
+            } else {
+                self.build_cpu_input_buffer(d3d_surface, bgra)?
             };
 
             let frame_dur_100ns = 10_000_000i64 / i64::from(self.fps.max(1));
@@ -1049,20 +1550,34 @@ mod ffi {
                 self.pending_need_input -= 1;
             }
 
-            // SAFETY: Adding buffer and timing metadata to MF sample and feeding MFT.
-            unsafe {
-                sample
-                    .AddBuffer(&buf)
-                    .map_err(|e| map_win_err("IMFSample::AddBuffer failed", &e))?;
-                sample
-                    .SetSampleTime(pts_100ns)
-                    .map_err(|e| map_win_err("IMFSample::SetSampleTime failed", &e))?;
-                sample
-                    .SetSampleDuration(frame_dur_100ns)
-                    .map_err(|e| map_win_err("IMFSample::SetSampleDuration failed", &e))?;
-                self.mft
-                    .ProcessInput(0, &sample, 0)
-                    .map_err(|e| map_win_err("IMFTransform::ProcessInput failed", &e))?;
+            let submit_sample = |mft: &IMFTransform, media_buf: &IMFMediaBuffer| -> HwResult<()> {
+                // SAFETY: Creating MF sample, attaching buffer & timestamps, and submitting to MFT.
+                let sample: IMFSample = unsafe { MFCreateSample() }
+                    .map_err(|e| map_win_err("MFCreateSample failed", &e))?;
+                unsafe {
+                    sample
+                        .AddBuffer(media_buf)
+                        .map_err(|e| map_win_err("IMFSample::AddBuffer failed", &e))?;
+                    sample
+                        .SetSampleTime(pts_100ns)
+                        .map_err(|e| map_win_err("IMFSample::SetSampleTime failed", &e))?;
+                    sample
+                        .SetSampleDuration(frame_dur_100ns)
+                        .map_err(|e| map_win_err("IMFSample::SetSampleDuration failed", &e))?;
+                    mft.ProcessInput(0, &sample, 0)
+                        .map_err(|e| map_win_err("IMFTransform::ProcessInput failed", &e))
+                }
+            };
+
+            if let Err(err) = submit_sample(&self.mft, &buf) {
+                if used_gpu_nv12 {
+                    // Driver MFT rejected DXGI NV12 surface sample: disable GPU VP and retry via CPU buffer.
+                    self.gpu_nv12 = None;
+                    let cpu_buf = self.build_cpu_input_buffer(d3d_surface, bgra)?;
+                    submit_sample(&self.mft, &cpu_buf)?;
+                } else {
+                    return Err(err);
+                }
             }
 
             // For async hardware MFTs, wait for `METransformHaveOutput` (while banking any
@@ -1389,7 +1904,7 @@ impl FrameSurface for WinDxgiSurface {
     fn native_handle(&self) -> NativeSurfaceHandle {
         NativeSurfaceHandle::WindowsDxgi {
             adapter_luid: self.inner.adapter_luid(),
-            shared_handle: 0,
+            shared_handle: self.inner.shared_handle(),
         }
     }
 
@@ -1485,6 +2000,8 @@ pub struct WinMfVideoEncoder {
     config: EncodeConfig,
     inner: ffi::MfEncoderInner,
     force_next_keyframe: bool,
+    frames_since_keyframe: u32,
+    cached_param_sets: Option<ParameterSets>,
     scratch_bgra: Vec<u8>,
 }
 
@@ -1492,7 +2009,9 @@ impl fmt::Debug for WinMfVideoEncoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WinMfVideoEncoder")
             .field("config", &self.config)
+            .field("uses_gpu_nv12", &self.inner.uses_gpu_nv12())
             .field("force_next_keyframe", &self.force_next_keyframe)
+            .field("has_cached_param_sets", &self.cached_param_sets.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1508,13 +2027,21 @@ impl WinMfVideoEncoder {
             config.fps,
             config.bitrate_bps,
             config.low_latency,
+            config.max_keyframe_interval,
         )?;
         Ok(Self {
             config,
             inner,
             force_next_keyframe: true,
+            frames_since_keyframe: 0,
+            cached_param_sets: None,
             scratch_bgra: Vec::new(),
         })
+    }
+
+    /// Returns `true` when the D3D11 `ID3D11VideoProcessor` GPU BGRA->NV12 zero-copy path is active.
+    pub const fn uses_gpu_nv12_pipeline(&self) -> bool {
+        self.inner.uses_gpu_nv12()
     }
 }
 
@@ -1559,7 +2086,13 @@ impl HardwareVideoEncoder for WinMfVideoEncoder {
             )));
         }
 
-        if self.force_next_keyframe {
+        if self.config.max_keyframe_interval > 0
+            && self.frames_since_keyframe >= self.config.max_keyframe_interval
+        {
+            self.force_next_keyframe = true;
+        }
+        let was_forced = self.force_next_keyframe;
+        if was_forced {
             self.inner.request_keyframe();
         }
 
@@ -1577,18 +2110,22 @@ impl HardwareVideoEncoder for WinMfVideoEncoder {
                     .encode_texture_or_bgra(None, Some(&self.scratch_bgra))?
             };
 
-        let Some((payload, encode_latency_us)) = encoded else {
+        let Some((mut payload, encode_latency_us)) = encoded else {
             return Ok(Vec::new());
         };
 
-        let (is_keyframe, parameter_sets) = if self.config.codec != VideoCodec::Av1
-            && let Ok(parsed) = parse_annex_b_to_avcc(self.config.codec, &payload)
-        {
-            (parsed.is_keyframe, parsed.parameter_sets)
-        } else {
-            (self.force_next_keyframe, None)
-        };
+        let (is_keyframe, parameter_sets) = ensure_annex_b_keyframe_parameter_sets(
+            self.config.codec,
+            &mut payload,
+            &mut self.cached_param_sets,
+            was_forced,
+        );
         self.force_next_keyframe = false;
+        if is_keyframe {
+            self.frames_since_keyframe = 0;
+        } else {
+            self.frames_since_keyframe = self.frames_since_keyframe.saturating_add(1);
+        }
 
         Ok(vec![EncodedSlice {
             frame_id: frame.frame_id,

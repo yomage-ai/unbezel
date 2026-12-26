@@ -274,6 +274,40 @@ pub fn parse_annex_b_to_avcc(codec: VideoCodec, annex_b: &[u8]) -> HwResult<Pars
     })
 }
 
+/// Inspects an encoded Annex-B access unit, updates `cached_ps` whenever parameter sets
+/// (VPS/SPS/PPS for HEVC, SPS/PPS for H.264) are present, and guarantees that keyframes carry
+/// inline Annex-B parameter sets by prepending `cached_ps` when the hardware encoder omits them.
+///
+/// Returns `(is_keyframe, parameter_sets)`.
+pub fn ensure_annex_b_keyframe_parameter_sets(
+    codec: VideoCodec,
+    payload: &mut Vec<u8>,
+    cached_ps: &mut Option<ParameterSets>,
+    was_forced_keyframe: bool,
+) -> (bool, Option<ParameterSets>) {
+    if codec == VideoCodec::Av1 {
+        return (was_forced_keyframe, None);
+    }
+    let Ok(parsed) = parse_annex_b_to_avcc(codec, payload) else {
+        return (was_forced_keyframe, None);
+    };
+
+    if let Some(ps) = parsed.parameter_sets {
+        *cached_ps = Some(ps.clone());
+        return (parsed.is_keyframe || was_forced_keyframe, Some(ps));
+    }
+
+    let is_keyframe = parsed.is_keyframe;
+    if is_keyframe && let Some(ps) = cached_ps.as_ref() {
+        let mut prefixed = ps.to_annex_b();
+        prefixed.extend_from_slice(payload);
+        *payload = prefixed;
+        return (true, Some(ps.clone()));
+    }
+
+    (is_keyframe, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +352,43 @@ mod tests {
         assert!(avcc_to_annex_b(&[0, 0, 0, 10, 0x65, 0x01], 4, None).is_err());
         assert!(avcc_to_annex_b(&[0, 0], 4, None).is_err());
         assert!(avcc_to_annex_b(&[1, 0x65], 3, None).is_err());
+    }
+
+    #[test]
+    fn ensure_annex_b_keyframe_caches_and_prepends_hevc_param_sets() {
+        let mut cached = None;
+
+        // Frame 0: HEVC IDR carrying VPS + SPS + PPS -> populates cache.
+        let mut f0 = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0xAA, // VPS (type 32)
+            0, 0, 0, 1, 0x42, 0x01, 0xBB, 0xCC, // SPS (type 33)
+            0, 0, 0, 1, 0x44, 0x01, 0xDD, // PPS (type 34)
+            0, 0, 0, 1, 0x26, 0x01, 0x11, 0x22, // IDR_W_RADL (type 19)
+        ];
+        let (kf0, ps0) =
+            ensure_annex_b_keyframe_parameter_sets(VideoCodec::Hevc, &mut f0, &mut cached, true);
+        assert!(kf0);
+        assert!(ps0.is_some());
+        assert!(cached.is_some());
+
+        // Frame 1: HEVC P-frame (type 1) -> untouched, not keyframe.
+        let mut f1 = vec![0, 0, 0, 1, 0x02, 0x01, 0x99];
+        let orig_f1 = f1.clone();
+        let (kf1, ps1) =
+            ensure_annex_b_keyframe_parameter_sets(VideoCodec::Hevc, &mut f1, &mut cached, false);
+        assert!(!kf1);
+        assert!(ps1.is_none());
+        assert_eq!(f1, orig_f1);
+
+        // Frame 2: Subsequent HEVC IDR emitted WITHOUT VPS/SPS/PPS -> prepended automatically.
+        let mut f2 = vec![0, 0, 0, 1, 0x26, 0x01, 0x33, 0x44];
+        let (kf2, ps2) =
+            ensure_annex_b_keyframe_parameter_sets(VideoCodec::Hevc, &mut f2, &mut cached, true);
+        assert!(kf2);
+        assert_eq!(ps2, ps0);
+        let reparsed = parse_annex_b_to_avcc(VideoCodec::Hevc, &f2).expect("reparsed hevc idr");
+        assert!(reparsed.is_keyframe);
+        assert_eq!(reparsed.parameter_sets, ps0);
+        assert_eq!(reparsed.vcl_nal_count, 1);
     }
 }

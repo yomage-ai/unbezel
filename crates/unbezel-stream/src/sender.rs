@@ -33,6 +33,7 @@ use unbezel_stream_transport::{
 use crate::error::{StreamError, StreamResult};
 use crate::packetizer::{
     FramePacketizer, encode_hybrid_blits, encode_hybrid_tiles, send_usp_packet,
+    split_encoded_tiles_into_batches,
 };
 use crate::session::{
     SendFrameReport, SenderConfig, SenderStats, SessionCredentials, video_codec_to_wire,
@@ -150,11 +151,25 @@ impl UspSender {
             return Err(StreamError::MissingVideoEncoder);
         }
 
+        let max_sym_bytes = transport
+            .max_datagram_payload()
+            .max(config.initial_mtu)
+            .min(LAN_JUMBO_MTU_BYTES);
+        let packetizer = FramePacketizer::new(
+            config.max_fec_data_k,
+            config.max_fec_parity_m,
+            max_sym_bytes,
+        )?;
+        let max_single_tile_area =
+            ((packetizer.max_frame_payload_bytes(transport.as_ref()).saturating_sub(64)) / 4)
+                .max(1024) as u64;
+
         let hybrid = match config.mode {
             StreamMode::UltraLowLatencyVideo => None,
             StreamMode::SharpDesktop => {
                 let mut hcfg = config.hybrid;
                 hcfg.enable_video_routing = false;
+                hcfg.max_tile_merge_area = hcfg.max_tile_merge_area.min(max_single_tile_area);
                 Some(HybridEncoder::new(
                     config.width,
                     config.height,
@@ -168,6 +183,7 @@ impl UspSender {
                     // Never drop MotionVideo pixels when no HW video encoder is attached.
                     hcfg.enable_video_routing = false;
                 }
+                hcfg.max_tile_merge_area = hcfg.max_tile_merge_area.min(max_single_tile_area);
                 Some(HybridEncoder::new(
                     config.width,
                     config.height,
@@ -176,16 +192,6 @@ impl UspSender {
                 )?)
             }
         };
-
-        let max_sym_bytes = transport
-            .max_datagram_payload()
-            .max(config.initial_mtu)
-            .min(LAN_JUMBO_MTU_BYTES);
-        let packetizer = FramePacketizer::new(
-            config.max_fec_data_k,
-            config.max_fec_parity_m,
-            max_sym_bytes,
-        )?;
 
         let mut cc_cfg = config.cc;
         cc_cfg.loss_tracker.reorder_window = cc_cfg.loss_tracker.reorder_window.min(12);
@@ -334,6 +340,16 @@ impl UspSender {
         move_hints: &[HybridMoveRect],
         capture_ts_us: u32,
     ) -> StreamResult<SendFrameReport> {
+        self.send_desktop_frame_inner(frame, move_hints, capture_ts_us, None)
+    }
+
+    fn send_desktop_frame_inner(
+        &mut self,
+        frame: HybridFrameView<'_>,
+        move_hints: &[HybridMoveRect],
+        capture_ts_us: u32,
+        captured_gpu: Option<&CapturedFrame>,
+    ) -> StreamResult<SendFrameReport> {
         if self.shutdown_called {
             return Err(StreamError::Shutdown);
         }
@@ -341,7 +357,10 @@ impl UspSender {
         self.frames_submitted += 1;
 
         if self.config.mode == StreamMode::UltraLowLatencyVideo {
-            return self.send_view_as_video(frame, capture_ts_us);
+            return match captured_gpu {
+                Some(c) => self.send_video_captured_frame(c),
+                None => self.send_view_as_video(frame, capture_ts_us),
+            };
         }
 
         let start = Instant::now();
@@ -368,6 +387,26 @@ impl UspSender {
                 encode_hybrid_blits(update.blits(), &mut self.blit_payload_buf)?;
                 encode_hybrid_tiles(update, &mut self.tile_payload_buf)?;
 
+                let max_block_bytes = self
+                    .packetizer
+                    .max_frame_payload_bytes(self.transport.as_ref());
+
+                // AutoHybrid oversized-delta fallback: when a large full-screen redraw / high-motion
+                // burst exceeds a single lossless FEC block and a hardware video encoder is attached,
+                // seamlessly fall back to the hardware video track (zero-copy GPU when captured).
+                if self.config.mode == StreamMode::HybridAdaptive
+                    && self.video_encoder.is_some()
+                    && self.tile_payload_buf.len() > max_block_bytes
+                {
+                    self.pending_hybrid_keyframe = false;
+                    let mut video_rep = match captured_gpu {
+                        Some(c) => self.send_video_captured_frame(c)?,
+                        None => self.send_view_as_video(frame, capture_ts_us)?,
+                    };
+                    video_rep.encode_us = video_rep.encode_us.saturating_add(encode_us);
+                    return Ok(video_rep);
+                }
+
                 let mut report = SendFrameReport {
                     blit_count,
                     damage_tile_count,
@@ -377,7 +416,10 @@ impl UspSender {
                 self.transmit_staged_hybrid_buffers(capture_ts_us, &mut report)?;
 
                 if has_video_regions && self.video_encoder.is_some() {
-                    let video_rep = self.send_view_as_video(frame, capture_ts_us)?;
+                    let video_rep = match captured_gpu {
+                        Some(c) => self.send_video_captured_frame(c)?,
+                        None => self.send_view_as_video(frame, capture_ts_us)?,
+                    };
                     report.frame_id = video_rep.frame_id.or(report.frame_id);
                     report.packets_sent += video_rep.packets_sent;
                     report.parity_packets_sent += video_rep.parity_packets_sent;
@@ -422,27 +464,42 @@ impl UspSender {
         }
 
         if has_tiles {
-            let fid = self.alloc_frame_id();
-            let parity_m = self.select_parity_m(self.tile_payload_buf.len());
-            let mut tile_flags = PacketFlags::END_OF_FRAME;
-            if self.pending_hybrid_keyframe {
-                tile_flags |= PacketFlags::KEYFRAME;
+            let max_block_bytes = self
+                .packetizer
+                .max_frame_payload_bytes(self.transport.as_ref());
+            let batches =
+                split_encoded_tiles_into_batches(&self.tile_payload_buf, max_block_bytes)?;
+            let batch_count = batches.len();
+            let is_kf = self.pending_hybrid_keyframe;
+            if is_kf {
                 self.pending_hybrid_keyframe = false;
                 report.is_keyframe = true;
             }
-            let summary = self.packetizer.packetize_and_send(
-                self.transport.as_ref(),
-                self.config.stream_id,
-                PacketType::DamageTile,
-                CodecMode::YCoCgRLossless,
-                tile_flags,
-                fid,
-                capture_ts_us,
-                &mut self.next_packet_seq,
-                &[&self.tile_payload_buf],
-                parity_m,
-            )?;
-            self.record_tx_summary(report, fid, summary);
+            for (idx, (start, end)) in batches.into_iter().enumerate() {
+                let fid = self.alloc_frame_id();
+                let batch_len = end - start;
+                let parity_m = self.select_parity_m(batch_len);
+                let mut tile_flags = PacketFlags::EMPTY;
+                if idx == 0 && is_kf {
+                    tile_flags |= PacketFlags::KEYFRAME;
+                }
+                if idx + 1 == batch_count {
+                    tile_flags |= PacketFlags::END_OF_FRAME;
+                }
+                let summary = self.packetizer.packetize_and_send(
+                    self.transport.as_ref(),
+                    self.config.stream_id,
+                    PacketType::DamageTile,
+                    CodecMode::YCoCgRLossless,
+                    tile_flags,
+                    fid,
+                    capture_ts_us,
+                    &mut self.next_packet_seq,
+                    &[&self.tile_payload_buf[start..end]],
+                    parity_m,
+                )?;
+                self.record_tx_summary(report, fid, summary);
+            }
         }
 
         if has_blits || has_tiles {
@@ -519,7 +576,12 @@ impl UspSender {
                     HybridPixelFormat::Bgra8,
                 )
                 .map_err(unbezel_stream_hybrid::HybridError::Tile)?;
-                let res = self.send_desktop_frame(view, &hints, frame.capture_ts_us as u32);
+                let res = self.send_desktop_frame_inner(
+                    view,
+                    &hints,
+                    frame.capture_ts_us as u32,
+                    Some(frame),
+                );
                 self.bgra_scratch = bgra_copy;
                 // Avoid double-counting frames_submitted.
                 self.frames_submitted = self.frames_submitted.saturating_sub(1);

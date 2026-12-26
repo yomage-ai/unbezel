@@ -15,9 +15,12 @@ use unbezel_stream_core::{
     frame_id_wrapping_add,
 };
 use unbezel_stream_hw::{
-    BitstreamFormat, DecodedFrame, EncodedSlice, HardwareVideoDecoder, monotonic_now_us,
+    BitstreamFormat, DecodedFrame, EncodedSlice, HardwareVideoDecoder, HwError, monotonic_now_us,
 };
-use unbezel_stream_hybrid::compositor::Compositor;
+use unbezel_stream_hybrid::{
+    compositor::Compositor,
+    tile::{PixelFormat as HybridPixelFormat, Rect as HybridRect},
+};
 use unbezel_stream_proto::{
     CONTROL_SYNC_LEN, CodecMode, ControlSync, FEEDBACK_ACK_LEN, FeedbackAck, FeedbackFlags,
     HEADER_LEN, PacketFlags, PacketHeader, PacketType, StreamMode, decode_control_sync,
@@ -124,6 +127,7 @@ pub struct UspReceiver {
     next_hybrid_frame_id: Option<u32>,
     pending_hybrid: Vec<PendingHybridFrame>,
     pending_blits_for_frame: usize,
+    pending_tiles_for_frame: usize,
     ready_frames: VecDeque<ReceivedFrame>,
 
     // Continuous FeedbackAck / ControlSync state:
@@ -238,6 +242,7 @@ impl UspReceiver {
             next_hybrid_frame_id: None,
             pending_hybrid: Vec::with_capacity(8),
             pending_blits_for_frame: 0,
+            pending_tiles_for_frame: 0,
             ready_frames: VecDeque::with_capacity(8),
             last_feedback_sent_us: 0,
             packets_since_feedback: 0,
@@ -594,6 +599,7 @@ impl UspReceiver {
             // A full desktop keyframe supersedes any vanished pre-blackout frames immediately.
             self.pending_hybrid.clear();
             self.pending_blits_for_frame = 0;
+            self.pending_tiles_for_frame = 0;
             self.next_hybrid_frame_id = Some(frame_id_wrapping_add(frame.frame_id, 1));
             return self.apply_hybrid_payload(&frame);
         }
@@ -665,17 +671,21 @@ impl UspReceiver {
                 }
             }
             CodecMode::YCoCgRLossless => {
-                let tiles_applied = decode_and_apply_hybrid_tiles(&item.payload, compositor)?;
-                let blits_applied = std::mem::take(&mut self.pending_blits_for_frame);
-                self.hybrid_frames_applied += 1;
-                self.ready_frames.push_back(ReceivedFrame::Desktop {
-                    frame_id: item.frame_id,
-                    capture_ts_us: item.capture_ts_us,
-                    complete_ts_us: item.complete_ts_us,
-                    recovered_symbols: item.recovered_symbols,
-                    blits_applied,
-                    tiles_applied,
-                });
+                let tiles = decode_and_apply_hybrid_tiles(&item.payload, compositor)?;
+                self.pending_tiles_for_frame += tiles;
+                if item.end_of_frame {
+                    let blits_applied = std::mem::take(&mut self.pending_blits_for_frame);
+                    let tiles_applied = std::mem::take(&mut self.pending_tiles_for_frame);
+                    self.hybrid_frames_applied += 1;
+                    self.ready_frames.push_back(ReceivedFrame::Desktop {
+                        frame_id: item.frame_id,
+                        capture_ts_us: item.capture_ts_us,
+                        complete_ts_us: item.complete_ts_us,
+                        recovered_symbols: item.recovered_symbols,
+                        blits_applied,
+                        tiles_applied,
+                    });
+                }
             }
             _ => {}
         }
@@ -741,8 +751,16 @@ impl UspReceiver {
                     payload: self.frame_scratch.clone(),
                     parameter_sets: None,
                 };
-                if let Some(frame) = decoder.decode_slice(&slice)? {
-                    decoded_out = Some(frame);
+                match decoder.decode_slice(&slice) {
+                    Ok(Some(frame)) => decoded_out = Some(frame),
+                    Ok(None) => {}
+                    Err(HwError::Codec(_)) => {
+                        // Missing initial parameter sets (VPS/SPS/PPS) or broken reference chain:
+                        // trigger immediate 1-RTT keyframe recovery via FeedbackAck instead of failing.
+                        self.keyframe_requested_pending = true;
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err.into()),
                 }
                 sym_start = sym_end + 1;
             }
@@ -764,10 +782,18 @@ impl UspReceiver {
                 payload: self.frame_scratch.clone(),
                 parameter_sets: None,
             };
-            decoded_out = decoder.decode_slice(&slice)?;
+            match decoder.decode_slice(&slice) {
+                Ok(frame_opt) => decoded_out = frame_opt,
+                Err(HwError::Codec(_)) => {
+                    self.keyframe_requested_pending = true;
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
 
         if let Some(decoded) = decoded_out {
+            self.sync_compositor_with_decoded_video(&decoded);
             self.video_frames_decoded += 1;
             let decode_done_ts_us = monotonic_now_us();
             self.ready_frames.push_back(ReceivedFrame::Video {
@@ -779,6 +805,31 @@ impl UspReceiver {
             });
         }
         Ok(())
+    }
+
+    fn sync_compositor_with_decoded_video(&mut self, decoded: &DecodedFrame) {
+        // Keep the persistent HybridAdaptive compositor synced when an AutoHybrid frame
+        // fell back to the hardware video track so subsequent small lossless deltas compose cleanly.
+        if self.config.mode == StreamMode::HybridAdaptive
+            && let Some(comp) = self.compositor.as_mut()
+            && decoded.width == comp.width()
+            && decoded.height == comp.height()
+            && let Ok(mut pixels) = decoded.surface.read_bgra()
+        {
+            if comp.format() == HybridPixelFormat::Rgba8 {
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+            }
+            let full_rect = HybridRect {
+                x: 0,
+                y: 0,
+                width: decoded.width,
+                height: decoded.height,
+            };
+            let stride = (decoded.width as usize) * 4;
+            let _ = comp.apply_raw_rect(full_rect, &pixels, stride);
+        }
     }
 
     fn maybe_send_periodic_feedback(&mut self, force: bool) -> StreamResult<()> {

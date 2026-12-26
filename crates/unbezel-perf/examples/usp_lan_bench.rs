@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use unbezel_stream::{
-    CipherSuite, HybridFrameView, HybridMoveRect, HybridPixelFormat, ReceivedFrame, ReceiverConfig,
-    SenderConfig, SessionCredentials, StreamMode, UspReceiver, UspSender, VideoCodec,
+    CipherSuite, HybridPixelFormat, ReceivedFrame, ReceiverConfig, SenderConfig,
+    SessionCredentials, StreamMode, UspReceiver, UspSender, VideoCodec,
 };
 use unbezel_stream_hw::{
     CaptureConfig, DecodeConfig, EncodeConfig, SyntheticCaptureSource, VideoCaptureSource,
@@ -747,6 +747,7 @@ struct VideoHwLanReport {
     codec: String,
     resolution: String,
     fps: u32,
+    gpu_nv12_active: bool,
     frames_target: usize,
     frames_processed: usize,
     wall_ms: f64,
@@ -776,6 +777,7 @@ fn run_video_hw_mode(args: &CliArgs) {
             let mut enc_cfg = EncodeConfig::low_latency(width, height, fps, args.codec);
             enc_cfg.bitrate_bps = args.bitrate_mbps * 1_000_000;
             let hw_enc = create_hardware_encoder(enc_cfg).expect("create hardware video encoder");
+            let gpu_nv12_active = format!("{hw_enc:?}").contains("uses_gpu_nv12: true");
 
             let mut s_cfg = SenderConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
             s_cfg.video_codec = args.codec;
@@ -793,20 +795,23 @@ fn run_video_hw_mode(args: &CliArgs) {
 
             // Pre-generate frames so capture time doesn't pollute encode + LAN timing.
             let mut frames = Vec::with_capacity(args.frames);
-            for _ in 0..args.frames {
-                frames.push(
-                    capture
-                        .next_frame(Duration::from_millis(50))
-                        .expect("next frame"),
-                );
+            for idx in 0..args.frames {
+                let mut f = capture
+                    .next_frame(Duration::from_millis(50))
+                    .expect("next frame");
+                f.capture_ts_us = 10_000 + (idx as u64);
+                frames.push(f);
             }
             capture.stop().expect("stop synth");
 
-            // Handshake: send frame 0 until Client ACKs (so both sides are live).
+            // Handshake: send warmup keyframe (capture_ts_us = 0) until Client ACKs.
+            let mut warmup_frame = frames[0].clone();
+            warmup_frame.capture_ts_us = 0;
             let deadline = Instant::now() + Duration::from_secs(20);
             let mut synced = false;
             while Instant::now() < deadline {
-                let _ = sender.send_captured_frame(&frames[0]);
+                sender.request_keyframe();
+                let _ = sender.send_captured_frame(&warmup_frame);
                 let w = Instant::now() + Duration::from_millis(250);
                 while Instant::now() < w {
                     let _ = sender.poll_feedback();
@@ -821,6 +826,10 @@ fn run_video_hw_mode(args: &CliArgs) {
                 }
             }
             assert!(synced, "timed out waiting for video client FeedbackAck");
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = sender.poll_feedback();
+            // Force a clean self-contained IDR (with VPS/SPS/PPS) on frame 0 of the steady window.
+            sender.request_keyframe();
 
             let mut enc_us = Vec::with_capacity(args.frames);
             let mut rtt_us = Vec::with_capacity(args.frames);
@@ -864,6 +873,7 @@ fn run_video_hw_mode(args: &CliArgs) {
                 codec: format!("{:?}", args.codec),
                 resolution: format!("{width}x{height}"),
                 fps,
+                gpu_nv12_active,
                 frames_target: args.frames,
                 frames_processed: enc_us.len(),
                 wall_ms,
@@ -891,13 +901,14 @@ fn run_video_hw_mode(args: &CliArgs) {
             let mut r_cfg =
                 ReceiverConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
             r_cfg.max_symbol_bytes = args.mtu;
+            r_cfg.reassembler_slots = 32;
             r_cfg.pool_capacity = 2048;
 
             let mut receiver =
                 UspReceiver::bind_udp(r_cfg, &creds, args.bind, args.peer, Some(hw_dec))
                     .expect("bind video client");
 
-            // Pre-generate reference BGRA frames for sampled PSNR checks.
+            // Pre-generate reference BGRA frames for exact frame-index-aligned PSNR checks.
             let mut capture =
                 SyntheticCaptureSource::with_resolution(width, height, fps).expect("synth");
             capture.start().expect("start synth");
@@ -914,41 +925,45 @@ fn run_video_hw_mode(args: &CliArgs) {
             let mut first_rx: Option<Instant> = None;
             let mut last_rx: Option<Instant> = None;
 
-            // Receive warmup frame 0 + steady stream until idle timeout (1.5s after stream starts).
-            let mut total_rx = 0_usize;
+            // Receive warmup frame(s) (capture_ts_us < 10_000) + steady stream (10_000..10_000+N).
+            let mut steady_rx = 0_usize;
             let overall_deadline = Instant::now() + Duration::from_secs(25);
-            while Instant::now() < overall_deadline && total_rx <= args.frames + 5 {
+            while Instant::now() < overall_deadline && steady_rx < args.frames {
                 let timeout = if first_rx.is_some() {
                     Duration::from_millis(1200)
                 } else {
                     Duration::from_secs(15)
                 };
                 match receiver.poll_frame(timeout) {
-                    Ok(Some(ReceivedFrame::Video { decoded, .. })) => {
-                        let now = Instant::now();
-                        if total_rx >= 1 {
-                            first_rx.get_or_insert(now);
-                            last_rx = Some(now);
-                            dec_us.push(decoded.decode_latency_us);
-                            if decoded.surface.is_zero_copy_gpu() {
-                                iosurface_hits += 1;
-                            }
-                            let sample_idx = total_rx - 1;
-                            if sample_idx < ref_bgra.len()
-                                && (sample_idx == 1 || sample_idx.is_multiple_of(20))
-                                && let Ok(dec_bgra) = decoded.surface.read_bgra()
-                            {
-                                psnr_samples
-                                    .push(compute_rgb_psnr_db(&ref_bgra[sample_idx], &dec_bgra));
-                            }
+                    Ok(Some(ReceivedFrame::Video {
+                        capture_ts_us,
+                        decoded,
+                        ..
+                    })) => {
+                        if capture_ts_us < 10_000 {
+                            continue;
                         }
-                        total_rx += 1;
+                        let now = Instant::now();
+                        first_rx.get_or_insert(now);
+                        last_rx = Some(now);
+                        dec_us.push(decoded.decode_latency_us);
+                        if decoded.surface.is_zero_copy_gpu() {
+                            iosurface_hits += 1;
+                        }
+                        let sample_idx = (capture_ts_us - 10_000) as usize;
+                        if sample_idx < ref_bgra.len()
+                            && (sample_idx == 0 || sample_idx == 1 || sample_idx.is_multiple_of(20))
+                            && let Ok(dec_bgra) = decoded.surface.read_bgra()
+                        {
+                            psnr_samples
+                                .push(compute_rgb_psnr_db(&ref_bgra[sample_idx], &dec_bgra));
+                        }
+                        steady_rx += 1;
                     }
                     Ok(Some(_)) | Err(_) => {}
                     Ok(None) => break,
                 }
             }
-            let steady_rx = total_rx.saturating_sub(1);
             let wall_ms = match (first_rx, last_rx) {
                 (Some(a), Some(b)) => b.duration_since(a).as_secs_f64() * 1000.0,
                 _ => 1.0,
@@ -967,6 +982,7 @@ fn run_video_hw_mode(args: &CliArgs) {
                 codec: format!("{:?}", args.codec),
                 resolution: format!("{width}x{height}"),
                 fps,
+                gpu_nv12_active: false,
                 frames_target: args.frames,
                 frames_processed: steady_rx,
                 wall_ms,
@@ -999,10 +1015,15 @@ struct LiveDxgiReport {
     role: &'static str,
     os: &'static str,
     resolution: String,
+    mode: &'static str,
+    gpu_nv12_active: bool,
     duration_ms: f64,
     total_ticks: usize,
     idle_ticks: usize,
     active_frames: usize,
+    hybrid_frames: u64,
+    video_frames: u64,
+    encode_or_decode_p50_ms: f64,
     wire_bytes: u64,
     avg_kbps: f64,
     blits: usize,
@@ -1039,24 +1060,37 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             };
             let w = first.width;
             let h = first.height;
-            let first_bgra = first.surface.read_bgra().expect("read first dxgi frame");
 
-            let mut s_cfg = SenderConfig::new(w, h, fps, StreamMode::SharpDesktop);
+            // Attach real HW encoder for AutoHybrid (`HybridAdaptive`) oversized-delta fallback!
+            let mut enc_cfg = EncodeConfig::low_latency(w, h, fps, args.codec);
+            enc_cfg.bitrate_bps = args.bitrate_mbps * 1_000_000;
+            let hw_enc = create_hardware_encoder(enc_cfg).ok();
+            let gpu_nv12_active = hw_enc
+                .as_ref()
+                .is_some_and(|e| format!("{e:?}").contains("uses_gpu_nv12: true"));
+            let mode = if hw_enc.is_some() {
+                StreamMode::HybridAdaptive
+            } else {
+                StreamMode::SharpDesktop
+            };
+
+            let mut s_cfg = SenderConfig::new(w, h, fps, mode);
             s_cfg.hybrid_pixel_format = HybridPixelFormat::Bgra8;
+            s_cfg.video_codec = args.codec;
             s_cfg.initial_mtu = args.mtu;
             s_cfg.min_fec_parity_m = args.fec_m;
+            s_cfg.cc.initial_bitrate_bps = u64::from(args.bitrate_mbps) * 1_000_000;
             s_cfg.pool_capacity = 4096;
 
-            let mut sender =
-                UspSender::bind_udp(s_cfg, &creds, args.bind, args.peer, None).expect("bind host");
+            let mut sender = UspSender::bind_udp(s_cfg, &creds, args.bind, args.peer, hw_enc)
+                .expect("bind host");
 
-            // Handshake with initial live desktop keyframe.
+            // Handshake with initial live desktop keyframe (routes via HW video or chunked tiles).
             let deadline = Instant::now() + Duration::from_secs(20);
             let mut synced = false;
             while Instant::now() < deadline {
-                let view = HybridFrameView::new(&first_bgra, w, h, HybridPixelFormat::Bgra8)
-                    .expect("view");
-                let _ = sender.send_desktop_frame(view, &[], monotonic_now_us() as u32);
+                sender.request_keyframe();
+                let _ = sender.send_captured_frame(&first);
                 let w_end = Instant::now() + Duration::from_millis(300);
                 while Instant::now() < w_end {
                     let _ = sender.poll_feedback();
@@ -1069,19 +1103,20 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                 if synced {
                     break;
                 }
-                sender.shutdown();
-                sender = UspSender::bind_udp(s_cfg, &creds, args.bind, args.peer, None)
-                    .expect("rebind host");
             }
             assert!(synced, "timed out waiting for live-dxgi client ack");
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = sender.poll_feedback();
 
             // Stream live desktop for `args.frames` ticks (e.g. 180 ticks = 3s @ 60Hz).
             let wire_start = sender.stats().wire_bytes_sent;
+            let hybrid_start = sender.stats().hybrid_frames_sent;
+            let video_start = sender.stats().video_frames_sent;
             let t0 = Instant::now();
             let mut idle_ticks = 0_usize;
             let mut active_frames = 0_usize;
             let mut blits = 0_usize;
-            let mut bgra_buf = vec![0_u8; (w as usize) * (h as usize) * 4];
+            let mut enc_us = Vec::with_capacity(args.frames);
 
             for _ in 0..args.frames {
                 let _ = sender.poll_feedback();
@@ -1091,29 +1126,13 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                             idle_ticks += 1;
                             continue;
                         }
-                        f.surface.read_bgra_into(&mut bgra_buf).expect("read bgra");
-                        let move_hints: Vec<HybridMoveRect> = f
-                            .move_rects
-                            .iter()
-                            .map(|m| HybridMoveRect {
-                                src_x: m.src_x,
-                                src_y: m.src_y,
-                                dst_x: m.dst_x,
-                                dst_y: m.dst_y,
-                                width: m.width,
-                                height: m.height,
-                            })
-                            .collect();
-                        let view = HybridFrameView::new(&bgra_buf, w, h, HybridPixelFormat::Bgra8)
-                            .expect("view");
-                        let rep = sender
-                            .send_desktop_frame(view, &move_hints, monotonic_now_us() as u32)
-                            .expect("send live");
+                        let rep = sender.send_captured_frame(&f).expect("send live");
                         if rep.is_idle {
                             idle_ticks += 1;
                         } else {
                             active_frames += 1;
                             blits += rep.blit_count;
+                            enc_us.push(rep.encode_us);
                         }
                     }
                     Err(unbezel_stream_hw::HwError::Timeout(_)) => {
@@ -1126,6 +1145,7 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                 }
             }
             let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            std::thread::sleep(Duration::from_millis(60));
             let _ = sender.poll_feedback();
             let stats = sender.stats();
             let sent = stats.wire_bytes_sent.saturating_sub(wire_start);
@@ -1134,10 +1154,19 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                 role: "host",
                 os: env::consts::OS,
                 resolution: format!("{w}x{h}"),
+                mode: if mode == StreamMode::HybridAdaptive {
+                    "HybridAdaptive"
+                } else {
+                    "SharpDesktop"
+                },
+                gpu_nv12_active,
                 duration_ms: dur_ms,
                 total_ticks: args.frames,
                 idle_ticks,
                 active_frames,
+                hybrid_frames: stats.hybrid_frames_sent.saturating_sub(hybrid_start),
+                video_frames: stats.video_frames_sent.saturating_sub(video_start),
+                encode_or_decode_p50_ms: percentile_ms(&enc_us, 50.0),
                 wire_bytes: sent,
                 avg_kbps,
                 blits,
@@ -1150,16 +1179,24 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             sender.shutdown();
         }
         Role::Client => {
-            let mut r_cfg = ReceiverConfig::new(width, height, fps, StreamMode::SharpDesktop);
+            let dec_cfg = DecodeConfig::low_latency(width, height, args.codec);
+            let hw_dec = create_hardware_decoder(dec_cfg).ok();
+            let mode = if hw_dec.is_some() {
+                StreamMode::HybridAdaptive
+            } else {
+                StreamMode::SharpDesktop
+            };
+            let mut r_cfg = ReceiverConfig::new(width, height, fps, mode);
             r_cfg.compositor_pixel_format = HybridPixelFormat::Bgra8;
             r_cfg.max_symbol_bytes = args.mtu;
+            r_cfg.reassembler_slots = 64;
             r_cfg.pool_capacity = 4096;
 
-            let mut receiver = UspReceiver::bind_udp(r_cfg, &creds, args.bind, args.peer, None)
+            let mut receiver = UspReceiver::bind_udp(r_cfg, &creds, args.bind, args.peer, hw_dec)
                 .expect("bind live client");
 
-            let t0 = Instant::now();
             let mut active_frames = 0_usize;
+            let mut dec_us = Vec::new();
             let mut first_received: Option<Instant> = None;
             let mut saved = None;
             let overall = Instant::now() + Duration::from_secs(20);
@@ -1190,21 +1227,49 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                             }
                         }
                     }
-                    Ok(Some(_)) | Err(_) => {}
+                    Ok(Some(ReceivedFrame::Video { decoded, .. })) => {
+                        first_received.get_or_insert_with(Instant::now);
+                        active_frames += 1;
+                        dec_us.push(decoded.decode_latency_us);
+                        if saved.is_none()
+                            && let Some(ref path) = args.save_png
+                            && let Ok(bgra) = decoded.surface.read_bgra()
+                        {
+                            let mut rgba = Vec::with_capacity(bgra.len());
+                            for &[b, g, r, a] in bgra.as_chunks::<4>().0 {
+                                rgba.extend_from_slice(&[r, g, b, a]);
+                            }
+                            if let Ok(png) =
+                                unbezel_platform::capture::encode_rgba_png(width, height, &rgba)
+                                && std::fs::write(path, png).is_ok()
+                            {
+                                saved = Some(path.clone());
+                            }
+                        }
+                    }
+                    Err(_) => {}
                     Ok(None) => break,
                 }
             }
             let dur_ms = first_received.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
-            let _ = t0;
             let stats = receiver.stats();
             let rep = LiveDxgiReport {
                 role: "client",
                 os: env::consts::OS,
                 resolution: format!("{width}x{height}"),
+                mode: if mode == StreamMode::HybridAdaptive {
+                    "HybridAdaptive"
+                } else {
+                    "SharpDesktop"
+                },
+                gpu_nv12_active: false,
                 duration_ms: dur_ms,
                 total_ticks: args.frames,
                 idle_ticks: 0,
                 active_frames,
+                hybrid_frames: stats.hybrid_frames_applied,
+                video_frames: stats.video_frames_decoded,
+                encode_or_decode_p50_ms: percentile_ms(&dec_us, 50.0),
                 wire_bytes: 0,
                 avg_kbps: 0.0,
                 blits: 0,

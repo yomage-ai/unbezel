@@ -900,3 +900,378 @@ mod macos_videotoolbox_e2e {
         receiver.shutdown();
     }
 }
+
+#[test]
+fn sharp_desktop_large_frame_chunks_across_blocks_losslessly() {
+    let width = 320u32;
+    let height = 240u32;
+    let fps = 60u32;
+    let creds = test_credentials(91);
+
+    // Constrain single FEC block to K=16 (~22.7 KB) so a full-frame high-entropy SharpDesktop
+    // keyframe (~280 KB) MUST span 12+ consecutive DamageTile FEC blocks without FrameTooLarge.
+    let mut r_cfg = ReceiverConfig::new(width, height, fps, StreamMode::SharpDesktop);
+    r_cfg.compositor_pixel_format = HybridPixelFormat::Rgba8;
+    r_cfg.max_fec_data_k = 16;
+    r_cfg.reassembler_slots = 64;
+    r_cfg.pool_capacity = 2048;
+
+    let mut receiver = UspReceiver::bind_udp(
+        r_cfg,
+        &creds,
+        loopback_ephemeral(),
+        loopback_ephemeral(),
+        None,
+    )
+    .expect("bind receiver");
+    let rx_addr = receiver.local_addr().expect("rx addr");
+
+    let mut s_cfg = SenderConfig::new(width, height, fps, StreamMode::SharpDesktop);
+    s_cfg.hybrid_pixel_format = HybridPixelFormat::Rgba8;
+    s_cfg.max_fec_data_k = 16;
+    s_cfg.pool_capacity = 2048;
+
+    let mut sender = UspSender::bind_udp(s_cfg, &creds, loopback_ephemeral(), rx_addr, None)
+        .expect("bind sender");
+    let tx_addr = sender.local_addr().expect("tx addr");
+    receiver.set_peer_addr(tx_addr);
+
+    // Deterministic high-entropy RGBA8 pattern guaranteed to produce >20 KB of lossless tiles.
+    let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut state = 0x1234_5678_9ABC_DEF0_u64;
+    for chunk in pixels.as_chunks_mut::<4>().0 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        chunk[0] = (state >> 56) as u8;
+        chunk[1] = (state >> 48) as u8;
+        chunk[2] = (state >> 40) as u8;
+        chunk[3] = 255;
+    }
+
+    let view = unbezel_stream_hybrid::tile::FrameView::new(
+        &pixels,
+        width,
+        height,
+        HybridPixelFormat::Rgba8,
+    )
+    .expect("frame view");
+    let rep = sender
+        .send_desktop_frame(view, &[], 1_000)
+        .expect("chunked SharpDesktop frame must succeed without FrameTooLarge");
+    assert!(
+        rep.payload_bytes > 4 * 1400,
+        "test frame should exceed single K=4 FEC block (got {} bytes)",
+        rep.payload_bytes
+    );
+
+    let received = receiver
+        .poll_frame(Duration::from_secs(3))
+        .expect("poll chunked desktop frame")
+        .expect("expected assembled desktop frame");
+    match received {
+        ReceivedFrame::Desktop { tiles_applied, .. } => {
+            assert!(tiles_applied > 0);
+        }
+        other @ ReceivedFrame::Video { .. } => panic!("expected Desktop frame, got {other:?}"),
+    }
+    assert_eq!(
+        receiver.compositor().expect("compositor").framebuffer(),
+        pixels.as_slice(),
+        "multi-block chunked SharpDesktop must reconstruct pixel-identically"
+    );
+
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+#[derive(Debug)]
+struct CompactMockVideoEncoder {
+    cfg: EncodeConfig,
+    next_key: bool,
+}
+
+impl HardwareVideoEncoder for CompactMockVideoEncoder {
+    fn config(&self) -> &EncodeConfig {
+        &self.cfg
+    }
+    fn is_hardware_accelerated(&self) -> bool {
+        false
+    }
+    fn set_bitrate(&mut self, bps: u32) -> unbezel_stream_hw::HwResult<()> {
+        self.cfg.bitrate_bps = bps;
+        Ok(())
+    }
+    fn force_keyframe(&mut self) {
+        self.next_key = true;
+    }
+    fn encode_frame(
+        &mut self,
+        frame: &unbezel_stream_hw::CapturedFrame,
+    ) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+        let kf = self.next_key;
+        self.next_key = false;
+        Ok(vec![unbezel_stream_hw::EncodedSlice {
+            frame_id: frame.frame_id,
+            slice_id: 0,
+            slice_count: 1,
+            codec: self.cfg.codec,
+            format: unbezel_stream_hw::BitstreamFormat::AnnexB,
+            is_keyframe: kf,
+            is_ltr: kf,
+            capture_ts_us: frame.capture_ts_us,
+            encode_done_ts_us: monotonic_now_us(),
+            encode_latency_us: 100,
+            payload: vec![0xAB; 64],
+            parameter_sets: None,
+        }])
+    }
+    fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Debug)]
+struct CompactMockVideoDecoder {
+    cfg: DecodeConfig,
+}
+
+impl HardwareVideoDecoder for CompactMockVideoDecoder {
+    fn config(&self) -> &DecodeConfig {
+        &self.cfg
+    }
+    fn is_hardware_accelerated(&self) -> bool {
+        false
+    }
+    fn decode_slice(
+        &mut self,
+        slice: &unbezel_stream_hw::EncodedSlice,
+    ) -> unbezel_stream_hw::HwResult<Option<unbezel_stream_hw::DecodedFrame>> {
+        let bgra = vec![42u8; (self.cfg.width as usize) * (self.cfg.height as usize) * 4];
+        let surface = Arc::new(unbezel_stream_hw::CpuFrameSurface::from_bgra(
+            self.cfg.width,
+            self.cfg.height,
+            bgra,
+        )?);
+        Ok(Some(unbezel_stream_hw::DecodedFrame {
+            frame_id: slice.frame_id,
+            capture_ts_us: slice.capture_ts_us,
+            decode_done_ts_us: monotonic_now_us(),
+            decode_latency_us: 50,
+            width: self.cfg.width,
+            height: self.cfg.height,
+            pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
+            surface,
+        }))
+    }
+    fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::DecodedFrame>> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn hybrid_adaptive_oversized_frame_falls_back_to_video_then_returns_to_lossless() {
+    let width = 320u32;
+    let height = 240u32;
+    let fps = 60u32;
+    let creds = test_credentials(92);
+
+    let enc = Box::new(CompactMockVideoEncoder {
+        cfg: EncodeConfig::low_latency(width, height, fps, VideoCodec::Hevc),
+        next_key: true,
+    });
+    let dec = Box::new(CompactMockVideoDecoder {
+        cfg: DecodeConfig::low_latency(width, height, VideoCodec::Hevc),
+    });
+
+    let mut r_cfg = ReceiverConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    r_cfg.compositor_pixel_format = HybridPixelFormat::Bgra8;
+    r_cfg.max_fec_data_k = 4;
+    r_cfg.reassembler_slots = 64;
+    r_cfg.pool_capacity = 2048;
+
+    let mut receiver = UspReceiver::bind_udp(
+        r_cfg,
+        &creds,
+        loopback_ephemeral(),
+        loopback_ephemeral(),
+        Some(dec),
+    )
+    .expect("bind receiver");
+    let rx_addr = receiver.local_addr().expect("rx addr");
+
+    let mut s_cfg = SenderConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    s_cfg.hybrid_pixel_format = HybridPixelFormat::Bgra8;
+    s_cfg.max_fec_data_k = 4;
+    s_cfg.pool_capacity = 2048;
+
+    let mut sender = UspSender::bind_udp(s_cfg, &creds, loopback_ephemeral(), rx_addr, Some(enc))
+        .expect("bind sender");
+    let tx_addr = sender.local_addr().expect("tx addr");
+    receiver.set_peer_addr(tx_addr);
+
+    // Frame 0: noisy burst whose lossless tiles exceed K=4 -> automatically routes to video track!
+    let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut state = 0xCAFE_BABE_1234_5678_u64;
+    for chunk in pixels.as_chunks_mut::<4>().0 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        chunk[0] = (state >> 56) as u8;
+        chunk[1] = (state >> 48) as u8;
+        chunk[2] = (state >> 40) as u8;
+        chunk[3] = 255;
+    }
+
+    let view0 = unbezel_stream_hybrid::tile::FrameView::new(
+        &pixels,
+        width,
+        height,
+        HybridPixelFormat::Bgra8,
+    )
+    .expect("view0");
+    let _ = sender
+        .send_desktop_frame(view0, &[], 1_000)
+        .expect("AutoHybrid fallback to video must succeed");
+    assert_eq!(sender.stats().video_frames_sent, 1);
+
+    let rx0 = receiver
+        .poll_frame(Duration::from_secs(2))
+        .expect("poll fallback video")
+        .expect("expected Video frame");
+    assert!(matches!(rx0, ReceivedFrame::Video { .. }));
+
+    // Frame 1: tiny 8x8 UI edit -> cleanly returns to lossless DamageTile track!
+    for y in 10..18 {
+        for x in 10..18 {
+            let off = (y * (width as usize) + x) * 4;
+            pixels[off..off + 4].copy_from_slice(&[255, 255, 0, 255]);
+        }
+    }
+    let view1 = unbezel_stream_hybrid::tile::FrameView::new(
+        &pixels,
+        width,
+        height,
+        HybridPixelFormat::Bgra8,
+    )
+    .expect("view1");
+    let _ = sender
+        .send_desktop_frame(view1, &[], 2_000)
+        .expect("small delta should use lossless desktop track");
+    assert_eq!(sender.stats().hybrid_frames_sent, 1);
+
+    let rx1 = receiver
+        .poll_frame(Duration::from_secs(2))
+        .expect("poll lossless delta")
+        .expect("expected Desktop frame");
+    assert!(matches!(rx1, ReceivedFrame::Desktop { .. }));
+
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+#[test]
+fn receiver_requests_keyframe_when_decoder_awaits_parameter_sets() {
+    use unbezel_stream_hw::{DecodedFrame, EncodedSlice, HwError, HwResult};
+
+    #[derive(Debug)]
+    struct WaitForKeyframeDecoder {
+        cfg: DecodeConfig,
+        inner: SyntheticVideoDecoder,
+        has_keyframe: bool,
+    }
+
+    impl HardwareVideoDecoder for WaitForKeyframeDecoder {
+        fn config(&self) -> &DecodeConfig {
+            &self.cfg
+        }
+        fn is_hardware_accelerated(&self) -> bool {
+            false
+        }
+        fn decode_slice(&mut self, slice: &EncodedSlice) -> HwResult<Option<DecodedFrame>> {
+            if slice.is_keyframe {
+                self.has_keyframe = true;
+            }
+            if !self.has_keyframe {
+                return Err(HwError::Codec(
+                    "cannot decode frame before receiving parameter sets (VPS/SPS/PPS)".into(),
+                ));
+            }
+            self.inner.decode_slice(slice)
+        }
+        fn flush(&mut self) -> HwResult<Vec<DecodedFrame>> {
+            self.inner.flush()
+        }
+    }
+
+    let width = 160u32;
+    let height = 120u32;
+    let fps = 60u32;
+    let creds = test_credentials(93);
+
+    let enc = Box::new(
+        SyntheticVideoEncoder::new(EncodeConfig::low_latency(width, height, fps, VideoCodec::Hevc))
+            .expect("enc"),
+    );
+    let dec_cfg = DecodeConfig::low_latency(width, height, VideoCodec::Hevc);
+    let dec = Box::new(WaitForKeyframeDecoder {
+        cfg: dec_cfg.clone(),
+        inner: SyntheticVideoDecoder::new(dec_cfg).expect("dec"),
+        has_keyframe: false,
+    });
+
+    let mut r_cfg = ReceiverConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
+    r_cfg.feedback_interval = Duration::from_millis(1);
+    let mut receiver = UspReceiver::bind_udp(
+        r_cfg,
+        &creds,
+        loopback_ephemeral(),
+        loopback_ephemeral(),
+        Some(dec),
+    )
+    .expect("rx");
+    let rx_addr = receiver.local_addr().expect("rx addr");
+
+    let s_cfg = SenderConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
+    // Point sender initially at an unused port so frame 0 (initial IDR) is missed by receiver.
+    let mut sender = UspSender::bind_udp(
+        s_cfg,
+        &creds,
+        loopback_ephemeral(),
+        loopback_ephemeral(),
+        Some(enc),
+    )
+    .expect("tx");
+    let tx_addr = sender.local_addr().expect("tx addr");
+    receiver.set_peer_addr(tx_addr);
+
+    let mut cap = SyntheticCaptureSource::with_resolution(width, height, fps).expect("cap");
+    cap.start().expect("start");
+    let f0 = cap.next_frame(Duration::from_millis(20)).expect("f0");
+    let _ = sender.send_captured_frame(&f0).expect("dropped f0");
+
+    // Now connect sender to receiver: frame 1 is a P-frame -> receiver must NOT error, must send
+    // REQUEST_KEYFRAME, and sender must immediately emit an IDR that receiver decodes!
+    sender.set_peer_addr(rx_addr);
+    let mut decoded_ok = false;
+    for _ in 0..8 {
+        let f = cap.next_frame(Duration::from_millis(20)).expect("f");
+        let _ = sender.send_captured_frame(&f).expect("send");
+        if let Some(ReceivedFrame::Video { .. }) = receiver
+            .poll_frame(Duration::from_millis(30))
+            .expect("poll must recover gracefully without returning HwError::Codec")
+        {
+            decoded_ok = true;
+            break;
+        }
+        let _ = sender.poll_feedback();
+    }
+    assert!(
+        decoded_ok,
+        "receiver should auto-request keyframe and lock on within a few frames"
+    );
+
+    let _ = cap.stop();
+    sender.shutdown();
+    receiver.shutdown();
+}
