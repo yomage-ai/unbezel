@@ -2000,11 +2000,17 @@ mod macos_vt_gate {
         let (sender, receiver) = bind_vt_loopback_pair(hw_enc, hw_dec);
         let m = execute_vt_pipeline(sender, receiver, &frames, &ref_bgra);
 
-        let psnr_min = m.psnr_samples.iter().copied().fold(f64::INFINITY, f64::min);
+        let psnr_min = if m.psnr_samples.is_empty() {
+            0.0
+        } else {
+            m.psnr_samples.iter().copied().fold(f64::INFINITY, f64::min)
+        };
         let psnr_max = m.psnr_samples.iter().copied().fold(0.0_f64, f64::max);
         let valid = m.pipeline_ok
             && m.iosurface_hits == FRAMES
             && m.e2e_us.len() == FRAMES
+            && !m.psnr_samples.is_empty()
+            && m.psnr_samples.len() == ref_bgra.len()
             && psnr_min >= 26.0;
 
         let steady_e2e = if m.e2e_us.len() > 1 {

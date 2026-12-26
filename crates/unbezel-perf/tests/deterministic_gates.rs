@@ -10,7 +10,7 @@ use unbezel_perf::{
     alloc_counter::{CountingAlloc, measure_allocations},
     budget::{GateCategory, GateCheckResult, GateReport, GateStatus, GateValue, M0Budget},
     gates::{run_wire_size_gates, run_zero_alloc_gates},
-    usp_gates::{run_usp_deterministic_gates, run_usp_release_gates},
+    usp_gates::run_usp_deterministic_gates,
 };
 
 #[global_allocator]
@@ -94,7 +94,7 @@ fn usp_deterministic_wire_and_zero_allocation_gates() {
 #[test]
 fn usp_release_gates_skip_gracefully_in_debug_profile() {
     let budget = M0Budget::default();
-    let results = run_usp_release_gates(&budget, false);
+    let results = unbezel_perf::usp_gates::run_usp_release_gates(&budget, false);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].status, GateStatus::SkippedDebug);
 }
