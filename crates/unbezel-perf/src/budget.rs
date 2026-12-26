@@ -121,6 +121,12 @@ pub struct M0Budget {
     pub max_usp_audio_low_latency_p99_us: u64,
     pub target_usp_chaos_5pct_ltr_idr_count: u64,
     pub max_usp_chaos_5pct_ltr_idr_count: u64,
+
+    // USP v2.1 cross-frame tile history cache, CPU breaker & Metal GPU hybrid CAS shader gates
+    pub target_usp_hybrid_tab_switch_cache_hit_pct: f64,
+    pub min_usp_hybrid_tab_switch_cache_hit_pct: f64,
+    pub target_usp_gpu_metal_hybrid_cas_compose_p50_us: f64,
+    pub max_usp_gpu_metal_hybrid_cas_compose_p50_us: f64,
 }
 
 impl Default for M0Budget {
@@ -218,8 +224,8 @@ impl Default for M0Budget {
             max_usp_gpu_metal_iosurface_present_p99_us: 500.0,
             target_usp_viewer_rgba_prep_1080p_us: 400.0,
             max_usp_viewer_rgba_prep_1080p_us: 1_200.0,
-            target_usp_mac_surface_nv12_rgba_1080p_us: 3_500.0,
-            max_usp_mac_surface_nv12_rgba_1080p_us: 6_000.0,
+            target_usp_mac_surface_nv12_rgba_1080p_us: 350.0,
+            max_usp_mac_surface_nv12_rgba_1080p_us: 1_200.0,
             target_usp_hevc_444_10bit_hw_e2e_p50_ms: 7.0,
             max_usp_hevc_444_10bit_hw_e2e_p50_ms: 12.0,
             max_usp_autohybrid_settle_lossless_px_err: 0,
@@ -229,6 +235,11 @@ impl Default for M0Budget {
             max_usp_audio_low_latency_p99_us: 1_000,
             target_usp_chaos_5pct_ltr_idr_count: 0,
             max_usp_chaos_5pct_ltr_idr_count: 2,
+
+            target_usp_hybrid_tab_switch_cache_hit_pct: 95.0,
+            min_usp_hybrid_tab_switch_cache_hit_pct: 80.0,
+            target_usp_gpu_metal_hybrid_cas_compose_p50_us: 600.0,
+            max_usp_gpu_metal_hybrid_cas_compose_p50_us: 1_500.0,
         }
     }
 }

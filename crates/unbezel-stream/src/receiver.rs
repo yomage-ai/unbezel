@@ -1010,6 +1010,9 @@ impl UspReceiver {
             self.pending_hybrid.clear();
             self.pending_blits_for_frame = 0;
             self.pending_tiles_for_frame = 0;
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.reset_tile_history();
+            }
             self.next_hybrid_frame_id = Some(frame_id_wrapping_add(frame.frame_id, 1));
             return self.apply_hybrid_payload(&frame);
         }
@@ -1083,7 +1086,22 @@ impl UspReceiver {
                 }
             }
             CodecMode::YCoCgRLossless => {
-                let tiles = decode_and_apply_hybrid_tiles(&item.payload, compositor)?;
+                let tiles = match decode_and_apply_hybrid_tiles(&item.payload, compositor) {
+                    Ok(tiles) => tiles,
+                    Err(StreamError::Compositor(
+                        unbezel_stream_hybrid::compositor::CompositorError::HistoryCacheMiss {
+                            ..
+                        },
+                    )) => {
+                        compositor.reset_tile_history();
+                        self.pending_tiles_for_frame = 0;
+                        self.pending_blits_for_frame = 0;
+                        self.keyframe_requested_pending = true;
+                        let _ = self.maybe_send_periodic_feedback(true);
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err),
+                };
                 self.pending_tiles_for_frame += tiles;
                 if item.end_of_frame {
                     let blits_applied = std::mem::take(&mut self.pending_blits_for_frame);

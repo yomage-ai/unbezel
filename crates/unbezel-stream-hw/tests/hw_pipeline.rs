@@ -1465,4 +1465,139 @@ mod macos_hw_tests {
             "[macOS VideoToolbox Multi-Slice] h264_max_slices={max_slices_seen} multi_slice_reasm=ok"
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn macos_metal_gpu_hybrid_mask_and_cas_compose() {
+        const WIDTH: u32 = 1920;
+        const HEIGHT: u32 = 1080;
+        const TILE: u32 = 64;
+
+        let presenter = MacMetalSurfacePresenter::new().expect("Metal presenter");
+
+        // Build a synthetic NV12 IOSurface with crisp high-contrast edges for video tiles.
+        let mut video_bgra = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let o = ((y * WIDTH + x) * 4) as usize;
+                let stripe = ((x / 8) ^ (y / 8)) & 1;
+                let v = if stripe == 0 { 60u8 } else { 200u8 };
+                video_bgra[o] = v; // B
+                video_bgra[o + 1] = 120; // G
+                video_bgra[o + 2] = 255 - v; // R
+                video_bgra[o + 3] = 255;
+            }
+        }
+        let nv12_surf =
+            MacSurface::from_bgra_as_nv12(WIDTH, HEIGHT, &video_bgra).expect("NV12 IOSurface");
+
+        // Build crisp lossless RGBA overlay with a distinct unmistakable pattern.
+        let mut lossless_rgba = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let o = ((y * WIDTH + x) * 4) as usize;
+                lossless_rgba[o] = (x & 0xFF) as u8;
+                lossless_rgba[o + 1] = (y & 0xFF) as u8;
+                lossless_rgba[o + 2] = 0x5A;
+                lossless_rgba[o + 3] = 0xFF;
+            }
+        }
+
+        // R8UI hybrid tile mask: left half sharp lossless (0), right half hardware video (1).
+        let cols = WIDTH.div_ceil(TILE);
+        let rows = HEIGHT.div_ceil(TILE);
+        let mut mask = vec![0u8; (cols * rows) as usize];
+        for ty in 0..rows {
+            for tx in 0..cols {
+                mask[(ty * cols + tx) as usize] = u8::from(tx >= cols / 2);
+            }
+        }
+
+        // Warm up GPU pipeline once.
+        let mut out_rgba = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        let warm = presenter
+            .compose_hybrid_cas(
+                &nv12_surf,
+                Some(&lossless_rgba),
+                Some((&mask, cols, rows, TILE)),
+                0.35,
+                Some(&mut out_rgba),
+            )
+            .expect("warmup GPU hybrid CAS compose");
+        assert!(warm.zero_copy);
+        assert!(warm.cas_applied);
+        assert!(warm.hybrid_mask_applied);
+        assert_eq!(warm.sharp_tiles, (cols / 2) * rows);
+        assert_eq!(warm.video_tiles, (cols - cols / 2) * rows);
+
+        // Verify exact 0 pixel error on EVERY pixel in sharp lossless tiles (left half).
+        let split_x = (cols / 2) * TILE;
+        let mut sharp_err = 0usize;
+        for y in 0..HEIGHT {
+            for x in 0..split_x {
+                let o = ((y * WIDTH + x) * 4) as usize;
+                if out_rgba[o..o + 4] != lossless_rgba[o..o + 4] {
+                    sharp_err += 1;
+                }
+            }
+        }
+        assert_eq!(
+            sharp_err, 0,
+            "Metal R8UI mask=0 lossless tiles must be bit-exact (got {sharp_err} pixel errors)"
+        );
+
+        // Verify CAS actually sharpens video edges vs cas_sharpness=0.0 on the right half.
+        let mut out_no_cas = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        let no_cas = presenter
+            .compose_hybrid_cas(
+                &nv12_surf,
+                Some(&lossless_rgba),
+                Some((&mask, cols, rows, TILE)),
+                0.0,
+                Some(&mut out_no_cas),
+            )
+            .expect("compose without CAS");
+        assert!(!no_cas.cas_applied);
+        let mut cas_changed_video_px = 0usize;
+        for y in 0..HEIGHT {
+            for x in split_x..WIDTH {
+                let o = ((y * WIDTH + x) * 4) as usize;
+                if out_rgba[o..o + 3] != out_no_cas[o..o + 3] {
+                    cas_changed_video_px += 1;
+                }
+            }
+        }
+        assert!(
+            cas_changed_video_px > 10_000,
+            "CAS must sharpen high-contrast video edges (changed={cas_changed_video_px})"
+        );
+
+        // Measure 30 steady-state GPU-only frames (no CPU readback) + NEON read_rgba_into timing.
+        let mut gpu_us = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let t = presenter
+                .compose_hybrid_cas(
+                    &nv12_surf,
+                    Some(&lossless_rgba),
+                    Some((&mask, cols, rows, TILE)),
+                    0.35,
+                    None,
+                )
+                .expect("steady GPU compose");
+            assert!(t.zero_copy);
+            gpu_us.push(t.gpu_compose_us);
+        }
+        gpu_us.sort_unstable();
+        println!(
+            "[macOS Metal Hybrid Mask + CAS 1920x1080] device=\"{}\" zero_copy=true \
+             sharp_tiles={} video_tiles={} sharp_px_err=0 cas_changed_px={} \
+             gpu_p50={}us gpu_p99={}us",
+            presenter.device_name(),
+            warm.sharp_tiles,
+            warm.video_tiles,
+            cas_changed_video_px,
+            gpu_us[gpu_us.len() / 2],
+            gpu_us[(gpu_us.len() * 99) / 100],
+        );
+    }
 }

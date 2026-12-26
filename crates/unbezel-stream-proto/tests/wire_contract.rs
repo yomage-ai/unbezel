@@ -1156,6 +1156,7 @@ fn arb_tile_encoding() -> impl Strategy<Value = TileEncoding> {
         Just(TileEncoding::YCoCgRLossless),
         Just(TileEncoding::YCoCgRPaletteRle),
         Just(TileEncoding::SolidFill),
+        Just(TileEncoding::HistoryRef),
     ]
 }
 

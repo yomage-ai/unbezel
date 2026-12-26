@@ -457,6 +457,36 @@ impl Default for GpuPresentTiming {
     }
 }
 
+/// Telemetry from single-pass GPU hybrid mask compositing + Contrast-Adaptive Sharpening (CAS)
+/// executed directly over zero-copy `IOSurface` planes (`MacMetalSurfacePresenter::compose_hybrid_cas`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuComposeTiming {
+    /// Time spent zero-copy binding `IOSurface` planes into `MTLTexture`s (microseconds).
+    pub bind_latency_us: u64,
+    /// GPU compute kernel execution time (YUV->RGB + optional `R8UI` hybrid mask + CAS) in microseconds.
+    pub gpu_compose_us: u64,
+    /// Optional unified-memory readback time into caller RGBA buffer (`0` when GPU-only).
+    pub readback_us: u64,
+    /// Total end-to-end presenter call latency in microseconds.
+    pub total_us: u64,
+    /// Output width in pixels.
+    pub width: u32,
+    /// Output height in pixels.
+    pub height: u32,
+    /// Native OS GPU surface identifier (macOS `IOSurfaceID`).
+    pub surface_id: u32,
+    /// `true` when video planes were zero-copy bound directly from `IOSurface` VRAM.
+    pub zero_copy: bool,
+    /// `true` when Contrast-Adaptive Sharpening (CAS) ran on video pixels.
+    pub cas_applied: bool,
+    /// `true` when an `R8UI` hybrid tile mask composited lossless tiles with hardware video.
+    pub hybrid_mask_applied: bool,
+    /// Number of tiles preserved bit-exact from the crisp lossless overlay (`mask == 0`).
+    pub sharp_tiles: u32,
+    /// Number of tiles rendered from the zero-copy hardware video surface (`mask != 0`).
+    pub video_tiles: u32,
+}
+
 /// Platform-neutral descriptor of a zero-copy GPU or CPU surface backing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeSurfaceHandle {

@@ -7,7 +7,12 @@
 
 use thiserror::Error;
 
-use crate::codec::{CodecError, DamageTileHeader, TileCodec, TileCodecScratch};
+use crate::codec::{
+    CodecError, DamageTileHeader, TileCodec, TileCodecScratch, TileEncoding, TileFlags,
+};
+use crate::history::{
+    DEFAULT_TILE_HISTORY_ARENA_BYTES, ReceiverTileHistoryCache, decode_history_ref_payload,
+};
 use crate::scroll::BlitOp;
 use crate::tile::{BYTES_PER_PIXEL, FrameView, PixelFormat, Rect, TileError};
 
@@ -37,6 +42,14 @@ pub enum CompositorError {
     /// Referenced cursor `shape_id` is not present in the receiver cursor cache.
     #[error("cursor shape id {0:#018x} not found in cache")]
     CursorCacheMiss(u64),
+    /// Referenced tile history `(slot, tag16)` is missing or evicted in the receiver cache.
+    #[error("tile history cache miss for slot {slot} (tag {tag16:#06x})")]
+    HistoryCacheMiss {
+        /// Direct-mapped history slot index.
+        slot: u16,
+        /// Verification tag carried in the `HistoryRef` payload.
+        tag16: u16,
+    },
 }
 
 /// Cached RGBA/BGRA cursor bitmap plus hotspot metadata.
@@ -284,11 +297,22 @@ pub struct Compositor {
     codec_scratch: TileCodecScratch,
     cursor_cache: CursorCache,
     cursor_state: CursorState,
+    tile_history: ReceiverTileHistoryCache,
 }
 
 impl Compositor {
     /// Creates a new zero-initialized persistent framebuffer compositor.
     pub fn new(width: u32, height: u32, format: PixelFormat) -> Result<Self, CompositorError> {
+        Self::with_history_arena(width, height, format, DEFAULT_TILE_HISTORY_ARENA_BYTES)
+    }
+
+    /// Creates a new persistent framebuffer compositor with a custom tile history ring arena size.
+    pub fn with_history_arena(
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        history_arena_bytes: usize,
+    ) -> Result<Self, CompositorError> {
         if width == 0 || height == 0 || width > u32::from(u16::MAX) || height > u32::from(u16::MAX)
         {
             return Err(CompositorError::Tile(TileError::InvalidDimensions {
@@ -308,6 +332,7 @@ impl Compositor {
             codec_scratch: TileCodecScratch::default(),
             cursor_cache: CursorCache::new(32),
             cursor_state: CursorState::default(),
+            tile_history: ReceiverTileHistoryCache::new(history_arena_bytes),
         })
     }
 
@@ -363,6 +388,24 @@ impl Compositor {
     #[inline]
     pub const fn cursor_cache(&self) -> &CursorCache {
         &self.cursor_cache
+    }
+
+    /// Read-only access to the receiver's synchronized 1024-slot tile history cache.
+    #[inline]
+    pub const fn tile_history(&self) -> &ReceiverTileHistoryCache {
+        &self.tile_history
+    }
+
+    /// Mutable access to the receiver's synchronized 1024-slot tile history cache.
+    #[inline]
+    pub fn tile_history_mut(&mut self) -> &mut ReceiverTileHistoryCache {
+        &mut self.tile_history
+    }
+
+    /// Clears all entries in the receiver's tile history cache (retaining arena allocation).
+    #[inline]
+    pub fn reset_tile_history(&mut self) {
+        self.tile_history.reset();
     }
 
     /// Returns the currently active cached cursor shape, if any.
@@ -423,13 +466,39 @@ impl Compositor {
         Ok(())
     }
 
-    /// Decodes a lossless `YCoCg-R` `DamageTile` patch directly onto the persistent framebuffer
-    /// with zero steady-state heap allocations.
+    /// Decodes a lossless `YCoCg-R` (or 4-byte `HistoryRef`) `DamageTile` patch directly onto the
+    /// persistent framebuffer with zero steady-state heap allocations.
     pub fn apply_damage_tile(
         &mut self,
         header: DamageTileHeader,
         payload: &[u8],
     ) -> Result<(), CompositorError> {
+        let rect = header.rect();
+        if header.encoding == TileEncoding::HistoryRef {
+            if rect.is_empty() || rect.right() > self.width || rect.bottom() > self.height {
+                return Err(CompositorError::Codec(CodecError::OutOfBounds {
+                    rect,
+                    fb_w: self.width,
+                    fb_h: self.height,
+                }));
+            }
+            let Some((slot, tag16)) = decode_history_ref_payload(payload) else {
+                return Err(CompositorError::Codec(CodecError::CorruptStream(
+                    "invalid HistoryRef payload length (expected 4 bytes)",
+                )));
+            };
+            if !self.tile_history.copy_to_framebuffer(
+                slot,
+                tag16,
+                rect,
+                &mut self.framebuffer,
+                self.stride,
+            ) {
+                return Err(CompositorError::HistoryCacheMiss { slot, tag16 });
+            }
+            return Ok(());
+        }
+
         self.codec.decode_tile_into(
             header,
             payload,
@@ -440,6 +509,17 @@ impl Compositor {
             self.format,
             &mut self.codec_scratch,
         )?;
+
+        if header.flags.contains(TileFlags::HISTORY_INSERT) {
+            let fb_view = FrameView {
+                pixels: &self.framebuffer,
+                width: self.width,
+                height: self.height,
+                stride: self.stride,
+                format: self.format,
+            };
+            self.tile_history.insert_from_framebuffer(fb_view, rect);
+        }
         Ok(())
     }
 

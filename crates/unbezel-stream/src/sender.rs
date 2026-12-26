@@ -698,6 +698,7 @@ impl UspSender {
         self.send_desktop_frame_inner(frame, move_hints, capture_ts_us, None)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn send_desktop_frame_inner(
         &mut self,
         frame: HybridFrameView<'_>,
@@ -716,6 +717,25 @@ impl UspSender {
                 Some(c) => self.send_video_captured_frame(c),
                 None => self.send_view_as_video(frame, capture_ts_us),
             };
+        }
+
+        let now_ms = monotonic_now_us() / 1_000;
+        let cpu_overloaded_bypass = self.config.mode == StreamMode::HybridAdaptive
+            && self.video_encoder.is_some()
+            && !self.pending_hybrid_keyframe
+            && self
+                .hybrid
+                .as_ref()
+                .is_some_and(|h| !h.has_pending_settle() && h.is_cpu_overloaded(now_ms));
+        if cpu_overloaded_bypass {
+            let video_rep = match captured_gpu {
+                Some(c) => self.send_video_captured_frame(c)?,
+                None => self.send_view_as_video(frame, capture_ts_us)?,
+            };
+            if let Some(hybrid) = self.hybrid.as_mut() {
+                hybrid.mark_video_fallback_for_settle();
+            }
+            return Ok(video_rep);
         }
 
         let start = Instant::now();
@@ -742,6 +762,9 @@ impl UspSender {
 
                 encode_hybrid_blits(update.blits(), &mut self.blit_payload_buf)?;
                 encode_hybrid_tiles(update, &mut self.tile_payload_buf)?;
+                if let Some(hybrid) = self.hybrid.as_mut() {
+                    let _ = hybrid.record_encode_pass(encode_us, damage_tile_count, now_ms);
+                }
 
                 let max_block_bytes = self
                     .packetizer
@@ -757,6 +780,9 @@ impl UspSender {
                     && !is_settle_frame
                     && self.tile_payload_buf.len() > max_block_bytes
                 {
+                    if let Some(hybrid) = self.hybrid.as_mut() {
+                        hybrid.rollback_last_frame_history();
+                    }
                     let mut video_rep = match captured_gpu {
                         Some(c) => self.send_video_captured_frame(c)?,
                         None => self.send_view_as_video(frame, capture_ts_us)?,
@@ -777,7 +803,12 @@ impl UspSender {
                     encode_us,
                     ..SendFrameReport::default()
                 };
-                self.transmit_staged_hybrid_buffers(capture_ts_us, &mut report)?;
+                if let Err(err) = self.transmit_staged_hybrid_buffers(capture_ts_us, &mut report) {
+                    if let Some(hybrid) = self.hybrid.as_mut() {
+                        hybrid.rollback_last_frame_history();
+                    }
+                    return Err(err);
+                }
 
                 if has_video_regions && self.video_encoder.is_some() {
                     let video_rep = match captured_gpu {

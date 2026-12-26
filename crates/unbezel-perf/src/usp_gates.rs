@@ -104,6 +104,7 @@ pub fn run_usp_deterministic_gates(budget: &M0Budget) -> Vec<GateCheckResult> {
         check_usp_zero_alloc_hot_path(budget),
         check_usp_autohybrid_settle_lossless(budget),
         check_usp_cursor_move_wire_bytes(budget),
+        check_usp_hybrid_tab_switch_cache_and_breaker(budget),
     ]
 }
 
@@ -135,6 +136,7 @@ pub fn run_usp_release_gates(budget: &M0Budget, enforce_in_debug: bool) -> Vec<G
     let pointer_iso = measure_concurrent_pointer_isolation(budget);
     let hw_vt_e2e = measure_e2e_hw_videotoolbox(budget);
     let metal_present = measure_gpu_metal_iosurface_present(budget);
+    let metal_hybrid_cas = measure_gpu_metal_hybrid_cas_compose(budget);
     let viewer_rgba = measure_viewer_rgba_prep_1080p(budget);
     let mac_nv12_rgba = measure_mac_surface_nv12_rgba_1080p(budget);
     let hw_444_10bit_e2e = measure_hevc_444_10bit_hw_e2e(budget);
@@ -153,6 +155,7 @@ pub fn run_usp_release_gates(budget: &M0Budget, enforce_in_debug: bool) -> Vec<G
         pointer_iso,
         hw_vt_e2e,
         metal_present,
+        metal_hybrid_cas,
         viewer_rgba,
         mac_nv12_rgba,
         hw_444_10bit_e2e,
@@ -4224,6 +4227,321 @@ fn skipped_unavailable_f64(
         detail: detail.into(),
         status: GateStatus::SkippedUnavailable,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Gate 5 (USP v2.1): usp.hybrid_tab_switch_cache_hit_pct
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+fn check_usp_hybrid_tab_switch_cache_and_breaker(budget: &M0Budget) -> GateCheckResult {
+    use unbezel_stream_hybrid::{
+        FramePlan,
+        history::{CpuOverloadBreaker, CpuOverloadConfig, CpuOverloadState},
+    };
+
+    const WIDTH: u32 = 1920;
+    const HEIGHT: u32 = 1080;
+    let fmt = PixelFormat::Bgra8;
+
+    let mut tab_a = DesktopScene::new(WIDTH, HEIGHT, fmt);
+    tab_a.render_ide(0, 0, false, None, None);
+
+    let mut tab_b = DesktopScene::new(WIDTH, HEIGHT, fmt);
+    tab_b.render_ide(480, 12, true, Some(3), None);
+
+    let cfg = HybridConfig {
+        enable_video_routing: false,
+        enable_scroll_detection: false,
+        enable_tile_history_cache: true,
+        ..HybridConfig::default()
+    };
+    let mut encoder = HybridEncoder::new(WIDTH, HEIGHT, fmt, cfg).expect("hybrid encoder");
+    let mut compositor = Compositor::new(WIDTH, HEIGHT, fmt).expect("compositor");
+
+    // Cold cycle: Tab A -> Tab B -> Tab A warms both full screens and their diff-shaped tiles in
+    // the 1024-slot ring arena (matching realistic multi-tab IDE workflow).
+    let cold_a_bytes = {
+        let plan = encoder.encode_frame(tab_a.view(), &[]).expect("cold tab A");
+        let b = plan.raw_hybrid_bytes();
+        apply_frame_plan(&mut compositor, plan).expect("apply cold tab A");
+        b
+    };
+    let cold_b_bytes = {
+        let plan = encoder.encode_frame(tab_b.view(), &[]).expect("cold tab B");
+        let b = plan.raw_hybrid_bytes();
+        apply_frame_plan(&mut compositor, plan).expect("apply cold tab B");
+        b
+    };
+    let warm_a_bytes = {
+        let plan = encoder.encode_frame(tab_a.view(), &[]).expect("warm tab A");
+        let b = plan.raw_hybrid_bytes();
+        apply_frame_plan(&mut compositor, plan).expect("apply warm tab A");
+        b
+    };
+    assert_eq!(compositor.pixel_diff_count(tab_a.pixels()), 0);
+
+    // Independently verify `rollback_last_frame_history()` preserves exact sender/receiver cache
+    // lock-step when a transport discards staged hybrid tiles in favor of video fallback.
+    let rollback_lockstep = {
+        let mut rb_enc = HybridEncoder::new(WIDTH, HEIGHT, fmt, cfg).expect("rb enc");
+        let mut rb_comp = Compositor::new(WIDTH, HEIGHT, fmt).expect("rb comp");
+        let p0 = rb_enc.encode_frame(tab_a.view(), &[]).expect("rb f0");
+        apply_frame_plan(&mut rb_comp, p0).expect("rb apply f0");
+        let _discarded = rb_enc
+            .encode_frame(tab_b.view(), &[])
+            .expect("rb discarded");
+        rb_enc.rollback_last_frame_history();
+        rb_enc.history_cache().inserts() == rb_comp.tile_history().inserts()
+    };
+
+    // Steady-state Tab A -> Tab B -> Tab A switch: 0 allocs, 0 px err, >=95% HistoryRef hits!
+    let ((non_solid_tiles, revisit_hits, revisit_bytes, err_b, err_a), alloc_stats) =
+        measure_allocations(|| {
+            let mut non_solid = 0usize;
+            let mut total_hits = 0usize;
+            let mut total_bytes = 0usize;
+
+            let plan_b = encoder
+                .encode_frame(tab_b.view(), &[])
+                .expect("revisit tab B");
+            if let FramePlan::Update(u) = plan_b {
+                non_solid += u
+                    .damage_tile_refs()
+                    .iter()
+                    .filter(|t| t.header.encoding != unbezel_stream_proto::TileEncoding::SolidFill)
+                    .count();
+                total_hits += u.history_ref_count();
+                total_bytes += u.raw_hybrid_bytes();
+            }
+            apply_frame_plan(&mut compositor, plan_b).expect("apply revisit tab B");
+            let diff_b = compositor.pixel_diff_count(tab_b.pixels());
+
+            let plan_a = encoder
+                .encode_frame(tab_a.view(), &[])
+                .expect("revisit tab A");
+            if let FramePlan::Update(u) = plan_a {
+                non_solid += u
+                    .damage_tile_refs()
+                    .iter()
+                    .filter(|t| t.header.encoding != unbezel_stream_proto::TileEncoding::SolidFill)
+                    .count();
+                total_hits += u.history_ref_count();
+                total_bytes += u.raw_hybrid_bytes();
+            }
+            apply_frame_plan(&mut compositor, plan_a).expect("apply revisit tab A");
+            let diff_a = compositor.pixel_diff_count(tab_a.pixels());
+
+            (non_solid, total_hits, total_bytes, diff_b, diff_a)
+        });
+
+    // Deterministic CPU overload breaker verification.
+    let mut breaker = CpuOverloadBreaker::new(CpuOverloadConfig {
+        pass_budget_us: 5_000,
+        per_tile_budget_us: 450,
+        strike_limit: 15,
+        cooldown_ms: 5_000,
+    });
+    let mut breaker_ok =
+        breaker.record_pass(6_000, 200, 0) == CpuOverloadState::Healthy && breaker.strikes() == 0;
+    for i in 0..14u64 {
+        breaker_ok &= breaker.record_pass(6_000, 4, 100 + i * 16) == CpuOverloadState::Healthy;
+    }
+    breaker_ok &= breaker.record_pass(6_000, 4, 400) == CpuOverloadState::Tripped;
+    breaker_ok &= breaker.is_tripped(5_399) && !breaker.is_tripped(5_400);
+    breaker_ok &= breaker.record_pass(600, 4, 5_400) == CpuOverloadState::Healthy;
+
+    let cold_pair = cold_b_bytes + warm_a_bytes.max(cold_a_bytes);
+    let reduction_x = (cold_pair as f64) / (revisit_bytes.max(1) as f64);
+    let hit_pct = if non_solid_tiles > 0 {
+        (revisit_hits as f64) * 100.0 / (non_solid_tiles as f64)
+    } else {
+        0.0
+    };
+    let all_ok = err_a == 0
+        && err_b == 0
+        && alloc_stats.alloc_count == 0
+        && rollback_lockstep
+        && breaker_ok
+        && non_solid_tiles > 0
+        && reduction_x >= 10.0;
+    let measured = if all_ok { hit_pct } else { 0.0 };
+
+    eval_lower_f64(
+        "usp.hybrid_tab_switch_cache_hit_pct",
+        GateCategory::StreamUsp,
+        measured,
+        "%",
+        budget.target_usp_hybrid_tab_switch_cache_hit_pct,
+        budget.min_usp_hybrid_tab_switch_cache_hit_pct,
+        format!(
+            "1080p Tab A<->B hits={revisit_hits}/{non_solid_tiles} ({hit_pct:.1}%) | \
+             bytes={revisit_bytes}B vs cold={cold_pair}B ({reduction_x:.1}x) | \
+             px_err={err_a}+{err_b} allocs={} rollback_ok={rollback_lockstep} breaker_ok={breaker_ok}",
+            alloc_stats.alloc_count
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Release Gate 19 (USP v2.1 macOS HW): usp.gpu_metal_hybrid_cas_compose_p50_us
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_os = "macos"))]
+fn measure_gpu_metal_hybrid_cas_compose(budget: &M0Budget) -> GateCheckResult {
+    skipped_unavailable_f64(
+        "usp.gpu_metal_hybrid_cas_compose_p50_us",
+        GateCategory::StreamUsp,
+        "us",
+        budget.target_usp_gpu_metal_hybrid_cas_compose_p50_us,
+        budget.max_usp_gpu_metal_hybrid_cas_compose_p50_us,
+        "macOS Metal GPU hybrid mask + CAS shader not applicable on this OS",
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_lines)]
+fn measure_gpu_metal_hybrid_cas_compose(budget: &M0Budget) -> GateCheckResult {
+    use unbezel_stream_hw::mac::{MacMetalSurfacePresenter, MacSurface};
+
+    const WIDTH: u32 = 1920;
+    const HEIGHT: u32 = 1080;
+    const TILE: u32 = 64;
+    const WARMUP: usize = 5;
+    const STEADY: usize = 60;
+
+    let presenter = match MacMetalSurfacePresenter::new() {
+        Ok(p) => p,
+        Err(err) => {
+            return skipped_unavailable_f64(
+                "usp.gpu_metal_hybrid_cas_compose_p50_us",
+                GateCategory::StreamUsp,
+                "us",
+                budget.target_usp_gpu_metal_hybrid_cas_compose_p50_us,
+                budget.max_usp_gpu_metal_hybrid_cas_compose_p50_us,
+                format!("Metal presenter unavailable: {err}"),
+            );
+        }
+    };
+
+    let mut video_bgra = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let o = ((y * WIDTH + x) * 4) as usize;
+            let stripe = ((x / 8) ^ (y / 8)) & 1;
+            let v = if stripe == 0 { 60u8 } else { 200u8 };
+            video_bgra[o] = v;
+            video_bgra[o + 1] = 120;
+            video_bgra[o + 2] = 255 - v;
+            video_bgra[o + 3] = 255;
+        }
+    }
+    let nv12 = MacSurface::from_bgra_as_nv12(WIDTH, HEIGHT, &video_bgra).expect("NV12 IOSurface");
+
+    let mut lossless_rgba = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let o = ((y * WIDTH + x) * 4) as usize;
+            lossless_rgba[o] = (x & 0xFF) as u8;
+            lossless_rgba[o + 1] = (y & 0xFF) as u8;
+            lossless_rgba[o + 2] = 0x5A;
+            lossless_rgba[o + 3] = 0xFF;
+        }
+    }
+    let cols = WIDTH.div_ceil(TILE);
+    let rows = HEIGHT.div_ceil(TILE);
+    let mut mask = vec![0u8; (cols * rows) as usize];
+    for ty in 0..rows {
+        for tx in 0..cols {
+            mask[(ty * cols + tx) as usize] = u8::from(tx >= cols / 2);
+        }
+    }
+
+    // Correctness pass with readback: exact 0 px err on mask==0 lossless tiles + real CAS delta.
+    let mut out_cas = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+    let mut out_nocas = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+    let t_cas = presenter
+        .compose_hybrid_cas(
+            &nv12,
+            Some(&lossless_rgba),
+            Some((&mask, cols, rows, TILE)),
+            0.35,
+            Some(&mut out_cas),
+        )
+        .expect("Metal hybrid CAS compose");
+    let _t_nocas = presenter
+        .compose_hybrid_cas(
+            &nv12,
+            Some(&lossless_rgba),
+            Some((&mask, cols, rows, TILE)),
+            0.0,
+            Some(&mut out_nocas),
+        )
+        .expect("Metal hybrid no-CAS compose");
+
+    let split_x = (cols / 2) * TILE;
+    let mut sharp_px_err = 0usize;
+    let mut cas_changed_px = 0usize;
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let o = ((y * WIDTH + x) * 4) as usize;
+            if x < split_x {
+                if out_cas[o..o + 4] != lossless_rgba[o..o + 4] {
+                    sharp_px_err += 1;
+                }
+            } else if out_cas[o..o + 3] != out_nocas[o..o + 3] {
+                cas_changed_px += 1;
+            }
+        }
+    }
+
+    for _ in 0..WARMUP {
+        let _ = presenter
+            .compose_hybrid_cas(
+                &nv12,
+                Some(&lossless_rgba),
+                Some((&mask, cols, rows, TILE)),
+                0.35,
+                None,
+            )
+            .expect("warmup GPU compose");
+    }
+
+    let mut gpu_samples_us = Vec::with_capacity(STEADY);
+    let mut all_zero_copy = t_cas.zero_copy;
+    for _ in 0..STEADY {
+        let t = presenter
+            .compose_hybrid_cas(
+                &nv12,
+                Some(&lossless_rgba),
+                Some((&mask, cols, rows, TILE)),
+                0.35,
+                None,
+            )
+            .expect("steady GPU compose");
+        all_zero_copy &= t.zero_copy && t.cas_applied && t.hybrid_mask_applied;
+        gpu_samples_us.push(t.gpu_compose_us as f64);
+    }
+
+    let p50 = percentile_f64(&gpu_samples_us, 50.0);
+    let p99 = percentile_f64(&gpu_samples_us, 99.0);
+    let valid = all_zero_copy && sharp_px_err == 0 && cas_changed_px > 10_000;
+    let measured = if valid { p50 } else { 999_999.0 };
+
+    eval_upper_f64(
+        "usp.gpu_metal_hybrid_cas_compose_p50_us",
+        GateCategory::StreamUsp,
+        measured,
+        "us",
+        budget.target_usp_gpu_metal_hybrid_cas_compose_p50_us,
+        budget.max_usp_gpu_metal_hybrid_cas_compose_p50_us,
+        format!(
+            "device=\"{}\" 1080p NV12+R8UI({} sharp/{} video)+CAS(0.35) gpu_p50={p50:.1}us gpu_p99={p99:.1}us | sharp_px_err={sharp_px_err} cas_px={cas_changed_px} zero_copy={all_zero_copy}",
+            presenter.device_name(),
+            t_cas.sharp_tiles,
+            t_cas.video_tiles,
+        ),
+    )
 }
 
 fn perf_device(id: &str, platform: Platform) -> DeviceInfo {

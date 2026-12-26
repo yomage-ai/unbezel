@@ -20,6 +20,10 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 enum {
     UNBEZEL_VT_OK = 0,
     UNBEZEL_VT_UNAVAILABLE = 1,
@@ -99,6 +103,22 @@ typedef struct UnbezelMetalPresentOut {
     uint16_t _pad0;
     uint32_t _pad1;
 } UnbezelMetalPresentOut;
+
+typedef struct UnbezelMetalComposeOut {
+    uint64_t bind_latency_us;
+    uint64_t gpu_compose_us;
+    uint64_t readback_us;
+    uint64_t total_us;
+    uint32_t width;
+    uint32_t height;
+    uint32_t iosurface_id;
+    uint32_t sharp_tiles;
+    uint32_t video_tiles;
+    uint8_t zero_copy;
+    uint8_t cas_applied;
+    uint8_t hybrid_mask_applied;
+    uint8_t _pad0;
+} UnbezelMetalComposeOut;
 
 typedef struct UnbezelSckFrameOut {
     CVPixelBufferRef pixel_buffer;
@@ -947,6 +967,65 @@ static void yuv_q10_coeffs(
     }
 }
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+static inline void yuv_q10_8px_neon(
+    uint8x8_t y8,
+    uint8x8_t u8,
+    uint8x8_t v8,
+    int16_t y_off,
+    int16_t c_y,
+    int16_t c_rv,
+    int16_t c_gu,
+    int16_t c_gv,
+    int16_t c_bu,
+    uint8x8_t *r_out,
+    uint8x8_t *g_out,
+    uint8x8_t *b_out
+) {
+    int16x8_t y16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(y8)), vdupq_n_s16(y_off));
+    int16x8_t u16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), vdupq_n_s16(128));
+    int16x8_t v16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), vdupq_n_s16(128));
+
+    int32x4_t bias = vdupq_n_s32(512);
+
+    int16x4_t y_lo = vget_low_s16(y16);
+    int16x4_t u_lo = vget_low_s16(u16);
+    int16x4_t v_lo = vget_low_s16(v16);
+    int32x4_t ys_lo = vmlal_n_s16(bias, y_lo, c_y);
+    int16x4_t r_lo = vshrn_n_s32(vmlal_n_s16(ys_lo, v_lo, c_rv), 10);
+    int16x4_t g_lo = vshrn_n_s32(vmlal_n_s16(vmlal_n_s16(ys_lo, u_lo, c_gu), v_lo, c_gv), 10);
+    int16x4_t b_lo = vshrn_n_s32(vmlal_n_s16(ys_lo, u_lo, c_bu), 10);
+
+    int16x4_t y_hi = vget_high_s16(y16);
+    int16x4_t u_hi = vget_high_s16(u16);
+    int16x4_t v_hi = vget_high_s16(v16);
+    int32x4_t ys_hi = vmlal_n_s16(bias, y_hi, c_y);
+    int16x4_t r_hi = vshrn_n_s32(vmlal_n_s16(ys_hi, v_hi, c_rv), 10);
+    int16x4_t g_hi = vshrn_n_s32(vmlal_n_s16(vmlal_n_s16(ys_hi, u_hi, c_gu), v_hi, c_gv), 10);
+    int16x4_t b_hi = vshrn_n_s32(vmlal_n_s16(ys_hi, u_hi, c_bu), 10);
+
+    *r_out = vqmovun_s16(vcombine_s16(r_lo, r_hi));
+    *g_out = vqmovun_s16(vcombine_s16(g_lo, g_hi));
+    *b_out = vqmovun_s16(vcombine_s16(b_lo, b_hi));
+}
+#endif
+
+static inline void run_striped_rows(size_t h, void (^work)(size_t y_start, size_t y_end)) {
+    const size_t stripes = (h >= 256) ? 8 : 1;
+    if (stripes == 1) {
+        work(0, h);
+        return;
+    }
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_apply(stripes, q, ^(size_t s) {
+        size_t y0 = (h * s) / stripes;
+        size_t y1 = (h * (s + 1)) / stripes;
+        if (y0 < y1) {
+            work(y0, y1);
+        }
+    });
+}
+
 static int32_t pixel_buffer_read_packed_4ch(
     CVPixelBufferRef pb,
     uint8_t *dst,
@@ -987,21 +1066,37 @@ static int32_t pixel_buffer_read_packed_4ch(
             write_err(err_buf, err_buf_len, "invalid BGRA base address or stride");
             result = UNBEZEL_VT_ERROR;
         } else if (!output_rgba) {
-            for (size_t y = 0; y < h; y++) {
-                memcpy(dst + y * row_bytes, src + y * src_stride, row_bytes);
-            }
-        } else {
-            for (size_t y = 0; y < h; y++) {
-                const uint8_t *src_row = src + y * src_stride;
-                uint8_t *out_row = dst + y * row_bytes;
-                for (size_t x = 0; x < w; x++) {
-                    size_t o = x * 4;
-                    out_row[o] = src_row[o + 2];
-                    out_row[o + 1] = src_row[o + 1];
-                    out_row[o + 2] = src_row[o];
-                    out_row[o + 3] = src_row[o + 3];
+            run_striped_rows(h, ^(size_t y0, size_t y1) {
+                for (size_t y = y0; y < y1; y++) {
+                    memcpy(dst + y * row_bytes, src + y * src_stride, row_bytes);
                 }
-            }
+            });
+        } else {
+            run_striped_rows(h, ^(size_t y0, size_t y1) {
+                for (size_t y = y0; y < y1; y++) {
+                    const uint8_t *src_row = src + y * src_stride;
+                    uint8_t *out_row = dst + y * row_bytes;
+                    size_t x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                    for (; x + 16 <= w; x += 16) {
+                        uint8x16x4_t bgra = vld4q_u8(src_row + x * 4);
+                        uint8x16x4_t rgba;
+                        rgba.val[0] = bgra.val[2];
+                        rgba.val[1] = bgra.val[1];
+                        rgba.val[2] = bgra.val[0];
+                        rgba.val[3] = bgra.val[3];
+                        vst4q_u8(out_row + x * 4, rgba);
+                    }
+#endif
+                    for (; x < w; x++) {
+                        size_t o = x * 4;
+                        out_row[o] = src_row[o + 2];
+                        out_row[o + 1] = src_row[o + 1];
+                        out_row[o + 2] = src_row[o];
+                        out_row[o + 3] = src_row[o + 3];
+                    }
+                }
+            });
         }
     } else if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
@@ -1028,17 +1123,64 @@ static int32_t pixel_buffer_read_packed_4ch(
                 yuv_q10_coeffs(matrix, full_range, &c_y, &c_rv, &c_gu, &c_gv, &c_bu);
                 const int32_t y_off = full_range ? 0 : 16;
 
-                for (size_t y = 0; y < h; y++) {
-                    const uint8_t *y_row = y_plane + y * y_stride;
-                    size_t cy = (y >> 1);
-                    if (cy >= uv_h) {
-                        cy = uv_h - 1;
-                    }
-                    const uint8_t *uv_row = uv_plane + cy * uv_stride;
-                    uint8_t *out_row = dst + y * row_bytes;
+                run_striped_rows(h, ^(size_t y0, size_t y1) {
+                    const uint8x16_t alpha_ff =
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                        vdupq_n_u8(255);
+#else
+                        0;
+#endif
+                    (void)alpha_ff;
+                    for (size_t y = y0; y < y1; y++) {
+                        const uint8_t *y_row = y_plane + y * y_stride;
+                        size_t cy = (y >> 1);
+                        if (cy >= uv_h) {
+                            cy = uv_h - 1;
+                        }
+                        const uint8_t *uv_row = uv_plane + cy * uv_stride;
+                        uint8_t *out_row = dst + y * row_bytes;
+                        size_t x = 0;
 
-                    if (output_rgba) {
-                        for (size_t x = 0; x < w; x++) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                        const size_t neon_limit = (w < uv_w * 2) ? w : (uv_w * 2);
+                        for (; x + 16 <= neon_limit; x += 16) {
+                            uint8x16_t y16_in = vld1q_u8(y_row + x);
+                            uint8x8x2_t uv8_in = vld2_u8(uv_row + x);
+                            uint8x8x2_t u_dup = vzip_u8(uv8_in.val[0], uv8_in.val[0]);
+                            uint8x8x2_t v_dup = vzip_u8(uv8_in.val[1], uv8_in.val[1]);
+
+                            uint8x8_t r0, g0, b0, r1, g1, b1;
+                            yuv_q10_8px_neon(
+                                vget_low_u8(y16_in), u_dup.val[0], v_dup.val[0],
+                                (int16_t)y_off, (int16_t)c_y, (int16_t)c_rv,
+                                (int16_t)c_gu, (int16_t)c_gv, (int16_t)c_bu,
+                                &r0, &g0, &b0
+                            );
+                            yuv_q10_8px_neon(
+                                vget_high_u8(y16_in), u_dup.val[1], v_dup.val[1],
+                                (int16_t)y_off, (int16_t)c_y, (int16_t)c_rv,
+                                (int16_t)c_gu, (int16_t)c_gv, (int16_t)c_bu,
+                                &r1, &g1, &b1
+                            );
+
+                            uint8x16_t r_full = vcombine_u8(r0, r1);
+                            uint8x16_t g_full = vcombine_u8(g0, g1);
+                            uint8x16_t b_full = vcombine_u8(b0, b1);
+                            uint8x16x4_t packed;
+                            if (output_rgba) {
+                                packed.val[0] = r_full;
+                                packed.val[1] = g_full;
+                                packed.val[2] = b_full;
+                            } else {
+                                packed.val[0] = b_full;
+                                packed.val[1] = g_full;
+                                packed.val[2] = r_full;
+                            }
+                            packed.val[3] = alpha_ff;
+                            vst4q_u8(out_row + x * 4, packed);
+                        }
+#endif
+                        for (; x < w; x++) {
                             size_t cx = (x >> 1);
                             if (cx >= uv_w) {
                                 cx = uv_w - 1;
@@ -1052,33 +1194,19 @@ static int32_t pixel_buffer_read_packed_4ch(
                             int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 10;
                             int32_t b = (y_scaled + c_bu * u) >> 10;
 
-                            out_row[x * 4] = clamp_u8(r);
-                            out_row[x * 4 + 1] = clamp_u8(g);
-                            out_row[x * 4 + 2] = clamp_u8(b);
-                            out_row[x * 4 + 3] = 255;
-                        }
-                    } else {
-                        for (size_t x = 0; x < w; x++) {
-                            size_t cx = (x >> 1);
-                            if (cx >= uv_w) {
-                                cx = uv_w - 1;
+                            if (output_rgba) {
+                                out_row[x * 4] = clamp_u8(r);
+                                out_row[x * 4 + 1] = clamp_u8(g);
+                                out_row[x * 4 + 2] = clamp_u8(b);
+                            } else {
+                                out_row[x * 4] = clamp_u8(b);
+                                out_row[x * 4 + 1] = clamp_u8(g);
+                                out_row[x * 4 + 2] = clamp_u8(r);
                             }
-                            int32_t yv = (int32_t)y_row[x] - y_off;
-                            int32_t u = (int32_t)uv_row[cx * 2] - 128;
-                            int32_t v = (int32_t)uv_row[cx * 2 + 1] - 128;
-
-                            int32_t y_scaled = c_y * yv + 512;
-                            int32_t r = (y_scaled + c_rv * v) >> 10;
-                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 10;
-                            int32_t b = (y_scaled + c_bu * u) >> 10;
-
-                            out_row[x * 4] = clamp_u8(b);
-                            out_row[x * 4 + 1] = clamp_u8(g);
-                            out_row[x * 4 + 2] = clamp_u8(r);
                             out_row[x * 4 + 3] = 255;
                         }
                     }
-                }
+                });
             }
         }
     } else if (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
@@ -1106,16 +1234,16 @@ static int32_t pixel_buffer_read_packed_4ch(
                 yuv_q10_coeffs(matrix, full_range, &c_y, &c_rv, &c_gu, &c_gv, &c_bu);
                 const int32_t y_off = full_range ? 0 : 64;
 
-                for (size_t y = 0; y < h; y++) {
-                    const uint8_t *y_row = y_plane + y * y_stride;
-                    size_t cy = (y >> 1);
-                    if (cy >= uv_h) {
-                        cy = uv_h - 1;
-                    }
-                    const uint8_t *uv_row = uv_plane + cy * uv_stride;
-                    uint8_t *out_row = dst + y * row_bytes;
+                run_striped_rows(h, ^(size_t y0, size_t y1) {
+                    for (size_t y = y0; y < y1; y++) {
+                        const uint8_t *y_row = y_plane + y * y_stride;
+                        size_t cy = (y >> 1);
+                        if (cy >= uv_h) {
+                            cy = uv_h - 1;
+                        }
+                        const uint8_t *uv_row = uv_plane + cy * uv_stride;
+                        uint8_t *out_row = dst + y * row_bytes;
 
-                    if (output_rgba) {
                         for (size_t x = 0; x < w; x++) {
                             size_t cx = (x >> 1);
                             if (cx >= uv_w) {
@@ -1133,36 +1261,19 @@ static int32_t pixel_buffer_read_packed_4ch(
                             int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 12;
                             int32_t b = (y_scaled + c_bu * u) >> 12;
 
-                            out_row[x * 4] = clamp_u8(r);
-                            out_row[x * 4 + 1] = clamp_u8(g);
-                            out_row[x * 4 + 2] = clamp_u8(b);
-                            out_row[x * 4 + 3] = 255;
-                        }
-                    } else {
-                        for (size_t x = 0; x < w; x++) {
-                            size_t cx = (x >> 1);
-                            if (cx >= uv_w) {
-                                cx = uv_w - 1;
+                            if (output_rgba) {
+                                out_row[x * 4] = clamp_u8(r);
+                                out_row[x * 4 + 1] = clamp_u8(g);
+                                out_row[x * 4 + 2] = clamp_u8(b);
+                            } else {
+                                out_row[x * 4] = clamp_u8(b);
+                                out_row[x * 4 + 1] = clamp_u8(g);
+                                out_row[x * 4 + 2] = clamp_u8(r);
                             }
-                            uint16_t y_raw = read_u16_ne(y_row + x * 2);
-                            uint16_t u_raw = read_u16_ne(uv_row + cx * 4);
-                            uint16_t v_raw = read_u16_ne(uv_row + cx * 4 + 2);
-                            int32_t yv = (int32_t)(y_raw >> 6) - y_off;
-                            int32_t u = (int32_t)(u_raw >> 6) - 512;
-                            int32_t v = (int32_t)(v_raw >> 6) - 512;
-
-                            int32_t y_scaled = c_y * yv + 2048;
-                            int32_t r = (y_scaled + c_rv * v) >> 12;
-                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 12;
-                            int32_t b = (y_scaled + c_bu * u) >> 12;
-
-                            out_row[x * 4] = clamp_u8(b);
-                            out_row[x * 4 + 1] = clamp_u8(g);
-                            out_row[x * 4 + 2] = clamp_u8(r);
                             out_row[x * 4 + 3] = 255;
                         }
                     }
-                }
+                });
             }
         }
     } else if (fmt == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ||
@@ -1190,29 +1301,59 @@ static int32_t pixel_buffer_read_packed_4ch(
                 yuv_q10_coeffs(matrix, full_range, &c_y, &c_rv, &c_gu, &c_gv, &c_bu);
                 const int32_t y_off = full_range ? 0 : 16;
 
-                for (size_t y = 0; y < h; y++) {
-                    const uint8_t *y_row = y_plane + y * y_stride;
-                    const uint8_t *uv_row = uv_plane + y * uv_stride;
-                    uint8_t *out_row = dst + y * row_bytes;
+                run_striped_rows(h, ^(size_t y0, size_t y1) {
+                    const uint8x16_t alpha_ff =
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                        vdupq_n_u8(255);
+#else
+                        0;
+#endif
+                    (void)alpha_ff;
+                    for (size_t y = y0; y < y1; y++) {
+                        const uint8_t *y_row = y_plane + y * y_stride;
+                        const uint8_t *uv_row = uv_plane + y * uv_stride;
+                        uint8_t *out_row = dst + y * row_bytes;
+                        size_t x = 0;
 
-                    if (output_rgba) {
-                        for (size_t x = 0; x < w; x++) {
-                            int32_t yv = (int32_t)y_row[x] - y_off;
-                            int32_t u = (int32_t)uv_row[x * 2] - 128;
-                            int32_t v = (int32_t)uv_row[x * 2 + 1] - 128;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                        for (; x + 16 <= w; x += 16) {
+                            uint8x16_t y16_in = vld1q_u8(y_row + x);
+                            uint8x16x2_t uv16_in = vld2q_u8(uv_row + x * 2);
 
-                            int32_t y_scaled = c_y * yv + 512;
-                            int32_t r = (y_scaled + c_rv * v) >> 10;
-                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 10;
-                            int32_t b = (y_scaled + c_bu * u) >> 10;
+                            uint8x8_t r0, g0, b0, r1, g1, b1;
+                            yuv_q10_8px_neon(
+                                vget_low_u8(y16_in), vget_low_u8(uv16_in.val[0]),
+                                vget_low_u8(uv16_in.val[1]),
+                                (int16_t)y_off, (int16_t)c_y, (int16_t)c_rv,
+                                (int16_t)c_gu, (int16_t)c_gv, (int16_t)c_bu,
+                                &r0, &g0, &b0
+                            );
+                            yuv_q10_8px_neon(
+                                vget_high_u8(y16_in), vget_high_u8(uv16_in.val[0]),
+                                vget_high_u8(uv16_in.val[1]),
+                                (int16_t)y_off, (int16_t)c_y, (int16_t)c_rv,
+                                (int16_t)c_gu, (int16_t)c_gv, (int16_t)c_bu,
+                                &r1, &g1, &b1
+                            );
 
-                            out_row[x * 4] = clamp_u8(r);
-                            out_row[x * 4 + 1] = clamp_u8(g);
-                            out_row[x * 4 + 2] = clamp_u8(b);
-                            out_row[x * 4 + 3] = 255;
+                            uint8x16_t r_full = vcombine_u8(r0, r1);
+                            uint8x16_t g_full = vcombine_u8(g0, g1);
+                            uint8x16_t b_full = vcombine_u8(b0, b1);
+                            uint8x16x4_t packed;
+                            if (output_rgba) {
+                                packed.val[0] = r_full;
+                                packed.val[1] = g_full;
+                                packed.val[2] = b_full;
+                            } else {
+                                packed.val[0] = b_full;
+                                packed.val[1] = g_full;
+                                packed.val[2] = r_full;
+                            }
+                            packed.val[3] = alpha_ff;
+                            vst4q_u8(out_row + x * 4, packed);
                         }
-                    } else {
-                        for (size_t x = 0; x < w; x++) {
+#endif
+                        for (; x < w; x++) {
                             int32_t yv = (int32_t)y_row[x] - y_off;
                             int32_t u = (int32_t)uv_row[x * 2] - 128;
                             int32_t v = (int32_t)uv_row[x * 2 + 1] - 128;
@@ -1222,13 +1363,19 @@ static int32_t pixel_buffer_read_packed_4ch(
                             int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 10;
                             int32_t b = (y_scaled + c_bu * u) >> 10;
 
-                            out_row[x * 4] = clamp_u8(b);
-                            out_row[x * 4 + 1] = clamp_u8(g);
-                            out_row[x * 4 + 2] = clamp_u8(r);
+                            if (output_rgba) {
+                                out_row[x * 4] = clamp_u8(r);
+                                out_row[x * 4 + 1] = clamp_u8(g);
+                                out_row[x * 4 + 2] = clamp_u8(b);
+                            } else {
+                                out_row[x * 4] = clamp_u8(b);
+                                out_row[x * 4 + 1] = clamp_u8(g);
+                                out_row[x * 4 + 2] = clamp_u8(r);
+                            }
                             out_row[x * 4 + 3] = 255;
                         }
                     }
-                }
+                });
             }
         }
     } else if (fmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange ||
@@ -1256,12 +1403,12 @@ static int32_t pixel_buffer_read_packed_4ch(
                 yuv_q10_coeffs(matrix, full_range, &c_y, &c_rv, &c_gu, &c_gv, &c_bu);
                 const int32_t y_off = full_range ? 0 : 64;
 
-                for (size_t y = 0; y < h; y++) {
-                    const uint8_t *y_row = y_plane + y * y_stride;
-                    const uint8_t *uv_row = uv_plane + y * uv_stride;
-                    uint8_t *out_row = dst + y * row_bytes;
+                run_striped_rows(h, ^(size_t y0, size_t y1) {
+                    for (size_t y = y0; y < y1; y++) {
+                        const uint8_t *y_row = y_plane + y * y_stride;
+                        const uint8_t *uv_row = uv_plane + y * uv_stride;
+                        uint8_t *out_row = dst + y * row_bytes;
 
-                    if (output_rgba) {
                         for (size_t x = 0; x < w; x++) {
                             uint16_t y_raw = read_u16_ne(y_row + x * 2);
                             uint16_t u_raw = read_u16_ne(uv_row + x * 4);
@@ -1275,32 +1422,19 @@ static int32_t pixel_buffer_read_packed_4ch(
                             int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 12;
                             int32_t b = (y_scaled + c_bu * u) >> 12;
 
-                            out_row[x * 4] = clamp_u8(r);
-                            out_row[x * 4 + 1] = clamp_u8(g);
-                            out_row[x * 4 + 2] = clamp_u8(b);
-                            out_row[x * 4 + 3] = 255;
-                        }
-                    } else {
-                        for (size_t x = 0; x < w; x++) {
-                            uint16_t y_raw = read_u16_ne(y_row + x * 2);
-                            uint16_t u_raw = read_u16_ne(uv_row + x * 4);
-                            uint16_t v_raw = read_u16_ne(uv_row + x * 4 + 2);
-                            int32_t yv = (int32_t)(y_raw >> 6) - y_off;
-                            int32_t u = (int32_t)(u_raw >> 6) - 512;
-                            int32_t v = (int32_t)(v_raw >> 6) - 512;
-
-                            int32_t y_scaled = c_y * yv + 2048;
-                            int32_t r = (y_scaled + c_rv * v) >> 12;
-                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 12;
-                            int32_t b = (y_scaled + c_bu * u) >> 12;
-
-                            out_row[x * 4] = clamp_u8(b);
-                            out_row[x * 4 + 1] = clamp_u8(g);
-                            out_row[x * 4 + 2] = clamp_u8(r);
+                            if (output_rgba) {
+                                out_row[x * 4] = clamp_u8(r);
+                                out_row[x * 4 + 1] = clamp_u8(g);
+                                out_row[x * 4 + 2] = clamp_u8(b);
+                            } else {
+                                out_row[x * 4] = clamp_u8(b);
+                                out_row[x * 4 + 1] = clamp_u8(g);
+                                out_row[x * 4 + 2] = clamp_u8(r);
+                            }
                             out_row[x * 4 + 3] = 255;
                         }
                     }
-                }
+                });
             }
         }
     } else {
@@ -3595,12 +3729,144 @@ void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
 
 typedef struct UnbezelMetalPresenter {
     void *mtl_device_retained;
+    void *mtl_queue_retained;
+    void *mtl_compose_pso_retained;
+    void *mtl_output_tex_retained;
+    uint32_t output_tex_w;
+    uint32_t output_tex_h;
+    void *mtl_lossless_tex_retained;
+    uint32_t lossless_tex_w;
+    uint32_t lossless_tex_h;
+    void *mtl_mask_tex_retained;
+    uint32_t mask_tex_w;
+    uint32_t mask_tex_h;
+    void *mtl_dummy_rgba_retained;
+    void *mtl_dummy_r8u_retained;
     CVMetalTextureCacheRef texture_cache;
     CVMetalTextureRef active_planes[2];
     uint8_t active_plane_count;
     char device_name[128];
     pthread_mutex_t lock;
 } UnbezelMetalPresenter;
+
+typedef struct UnbezelCasUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t tile_size;
+    uint32_t mask_cols;
+    uint32_t mask_rows;
+    uint32_t mode;      // 0=BGRA8, 1=NV12, 2=P010, 3=YUV444-8, 4=YUV444-10
+    uint32_t has_mask;  // 0=pure video, 1=R8UI hybrid mask + lossless overlay
+    uint32_t _pad0;
+    float cas_sharpness;
+    float y_off;
+    float c_y;
+    float c_rv;
+    float c_gu;
+    float c_gv;
+    float c_bu;
+    float inv_scale;
+} UnbezelCasUniforms;
+
+static NSString *const kUnbezelHybridCasMslSource =
+@"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"struct Uniforms {\n"
+"    uint width;\n"
+"    uint height;\n"
+"    uint tile_size;\n"
+"    uint mask_cols;\n"
+"    uint mask_rows;\n"
+"    uint mode;\n"
+"    uint has_mask;\n"
+"    uint _pad0;\n"
+"    float cas_sharpness;\n"
+"    float y_off;\n"
+"    float c_y;\n"
+"    float c_rv;\n"
+"    float c_gu;\n"
+"    float c_gv;\n"
+"    float c_bu;\n"
+"    float inv_scale;\n"
+"};\n"
+"\n"
+"static inline float3 sample_video_rgb(\n"
+"    uint2 pos,\n"
+"    texture2d<float, access::read> plane0,\n"
+"    texture2d<float, access::read> plane1,\n"
+"    constant Uniforms &u\n"
+") {\n"
+"    uint2 p = uint2(min(pos.x, u.width - 1u), min(pos.y, u.height - 1u));\n"
+"    if (u.mode == 0u) {\n"
+"        return plane0.read(p).rgb;\n"
+"    }\n"
+"    float y_raw = plane0.read(p).r;\n"
+"    uint2 cpos = (u.mode == 1u || u.mode == 2u)\n"
+"        ? uint2(min(p.x >> 1u, plane1.get_width() - 1u), min(p.y >> 1u, plane1.get_height() - 1u))\n"
+"        : uint2(min(p.x, plane1.get_width() - 1u), min(p.y, plane1.get_height() - 1u));\n"
+"    float2 uv_raw = plane1.read(cpos).rg;\n"
+"    float yv;\n"
+"    float uu;\n"
+"    float vv;\n"
+"    if (u.mode == 2u || u.mode == 4u) {\n"
+"        // P010 / 10-bit bi-planar: 10-bit code placed in upper bits of R16Unorm.\n"
+"        const float s10 = 65535.0f / 64.0f;\n"
+"        yv = y_raw * s10 - u.y_off;\n"
+"        uu = uv_raw.x * s10 - 512.0f;\n"
+"        vv = uv_raw.y * s10 - 512.0f;\n"
+"    } else {\n"
+"        yv = y_raw * 255.0f - u.y_off;\n"
+"        uu = uv_raw.x * 255.0f - 128.0f;\n"
+"        vv = uv_raw.y * 255.0f - 128.0f;\n"
+"    }\n"
+"    float ys = u.c_y * yv;\n"
+"    float r = (ys + u.c_rv * vv) * u.inv_scale;\n"
+"    float g = (ys + u.c_gu * uu + u.c_gv * vv) * u.inv_scale;\n"
+"    float b = (ys + u.c_bu * uu) * u.inv_scale;\n"
+"    return clamp(float3(r, g, b), 0.0f, 1.0f);\n"
+"}\n"
+"\n"
+"kernel void unbezel_hybrid_cas_compose(\n"
+"    texture2d<float, access::read> plane0 [[texture(0)]],\n"
+"    texture2d<float, access::read> plane1 [[texture(1)]],\n"
+"    texture2d<float, access::read> lossless_tex [[texture(2)]],\n"
+"    texture2d<uint, access::read> mask_tex [[texture(3)]],\n"
+"    texture2d<float, access::write> out_tex [[texture(4)]],\n"
+"    constant Uniforms &u [[buffer(0)]],\n"
+"    uint2 gid [[thread_position_in_grid]]\n"
+") {\n"
+"    if (gid.x >= u.width || gid.y >= u.height) {\n"
+"        return;\n"
+"    }\n"
+"    if (u.has_mask != 0u) {\n"
+"        uint tx = min(gid.x / u.tile_size, u.mask_cols - 1u);\n"
+"        uint ty = min(gid.y / u.tile_size, u.mask_rows - 1u);\n"
+"        uint m = mask_tex.read(uint2(tx, ty)).r;\n"
+"        if (m == 0u) {\n"
+"            out_tex.write(lossless_tex.read(gid), gid);\n"
+"            return;\n"
+"        }\n"
+"    }\n"
+"    float3 c = sample_video_rgb(gid, plane0, plane1, u);\n"
+"    if (u.cas_sharpness > 0.001f) {\n"
+"        uint xm = (gid.x > 0u) ? (gid.x - 1u) : 0u;\n"
+"        uint xp = min(gid.x + 1u, u.width - 1u);\n"
+"        uint ym = (gid.y > 0u) ? (gid.y - 1u) : 0u;\n"
+"        uint yp = min(gid.y + 1u, u.height - 1u);\n"
+"        float3 n = sample_video_rgb(uint2(gid.x, ym), plane0, plane1, u);\n"
+"        float3 s = sample_video_rgb(uint2(gid.x, yp), plane0, plane1, u);\n"
+"        float3 w = sample_video_rgb(uint2(xm, gid.y), plane0, plane1, u);\n"
+"        float3 e = sample_video_rgb(uint2(xp, gid.y), plane0, plane1, u);\n"
+"        float3 mn = min(c, min(min(n, s), min(w, e)));\n"
+"        float3 mx = max(c, max(max(n, s), max(w, e)));\n"
+"        float3 amp = sqrt(clamp(min(mn, 1.0f - mx) / max(mx, float3(1e-4f)), 0.0f, 1.0f));\n"
+"        float peak = -1.0f / mix(8.0f, 5.0f, clamp(u.cas_sharpness, 0.0f, 1.0f));\n"
+"        float3 wt = amp * peak;\n"
+"        c = clamp((c + wt * (n + s + w + e)) / (1.0f + 4.0f * wt), 0.0f, 1.0f);\n"
+"    }\n"
+"    out_tex.write(float4(c, 1.0f), gid);\n"
+"}\n";
 
 static void metal_presenter_release_active_locked(UnbezelMetalPresenter *p) {
     for (size_t i = 0; i < 2; i++) {
@@ -3610,6 +3876,41 @@ static void metal_presenter_release_active_locked(UnbezelMetalPresenter *p) {
         }
     }
     p->active_plane_count = 0;
+}
+
+static id<MTLTexture> metal_ensure_shared_texture(
+    id<MTLDevice> device,
+    void **slot_retained,
+    uint32_t *slot_w,
+    uint32_t *slot_h,
+    uint32_t w,
+    uint32_t h,
+    MTLPixelFormat fmt,
+    MTLTextureUsage usage
+) {
+    if (*slot_retained != NULL && *slot_w == w && *slot_h == h) {
+        return (__bridge id<MTLTexture>)(*slot_retained);
+    }
+    if (*slot_retained != NULL) {
+        (void)CFBridgingRelease(*slot_retained);
+        *slot_retained = NULL;
+        *slot_w = 0;
+        *slot_h = 0;
+    }
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                    width:w
+                                                                                   height:h
+                                                                                mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = usage;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
+    if (tex == nil) {
+        return nil;
+    }
+    *slot_retained = (void *)CFBridgingRetain(tex);
+    *slot_w = w;
+    *slot_h = h;
+    return tex;
 }
 
 int32_t unbezel_metal_presenter_create(
@@ -3635,6 +3936,53 @@ int32_t unbezel_metal_presenter_create(
         if (device == nil) {
             write_err(err_buf, err_buf_len, "MTLCreateSystemDefaultDevice returned nil");
             return UNBEZEL_VT_UNAVAILABLE;
+        }
+
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        if (queue == nil) {
+            write_err(err_buf, err_buf_len, "MTLDevice newCommandQueue returned nil");
+            return UNBEZEL_VT_ERROR;
+        }
+
+        NSError *shader_err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:kUnbezelHybridCasMslSource
+                                                  options:nil
+                                                    error:&shader_err];
+        if (lib == nil) {
+            const char *msg = shader_err ? shader_err.localizedDescription.UTF8String : "MSL compile failed";
+            write_err(err_buf, err_buf_len, msg);
+            return UNBEZEL_VT_ERROR;
+        }
+        id<MTLFunction> fn = [lib newFunctionWithName:@"unbezel_hybrid_cas_compose"];
+        if (fn == nil) {
+            write_err(err_buf, err_buf_len, "MSL function unbezel_hybrid_cas_compose not found");
+            return UNBEZEL_VT_ERROR;
+        }
+        id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&shader_err];
+        if (pso == nil) {
+            const char *msg = shader_err ? shader_err.localizedDescription.UTF8String : "PSO creation failed";
+            write_err(err_buf, err_buf_len, msg);
+            return UNBEZEL_VT_ERROR;
+        }
+
+        MTLTextureDescriptor *d_rgba = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                          width:1
+                                                                                         height:1
+                                                                                      mipmapped:NO];
+        d_rgba.storageMode = MTLStorageModeShared;
+        d_rgba.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> dummy_rgba = [device newTextureWithDescriptor:d_rgba];
+
+        MTLTextureDescriptor *d_r8u = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Uint
+                                                                                         width:1
+                                                                                        height:1
+                                                                                     mipmapped:NO];
+        d_r8u.storageMode = MTLStorageModeShared;
+        d_r8u.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> dummy_r8u = [device newTextureWithDescriptor:d_r8u];
+        if (dummy_rgba == nil || dummy_r8u == nil) {
+            write_err(err_buf, err_buf_len, "failed to create dummy Metal placeholder textures");
+            return UNBEZEL_VT_ERROR;
         }
 
         CVMetalTextureCacheRef cache = NULL;
@@ -3666,6 +4014,10 @@ int32_t unbezel_metal_presenter_create(
         }
 
         p->mtl_device_retained = (void *)CFBridgingRetain(device);
+        p->mtl_queue_retained = (void *)CFBridgingRetain(queue);
+        p->mtl_compose_pso_retained = (void *)CFBridgingRetain(pso);
+        p->mtl_dummy_rgba_retained = (void *)CFBridgingRetain(dummy_rgba);
+        p->mtl_dummy_r8u_retained = (void *)CFBridgingRetain(dummy_r8u);
         p->texture_cache = cache;
         const char *name = device.name ? device.name.UTF8String : "Apple Metal GPU";
         snprintf(p->device_name, sizeof(p->device_name), "%s", name);
@@ -3674,6 +4026,358 @@ int32_t unbezel_metal_presenter_create(
         }
 
         *out_presenter = p;
+        return UNBEZEL_VT_OK;
+    }
+}
+
+int32_t unbezel_metal_presenter_compose_hybrid_cas(
+    UnbezelMetalPresenter *p,
+    CVPixelBufferRef pb,
+    const uint8_t *lossless_rgba,
+    size_t lossless_rgba_len,
+    const uint8_t *tile_mask_r8,
+    uint32_t mask_cols,
+    uint32_t mask_rows,
+    uint32_t tile_size,
+    float cas_sharpness,
+    uint8_t *dst_rgba,
+    size_t dst_rgba_len,
+    UnbezelMetalComposeOut *out_info,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (out_info != NULL) {
+        memset(out_info, 0, sizeof(*out_info));
+    }
+    if (p == NULL || p->texture_cache == NULL || pb == NULL || out_info == NULL) {
+        write_err(err_buf, err_buf_len, "invalid argument to metal_presenter_compose_hybrid_cas");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+
+    uint64_t total_t0_ns = monotonic_now_ns();
+
+    IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
+    if (surf == NULL) {
+        write_err(err_buf, err_buf_len, "CVPixelBuffer has no backing IOSurface for Metal compose");
+        return UNBEZEL_VT_UNAVAILABLE;
+    }
+
+    size_t w = CVPixelBufferGetWidth(pb);
+    size_t h = CVPixelBufferGetHeight(pb);
+    if (w == 0 || h == 0 || w > UINT32_MAX || h > UINT32_MAX) {
+        write_err(err_buf, err_buf_len, "invalid CVPixelBuffer dimensions for Metal compose");
+        return UNBEZEL_VT_ERROR;
+    }
+    size_t expected_rgba = w * h * 4;
+    bool use_mask = (lossless_rgba != NULL && tile_mask_r8 != NULL &&
+                     mask_cols > 0 && mask_rows > 0 && tile_size > 0);
+    if (use_mask && lossless_rgba_len < expected_rgba) {
+        write_err(err_buf, err_buf_len, "lossless_rgba buffer smaller than width*height*4");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+    if (dst_rgba != NULL && dst_rgba_len < expected_rgba) {
+        write_err(err_buf, err_buf_len, "dst_rgba buffer smaller than width*height*4");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+
+    OSType fmt = CVPixelBufferGetPixelFormatType(pb);
+    uint8_t plane_count = 0;
+    uint32_t shader_mode = 0;
+    bool full_range = false;
+    MTLPixelFormat mtl_fmt[2] = { MTLPixelFormatInvalid, MTLPixelFormatInvalid };
+    size_t plane_w[2] = { 0, 0 };
+    size_t plane_h[2] = { 0, 0 };
+
+    if (fmt == kCVPixelFormatType_32BGRA) {
+        plane_count = 1;
+        shader_mode = 0;
+        mtl_fmt[0] = MTLPixelFormatBGRA8Unorm;
+        plane_w[0] = w;
+        plane_h[0] = h;
+    } else if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        if (CVPixelBufferGetPlaneCount(pb) < 2) {
+            write_err(err_buf, err_buf_len, "NV12 buffer has fewer than 2 planes");
+            return UNBEZEL_VT_ERROR;
+        }
+        plane_count = 2;
+        shader_mode = 1;
+        full_range = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+        mtl_fmt[0] = MTLPixelFormatR8Unorm;
+        plane_w[0] = CVPixelBufferGetWidthOfPlane(pb, 0);
+        plane_h[0] = CVPixelBufferGetHeightOfPlane(pb, 0);
+        mtl_fmt[1] = MTLPixelFormatRG8Unorm;
+        plane_w[1] = CVPixelBufferGetWidthOfPlane(pb, 1);
+        plane_h[1] = CVPixelBufferGetHeightOfPlane(pb, 1);
+    } else if (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
+        if (CVPixelBufferGetPlaneCount(pb) < 2) {
+            write_err(err_buf, err_buf_len, "P010 buffer has fewer than 2 planes");
+            return UNBEZEL_VT_ERROR;
+        }
+        plane_count = 2;
+        shader_mode = 2;
+        full_range = (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+        mtl_fmt[0] = MTLPixelFormatR16Unorm;
+        plane_w[0] = CVPixelBufferGetWidthOfPlane(pb, 0);
+        plane_h[0] = CVPixelBufferGetHeightOfPlane(pb, 0);
+        mtl_fmt[1] = MTLPixelFormatRG16Unorm;
+        plane_w[1] = CVPixelBufferGetWidthOfPlane(pb, 1);
+        plane_h[1] = CVPixelBufferGetHeightOfPlane(pb, 1);
+    } else if (fmt == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange) {
+        if (CVPixelBufferGetPlaneCount(pb) < 2) {
+            write_err(err_buf, err_buf_len, "YUV444-8 buffer has fewer than 2 planes");
+            return UNBEZEL_VT_ERROR;
+        }
+        plane_count = 2;
+        shader_mode = 3;
+        full_range = (fmt == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange);
+        mtl_fmt[0] = MTLPixelFormatR8Unorm;
+        plane_w[0] = CVPixelBufferGetWidthOfPlane(pb, 0);
+        plane_h[0] = CVPixelBufferGetHeightOfPlane(pb, 0);
+        mtl_fmt[1] = MTLPixelFormatRG8Unorm;
+        plane_w[1] = CVPixelBufferGetWidthOfPlane(pb, 1);
+        plane_h[1] = CVPixelBufferGetHeightOfPlane(pb, 1);
+    } else if (fmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange) {
+        if (CVPixelBufferGetPlaneCount(pb) < 2) {
+            write_err(err_buf, err_buf_len, "YUV444-10 buffer has fewer than 2 planes");
+            return UNBEZEL_VT_ERROR;
+        }
+        plane_count = 2;
+        shader_mode = 4;
+        full_range = (fmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange);
+        mtl_fmt[0] = MTLPixelFormatR16Unorm;
+        plane_w[0] = CVPixelBufferGetWidthOfPlane(pb, 0);
+        plane_h[0] = CVPixelBufferGetHeightOfPlane(pb, 0);
+        mtl_fmt[1] = MTLPixelFormatRG16Unorm;
+        plane_w[1] = CVPixelBufferGetWidthOfPlane(pb, 1);
+        plane_h[1] = CVPixelBufferGetHeightOfPlane(pb, 1);
+    } else {
+        write_err(err_buf, err_buf_len, "unsupported CVPixelBuffer format for Metal compose");
+        return UNBEZEL_VT_UNAVAILABLE;
+    }
+
+    int32_t c_y = 0, c_rv = 0, c_gu = 0, c_gv = 0, c_bu = 0;
+    if (shader_mode != 0) {
+        UnbezelYuvMatrix matrix = detect_yuv_matrix(pb);
+        yuv_q10_coeffs(matrix, full_range, &c_y, &c_rv, &c_gu, &c_gv, &c_bu);
+    }
+
+    @autoreleasepool {
+        pthread_mutex_lock(&p->lock);
+
+        id<MTLDevice> device = (__bridge id<MTLDevice>)p->mtl_device_retained;
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)p->mtl_queue_retained;
+        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)p->mtl_compose_pso_retained;
+        id<MTLTexture> dummy_rgba = (__bridge id<MTLTexture>)p->mtl_dummy_rgba_retained;
+        id<MTLTexture> dummy_r8u = (__bridge id<MTLTexture>)p->mtl_dummy_r8u_retained;
+
+        uint64_t bind_t0_ns = monotonic_now_ns();
+        CVMetalTextureRef new_tex[2] = { NULL, NULL };
+        CVReturn cv_ret = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            p->texture_cache,
+            pb,
+            NULL,
+            mtl_fmt[0],
+            plane_w[0],
+            plane_h[0],
+            0,
+            &new_tex[0]
+        );
+        if (cv_ret != kCVReturnSuccess || new_tex[0] == NULL) {
+            pthread_mutex_unlock(&p->lock);
+            write_osstatus_err(err_buf, err_buf_len, "Metal compose plane 0 bind failed", (OSStatus)cv_ret);
+            return UNBEZEL_VT_ERROR;
+        }
+        if (plane_count == 2) {
+            cv_ret = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault,
+                p->texture_cache,
+                pb,
+                NULL,
+                mtl_fmt[1],
+                plane_w[1],
+                plane_h[1],
+                1,
+                &new_tex[1]
+            );
+            if (cv_ret != kCVReturnSuccess || new_tex[1] == NULL) {
+                CFRelease(new_tex[0]);
+                pthread_mutex_unlock(&p->lock);
+                write_osstatus_err(err_buf, err_buf_len, "Metal compose plane 1 bind failed", (OSStatus)cv_ret);
+                return UNBEZEL_VT_ERROR;
+            }
+        }
+
+        id<MTLTexture> mtl0 = CVMetalTextureGetTexture(new_tex[0]);
+        id<MTLTexture> mtl1 = (plane_count == 2) ? CVMetalTextureGetTexture(new_tex[1]) : dummy_rgba;
+        uint32_t expected_surface_id = (uint32_t)IOSurfaceGetID(surf);
+        IOSurfaceRef tex0_surf = mtl0.iosurface;
+        BOOL is_zero_copy = (tex0_surf != NULL &&
+                             (uint32_t)IOSurfaceGetID(tex0_surf) == expected_surface_id &&
+                             mtl0.iosurfacePlane == 0);
+        if (plane_count == 2) {
+            IOSurfaceRef tex1_surf = mtl1.iosurface;
+            is_zero_copy = is_zero_copy &&
+                           (tex1_surf != NULL &&
+                            (uint32_t)IOSurfaceGetID(tex1_surf) == expected_surface_id &&
+                            mtl1.iosurfacePlane == 1);
+        }
+        uint64_t bind_t1_ns = monotonic_now_ns();
+
+        id<MTLTexture> out_tex = metal_ensure_shared_texture(
+            device,
+            &p->mtl_output_tex_retained,
+            &p->output_tex_w,
+            &p->output_tex_h,
+            (uint32_t)w,
+            (uint32_t)h,
+            MTLPixelFormatRGBA8Unorm,
+            MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead
+        );
+        if (out_tex == nil) {
+            CFRelease(new_tex[0]);
+            if (new_tex[1] != NULL) CFRelease(new_tex[1]);
+            pthread_mutex_unlock(&p->lock);
+            write_err(err_buf, err_buf_len, "failed to allocate Metal compose output texture");
+            return UNBEZEL_VT_ERROR;
+        }
+
+        id<MTLTexture> lossless_tex = dummy_rgba;
+        id<MTLTexture> mask_tex = dummy_r8u;
+        uint32_t sharp_tiles = 0;
+        uint32_t video_tiles = 0;
+
+        if (use_mask) {
+            lossless_tex = metal_ensure_shared_texture(
+                device,
+                &p->mtl_lossless_tex_retained,
+                &p->lossless_tex_w,
+                &p->lossless_tex_h,
+                (uint32_t)w,
+                (uint32_t)h,
+                MTLPixelFormatRGBA8Unorm,
+                MTLTextureUsageShaderRead
+            );
+            mask_tex = metal_ensure_shared_texture(
+                device,
+                &p->mtl_mask_tex_retained,
+                &p->mask_tex_w,
+                &p->mask_tex_h,
+                mask_cols,
+                mask_rows,
+                MTLPixelFormatR8Uint,
+                MTLTextureUsageShaderRead
+            );
+            if (lossless_tex == nil || mask_tex == nil) {
+                CFRelease(new_tex[0]);
+                if (new_tex[1] != NULL) CFRelease(new_tex[1]);
+                pthread_mutex_unlock(&p->lock);
+                write_err(err_buf, err_buf_len, "failed to allocate Metal hybrid mask/lossless textures");
+                return UNBEZEL_VT_ERROR;
+            }
+            [lossless_tex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                            mipmapLevel:0
+                              withBytes:lossless_rgba
+                            bytesPerRow:w * 4];
+            [mask_tex replaceRegion:MTLRegionMake2D(0, 0, mask_cols, mask_rows)
+                        mipmapLevel:0
+                          withBytes:tile_mask_r8
+                        bytesPerRow:mask_cols];
+            size_t total_mask = (size_t)mask_cols * (size_t)mask_rows;
+            for (size_t i = 0; i < total_mask; i++) {
+                if (tile_mask_r8[i] == 0) {
+                    sharp_tiles++;
+                } else {
+                    video_tiles++;
+                }
+            }
+        }
+
+        UnbezelCasUniforms u;
+        memset(&u, 0, sizeof(u));
+        u.width = (uint32_t)w;
+        u.height = (uint32_t)h;
+        u.tile_size = use_mask ? tile_size : 64u;
+        u.mask_cols = use_mask ? mask_cols : 1u;
+        u.mask_rows = use_mask ? mask_rows : 1u;
+        u.mode = shader_mode;
+        u.has_mask = use_mask ? 1u : 0u;
+        u.cas_sharpness = (cas_sharpness > 0.0f) ? cas_sharpness : 0.0f;
+        if (shader_mode == 2 || shader_mode == 4) {
+            u.y_off = full_range ? 0.0f : 64.0f;
+            u.inv_scale = 1.0f / (4096.0f * 255.0f);
+        } else {
+            u.y_off = full_range ? 0.0f : 16.0f;
+            u.inv_scale = 1.0f / (1024.0f * 255.0f);
+        }
+        u.c_y = (float)c_y;
+        u.c_rv = (float)c_rv;
+        u.c_gu = (float)c_gu;
+        u.c_gv = (float)c_gv;
+        u.c_bu = (float)c_bu;
+
+        uint64_t gpu_t0_ns = monotonic_now_ns();
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setTexture:mtl0 atIndex:0];
+        [enc setTexture:mtl1 atIndex:1];
+        [enc setTexture:lossless_tex atIndex:2];
+        [enc setTexture:mask_tex atIndex:3];
+        [enc setTexture:out_tex atIndex:4];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        MTLSize tg = MTLSizeMake(16, 16, 1);
+        MTLSize groups = MTLSizeMake((w + 15) / 16, (h + 15) / 16, 1);
+        [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        uint64_t gpu_t1_ns = monotonic_now_ns();
+
+        if (cmd.status == MTLCommandBufferStatusError) {
+            CFRelease(new_tex[0]);
+            if (new_tex[1] != NULL) CFRelease(new_tex[1]);
+            pthread_mutex_unlock(&p->lock);
+            write_err(err_buf, err_buf_len, "Metal hybrid CAS compute command buffer failed");
+            return UNBEZEL_VT_ERROR;
+        }
+
+        uint64_t readback_us = 0;
+        if (dst_rgba != NULL) {
+            uint64_t rb_t0_ns = monotonic_now_ns();
+            [out_tex getBytes:dst_rgba
+                  bytesPerRow:w * 4
+                   fromRegion:MTLRegionMake2D(0, 0, w, h)
+                  mipmapLevel:0];
+            uint64_t rb_t1_ns = monotonic_now_ns();
+            readback_us = (rb_t1_ns >= rb_t0_ns) ? ((rb_t1_ns - rb_t0_ns) / 1000ULL) : 0;
+        }
+
+        metal_presenter_release_active_locked(p);
+        p->active_planes[0] = new_tex[0];
+        p->active_planes[1] = new_tex[1];
+        p->active_plane_count = plane_count;
+        CVMetalTextureCacheFlush(p->texture_cache, 0);
+
+        uint64_t total_t1_ns = monotonic_now_ns();
+        out_info->bind_latency_us = (bind_t1_ns >= bind_t0_ns) ? ((bind_t1_ns - bind_t0_ns) / 1000ULL) : 0;
+        out_info->gpu_compose_us = (gpu_t1_ns >= gpu_t0_ns) ? ((gpu_t1_ns - gpu_t0_ns) / 1000ULL) : 0;
+        out_info->readback_us = readback_us;
+        out_info->total_us = (total_t1_ns >= total_t0_ns) ? ((total_t1_ns - total_t0_ns) / 1000ULL) : 0;
+        out_info->width = (uint32_t)w;
+        out_info->height = (uint32_t)h;
+        out_info->iosurface_id = expected_surface_id;
+        out_info->sharp_tiles = sharp_tiles;
+        out_info->video_tiles = video_tiles;
+        out_info->zero_copy = is_zero_copy ? 1 : 0;
+        out_info->cas_applied = (u.cas_sharpness > 0.001f) ? 1 : 0;
+        out_info->hybrid_mask_applied = use_mask ? 1 : 0;
+
+        pthread_mutex_unlock(&p->lock);
         return UNBEZEL_VT_OK;
     }
 }
@@ -3900,6 +4604,34 @@ void unbezel_metal_presenter_destroy(UnbezelMetalPresenter *p) {
             CVMetalTextureCacheFlush(p->texture_cache, 0);
             CFRelease(p->texture_cache);
             p->texture_cache = NULL;
+        }
+        if (p->mtl_output_tex_retained != NULL) {
+            (void)CFBridgingRelease(p->mtl_output_tex_retained);
+            p->mtl_output_tex_retained = NULL;
+        }
+        if (p->mtl_lossless_tex_retained != NULL) {
+            (void)CFBridgingRelease(p->mtl_lossless_tex_retained);
+            p->mtl_lossless_tex_retained = NULL;
+        }
+        if (p->mtl_mask_tex_retained != NULL) {
+            (void)CFBridgingRelease(p->mtl_mask_tex_retained);
+            p->mtl_mask_tex_retained = NULL;
+        }
+        if (p->mtl_dummy_rgba_retained != NULL) {
+            (void)CFBridgingRelease(p->mtl_dummy_rgba_retained);
+            p->mtl_dummy_rgba_retained = NULL;
+        }
+        if (p->mtl_dummy_r8u_retained != NULL) {
+            (void)CFBridgingRelease(p->mtl_dummy_r8u_retained);
+            p->mtl_dummy_r8u_retained = NULL;
+        }
+        if (p->mtl_compose_pso_retained != NULL) {
+            (void)CFBridgingRelease(p->mtl_compose_pso_retained);
+            p->mtl_compose_pso_retained = NULL;
+        }
+        if (p->mtl_queue_retained != NULL) {
+            (void)CFBridgingRelease(p->mtl_queue_retained);
+            p->mtl_queue_retained = NULL;
         }
         if (p->mtl_device_retained != NULL) {
             (void)CFBridgingRelease(p->mtl_device_retained);

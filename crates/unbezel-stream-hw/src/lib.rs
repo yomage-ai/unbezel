@@ -32,8 +32,8 @@ pub use traits::{HardwareVideoDecoder, HardwareVideoEncoder, VideoCaptureSource}
 pub use types::{
     BitDepth, BitstreamFormat, CaptureConfig, CapturedFrame, ChromaFormat, CpuFrameSurface,
     DecodeConfig, DecodedFrame, DirtyRect, EncodeConfig, EncodedSlice, FrameSurface,
-    GpuPresentTiming, MoveRect, NativeSurfaceHandle, ParameterSets, PixelFormat, VideoCodec,
-    monotonic_now_us,
+    GpuComposeTiming, GpuPresentTiming, MoveRect, NativeSurfaceHandle, ParameterSets, PixelFormat,
+    VideoCodec, monotonic_now_us,
 };
 
 /// Creates the preferred native hardware video encoder for the current host OS.

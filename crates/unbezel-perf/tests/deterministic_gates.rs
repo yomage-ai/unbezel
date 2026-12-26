@@ -73,6 +73,7 @@ fn usp_deterministic_wire_and_zero_allocation_gates() {
         "usp.zero_alloc_hot_path",
         "usp.autohybrid_settle_lossless_px_err",
         "usp.cursor_move_wire_bytes",
+        "usp.hybrid_tab_switch_cache_hit_pct",
     ] {
         assert!(
             results.iter().any(|r| r.name == required),

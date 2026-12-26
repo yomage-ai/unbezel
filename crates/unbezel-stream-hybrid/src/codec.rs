@@ -534,6 +534,9 @@ impl TileCodec {
                     scratch,
                 )
             }
+            TileEncoding::HistoryRef => Err(CodecError::CorruptStream(
+                "HistoryRef tiles must be resolved by Compositor tile history cache",
+            )),
         }
     }
 }

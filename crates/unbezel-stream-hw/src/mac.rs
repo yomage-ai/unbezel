@@ -15,8 +15,8 @@ use crate::nalu::{avcc_to_annex_b, parse_annex_b_to_avcc};
 use crate::traits::{HardwareVideoDecoder, HardwareVideoEncoder, VideoCaptureSource};
 use crate::types::{
     BitDepth, BitstreamFormat, CaptureConfig, CapturedFrame, ChromaFormat, DecodeConfig,
-    DecodedFrame, EncodeConfig, EncodedSlice, FrameSurface, GpuPresentTiming, NativeSurfaceHandle,
-    ParameterSets, PixelFormat, VideoCodec, monotonic_now_us,
+    DecodedFrame, EncodeConfig, EncodedSlice, FrameSurface, GpuComposeTiming, GpuPresentTiming,
+    NativeSurfaceHandle, ParameterSets, PixelFormat, VideoCodec, monotonic_now_us,
 };
 
 #[allow(unsafe_code)]
@@ -27,7 +27,8 @@ mod ffi {
 
     use crate::error::{HwError, HwResult};
     use crate::types::{
-        BitDepth, ChromaFormat, DirtyRect, GpuPresentTiming, ParameterSets, PixelFormat, VideoCodec,
+        BitDepth, ChromaFormat, DirtyRect, GpuComposeTiming, GpuPresentTiming, ParameterSets,
+        PixelFormat, VideoCodec,
     };
 
     #[link(name = "Metal", kind = "framework")]
@@ -145,6 +146,24 @@ mod ffi {
         zero_copy: u8,
         _pad0: u16,
         _pad1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct RawMetalComposeOut {
+        bind_latency_us: u64,
+        gpu_compose_us: u64,
+        readback_us: u64,
+        total_us: u64,
+        width: u32,
+        height: u32,
+        iosurface_id: u32,
+        sharp_tiles: u32,
+        video_tiles: u32,
+        zero_copy: u8,
+        cas_applied: u8,
+        hybrid_mask_applied: u8,
+        _pad0: u8,
     }
 
     /// RAII guard guaranteeing heap buffers allocated in `mac_vt.m` are freed exactly once.
@@ -383,6 +402,23 @@ mod ffi {
             presenter: *mut OpaqueMetalPresenter,
             pb: *mut OpaqueCvPixelBuffer,
             out_info: *mut RawMetalPresentOut,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        fn unbezel_metal_presenter_compose_hybrid_cas(
+            presenter: *mut OpaqueMetalPresenter,
+            pb: *mut OpaqueCvPixelBuffer,
+            lossless_rgba: *const u8,
+            lossless_rgba_len: usize,
+            tile_mask_r8: *const u8,
+            mask_cols: u32,
+            mask_rows: u32,
+            tile_size: u32,
+            cas_sharpness: f32,
+            dst_rgba: *mut u8,
+            dst_rgba_len: usize,
+            out_info: *mut RawMetalComposeOut,
             err_buf: *mut c_char,
             err_buf_len: usize,
         ) -> i32;
@@ -1309,6 +1345,86 @@ mod ffi {
             })
         }
 
+        pub(super) fn compose_hybrid_cas(
+            &self,
+            pb: &CvPixelBufferHandle,
+            lossless_rgba: Option<&[u8]>,
+            tile_mask_r8: Option<(&[u8], u32, u32, u32)>,
+            cas_sharpness: f32,
+            dst_rgba: Option<&mut [u8]>,
+        ) -> HwResult<GpuComposeTiming> {
+            let (lossless_ptr, lossless_len, mask_ptr, mask_cols, mask_rows, tile_size) = match (
+                lossless_rgba,
+                tile_mask_r8,
+            ) {
+                (Some(rgba), Some((mask, cols, rows, tsz))) => {
+                    let expected_mask = (cols as usize).saturating_mul(rows as usize);
+                    if cols == 0 || rows == 0 || tsz == 0 || mask.len() < expected_mask {
+                        return Err(HwError::InvalidInput(format!(
+                            "invalid R8UI tile mask: len={} cols={cols} rows={rows} tile_size={tsz}",
+                            mask.len()
+                        )));
+                    }
+                    (rgba.as_ptr(), rgba.len(), mask.as_ptr(), cols, rows, tsz)
+                }
+                (None, None) => (ptr::null(), 0, ptr::null(), 0, 0, 0),
+                _ => {
+                    return Err(HwError::InvalidInput(
+                        "lossless_rgba and tile_mask_r8 must either both be Some or both be None"
+                            .to_owned(),
+                    ));
+                }
+            };
+            let (dst_ptr, dst_len) = match dst_rgba {
+                Some(buf) => (buf.as_mut_ptr(), buf.len()),
+                None => (ptr::null_mut(), 0),
+            };
+
+            let mut raw = RawMetalComposeOut::default();
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: All pointers and lengths are validated above and remain live for the
+            // synchronous Metal compute call; `UnbezelMetalPresenter` serializes internally.
+            let status = unsafe {
+                unbezel_metal_presenter_compose_hybrid_cas(
+                    self.ptr.as_ptr(),
+                    pb.as_raw(),
+                    lossless_ptr,
+                    lossless_len,
+                    mask_ptr,
+                    mask_cols,
+                    mask_rows,
+                    tile_size,
+                    cas_sharpness,
+                    dst_ptr,
+                    dst_len,
+                    &raw mut raw,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if status != UNBEZEL_VT_OK {
+                return Err(map_status(
+                    status,
+                    &err_buf,
+                    "Metal hybrid mask + CAS GPU compose failed",
+                ));
+            }
+            Ok(GpuComposeTiming {
+                bind_latency_us: raw.bind_latency_us,
+                gpu_compose_us: raw.gpu_compose_us,
+                readback_us: raw.readback_us,
+                total_us: raw.total_us,
+                width: raw.width,
+                height: raw.height,
+                surface_id: raw.iosurface_id,
+                zero_copy: raw.zero_copy != 0,
+                cas_applied: raw.cas_applied != 0,
+                hybrid_mask_applied: raw.hybrid_mask_applied != 0,
+                sharp_tiles: raw.sharp_tiles,
+                video_tiles: raw.video_tiles,
+            })
+        }
+
         pub(super) fn flush(&self) {
             // SAFETY: `self.ptr` is live and internally mutex-synchronized.
             unsafe { unbezel_metal_presenter_flush(self.ptr.as_ptr()) };
@@ -1504,6 +1620,39 @@ impl MacMetalSurfacePresenter {
             ));
         };
         let timing = self.handle.present(&mac_surface.handle)?;
+        self.presented_frames.fetch_add(1, Ordering::Relaxed);
+        Ok(timing)
+    }
+
+    /// Executes single-pass GPU compositing directly over `video_surface`'s zero-copy `IOSurface`
+    /// planes (`BGRA8`, `NV12`, `P010`, `YUV444-8`, `YUV444-10`):
+    /// - Optionally composites crisp lossless `Compositor` pixels (`lossless_rgba`) wherever
+    ///   `tile_mask_r8` is `0`, preserving pixel-exact text/UI with zero blur.
+    /// - Runs BT.709/BT.2020 YUV->RGB + AMD `FidelityFX` Contrast-Adaptive Sharpening (`cas_sharpness`
+    ///   in `0.0..=1.0`) on video tiles (`mask != 0` or pure video mode).
+    /// - Keeps the composed `RGBA8Unorm` result in unified Metal memory (and optionally copies into
+    ///   `dst_rgba` when supplied).
+    pub fn compose_hybrid_cas(
+        &self,
+        video_surface: &dyn FrameSurface,
+        lossless_rgba: Option<&[u8]>,
+        tile_mask_r8: Option<(&[u8], u32, u32, u32)>,
+        cas_sharpness: f32,
+        dst_rgba: Option<&mut [u8]>,
+    ) -> HwResult<GpuComposeTiming> {
+        let Some(mac_surface) = video_surface.as_any().downcast_ref::<MacSurface>() else {
+            return Err(HwError::Unsupported(
+                "MacMetalSurfacePresenter::compose_hybrid_cas requires an IOSurface-backed MacSurface"
+                    .to_owned(),
+            ));
+        };
+        let timing = self.handle.compose_hybrid_cas(
+            &mac_surface.handle,
+            lossless_rgba,
+            tile_mask_r8,
+            cas_sharpness,
+            dst_rgba,
+        )?;
         self.presented_frames.fetch_add(1, Ordering::Relaxed);
         Ok(timing)
     }

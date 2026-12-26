@@ -337,7 +337,13 @@ pub enum TileEncoding {
     YCoCgRPaletteRle = 2,
     /// Solid-color rectangle fill (payload is 4 bytes of BGRA8/RGBA8 color).
     SolidFill = 3,
+    /// 4-byte reference (`[slot_u16_le, tag16_le]`) into the synchronized 1024-slot cross-frame
+    /// tile history cache (`TILE_HISTORY_REF_LEN` bytes).
+    HistoryRef = 4,
 }
+
+/// Exact payload length in bytes of a [`TileEncoding::HistoryRef`] damage tile.
+pub const TILE_HISTORY_REF_LEN: usize = 4;
 
 impl TileEncoding {
     /// Returns the wire discriminant byte.
@@ -354,6 +360,7 @@ impl TileEncoding {
             1 => Ok(Self::YCoCgRLossless),
             2 => Ok(Self::YCoCgRPaletteRle),
             3 => Ok(Self::SolidFill),
+            4 => Ok(Self::HistoryRef),
             other => Err(ProtoError::UnknownTileEncoding(other)),
         }
     }
@@ -382,6 +389,9 @@ impl TileFlags {
     pub const ALPHA_OPAQUE: Self = Self(0x02);
     /// Channel order is BGRA (when clear, channel order is RGBA).
     pub const BGR_ORDER: Self = Self(0x04);
+    /// Instructs the receiver to commit the decoded tile pixels into the synchronized
+    /// 1024-slot cross-frame tile history cache for future 4-byte [`TileEncoding::HistoryRef`] hits.
+    pub const HISTORY_INSERT: Self = Self(0x08);
 
     /// Wraps a raw flags byte.
     #[inline]

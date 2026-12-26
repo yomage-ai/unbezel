@@ -21,6 +21,7 @@
 pub mod classifier;
 pub mod codec;
 pub mod compositor;
+pub mod history;
 pub mod scroll;
 pub mod tile;
 pub mod workload;
@@ -29,9 +30,15 @@ use thiserror::Error;
 
 use crate::classifier::{ClassifierConfig, TileClass, TileClassifier};
 use crate::codec::{
-    CodecError, CodecModePreference, DamageTileHeader, TileCodec, TileCodecScratch,
+    CodecError, CodecModePreference, DamageTileHeader, TileCodec, TileCodecScratch, TileEncoding,
+    TileFlags,
 };
 use crate::compositor::{Compositor, CompositorError};
+use crate::history::{
+    CpuOverloadBreaker, CpuOverloadConfig, CpuOverloadState, DEFAULT_TILE_HISTORY_ARENA_BYTES,
+    SenderHistoryLookup, SenderTileHistoryCache, TILE_HISTORY_MAX_TILE_BYTES,
+    TILE_HISTORY_REF_PAYLOAD_LEN, encode_history_ref_payload,
+};
 use crate::scroll::{
     BlitOp, MoveRect, ScrollConfig, ScrollDetector, tighten_dirty_rect_after_blits,
 };
@@ -86,6 +93,15 @@ pub struct HybridConfig {
     pub classifier: ClassifierConfig,
     /// Micro-tile codec mode preference.
     pub codec_mode: CodecModePreference,
+    /// Enable the synchronized 1024-slot cross-frame tile history cache (`TileEncoding::HistoryRef`).
+    /// When enabled, recurring tiles (e.g. IDE tab/window switching) emit a 4-byte reference
+    /// instead of re-encoding & transmitting kilobytes of lossless pixels.
+    pub enable_tile_history_cache: bool,
+    /// Flat ring-arena capacity in bytes mirrored by the 1024-slot tile history cache
+    /// (default `16 MiB`; must match the receiver compositor's history arena size).
+    pub tile_history_arena_bytes: usize,
+    /// Deterministic CPU overload circuit breaker configuration.
+    pub cpu_overload: CpuOverloadConfig,
 }
 
 impl Default for HybridConfig {
@@ -104,6 +120,9 @@ impl Default for HybridConfig {
             scroll: ScrollConfig::default(),
             classifier: ClassifierConfig::default(),
             codec_mode: CodecModePreference::Auto,
+            enable_tile_history_cache: true,
+            tile_history_arena_bytes: DEFAULT_TILE_HISTORY_ARENA_BYTES,
+            cpu_overload: CpuOverloadConfig::default(),
         }
     }
 }
@@ -168,6 +187,15 @@ impl<'a> FrameUpdate<'a> {
         self.damage_tiles
             .iter()
             .filter(|t| t.is_settle_refine)
+            .count()
+    }
+
+    /// Count of `DamageTile`s emitted as 4-byte [`TileEncoding::HistoryRef`] cache hits.
+    #[inline]
+    pub fn history_ref_count(&self) -> usize {
+        self.damage_tiles
+            .iter()
+            .filter(|t| t.header.encoding == TileEncoding::HistoryRef)
             .count()
     }
 
@@ -297,6 +325,8 @@ pub struct HybridEncoder {
     classifier: TileClassifier,
     codec: TileCodec,
     codec_scratch: TileCodecScratch,
+    history_cache: SenderTileHistoryCache,
+    cpu_overload: CpuOverloadBreaker,
     prev_frame: Vec<u8>,
     has_prev_frame: bool,
     // Reusable per-frame output/scratch buffers (zero alloc on steady state).
@@ -324,6 +354,8 @@ impl HybridEncoder {
         let codec = TileCodec::with_preference(config.codec_mode);
         let max_tile_px = (config.max_tile_merge_area as usize).max(65_536);
         let codec_scratch = TileCodecScratch::with_max_pixels(max_tile_px);
+        let history_cache = SenderTileHistoryCache::new(config.tile_history_arena_bytes);
+        let cpu_overload = CpuOverloadBreaker::new(config.cpu_overload);
         let frame_bytes = (width as usize) * (height as usize) * BYTES_PER_PIXEL;
 
         Ok(Self {
@@ -336,6 +368,8 @@ impl HybridEncoder {
             classifier,
             codec,
             codec_scratch,
+            history_cache,
+            cpu_overload,
             prev_frame: vec![0u8; frame_bytes],
             has_prev_frame: false,
             blits: Vec::with_capacity(config.scroll.max_blits_per_frame.max(4)),
@@ -352,7 +386,52 @@ impl HybridEncoder {
     pub fn reset(&mut self) {
         self.grid.reset();
         self.classifier.reset();
+        self.history_cache.reset();
         self.has_prev_frame = false;
+    }
+
+    /// Reverts history-cache inserts committed during the most recent `encode_frame` call
+    /// (zero heap allocations). Call when the transport discards staged hybrid tiles in favor of
+    /// hardware video fallback so sender and receiver caches remain lock-step synchronized.
+    #[inline]
+    pub fn rollback_last_frame_history(&mut self) {
+        self.history_cache.rollback_frame();
+    }
+
+    /// Read-only access to the sender's synchronized 1024-slot tile history cache mirror.
+    #[inline]
+    pub const fn history_cache(&self) -> &SenderTileHistoryCache {
+        &self.history_cache
+    }
+
+    /// Read-only access to the deterministic CPU overload circuit breaker.
+    #[inline]
+    pub const fn cpu_overload(&self) -> &CpuOverloadBreaker {
+        &self.cpu_overload
+    }
+
+    /// Mutable access to the deterministic CPU overload circuit breaker.
+    #[inline]
+    pub fn cpu_overload_mut(&mut self) -> &mut CpuOverloadBreaker {
+        &mut self.cpu_overload
+    }
+
+    /// Records the observed lossless pass duration and tile count on the CPU overload breaker.
+    #[inline]
+    pub fn record_encode_pass(
+        &mut self,
+        elapsed_us: u64,
+        tile_count: usize,
+        now_ms: u64,
+    ) -> CpuOverloadState {
+        self.cpu_overload
+            .record_pass(elapsed_us, tile_count, now_ms)
+    }
+
+    /// Returns `true` when the CPU overload circuit breaker is tripped at `now_ms`.
+    #[inline]
+    pub const fn is_cpu_overloaded(&self, now_ms: u64) -> bool {
+        self.cpu_overload.is_tripped(now_ms)
     }
 
     /// Returns a read-only view of the active [`HybridConfig`].
@@ -520,6 +599,7 @@ impl HybridEncoder {
             &mut self.classifier,
             self.codec,
             &mut self.codec_scratch,
+            &mut self.history_cache,
             &mut self.blits,
             &mut self.text_rects,
             &mut self.settle_rects,
@@ -546,6 +626,7 @@ impl HybridEncoder {
             &mut self.classifier,
             self.codec,
             &mut self.codec_scratch,
+            &mut self.history_cache,
             &mut self.blits,
             &mut self.text_rects,
             &mut self.settle_rects,
@@ -568,6 +649,7 @@ fn encode_core_fields(
     classifier: &mut TileClassifier,
     codec: TileCodec,
     codec_scratch: &mut TileCodecScratch,
+    history_cache: &mut SenderTileHistoryCache,
     blits: &mut Vec<BlitOp>,
     text_rects: &mut Vec<Rect>,
     settle_rects: &mut Vec<Rect>,
@@ -585,6 +667,7 @@ fn encode_core_fields(
     video_regions.clear();
     damage_tiles.clear();
     tile_payload_arena.clear();
+    history_cache.begin_frame();
 
     // Step 1: Ultra-fast sequential row-streaming 64-bit tile hashing & diff.
     let dirty_count = grid.diff_frame(curr)?;
@@ -650,14 +733,17 @@ fn encode_core_fields(
         return Ok(true);
     }
 
-    // Step 5: Encode lossless 4:4:4 YCoCg-R DamageTiles into contiguous zero-alloc arena.
+    // Step 5: Encode lossless 4:4:4 YCoCg-R DamageTiles (or 4-byte HistoryRef cache hits) into
+    // the contiguous zero-alloc arena.
     encode_rect_batch(
         codec,
         curr,
         text_rects,
         config.max_tile_merge_area,
+        config.enable_tile_history_cache,
         false,
         codec_scratch,
+        history_cache,
         tile_tmp_buf,
         tile_payload_arena,
         damage_tiles,
@@ -667,8 +753,10 @@ fn encode_core_fields(
         curr,
         settle_rects,
         config.max_tile_merge_area,
+        config.enable_tile_history_cache,
         true,
         codec_scratch,
+        history_cache,
         tile_tmp_buf,
         tile_payload_arena,
         damage_tiles,
@@ -683,16 +771,18 @@ fn encode_rect_batch(
     curr: FrameView<'_>,
     rects: &[Rect],
     max_tile_area: u64,
+    enable_history_cache: bool,
     is_settle_refine: bool,
     codec_scratch: &mut TileCodecScratch,
+    history_cache: &mut SenderTileHistoryCache,
     tile_tmp_buf: &mut Vec<u8>,
     tile_payload_arena: &mut Vec<u8>,
     damage_tiles: &mut Vec<EncodedTileRef>,
 ) -> Result<(), HybridError> {
     let extra_flags = if is_settle_refine {
-        crate::codec::TileFlags::SETTLE_REFINEMENT
+        TileFlags::SETTLE_REFINEMENT
     } else {
-        crate::codec::TileFlags::NONE
+        TileFlags::NONE
     };
     let area_cap = max_tile_area.max(64);
     for &rect in rects {
@@ -710,6 +800,69 @@ fn encode_rect_batch(
         while y < rect.bottom() {
             let h = strip_h.min(rect.bottom() - y);
             let sub = Rect::new(rect.x, y, rect.width, h);
+            let sub_bytes = (sub.width as usize) * (sub.height as usize) * BYTES_PER_PIXEL;
+            let cache_eligible =
+                enable_history_cache && sub_bytes > 0 && sub_bytes <= TILE_HISTORY_MAX_TILE_BYTES;
+
+            if cache_eligible {
+                match history_cache.lookup(curr, sub) {
+                    SenderHistoryLookup::Hit { slot, tag16 } => {
+                        let ref_bytes = encode_history_ref_payload(slot, tag16);
+                        let offset = tile_payload_arena.len();
+                        tile_payload_arena.extend_from_slice(&ref_bytes);
+                        let header = DamageTileHeader::new(
+                            sub.x as u16,
+                            sub.y as u16,
+                            sub.width as u16,
+                            sub.height as u16,
+                            TileEncoding::HistoryRef,
+                            extra_flags,
+                            TILE_HISTORY_REF_PAYLOAD_LEN as u16,
+                        );
+                        damage_tiles.push(EncodedTileRef {
+                            header,
+                            offset,
+                            len: TILE_HISTORY_REF_PAYLOAD_LEN,
+                            is_settle_refine,
+                        });
+                        y += h;
+                        continue;
+                    }
+                    SenderHistoryLookup::Miss { slot, h1, h2 } => {
+                        let mut header = codec.encode_tile_with_flags(
+                            curr,
+                            sub,
+                            extra_flags,
+                            codec_scratch,
+                            tile_tmp_buf,
+                        )?;
+                        // Solid fills are already 4-7 bytes on wire; skip caching them so all
+                        // 1024 slots stay dedicated to complex text/UI tiles.
+                        if header.encoding != TileEncoding::SolidFill
+                            && history_cache.commit_insert(
+                                slot,
+                                h1,
+                                h2,
+                                header.width,
+                                header.height,
+                            )
+                        {
+                            header.flags |= TileFlags::HISTORY_INSERT;
+                        }
+                        let offset = tile_payload_arena.len();
+                        tile_payload_arena.extend_from_slice(tile_tmp_buf);
+                        damage_tiles.push(EncodedTileRef {
+                            header,
+                            offset,
+                            len: tile_tmp_buf.len(),
+                            is_settle_refine,
+                        });
+                        y += h;
+                        continue;
+                    }
+                }
+            }
+
             let header = codec.encode_tile_with_flags(
                 curr,
                 sub,
