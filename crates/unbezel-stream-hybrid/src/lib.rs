@@ -1,0 +1,714 @@
+//! `unbezel-stream-hybrid` — Phase 4 Desktop 100x Bandwidth & 4:4:4 Pixel-Sharp Hybrid Engine.
+//!
+//! Pure safe Rust (`#![forbid(unsafe_code)]`) hybrid desktop compression pipeline combining:
+//! 1. [`tile`] — Tile grid partitioning, SIMD-friendly deterministic 64-bit tile hashing,
+//!    zero-byte static-idle detection, and tight dirty-rect coalescing.
+//! 2. [`scroll`] — Fast `ScrollDetector` & 16-byte `BlitOp` planner accepting OS `MoveRect`
+//!    hints (Windows DXGI) or running `< 1 ms` rolling band-hash scroll detection (macOS SCK).
+//! 3. [`classifier`] — Content-Adaptive Region Classifier routing sharp text/UI/scrolled tiles
+//!    to lossless 4:4:4 `DamageTile`s and sustained high-entropy video regions to hardware
+//!    video slices, with automatic 1-frame 4:4:4 settle refinement when motion stops.
+//! 4. [`codec`] — Ultra-fast bit-exact lossless 4:4:4 `YCoCg-R` micro-tile codec with spatial
+//!    prediction (`None`/`Left`/`Up`/`Paeth`) and fast RLE+LZ77 entropy coding using reusable
+//!    zero-allocation scratch buffers.
+//! 5. [`compositor`] — Receiver persistent framebuffer compositor applying overlapping `BlitOp`s
+//!    and `DamageTile` patches plus LRU cursor shape caching.
+//! 6. [`workload`] — Realistic deterministic 1080p & 4K desktop workload generator and
+//!    honest benchmark suite against real PNG and 20 Mbps full-frame baselines.
+
+#![forbid(unsafe_code)]
+
+pub mod classifier;
+pub mod codec;
+pub mod compositor;
+pub mod scroll;
+pub mod tile;
+pub mod workload;
+
+use thiserror::Error;
+
+use crate::classifier::{ClassifierConfig, TileClass, TileClassifier};
+use crate::codec::{
+    CodecError, CodecModePreference, DamageTileHeader, TileCodec, TileCodecScratch,
+};
+use crate::compositor::{Compositor, CompositorError};
+use crate::scroll::{
+    BlitOp, MoveRect, ScrollConfig, ScrollDetector, tighten_dirty_rect_after_blits,
+};
+use crate::tile::{
+    BYTES_PER_PIXEL, DEFAULT_TILE_SIZE, FrameView, PixelFormat, Rect, TileError, TileGrid,
+    coalesce_nearby_rects, merge_adjacent_rects,
+};
+
+/// USP v1 packet header size in bytes (used for realistic wire-byte accounting).
+pub const USP_PACKET_HEADER_BYTES: usize = 16;
+
+/// Assumed UDP payload MTU in bytes for multi-packet wire framing overhead accounting.
+pub const USP_PAYLOAD_MTU_BYTES: usize = 1200;
+
+/// Errors produced by `HybridEncoder`.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum HybridError {
+    /// Tile grid or frame view validation error.
+    #[error(transparent)]
+    Tile(#[from] TileError),
+    /// Micro-tile codec error.
+    #[error(transparent)]
+    Codec(#[from] CodecError),
+    /// Previous and current frame dimensions or formats did not match.
+    #[error("previous frame does not match current frame dimensions or pixel format")]
+    FrameMismatch,
+}
+
+/// Configuration for `HybridEncoder`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HybridConfig {
+    /// Tile grid side length in pixels (`32` or `64`, default `64`).
+    pub tile_size: u32,
+    /// Enable automatic scroll detection when OS `MoveRect` hints are not supplied.
+    pub enable_scroll_detection: bool,
+    /// Enable routing sustained high-entropy video regions to `video_regions` (`MotionVideo`).
+    /// Set `false` for pure 4:4:4 lossless desktop mode across all regions.
+    pub enable_video_routing: bool,
+    /// Shrink dirty tiles to tight pixel bounding rects of actual post-blit differences.
+    pub tighten_dirty_rects: bool,
+    /// Maximum width of a coalesced `DamageTile` rect.
+    pub max_tile_merge_width: u32,
+    /// Maximum height of a coalesced `DamageTile` rect.
+    pub max_tile_merge_height: u32,
+    /// Maximum pixel area of a coalesced `DamageTile` rect (keeps scratch bounded).
+    pub max_tile_merge_area: u64,
+    /// Maximum slack background area allowed when coalescing nearby text rects on one band.
+    pub coalesce_slack_area: u64,
+    /// Scroll detector configuration.
+    pub scroll: ScrollConfig,
+    /// Content classifier configuration.
+    pub classifier: ClassifierConfig,
+    /// Micro-tile codec mode preference.
+    pub codec_mode: CodecModePreference,
+}
+
+impl Default for HybridConfig {
+    fn default() -> Self {
+        Self {
+            tile_size: DEFAULT_TILE_SIZE,
+            enable_scroll_detection: true,
+            enable_video_routing: true,
+            tighten_dirty_rects: true,
+            max_tile_merge_width: 3840,
+            max_tile_merge_height: 256,
+            max_tile_merge_area: 65_536,
+            coalesce_slack_area: 8_192,
+            scroll: ScrollConfig::default(),
+            classifier: ClassifierConfig::default(),
+            codec_mode: CodecModePreference::Auto,
+        }
+    }
+}
+
+/// Metadata indexing one encoded lossless `DamageTile` inside the reusable payload arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodedTileRef {
+    /// Wire-ready 12-byte header.
+    pub header: DamageTileHeader,
+    /// Byte offset inside the frame's payload arena.
+    pub offset: usize,
+    /// Byte length inside the frame's payload arena.
+    pub len: usize,
+    /// `true` if this tile was triggered by 1-frame settle refinement after video motion stopped.
+    pub is_settle_refine: bool,
+}
+
+/// Non-idle frame update borrowing zero-allocation buffers from `HybridEncoder`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameUpdate<'a> {
+    blits: &'a [BlitOp],
+    damage_tiles: &'a [EncodedTileRef],
+    payload_arena: &'a [u8],
+    video_regions: &'a [Rect],
+}
+
+impl<'a> FrameUpdate<'a> {
+    /// Planned 16-byte `BlitOp` moves (must be applied on receiver BEFORE `damage_tiles`).
+    #[inline]
+    pub const fn blits(&self) -> &'a [BlitOp] {
+        self.blits
+    }
+
+    /// Encoded `DamageTile` descriptors.
+    #[inline]
+    pub const fn damage_tile_refs(&self) -> &'a [EncodedTileRef] {
+        self.damage_tiles
+    }
+
+    /// Number of lossless 4:4:4 `DamageTile` patches.
+    #[inline]
+    pub const fn damage_tile_count(&self) -> usize {
+        self.damage_tiles.len()
+    }
+
+    /// Iterates `(header, payload_bytes, is_settle_refine)` for every lossless `DamageTile`.
+    #[inline]
+    pub fn damage_tiles(&self) -> impl Iterator<Item = (DamageTileHeader, &'a [u8], bool)> + 'a {
+        let arena = self.payload_arena;
+        self.damage_tiles.iter().map(move |t| {
+            (
+                t.header,
+                &arena[t.offset..t.offset + t.len],
+                t.is_settle_refine,
+            )
+        })
+    }
+
+    /// Count of `DamageTile`s emitted specifically for 1-frame settle refinement.
+    #[inline]
+    pub fn settle_refine_count(&self) -> usize {
+        self.damage_tiles
+            .iter()
+            .filter(|t| t.is_settle_refine)
+            .count()
+    }
+
+    /// Merged `MotionVideo` bounding rectangles routed to the hardware video encoder.
+    #[inline]
+    pub const fn video_regions(&self) -> &'a [Rect] {
+        self.video_regions
+    }
+
+    /// Total raw hybrid binary bytes (`BlitOp`s + `DamageTileHeader`s + compressed tile payloads),
+    /// excluding transport packet headers.
+    pub fn raw_hybrid_bytes(&self) -> usize {
+        let blit_bytes = self.blits.len() * BlitOp::WIRE_SIZE;
+        let tile_bytes: usize = self
+            .damage_tiles
+            .iter()
+            .map(|t| DamageTileHeader::WIRE_SIZE + t.len)
+            .sum();
+        blit_bytes + tile_bytes
+    }
+
+    /// Total realistic USP wire bytes for the hybrid control/lossless stream, including
+    /// 16-byte USP packet headers per MTU datagram (`1200 B` payload MTU).
+    pub fn wire_bytes(&self) -> usize {
+        let mut total = 0usize;
+        if !self.blits.is_empty() {
+            let blit_payload = self.blits.len() * BlitOp::WIRE_SIZE;
+            let pkts = blit_payload.div_ceil(USP_PAYLOAD_MTU_BYTES);
+            total += blit_payload + pkts * USP_PACKET_HEADER_BYTES;
+        }
+        if !self.damage_tiles.is_empty() {
+            let tile_payload: usize = self
+                .damage_tiles
+                .iter()
+                .map(|t| DamageTileHeader::WIRE_SIZE + t.len)
+                .sum();
+            let pkts = tile_payload.div_ceil(USP_PAYLOAD_MTU_BYTES);
+            total += tile_payload + pkts * USP_PACKET_HEADER_BYTES;
+        }
+        total
+    }
+}
+
+/// Output plan emitted by `HybridEncoder` for a single frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePlan<'a> {
+    /// Zero tiles changed and no settle refinement pending -> **0 bytes on wire**.
+    Idle,
+    /// Delta update with `BlitOp`s, lossless 4:4:4 `DamageTile`s, and/or `MotionVideo` slices.
+    Update(FrameUpdate<'a>),
+}
+
+impl FramePlan<'_> {
+    /// Returns `true` if this frame is `Idle` (0 wire bytes).
+    #[inline]
+    pub const fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    /// Returns exact USP wire bytes (`0` for `FramePlan::Idle`).
+    #[inline]
+    pub fn wire_bytes(&self) -> usize {
+        match self {
+            Self::Idle => 0,
+            Self::Update(u) => u.wire_bytes(),
+        }
+    }
+
+    /// Returns raw hybrid payload bytes excluding USP packet headers (`0` for `Idle`).
+    #[inline]
+    pub fn raw_hybrid_bytes(&self) -> usize {
+        match self {
+            Self::Idle => 0,
+            Self::Update(u) => u.raw_hybrid_bytes(),
+        }
+    }
+}
+
+/// Applies a [`FramePlan`] to a [`Compositor`] in strict order (`BlitOp`s before `DamageTile`s)
+/// with zero heap allocations in steady state.
+pub fn apply_frame_plan(
+    compositor: &mut Compositor,
+    plan: FramePlan<'_>,
+) -> Result<(), CompositorError> {
+    match plan {
+        FramePlan::Idle => Ok(()),
+        FramePlan::Update(update) => {
+            for &op in update.blits() {
+                compositor.apply_blit(op)?;
+            }
+            for (header, payload, _is_settle) in update.damage_tiles() {
+                compositor.apply_damage_tile(header, payload)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Snapshot of internal reusable buffer `(ptr, capacity)` pairs for zero-allocation testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferSnapshot {
+    /// `(ptr, cap)` of the encoded tile payload arena.
+    pub payload_arena: (usize, usize),
+    /// `(ptr, cap)` of the damage tile descriptor vector.
+    pub damage_tiles: (usize, usize),
+    /// `(ptr, cap)` of the blit operation vector.
+    pub blits: (usize, usize),
+    /// `(ptr, cap)` of the text rect scratch vector.
+    pub text_rects: (usize, usize),
+    /// `(ptr, cap)` of the settle rect scratch vector.
+    pub settle_rects: (usize, usize),
+    /// `(ptr, cap)` of the video region vector.
+    pub video_regions: (usize, usize),
+    /// `(ptr, cap)` of the temporary single-tile encoding buffer.
+    pub tile_tmp_buf: (usize, usize),
+}
+
+/// Stateful, zero-allocation steady-state hybrid desktop encoder.
+#[derive(Debug, Clone)]
+pub struct HybridEncoder {
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    config: HybridConfig,
+    grid: TileGrid,
+    scroll: ScrollDetector,
+    classifier: TileClassifier,
+    codec: TileCodec,
+    codec_scratch: TileCodecScratch,
+    prev_frame: Vec<u8>,
+    has_prev_frame: bool,
+    // Reusable per-frame output/scratch buffers (zero alloc on steady state).
+    blits: Vec<BlitOp>,
+    text_rects: Vec<Rect>,
+    settle_rects: Vec<Rect>,
+    video_regions: Vec<Rect>,
+    damage_tiles: Vec<EncodedTileRef>,
+    tile_tmp_buf: Vec<u8>,
+    tile_payload_arena: Vec<u8>,
+}
+
+impl HybridEncoder {
+    /// Creates a new `HybridEncoder` pre-allocated for `width x height` frames.
+    pub fn new(
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        config: HybridConfig,
+    ) -> Result<Self, HybridError> {
+        let grid = TileGrid::new(width, height, config.tile_size)?;
+        let tile_count = grid.tile_count();
+        let scroll = ScrollDetector::new(width, height, config.scroll);
+        let classifier = TileClassifier::new(grid.cols(), grid.rows(), config.classifier);
+        let codec = TileCodec::with_preference(config.codec_mode);
+        let max_tile_px = (config.max_tile_merge_area as usize).max(65_536);
+        let codec_scratch = TileCodecScratch::with_max_pixels(max_tile_px);
+        let frame_bytes = (width as usize) * (height as usize) * BYTES_PER_PIXEL;
+
+        Ok(Self {
+            width,
+            height,
+            format,
+            config,
+            grid,
+            scroll,
+            classifier,
+            codec,
+            codec_scratch,
+            prev_frame: vec![0u8; frame_bytes],
+            has_prev_frame: false,
+            blits: Vec::with_capacity(config.scroll.max_blits_per_frame.max(4)),
+            text_rects: Vec::with_capacity(tile_count),
+            settle_rects: Vec::with_capacity(tile_count),
+            video_regions: Vec::with_capacity(tile_count),
+            damage_tiles: Vec::with_capacity(tile_count),
+            tile_tmp_buf: Vec::with_capacity(max_tile_px * 4 + 256),
+            tile_payload_arena: Vec::with_capacity(frame_bytes.clamp(262_144, 4 * 1024 * 1024)),
+        })
+    }
+
+    /// Resets encoder state so the next frame is encoded as a full keyframe.
+    pub fn reset(&mut self) {
+        self.grid.reset();
+        self.classifier.reset();
+        self.has_prev_frame = false;
+    }
+
+    /// Returns a snapshot of internal buffer pointers and capacities for zero-alloc auditing.
+    pub fn buffer_snapshot(&self) -> BufferSnapshot {
+        BufferSnapshot {
+            payload_arena: (
+                self.tile_payload_arena.as_ptr() as usize,
+                self.tile_payload_arena.capacity(),
+            ),
+            damage_tiles: (
+                self.damage_tiles.as_ptr() as usize,
+                self.damage_tiles.capacity(),
+            ),
+            blits: (self.blits.as_ptr() as usize, self.blits.capacity()),
+            text_rects: (
+                self.text_rects.as_ptr() as usize,
+                self.text_rects.capacity(),
+            ),
+            settle_rects: (
+                self.settle_rects.as_ptr() as usize,
+                self.settle_rects.capacity(),
+            ),
+            video_regions: (
+                self.video_regions.as_ptr() as usize,
+                self.video_regions.capacity(),
+            ),
+            tile_tmp_buf: (
+                self.tile_tmp_buf.as_ptr() as usize,
+                self.tile_tmp_buf.capacity(),
+            ),
+        }
+    }
+
+    /// Encodes `curr` using the encoder's internally retained previous frame copy.
+    ///
+    /// Pass OS `move_hints` on Windows DXGI Desktop Duplication, or `&[]` on macOS SCK to
+    /// run automatic `< 1 ms` band-hash scroll detection.
+    pub fn encode_frame(
+        &mut self,
+        curr: FrameView<'_>,
+        move_hints: &[MoveRect],
+    ) -> Result<FramePlan<'_>, HybridError> {
+        if curr.width != self.width || curr.height != self.height || curr.format != self.format {
+            return Err(HybridError::FrameMismatch);
+        }
+
+        // Borrow `prev_frame` via split-field execution inside `encode_inner`.
+        let prev_ready = self.has_prev_frame;
+        let result_is_idle = self.encode_with_internal_prev(prev_ready, curr, move_hints)?;
+
+        // Update retained previous frame ONLY on changed regions (or full copy on initial frame).
+        if !prev_ready {
+            copy_frame_into_tight(&mut self.prev_frame, curr);
+            self.has_prev_frame = true;
+        } else if !result_is_idle {
+            update_prev_frame_incremental(
+                &mut self.prev_frame,
+                self.width,
+                curr,
+                &self.blits,
+                &self.text_rects,
+                &self.video_regions,
+            );
+        }
+
+        if result_is_idle {
+            Ok(FramePlan::Idle)
+        } else {
+            Ok(FramePlan::Update(FrameUpdate {
+                blits: &self.blits,
+                damage_tiles: &self.damage_tiles,
+                payload_arena: &self.tile_payload_arena,
+                video_regions: &self.video_regions,
+            }))
+        }
+    }
+
+    /// Zero-copy-prev variant for double-buffered capture rings where the caller already
+    /// holds `prev` and `curr` framebuffers (avoids copying the 8MB/33MB framebuffer).
+    pub fn encode_frame_with_prev(
+        &mut self,
+        prev: Option<FrameView<'_>>,
+        curr: FrameView<'_>,
+        move_hints: &[MoveRect],
+    ) -> Result<FramePlan<'_>, HybridError> {
+        if curr.width != self.width || curr.height != self.height || curr.format != self.format {
+            return Err(HybridError::FrameMismatch);
+        }
+        if let Some(p) = prev
+            && (p.width != curr.width || p.height != curr.height || p.format != curr.format)
+        {
+            return Err(HybridError::FrameMismatch);
+        }
+        let is_idle = self.encode_core(prev, curr, move_hints)?;
+        if is_idle {
+            Ok(FramePlan::Idle)
+        } else {
+            Ok(FramePlan::Update(FrameUpdate {
+                blits: &self.blits,
+                damage_tiles: &self.damage_tiles,
+                payload_arena: &self.tile_payload_arena,
+                video_regions: &self.video_regions,
+            }))
+        }
+    }
+
+    fn encode_with_internal_prev(
+        &mut self,
+        prev_ready: bool,
+        curr: FrameView<'_>,
+        move_hints: &[MoveRect],
+    ) -> Result<bool, HybridError> {
+        let prev_view = if prev_ready {
+            Some(FrameView {
+                pixels: &self.prev_frame,
+                width: self.width,
+                height: self.height,
+                stride: (self.width as usize) * BYTES_PER_PIXEL,
+                format: self.format,
+            })
+        } else {
+            None
+        };
+
+        // Split borrows cleanly: `self.prev_frame` is only read while other fields mutate.
+        encode_core_fields(
+            &self.config,
+            &mut self.grid,
+            &mut self.scroll,
+            &mut self.classifier,
+            self.codec,
+            &mut self.codec_scratch,
+            &mut self.blits,
+            &mut self.text_rects,
+            &mut self.settle_rects,
+            &mut self.video_regions,
+            &mut self.damage_tiles,
+            &mut self.tile_tmp_buf,
+            &mut self.tile_payload_arena,
+            prev_view,
+            curr,
+            move_hints,
+        )
+    }
+
+    fn encode_core(
+        &mut self,
+        prev: Option<FrameView<'_>>,
+        curr: FrameView<'_>,
+        move_hints: &[MoveRect],
+    ) -> Result<bool, HybridError> {
+        encode_core_fields(
+            &self.config,
+            &mut self.grid,
+            &mut self.scroll,
+            &mut self.classifier,
+            self.codec,
+            &mut self.codec_scratch,
+            &mut self.blits,
+            &mut self.text_rects,
+            &mut self.settle_rects,
+            &mut self.video_regions,
+            &mut self.damage_tiles,
+            &mut self.tile_tmp_buf,
+            &mut self.tile_payload_arena,
+            prev,
+            curr,
+            move_hints,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_core_fields(
+    config: &HybridConfig,
+    grid: &mut TileGrid,
+    scroll: &mut ScrollDetector,
+    classifier: &mut TileClassifier,
+    codec: TileCodec,
+    codec_scratch: &mut TileCodecScratch,
+    blits: &mut Vec<BlitOp>,
+    text_rects: &mut Vec<Rect>,
+    settle_rects: &mut Vec<Rect>,
+    video_regions: &mut Vec<Rect>,
+    damage_tiles: &mut Vec<EncodedTileRef>,
+    tile_tmp_buf: &mut Vec<u8>,
+    tile_payload_arena: &mut Vec<u8>,
+    prev: Option<FrameView<'_>>,
+    curr: FrameView<'_>,
+    move_hints: &[MoveRect],
+) -> Result<bool, HybridError> {
+    blits.clear();
+    text_rects.clear();
+    settle_rects.clear();
+    video_regions.clear();
+    damage_tiles.clear();
+    tile_payload_arena.clear();
+
+    // Step 1: Ultra-fast sequential row-streaming 64-bit tile hashing & diff.
+    let dirty_count = grid.diff_frame(curr)?;
+    if dirty_count == 0 && !classifier.has_active_video() {
+        return Ok(true);
+    }
+
+    // Step 2: Scroll detection & BlitOp planning + verified dirty subtraction.
+    if dirty_count > 0
+        && let Some(prev_view) = prev
+    {
+        if !move_hints.is_empty() {
+            scroll.plan_with_hints(prev_view, curr, grid, move_hints);
+        } else if config.enable_scroll_detection {
+            scroll.detect(prev_view, curr, grid);
+        }
+        for planned in scroll.planned_blits() {
+            blits.push(planned.op);
+        }
+    }
+
+    // Step 3: Content-adaptive region classification (TextUi vs MotionVideo vs SettleRefine).
+    let classified = classifier.classify_frame(curr, grid, blits);
+
+    for tile in classified {
+        match tile.class {
+            TileClass::MotionVideo if config.enable_video_routing => {
+                video_regions.push(tile.rect);
+            }
+            TileClass::SettleRefine => {
+                // Must cover full tile because receiver currently holds lossy 4:2:0 video.
+                settle_rects.push(tile.rect);
+            }
+            TileClass::TextUi | TileClass::MotionVideo => {
+                if let Some(prev_view) = prev {
+                    if config.tighten_dirty_rects {
+                        if let Some(tight) =
+                            tighten_dirty_rect_after_blits(prev_view, curr, tile.rect, blits)
+                        {
+                            text_rects.push(tight);
+                        }
+                    } else {
+                        text_rects.push(tile.rect);
+                    }
+                } else {
+                    text_rects.push(tile.rect);
+                }
+            }
+        }
+    }
+
+    // Step 4: Merge/coalesce adjacent dirty rects to eliminate header & palette fragmentation.
+    coalesce_nearby_rects(
+        text_rects,
+        config.max_tile_merge_width,
+        config.max_tile_merge_height,
+        config.max_tile_merge_area,
+        config.coalesce_slack_area,
+    );
+    merge_adjacent_rects(
+        settle_rects,
+        config.max_tile_merge_width,
+        config.max_tile_merge_height,
+        config.max_tile_merge_area,
+    );
+    merge_adjacent_rects(
+        video_regions,
+        curr.width,
+        curr.height,
+        u64::from(curr.width) * u64::from(curr.height),
+    );
+
+    if blits.is_empty()
+        && text_rects.is_empty()
+        && settle_rects.is_empty()
+        && video_regions.is_empty()
+    {
+        return Ok(true);
+    }
+
+    // Step 5: Encode lossless 4:4:4 YCoCg-R DamageTiles into contiguous zero-alloc arena.
+    for &rect in text_rects.iter() {
+        let header = codec.encode_tile(curr, rect, codec_scratch, tile_tmp_buf)?;
+        let offset = tile_payload_arena.len();
+        tile_payload_arena.extend_from_slice(tile_tmp_buf);
+        damage_tiles.push(EncodedTileRef {
+            header,
+            offset,
+            len: tile_tmp_buf.len(),
+            is_settle_refine: false,
+        });
+    }
+    for &rect in settle_rects.iter() {
+        let header = codec.encode_tile(curr, rect, codec_scratch, tile_tmp_buf)?;
+        let offset = tile_payload_arena.len();
+        tile_payload_arena.extend_from_slice(tile_tmp_buf);
+        damage_tiles.push(EncodedTileRef {
+            header,
+            offset,
+            len: tile_tmp_buf.len(),
+            is_settle_refine: true,
+        });
+    }
+
+    Ok(false)
+}
+
+fn copy_frame_into_tight(dst: &mut [u8], src: FrameView<'_>) {
+    let row_bytes = (src.width as usize) * BYTES_PER_PIXEL;
+    if src.stride == row_bytes {
+        dst.copy_from_slice(&src.pixels[..dst.len()]);
+    } else {
+        for y in 0..src.height {
+            let off = (y as usize) * row_bytes;
+            dst[off..off + row_bytes].copy_from_slice(src.row_bytes(y));
+        }
+    }
+}
+
+/// Incrementally synchronizes `prev_frame` with `curr` using the exact planned `BlitOp`s
+/// and dirty rectangles (avoiding an 8MB/33MB full-frame memcpy on small delta updates).
+fn update_prev_frame_incremental(
+    prev_frame: &mut [u8],
+    width: u32,
+    curr: FrameView<'_>,
+    blits: &[BlitOp],
+    text_rects: &[Rect],
+    video_regions: &[Rect],
+) {
+    let stride = (width as usize) * BYTES_PER_PIXEL;
+
+    for &op in blits {
+        let src_x = usize::from(op.src_x);
+        let src_y = usize::from(op.src_y);
+        let dst_x = usize::from(op.dst_x);
+        let dst_y = usize::from(op.dst_y);
+        let row_bytes = usize::from(op.width) * BYTES_PER_PIXEL;
+        let h = usize::from(op.height);
+        if dst_y <= src_y {
+            for row in 0..h {
+                let s = (src_y + row) * stride + src_x * BYTES_PER_PIXEL;
+                let d = (dst_y + row) * stride + dst_x * BYTES_PER_PIXEL;
+                prev_frame.copy_within(s..s + row_bytes, d);
+            }
+        } else {
+            for row in (0..h).rev() {
+                let s = (src_y + row) * stride + src_x * BYTES_PER_PIXEL;
+                let d = (dst_y + row) * stride + dst_x * BYTES_PER_PIXEL;
+                prev_frame.copy_within(s..s + row_bytes, d);
+            }
+        }
+    }
+
+    for &rect in text_rects.iter().chain(video_regions.iter()) {
+        let x_off = (rect.x as usize) * BYTES_PER_PIXEL;
+        let row_bytes = (rect.width as usize) * BYTES_PER_PIXEL;
+        for y in rect.y..rect.bottom() {
+            let src_row = curr.row_bytes(y);
+            let dst_off = (y as usize) * stride + x_off;
+            prev_frame[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&src_row[x_off..x_off + row_bytes]);
+        }
+    }
+}

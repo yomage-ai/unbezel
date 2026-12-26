@@ -3709,6 +3709,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbezel-stream-hybrid"
+version = "0.2.18"
+dependencies = [
+ "png",
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "unbezel-transport"
 version = "0.2.18"
 dependencies = [
