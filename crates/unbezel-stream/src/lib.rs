@@ -33,7 +33,7 @@ pub use cursor::{
     CURSOR_KIND_MOVE, CURSOR_KIND_SHAPE, CURSOR_MOVE_LEN, CURSOR_SHAPE_HDR_LEN, CursorPacket,
     CursorSenderCache, DEFAULT_CURSOR_CACHE_CAPACITY, SendCursorReport, compress_cursor_bgra_into,
     decode_cursor_packet, decompress_cursor_bgra_into, encode_cursor_move_into,
-    encode_cursor_shape_into,
+    encode_cursor_shape_into, validate_cursor_shape,
 };
 pub use error::{StreamError, StreamResult};
 pub use receiver::{ReceivedFrame, UspReceiver};

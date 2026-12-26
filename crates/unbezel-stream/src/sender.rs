@@ -38,7 +38,7 @@ use crate::audio::{
 };
 use crate::cursor::{
     CURSOR_MOVE_LEN, CursorSenderCache, SendCursorReport, compress_cursor_bgra_into,
-    encode_cursor_move_into, encode_cursor_shape_into,
+    encode_cursor_move_into, encode_cursor_shape_into, validate_cursor_shape,
 };
 use crate::error::{StreamError, StreamResult};
 use crate::packetizer::{
@@ -400,9 +400,7 @@ impl UspSender {
 
         let start = Instant::now();
         let seq = self.audio_seq;
-        self.audio_seq = self.audio_seq.wrapping_add(1);
         let fid = self.audio_frame_id;
-        self.audio_frame_id = frame_id_wrapping_add(self.audio_frame_id, 1);
 
         let audio_hdr = AudioFrameHeader {
             codec_tag: codec.codec_tag(),
@@ -439,7 +437,6 @@ impl UspSender {
         }
 
         let wire_seq = self.next_packet_seq;
-        self.next_packet_seq = self.next_packet_seq.wrapping_add(1);
         let mut flags = PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME;
         if self.transport.active_mtu() > 1500 {
             flags |= PacketFlags::JUMBO_MTU;
@@ -463,6 +460,12 @@ impl UspSender {
             &wire_hdr,
             &self.audio_payload_buf[..payload_len],
         )?;
+
+        // Commit sequence numbers ONLY after encode, MTU validation, and transmission succeed
+        // so failed sends never create phantom audio sequence gaps or spurious PLC.
+        self.audio_seq = seq.wrapping_add(1);
+        self.audio_frame_id = frame_id_wrapping_add(fid, 1);
+        self.next_packet_seq = wire_seq.wrapping_add(1);
 
         let wire_bytes = payload_len + MEDIA_OVERHEAD_LEN;
         self.audio_frames_sent += 1;
@@ -498,10 +501,7 @@ impl UspSender {
         encode_cursor_move_into(x, y, visible, shape_id, &mut payload)?;
 
         let seq = self.next_packet_seq;
-        self.next_packet_seq = self.next_packet_seq.wrapping_add(1);
         let fid = self.cursor_frame_id;
-        self.cursor_frame_id = frame_id_wrapping_add(self.cursor_frame_id, 1);
-
         let flags = PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME;
         let hdr = PacketHeader::new(
             PacketType::CursorShape,
@@ -518,6 +518,9 @@ impl UspSender {
             capture_ts_us,
         );
         send_usp_packet(self.transport.as_ref(), &hdr, &payload)?;
+
+        self.next_packet_seq = seq.wrapping_add(1);
+        self.cursor_frame_id = frame_id_wrapping_add(fid, 1);
 
         let wire_bytes = CURSOR_MOVE_LEN + MEDIA_OVERHEAD_LEN;
         self.cursor_moves_sent += 1;
@@ -544,7 +547,8 @@ impl UspSender {
         if self.shutdown_called {
             return Err(StreamError::Shutdown);
         }
-        if self.cursor_cache.check_or_insert(shape.shape_id) {
+        validate_cursor_shape(shape)?;
+        if self.cursor_cache.touch_if_present(shape.shape_id) {
             return Ok(SendCursorReport {
                 shape_id: shape.shape_id,
                 sent: false,
@@ -568,7 +572,6 @@ impl UspSender {
         }
 
         let fid = self.cursor_frame_id;
-        self.cursor_frame_id = frame_id_wrapping_add(self.cursor_frame_id, 1);
         let data_k = chunk_count as u8;
         let mut total_wire_bytes = 0usize;
 
@@ -577,7 +580,6 @@ impl UspSender {
             let end = (start + mtu_payload).min(payload_len);
             let chunk = &self.cursor_wire_buf[start..end];
             let seq = self.next_packet_seq;
-            self.next_packet_seq = self.next_packet_seq.wrapping_add(1);
             let mut flags = PacketFlags::EMPTY;
             if c + 1 == chunk_count {
                 flags |= PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME;
@@ -600,9 +602,16 @@ impl UspSender {
                 capture_ts_us,
             );
             send_usp_packet(self.transport.as_ref(), &hdr, chunk)?;
+            self.next_packet_seq = seq.wrapping_add(1);
+            if c == 0 {
+                self.cursor_frame_id = frame_id_wrapping_add(fid, 1);
+            }
             total_wire_bytes += chunk.len() + MEDIA_OVERHEAD_LEN;
         }
 
+        // Commit to LRU cache ONLY after all chunks have been transmitted cleanly so a failed
+        // validation/encode/send never poisons the cache or suppresses future retries.
+        self.cursor_cache.insert_miss(shape.shape_id);
         self.cursor_shapes_sent += 1;
         self.packets_sent += chunk_count as u64;
         self.payload_bytes_sent += payload_len as u64;
@@ -1676,5 +1685,104 @@ mod tests {
         sender.handle_feedback_ack(ack_ancient, 12_000);
         assert_eq!(sender.last_sack_high, Some(200));
         assert_eq!(sender.cc().recommend_fec(16).parity_m, 0);
+    }
+
+    #[test]
+    fn failed_send_cursor_shape_does_not_poison_lru_cache_or_accept_malformed_pixels() {
+        let (client_backend, _server_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cfg = SenderConfig::new(64, 64, 60, StreamMode::SharpDesktop);
+        let mut sender = UspSender::with_transport(cfg, transport, None, None).unwrap();
+
+        // 1. Seed a valid shape into the cache first.
+        let valid_seed = CursorShape::new(8, 8, 0, 0, vec![0xAAu8; 8 * 8 * 4]).unwrap();
+        let rep_seed = sender.send_cursor_shape(&valid_seed, 1_000).unwrap();
+        assert!(rep_seed.sent && !rep_seed.cache_hit);
+        assert!(sender.cursor_cache().contains(valid_seed.shape_id));
+
+        // 2. Malformed CursorShape (pixel length != width * height * 4) must error AND NOT
+        //    poison the LRU cache with `bad_id`.
+        let bad_id = 0xBAD0_CAFE_u64;
+        let malformed = CursorShape {
+            shape_id: bad_id,
+            width: 16,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            pixels: vec![0xFFu8; 16], // 16 bytes instead of 1024!
+        };
+        assert!(sender.send_cursor_shape(&malformed, 2_000).is_err());
+        assert!(
+            !sender.cursor_cache().contains(bad_id),
+            "rejected malformed shape must NOT be inserted into cursor_cache"
+        );
+
+        // 3. Transport failure during send_cursor_shape must NOT poison the LRU cache!
+        let (tx_b, _rx_b) = InMemoryQuicDatagramPair::connected(1, 1500);
+        let tx_fail = Arc::new(QuicDatagramFallback::new(
+            tx_b,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut fail_sender =
+            UspSender::with_transport(cfg, Arc::clone(&tx_fail) as _, None, None).unwrap();
+        let shape_retry = CursorShape::new(8, 8, 1, 1, vec![0x55u8; 8 * 8 * 4]).unwrap();
+        // Shut down underlying transport so `send_usp_packet` fails cleanly before delivery.
+        tx_fail.shutdown();
+        assert!(fail_sender.send_cursor_shape(&shape_retry, 3_000).is_err());
+        assert!(
+            !fail_sender.cursor_cache().contains(shape_retry.shape_id),
+            "transport-failed send_cursor_shape must NOT poison cursor_cache"
+        );
+        assert_eq!(fail_sender.cursor_cache().misses(), 0);
+        assert_eq!(fail_sender.stats().cursor_shapes_sent, 0);
+
+        // Now retrying with a healthy transport uploads the shape cleanly on first attempt!
+        let rep_ok = sender.send_cursor_shape(&shape_retry, 4_000).unwrap();
+        assert!(rep_ok.sent && !rep_ok.cache_hit);
+        assert!(sender.cursor_cache().contains(shape_retry.shape_id));
+        let rep_hit = sender.send_cursor_shape(&shape_retry, 5_000).unwrap();
+        assert!(!rep_hit.sent && rep_hit.cache_hit && rep_hit.wire_bytes == 0);
+    }
+
+    #[test]
+    fn failed_send_audio_frame_does_not_create_phantom_audio_seq_gap() {
+        // Small 600B datagram ceiling: 5ms stereo Pcm16 (972 B) fails with FrameTooLarge,
+        // while 2.5ms stereo ImaAdpcm (139 B) succeeds!
+        let (client_backend, _server_backend) = InMemoryQuicDatagramPair::connected(64, 600);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cfg = SenderConfig::new(64, 64, 60, StreamMode::SharpDesktop);
+        let mut sender = UspSender::with_transport(cfg, transport, None, None).unwrap();
+
+        sender.set_audio_codec(AudioCodecTag::ImaAdpcm);
+        let pcm_small = vec![1000i16; 120 * 2];
+        let r0 = sender
+            .send_audio_frame(&pcm_small, 2, AUDIO_SAMPLE_RATE_HZ, 10_000)
+            .unwrap();
+        assert_eq!(r0.seq, 0);
+
+        // Attempt an oversized Pcm16 frame -> fails with FrameTooLarge.
+        sender.set_audio_codec(AudioCodecTag::Pcm16);
+        let pcm_large = vec![1000i16; 240 * 2];
+        let err = sender.send_audio_frame(&pcm_large, 2, AUDIO_SAMPLE_RATE_HZ, 15_000);
+        assert!(matches!(err, Err(StreamError::FrameTooLarge { .. })));
+
+        // Next valid audio frame MUST carry contiguous `seq == 1` (zero phantom gap!).
+        sender.set_audio_codec(AudioCodecTag::ImaAdpcm);
+        let r1 = sender
+            .send_audio_frame(&pcm_small, 2, AUDIO_SAMPLE_RATE_HZ, 20_000)
+            .unwrap();
+        assert_eq!(
+            r1.seq, 1,
+            "failed send_audio_frame must not advance audio_seq"
+        );
     }
 }

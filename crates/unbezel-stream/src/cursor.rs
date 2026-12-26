@@ -98,6 +98,27 @@ pub fn encode_cursor_move_into(
     Ok(CURSOR_MOVE_LEN)
 }
 
+/// Validates cursor dimensions (`1..=256`) and exact `width * height * 4` BGRA byte length.
+#[inline]
+pub fn validate_cursor_shape(shape: &CursorShape) -> StreamResult<()> {
+    if shape.width == 0
+        || shape.height == 0
+        || shape.width > MAX_CURSOR_DIM
+        || shape.height > MAX_CURSOR_DIM
+    {
+        return Err(StreamError::InvalidConfig(
+            "cursor shape dimensions must be in 1..=256",
+        ));
+    }
+    let expected_bytes = usize::from(shape.width) * usize::from(shape.height) * 4;
+    if shape.pixels.len() != expected_bytes {
+        return Err(StreamError::InvalidConfig(
+            "cursor shape pixel buffer length does not match width * height * 4",
+        ));
+    }
+    Ok(())
+}
+
 /// Encodes a 20-byte [`CursorPacket::Shape`] header + `compressed_bgra` into `dst` (reusing
 /// `dst`'s existing capacity for zero steady-state allocations).
 ///
@@ -116,15 +137,7 @@ pub fn encode_cursor_shape_into(
     compressed_bgra: &[u8],
     dst: &mut Vec<u8>,
 ) -> StreamResult<usize> {
-    if shape.width == 0
-        || shape.height == 0
-        || shape.width > MAX_CURSOR_DIM
-        || shape.height > MAX_CURSOR_DIM
-    {
-        return Err(StreamError::InvalidConfig(
-            "cursor shape dimensions must be in 1..=256",
-        ));
-    }
+    validate_cursor_shape(shape)?;
     let payload_len = u16::try_from(compressed_bgra.len())
         .map_err(|_| StreamError::InvalidConfig("compressed cursor bitmap exceeds 65535 bytes"))?;
     let total = CURSOR_SHAPE_HDR_LEN + compressed_bgra.len();
@@ -420,19 +433,31 @@ impl CursorSenderCache {
         self.entries.clear();
     }
 
-    /// Looks up `shape_id`:
-    /// - Returns `true` on **cache hit** (updates LRU tick, caller transmits 0 shape bytes).
-    /// - Returns `false` on **cache miss** (inserts `shape_id`, evicting the LRU entry if full;
-    ///   caller transmits the shape bitmap over `PacketType::CursorShape`).
-    pub fn check_or_insert(&mut self, shape_id: u64) -> bool {
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
+    /// Checks whether `shape_id` is cached without inserting on a miss.
+    ///
+    /// On a **cache hit**, refreshes `shape_id`'s LRU timestamp, increments `hits`, and returns
+    /// `true`. On a **cache miss**, leaves the cache untouched and returns `false` so callers can
+    /// validate/encode/transmit first and commit via [`Self::insert_miss`] only on success.
+    pub fn touch_if_present(&mut self, shape_id: u64) -> bool {
         if let Some(entry) = self.entries.iter_mut().find(|(_, id)| *id == shape_id) {
-            entry.0 = tick;
+            self.tick = self.tick.wrapping_add(1);
+            entry.0 = self.tick;
             self.hits += 1;
             return true;
         }
+        false
+    }
+
+    /// Commits a previously missed `shape_id` into the LRU cache after successful transmission,
+    /// evicting the least-recently-used entry if at capacity.
+    pub fn insert_miss(&mut self, shape_id: u64) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
         self.misses += 1;
+        if let Some(entry) = self.entries.iter_mut().find(|(_, id)| *id == shape_id) {
+            entry.0 = tick;
+            return;
+        }
         if self.entries.len() >= self.capacity
             && let Some((lru_idx, _)) = self
                 .entries
@@ -441,9 +466,20 @@ impl CursorSenderCache {
                 .min_by_key(|(_, (last_used, _))| *last_used)
         {
             self.entries[lru_idx] = (tick, shape_id);
-            return false;
+            return;
         }
         self.entries.push((tick, shape_id));
+    }
+
+    /// Looks up `shape_id`:
+    /// - Returns `true` on **cache hit** (updates LRU tick, caller transmits 0 shape bytes).
+    /// - Returns `false` on **cache miss** (inserts `shape_id`, evicting the LRU entry if full;
+    ///   caller transmits the shape bitmap over `PacketType::CursorShape`).
+    pub fn check_or_insert(&mut self, shape_id: u64) -> bool {
+        if self.touch_if_present(shape_id) {
+            return true;
+        }
+        self.insert_miss(shape_id);
         false
     }
 }
@@ -555,5 +591,20 @@ mod tests {
         assert!(!cache.contains(20));
         assert_eq!(cache.hits(), 1);
         assert_eq!(cache.misses(), 3);
+    }
+
+    #[test]
+    fn encode_cursor_shape_rejects_mismatched_pixel_length() {
+        let malformed = CursorShape {
+            shape_id: 0xDEAD_BEEF,
+            width: 16,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            // Non-empty multiple of 4, but far shorter than 16 * 16 * 4 = 1024 bytes.
+            pixels: vec![0xFFu8; 16],
+        };
+        let mut wire = Vec::new();
+        assert!(encode_cursor_shape_into(&malformed, &[0x00, 1, 2, 3, 4], &mut wire).is_err());
     }
 }
