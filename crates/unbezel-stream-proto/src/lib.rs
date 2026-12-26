@@ -1,0 +1,76 @@
+//! USP (Unbezel Stream Protocol v1) wire protocol crate.
+//!
+//! Provides:
+//! - [`header`]: Exact 16-byte Little-Endian wire header codec, deterministic 12-byte AEAD
+//!   nonce builder (zero wire nonce overhead), and wrap-aware 24-bit `frame_id` helpers.
+//! - [`payload`]: Zero-allocation fixed binary codecs for hot-plane packet payloads
+//!   ([`BlitOp`], [`DamageTileHeader`], [`FeedbackAck`], [`CursorShapeHeader`], [`ControlSync`]).
+//! - [`negotiation`]: `serde`-enabled 0-RTT QUIC control-plane session negotiation structs
+//!   ([`StreamOffer`], [`StreamAccept`], [`StreamCapabilities`], [`StreamMode`]).
+//!
+//! All hot-path codecs operate strictly on `&[u8]` / `&mut [u8]` with **zero heap allocations**
+//! and `#![forbid(unsafe_code)]`.
+//!
+//! # Example
+//! ```
+//! use unbezel_stream_proto::{
+//!     CodecMode, HEADER_LEN, PacketFlags, PacketHeader, PacketType, build_aead_nonce,
+//!     build_aead_nonce_from_wire, decode_header, encode_header_into,
+//! };
+//!
+//! let header = PacketHeader::new(
+//!     PacketType::VideoSlice,
+//!     PacketFlags::KEYFRAME | PacketFlags::ENCRYPTED,
+//!     0,
+//!     0,
+//!     0,
+//!     CodecMode::Hevc,
+//!     1,
+//!     42,
+//!     0,
+//!     1,
+//!     0,
+//!     12_345,
+//! );
+//! let mut wire = [0u8; HEADER_LEN];
+//! encode_header_into(&header, &mut wire).unwrap();
+//! assert_eq!(decode_header(&wire).unwrap(), header);
+//!
+//! let salt = [0xAA, 0xBB, 0xCC, 0xDD];
+//! assert_eq!(
+//!     build_aead_nonce(&header, salt),
+//!     build_aead_nonce_from_wire(&wire, salt),
+//! );
+//! ```
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod header;
+pub mod negotiation;
+pub mod payload;
+
+pub use error::ProtoError;
+pub use header::{
+    AEAD_NONCE_LEN, AEAD_TAG_LEN, CodecMode, FRAME_ID_MASK, HEADER_LEN, MAX_FEC_DATA_K,
+    MAX_FEC_PARITY_M, MAX_FRAME_ID, MAX_KEY_EPOCH, MAX_NIBBLE, MAX_SLICE_ID, MAX_STREAM_ID,
+    MEDIA_OVERHEAD_LEN, PacketFlags, PacketHeader, PacketType, USP_VERSION, build_aead_nonce,
+    build_aead_nonce_from_wire, decode_header, encode_header_into, frame_id_cmp, frame_id_diff,
+    frame_id_is_newer, frame_id_wrapping_add, frame_id_wrapping_sub, mask_frame_id, seq_is_newer,
+    seq_wrapping_diff,
+};
+pub use negotiation::{
+    AudioConfig, CipherSuite, DEFAULT_INITIAL_MTU, HKDF_EXPORTER_LABEL, HKDF_INFO_PREFIX,
+    JUMBO_LAN_MTU, MTU_PROBE_LADDER, STANDARD_LAN_MTU, StreamAccept, StreamCapabilities,
+    StreamMode, StreamOffer, StreamRejectReason, TransportMode,
+};
+pub use payload::{
+    BLIT_OP_LEN, BlitFlags, BlitOp, BlitOpIter, CONTROL_SYNC_LEN, CURSOR_SHAPE_HEADER_LEN,
+    ControlSync, ControlSyncKind, CursorFlags, CursorPixelFormat, CursorShapeHeader,
+    DAMAGE_TILE_HEADER_LEN, DamageTileHeader, FEC_SYMBOL_PREFIX_LEN, FEEDBACK_ACK_LEN, FeedbackAck,
+    FeedbackFlags, TileEncoding, TileFlags, decode_blit_op, decode_control_sync,
+    decode_cursor_shape_header, decode_damage_tile_header, decode_fec_symbol_len,
+    decode_feedback_ack, encode_blit_op_into, encode_blit_ops_into, encode_control_sync_into,
+    encode_cursor_shape_header_into, encode_damage_tile_header_into, encode_fec_symbol_len_into,
+    encode_feedback_ack_into,
+};
