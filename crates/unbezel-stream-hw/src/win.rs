@@ -44,12 +44,15 @@ mod ffi {
     use windows::Win32::Media::MediaFoundation::{
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncVideoForceKeyFrame,
         CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
-        IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
-        MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
-        MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown,
-        MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+        IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+        MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput, METransformNeedInput,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+        MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+        MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager,
+        MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
+        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
         MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
         MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
@@ -559,7 +562,12 @@ mod ffi {
     ) -> HwResult<IMFTransform> {
         let mut activates: *mut Option<IMFActivate> = ptr::null_mut();
         let mut count = 0u32;
-        let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+        // Include ASYNCMFT because NVIDIA NVENC / AMD AMF / Intel QSV Media Foundation
+        // hardware MFTs are implemented as asynchronous MFTs.
+        let flags = MFT_ENUM_FLAG_HARDWARE
+            | MFT_ENUM_FLAG_ASYNCMFT
+            | MFT_ENUM_FLAG_SYNCMFT
+            | MFT_ENUM_FLAG_SORTANDFILTER;
 
         // SAFETY: Output pointers are valid; returned array is freed with `CoTaskMemFree` below.
         unsafe {
@@ -597,6 +605,73 @@ mod ffi {
         selected.ok_or_else(|| {
             HwError::Unsupported("no matching Windows Media Foundation hardware MFT found".into())
         })
+    }
+
+    fn unlock_async_mft_if_needed(mft: &IMFTransform) -> Option<IMFMediaEventGenerator> {
+        // SAFETY: Querying `MF_TRANSFORM_ASYNC` and unlocking `MF_TRANSFORM_ASYNC_UNLOCK` per MF spec.
+        let attrs = unsafe { mft.GetAttributes() }.ok()?;
+        let is_async = unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0);
+        if is_async == 0 {
+            return None;
+        }
+        let _ = unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
+        mft.cast::<IMFMediaEventGenerator>().ok()
+    }
+
+    #[allow(clippy::many_single_char_names)]
+    fn bgra_to_nv12_bt709(width: u32, height: u32, bgra: &[u8], out_nv12: &mut Vec<u8>) {
+        let w = width as usize;
+        let h = height as usize;
+        let y_len = w * h;
+        let uv_len = w * (h / 2);
+        let total = y_len + uv_len;
+        if out_nv12.len() != total {
+            out_nv12.resize(total, 0);
+        }
+        let (y_plane, uv_plane) = out_nv12.split_at_mut(y_len);
+        // BT.709 limited-range integer matrix (matches Apple VideoToolbox NV12).
+        for row in 0..h {
+            let src_row = &bgra[row * w * 4..(row + 1) * w * 4];
+            let y_row = &mut y_plane[row * w..(row + 1) * w];
+            for (y_out, px) in y_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                let b = i32::from(px[0]);
+                let g = i32::from(px[1]);
+                let r = i32::from(px[2]);
+                let y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
+                *y_out = y.clamp(16, 235) as u8;
+            }
+        }
+        for row2 in 0..(h / 2) {
+            let r0 = &bgra[(row2 * 2) * w * 4..(row2 * 2 + 1) * w * 4];
+            let r1 = &bgra[(row2 * 2 + 1) * w * 4..(row2 * 2 + 2) * w * 4];
+            let uv_row = &mut uv_plane[row2 * w..(row2 + 1) * w];
+            for col2 in 0..(w / 2) {
+                let p0 = (col2 * 2) * 4;
+                let p1 = p0 + 4;
+                let b = (i32::from(r0[p0])
+                    + i32::from(r0[p1])
+                    + i32::from(r1[p0])
+                    + i32::from(r1[p1])
+                    + 2)
+                    >> 2;
+                let g = (i32::from(r0[p0 + 1])
+                    + i32::from(r0[p1 + 1])
+                    + i32::from(r1[p0 + 1])
+                    + i32::from(r1[p1 + 1])
+                    + 2)
+                    >> 2;
+                let r = (i32::from(r0[p0 + 2])
+                    + i32::from(r0[p1 + 2])
+                    + i32::from(r1[p0 + 2])
+                    + i32::from(r1[p1 + 2])
+                    + 2)
+                    >> 2;
+                let u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
+                let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
+                uv_row[col2 * 2] = u.clamp(16, 240) as u8;
+                uv_row[col2 * 2 + 1] = v.clamp(16, 240) as u8;
+            }
+        }
     }
 
     fn prepare_mft_output_buffer(mft: &IMFTransform) -> HwResult<MFT_OUTPUT_DATA_BUFFER> {
@@ -679,7 +754,8 @@ mod ffi {
     }
 
     pub(super) struct MfEncoderInner {
-        // Drop order: release MFT, DXGI device manager, and D3D11 device BEFORE `MFShutdown()`.
+        // Drop order: release event generator, MFT, DXGI device manager, and D3D11 device BEFORE `MFShutdown()`.
+        async_gen: Option<IMFMediaEventGenerator>,
         mft: IMFTransform,
         _dxgi_mgr: IMFDXGIDeviceManager,
         _device: ID3D11Device,
@@ -688,6 +764,10 @@ mod ffi {
         height: u32,
         fps: u32,
         frame_index: u64,
+        input_is_nv12: bool,
+        pending_need_input: u32,
+        bgra_scratch: Vec<u8>,
+        nv12_scratch: Vec<u8>,
     }
 
     // SAFETY: Unique ownership; all mutating methods require `&mut self`.
@@ -701,7 +781,7 @@ mod ffi {
             height: u32,
             fps: u32,
             bitrate_bps: u32,
-        ) -> HwResult<()> {
+        ) -> HwResult<bool> {
             // SAFETY: Creating and populating Media Foundation output media type.
             let out_type: IMFMediaType = unsafe { MFCreateMediaType() }
                 .map_err(|e| map_win_err("MFCreateMediaType (output) failed", &e))?;
@@ -730,7 +810,10 @@ mod ffi {
             }
 
             // Configure uncompressed input type (prefer NV12, fallback ARGB32).
-            for subtype in [MFVideoFormat_NV12, MFVideoFormat_ARGB32] {
+            for (subtype, is_nv12, stride) in [
+                (MFVideoFormat_NV12, true, width),
+                (MFVideoFormat_ARGB32, false, width * 4),
+            ] {
                 // SAFETY: Creating and setting input media type on MFT.
                 let in_type = unsafe { MFCreateMediaType() }
                     .map_err(|e| map_win_err("MFCreateMediaType (input) failed", &e))?;
@@ -742,6 +825,7 @@ mod ffi {
                         && in_type
                             .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                             .is_ok()
+                        && in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, stride).is_ok()
                         && in_type
                             .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_pair(width, height))
                             .is_ok()
@@ -751,7 +835,7 @@ mod ffi {
                         && mft.SetInputType(0, &in_type, 0).is_ok()
                 };
                 if ok {
-                    return Ok(());
+                    return Ok(is_nv12);
                 }
             }
             Err(HwError::Codec(
@@ -787,6 +871,8 @@ mod ffi {
                 guidSubtype: codec_to_mf_guid(codec),
             };
             let mft = enumerate_hw_mft(MFT_CATEGORY_VIDEO_ENCODER, None, Some(out_info))?;
+            // Unlock async hardware MFT (NVIDIA NVENC / AMD AMF / Intel QSV) BEFORE configuring types.
+            let async_gen = unlock_async_mft_if_needed(&mft);
 
             // Bind D3D11 manager for zero-copy hardware surface input (best-effort).
             // SAFETY: Passing `IMFDXGIDeviceManager` raw interface pointer per MF spec.
@@ -810,7 +896,8 @@ mod ffi {
                 }
             }
 
-            Self::configure_mft_types(&mft, codec, width, height, fps, bitrate_bps)?;
+            let input_is_nv12 =
+                Self::configure_mft_types(&mft, codec, width, height, fps, bitrate_bps)?;
 
             // SAFETY: Notifying MFT that streaming is starting.
             unsafe {
@@ -819,6 +906,7 @@ mod ffi {
             }
 
             Ok(Self {
+                async_gen,
                 mft,
                 _dxgi_mgr: dxgi_mgr,
                 _device: device,
@@ -827,6 +915,10 @@ mod ffi {
                 height,
                 fps,
                 frame_index: 0,
+                input_is_nv12,
+                pending_need_input: 0,
+                bgra_scratch: Vec::new(),
+                nv12_scratch: Vec::new(),
             })
         }
 
@@ -862,6 +954,7 @@ mod ffi {
             }
         }
 
+        #[allow(clippy::too_many_lines)]
         pub(super) fn encode_texture_or_bgra(
             &mut self,
             d3d_surface: Option<&D3d11SurfaceInner>,
@@ -872,17 +965,38 @@ mod ffi {
             let sample: IMFSample = unsafe { MFCreateSample() }
                 .map_err(|e| map_win_err("MFCreateSample failed", &e))?;
 
-            let buf: IMFMediaBuffer = if let Some(surf) = d3d_surface {
-                // SAFETY: Wraps the live D3D11 texture directly in a zero-copy DXGI media buffer.
+            let buf: IMFMediaBuffer = if !self.input_is_nv12
+                && let Some(surf) = d3d_surface
+            {
+                // SAFETY: Wraps the live BGRA D3D11 texture directly when MFT expects ARGB32.
                 unsafe {
                     MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, surf.texture(), 0, false)
                 }
                 .map_err(|e| map_win_err("MFCreateDXGISurfaceBuffer failed", &e))?
             } else {
-                let bytes = bgra.ok_or_else(|| {
-                    HwError::InvalidInput("missing BGRA input for MF encoder".to_owned())
-                })?;
-                let len_u32 = u32::try_from(bytes.len()).map_err(|_| {
+                let bgra_slice: &[u8] = if let Some(b) = bgra {
+                    b
+                } else if let Some(surf) = d3d_surface {
+                    let needed = PixelFormat::bgra_byte_len(self.width, self.height)?;
+                    if self.bgra_scratch.len() != needed {
+                        self.bgra_scratch.resize(needed, 0);
+                    }
+                    surf.read_bgra_into(&mut self.bgra_scratch)?;
+                    &self.bgra_scratch
+                } else {
+                    return Err(HwError::InvalidInput(
+                        "missing BGRA/D3D11 input for MF encoder".to_owned(),
+                    ));
+                };
+
+                let upload_bytes: &[u8] = if self.input_is_nv12 {
+                    bgra_to_nv12_bt709(self.width, self.height, bgra_slice, &mut self.nv12_scratch);
+                    &self.nv12_scratch
+                } else {
+                    bgra_slice
+                };
+
+                let len_u32 = u32::try_from(upload_bytes.len()).map_err(|_| {
                     HwError::InvalidInput("frame exceeds u32::MAX bytes".to_owned())
                 })?;
                 // SAFETY: Allocates MF memory buffer, locks it, copies pixels, and unlocks.
@@ -893,7 +1007,13 @@ mod ffi {
                     .map_err(|e| map_win_err("IMFMediaBuffer::Lock failed", &e))?;
                 if !ptr_out.is_null() {
                     // SAFETY: Buffer was allocated for `len_u32` bytes.
-                    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), ptr_out, bytes.len()) };
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            upload_bytes.as_ptr(),
+                            ptr_out,
+                            upload_bytes.len(),
+                        );
+                    }
                 }
                 unsafe {
                     let _ = mem.Unlock();
@@ -910,6 +1030,25 @@ mod ffi {
                 .saturating_mul(frame_dur_100ns);
             self.frame_index = self.frame_index.saturating_add(1);
 
+            // For async hardware MFTs (NVIDIA NVENC / AMD AMF / Intel QSV), wait for an
+            // `METransformNeedInput` token before calling `ProcessInput`.
+            if let Some(ref event_gen) = self.async_gen {
+                while self.pending_need_input == 0 {
+                    // SAFETY: Blocking wait on MF async MFT event queue.
+                    let ev =
+                        unsafe { event_gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) }
+                            .map_err(|e| {
+                                map_win_err("IMFMediaEventGenerator::GetEvent (in)", &e)
+                            })?;
+                    let ev_type = unsafe { ev.GetType() }
+                        .map_err(|e| map_win_err("IMFMediaEvent::GetType", &e))?;
+                    if ev_type == METransformNeedInput.0 as u32 {
+                        self.pending_need_input += 1;
+                    }
+                }
+                self.pending_need_input -= 1;
+            }
+
             // SAFETY: Adding buffer and timing metadata to MF sample and feeding MFT.
             unsafe {
                 sample
@@ -924,6 +1063,26 @@ mod ffi {
                 self.mft
                     .ProcessInput(0, &sample, 0)
                     .map_err(|e| map_win_err("IMFTransform::ProcessInput failed", &e))?;
+            }
+
+            // For async hardware MFTs, wait for `METransformHaveOutput` (while banking any
+            // pipelined `METransformNeedInput` tokens) before calling `ProcessOutput`.
+            if let Some(ref event_gen) = self.async_gen {
+                loop {
+                    // SAFETY: Blocking wait on MF async MFT output readiness.
+                    let ev =
+                        unsafe { event_gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) }
+                            .map_err(|e| {
+                                map_win_err("IMFMediaEventGenerator::GetEvent (out)", &e)
+                            })?;
+                    let ev_type = unsafe { ev.GetType() }
+                        .map_err(|e| map_win_err("IMFMediaEvent::GetType", &e))?;
+                    if ev_type == METransformNeedInput.0 as u32 {
+                        self.pending_need_input += 1;
+                    } else if ev_type == METransformHaveOutput.0 as u32 {
+                        break;
+                    }
+                }
             }
 
             let mut out_sample_buf = prepare_mft_output_buffer(&self.mft)?;
@@ -968,6 +1127,7 @@ mod ffi {
         }
 
         pub(super) fn flush(&mut self) {
+            self.pending_need_input = 0;
             // SAFETY: Standard MFT flush command.
             let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
         }
