@@ -4,6 +4,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <dispatch/dispatch.h>
@@ -42,6 +43,16 @@ enum {
     UNBEZEL_PIXFMT_P010 = 2,
 };
 
+enum {
+    UNBEZEL_CHROMA_420 = 0,
+    UNBEZEL_CHROMA_444 = 1,
+};
+
+enum {
+    UNBEZEL_BITDEPTH_8 = 8,
+    UNBEZEL_BITDEPTH_10 = 10,
+};
+
 #define UNBEZEL_SCK_MAX_DIRTY_RECTS 64
 #define UNBEZEL_SCK_RING_MAX 8
 static const int64_t UNBEZEL_SCK_CONTROL_TIMEOUT_SECS = 3;
@@ -59,7 +70,9 @@ typedef struct UnbezelVtEncodedPacket {
     uint8_t nal_length_size;
     uint8_t is_keyframe;
     uint8_t frame_dropped;
-    uint8_t _pad;
+    uint8_t has_ltr_token;
+    uint32_t _pad;
+    int64_t ltr_token;
     uint64_t encode_latency_us;
     uint8_t *vps;
     size_t vps_len;
@@ -68,6 +81,24 @@ typedef struct UnbezelVtEncodedPacket {
     uint8_t *pps;
     size_t pps_len;
 } UnbezelVtEncodedPacket;
+
+typedef struct UnbezelMetalPresentOut {
+    uint64_t bind_latency_us;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixfmt;
+    uint32_t iosurface_id;
+    uint32_t plane0_width;
+    uint32_t plane0_height;
+    uint32_t plane1_width;
+    uint32_t plane1_height;
+    uint32_t plane0_mtl_format;
+    uint32_t plane1_mtl_format;
+    uint8_t plane_count;
+    uint8_t zero_copy;
+    uint16_t _pad0;
+    uint32_t _pad1;
+} UnbezelMetalPresentOut;
 
 typedef struct UnbezelSckFrameOut {
     CVPixelBufferRef pixel_buffer;
@@ -153,10 +184,112 @@ static uint8_t clamp_u8(int32_t v) {
     return (uint8_t)v;
 }
 
+static uint16_t clamp_u10(int32_t v) {
+    if (v < 0) {
+        return 0;
+    }
+    if (v > 1023) {
+        return 1023;
+    }
+    return (uint16_t)v;
+}
+
 static inline uint16_t read_u16_ne(const uint8_t *ptr) {
     uint16_t val = 0;
     memcpy(&val, ptr, sizeof(val));
     return val;
+}
+
+static inline void write_u16_ne(uint8_t *ptr, uint16_t val) {
+    memcpy(ptr, &val, sizeof(val));
+}
+
+static uint32_t cv_type_to_unbezel_pixfmt(OSType cv_fmt) {
+    switch (cv_fmt) {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            return UNBEZEL_PIXFMT_NV12;
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+        case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+        case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
+            return UNBEZEL_PIXFMT_P010;
+        case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
+        case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+        case kCVPixelFormatType_32BGRA:
+        default:
+            return UNBEZEL_PIXFMT_BGRA8;
+    }
+}
+
+static void attach_color_tags(CVPixelBufferRef pb, bool hdr) {
+    if (hdr) {
+        CVBufferSetAttachment(
+            pb,
+            kCVImageBufferYCbCrMatrixKey,
+            kCVImageBufferYCbCrMatrix_ITU_R_2020,
+            kCVAttachmentMode_ShouldPropagate
+        );
+        CVBufferSetAttachment(
+            pb,
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_2020,
+            kCVAttachmentMode_ShouldPropagate
+        );
+        CVBufferSetAttachment(
+            pb,
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+            kCVAttachmentMode_ShouldPropagate
+        );
+    } else {
+        CVBufferSetAttachment(
+            pb,
+            kCVImageBufferYCbCrMatrixKey,
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            kCVAttachmentMode_ShouldPropagate
+        );
+        CVBufferSetAttachment(
+            pb,
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_709_2,
+            kCVAttachmentMode_ShouldPropagate
+        );
+        CVBufferSetAttachment(
+            pb,
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_ITU_R_709_2,
+            kCVAttachmentMode_ShouldPropagate
+        );
+    }
+}
+
+static CFMutableDictionaryRef create_iosurface_metal_pb_attrs(void) {
+    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+        kCFAllocatorDefault,
+        3,
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks
+    );
+    if (attrs == NULL) {
+        return NULL;
+    }
+    CFDictionaryRef io_props = CFDictionaryCreate(
+        kCFAllocatorDefault,
+        NULL,
+        NULL,
+        0,
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks
+    );
+    if (io_props == NULL) {
+        CFRelease(attrs);
+        return NULL;
+    }
+    CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, io_props);
+    CFDictionarySetValue(attrs, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+    CFRelease(io_props);
+    return attrs;
 }
 
 void unbezel_vt_free(void *ptr) {
@@ -427,6 +560,275 @@ int32_t unbezel_vt_pixel_buffer_create_nv12_from_bgra(
     return UNBEZEL_VT_OK;
 }
 
+int32_t unbezel_vt_pixel_buffer_create_p010_from_bgra(
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    uint8_t hdr,
+    CVPixelBufferRef *out_pb,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (out_pb != NULL) {
+        *out_pb = NULL;
+    }
+    if (width < 2 || height < 2 || (width & 1U) != 0 || (height & 1U) != 0 ||
+        bgra == NULL || out_pb == NULL) {
+        write_err(err_buf, err_buf_len, "invalid argument to pixel_buffer_create_p010_from_bgra");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+    size_t w = (size_t)width;
+    size_t h = (size_t)height;
+    if (w > SIZE_MAX / 4) {
+        write_err(err_buf, err_buf_len, "width overflow in pixel_buffer_create_p010_from_bgra");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+    size_t row_bytes = w * 4;
+    if (h > SIZE_MAX / row_bytes || bgra_len < row_bytes * h) {
+        write_err(err_buf, err_buf_len, "source BGRA buffer shorter than width*height*4");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+
+    CFMutableDictionaryRef attrs = create_iosurface_metal_pb_attrs();
+    if (attrs == NULL) {
+        write_err(err_buf, err_buf_len, "failed to allocate P010 CVPixelBuffer attributes");
+        return UNBEZEL_VT_ERROR;
+    }
+
+    CVPixelBufferRef pb = NULL;
+    CVReturn cv_ret = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        w,
+        h,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        attrs,
+        &pb
+    );
+    CFRelease(attrs);
+    if (cv_ret != kCVReturnSuccess || pb == NULL) {
+        write_osstatus_err(err_buf, err_buf_len, "CVPixelBufferCreate (P010) failed", (OSStatus)cv_ret);
+        return UNBEZEL_VT_ERROR;
+    }
+
+    bool is_hdr = hdr != 0;
+    attach_color_tags(pb, is_hdr);
+
+    CVReturn lock_ret = CVPixelBufferLockBaseAddress(pb, 0);
+    if (lock_ret != kCVReturnSuccess) {
+        CVPixelBufferRelease(pb);
+        write_osstatus_err(err_buf, err_buf_len, "CVPixelBufferLockBaseAddress (P010) failed", (OSStatus)lock_ret);
+        return UNBEZEL_VT_ERROR;
+    }
+
+    uint8_t *y_plane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    uint8_t *uv_plane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    size_t y_h = CVPixelBufferGetHeightOfPlane(pb, 0);
+    size_t uv_h = CVPixelBufferGetHeightOfPlane(pb, 1);
+    if (CVPixelBufferGetPlaneCount(pb) < 2 || y_plane == NULL || uv_plane == NULL ||
+        y_stride < w * 2 || uv_stride < w * 2 || y_h < h || uv_h < (h >> 1)) {
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        CVPixelBufferRelease(pb);
+        write_err(err_buf, err_buf_len, "P010 CVPixelBuffer returned invalid plane pointers or strides");
+        return UNBEZEL_VT_ERROR;
+    }
+
+    const int32_t cy_r = is_hdr ? 924 : 748;
+    const int32_t cy_g = is_hdr ? 2385 : 2516;
+    const int32_t cy_b = is_hdr ? 209 : 254;
+    const int32_t cu_r = is_hdr ? -502 : -412;
+    const int32_t cu_g = is_hdr ? -1297 : -1387;
+    const int32_t cu_b = 1799;
+    const int32_t cv_r = 1799;
+    const int32_t cv_g = is_hdr ? -1654 : -1634;
+    const int32_t cv_b = is_hdr ? -145 : -165;
+
+    for (size_t y = 0; y < h; y += 2) {
+        const uint8_t *row0 = bgra + y * row_bytes;
+        const uint8_t *row1 = bgra + (y + 1) * row_bytes;
+        uint8_t *y_dst0 = y_plane + y * y_stride;
+        uint8_t *y_dst1 = y_plane + (y + 1) * y_stride;
+        uint8_t *uv_dst = uv_plane + (y >> 1) * uv_stride;
+
+        for (size_t x = 0; x < w; x += 2) {
+            int32_t b00 = row0[x * 4];
+            int32_t g00 = row0[x * 4 + 1];
+            int32_t r00 = row0[x * 4 + 2];
+
+            int32_t b01 = row0[(x + 1) * 4];
+            int32_t g01 = row0[(x + 1) * 4 + 1];
+            int32_t r01 = row0[(x + 1) * 4 + 2];
+
+            int32_t b10 = row1[x * 4];
+            int32_t g10 = row1[x * 4 + 1];
+            int32_t r10 = row1[x * 4 + 2];
+
+            int32_t b11 = row1[(x + 1) * 4];
+            int32_t g11 = row1[(x + 1) * 4 + 1];
+            int32_t r11 = row1[(x + 1) * 4 + 2];
+
+            uint16_t y00 = clamp_u10(((cy_r * r00 + cy_g * g00 + cy_b * b00 + 512) >> 10) + 64);
+            uint16_t y01 = clamp_u10(((cy_r * r01 + cy_g * g01 + cy_b * b01 + 512) >> 10) + 64);
+            uint16_t y10 = clamp_u10(((cy_r * r10 + cy_g * g10 + cy_b * b10 + 512) >> 10) + 64);
+            uint16_t y11 = clamp_u10(((cy_r * r11 + cy_g * g11 + cy_b * b11 + 512) >> 10) + 64);
+
+            write_u16_ne(y_dst0 + x * 2, (uint16_t)(y00 << 6));
+            write_u16_ne(y_dst0 + (x + 1) * 2, (uint16_t)(y01 << 6));
+            write_u16_ne(y_dst1 + x * 2, (uint16_t)(y10 << 6));
+            write_u16_ne(y_dst1 + (x + 1) * 2, (uint16_t)(y11 << 6));
+
+            int32_t r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+            int32_t g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            int32_t b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+            uint16_t u10 = clamp_u10(((cu_r * r_avg + cu_g * g_avg + cu_b * b_avg + 512) >> 10) + 512);
+            uint16_t v10 = clamp_u10(((cv_r * r_avg + cv_g * g_avg + cv_b * b_avg + 512) >> 10) + 512);
+
+            write_u16_ne(uv_dst + x * 2, (uint16_t)(u10 << 6));
+            write_u16_ne(uv_dst + x * 2 + 2, (uint16_t)(v10 << 6));
+        }
+    }
+
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    *out_pb = pb;
+    return UNBEZEL_VT_OK;
+}
+
+int32_t unbezel_vt_pixel_buffer_create_yuv444_from_bgra(
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    uint32_t bit_depth,
+    uint8_t hdr,
+    CVPixelBufferRef *out_pb,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (out_pb != NULL) {
+        *out_pb = NULL;
+    }
+    if (width < 2 || height < 2 || bgra == NULL || out_pb == NULL) {
+        write_err(err_buf, err_buf_len, "invalid argument to pixel_buffer_create_yuv444_from_bgra");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+    size_t w = (size_t)width;
+    size_t h = (size_t)height;
+    if (w > SIZE_MAX / 4) {
+        write_err(err_buf, err_buf_len, "width overflow in pixel_buffer_create_yuv444_from_bgra");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+    size_t row_bytes = w * 4;
+    if (h > SIZE_MAX / row_bytes || bgra_len < row_bytes * h) {
+        write_err(err_buf, err_buf_len, "source BGRA buffer shorter than width*height*4");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+
+    CFMutableDictionaryRef attrs = create_iosurface_metal_pb_attrs();
+    if (attrs == NULL) {
+        write_err(err_buf, err_buf_len, "failed to allocate YUV444 CVPixelBuffer attributes");
+        return UNBEZEL_VT_ERROR;
+    }
+
+    bool is_10bit = (bit_depth == UNBEZEL_BITDEPTH_10);
+    bool is_hdr = hdr != 0;
+    OSType cv_fmt = is_10bit
+                        ? kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+                        : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
+
+    CVPixelBufferRef pb = NULL;
+    CVReturn cv_ret = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        w,
+        h,
+        cv_fmt,
+        attrs,
+        &pb
+    );
+    CFRelease(attrs);
+    if (cv_ret != kCVReturnSuccess || pb == NULL) {
+        write_osstatus_err(err_buf, err_buf_len, "CVPixelBufferCreate (YUV444) failed", (OSStatus)cv_ret);
+        return UNBEZEL_VT_ERROR;
+    }
+
+    attach_color_tags(pb, is_hdr);
+
+    CVReturn lock_ret = CVPixelBufferLockBaseAddress(pb, 0);
+    if (lock_ret != kCVReturnSuccess) {
+        CVPixelBufferRelease(pb);
+        write_osstatus_err(err_buf, err_buf_len, "CVPixelBufferLockBaseAddress (YUV444) failed", (OSStatus)lock_ret);
+        return UNBEZEL_VT_ERROR;
+    }
+
+    uint8_t *y_plane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    uint8_t *uv_plane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    size_t y_h = CVPixelBufferGetHeightOfPlane(pb, 0);
+    size_t uv_h = CVPixelBufferGetHeightOfPlane(pb, 1);
+    size_t min_y_stride = is_10bit ? w * 2 : w;
+    size_t min_uv_stride = is_10bit ? w * 4 : w * 2;
+    if (CVPixelBufferGetPlaneCount(pb) < 2 || y_plane == NULL || uv_plane == NULL ||
+        y_stride < min_y_stride || uv_stride < min_uv_stride || y_h < h || uv_h < h) {
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        CVPixelBufferRelease(pb);
+        write_err(err_buf, err_buf_len, "YUV444 CVPixelBuffer returned invalid plane pointers or strides");
+        return UNBEZEL_VT_ERROR;
+    }
+
+    if (is_10bit) {
+        const int32_t cy_r = is_hdr ? 924 : 748;
+        const int32_t cy_g = is_hdr ? 2385 : 2516;
+        const int32_t cy_b = is_hdr ? 209 : 254;
+        const int32_t cu_r = is_hdr ? -502 : -412;
+        const int32_t cu_g = is_hdr ? -1297 : -1387;
+        const int32_t cu_b = 1799;
+        const int32_t cv_r = 1799;
+        const int32_t cv_g = is_hdr ? -1654 : -1634;
+        const int32_t cv_b = is_hdr ? -145 : -165;
+
+        for (size_t y = 0; y < h; y++) {
+            const uint8_t *src_row = bgra + y * row_bytes;
+            uint8_t *y_dst = y_plane + y * y_stride;
+            uint8_t *uv_dst = uv_plane + y * uv_stride;
+            for (size_t x = 0; x < w; x++) {
+                int32_t b = src_row[x * 4];
+                int32_t g = src_row[x * 4 + 1];
+                int32_t r = src_row[x * 4 + 2];
+
+                uint16_t y10 = clamp_u10(((cy_r * r + cy_g * g + cy_b * b + 512) >> 10) + 64);
+                uint16_t u10 = clamp_u10(((cu_r * r + cu_g * g + cu_b * b + 512) >> 10) + 512);
+                uint16_t v10 = clamp_u10(((cv_r * r + cv_g * g + cv_b * b + 512) >> 10) + 512);
+
+                write_u16_ne(y_dst + x * 2, (uint16_t)(y10 << 6));
+                write_u16_ne(uv_dst + x * 4, (uint16_t)(u10 << 6));
+                write_u16_ne(uv_dst + x * 4 + 2, (uint16_t)(v10 << 6));
+            }
+        }
+    } else {
+        for (size_t y = 0; y < h; y++) {
+            const uint8_t *src_row = bgra + y * row_bytes;
+            uint8_t *y_dst = y_plane + y * y_stride;
+            uint8_t *uv_dst = uv_plane + y * uv_stride;
+            for (size_t x = 0; x < w; x++) {
+                int32_t b = src_row[x * 4];
+                int32_t g = src_row[x * 4 + 1];
+                int32_t r = src_row[x * 4 + 2];
+
+                y_dst[x] = clamp_u8(((47 * r + 157 * g + 16 * b + 128) >> 8) + 16);
+                uv_dst[x * 2] = clamp_u8(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
+                uv_dst[x * 2 + 1] = clamp_u8(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
+            }
+        }
+    }
+
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    *out_pb = pb;
+    return UNBEZEL_VT_OK;
+}
+
 CVPixelBufferRef unbezel_vt_pixel_buffer_retain(CVPixelBufferRef pb) {
     if (pb == NULL) {
         return NULL;
@@ -463,20 +865,7 @@ int32_t unbezel_vt_pixel_buffer_info(
     }
     if (out_pixfmt != NULL) {
         OSType cv_fmt = CVPixelBufferGetPixelFormatType(pb);
-        switch (cv_fmt) {
-            case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
-            case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
-                *out_pixfmt = UNBEZEL_PIXFMT_NV12;
-                break;
-            case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
-            case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
-                *out_pixfmt = UNBEZEL_PIXFMT_P010;
-                break;
-            case kCVPixelFormatType_32BGRA:
-            default:
-                *out_pixfmt = UNBEZEL_PIXFMT_BGRA8;
-                break;
-        }
+        *out_pixfmt = cv_type_to_unbezel_pixfmt(cv_fmt);
     }
     if (out_iosurface_id != NULL) {
         IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
@@ -485,7 +874,20 @@ int32_t unbezel_vt_pixel_buffer_info(
     return UNBEZEL_VT_OK;
 }
 
-static bool is_bt601_matrix(CVPixelBufferRef pb) {
+uint32_t unbezel_vt_pixel_buffer_cv_fourcc(CVPixelBufferRef pb) {
+    if (pb == NULL) {
+        return 0;
+    }
+    return (uint32_t)CVPixelBufferGetPixelFormatType(pb);
+}
+
+typedef enum UnbezelYuvMatrix {
+    UNBEZEL_YUV_MATRIX_BT709 = 0,
+    UNBEZEL_YUV_MATRIX_BT601 = 1,
+    UNBEZEL_YUV_MATRIX_BT2020 = 2,
+} UnbezelYuvMatrix;
+
+static UnbezelYuvMatrix detect_yuv_matrix(CVPixelBufferRef pb) {
     CFTypeRef matrix = NULL;
     if (@available(macOS 12.0, *)) {
         matrix = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
@@ -498,26 +900,63 @@ static bool is_bt601_matrix(CVPixelBufferRef pb) {
         }
 #pragma clang diagnostic pop
     }
-    bool bt601 = false;
+    UnbezelYuvMatrix res = UNBEZEL_YUV_MATRIX_BT709;
     if (matrix != NULL) {
-        if (CFGetTypeID(matrix) == CFStringGetTypeID() &&
-            CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) {
-            bt601 = true;
+        if (CFGetTypeID(matrix) == CFStringGetTypeID()) {
+            if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) {
+                res = UNBEZEL_YUV_MATRIX_BT601;
+            } else if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)) {
+                res = UNBEZEL_YUV_MATRIX_BT2020;
+            }
         }
         CFRelease(matrix);
     }
-    return bt601;
+    return res;
 }
 
-int32_t unbezel_vt_pixel_buffer_read_bgra(
+static void yuv_q10_coeffs(
+    UnbezelYuvMatrix matrix,
+    bool full_range,
+    int32_t *c_y,
+    int32_t *c_rv,
+    int32_t *c_gu,
+    int32_t *c_gv,
+    int32_t *c_bu
+) {
+    *c_y = full_range ? 1024 : 1192;
+    switch (matrix) {
+        case UNBEZEL_YUV_MATRIX_BT601:
+            *c_rv = full_range ? 1436 : 1634;
+            *c_gu = full_range ? -352 : -401;
+            *c_gv = full_range ? -731 : -833;
+            *c_bu = full_range ? 1815 : 2066;
+            break;
+        case UNBEZEL_YUV_MATRIX_BT2020:
+            *c_rv = full_range ? 1510 : 1719;
+            *c_gu = full_range ? -168 : -192;
+            *c_gv = full_range ? -585 : -666;
+            *c_bu = full_range ? 1927 : 2193;
+            break;
+        case UNBEZEL_YUV_MATRIX_BT709:
+        default:
+            *c_rv = full_range ? 1613 : 1836;
+            *c_gu = full_range ? -192 : -218;
+            *c_gv = full_range ? -479 : -546;
+            *c_bu = full_range ? 1900 : 2163;
+            break;
+    }
+}
+
+static int32_t pixel_buffer_read_packed_4ch(
     CVPixelBufferRef pb,
     uint8_t *dst,
     size_t dst_len,
+    bool output_rgba,
     char *err_buf,
     size_t err_buf_len
 ) {
     if (pb == NULL || dst == NULL) {
-        write_err(err_buf, err_buf_len, "invalid null pointer in pixel_buffer_read_bgra");
+        write_err(err_buf, err_buf_len, "invalid null pointer in pixel_buffer_read");
         return UNBEZEL_VT_INVALID_ARG;
     }
     size_t w = CVPixelBufferGetWidth(pb);
@@ -528,7 +967,7 @@ int32_t unbezel_vt_pixel_buffer_read_bgra(
     }
     size_t row_bytes = w * 4;
     if (h > SIZE_MAX / row_bytes || dst_len < row_bytes * h) {
-        write_err(err_buf, err_buf_len, "destination buffer too small for BGRA readback");
+        write_err(err_buf, err_buf_len, "destination buffer too small for pixel readback");
         return UNBEZEL_VT_INVALID_ARG;
     }
 
@@ -547,15 +986,27 @@ int32_t unbezel_vt_pixel_buffer_read_bgra(
         if (src == NULL || src_stride < row_bytes) {
             write_err(err_buf, err_buf_len, "invalid BGRA base address or stride");
             result = UNBEZEL_VT_ERROR;
-        } else {
+        } else if (!output_rgba) {
             for (size_t y = 0; y < h; y++) {
                 memcpy(dst + y * row_bytes, src + y * src_stride, row_bytes);
+            }
+        } else {
+            for (size_t y = 0; y < h; y++) {
+                const uint8_t *src_row = src + y * src_stride;
+                uint8_t *out_row = dst + y * row_bytes;
+                for (size_t x = 0; x < w; x++) {
+                    size_t o = x * 4;
+                    out_row[o] = src_row[o + 2];
+                    out_row[o + 1] = src_row[o + 1];
+                    out_row[o + 2] = src_row[o];
+                    out_row[o + 3] = src_row[o + 3];
+                }
             }
         }
     } else if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
         bool full_range = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
-        bool bt601 = is_bt601_matrix(pb);
+        UnbezelYuvMatrix matrix = detect_yuv_matrix(pb);
         if (CVPixelBufferGetPlaneCount(pb) < 2) {
             write_err(err_buf, err_buf_len, "NV12 CVPixelBuffer has fewer than 2 planes");
             result = UNBEZEL_VT_ERROR;
@@ -573,13 +1024,9 @@ int32_t unbezel_vt_pixel_buffer_read_bgra(
                 write_err(err_buf, err_buf_len, "invalid NV12 plane pointers or strides");
                 result = UNBEZEL_VT_ERROR;
             } else {
-                // Fixed-point Q10 coefficients (1024 = 1.0) for BT.709 / BT.601.
-                const int32_t c_y = full_range ? 1024 : 1192;
+                int32_t c_y = 0, c_rv = 0, c_gu = 0, c_gv = 0, c_bu = 0;
+                yuv_q10_coeffs(matrix, full_range, &c_y, &c_rv, &c_gu, &c_gv, &c_bu);
                 const int32_t y_off = full_range ? 0 : 16;
-                const int32_t c_rv = bt601 ? (full_range ? 1436 : 1634) : (full_range ? 1613 : 1836);
-                const int32_t c_gu = bt601 ? (full_range ? -352 : -401) : (full_range ? -192 : -218);
-                const int32_t c_gv = bt601 ? (full_range ? -731 : -833) : (full_range ? -479 : -546);
-                const int32_t c_bu = bt601 ? (full_range ? 1815 : 2066) : (full_range ? 1900 : 2163);
 
                 for (size_t y = 0; y < h; y++) {
                     const uint8_t *y_row = y_plane + y * y_stride;
@@ -590,24 +1037,46 @@ int32_t unbezel_vt_pixel_buffer_read_bgra(
                     const uint8_t *uv_row = uv_plane + cy * uv_stride;
                     uint8_t *out_row = dst + y * row_bytes;
 
-                    for (size_t x = 0; x < w; x++) {
-                        size_t cx = (x >> 1);
-                        if (cx >= uv_w) {
-                            cx = uv_w - 1;
+                    if (output_rgba) {
+                        for (size_t x = 0; x < w; x++) {
+                            size_t cx = (x >> 1);
+                            if (cx >= uv_w) {
+                                cx = uv_w - 1;
+                            }
+                            int32_t yv = (int32_t)y_row[x] - y_off;
+                            int32_t u = (int32_t)uv_row[cx * 2] - 128;
+                            int32_t v = (int32_t)uv_row[cx * 2 + 1] - 128;
+
+                            int32_t y_scaled = c_y * yv + 512;
+                            int32_t r = (y_scaled + c_rv * v) >> 10;
+                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 10;
+                            int32_t b = (y_scaled + c_bu * u) >> 10;
+
+                            out_row[x * 4] = clamp_u8(r);
+                            out_row[x * 4 + 1] = clamp_u8(g);
+                            out_row[x * 4 + 2] = clamp_u8(b);
+                            out_row[x * 4 + 3] = 255;
                         }
-                        int32_t yv = (int32_t)y_row[x] - y_off;
-                        int32_t u = (int32_t)uv_row[cx * 2] - 128;
-                        int32_t v = (int32_t)uv_row[cx * 2 + 1] - 128;
+                    } else {
+                        for (size_t x = 0; x < w; x++) {
+                            size_t cx = (x >> 1);
+                            if (cx >= uv_w) {
+                                cx = uv_w - 1;
+                            }
+                            int32_t yv = (int32_t)y_row[x] - y_off;
+                            int32_t u = (int32_t)uv_row[cx * 2] - 128;
+                            int32_t v = (int32_t)uv_row[cx * 2 + 1] - 128;
 
-                        int32_t y_scaled = c_y * yv + 512;
-                        int32_t r = (y_scaled + c_rv * v) >> 10;
-                        int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 10;
-                        int32_t b = (y_scaled + c_bu * u) >> 10;
+                            int32_t y_scaled = c_y * yv + 512;
+                            int32_t r = (y_scaled + c_rv * v) >> 10;
+                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 10;
+                            int32_t b = (y_scaled + c_bu * u) >> 10;
 
-                        out_row[x * 4] = clamp_u8(b);
-                        out_row[x * 4 + 1] = clamp_u8(g);
-                        out_row[x * 4 + 2] = clamp_u8(r);
-                        out_row[x * 4 + 3] = 255;
+                            out_row[x * 4] = clamp_u8(b);
+                            out_row[x * 4 + 1] = clamp_u8(g);
+                            out_row[x * 4 + 2] = clamp_u8(r);
+                            out_row[x * 4 + 3] = 255;
+                        }
                     }
                 }
             }
@@ -615,6 +1084,7 @@ int32_t unbezel_vt_pixel_buffer_read_bgra(
     } else if (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
                fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
         bool full_range = (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+        UnbezelYuvMatrix matrix = detect_yuv_matrix(pb);
         if (CVPixelBufferGetPlaneCount(pb) < 2) {
             write_err(err_buf, err_buf_len, "P010 CVPixelBuffer has fewer than 2 planes");
             result = UNBEZEL_VT_ERROR;
@@ -632,12 +1102,9 @@ int32_t unbezel_vt_pixel_buffer_read_bgra(
                 write_err(err_buf, err_buf_len, "invalid P010 plane pointers or strides");
                 result = UNBEZEL_VT_ERROR;
             } else {
-                const int32_t c_y = full_range ? 1024 : 1192;
-                const int32_t y_off = full_range ? 0 : 16;
-                const int32_t c_rv = full_range ? 1613 : 1836;
-                const int32_t c_gu = full_range ? -192 : -218;
-                const int32_t c_gv = full_range ? -479 : -546;
-                const int32_t c_bu = full_range ? 1900 : 2163;
+                int32_t c_y = 0, c_rv = 0, c_gu = 0, c_gv = 0, c_bu = 0;
+                yuv_q10_coeffs(matrix, full_range, &c_y, &c_rv, &c_gu, &c_gv, &c_bu);
+                const int32_t y_off = full_range ? 0 : 64;
 
                 for (size_t y = 0; y < h; y++) {
                     const uint8_t *y_row = y_plane + y * y_stride;
@@ -648,27 +1115,190 @@ int32_t unbezel_vt_pixel_buffer_read_bgra(
                     const uint8_t *uv_row = uv_plane + cy * uv_stride;
                     uint8_t *out_row = dst + y * row_bytes;
 
-                    for (size_t x = 0; x < w; x++) {
-                        size_t cx = (x >> 1);
-                        if (cx >= uv_w) {
-                            cx = uv_w - 1;
+                    if (output_rgba) {
+                        for (size_t x = 0; x < w; x++) {
+                            size_t cx = (x >> 1);
+                            if (cx >= uv_w) {
+                                cx = uv_w - 1;
+                            }
+                            uint16_t y_raw = read_u16_ne(y_row + x * 2);
+                            uint16_t u_raw = read_u16_ne(uv_row + cx * 4);
+                            uint16_t v_raw = read_u16_ne(uv_row + cx * 4 + 2);
+                            int32_t yv = (int32_t)(y_raw >> 6) - y_off;
+                            int32_t u = (int32_t)(u_raw >> 6) - 512;
+                            int32_t v = (int32_t)(v_raw >> 6) - 512;
+
+                            int32_t y_scaled = c_y * yv + 2048;
+                            int32_t r = (y_scaled + c_rv * v) >> 12;
+                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 12;
+                            int32_t b = (y_scaled + c_bu * u) >> 12;
+
+                            out_row[x * 4] = clamp_u8(r);
+                            out_row[x * 4 + 1] = clamp_u8(g);
+                            out_row[x * 4 + 2] = clamp_u8(b);
+                            out_row[x * 4 + 3] = 255;
                         }
-                        uint16_t y_raw = read_u16_ne(y_row + x * 2);
-                        uint16_t u_raw = read_u16_ne(uv_row + cx * 4);
-                        uint16_t v_raw = read_u16_ne(uv_row + cx * 4 + 2);
-                        int32_t yv = (int32_t)(y_raw >> 8) - y_off;
-                        int32_t u = (int32_t)(u_raw >> 8) - 128;
-                        int32_t v = (int32_t)(v_raw >> 8) - 128;
+                    } else {
+                        for (size_t x = 0; x < w; x++) {
+                            size_t cx = (x >> 1);
+                            if (cx >= uv_w) {
+                                cx = uv_w - 1;
+                            }
+                            uint16_t y_raw = read_u16_ne(y_row + x * 2);
+                            uint16_t u_raw = read_u16_ne(uv_row + cx * 4);
+                            uint16_t v_raw = read_u16_ne(uv_row + cx * 4 + 2);
+                            int32_t yv = (int32_t)(y_raw >> 6) - y_off;
+                            int32_t u = (int32_t)(u_raw >> 6) - 512;
+                            int32_t v = (int32_t)(v_raw >> 6) - 512;
 
-                        int32_t y_scaled = c_y * yv + 512;
-                        int32_t r = (y_scaled + c_rv * v) >> 10;
-                        int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 10;
-                        int32_t b = (y_scaled + c_bu * u) >> 10;
+                            int32_t y_scaled = c_y * yv + 2048;
+                            int32_t r = (y_scaled + c_rv * v) >> 12;
+                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 12;
+                            int32_t b = (y_scaled + c_bu * u) >> 12;
 
-                        out_row[x * 4] = clamp_u8(b);
-                        out_row[x * 4 + 1] = clamp_u8(g);
-                        out_row[x * 4 + 2] = clamp_u8(r);
-                        out_row[x * 4 + 3] = 255;
+                            out_row[x * 4] = clamp_u8(b);
+                            out_row[x * 4 + 1] = clamp_u8(g);
+                            out_row[x * 4 + 2] = clamp_u8(r);
+                            out_row[x * 4 + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (fmt == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange) {
+        bool full_range = (fmt == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange);
+        UnbezelYuvMatrix matrix = detect_yuv_matrix(pb);
+        if (CVPixelBufferGetPlaneCount(pb) < 2) {
+            write_err(err_buf, err_buf_len, "YUV444-8 CVPixelBuffer has fewer than 2 planes");
+            result = UNBEZEL_VT_ERROR;
+        } else {
+            const uint8_t *y_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+            const uint8_t *uv_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+            size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+            size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+            size_t y_h = CVPixelBufferGetHeightOfPlane(pb, 0);
+            size_t uv_h = CVPixelBufferGetHeightOfPlane(pb, 1);
+            size_t uv_w = CVPixelBufferGetWidthOfPlane(pb, 1);
+
+            if (y_plane == NULL || uv_plane == NULL || y_stride < w || y_h < h ||
+                uv_w < w || uv_h < h || uv_stride < w * 2) {
+                write_err(err_buf, err_buf_len, "invalid YUV444-8 plane pointers or strides");
+                result = UNBEZEL_VT_ERROR;
+            } else {
+                int32_t c_y = 0, c_rv = 0, c_gu = 0, c_gv = 0, c_bu = 0;
+                yuv_q10_coeffs(matrix, full_range, &c_y, &c_rv, &c_gu, &c_gv, &c_bu);
+                const int32_t y_off = full_range ? 0 : 16;
+
+                for (size_t y = 0; y < h; y++) {
+                    const uint8_t *y_row = y_plane + y * y_stride;
+                    const uint8_t *uv_row = uv_plane + y * uv_stride;
+                    uint8_t *out_row = dst + y * row_bytes;
+
+                    if (output_rgba) {
+                        for (size_t x = 0; x < w; x++) {
+                            int32_t yv = (int32_t)y_row[x] - y_off;
+                            int32_t u = (int32_t)uv_row[x * 2] - 128;
+                            int32_t v = (int32_t)uv_row[x * 2 + 1] - 128;
+
+                            int32_t y_scaled = c_y * yv + 512;
+                            int32_t r = (y_scaled + c_rv * v) >> 10;
+                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 10;
+                            int32_t b = (y_scaled + c_bu * u) >> 10;
+
+                            out_row[x * 4] = clamp_u8(r);
+                            out_row[x * 4 + 1] = clamp_u8(g);
+                            out_row[x * 4 + 2] = clamp_u8(b);
+                            out_row[x * 4 + 3] = 255;
+                        }
+                    } else {
+                        for (size_t x = 0; x < w; x++) {
+                            int32_t yv = (int32_t)y_row[x] - y_off;
+                            int32_t u = (int32_t)uv_row[x * 2] - 128;
+                            int32_t v = (int32_t)uv_row[x * 2 + 1] - 128;
+
+                            int32_t y_scaled = c_y * yv + 512;
+                            int32_t r = (y_scaled + c_rv * v) >> 10;
+                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 10;
+                            int32_t b = (y_scaled + c_bu * u) >> 10;
+
+                            out_row[x * 4] = clamp_u8(b);
+                            out_row[x * 4 + 1] = clamp_u8(g);
+                            out_row[x * 4 + 2] = clamp_u8(r);
+                            out_row[x * 4 + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (fmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange) {
+        bool full_range = (fmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange);
+        UnbezelYuvMatrix matrix = detect_yuv_matrix(pb);
+        if (CVPixelBufferGetPlaneCount(pb) < 2) {
+            write_err(err_buf, err_buf_len, "YUV444-10 CVPixelBuffer has fewer than 2 planes");
+            result = UNBEZEL_VT_ERROR;
+        } else {
+            const uint8_t *y_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+            const uint8_t *uv_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+            size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+            size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+            size_t y_h = CVPixelBufferGetHeightOfPlane(pb, 0);
+            size_t uv_h = CVPixelBufferGetHeightOfPlane(pb, 1);
+            size_t uv_w = CVPixelBufferGetWidthOfPlane(pb, 1);
+
+            if (y_plane == NULL || uv_plane == NULL || y_stride < w * 2 || y_h < h ||
+                uv_w < w || uv_h < h || uv_stride < w * 4) {
+                write_err(err_buf, err_buf_len, "invalid YUV444-10 plane pointers or strides");
+                result = UNBEZEL_VT_ERROR;
+            } else {
+                int32_t c_y = 0, c_rv = 0, c_gu = 0, c_gv = 0, c_bu = 0;
+                yuv_q10_coeffs(matrix, full_range, &c_y, &c_rv, &c_gu, &c_gv, &c_bu);
+                const int32_t y_off = full_range ? 0 : 64;
+
+                for (size_t y = 0; y < h; y++) {
+                    const uint8_t *y_row = y_plane + y * y_stride;
+                    const uint8_t *uv_row = uv_plane + y * uv_stride;
+                    uint8_t *out_row = dst + y * row_bytes;
+
+                    if (output_rgba) {
+                        for (size_t x = 0; x < w; x++) {
+                            uint16_t y_raw = read_u16_ne(y_row + x * 2);
+                            uint16_t u_raw = read_u16_ne(uv_row + x * 4);
+                            uint16_t v_raw = read_u16_ne(uv_row + x * 4 + 2);
+                            int32_t yv = (int32_t)(y_raw >> 6) - y_off;
+                            int32_t u = (int32_t)(u_raw >> 6) - 512;
+                            int32_t v = (int32_t)(v_raw >> 6) - 512;
+
+                            int32_t y_scaled = c_y * yv + 2048;
+                            int32_t r = (y_scaled + c_rv * v) >> 12;
+                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 12;
+                            int32_t b = (y_scaled + c_bu * u) >> 12;
+
+                            out_row[x * 4] = clamp_u8(r);
+                            out_row[x * 4 + 1] = clamp_u8(g);
+                            out_row[x * 4 + 2] = clamp_u8(b);
+                            out_row[x * 4 + 3] = 255;
+                        }
+                    } else {
+                        for (size_t x = 0; x < w; x++) {
+                            uint16_t y_raw = read_u16_ne(y_row + x * 2);
+                            uint16_t u_raw = read_u16_ne(uv_row + x * 4);
+                            uint16_t v_raw = read_u16_ne(uv_row + x * 4 + 2);
+                            int32_t yv = (int32_t)(y_raw >> 6) - y_off;
+                            int32_t u = (int32_t)(u_raw >> 6) - 512;
+                            int32_t v = (int32_t)(v_raw >> 6) - 512;
+
+                            int32_t y_scaled = c_y * yv + 2048;
+                            int32_t r = (y_scaled + c_rv * v) >> 12;
+                            int32_t g = (y_scaled + c_gu * u + c_gv * v) >> 12;
+                            int32_t b = (y_scaled + c_bu * u) >> 12;
+
+                            out_row[x * 4] = clamp_u8(b);
+                            out_row[x * 4 + 1] = clamp_u8(g);
+                            out_row[x * 4 + 2] = clamp_u8(r);
+                            out_row[x * 4 + 3] = 255;
+                        }
                     }
                 }
             }
@@ -689,6 +1319,26 @@ int32_t unbezel_vt_pixel_buffer_read_bgra(
     return result;
 }
 
+int32_t unbezel_vt_pixel_buffer_read_bgra(
+    CVPixelBufferRef pb,
+    uint8_t *dst,
+    size_t dst_len,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    return pixel_buffer_read_packed_4ch(pb, dst, dst_len, false, err_buf, err_buf_len);
+}
+
+int32_t unbezel_vt_pixel_buffer_read_rgba(
+    CVPixelBufferRef pb,
+    uint8_t *dst,
+    size_t dst_len,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    return pixel_buffer_read_packed_4ch(pb, dst, dst_len, true, err_buf, err_buf_len);
+}
+
 /* =========================================================================
  * 2. VideoToolbox Low-Latency Hardware Encoder (VTCompressionSession)
  * ========================================================================= */
@@ -701,7 +1351,11 @@ typedef struct UnbezelVtEncoder {
     uint32_t fps;
     uint32_t bitrate_bps;
     bool low_latency;
+    bool low_latency_rc;
     bool is_hardware;
+    bool ltr_enabled;
+    uint32_t actual_chroma;
+    uint32_t actual_bit_depth;
 
     pthread_mutex_t lock;
     pthread_cond_t cond;
@@ -710,6 +1364,8 @@ typedef struct UnbezelVtEncoder {
     OSStatus callback_status;
     uint64_t encode_done_ns;
     bool out_is_keyframe;
+    bool out_has_ltr_token;
+    int64_t out_ltr_token;
     uint8_t out_nal_len_size;
     uint8_t *out_avcc;
     size_t out_avcc_len;
@@ -739,6 +1395,8 @@ static void encoder_clear_staging_locked(UnbezelVtEncoder *enc) {
     enc->out_pps_len = 0;
 
     enc->out_is_keyframe = false;
+    enc->out_has_ltr_token = false;
+    enc->out_ltr_token = 0;
     enc->out_nal_len_size = 4;
     enc->callback_fired = false;
     enc->frame_dropped = false;
@@ -795,11 +1453,28 @@ static void vt_encode_output_callback(
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample_buffer, false);
     if (attachments != NULL && CFArrayGetCount(attachments) > 0) {
         CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
-        if (dict != NULL && CFDictionaryContainsKey(dict, kCMSampleAttachmentKey_NotSync)) {
-            CFBooleanRef not_sync =
-                (CFBooleanRef)CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync);
-            if (not_sync != NULL && CFBooleanGetValue(not_sync)) {
-                is_keyframe = false;
+        if (dict != NULL) {
+            if (CFDictionaryContainsKey(dict, kCMSampleAttachmentKey_NotSync)) {
+                CFBooleanRef not_sync =
+                    (CFBooleanRef)CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync);
+                if (not_sync != NULL && CFBooleanGetValue(not_sync)) {
+                    is_keyframe = false;
+                }
+            }
+            if (@available(macOS 12.0, *)) {
+                if (CFDictionaryContainsKey(dict, kVTSampleAttachmentKey_RequireLTRAcknowledgementToken)) {
+                    CFTypeRef tok = CFDictionaryGetValue(
+                        dict,
+                        kVTSampleAttachmentKey_RequireLTRAcknowledgementToken
+                    );
+                    if (tok != NULL && CFGetTypeID(tok) == CFNumberGetTypeID()) {
+                        int64_t val = 0;
+                        if (CFNumberGetValue((CFNumberRef)tok, kCFNumberSInt64Type, &val)) {
+                            enc->out_has_ltr_token = true;
+                            enc->out_ltr_token = val;
+                        }
+                    }
+                }
             }
         }
     }
@@ -910,7 +1585,8 @@ static void vt_set_int_property(
 
 static OSStatus vt_apply_bitrate_properties(
     VTCompressionSessionRef session,
-    uint32_t bitrate_bps
+    uint32_t bitrate_bps,
+    bool apply_data_rate_limits
 ) {
     int32_t avg_bps = bitrate_bps > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)bitrate_bps;
     CFNumberRef avg_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &avg_bps);
@@ -919,6 +1595,10 @@ static OSStatus vt_apply_bitrate_properties(
     }
     OSStatus st = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, avg_num);
     CFRelease(avg_num);
+
+    if (!apply_data_rate_limits) {
+        return st;
+    }
 
     // Best-effort DataRateLimits (1.25x bytes/sec over a 1.0s window). Some low-latency
     // hardware rate controllers return kVTPropertyNotSupportedErr, which is benign.
@@ -952,11 +1632,12 @@ static OSStatus vt_apply_bitrate_properties(
 static OSStatus create_vt_compression_session(
     UnbezelVtEncoder *enc,
     bool require_hardware,
+    bool enable_low_latency_rc,
     VTCompressionSessionRef *out_session
 ) {
     CFMutableDictionaryRef spec = CFDictionaryCreateMutable(
         kCFAllocatorDefault,
-        2,
+        3,
         &kCFTypeDictionaryKeyCallBacks,
         &kCFTypeDictionaryValueCallBacks
     );
@@ -976,6 +1657,15 @@ static OSStatus create_vt_compression_session(
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
             kCFBooleanTrue
         );
+    }
+    if (enable_low_latency_rc) {
+        if (@available(macOS 11.3, *)) {
+            CFDictionarySetValue(
+                spec,
+                kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+                kCFBooleanTrue
+            );
+        }
     }
 
     CFMutableDictionaryRef src_attrs = CFDictionaryCreateMutable(
@@ -1021,6 +1711,190 @@ static OSStatus create_vt_compression_session(
     return st;
 }
 
+static OSStatus configure_and_prepare_encoder_session(
+    UnbezelVtEncoder *enc,
+    VTCompressionSessionRef session,
+    bool enable_low_latency_rc,
+    bool request_ltr,
+    CFStringRef profile_level,
+    bool strict_profile,
+    uint32_t max_keyframe_interval,
+    uint32_t bit_depth,
+    bool hdr,
+    uint8_t slice_count,
+    bool *out_ltr_enabled
+) {
+    if (out_ltr_enabled != NULL) {
+        *out_ltr_enabled = false;
+    }
+
+    (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    (void)VTSessionSetProperty(
+        session,
+        kVTCompressionPropertyKey_AllowFrameReordering,
+        kCFBooleanFalse
+    );
+    vt_set_int_property(session, kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
+    vt_set_int_property(session, kVTCompressionPropertyKey_ExpectedFrameRate, (int32_t)enc->fps);
+    if (max_keyframe_interval > 0 && max_keyframe_interval <= (uint32_t)INT32_MAX) {
+        vt_set_int_property(
+            session,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval,
+            (int32_t)max_keyframe_interval
+        );
+    }
+
+    if (profile_level != NULL) {
+        OSStatus prof_st = VTSessionSetProperty(
+            session,
+            kVTCompressionPropertyKey_ProfileLevel,
+            profile_level
+        );
+        if (strict_profile && prof_st != noErr) {
+            return prof_st;
+        }
+    }
+
+    if (bit_depth == UNBEZEL_BITDEPTH_10) {
+        if (@available(macOS 12.3, *)) {
+            vt_set_int_property(session, kVTCompressionPropertyKey_OutputBitDepth, 10);
+        }
+    }
+
+    if (enc->low_latency) {
+        if (@available(macOS 11.0, *)) {
+            (void)VTSessionSetProperty(
+                session,
+                kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                kCFBooleanTrue
+            );
+        }
+    }
+
+    if (slice_count > 1 && enc->codec_type == kCMVideoCodecType_H264) {
+        uint64_t denom = (uint64_t)enc->fps * 8ULL * (uint64_t)slice_count;
+        uint64_t target = denom > 0 ? ((uint64_t)enc->bitrate_bps / denom) : 4096ULL;
+        if (target < 1500ULL) {
+            target = 1500ULL;
+        }
+        if (target > 65536ULL) {
+            target = 65536ULL;
+        }
+        vt_set_int_property(session, kVTCompressionPropertyKey_MaxH264SliceBytes, (int32_t)target);
+    }
+
+    if (hdr) {
+        (void)VTSessionSetProperty(
+            session,
+            kVTCompressionPropertyKey_ColorPrimaries,
+            kCVImageBufferColorPrimaries_ITU_R_2020
+        );
+        (void)VTSessionSetProperty(
+            session,
+            kVTCompressionPropertyKey_TransferFunction,
+            kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+        );
+        (void)VTSessionSetProperty(
+            session,
+            kVTCompressionPropertyKey_YCbCrMatrix,
+            kCVImageBufferYCbCrMatrix_ITU_R_2020
+        );
+        if (@available(macOS 11.0, *)) {
+            (void)VTSessionSetProperty(
+                session,
+                kVTCompressionPropertyKey_HDRMetadataInsertionMode,
+                kVTHDRMetadataInsertionMode_Auto
+            );
+        }
+    } else {
+        (void)VTSessionSetProperty(
+            session,
+            kVTCompressionPropertyKey_ColorPrimaries,
+            kCVImageBufferColorPrimaries_ITU_R_709_2
+        );
+        (void)VTSessionSetProperty(
+            session,
+            kVTCompressionPropertyKey_TransferFunction,
+            kCVImageBufferTransferFunction_ITU_R_709_2
+        );
+        (void)VTSessionSetProperty(
+            session,
+            kVTCompressionPropertyKey_YCbCrMatrix,
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        );
+    }
+
+    if (request_ltr) {
+        if (@available(macOS 12.0, *)) {
+            OSStatus ltr_st = VTSessionSetProperty(
+                session,
+                kVTCompressionPropertyKey_EnableLTR,
+                kCFBooleanTrue
+            );
+            if (ltr_st == noErr && out_ltr_enabled != NULL) {
+                *out_ltr_enabled = true;
+            }
+        }
+    }
+
+    (void)vt_apply_bitrate_properties(session, enc->bitrate_bps, !enable_low_latency_rc);
+    return VTCompressionSessionPrepareToEncodeFrames(session);
+}
+
+static OSStatus try_build_encoder_session(
+    UnbezelVtEncoder *enc,
+    bool require_hardware,
+    bool enable_low_latency_rc,
+    bool request_ltr,
+    CFStringRef profile_level,
+    bool strict_profile,
+    uint32_t max_keyframe_interval,
+    uint32_t bit_depth,
+    bool hdr,
+    uint8_t slice_count,
+    VTCompressionSessionRef *out_session,
+    bool *out_ltr_enabled
+) {
+    *out_session = NULL;
+    VTCompressionSessionRef session = NULL;
+    OSStatus st = create_vt_compression_session(
+        enc,
+        require_hardware,
+        enable_low_latency_rc,
+        &session
+    );
+    if (st != noErr || session == NULL) {
+        if (session != NULL) {
+            VTCompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
+        return st != noErr ? st : kVTPropertyNotSupportedErr;
+    }
+
+    OSStatus prep_st = configure_and_prepare_encoder_session(
+        enc,
+        session,
+        enable_low_latency_rc,
+        request_ltr,
+        profile_level,
+        strict_profile,
+        max_keyframe_interval,
+        bit_depth,
+        hdr,
+        slice_count,
+        out_ltr_enabled
+    );
+    if (prep_st != noErr) {
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+        return prep_st;
+    }
+
+    enc->low_latency_rc = enable_low_latency_rc;
+    *out_session = session;
+    return noErr;
+}
+
 int32_t unbezel_vt_encoder_create(
     uint32_t codec_id,
     uint32_t width,
@@ -1029,8 +1903,16 @@ int32_t unbezel_vt_encoder_create(
     uint32_t bitrate_bps,
     uint8_t low_latency,
     uint32_t max_keyframe_interval,
+    uint32_t chroma_format,
+    uint32_t bit_depth,
+    uint8_t hdr,
+    uint8_t slice_count,
+    uint8_t enable_ltr,
     UnbezelVtEncoder **out_enc,
     uint8_t *out_is_hardware,
+    uint8_t *out_ltr_enabled,
+    uint32_t *out_actual_chroma,
+    uint32_t *out_actual_bit_depth,
     char *err_buf,
     size_t err_buf_len
 ) {
@@ -1039,6 +1921,15 @@ int32_t unbezel_vt_encoder_create(
     }
     if (out_is_hardware != NULL) {
         *out_is_hardware = 0;
+    }
+    if (out_ltr_enabled != NULL) {
+        *out_ltr_enabled = 0;
+    }
+    if (out_actual_chroma != NULL) {
+        *out_actual_chroma = UNBEZEL_CHROMA_420;
+    }
+    if (out_actual_bit_depth != NULL) {
+        *out_actual_bit_depth = UNBEZEL_BITDEPTH_8;
     }
     if (out_enc == NULL || width == 0 || height == 0 || fps == 0 || bitrate_bps == 0) {
         write_err(err_buf, err_buf_len, "invalid argument to encoder_create");
@@ -1052,6 +1943,18 @@ int32_t unbezel_vt_encoder_create(
         codec_type = kCMVideoCodecType_H264;
     } else {
         write_err(err_buf, err_buf_len, "VideoToolbox encoder supports HEVC and H.264 only");
+        return UNBEZEL_VT_UNAVAILABLE;
+    }
+
+    bool want_444 = (chroma_format == UNBEZEL_CHROMA_444);
+    bool want_hdr = (hdr != 0);
+    bool want_10bit = (bit_depth == UNBEZEL_BITDEPTH_10) || want_hdr;
+    if (codec_type == kCMVideoCodecType_H264 && (want_444 || want_10bit || want_hdr)) {
+        write_err(
+            err_buf,
+            err_buf_len,
+            "VideoToolbox H.264 encoder supports 8-bit 4:2:0 only; use HEVC for 4:4:4 / 10-bit / HDR"
+        );
         return UNBEZEL_VT_UNAVAILABLE;
     }
 
@@ -1082,18 +1985,119 @@ int32_t unbezel_vt_encoder_create(
 
     VTCompressionSessionRef session = NULL;
     bool hw_required_succeeded = false;
-    OSStatus st = create_vt_compression_session(enc, true, &session);
-    if (st == noErr && session != NULL) {
-        hw_required_succeeded = true;
-    } else {
-        if (session != NULL) {
-            VTCompressionSessionInvalidate(session);
-            CFRelease(session);
-            session = NULL;
+    bool ltr_enabled = false;
+    bool want_ltr = (enable_ltr != 0);
+    uint32_t actual_chroma = want_444 ? UNBEZEL_CHROMA_444 : UNBEZEL_CHROMA_420;
+    uint32_t actual_bit_depth = want_10bit ? UNBEZEL_BITDEPTH_10 : UNBEZEL_BITDEPTH_8;
+    OSStatus st = kVTPropertyNotSupportedErr;
+
+    if (codec_type == kCMVideoCodecType_HEVC && want_444) {
+        CFStringRef target_444 = want_10bit
+                                     ? CFSTR("HEVC_Main44410_AutoLevel")
+                                     : CFSTR("HEVC_Main444_AutoLevel");
+        st = try_build_encoder_session(
+            enc, true, false, want_ltr, target_444, true, max_keyframe_interval,
+            actual_bit_depth, want_hdr, slice_count, &session, &ltr_enabled
+        );
+        if (st == noErr && session != NULL) {
+            hw_required_succeeded = true;
+        } else {
+            st = try_build_encoder_session(
+                enc, false, false, want_ltr, target_444, true, max_keyframe_interval,
+                actual_bit_depth, want_hdr, slice_count, &session, &ltr_enabled
+            );
         }
-        // Fallback for virtualized macOS hosts lacking a hardware media engine.
-        st = create_vt_compression_session(enc, false, &session);
+        if (st != noErr || session == NULL) {
+            // Clean fallback for older hardware/macOS lacking HEVC 4:4:4 RExt.
+            actual_chroma = UNBEZEL_CHROMA_420;
+            CFStringRef fallback_prof = want_10bit
+                                            ? kVTProfileLevel_HEVC_Main10_AutoLevel
+                                            : kVTProfileLevel_HEVC_Main_AutoLevel;
+            st = try_build_encoder_session(
+                enc, true, false, want_ltr, fallback_prof, false, max_keyframe_interval,
+                actual_bit_depth, want_hdr, slice_count, &session, &ltr_enabled
+            );
+            if (st == noErr && session != NULL) {
+                hw_required_succeeded = true;
+            } else {
+                st = try_build_encoder_session(
+                    enc, false, false, want_ltr, fallback_prof, false, max_keyframe_interval,
+                    actual_bit_depth, want_hdr, slice_count, &session, &ltr_enabled
+                );
+            }
+        }
+    } else if (codec_type == kCMVideoCodecType_HEVC && want_10bit) {
+        if (want_ltr) {
+            st = try_build_encoder_session(
+                enc, true, true, true, kVTProfileLevel_HEVC_Main10_AutoLevel, true,
+                max_keyframe_interval, UNBEZEL_BITDEPTH_10, want_hdr, slice_count,
+                &session, &ltr_enabled
+            );
+        }
+        if (st == noErr && session != NULL) {
+            hw_required_succeeded = true;
+        } else {
+            st = try_build_encoder_session(
+                enc, true, false, want_ltr, kVTProfileLevel_HEVC_Main10_AutoLevel, true,
+                max_keyframe_interval, UNBEZEL_BITDEPTH_10, want_hdr, slice_count,
+                &session, &ltr_enabled
+            );
+            if (st == noErr && session != NULL) {
+                hw_required_succeeded = true;
+            } else {
+                st = try_build_encoder_session(
+                    enc, false, false, want_ltr, kVTProfileLevel_HEVC_Main10_AutoLevel, true,
+                    max_keyframe_interval, UNBEZEL_BITDEPTH_10, want_hdr, slice_count,
+                    &session, &ltr_enabled
+                );
+            }
+        }
+        if (st != noErr || session == NULL) {
+            // Clean fallback for legacy hardware lacking 10-bit Main10.
+            actual_bit_depth = UNBEZEL_BITDEPTH_8;
+            st = try_build_encoder_session(
+                enc, true, false, want_ltr, kVTProfileLevel_HEVC_Main_AutoLevel, false,
+                max_keyframe_interval, UNBEZEL_BITDEPTH_8, false, slice_count,
+                &session, &ltr_enabled
+            );
+            if (st == noErr && session != NULL) {
+                hw_required_succeeded = true;
+            } else {
+                st = try_build_encoder_session(
+                    enc, false, false, want_ltr, kVTProfileLevel_HEVC_Main_AutoLevel, false,
+                    max_keyframe_interval, UNBEZEL_BITDEPTH_8, false, slice_count,
+                    &session, &ltr_enabled
+                );
+            }
+        }
+    } else {
+        CFStringRef profile = (codec_type == kCMVideoCodecType_HEVC)
+                                  ? kVTProfileLevel_HEVC_Main_AutoLevel
+                                  : kVTProfileLevel_H264_High_AutoLevel;
+        if (want_ltr) {
+            st = try_build_encoder_session(
+                enc, true, true, true, profile, false, max_keyframe_interval,
+                UNBEZEL_BITDEPTH_8, false, slice_count, &session, &ltr_enabled
+            );
+        }
+        if (st == noErr && session != NULL) {
+            hw_required_succeeded = true;
+        } else {
+            st = try_build_encoder_session(
+                enc, true, false, want_ltr, profile, false, max_keyframe_interval,
+                UNBEZEL_BITDEPTH_8, false, slice_count, &session, &ltr_enabled
+            );
+            if (st == noErr && session != NULL) {
+                hw_required_succeeded = true;
+            } else {
+                st = try_build_encoder_session(
+                    enc, false, false, want_ltr, profile, false, max_keyframe_interval,
+                    UNBEZEL_BITDEPTH_8, false, slice_count, &session, &ltr_enabled
+                );
+            }
+        }
     }
+
     if (st != noErr || session == NULL) {
         if (session != NULL) {
             VTCompressionSessionInvalidate(session);
@@ -1102,88 +2106,15 @@ int32_t unbezel_vt_encoder_create(
         pthread_cond_destroy(&enc->cond);
         pthread_mutex_destroy(&enc->lock);
         free(enc);
-        write_osstatus_err(err_buf, err_buf_len, "VTCompressionSessionCreate failed", st);
+        write_osstatus_err(err_buf, err_buf_len, "VTCompressionSessionCreate/Prepare failed", st);
         return UNBEZEL_VT_CODEC_ERROR;
     }
 
     enc->session = session;
     enc->is_hardware = hw_required_succeeded;
-
-    // Configure ultra-low-latency streaming parameters.
-    (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-    (void)VTSessionSetProperty(
-        session,
-        kVTCompressionPropertyKey_AllowFrameReordering,
-        kCFBooleanFalse
-    );
-    vt_set_int_property(session, kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
-    vt_set_int_property(session, kVTCompressionPropertyKey_ExpectedFrameRate, (int32_t)fps);
-    if (max_keyframe_interval > 0 && max_keyframe_interval <= (uint32_t)INT32_MAX) {
-        vt_set_int_property(
-            session,
-            kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            (int32_t)max_keyframe_interval
-        );
-    }
-
-    if (codec_type == kCMVideoCodecType_HEVC) {
-        (void)VTSessionSetProperty(
-            session,
-            kVTCompressionPropertyKey_ProfileLevel,
-            kVTProfileLevel_HEVC_Main_AutoLevel
-        );
-    } else {
-        (void)VTSessionSetProperty(
-            session,
-            kVTCompressionPropertyKey_ProfileLevel,
-            kVTProfileLevel_H264_High_AutoLevel
-        );
-    }
-
-    if (enc->low_latency) {
-        if (@available(macOS 11.0, *)) {
-            (void)VTSessionSetProperty(
-                session,
-                kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-                kCFBooleanTrue
-            );
-        }
-    }
-
-    // Explicit BT.709 color tagging for consistent encode/decode color space matching.
-    (void)VTSessionSetProperty(
-        session,
-        kVTCompressionPropertyKey_ColorPrimaries,
-        kCVImageBufferColorPrimaries_ITU_R_709_2
-    );
-    (void)VTSessionSetProperty(
-        session,
-        kVTCompressionPropertyKey_TransferFunction,
-        kCVImageBufferTransferFunction_ITU_R_709_2
-    );
-    (void)VTSessionSetProperty(
-        session,
-        kVTCompressionPropertyKey_YCbCrMatrix,
-        kCVImageBufferYCbCrMatrix_ITU_R_709_2
-    );
-
-    (void)vt_apply_bitrate_properties(session, bitrate_bps);
-
-    OSStatus prep_st = VTCompressionSessionPrepareToEncodeFrames(session);
-    if (prep_st != noErr) {
-        VTCompressionSessionInvalidate(session);
-        CFRelease(session);
-        pthread_cond_destroy(&enc->cond);
-        pthread_mutex_destroy(&enc->lock);
-        free(enc);
-        write_osstatus_err(
-            err_buf,
-            err_buf_len,
-            "VTCompressionSessionPrepareToEncodeFrames failed",
-            prep_st
-        );
-        return UNBEZEL_VT_CODEC_ERROR;
-    }
+    enc->ltr_enabled = ltr_enabled;
+    enc->actual_chroma = actual_chroma;
+    enc->actual_bit_depth = actual_bit_depth;
 
     CFBooleanRef hw_flag = NULL;
     if (VTSessionCopyProperty(
@@ -1202,6 +2133,15 @@ int32_t unbezel_vt_encoder_create(
     if (out_is_hardware != NULL) {
         *out_is_hardware = enc->is_hardware ? 1 : 0;
     }
+    if (out_ltr_enabled != NULL) {
+        *out_ltr_enabled = enc->ltr_enabled ? 1 : 0;
+    }
+    if (out_actual_chroma != NULL) {
+        *out_actual_chroma = enc->actual_chroma;
+    }
+    if (out_actual_bit_depth != NULL) {
+        *out_actual_bit_depth = enc->actual_bit_depth;
+    }
     *out_enc = enc;
     return UNBEZEL_VT_OK;
 }
@@ -1216,7 +2156,7 @@ int32_t unbezel_vt_encoder_set_bitrate(
         write_err(err_buf, err_buf_len, "invalid argument to encoder_set_bitrate");
         return UNBEZEL_VT_INVALID_ARG;
     }
-    OSStatus st = vt_apply_bitrate_properties(enc->session, bitrate_bps);
+    OSStatus st = vt_apply_bitrate_properties(enc->session, bitrate_bps, !enc->low_latency_rc);
     if (st != noErr) {
         write_osstatus_err(err_buf, err_buf_len, "AverageBitRate update failed", st);
         return UNBEZEL_VT_CODEC_ERROR;
@@ -1230,6 +2170,9 @@ int32_t unbezel_vt_encoder_encode(
     CVPixelBufferRef pixel_buffer,
     uint64_t frame_index,
     uint8_t force_keyframe,
+    uint8_t force_ltr_refresh,
+    uint8_t has_ack_ltr_token,
+    int64_t ack_ltr_token,
     UnbezelVtEncodedPacket *out_pkt,
     char *err_buf,
     size_t err_buf_len
@@ -1242,11 +2185,15 @@ int32_t unbezel_vt_encoder_encode(
         return UNBEZEL_VT_INVALID_ARG;
     }
 
+    bool need_force_kf = (force_keyframe != 0) || (force_ltr_refresh != 0 && !enc->ltr_enabled);
+    bool need_ltr_refresh = (force_ltr_refresh != 0) && enc->ltr_enabled && !need_force_kf;
+    bool need_ltr_ack = (has_ack_ltr_token != 0) && enc->ltr_enabled;
+
     CFMutableDictionaryRef frame_props = NULL;
-    if (force_keyframe != 0) {
+    if (need_force_kf || need_ltr_refresh || need_ltr_ack) {
         frame_props = CFDictionaryCreateMutable(
             kCFAllocatorDefault,
-            1,
+            3,
             &kCFTypeDictionaryKeyCallBacks,
             &kCFTypeDictionaryValueCallBacks
         );
@@ -1254,7 +2201,43 @@ int32_t unbezel_vt_encoder_encode(
             write_err(err_buf, err_buf_len, "CFDictionaryCreateMutable failed for frame_props");
             return UNBEZEL_VT_ERROR;
         }
-        CFDictionarySetValue(frame_props, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
+        if (need_force_kf) {
+            CFDictionarySetValue(frame_props, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
+        }
+        if (@available(macOS 12.0, *)) {
+            if (need_ltr_ack) {
+                CFNumberRef tok_num = CFNumberCreate(
+                    kCFAllocatorDefault,
+                    kCFNumberSInt64Type,
+                    &ack_ltr_token
+                );
+                if (tok_num != NULL) {
+                    const void *vals[1] = { tok_num };
+                    CFArrayRef ack_arr = CFArrayCreate(
+                        kCFAllocatorDefault,
+                        vals,
+                        1,
+                        &kCFTypeArrayCallBacks
+                    );
+                    if (ack_arr != NULL) {
+                        CFDictionarySetValue(
+                            frame_props,
+                            kVTEncodeFrameOptionKey_AcknowledgedLTRTokens,
+                            ack_arr
+                        );
+                        CFRelease(ack_arr);
+                    }
+                    CFRelease(tok_num);
+                }
+            }
+            if (need_ltr_refresh) {
+                CFDictionarySetValue(
+                    frame_props,
+                    kVTEncodeFrameOptionKey_ForceLTRRefresh,
+                    kCFBooleanTrue
+                );
+            }
+        }
     }
 
     pthread_mutex_lock(&enc->lock);
@@ -1336,6 +2319,8 @@ int32_t unbezel_vt_encoder_encode(
     out_pkt->nal_length_size = enc->out_nal_len_size;
     out_pkt->is_keyframe = enc->out_is_keyframe ? 1 : 0;
     out_pkt->frame_dropped = enc->frame_dropped ? 1 : 0;
+    out_pkt->has_ltr_token = enc->out_has_ltr_token ? 1 : 0;
+    out_pkt->ltr_token = enc->out_ltr_token;
     out_pkt->encode_latency_us =
         (enc->encode_done_ns >= t0_ns) ? ((enc->encode_done_ns - t0_ns) / 1000ULL) : 0;
     out_pkt->vps = enc->out_vps;
@@ -1399,6 +2384,7 @@ typedef struct UnbezelVtDecoder {
     CMVideoCodecType codec_type;
     OSType output_pixel_format;
     bool low_latency;
+    bool hdr;
     bool is_hardware;
 
     pthread_mutex_t lock;
@@ -1457,10 +2443,34 @@ static void decoder_teardown_session(UnbezelVtDecoder *dec) {
     dec->is_hardware = false;
 }
 
+static OSType select_decoder_output_cv_type(
+    uint32_t output_pixfmt,
+    uint32_t chroma_format,
+    uint32_t bit_depth,
+    uint8_t hdr
+) {
+    if (output_pixfmt == UNBEZEL_PIXFMT_BGRA8) {
+        return kCVPixelFormatType_32BGRA;
+    }
+    bool is_10bit = (bit_depth == UNBEZEL_BITDEPTH_10) || (hdr != 0) ||
+                    (output_pixfmt == UNBEZEL_PIXFMT_P010);
+    if (chroma_format == UNBEZEL_CHROMA_444) {
+        return is_10bit
+                   ? kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+                   : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
+    }
+    return is_10bit
+               ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+               : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+}
+
 int32_t unbezel_vt_decoder_create(
     uint32_t codec_id,
     uint32_t output_pixfmt,
     uint8_t low_latency,
+    uint32_t chroma_format,
+    uint32_t bit_depth,
+    uint8_t hdr,
     UnbezelVtDecoder **out_dec,
     char *err_buf,
     size_t err_buf_len
@@ -1495,8 +2505,10 @@ int32_t unbezel_vt_decoder_create(
     }
 
     dec->codec_type = codec_type;
-    dec->output_pixel_format = pixfmt_to_cv_type(output_pixfmt);
+    dec->output_pixel_format =
+        select_decoder_output_cv_type(output_pixfmt, chroma_format, bit_depth, hdr);
     dec->low_latency = low_latency != 0;
+    dec->hdr = hdr != 0;
     *out_dec = dec;
     return UNBEZEL_VT_OK;
 }
@@ -1613,6 +2625,31 @@ static int32_t decoder_install_format_desc(
         );
     }
 
+    if ((st != noErr || session == NULL) &&
+        dec->output_pixel_format != kCVPixelFormatType_32BGRA) {
+        // Fallback: allow VideoToolbox to output 32BGRA (e.g. if a specific 4:4:4/10-bit
+        // destination format isn't supported directly by the session).
+        if (session != NULL) {
+            VTDecompressionSessionInvalidate(session);
+            CFRelease(session);
+            session = NULL;
+        }
+        int32_t bgra_val = (int32_t)kCVPixelFormatType_32BGRA;
+        CFNumberRef bgra_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bgra_val);
+        if (bgra_num != NULL) {
+            CFDictionarySetValue(dest_attrs, kCVPixelBufferPixelFormatTypeKey, bgra_num);
+            CFRelease(bgra_num);
+        }
+        st = VTDecompressionSessionCreate(
+            kCFAllocatorDefault,
+            new_fmt,
+            spec,
+            dest_attrs,
+            &cb_record,
+            &session
+        );
+    }
+
     CFRelease(dest_attrs);
     CFRelease(spec);
 
@@ -1628,6 +2665,15 @@ static int32_t decoder_install_format_desc(
 
     if (dec->low_latency) {
         (void)VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    }
+    if (dec->hdr) {
+        if (@available(macOS 11.0, *)) {
+            (void)VTSessionSetProperty(
+                session,
+                kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata,
+                kCFBooleanTrue
+            );
+        }
     }
 
     dec->session = session;
@@ -2540,5 +3586,327 @@ void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
             handle.state = nil;
             handle.sampleQueue = nil;
         }
+    }
+}
+
+/* =========================================================================
+ * 5. Zero-Copy Metal IOSurface -> CVMetalTextureCache -> MTLTexture Presenter
+ * ========================================================================= */
+
+typedef struct UnbezelMetalPresenter {
+    void *mtl_device_retained;
+    CVMetalTextureCacheRef texture_cache;
+    CVMetalTextureRef active_planes[2];
+    uint8_t active_plane_count;
+    char device_name[128];
+    pthread_mutex_t lock;
+} UnbezelMetalPresenter;
+
+static void metal_presenter_release_active_locked(UnbezelMetalPresenter *p) {
+    for (size_t i = 0; i < 2; i++) {
+        if (p->active_planes[i] != NULL) {
+            CFRelease(p->active_planes[i]);
+            p->active_planes[i] = NULL;
+        }
+    }
+    p->active_plane_count = 0;
+}
+
+int32_t unbezel_metal_presenter_create(
+    UnbezelMetalPresenter **out_presenter,
+    char *device_name_buf,
+    size_t device_name_buf_len,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (out_presenter != NULL) {
+        *out_presenter = NULL;
+    }
+    if (device_name_buf != NULL && device_name_buf_len > 0) {
+        device_name_buf[0] = '\0';
+    }
+    if (out_presenter == NULL) {
+        write_err(err_buf, err_buf_len, "invalid null out_presenter");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device == nil) {
+            write_err(err_buf, err_buf_len, "MTLCreateSystemDefaultDevice returned nil");
+            return UNBEZEL_VT_UNAVAILABLE;
+        }
+
+        CVMetalTextureCacheRef cache = NULL;
+        CVReturn ret = CVMetalTextureCacheCreate(
+            kCFAllocatorDefault,
+            NULL,
+            device,
+            NULL,
+            &cache
+        );
+        if (ret != kCVReturnSuccess || cache == NULL) {
+            write_osstatus_err(err_buf, err_buf_len, "CVMetalTextureCacheCreate failed", (OSStatus)ret);
+            return UNBEZEL_VT_ERROR;
+        }
+
+        UnbezelMetalPresenter *p =
+            (UnbezelMetalPresenter *)calloc(1, sizeof(UnbezelMetalPresenter));
+        if (p == NULL) {
+            CFRelease(cache);
+            write_err(err_buf, err_buf_len, "calloc failed for UnbezelMetalPresenter");
+            return UNBEZEL_VT_ERROR;
+        }
+
+        if (pthread_mutex_init(&p->lock, NULL) != 0) {
+            CFRelease(cache);
+            free(p);
+            write_err(err_buf, err_buf_len, "pthread_mutex_init failed for Metal presenter");
+            return UNBEZEL_VT_ERROR;
+        }
+
+        p->mtl_device_retained = (void *)CFBridgingRetain(device);
+        p->texture_cache = cache;
+        const char *name = device.name ? device.name.UTF8String : "Apple Metal GPU";
+        snprintf(p->device_name, sizeof(p->device_name), "%s", name);
+        if (device_name_buf != NULL && device_name_buf_len > 0) {
+            snprintf(device_name_buf, device_name_buf_len, "%s", p->device_name);
+        }
+
+        *out_presenter = p;
+        return UNBEZEL_VT_OK;
+    }
+}
+
+int32_t unbezel_metal_presenter_present(
+    UnbezelMetalPresenter *p,
+    CVPixelBufferRef pb,
+    UnbezelMetalPresentOut *out_info,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (out_info != NULL) {
+        memset(out_info, 0, sizeof(*out_info));
+    }
+    if (p == NULL || p->texture_cache == NULL || pb == NULL || out_info == NULL) {
+        write_err(err_buf, err_buf_len, "invalid argument to metal_presenter_present");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+
+    IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
+    if (surf == NULL) {
+        write_err(
+            err_buf,
+            err_buf_len,
+            "CVPixelBuffer has no backing IOSurface; cannot zero-copy bind to Metal"
+        );
+        return UNBEZEL_VT_UNAVAILABLE;
+    }
+
+    size_t w = CVPixelBufferGetWidth(pb);
+    size_t h = CVPixelBufferGetHeight(pb);
+    if (w == 0 || h == 0 || w > UINT32_MAX || h > UINT32_MAX) {
+        write_err(err_buf, err_buf_len, "invalid CVPixelBuffer dimensions for Metal presentation");
+        return UNBEZEL_VT_ERROR;
+    }
+
+    OSType fmt = CVPixelBufferGetPixelFormatType(pb);
+    uint8_t plane_count = 0;
+    MTLPixelFormat mtl_fmt[2] = { MTLPixelFormatInvalid, MTLPixelFormatInvalid };
+    size_t plane_w[2] = { 0, 0 };
+    size_t plane_h[2] = { 0, 0 };
+
+    if (fmt == kCVPixelFormatType_32BGRA) {
+        plane_count = 1;
+        mtl_fmt[0] = MTLPixelFormatBGRA8Unorm;
+        plane_w[0] = w;
+        plane_h[0] = h;
+    } else if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+               fmt == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange) {
+        if (CVPixelBufferGetPlaneCount(pb) < 2) {
+            write_err(err_buf, err_buf_len, "bi-planar 8-bit CVPixelBuffer has fewer than 2 planes");
+            return UNBEZEL_VT_ERROR;
+        }
+        plane_count = 2;
+        mtl_fmt[0] = MTLPixelFormatR8Unorm;
+        plane_w[0] = CVPixelBufferGetWidthOfPlane(pb, 0);
+        plane_h[0] = CVPixelBufferGetHeightOfPlane(pb, 0);
+        mtl_fmt[1] = MTLPixelFormatRG8Unorm;
+        plane_w[1] = CVPixelBufferGetWidthOfPlane(pb, 1);
+        plane_h[1] = CVPixelBufferGetHeightOfPlane(pb, 1);
+    } else if (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
+               fmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange) {
+        if (CVPixelBufferGetPlaneCount(pb) < 2) {
+            write_err(err_buf, err_buf_len, "bi-planar 10-bit CVPixelBuffer has fewer than 2 planes");
+            return UNBEZEL_VT_ERROR;
+        }
+        plane_count = 2;
+        mtl_fmt[0] = MTLPixelFormatR16Unorm;
+        plane_w[0] = CVPixelBufferGetWidthOfPlane(pb, 0);
+        plane_h[0] = CVPixelBufferGetHeightOfPlane(pb, 0);
+        mtl_fmt[1] = MTLPixelFormatRG16Unorm;
+        plane_w[1] = CVPixelBufferGetWidthOfPlane(pb, 1);
+        plane_h[1] = CVPixelBufferGetHeightOfPlane(pb, 1);
+    } else {
+        if (err_buf != NULL && err_buf_len > 0) {
+            snprintf(
+                err_buf,
+                err_buf_len,
+                "unsupported CVPixelBuffer format 0x%08x for Metal texture cache",
+                (unsigned int)fmt
+            );
+        }
+        return UNBEZEL_VT_UNAVAILABLE;
+    }
+
+    if (plane_w[0] == 0 || plane_h[0] == 0 ||
+        (plane_count == 2 && (plane_w[1] == 0 || plane_h[1] == 0))) {
+        write_err(err_buf, err_buf_len, "CVPixelBuffer reported zero-sized plane for Metal bind");
+        return UNBEZEL_VT_ERROR;
+    }
+
+    @autoreleasepool {
+        pthread_mutex_lock(&p->lock);
+
+        uint64_t t0_ns = monotonic_now_ns();
+        CVMetalTextureRef new_tex[2] = { NULL, NULL };
+
+        CVReturn cv_ret = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            p->texture_cache,
+            pb,
+            NULL,
+            mtl_fmt[0],
+            plane_w[0],
+            plane_h[0],
+            0,
+            &new_tex[0]
+        );
+        if (cv_ret != kCVReturnSuccess || new_tex[0] == NULL) {
+            pthread_mutex_unlock(&p->lock);
+            write_osstatus_err(
+                err_buf,
+                err_buf_len,
+                "CVMetalTextureCacheCreateTextureFromImage (plane 0) failed",
+                (OSStatus)cv_ret
+            );
+            return UNBEZEL_VT_ERROR;
+        }
+
+        if (plane_count == 2) {
+            cv_ret = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault,
+                p->texture_cache,
+                pb,
+                NULL,
+                mtl_fmt[1],
+                plane_w[1],
+                plane_h[1],
+                1,
+                &new_tex[1]
+            );
+            if (cv_ret != kCVReturnSuccess || new_tex[1] == NULL) {
+                CFRelease(new_tex[0]);
+                pthread_mutex_unlock(&p->lock);
+                write_osstatus_err(
+                    err_buf,
+                    err_buf_len,
+                    "CVMetalTextureCacheCreateTextureFromImage (plane 1) failed",
+                    (OSStatus)cv_ret
+                );
+                return UNBEZEL_VT_ERROR;
+            }
+        }
+
+        id<MTLTexture> mtl0 = CVMetalTextureGetTexture(new_tex[0]);
+        id<MTLTexture> mtl1 = plane_count == 2 ? CVMetalTextureGetTexture(new_tex[1]) : nil;
+        if (mtl0 == nil || (plane_count == 2 && mtl1 == nil)) {
+            CFRelease(new_tex[0]);
+            if (new_tex[1] != NULL) {
+                CFRelease(new_tex[1]);
+            }
+            pthread_mutex_unlock(&p->lock);
+            write_err(err_buf, err_buf_len, "CVMetalTextureGetTexture returned nil MTLTexture");
+            return UNBEZEL_VT_ERROR;
+        }
+
+        uint32_t expected_surface_id = (uint32_t)IOSurfaceGetID(surf);
+        IOSurfaceRef tex0_surf = mtl0.iosurface;
+        BOOL is_zero_copy = (tex0_surf != NULL &&
+                             (uint32_t)IOSurfaceGetID(tex0_surf) == expected_surface_id &&
+                             mtl0.iosurfacePlane == 0);
+        if (plane_count == 2) {
+            IOSurfaceRef tex1_surf = mtl1.iosurface;
+            is_zero_copy = is_zero_copy &&
+                           (tex1_surf != NULL &&
+                            (uint32_t)IOSurfaceGetID(tex1_surf) == expected_surface_id &&
+                            mtl1.iosurfacePlane == 1);
+        }
+
+        uint64_t t1_ns = monotonic_now_ns();
+
+        // Replace previously presented textures and flush unused cache entries.
+        metal_presenter_release_active_locked(p);
+        p->active_planes[0] = new_tex[0];
+        p->active_planes[1] = new_tex[1];
+        p->active_plane_count = plane_count;
+        CVMetalTextureCacheFlush(p->texture_cache, 0);
+
+        out_info->bind_latency_us = (t1_ns >= t0_ns) ? ((t1_ns - t0_ns) / 1000ULL) : 0;
+        out_info->width = (uint32_t)w;
+        out_info->height = (uint32_t)h;
+        out_info->pixfmt = cv_type_to_unbezel_pixfmt(fmt);
+        out_info->iosurface_id = expected_surface_id;
+        out_info->plane_count = plane_count;
+        out_info->zero_copy = is_zero_copy ? 1 : 0;
+        out_info->plane0_width = (uint32_t)mtl0.width;
+        out_info->plane0_height = (uint32_t)mtl0.height;
+        out_info->plane0_mtl_format = (uint32_t)mtl0.pixelFormat;
+        if (plane_count == 2) {
+            out_info->plane1_width = (uint32_t)mtl1.width;
+            out_info->plane1_height = (uint32_t)mtl1.height;
+            out_info->plane1_mtl_format = (uint32_t)mtl1.pixelFormat;
+        }
+
+        pthread_mutex_unlock(&p->lock);
+        return UNBEZEL_VT_OK;
+    }
+}
+
+void unbezel_metal_presenter_flush(UnbezelMetalPresenter *p) {
+    if (p == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&p->lock);
+    metal_presenter_release_active_locked(p);
+    if (p->texture_cache != NULL) {
+        CVMetalTextureCacheFlush(p->texture_cache, 0);
+    }
+    pthread_mutex_unlock(&p->lock);
+}
+
+void unbezel_metal_presenter_destroy(UnbezelMetalPresenter *p) {
+    if (p == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        pthread_mutex_lock(&p->lock);
+        metal_presenter_release_active_locked(p);
+        if (p->texture_cache != NULL) {
+            CVMetalTextureCacheFlush(p->texture_cache, 0);
+            CFRelease(p->texture_cache);
+            p->texture_cache = NULL;
+        }
+        if (p->mtl_device_retained != NULL) {
+            (void)CFBridgingRelease(p->mtl_device_retained);
+            p->mtl_device_retained = NULL;
+        }
+        pthread_mutex_unlock(&p->lock);
+        pthread_mutex_destroy(&p->lock);
+        free(p);
     }
 }

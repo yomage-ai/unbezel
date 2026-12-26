@@ -25,12 +25,15 @@ pub mod mac;
 pub mod win;
 
 pub use error::{HwError, HwResult};
+#[cfg(target_os = "macos")]
+pub use mac::MacMetalSurfacePresenter;
 pub use synthetic::{SyntheticCaptureSource, SyntheticVideoDecoder, SyntheticVideoEncoder};
 pub use traits::{HardwareVideoDecoder, HardwareVideoEncoder, VideoCaptureSource};
 pub use types::{
-    BitstreamFormat, CaptureConfig, CapturedFrame, CpuFrameSurface, DecodeConfig, DecodedFrame,
-    DirtyRect, EncodeConfig, EncodedSlice, FrameSurface, MoveRect, NativeSurfaceHandle,
-    ParameterSets, PixelFormat, VideoCodec, monotonic_now_us,
+    BitDepth, BitstreamFormat, CaptureConfig, CapturedFrame, ChromaFormat, CpuFrameSurface,
+    DecodeConfig, DecodedFrame, DirtyRect, EncodeConfig, EncodedSlice, FrameSurface,
+    GpuPresentTiming, MoveRect, NativeSurfaceHandle, ParameterSets, PixelFormat, VideoCodec,
+    monotonic_now_us,
 };
 
 /// Creates the preferred native hardware video encoder for the current host OS.

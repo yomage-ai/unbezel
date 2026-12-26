@@ -20,6 +20,12 @@ use crate::types::{
 
 const SYNTH_MAGIC: [u8; 4] = *b"UZSY";
 const SYNTH_HEADER_LEN: usize = 28;
+const SYNTH_LTR_SLOTS: usize = 8;
+const SYNTH_FLAG_KEYFRAME: u8 = 0x01;
+const SYNTH_FLAG_MARK_LTR: u8 = 0x02;
+const SYNTH_DELTA_NONE: u8 = 0x00;
+const SYNTH_DELTA_PREV: u8 = 0x01;
+const SYNTH_DELTA_LTR_MASK: u8 = 0x80;
 const RLE_LITERAL_FLAG: u8 = 0x00;
 const RLE_RUN_FLAG: u8 = 0x80;
 
@@ -483,12 +489,14 @@ fn rle_decode(input: &[u8], expected_len: usize) -> HwResult<Vec<u8>> {
 }
 
 /// Cross-platform deterministic synthetic encoder supporting multi-slice output,
-/// XOR delta P-frames, runtime bitrate updates, and forced keyframes.
+/// XOR delta P-frames, Long-Term Reference (LTR) marking/recovery, runtime bitrate updates,
+/// and forced keyframes.
 pub struct SyntheticVideoEncoder {
     config: EncodeConfig,
     force_next_keyframe: bool,
     frames_since_keyframe: u32,
     prev_bgra: Option<Vec<u8>>,
+    ltr_slots: [Option<Vec<u8>>; SYNTH_LTR_SLOTS],
     scratch_bgra: Vec<u8>,
     scratch_delta: Vec<u8>,
 }
@@ -513,9 +521,166 @@ impl SyntheticVideoEncoder {
             force_next_keyframe: true,
             frames_since_keyframe: 0,
             prev_bgra: None,
+            ltr_slots: std::array::from_fn(|_| None),
             scratch_bgra: vec![0u8; byte_len],
             scratch_delta: Vec::new(),
         })
+    }
+
+    fn plan_frame_mode(
+        &mut self,
+        mark_ltr_slot: Option<u8>,
+        recover_ltr_slot: Option<u8>,
+    ) -> (bool, u8, u8, Option<usize>) {
+        let periodic_idr = self.config.max_keyframe_interval > 0
+            && self.frames_since_keyframe >= self.config.max_keyframe_interval;
+
+        let mut ltr_recover_idx: Option<usize> = None;
+        let mut force_idr_for_missing_ltr = false;
+        if let Some(slot) = recover_ltr_slot {
+            let idx = usize::from(slot) % SYNTH_LTR_SLOTS;
+            if self.ltr_slots[idx].is_some() && !self.force_next_keyframe {
+                ltr_recover_idx = Some(idx);
+            } else {
+                force_idr_for_missing_ltr = true;
+            }
+        }
+
+        let is_keyframe = ltr_recover_idx.is_none()
+            && (self.force_next_keyframe
+                || force_idr_for_missing_ltr
+                || self.prev_bgra.is_none()
+                || periodic_idr);
+        self.force_next_keyframe = false;
+        self.frames_since_keyframe = if is_keyframe {
+            1
+        } else {
+            self.frames_since_keyframe.saturating_add(1)
+        };
+
+        let mark_slot_idx = mark_ltr_slot.map(|s| usize::from(s) % SYNTH_LTR_SLOTS);
+        let mut frame_flags = u8::from(is_keyframe) * SYNTH_FLAG_KEYFRAME;
+        if let Some(m_idx) = mark_slot_idx {
+            frame_flags |= SYNTH_FLAG_MARK_LTR | (((m_idx as u8) & 0x07) << 4);
+        }
+
+        let delta_mode = if is_keyframe {
+            SYNTH_DELTA_NONE
+        } else if let Some(r_idx) = ltr_recover_idx {
+            SYNTH_DELTA_LTR_MASK | ((r_idx as u8) & 0x07)
+        } else if self.prev_bgra.is_some() {
+            SYNTH_DELTA_PREV
+        } else {
+            SYNTH_DELTA_NONE
+        };
+
+        (is_keyframe, frame_flags, delta_mode, mark_slot_idx)
+    }
+
+    fn encode_frame_inner(
+        &mut self,
+        frame: &CapturedFrame,
+        mark_ltr_slot: Option<u8>,
+        recover_ltr_slot: Option<u8>,
+    ) -> HwResult<Vec<EncodedSlice>> {
+        if frame.width != self.config.width || frame.height != self.config.height {
+            return Err(HwError::InvalidInput(format!(
+                "frame dimensions {}x{} do not match encoder {}x{}",
+                frame.width, frame.height, self.config.width, self.config.height
+            )));
+        }
+
+        let start = Instant::now();
+        frame.surface.read_bgra_into(&mut self.scratch_bgra)?;
+
+        let (is_keyframe, frame_flags, delta_mode, mark_slot_idx) =
+            self.plan_frame_mode(mark_ltr_slot, recover_ltr_slot);
+
+        let is_ltr = is_keyframe || mark_slot_idx.is_some();
+        let slice_count = self.config.slice_count;
+        let stride = (self.config.width as usize) * 4;
+        let rows_per_slice = (self.config.height / u32::from(slice_count)).max(1);
+        let mut slices = Vec::with_capacity(usize::from(slice_count));
+
+        for slice_id in 0..slice_count {
+            let band_y = u32::from(slice_id) * rows_per_slice;
+            let band_h = if slice_id + 1 == slice_count {
+                self.config.height.saturating_sub(band_y)
+            } else {
+                rows_per_slice
+            };
+            let byte_start = (band_y as usize) * stride;
+            let byte_len = (band_h as usize) * stride;
+            let cur_band = &self.scratch_bgra[byte_start..byte_start + byte_len];
+
+            let ref_frame: Option<&[u8]> = if delta_mode == SYNTH_DELTA_PREV {
+                self.prev_bgra.as_deref()
+            } else if (delta_mode & SYNTH_DELTA_LTR_MASK) != 0 {
+                self.ltr_slots[usize::from(delta_mode & 0x07)].as_deref()
+            } else {
+                None
+            };
+
+            let raw_input: &[u8] = if let Some(ref_buf) = ref_frame {
+                let ref_band = &ref_buf[byte_start..byte_start + byte_len];
+                self.scratch_delta.resize(byte_len, 0);
+                for (dst, (&c, &p)) in self
+                    .scratch_delta
+                    .iter_mut()
+                    .zip(cur_band.iter().zip(ref_band.iter()))
+                {
+                    *dst = c ^ p;
+                }
+                &self.scratch_delta
+            } else {
+                cur_band
+            };
+
+            let mut payload = Vec::with_capacity(SYNTH_HEADER_LEN + byte_len / 4 + 16);
+            payload.extend_from_slice(&[0, 0, 0, 1]);
+            payload.extend_from_slice(&SYNTH_MAGIC);
+            payload.extend_from_slice(&self.config.width.to_le_bytes());
+            payload.extend_from_slice(&self.config.height.to_le_bytes());
+            payload.extend_from_slice(&band_y.to_le_bytes());
+            payload.extend_from_slice(&band_h.to_le_bytes());
+            payload.push(slice_id);
+            payload.push(slice_count);
+            payload.push(frame_flags);
+            payload.push(delta_mode);
+            rle_encode(raw_input, &mut payload);
+
+            let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            slices.push(EncodedSlice {
+                frame_id: frame.frame_id,
+                slice_id,
+                slice_count,
+                codec: self.config.codec,
+                format: BitstreamFormat::AnnexB,
+                is_keyframe,
+                is_ltr,
+                capture_ts_us: frame.capture_ts_us,
+                encode_done_ts_us: monotonic_now_us(),
+                encode_latency_us: elapsed_us,
+                payload,
+                parameter_sets: (is_keyframe && slice_id == 0)
+                    .then(|| self.synthetic_parameter_sets()),
+            });
+        }
+
+        if let Some(prev) = &mut self.prev_bgra {
+            prev.copy_from_slice(&self.scratch_bgra);
+        } else {
+            self.prev_bgra = Some(self.scratch_bgra.clone());
+        }
+        if let Some(m_idx) = mark_slot_idx {
+            if let Some(slot_buf) = &mut self.ltr_slots[m_idx] {
+                slot_buf.copy_from_slice(&self.scratch_bgra);
+            } else {
+                self.ltr_slots[m_idx] = Some(self.scratch_bgra.clone());
+            }
+        }
+
+        Ok(slices)
     }
 
     fn synthetic_parameter_sets(&self) -> ParameterSets {
@@ -561,97 +726,16 @@ impl HardwareVideoEncoder for SyntheticVideoEncoder {
     }
 
     fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>> {
-        if frame.width != self.config.width || frame.height != self.config.height {
-            return Err(HwError::InvalidInput(format!(
-                "frame dimensions {}x{} do not match encoder {}x{}",
-                frame.width, frame.height, self.config.width, self.config.height
-            )));
-        }
+        self.encode_frame_inner(frame, None, None)
+    }
 
-        let start = Instant::now();
-        frame.surface.read_bgra_into(&mut self.scratch_bgra)?;
-
-        let periodic_idr = self.config.max_keyframe_interval > 0
-            && self.frames_since_keyframe >= self.config.max_keyframe_interval;
-        let is_keyframe = self.force_next_keyframe || self.prev_bgra.is_none() || periodic_idr;
-        self.force_next_keyframe = false;
-        if is_keyframe {
-            self.frames_since_keyframe = 1;
-        } else {
-            self.frames_since_keyframe = self.frames_since_keyframe.saturating_add(1);
-        }
-
-        let slice_count = self.config.slice_count;
-        let stride = (self.config.width as usize) * 4;
-        let rows_per_slice = (self.config.height / u32::from(slice_count)).max(1);
-        let mut slices = Vec::with_capacity(usize::from(slice_count));
-
-        for slice_id in 0..slice_count {
-            let band_y = u32::from(slice_id) * rows_per_slice;
-            let band_h = if slice_id + 1 == slice_count {
-                self.config.height.saturating_sub(band_y)
-            } else {
-                rows_per_slice
-            };
-            let byte_start = (band_y as usize) * stride;
-            let byte_len = (band_h as usize) * stride;
-            let cur_band = &self.scratch_bgra[byte_start..byte_start + byte_len];
-
-            let is_delta = !is_keyframe && self.prev_bgra.is_some();
-            let raw_input: &[u8] = if is_delta {
-                let prev = self.prev_bgra.as_ref().expect("checked is_some");
-                let prev_band = &prev[byte_start..byte_start + byte_len];
-                self.scratch_delta.resize(byte_len, 0);
-                for (dst, (&c, &p)) in self
-                    .scratch_delta
-                    .iter_mut()
-                    .zip(cur_band.iter().zip(prev_band.iter()))
-                {
-                    *dst = c ^ p;
-                }
-                &self.scratch_delta
-            } else {
-                cur_band
-            };
-
-            let mut payload = Vec::with_capacity(SYNTH_HEADER_LEN + byte_len / 4 + 16);
-            payload.extend_from_slice(&[0, 0, 0, 1]);
-            payload.extend_from_slice(&SYNTH_MAGIC);
-            payload.extend_from_slice(&self.config.width.to_le_bytes());
-            payload.extend_from_slice(&self.config.height.to_le_bytes());
-            payload.extend_from_slice(&band_y.to_le_bytes());
-            payload.extend_from_slice(&band_h.to_le_bytes());
-            payload.push(slice_id);
-            payload.push(slice_count);
-            payload.push(u8::from(is_keyframe));
-            payload.push(u8::from(is_delta));
-            rle_encode(raw_input, &mut payload);
-
-            let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-            slices.push(EncodedSlice {
-                frame_id: frame.frame_id,
-                slice_id,
-                slice_count,
-                codec: self.config.codec,
-                format: BitstreamFormat::AnnexB,
-                is_keyframe,
-                is_ltr: is_keyframe,
-                capture_ts_us: frame.capture_ts_us,
-                encode_done_ts_us: monotonic_now_us(),
-                encode_latency_us: elapsed_us,
-                payload,
-                parameter_sets: (is_keyframe && slice_id == 0)
-                    .then(|| self.synthetic_parameter_sets()),
-            });
-        }
-
-        if let Some(prev) = &mut self.prev_bgra {
-            prev.copy_from_slice(&self.scratch_bgra);
-        } else {
-            self.prev_bgra = Some(self.scratch_bgra.clone());
-        }
-
-        Ok(slices)
+    fn encode_frame_with_ltr(
+        &mut self,
+        frame: &CapturedFrame,
+        mark_ltr_slot: Option<u8>,
+        recover_ltr_slot: Option<u8>,
+    ) -> HwResult<Vec<EncodedSlice>> {
+        self.encode_frame_inner(frame, mark_ltr_slot, recover_ltr_slot)
     }
 
     fn flush(&mut self) -> HwResult<Vec<EncodedSlice>> {
@@ -663,6 +747,7 @@ impl HardwareVideoEncoder for SyntheticVideoEncoder {
 pub struct SyntheticVideoDecoder {
     config: DecodeConfig,
     framebuffer: Vec<u8>,
+    ltr_slots: [Option<Vec<u8>>; SYNTH_LTR_SLOTS],
     initialized: bool,
     pending_frame_id: Option<u64>,
     received_slices_mask: u128,
@@ -686,10 +771,48 @@ impl SyntheticVideoDecoder {
         Ok(Self {
             config,
             framebuffer: vec![0u8; byte_len],
+            ltr_slots: std::array::from_fn(|_| None),
             initialized: false,
             pending_frame_id: None,
             received_slices_mask: 0,
         })
+    }
+    fn apply_decoded_band(
+        &mut self,
+        delta_mode: u8,
+        byte_start: usize,
+        decoded_band: &[u8],
+    ) -> HwResult<()> {
+        let byte_end = byte_start + decoded_band.len();
+        if delta_mode == SYNTH_DELTA_NONE {
+            self.framebuffer[byte_start..byte_end].copy_from_slice(decoded_band);
+        } else if delta_mode == SYNTH_DELTA_PREV {
+            for (dst, &delta) in self.framebuffer[byte_start..byte_end]
+                .iter_mut()
+                .zip(decoded_band.iter())
+            {
+                *dst ^= delta;
+            }
+        } else if (delta_mode & SYNTH_DELTA_LTR_MASK) != 0 {
+            let r_idx = usize::from(delta_mode & 0x07);
+            let Some(ltr_ref) = self.ltr_slots[r_idx].as_deref() else {
+                return Err(HwError::Codec(format!(
+                    "referenced synthetic LTR slot {r_idx} not present in decoder"
+                )));
+            };
+            for ((dst, &ref_b), &delta) in self.framebuffer[byte_start..byte_end]
+                .iter_mut()
+                .zip(ltr_ref[byte_start..byte_end].iter())
+                .zip(decoded_band.iter())
+            {
+                *dst = ref_b ^ delta;
+            }
+        } else {
+            return Err(HwError::InvalidInput(format!(
+                "unknown synthetic delta mode 0x{delta_mode:02x}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -718,8 +841,11 @@ impl HardwareVideoDecoder for SyntheticVideoDecoder {
         let band_h = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
         let slice_id = data[24];
         let slice_count = data[25];
-        let is_keyframe = data[26] != 0;
-        let is_delta = data[27] != 0;
+        let frame_flags = data[26];
+        let delta_mode = data[27];
+        let is_keyframe = (frame_flags & SYNTH_FLAG_KEYFRAME) != 0;
+        let mark_ltr = (frame_flags & SYNTH_FLAG_MARK_LTR) != 0;
+        let mark_ltr_slot = usize::from((frame_flags >> 4) & 0x07);
 
         if slice_count == 0 || slice_id >= slice_count || slice_count > 128 {
             return Err(HwError::InvalidInput(format!(
@@ -731,9 +857,10 @@ impl HardwareVideoDecoder for SyntheticVideoDecoder {
             self.config.width = width;
             self.config.height = height;
             self.framebuffer.resize(new_len, 0);
+            self.ltr_slots.fill(None);
             self.initialized = false;
         }
-        if is_delta && !self.initialized {
+        if delta_mode == SYNTH_DELTA_PREV && !self.initialized {
             return Err(HwError::Codec(
                 "received synthetic delta slice before initial keyframe".to_owned(),
             ));
@@ -748,17 +875,7 @@ impl HardwareVideoDecoder for SyntheticVideoDecoder {
         let byte_start = (band_y as usize) * stride;
         let byte_len = (band_h as usize) * stride;
         let decoded_band = rle_decode(&data[SYNTH_HEADER_LEN..], byte_len)?;
-
-        if is_delta {
-            for (dst, &delta) in self.framebuffer[byte_start..byte_start + byte_len]
-                .iter_mut()
-                .zip(decoded_band.iter())
-            {
-                *dst ^= delta;
-            }
-        } else {
-            self.framebuffer[byte_start..byte_start + byte_len].copy_from_slice(&decoded_band);
-        }
+        self.apply_decoded_band(delta_mode, byte_start, &decoded_band)?;
 
         if self.pending_frame_id != Some(slice.frame_id) {
             self.pending_frame_id = Some(slice.frame_id);
@@ -773,8 +890,15 @@ impl HardwareVideoDecoder for SyntheticVideoDecoder {
         };
 
         if self.received_slices_mask == expected_mask {
-            if is_keyframe {
+            if is_keyframe || (delta_mode & SYNTH_DELTA_LTR_MASK) != 0 {
                 self.initialized = true;
+            }
+            if mark_ltr {
+                if let Some(slot_buf) = &mut self.ltr_slots[mark_ltr_slot] {
+                    slot_buf.copy_from_slice(&self.framebuffer);
+                } else {
+                    self.ltr_slots[mark_ltr_slot] = Some(self.framebuffer.clone());
+                }
             }
             self.pending_frame_id = None;
             self.received_slices_mask = 0;

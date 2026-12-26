@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use unbezel_stream_hw::{
-    CaptureConfig, DecodeConfig, EncodeConfig, HardwareVideoDecoder, HardwareVideoEncoder,
-    SyntheticCaptureSource, SyntheticVideoDecoder, SyntheticVideoEncoder, VideoCaptureSource,
-    VideoCodec,
+    CaptureConfig, CpuFrameSurface, DecodeConfig, EncodeConfig, FrameSurface, HardwareVideoDecoder,
+    HardwareVideoEncoder, SyntheticCaptureSource, SyntheticVideoDecoder, SyntheticVideoEncoder,
+    VideoCaptureSource, VideoCodec,
 };
 
 #[test]
@@ -109,6 +109,101 @@ fn config_validation_rejects_invalid_inputs() {
     assert!(SyntheticVideoDecoder::new(bad_dec).is_err());
 }
 
+#[test]
+fn synthetic_ltr_marking_and_recovery_survives_dropped_pframes() {
+    for slice_count in [1u8, 4u8] {
+        let mut capture =
+            SyntheticCaptureSource::with_resolution(320, 180, 60).expect("synthetic capture");
+        capture.start().expect("start capture");
+
+        let mut enc_cfg = EncodeConfig::low_latency(320, 180, 60, VideoCodec::Hevc);
+        enc_cfg.slice_count = slice_count;
+        enc_cfg.max_keyframe_interval = 120;
+        let mut encoder = SyntheticVideoEncoder::new(enc_cfg).expect("synthetic encoder");
+        let mut decoder =
+            SyntheticVideoDecoder::new(DecodeConfig::low_latency(320, 180, VideoCodec::Hevc))
+                .expect("synthetic decoder");
+
+        // Frame 0: initial keyframe marked in LTR slot 2.
+        let f0 = capture.next_frame(Duration::from_millis(50)).expect("f0");
+        let s0 = encoder
+            .encode_frame_with_ltr(&f0, Some(2), None)
+            .expect("encode f0");
+        assert!(s0.iter().all(|s| s.is_keyframe && s.is_ltr));
+        let mut d0 = None;
+        for slice in &s0 {
+            d0 = decoder.decode_slice(slice).expect("decode f0");
+        }
+        assert_eq!(
+            d0.expect("decoded f0").surface.read_bgra().expect("bgra"),
+            f0.surface.read_bgra().expect("src bgra")
+        );
+
+        // Frames 1 & 2: encoded as normal P-frames and dropped in transit!
+        for _ in 0..2 {
+            let dropped_frame = capture.next_frame(Duration::from_millis(50)).expect("drop");
+            let dropped_slices = encoder
+                .encode_frame(&dropped_frame)
+                .expect("encode dropped");
+            assert!(dropped_slices.iter().all(|s| !s.is_keyframe));
+        }
+
+        // Frame 3: recover directly from LTR slot 2 WITHOUT emitting an IDR keyframe!
+        let f3 = capture.next_frame(Duration::from_millis(50)).expect("f3");
+        let s3 = encoder
+            .encode_frame_with_ltr(&f3, None, Some(2))
+            .expect("encode LTR recovery f3");
+        assert!(
+            s3.iter().all(|s| !s.is_keyframe),
+            "expected non-IDR LTR recovery when slot 2 was marked (slices={slice_count})"
+        );
+        let mut d3 = None;
+        for slice in &s3 {
+            d3 = decoder.decode_slice(slice).expect("decode f3");
+        }
+        let d3 = d3.expect("decoded f3");
+        assert_eq!(
+            d3.surface.read_bgra().expect("d3 bgra"),
+            f3.surface.read_bgra().expect("f3 bgra"),
+            "LTR recovery must reconstruct frame 3 bit-exact despite dropped P-frames"
+        );
+
+        // Frame 4: recovery against unmarked slot 6 falls back to IDR keyframe.
+        let f4 = capture.next_frame(Duration::from_millis(50)).expect("f4");
+        let s4 = encoder
+            .encode_frame_with_ltr(&f4, None, Some(6))
+            .expect("encode unmarked LTR fallback f4");
+        assert!(
+            s4.iter().all(|s| s.is_keyframe),
+            "expected IDR fallback for unmarked LTR slot"
+        );
+        capture.stop().expect("stop capture");
+    }
+}
+
+#[test]
+fn cpu_surface_read_rgba_matches_bgra_swap() {
+    let bgra = vec![
+        10, 20, 30, 255, // pixel 0: B=10, G=20, R=30, A=255
+        40, 50, 60, 128, // pixel 1
+        70, 80, 90, 200, // pixel 2
+        100, 110, 120, 0, // pixel 3
+    ];
+    let surf = CpuFrameSurface::from_bgra(2, 2, bgra.clone()).expect("cpu surface");
+    let rgba = surf.read_rgba().expect("read_rgba");
+    assert_eq!(
+        rgba,
+        vec![
+            30, 20, 10, 255, //
+            60, 50, 40, 128, //
+            90, 80, 70, 200, //
+            120, 110, 100, 0, //
+        ]
+    );
+    let mut small = vec![0u8; 8];
+    assert!(surf.read_rgba_into(&mut small).is_err());
+}
+
 #[cfg(target_os = "macos")]
 mod macos_hw_tests {
     use std::sync::Arc;
@@ -116,12 +211,13 @@ mod macos_hw_tests {
     use std::time::{Duration, Instant};
 
     use unbezel_stream_hw::mac::{
-        MacSckCaptureSource, MacSurface, MacVideoToolboxDecoder, MacVideoToolboxEncoder,
+        MacMetalSurfacePresenter, MacSckCaptureSource, MacSurface, MacVideoToolboxDecoder,
+        MacVideoToolboxEncoder,
     };
     use unbezel_stream_hw::{
-        CaptureConfig, CapturedFrame, DecodeConfig, EncodeConfig, FrameSurface,
-        HardwareVideoDecoder, HardwareVideoEncoder, HwError, PixelFormat, SyntheticCaptureSource,
-        VideoCaptureSource, VideoCodec,
+        BitDepth, CaptureConfig, CapturedFrame, ChromaFormat, CpuFrameSurface, DecodeConfig,
+        EncodeConfig, FrameSurface, HardwareVideoDecoder, HardwareVideoEncoder, HwError,
+        PixelFormat, SyntheticCaptureSource, VideoCaptureSource, VideoCodec,
     };
 
     fn percentile_us(sorted_us: &[u64], pct: f64) -> f64 {
@@ -375,14 +471,9 @@ mod macos_hw_tests {
             codec.as_str()
         );
 
-        let mut decoder = MacVideoToolboxDecoder::new(DecodeConfig {
-            codec,
-            output_format,
-            low_latency: true,
-            width: WIDTH,
-            height: HEIGHT,
-        })
-        .expect("create VT decoder");
+        let mut dec_cfg = DecodeConfig::low_latency(WIDTH, HEIGHT, codec);
+        dec_cfg.output_format = output_format;
+        let mut decoder = MacVideoToolboxDecoder::new(dec_cfg).expect("create VT decoder");
 
         let mut report = BenchReport::new(
             codec,
@@ -635,5 +726,743 @@ mod macos_hw_tests {
                 println!("[macOS SCK live capture] stopped cleanly after {captured} frames");
             }
         }
+    }
+
+    fn fourcc_to_string(fourcc: u32) -> String {
+        let bytes = fourcc.to_be_bytes();
+        if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            format!("0x{fourcc:08x}")
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct HevcSpsInfo {
+        profile_idc: u8,
+        chroma_format_idc: u32,
+        bit_depth_luma: u8,
+        bit_depth_chroma: u8,
+    }
+
+    struct BitReader<'a> {
+        bytes: &'a [u8],
+        bit_pos: usize,
+    }
+
+    impl BitReader<'_> {
+        fn read_bits(&mut self, n: usize) -> Option<u32> {
+            let mut val = 0u32;
+            for _ in 0..n {
+                let byte_idx = self.bit_pos / 8;
+                let bit_idx = 7 - (self.bit_pos % 8);
+                let bit = u32::from((*self.bytes.get(byte_idx)? >> bit_idx) & 1);
+                val = (val << 1) | bit;
+                self.bit_pos += 1;
+            }
+            Some(val)
+        }
+
+        fn skip_bits(&mut self, n: usize) -> Option<()> {
+            let new_pos = self.bit_pos.checked_add(n)?;
+            if new_pos > self.bytes.len() * 8 {
+                return None;
+            }
+            self.bit_pos = new_pos;
+            Some(())
+        }
+
+        fn read_ue(&mut self) -> Option<u32> {
+            let mut zeros = 0usize;
+            while self.read_bits(1)? == 0 {
+                zeros += 1;
+                if zeros > 31 {
+                    return None;
+                }
+            }
+            let suffix = if zeros > 0 { self.read_bits(zeros)? } else { 0 };
+            Some(((1u32 << zeros) - 1) + suffix)
+        }
+    }
+
+    fn parse_hevc_sps_info(sps_nalu: &[u8]) -> Option<HevcSpsInfo> {
+        if sps_nalu.len() < 16 {
+            return None;
+        }
+        // Strip emulation prevention 0x03 bytes after the 2-byte HEVC NAL header.
+        let mut rbsp = Vec::with_capacity(sps_nalu.len());
+        let body = &sps_nalu[2..];
+        let mut i = 0usize;
+        while i < body.len() {
+            if i + 2 < body.len() && body[i] == 0 && body[i + 1] == 0 && body[i + 2] == 3 {
+                rbsp.push(0);
+                rbsp.push(0);
+                i += 3;
+            } else {
+                rbsp.push(body[i]);
+                i += 1;
+            }
+        }
+        let mut br = BitReader {
+            bytes: &rbsp,
+            bit_pos: 0,
+        };
+        let _vps_id = br.read_bits(4)?;
+        let max_sub_layers_minus1 = br.read_bits(3)? as usize;
+        let _nesting = br.read_bits(1)?;
+        // profile_tier_level(1, max_sub_layers_minus1)
+        let _profile_space = br.read_bits(2)?;
+        let _tier_flag = br.read_bits(1)?;
+        let profile_idc = br.read_bits(5)? as u8;
+        br.skip_bits(32 + 48 + 8)?; // compat flags + constraint flags + general_level_idc
+        let mut sub_prof = [false; 8];
+        let mut sub_lvl = [false; 8];
+        for idx in 0..max_sub_layers_minus1.min(8) {
+            sub_prof[idx] = br.read_bits(1)? != 0;
+            sub_lvl[idx] = br.read_bits(1)? != 0;
+        }
+        if max_sub_layers_minus1 > 0 {
+            for _ in max_sub_layers_minus1..8 {
+                br.skip_bits(2)?;
+            }
+        }
+        for idx in 0..max_sub_layers_minus1.min(8) {
+            if sub_prof[idx] {
+                br.skip_bits(88)?;
+            }
+            if sub_lvl[idx] {
+                br.skip_bits(8)?;
+            }
+        }
+        let _sps_id = br.read_ue()?;
+        let chroma_format_idc = br.read_ue()?;
+        if chroma_format_idc == 3 {
+            let _separate_colour_plane_flag = br.read_bits(1)?;
+        }
+        let _pic_w = br.read_ue()?;
+        let _pic_h = br.read_ue()?;
+        if br.read_bits(1)? != 0 {
+            for _ in 0..4 {
+                let _ = br.read_ue()?;
+            }
+        }
+        let bit_depth_luma = (br.read_ue()? as u8).saturating_add(8);
+        let bit_depth_chroma = (br.read_ue()? as u8).saturating_add(8);
+        Some(HevcSpsInfo {
+            profile_idc,
+            chroma_format_idc,
+            bit_depth_luma,
+            bit_depth_chroma,
+        })
+    }
+
+    #[test]
+    fn macos_metal_presenter_zero_copy_iosurface_bind_latency_and_correctness() {
+        const WIDTH: u32 = 1920;
+        const HEIGHT: u32 = 1080;
+
+        let presenter = MacMetalSurfacePresenter::new().expect("create live Metal presenter");
+        assert!(
+            !presenter.device_name().is_empty(),
+            "expected live Apple Metal GPU device name"
+        );
+
+        let mut capture =
+            SyntheticCaptureSource::with_resolution(WIDTH, HEIGHT, 60).expect("synthetic");
+        capture.start().expect("start synthetic");
+        let cpu_frame = capture
+            .next_frame(Duration::from_millis(50))
+            .expect("synthetic frame");
+        let bgra = cpu_frame.surface.read_bgra().expect("read bgra");
+        capture.stop().expect("stop synthetic");
+
+        // CPU-backed surface must be rejected honestly (never fake zero-copy).
+        let cpu_surf = CpuFrameSurface::from_bgra(WIDTH, HEIGHT, bgra.clone()).expect("cpu surf");
+        assert!(matches!(
+            presenter.present_surface(&cpu_surf),
+            Err(HwError::Unsupported(_))
+        ));
+
+        // 1. BGRA8 IOSurface -> 1 plane MTLPixelFormatBGRA8Unorm (80).
+        let bgra_surf = MacSurface::from_bgra(WIDTH, HEIGHT, &bgra).expect("bgra MacSurface");
+        let t_bgra = presenter
+            .present_surface(&bgra_surf)
+            .expect("present BGRA8 IOSurface");
+        assert!(t_bgra.zero_copy, "BGRA8 Metal bind must be true zero-copy");
+        assert_eq!(t_bgra.plane_count, 1);
+        assert_eq!(t_bgra.surface_id, bgra_surf.surface_id());
+        assert_eq!((t_bgra.plane0_width, t_bgra.plane0_height), (WIDTH, HEIGHT));
+        assert_eq!(t_bgra.plane0_mtl_pixel_format, 80); // MTLPixelFormatBGRA8Unorm
+
+        // 2. NV12 IOSurface -> 2 planes: R8Unorm (10) + RG8Unorm (30).
+        let nv12_surf =
+            MacSurface::from_bgra_as_nv12(WIDTH, HEIGHT, &bgra).expect("nv12 MacSurface");
+        let t_nv12 = presenter
+            .present_surface(&nv12_surf)
+            .expect("present NV12 IOSurface");
+        assert!(t_nv12.zero_copy, "NV12 Metal bind must be true zero-copy");
+        assert_eq!(t_nv12.plane_count, 2);
+        assert_eq!(t_nv12.surface_id, nv12_surf.surface_id());
+        assert_eq!((t_nv12.plane0_width, t_nv12.plane0_height), (WIDTH, HEIGHT));
+        assert_eq!(
+            (t_nv12.plane1_width, t_nv12.plane1_height),
+            (WIDTH / 2, HEIGHT / 2)
+        );
+        assert_eq!(t_nv12.plane0_mtl_pixel_format, 10); // MTLPixelFormatR8Unorm
+        assert_eq!(t_nv12.plane1_mtl_pixel_format, 30); // MTLPixelFormatRG8Unorm
+
+        // 3. P010 HDR IOSurface -> 2 planes: R16Unorm (20) + RG16Unorm (60).
+        let p010_surf =
+            MacSurface::from_bgra_as_p010(WIDTH, HEIGHT, &bgra, true).expect("p010 MacSurface");
+        let t_p010 = presenter
+            .present_surface(&p010_surf)
+            .expect("present P010 IOSurface");
+        assert!(t_p010.zero_copy, "P010 Metal bind must be true zero-copy");
+        assert_eq!(t_p010.plane_count, 2);
+        assert_eq!(t_p010.surface_id, p010_surf.surface_id());
+        assert_eq!(t_p010.plane0_mtl_pixel_format, 20); // MTLPixelFormatR16Unorm
+        assert_eq!(t_p010.plane1_mtl_pixel_format, 60); // MTLPixelFormatRG16Unorm
+
+        // 4. YUV 4:4:4 8-bit IOSurface -> 2 full-res planes: R8Unorm + RG8Unorm at WIDTHxHEIGHT.
+        let yuv444_surf =
+            MacSurface::from_bgra_as_yuv444(WIDTH, HEIGHT, &bgra, BitDepth::Bit8, false)
+                .expect("yuv444 MacSurface");
+        let t_444 = presenter
+            .present_surface(&yuv444_surf)
+            .expect("present YUV444 IOSurface");
+        assert!(t_444.zero_copy, "YUV444 Metal bind must be true zero-copy");
+        assert_eq!(t_444.plane_count, 2);
+        assert_eq!((t_444.plane0_width, t_444.plane0_height), (WIDTH, HEIGHT));
+        assert_eq!((t_444.plane1_width, t_444.plane1_height), (WIDTH, HEIGHT));
+
+        // 5. Steady-state 60-frame bind latency benchmark on live Metal device.
+        let mut latencies_us = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let t = presenter
+                .present_surface(&nv12_surf)
+                .expect("steady-state NV12 bind");
+            assert!(t.zero_copy);
+            latencies_us.push(t.bind_latency_us);
+        }
+        latencies_us.sort_unstable();
+        let p50_ms = percentile_us(&latencies_us, 50.0);
+        let p99_ms = percentile_us(&latencies_us, 99.0);
+        let max_us = *latencies_us.last().unwrap_or(&0);
+        assert_eq!(presenter.presented_frames(), 64);
+        presenter.flush();
+
+        println!(
+            "[macOS Metal Zero-Copy Presenter device=\"{}\"] 1080p NV12 bind p50={:.3}ms p99={:.3}ms max={}us | \
+             BGRA(1pl,fmt={}) NV12(2pl,{}/{}) P010(2pl,{}/{}) YUV444(2pl,{}x{}) | all zero_copy=true",
+            presenter.device_name(),
+            p50_ms,
+            p99_ms,
+            max_us,
+            t_bgra.plane0_mtl_pixel_format,
+            t_nv12.plane0_mtl_pixel_format,
+            t_nv12.plane1_mtl_pixel_format,
+            t_p010.plane0_mtl_pixel_format,
+            t_p010.plane1_mtl_pixel_format,
+            t_444.plane1_width,
+            t_444.plane1_height,
+        );
+    }
+
+    #[test]
+    fn macos_surface_direct_read_rgba_matches_read_bgra_across_formats() {
+        const WIDTH: u32 = 640;
+        const HEIGHT: u32 = 360;
+
+        let mut capture =
+            SyntheticCaptureSource::with_resolution(WIDTH, HEIGHT, 60).expect("synthetic");
+        capture.start().expect("start synthetic");
+        let frame = capture
+            .next_frame(Duration::from_millis(50))
+            .expect("frame");
+        let bgra = frame.surface.read_bgra().expect("bgra");
+        capture.stop().expect("stop synthetic");
+
+        let surfaces: Vec<(&str, MacSurface)> = vec![
+            (
+                "BGRA8",
+                MacSurface::from_bgra(WIDTH, HEIGHT, &bgra).expect("bgra"),
+            ),
+            (
+                "NV12",
+                MacSurface::from_bgra_as_nv12(WIDTH, HEIGHT, &bgra).expect("nv12"),
+            ),
+            (
+                "P010-SDR",
+                MacSurface::from_bgra_as_p010(WIDTH, HEIGHT, &bgra, false).expect("p010 sdr"),
+            ),
+            (
+                "P010-HDR",
+                MacSurface::from_bgra_as_p010(WIDTH, HEIGHT, &bgra, true).expect("p010 hdr"),
+            ),
+            (
+                "YUV444-8",
+                MacSurface::from_bgra_as_yuv444(WIDTH, HEIGHT, &bgra, BitDepth::Bit8, false)
+                    .expect("yuv444 8"),
+            ),
+            (
+                "YUV444-10",
+                MacSurface::from_bgra_as_yuv444(WIDTH, HEIGHT, &bgra, BitDepth::Bit10, true)
+                    .expect("yuv444 10"),
+            ),
+        ];
+
+        for (label, surf) in &surfaces {
+            let mut got_bgra = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+            let mut got_rgba = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+            surf.read_bgra_into(&mut got_bgra).expect("read_bgra_into");
+            surf.read_rgba_into(&mut got_rgba).expect("read_rgba_into");
+
+            let mut expected_rgba = got_bgra;
+            let (pxs, _) = expected_rgba.as_chunks_mut::<4>();
+            for px in pxs {
+                px.swap(0, 2);
+            }
+            assert_eq!(
+                got_rgba, expected_rgba,
+                "direct MacSurface::read_rgba_into must match B/R-swapped read_bgra_into bit-exact for {label}"
+            );
+
+            // Buffer-too-small error path check.
+            let mut too_small = vec![0u8; 64];
+            assert!(surf.read_rgba_into(&mut too_small).is_err());
+        }
+
+        // Measure 1080p NV12 direct single-pass read_rgba_into latency.
+        let mut cap1080 =
+            SyntheticCaptureSource::with_resolution(1920, 1080, 60).expect("1080p synthetic");
+        cap1080.start().expect("start");
+        let f1080 = cap1080
+            .next_frame(Duration::from_millis(50))
+            .expect("f1080");
+        let bgra1080 = f1080.surface.read_bgra().expect("bgra 1080");
+        cap1080.stop().expect("stop");
+        let nv12_1080 = MacSurface::from_bgra_as_nv12(1920, 1080, &bgra1080).expect("nv12 1080");
+        let mut dst_rgba = vec![0u8; 1920 * 1080 * 4];
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            nv12_1080
+                .read_rgba_into(&mut dst_rgba)
+                .expect("1080p direct read_rgba_into");
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+        println!(
+            "[macOS Direct Single-Pass read_rgba_into] all 6 formats bit-exact (0 px err) | 1080p NV12->RGBA8 avg={avg_ms:.2}ms"
+        );
+    }
+
+    fn assert_rgba_matches_bgra(surface: &dyn FrameSurface, label: &str) -> Vec<u8> {
+        let dec_bgra = surface.read_bgra().expect("read_bgra");
+        let dec_rgba = surface.read_rgba().expect("read_rgba");
+        let mut expected_rgba = dec_bgra.clone();
+        let (pxs, _) = expected_rgba.as_chunks_mut::<4>();
+        for px in pxs {
+            px.swap(0, 2);
+        }
+        assert_eq!(
+            dec_rgba, expected_rgba,
+            "direct read_rgba must match B/R-swapped read_bgra bit-exact for {label}"
+        );
+        dec_bgra
+    }
+
+    fn run_hevc_10bit_case(presenter: &MacMetalSurfacePresenter, hdr: bool) {
+        const WIDTH: u32 = 1280;
+        const HEIGHT: u32 = 720;
+        const FPS: u32 = 60;
+        const FRAMES: usize = 16;
+
+        let mut capture =
+            SyntheticCaptureSource::with_resolution(WIDTH, HEIGHT, FPS).expect("synthetic");
+        capture.start().expect("start");
+
+        let mut enc_cfg = EncodeConfig::low_latency(WIDTH, HEIGHT, FPS, VideoCodec::Hevc);
+        enc_cfg.bitrate_bps = 16_000_000;
+        enc_cfg.chroma_format = ChromaFormat::Yuv420;
+        enc_cfg.bit_depth = BitDepth::Bit10;
+        enc_cfg.hdr = hdr;
+
+        let mut encoder = MacVideoToolboxEncoder::new(enc_cfg).expect("HEVC 10-bit encoder");
+        assert_eq!(
+            encoder.effective_bit_depth(),
+            BitDepth::Bit10,
+            "expected Apple Silicon VideoToolbox to activate 10-bit Main10 (hdr={hdr})"
+        );
+
+        let mut dec_cfg = DecodeConfig::low_latency(WIDTH, HEIGHT, VideoCodec::Hevc);
+        dec_cfg.output_format = PixelFormat::P010;
+        dec_cfg.bit_depth = BitDepth::Bit10;
+        dec_cfg.hdr = hdr;
+        let mut decoder = MacVideoToolboxDecoder::new(dec_cfg).expect("HEVC 10-bit decoder");
+
+        let mut enc_us = Vec::with_capacity(FRAMES);
+        let mut dec_us = Vec::with_capacity(FRAMES);
+        let mut bind_us = Vec::with_capacity(FRAMES);
+        let mut psnrs = Vec::new();
+        let mut dec_fourcc = 0u32;
+
+        for idx in 0..FRAMES {
+            let cpu = capture
+                .next_frame(Duration::from_millis(50))
+                .expect("frame");
+            let bgra = cpu.surface.read_bgra().expect("bgra");
+            let p010 = Arc::new(
+                MacSurface::from_bgra_as_p010(WIDTH, HEIGHT, &bgra, hdr).expect("P010 MacSurface"),
+            );
+            let frame = CapturedFrame {
+                pixel_format: PixelFormat::P010,
+                surface: p010,
+                ..cpu
+            };
+
+            let slices = encoder.encode_frame(&frame).expect("encode 10-bit");
+            assert_eq!(slices.len(), 1);
+            if idx == 0 {
+                let ps = slices[0].parameter_sets.as_ref().expect("keyframe ps");
+                let sps = parse_hevc_sps_info(&ps.sps).expect("parse HEVC 10-bit SPS");
+                assert_eq!((sps.profile_idc, sps.chroma_format_idc), (2, 1));
+                assert_eq!((sps.bit_depth_luma, sps.bit_depth_chroma), (10, 10));
+            }
+            enc_us.push(slices[0].encode_latency_us);
+
+            let decoded = decoder
+                .decode_slice(&slices[0])
+                .expect("decode 10-bit")
+                .expect("decoded 10-bit frame");
+            dec_us.push(decoded.decode_latency_us);
+            assert_eq!((decoded.width, decoded.height), (WIDTH, HEIGHT));
+            assert!(decoded.surface.iosurface_id().is_some());
+
+            dec_fourcc = decoded
+                .surface
+                .as_any()
+                .downcast_ref::<MacSurface>()
+                .expect("MacSurface")
+                .cv_pixel_format_fourcc();
+
+            let present = presenter
+                .present_surface(decoded.surface.as_ref())
+                .expect("Metal bind decoded 10-bit IOSurface");
+            assert!(present.zero_copy);
+            bind_us.push(present.bind_latency_us);
+
+            if idx == 0 || idx == FRAMES - 1 {
+                let dec_bgra = assert_rgba_matches_bgra(decoded.surface.as_ref(), "HEVC-10bit");
+                let psnr = compute_rgb_psnr_db(&bgra, &dec_bgra);
+                assert!(
+                    psnr >= 26.0,
+                    "HEVC 10-bit (hdr={hdr}) frame {idx}: PSNR {psnr:.2} dB too low"
+                );
+                psnrs.push(psnr);
+            }
+        }
+        capture.stop().expect("stop");
+
+        enc_us.sort_unstable();
+        dec_us.sort_unstable();
+        bind_us.sort_unstable();
+        println!(
+            "[macOS VideoToolbox HEVC 10-bit hdr={hdr} 1280x720] hw_enc={} hw_dec={} eff_depth={:?} \
+             dec_fourcc={} | ENC p50={:.3}ms DEC p50={:.3}ms MetalBind p50={:.3}ms | PSNR={:.2}..{:.2} dB",
+            encoder.is_hardware_accelerated(),
+            decoder.is_hardware_accelerated(),
+            encoder.effective_bit_depth(),
+            fourcc_to_string(dec_fourcc),
+            percentile_us(&enc_us, 50.0),
+            percentile_us(&dec_us, 50.0),
+            percentile_us(&bind_us, 50.0),
+            psnrs.iter().copied().fold(f64::INFINITY, f64::min),
+            psnrs.iter().copied().fold(0.0_f64, f64::max),
+        );
+    }
+
+    #[test]
+    fn macos_videotoolbox_hevc_10bit_and_hdr_roundtrip() {
+        let presenter = MacMetalSurfacePresenter::new().expect("Metal presenter");
+        run_hevc_10bit_case(&presenter, false);
+        run_hevc_10bit_case(&presenter, true);
+    }
+
+    fn run_hevc_444_case(presenter: &MacMetalSurfacePresenter, bit_depth: BitDepth) {
+        const WIDTH: u32 = 1280;
+        const HEIGHT: u32 = 720;
+        const FPS: u32 = 60;
+        const FRAMES: usize = 12;
+
+        let mut capture =
+            SyntheticCaptureSource::with_resolution(WIDTH, HEIGHT, FPS).expect("synthetic");
+        capture.start().expect("start");
+
+        let mut enc_cfg = EncodeConfig::low_latency(WIDTH, HEIGHT, FPS, VideoCodec::Hevc);
+        enc_cfg.bitrate_bps = 24_000_000;
+        enc_cfg.chroma_format = ChromaFormat::Yuv444;
+        enc_cfg.bit_depth = bit_depth;
+
+        let mut encoder = MacVideoToolboxEncoder::new(enc_cfg).expect("HEVC 4:4:4 encoder");
+        let mut dec_cfg = DecodeConfig::low_latency(WIDTH, HEIGHT, VideoCodec::Hevc);
+        dec_cfg.output_format = PixelFormat::Bgra8;
+        dec_cfg.chroma_format = encoder.effective_chroma_format();
+        dec_cfg.bit_depth = encoder.effective_bit_depth();
+        let mut decoder = MacVideoToolboxDecoder::new(dec_cfg).expect("HEVC 4:4:4 decoder");
+
+        let mut enc_us = Vec::with_capacity(FRAMES);
+        let mut dec_us = Vec::with_capacity(FRAMES);
+        let mut psnrs = Vec::new();
+        let mut dec_fourcc = 0u32;
+        let mut sps_info = None;
+
+        for idx in 0..FRAMES {
+            let cpu = capture
+                .next_frame(Duration::from_millis(50))
+                .expect("frame");
+            let bgra = cpu.surface.read_bgra().expect("bgra");
+            let surface =
+                Arc::new(MacSurface::from_bgra(WIDTH, HEIGHT, &bgra).expect("BGRA MacSurface"));
+            let frame = CapturedFrame {
+                pixel_format: PixelFormat::Bgra8,
+                surface,
+                ..cpu
+            };
+
+            let slices = encoder.encode_frame(&frame).expect("encode HEVC 4:4:4");
+            assert_eq!(slices.len(), 1);
+            if idx == 0
+                && let Some(ps) = slices[0].parameter_sets.as_ref()
+            {
+                let parsed = parse_hevc_sps_info(&ps.sps).expect("parse HEVC 4:4:4 SPS");
+                if encoder.effective_chroma_format() == ChromaFormat::Yuv444 {
+                    assert_eq!(
+                        parsed.chroma_format_idc, 3,
+                        "effective Yuv444 must emit chroma_format_idc=3 in HEVC SPS: {parsed:?}"
+                    );
+                    assert_eq!(
+                        parsed.profile_idc, 4,
+                        "effective Yuv444 must emit HEVC RExt profile_idc=4: {parsed:?}"
+                    );
+                }
+                assert_eq!(parsed.bit_depth_luma, encoder.effective_bit_depth().bits());
+                sps_info = Some(parsed);
+            }
+            enc_us.push(slices[0].encode_latency_us);
+
+            let decoded = decoder
+                .decode_slice(&slices[0])
+                .expect("decode HEVC 4:4:4")
+                .expect("decoded 4:4:4 frame");
+            dec_us.push(decoded.decode_latency_us);
+            assert_eq!((decoded.width, decoded.height), (WIDTH, HEIGHT));
+            assert!(decoded.surface.iosurface_id().is_some());
+
+            dec_fourcc = decoded
+                .surface
+                .as_any()
+                .downcast_ref::<MacSurface>()
+                .expect("MacSurface")
+                .cv_pixel_format_fourcc();
+
+            let present = presenter
+                .present_surface(decoded.surface.as_ref())
+                .expect("Metal bind decoded 4:4:4 IOSurface");
+            assert!(present.zero_copy);
+
+            if idx == 0 || idx == FRAMES - 1 {
+                let dec_bgra = assert_rgba_matches_bgra(decoded.surface.as_ref(), "HEVC-444");
+                let psnr = compute_rgb_psnr_db(&bgra, &dec_bgra);
+                assert!(
+                    psnr >= 26.0,
+                    "HEVC 4:4:4 ({bit_depth:?}) frame {idx}: PSNR {psnr:.2} dB too low"
+                );
+                psnrs.push(psnr);
+            }
+        }
+        capture.stop().expect("stop");
+
+        enc_us.sort_unstable();
+        dec_us.sort_unstable();
+        println!(
+            "[macOS VideoToolbox HEVC 4:4:4 req={bit_depth:?}] hw_enc={} hw_dec={} eff_chroma={:?} \
+             eff_depth={:?} sps={sps_info:?} dec_fourcc={} | ENC p50={:.3}ms DEC p50={:.3}ms | PSNR={:.2}..{:.2} dB",
+            encoder.is_hardware_accelerated(),
+            decoder.is_hardware_accelerated(),
+            encoder.effective_chroma_format(),
+            encoder.effective_bit_depth(),
+            fourcc_to_string(dec_fourcc),
+            percentile_us(&enc_us, 50.0),
+            percentile_us(&dec_us, 50.0),
+            psnrs.iter().copied().fold(f64::INFINITY, f64::min),
+            psnrs.iter().copied().fold(0.0_f64, f64::max),
+        );
+    }
+
+    #[test]
+    fn macos_videotoolbox_hevc_444_roundtrip() {
+        // H.264 4:4:4 / 10-bit must cleanly return Unsupported.
+        let mut h264_444 = EncodeConfig::low_latency(1280, 720, 60, VideoCodec::H264);
+        h264_444.chroma_format = ChromaFormat::Yuv444;
+        assert!(matches!(
+            MacVideoToolboxEncoder::new(h264_444),
+            Err(HwError::Unsupported(_))
+        ));
+
+        let presenter = MacMetalSurfacePresenter::new().expect("Metal presenter");
+        run_hevc_444_case(&presenter, BitDepth::Bit8);
+        run_hevc_444_case(&presenter, BitDepth::Bit10);
+    }
+
+    #[test]
+    fn macos_videotoolbox_ltr_hardware_recovery() {
+        const WIDTH: u32 = 1280;
+        const HEIGHT: u32 = 720;
+        const FPS: u32 = 60;
+
+        let (frames, _) = prepare_zero_copy_frames(WIDTH, HEIGHT, FPS, 8, PixelFormat::Nv12);
+
+        let mut enc_cfg = EncodeConfig::low_latency(WIDTH, HEIGHT, FPS, VideoCodec::Hevc);
+        enc_cfg.bitrate_bps = 12_000_000;
+        let mut encoder = MacVideoToolboxEncoder::new(enc_cfg).expect("HEVC LTR encoder");
+        let mut decoder =
+            MacVideoToolboxDecoder::new(DecodeConfig::low_latency(WIDTH, HEIGHT, VideoCodec::Hevc))
+                .expect("HEVC LTR decoder");
+
+        // Frame 0: mark LTR slot 0 (auto-upgrades session to Apple Silicon hardware LTR).
+        let s0 = encoder
+            .encode_frame_with_ltr(&frames[0], Some(0), None)
+            .expect("encode LTR frame 0");
+        assert!(s0[0].is_keyframe && s0[0].is_ltr);
+        let _ = decoder
+            .decode_slice(&s0[0])
+            .expect("decode f0")
+            .expect("d0");
+
+        // Frame 1 decoded; frames 2..4 simulated dropped in transit!
+        let s1 = encoder.encode_frame(&frames[1]).expect("encode f1");
+        let _ = decoder
+            .decode_slice(&s1[0])
+            .expect("decode f1")
+            .expect("d1");
+        for frame in &frames[2..5] {
+            let _dropped = encoder.encode_frame(frame).expect("encode dropped");
+        }
+
+        // Frame 5: recover from LTR slot 0!
+        let s5 = encoder
+            .encode_frame_with_ltr(&frames[5], None, Some(0))
+            .expect("encode LTR recovery f5");
+        let d5 = decoder
+            .decode_slice(&s5[0])
+            .expect("decode LTR recovery f5")
+            .expect("d5");
+        let ref5 = frames[5].surface.read_bgra().expect("ref5");
+        let dec5 = d5.surface.read_bgra().expect("dec5");
+        let psnr5 = compute_rgb_psnr_db(&ref5, &dec5);
+        assert!(
+            psnr5 >= 25.0,
+            "VideoToolbox LTR recovery frame PSNR {psnr5:.2} dB too low"
+        );
+        if encoder.is_ltr_enabled() {
+            assert!(
+                !s5[0].is_keyframe,
+                "hardware LTR recovery with acknowledged slot 0 should emit non-IDR P-frame"
+            );
+        }
+
+        // Also verify explicit up-front LTR constructor works cleanly.
+        let ltr_enc = MacVideoToolboxEncoder::new_with_hardware_ltr(EncodeConfig::low_latency(
+            WIDTH,
+            HEIGHT,
+            FPS,
+            VideoCodec::Hevc,
+        ))
+        .expect("new_with_hardware_ltr");
+        assert!(ltr_enc.is_hardware_accelerated());
+
+        println!(
+            "[macOS VideoToolbox LTR Recovery] vt_ltr_enabled={} recovery_is_idr={} recovery_bytes={} recovery_psnr={:.2}dB",
+            encoder.is_ltr_enabled(),
+            s5[0].is_keyframe,
+            s5[0].payload.len(),
+            psnr5,
+        );
+    }
+
+    #[test]
+    fn macos_videotoolbox_multislice_encode_and_decoder_reassembly() {
+        const WIDTH: u32 = 1280;
+        const HEIGHT: u32 = 720;
+        const FPS: u32 = 60;
+
+        let (frames, _) = prepare_zero_copy_frames(WIDTH, HEIGHT, FPS, 5, PixelFormat::Nv12);
+
+        // 1. Multi-slice H.264 encode + MacVideoToolboxDecoder slice reassembly roundtrip.
+        let mut h264_cfg = EncodeConfig::low_latency(WIDTH, HEIGHT, FPS, VideoCodec::H264);
+        h264_cfg.bitrate_bps = 12_000_000;
+        h264_cfg.slice_count = 4;
+        let mut h264_enc = MacVideoToolboxEncoder::new(h264_cfg).expect("H264 multi-slice enc");
+        let mut h264_dec =
+            MacVideoToolboxDecoder::new(DecodeConfig::low_latency(WIDTH, HEIGHT, VideoCodec::H264))
+                .expect("H264 multi-slice dec");
+
+        let mut max_slices_seen = 0usize;
+        for frame in &frames {
+            let slices = h264_enc.encode_frame(frame).expect("encode h264 slices");
+            assert!(!slices.is_empty());
+            max_slices_seen = max_slices_seen.max(slices.len());
+            let mut decoded = None;
+            for (i, sl) in slices.iter().enumerate() {
+                assert_eq!(sl.slice_id, i as u8);
+                assert_eq!(sl.slice_count, slices.len() as u8);
+                let out = h264_dec.decode_slice(sl).expect("decode slice");
+                if i + 1 < slices.len() {
+                    assert!(out.is_none());
+                } else {
+                    decoded = out;
+                }
+            }
+            let d = decoded.expect("final slice must emit decoded frame");
+            assert_eq!((d.width, d.height), (WIDTH, HEIGHT));
+        }
+
+        // 2. Verify MacVideoToolboxDecoder multi-slice reassembly across split Annex-B slices
+        // (matching multi-slice streams from Windows Direct NVENC).
+        let mut hevc_enc = MacVideoToolboxEncoder::new(EncodeConfig::low_latency(
+            WIDTH,
+            HEIGHT,
+            FPS,
+            VideoCodec::Hevc,
+        ))
+        .expect("hevc enc");
+        let s0 = hevc_enc.encode_frame(&frames[0]).expect("encode hevc f0");
+        let mut reasm_dec =
+            MacVideoToolboxDecoder::new(DecodeConfig::low_latency(WIDTH, HEIGHT, VideoCodec::Hevc))
+                .expect("reasm HEVC dec");
+        let ps0 = s0[0].parameter_sets.as_ref().expect("ps0");
+        let mut sl_ps = s0[0].clone();
+        sl_ps.slice_id = 0;
+        sl_ps.slice_count = 2;
+        sl_ps.payload = ps0.to_annex_b();
+        let mut sl_vcl = s0[0].clone();
+        sl_vcl.slice_id = 1;
+        sl_vcl.slice_count = 2;
+        sl_vcl.parameter_sets = None;
+        sl_vcl.payload = s0[0].payload[sl_ps.payload.len()..].to_vec();
+        assert!(
+            reasm_dec
+                .decode_slice(&sl_ps)
+                .expect("decode slice 0/2")
+                .is_none()
+        );
+        let reasm_out = reasm_dec
+            .decode_slice(&sl_vcl)
+            .expect("decode slice 1/2")
+            .expect("slice 1/2 must emit decoded frame");
+        assert_eq!((reasm_out.width, reasm_out.height), (WIDTH, HEIGHT));
+
+        println!(
+            "[macOS VideoToolbox Multi-Slice] h264_max_slices={max_slices_seen} multi_slice_reasm=ok"
+        );
     }
 }

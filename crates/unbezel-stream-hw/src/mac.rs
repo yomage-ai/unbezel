@@ -7,15 +7,16 @@
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::error::{HwError, HwResult};
 use crate::nalu::{avcc_to_annex_b, parse_annex_b_to_avcc};
 use crate::traits::{HardwareVideoDecoder, HardwareVideoEncoder, VideoCaptureSource};
 use crate::types::{
-    BitstreamFormat, CaptureConfig, CapturedFrame, DecodeConfig, DecodedFrame, EncodeConfig,
-    EncodedSlice, FrameSurface, NativeSurfaceHandle, ParameterSets, PixelFormat, VideoCodec,
-    monotonic_now_us,
+    BitDepth, BitstreamFormat, CaptureConfig, CapturedFrame, ChromaFormat, DecodeConfig,
+    DecodedFrame, EncodeConfig, EncodedSlice, FrameSurface, GpuPresentTiming, NativeSurfaceHandle,
+    ParameterSets, PixelFormat, VideoCodec, monotonic_now_us,
 };
 
 #[allow(unsafe_code)]
@@ -25,7 +26,12 @@ mod ffi {
     use core::slice;
 
     use crate::error::{HwError, HwResult};
-    use crate::types::{DirtyRect, ParameterSets, PixelFormat, VideoCodec};
+    use crate::types::{
+        BitDepth, ChromaFormat, DirtyRect, GpuPresentTiming, ParameterSets, PixelFormat, VideoCodec,
+    };
+
+    #[link(name = "Metal", kind = "framework")]
+    unsafe extern "C" {}
 
     pub(super) const UNBEZEL_VT_OK: i32 = 0;
     const UNBEZEL_VT_UNAVAILABLE: i32 = 1;
@@ -42,6 +48,12 @@ mod ffi {
     const UNBEZEL_PIXFMT_BGRA8: u32 = 0;
     const UNBEZEL_PIXFMT_NV12: u32 = 1;
     const UNBEZEL_PIXFMT_P010: u32 = 2;
+
+    const UNBEZEL_CHROMA_420: u32 = 0;
+    const UNBEZEL_CHROMA_444: u32 = 1;
+
+    const UNBEZEL_BITDEPTH_8: u32 = 8;
+    const UNBEZEL_BITDEPTH_10: u32 = 10;
 
     const UNBEZEL_SCK_MAX_DIRTY_RECTS: usize = 64;
 
@@ -61,6 +73,11 @@ mod ffi {
     }
 
     #[repr(C)]
+    struct OpaqueMetalPresenter {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct RawVtRect {
         x: u32,
@@ -76,7 +93,9 @@ mod ffi {
         nal_length_size: u8,
         is_keyframe: u8,
         frame_dropped: u8,
-        _pad: u8,
+        has_ltr_token: u8,
+        _pad: u32,
+        ltr_token: i64,
         encode_latency_us: u64,
         vps: *mut u8,
         vps_len: usize,
@@ -94,7 +113,9 @@ mod ffi {
                 nal_length_size: 4,
                 is_keyframe: 0,
                 frame_dropped: 0,
+                has_ltr_token: 0,
                 _pad: 0,
+                ltr_token: 0,
                 encode_latency_us: 0,
                 vps: ptr::null_mut(),
                 vps_len: 0,
@@ -104,6 +125,26 @@ mod ffi {
                 pps_len: 0,
             }
         }
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct RawMetalPresentOut {
+        bind_latency_us: u64,
+        width: u32,
+        height: u32,
+        pixfmt: u32,
+        iosurface_id: u32,
+        plane0_width: u32,
+        plane0_height: u32,
+        plane1_width: u32,
+        plane1_height: u32,
+        plane0_mtl_format: u32,
+        plane1_mtl_format: u32,
+        plane_count: u8,
+        zero_copy: u8,
+        _pad0: u16,
+        _pad1: u32,
     }
 
     /// RAII guard guaranteeing heap buffers allocated in `mac_vt.m` are freed exactly once.
@@ -174,6 +215,27 @@ mod ffi {
             err_buf: *mut c_char,
             err_buf_len: usize,
         ) -> i32;
+        fn unbezel_vt_pixel_buffer_create_p010_from_bgra(
+            width: u32,
+            height: u32,
+            bgra: *const u8,
+            bgra_len: usize,
+            hdr: u8,
+            out_pb: *mut *mut OpaqueCvPixelBuffer,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
+        fn unbezel_vt_pixel_buffer_create_yuv444_from_bgra(
+            width: u32,
+            height: u32,
+            bgra: *const u8,
+            bgra_len: usize,
+            bit_depth: u32,
+            hdr: u8,
+            out_pb: *mut *mut OpaqueCvPixelBuffer,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
         fn unbezel_vt_pixel_buffer_retain(pb: *mut OpaqueCvPixelBuffer)
         -> *mut OpaqueCvPixelBuffer;
         fn unbezel_vt_pixel_buffer_release(pb: *mut OpaqueCvPixelBuffer);
@@ -184,7 +246,15 @@ mod ffi {
             out_pixfmt: *mut u32,
             out_iosurface_id: *mut u32,
         ) -> i32;
+        fn unbezel_vt_pixel_buffer_cv_fourcc(pb: *mut OpaqueCvPixelBuffer) -> u32;
         fn unbezel_vt_pixel_buffer_read_bgra(
+            pb: *mut OpaqueCvPixelBuffer,
+            dst: *mut u8,
+            dst_len: usize,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
+        fn unbezel_vt_pixel_buffer_read_rgba(
             pb: *mut OpaqueCvPixelBuffer,
             dst: *mut u8,
             dst_len: usize,
@@ -200,8 +270,16 @@ mod ffi {
             bitrate_bps: u32,
             low_latency: u8,
             max_keyframe_interval: u32,
+            chroma_format: u32,
+            bit_depth: u32,
+            hdr: u8,
+            slice_count: u8,
+            enable_ltr: u8,
             out_enc: *mut *mut OpaqueVtEncoder,
             out_is_hardware: *mut u8,
+            out_ltr_enabled: *mut u8,
+            out_actual_chroma: *mut u32,
+            out_actual_bit_depth: *mut u32,
             err_buf: *mut c_char,
             err_buf_len: usize,
         ) -> i32;
@@ -216,6 +294,9 @@ mod ffi {
             pixel_buffer: *mut OpaqueCvPixelBuffer,
             frame_index: u64,
             force_keyframe: u8,
+            force_ltr_refresh: u8,
+            has_ack_ltr_token: u8,
+            ack_ltr_token: i64,
             out_pkt: *mut RawEncodedPacket,
             err_buf: *mut c_char,
             err_buf_len: usize,
@@ -227,6 +308,9 @@ mod ffi {
             codec_id: u32,
             output_pixfmt: u32,
             low_latency: u8,
+            chroma_format: u32,
+            bit_depth: u32,
+            hdr: u8,
             out_dec: *mut *mut OpaqueVtDecoder,
             err_buf: *mut c_char,
             err_buf_len: usize,
@@ -287,6 +371,51 @@ mod ffi {
             err_buf_len: usize,
         ) -> i32;
         fn unbezel_sck_stream_stop_and_destroy(handle: *mut c_void);
+
+        fn unbezel_metal_presenter_create(
+            out_presenter: *mut *mut OpaqueMetalPresenter,
+            device_name_buf: *mut c_char,
+            device_name_buf_len: usize,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
+        fn unbezel_metal_presenter_present(
+            presenter: *mut OpaqueMetalPresenter,
+            pb: *mut OpaqueCvPixelBuffer,
+            out_info: *mut RawMetalPresentOut,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
+        fn unbezel_metal_presenter_flush(presenter: *mut OpaqueMetalPresenter);
+        fn unbezel_metal_presenter_destroy(presenter: *mut OpaqueMetalPresenter);
+    }
+
+    fn chroma_to_id(chroma: ChromaFormat) -> u32 {
+        match chroma {
+            ChromaFormat::Yuv420 => UNBEZEL_CHROMA_420,
+            ChromaFormat::Yuv444 => UNBEZEL_CHROMA_444,
+        }
+    }
+
+    fn id_to_chroma(id: u32) -> ChromaFormat {
+        match id {
+            UNBEZEL_CHROMA_444 => ChromaFormat::Yuv444,
+            _ => ChromaFormat::Yuv420,
+        }
+    }
+
+    fn bit_depth_to_id(bit_depth: BitDepth) -> u32 {
+        match bit_depth {
+            BitDepth::Bit8 => UNBEZEL_BITDEPTH_8,
+            BitDepth::Bit10 => UNBEZEL_BITDEPTH_10,
+        }
+    }
+
+    fn id_to_bit_depth(id: u32) -> BitDepth {
+        match id {
+            UNBEZEL_BITDEPTH_10 => BitDepth::Bit10,
+            _ => BitDepth::Bit8,
+        }
     }
 
     fn codec_to_id(codec: VideoCodec) -> u32 {
@@ -440,6 +569,72 @@ mod ffi {
             Self::from_owned_raw(raw_pb)
         }
 
+        pub(super) fn from_bgra_as_p010(
+            width: u32,
+            height: u32,
+            bgra: &[u8],
+            hdr: bool,
+        ) -> HwResult<Self> {
+            let mut raw_pb: *mut OpaqueCvPixelBuffer = ptr::null_mut();
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: `bgra` is valid for `bgra.len()` bytes; `raw_pb` receives an owned +1
+            // P010 (`x420`) `IOSurface`-backed `CVPixelBufferRef` on success.
+            let status = unsafe {
+                unbezel_vt_pixel_buffer_create_p010_from_bgra(
+                    width,
+                    height,
+                    bgra.as_ptr(),
+                    bgra.len(),
+                    u8::from(hdr),
+                    &raw mut raw_pb,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if status != UNBEZEL_VT_OK {
+                return Err(map_status(
+                    status,
+                    &err_buf,
+                    "failed to create P010 IOSurface CVPixelBuffer",
+                ));
+            }
+            Self::from_owned_raw(raw_pb)
+        }
+
+        pub(super) fn from_bgra_as_yuv444(
+            width: u32,
+            height: u32,
+            bgra: &[u8],
+            bit_depth: BitDepth,
+            hdr: bool,
+        ) -> HwResult<Self> {
+            let mut raw_pb: *mut OpaqueCvPixelBuffer = ptr::null_mut();
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: `bgra` is valid for `bgra.len()` bytes; `raw_pb` receives an owned +1
+            // YUV444 (`444v` or `x444`) `IOSurface`-backed `CVPixelBufferRef` on success.
+            let status = unsafe {
+                unbezel_vt_pixel_buffer_create_yuv444_from_bgra(
+                    width,
+                    height,
+                    bgra.as_ptr(),
+                    bgra.len(),
+                    bit_depth_to_id(bit_depth),
+                    u8::from(hdr),
+                    &raw mut raw_pb,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if status != UNBEZEL_VT_OK {
+                return Err(map_status(
+                    status,
+                    &err_buf,
+                    "failed to create YUV444 IOSurface CVPixelBuffer",
+                ));
+            }
+            Self::from_owned_raw(raw_pb)
+        }
+
         fn from_owned_raw(raw_pb: *mut OpaqueCvPixelBuffer) -> HwResult<Self> {
             let Some(ptr) = NonNull::new(raw_pb) else {
                 return Err(HwError::Surface("received null CVPixelBuffer".to_owned()));
@@ -494,6 +689,11 @@ mod ffi {
             self.ptr.as_ptr()
         }
 
+        pub(super) fn cv_fourcc(&self) -> u32 {
+            // SAFETY: `self.ptr` is a live retained `CVPixelBufferRef`.
+            unsafe { unbezel_vt_pixel_buffer_cv_fourcc(self.ptr.as_ptr()) }
+        }
+
         pub(super) fn read_bgra_into(&self, dst: &mut [u8]) -> HwResult<()> {
             let mut err_buf = [0 as c_char; 512];
             // SAFETY: `self.ptr` is live and `dst` is writable for `dst.len()` bytes; the C shim
@@ -516,6 +716,29 @@ mod ffi {
             }
             Ok(())
         }
+
+        pub(super) fn read_rgba_into(&self, dst: &mut [u8]) -> HwResult<()> {
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: `self.ptr` is live and `dst` is writable for `dst.len()` bytes; the C shim
+            // locks with `kCVPixelBufferLock_ReadOnly`, writes RGBA8 in one pass, and always unlocks.
+            let status = unsafe {
+                unbezel_vt_pixel_buffer_read_rgba(
+                    self.ptr.as_ptr(),
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if status != UNBEZEL_VT_OK {
+                return Err(map_status(
+                    status,
+                    &err_buf,
+                    "failed to read RGBA pixels from CVPixelBuffer",
+                ));
+            }
+            Ok(())
+        }
     }
 
     pub(super) struct EncodedRawFrame {
@@ -523,6 +746,7 @@ mod ffi {
         pub(super) nal_length_size: u8,
         pub(super) is_keyframe: bool,
         pub(super) frame_dropped: bool,
+        pub(super) ltr_token: Option<i64>,
         pub(super) encode_latency_us: u64,
         pub(super) parameter_sets: Option<ParameterSets>,
     }
@@ -530,6 +754,9 @@ mod ffi {
     pub(super) struct VtEncoderHandle {
         ptr: NonNull<OpaqueVtEncoder>,
         is_hardware: bool,
+        ltr_enabled: bool,
+        actual_chroma: ChromaFormat,
+        actual_bit_depth: BitDepth,
     }
 
     // SAFETY: `VtEncoderHandle` has unique ownership and all mutating operations require `&mut self`,
@@ -544,6 +771,7 @@ mod ffi {
     }
 
     impl VtEncoderHandle {
+        #[allow(clippy::too_many_arguments)]
         pub(super) fn create(
             codec: VideoCodec,
             width: u32,
@@ -552,9 +780,17 @@ mod ffi {
             bitrate_bps: u32,
             low_latency: bool,
             max_keyframe_interval: u32,
+            chroma_format: ChromaFormat,
+            bit_depth: BitDepth,
+            hdr: bool,
+            slice_count: u8,
+            enable_ltr: bool,
         ) -> HwResult<Self> {
             let mut raw: *mut OpaqueVtEncoder = ptr::null_mut();
             let mut is_hw = 0u8;
+            let mut ltr_enabled = 0u8;
+            let mut actual_chroma = UNBEZEL_CHROMA_420;
+            let mut actual_bit_depth = UNBEZEL_BITDEPTH_8;
             let mut err_buf = [0 as c_char; 512];
             // SAFETY: Output pointers and `err_buf` are valid for the synchronous FFI call.
             let status = unsafe {
@@ -566,8 +802,16 @@ mod ffi {
                     bitrate_bps,
                     u8::from(low_latency),
                     max_keyframe_interval,
+                    chroma_to_id(chroma_format),
+                    bit_depth_to_id(bit_depth),
+                    u8::from(hdr),
+                    slice_count,
+                    u8::from(enable_ltr),
                     &raw mut raw,
                     &raw mut is_hw,
+                    &raw mut ltr_enabled,
+                    &raw mut actual_chroma,
+                    &raw mut actual_bit_depth,
                     err_buf.as_mut_ptr(),
                     err_buf.len(),
                 )
@@ -584,11 +828,26 @@ mod ffi {
             Ok(Self {
                 ptr,
                 is_hardware: is_hw != 0,
+                ltr_enabled: ltr_enabled != 0,
+                actual_chroma: id_to_chroma(actual_chroma),
+                actual_bit_depth: id_to_bit_depth(actual_bit_depth),
             })
         }
 
         pub(super) const fn is_hardware(&self) -> bool {
             self.is_hardware
+        }
+
+        pub(super) const fn is_ltr_enabled(&self) -> bool {
+            self.ltr_enabled
+        }
+
+        pub(super) const fn actual_chroma(&self) -> ChromaFormat {
+            self.actual_chroma
+        }
+
+        pub(super) const fn actual_bit_depth(&self) -> BitDepth {
+            self.actual_bit_depth
         }
 
         pub(super) fn set_bitrate(&mut self, bitrate_bps: u32) -> HwResult<()> {
@@ -618,9 +877,15 @@ mod ffi {
             pb: &CvPixelBufferHandle,
             frame_index: u64,
             force_keyframe: bool,
+            force_ltr_refresh: bool,
+            ack_ltr_token: Option<i64>,
         ) -> HwResult<EncodedRawFrame> {
             let mut raw_pkt = RawEncodedPacket::default();
             let mut err_buf = [0 as c_char; 512];
+            let (has_ack, ack_val) = match ack_ltr_token {
+                Some(tok) => (1u8, tok),
+                None => (0u8, 0i64),
+            };
             // SAFETY: `self.ptr` and `pb` are live; `raw_pkt` receives owned heap pointers
             // wrapped immediately in `EncodedPacketGuard` so they are freed on every exit path.
             let status = unsafe {
@@ -629,6 +894,9 @@ mod ffi {
                     pb.as_raw(),
                     frame_index,
                     u8::from(force_keyframe),
+                    u8::from(force_ltr_refresh),
+                    has_ack,
+                    ack_val,
                     &raw mut raw_pkt,
                     err_buf.as_mut_ptr(),
                     err_buf.len(),
@@ -673,6 +941,7 @@ mod ffi {
                 nal_length_size: guard.0.nal_length_size,
                 is_keyframe: guard.0.is_keyframe != 0,
                 frame_dropped: guard.0.frame_dropped != 0,
+                ltr_token: (guard.0.has_ltr_token != 0).then_some(guard.0.ltr_token),
                 encode_latency_us: guard.0.encode_latency_us,
                 parameter_sets,
             })
@@ -704,6 +973,9 @@ mod ffi {
             codec: VideoCodec,
             output_format: PixelFormat,
             low_latency: bool,
+            chroma_format: ChromaFormat,
+            bit_depth: BitDepth,
+            hdr: bool,
         ) -> HwResult<Self> {
             let mut raw: *mut OpaqueVtDecoder = ptr::null_mut();
             let mut err_buf = [0 as c_char; 512];
@@ -713,6 +985,9 @@ mod ffi {
                     codec_to_id(codec),
                     pixfmt_to_id(output_format),
                     u8::from(low_latency),
+                    chroma_to_id(chroma_format),
+                    bit_depth_to_id(bit_depth),
+                    u8::from(hdr),
                     &raw mut raw,
                     err_buf.as_mut_ptr(),
                     err_buf.len(),
@@ -940,6 +1215,105 @@ mod ffi {
             })
         }
     }
+
+    pub(super) struct MetalPresenterHandle {
+        ptr: NonNull<OpaqueMetalPresenter>,
+        device_name: String,
+    }
+
+    // SAFETY: `UnbezelMetalPresenter` protects all texture-cache operations and retained plane
+    // handles with an internal `pthread_mutex_t`, and Metal device/texture-cache APIs are safe
+    // to call from any thread while serialized.
+    unsafe impl Send for MetalPresenterHandle {}
+    // SAFETY: Same internal mutex serialization invariant across shared `&self` calls.
+    unsafe impl Sync for MetalPresenterHandle {}
+
+    impl Drop for MetalPresenterHandle {
+        fn drop(&mut self) {
+            // SAFETY: Releases active CVMetalTexture planes, flushes and releases the
+            // CVMetalTextureCache, releases the retained MTLDevice, and frees the struct.
+            unsafe { unbezel_metal_presenter_destroy(self.ptr.as_ptr()) };
+        }
+    }
+
+    impl MetalPresenterHandle {
+        pub(super) fn create() -> HwResult<Self> {
+            let mut raw: *mut OpaqueMetalPresenter = ptr::null_mut();
+            let mut dev_buf = [0 as c_char; 128];
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: All output buffers are valid for the synchronous FFI call.
+            let status = unsafe {
+                unbezel_metal_presenter_create(
+                    &raw mut raw,
+                    dev_buf.as_mut_ptr(),
+                    dev_buf.len(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if status != UNBEZEL_VT_OK {
+                return Err(map_status(
+                    status,
+                    &err_buf,
+                    "failed to initialize Metal surface presenter",
+                ));
+            }
+            let ptr = NonNull::new(raw).ok_or_else(|| {
+                HwError::Surface("metal_presenter_create returned null handle".to_owned())
+            })?;
+            Ok(Self {
+                ptr,
+                device_name: c_buf_to_string(&dev_buf),
+            })
+        }
+
+        pub(super) fn device_name(&self) -> &str {
+            &self.device_name
+        }
+
+        pub(super) fn present(&self, pb: &CvPixelBufferHandle) -> HwResult<GpuPresentTiming> {
+            let mut raw = RawMetalPresentOut::default();
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: `self.ptr` and `pb` are live; `unbezel_metal_presenter_present` locks its
+            // internal mutex and validates `pb`'s backing `IOSurface`.
+            let status = unsafe {
+                unbezel_metal_presenter_present(
+                    self.ptr.as_ptr(),
+                    pb.as_raw(),
+                    &raw mut raw,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if status != UNBEZEL_VT_OK {
+                return Err(map_status(
+                    status,
+                    &err_buf,
+                    "failed to bind IOSurface CVPixelBuffer into Metal texture cache",
+                ));
+            }
+            Ok(GpuPresentTiming {
+                bind_latency_us: raw.bind_latency_us,
+                plane_count: raw.plane_count,
+                width: raw.width,
+                height: raw.height,
+                pixel_format: id_to_pixfmt(raw.pixfmt),
+                surface_id: raw.iosurface_id,
+                zero_copy: raw.zero_copy != 0,
+                plane0_width: raw.plane0_width,
+                plane0_height: raw.plane0_height,
+                plane1_width: raw.plane1_width,
+                plane1_height: raw.plane1_height,
+                plane0_mtl_pixel_format: raw.plane0_mtl_format,
+                plane1_mtl_pixel_format: raw.plane1_mtl_format,
+            })
+        }
+
+        pub(super) fn flush(&self) {
+            // SAFETY: `self.ptr` is live and internally mutex-synchronized.
+            unsafe { unbezel_metal_presenter_flush(self.ptr.as_ptr()) };
+        }
+    }
 }
 
 /// Safe zero-copy macOS GPU surface retaining an `IOSurface`-backed `CVPixelBuffer`.
@@ -990,6 +1364,41 @@ impl MacSurface {
         Ok(Self { handle })
     }
 
+    /// Allocates a new `IOSurface`-backed 10-bit P010 (`x420`) `CVPixelBuffer` converted from
+    /// BGRA8 with BT.709 (SDR) or Rec.2020/PQ (`hdr == true`) color attachments.
+    pub fn from_bgra_as_p010(width: u32, height: u32, bgra: &[u8], hdr: bool) -> HwResult<Self> {
+        let expected = PixelFormat::bgra_byte_len(width, height)?;
+        if bgra.len() < expected {
+            return Err(HwError::InvalidInput(format!(
+                "expected at least {expected} BGRA bytes for {width}x{height}, got {}",
+                bgra.len()
+            )));
+        }
+        let handle = ffi::CvPixelBufferHandle::from_bgra_as_p010(width, height, bgra, hdr)?;
+        Ok(Self { handle })
+    }
+
+    /// Allocates a new `IOSurface`-backed YUV 4:4:4 bi-planar (`444v` for 8-bit or `x444` for
+    /// 10-bit) `CVPixelBuffer` converted from BGRA8 with full-resolution chroma.
+    pub fn from_bgra_as_yuv444(
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        bit_depth: BitDepth,
+        hdr: bool,
+    ) -> HwResult<Self> {
+        let expected = PixelFormat::bgra_byte_len(width, height)?;
+        if bgra.len() < expected {
+            return Err(HwError::InvalidInput(format!(
+                "expected at least {expected} BGRA bytes for {width}x{height}, got {}",
+                bgra.len()
+            )));
+        }
+        let handle =
+            ffi::CvPixelBufferHandle::from_bgra_as_yuv444(width, height, bgra, bit_depth, hdr)?;
+        Ok(Self { handle })
+    }
+
     fn from_handle(handle: ffi::CvPixelBufferHandle) -> Self {
         Self { handle }
     }
@@ -997,6 +1406,12 @@ impl MacSurface {
     /// Global `IOSurfaceID` for zero-copy Metal / `CAMetalLayer` texture binding.
     pub const fn surface_id(&self) -> u32 {
         self.handle.iosurface_id()
+    }
+
+    /// Underlying `CoreVideo` `OSType` `FourCC` pixel format code (e.g. `'BGRA'`, `'420v'`,
+    /// `'x420'`, `'444v'`, `'x444'`).
+    pub fn cv_pixel_format_fourcc(&self) -> u32 {
+        self.handle.cv_fourcc()
     }
 }
 
@@ -1031,9 +1446,186 @@ impl FrameSurface for MacSurface {
         self.handle.read_bgra_into(dst)
     }
 
+    fn read_rgba_into(&self, dst: &mut [u8]) -> HwResult<()> {
+        let expected = PixelFormat::bgra_byte_len(self.width(), self.height())?;
+        if dst.len() < expected {
+            return Err(HwError::InvalidInput(format!(
+                "destination buffer too small: need {expected}, got {}",
+                dst.len()
+            )));
+        }
+        self.handle.read_rgba_into(dst)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// Zero-copy macOS Metal surface presenter binding `IOSurface`-backed `CVPixelBuffer` planes
+/// directly into GPU `MTLTexture`s via `CVMetalTextureCache` with zero CPU pixel copy.
+pub struct MacMetalSurfacePresenter {
+    handle: ffi::MetalPresenterHandle,
+    presented_frames: AtomicU64,
+}
+
+impl fmt::Debug for MacMetalSurfacePresenter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MacMetalSurfacePresenter")
+            .field("device_name", &self.handle.device_name())
+            .field("presented_frames", &self.presented_frames())
+            .finish()
+    }
+}
+
+impl MacMetalSurfacePresenter {
+    /// Initializes a Metal zero-copy presenter against `MTLCreateSystemDefaultDevice()` and
+    /// creates a `CVMetalTextureCache` for zero-copy `IOSurface` plane binding.
+    pub fn new() -> HwResult<Self> {
+        let handle = ffi::MetalPresenterHandle::create()?;
+        Ok(Self {
+            handle,
+            presented_frames: AtomicU64::new(0),
+        })
+    }
+
+    /// Name of the active Metal GPU device (e.g. `"Apple M4 Pro"`).
+    pub fn device_name(&self) -> &str {
+        self.handle.device_name()
+    }
+
+    /// Zero-copy binds `surface`'s `IOSurface` planes (`BGRA8` 1-plane or `NV12`/`P010`/`YUV444`
+    /// 2-plane) into live Metal `MTLTexture`s via `CVMetalTextureCacheCreateTextureFromImage`.
+    pub fn present_surface(&self, surface: &dyn FrameSurface) -> HwResult<GpuPresentTiming> {
+        let Some(mac_surface) = surface.as_any().downcast_ref::<MacSurface>() else {
+            return Err(HwError::Unsupported(
+                "MacMetalSurfacePresenter requires an IOSurface-backed MacSurface for zero-copy Metal binding"
+                    .to_owned(),
+            ));
+        };
+        let timing = self.handle.present(&mac_surface.handle)?;
+        self.presented_frames.fetch_add(1, Ordering::Relaxed);
+        Ok(timing)
+    }
+
+    /// Releases currently bound frame textures and flushes unused `CVMetalTextureCache` entries.
+    pub fn flush(&self) {
+        self.handle.flush();
+    }
+
+    /// Total frames bound through this presenter since creation.
+    pub fn presented_frames(&self) -> u64 {
+        self.presented_frames.load(Ordering::Relaxed)
+    }
+}
+
+const LTR_SLOT_COUNT: usize = 16;
+
+/// Splits an AVCC/HVCC access unit into Annex-B `EncodedSlice` payloads when the hardware encoder
+/// produced multiple VCL slice NALUs and `requested_slices > 1`.
+fn split_avcc_nalus_into_slices(
+    codec: VideoCodec,
+    avcc: &[u8],
+    nal_length_size: u8,
+    param_sets: Option<&ParameterSets>,
+    requested_slices: u8,
+) -> HwResult<Vec<Vec<u8>>> {
+    if requested_slices <= 1 {
+        return Ok(vec![avcc_to_annex_b(avcc, nal_length_size, param_sets)?]);
+    }
+    if !matches!(nal_length_size, 1 | 2 | 4) {
+        return Err(HwError::InvalidInput(format!(
+            "unsupported NAL length size {nal_length_size}"
+        )));
+    }
+
+    let len_size = usize::from(nal_length_size);
+    let mut non_vcl: Vec<&[u8]> = Vec::new();
+    let mut vcl: Vec<&[u8]> = Vec::new();
+    let mut offset = 0usize;
+
+    while offset < avcc.len() {
+        let end_hdr = offset.checked_add(len_size).ok_or_else(|| {
+            HwError::InvalidInput("AVCC length header offset overflow".to_owned())
+        })?;
+        if end_hdr > avcc.len() {
+            return Err(HwError::InvalidInput(
+                "truncated AVCC NAL length header".to_owned(),
+            ));
+        }
+        let nal_len = match nal_length_size {
+            1 => usize::from(avcc[offset]),
+            2 => usize::from(u16::from_be_bytes([avcc[offset], avcc[offset + 1]])),
+            4 => usize::try_from(u32::from_be_bytes([
+                avcc[offset],
+                avcc[offset + 1],
+                avcc[offset + 2],
+                avcc[offset + 3],
+            ]))
+            .map_err(|_| HwError::InvalidInput("NAL unit length overflows usize".to_owned()))?,
+            _ => unreachable!(),
+        };
+        offset = end_hdr;
+        let end_nal = offset
+            .checked_add(nal_len)
+            .ok_or_else(|| HwError::InvalidInput("AVCC NAL payload offset overflow".to_owned()))?;
+        if end_nal > avcc.len() {
+            return Err(HwError::InvalidInput(
+                "truncated AVCC NAL payload".to_owned(),
+            ));
+        }
+        if nal_len > 0 {
+            let nal = &avcc[offset..end_nal];
+            let is_vcl = match codec {
+                VideoCodec::Hevc => nal.len() >= 2 && ((nal[0] >> 1) & 0x3F) < 32,
+                VideoCodec::H264 => {
+                    let t = nal[0] & 0x1F;
+                    (1..=5).contains(&t)
+                }
+                VideoCodec::Av1 => true,
+            };
+            if is_vcl {
+                vcl.push(nal);
+            } else {
+                non_vcl.push(nal);
+            }
+        }
+        offset = end_nal;
+    }
+
+    if vcl.len() <= 1 {
+        return Ok(vec![avcc_to_annex_b(avcc, nal_length_size, param_sets)?]);
+    }
+
+    let out_count = vcl.len().min(usize::from(requested_slices));
+    let mut payloads = Vec::with_capacity(out_count);
+    let base_per = vcl.len() / out_count;
+    let extra = vcl.len() % out_count;
+    let mut cursor = 0usize;
+
+    for slice_idx in 0..out_count {
+        let take = base_per + usize::from(slice_idx < extra);
+        let group = &vcl[cursor..cursor + take];
+        cursor += take;
+
+        let mut buf = Vec::new();
+        if slice_idx == 0 {
+            if let Some(ps) = param_sets {
+                buf.extend_from_slice(&ps.to_annex_b());
+            }
+            for nal in &non_vcl {
+                buf.extend_from_slice(&[0, 0, 0, 1]);
+                buf.extend_from_slice(nal);
+            }
+        }
+        for nal in group {
+            buf.extend_from_slice(&[0, 0, 0, 1]);
+            buf.extend_from_slice(nal);
+        }
+        payloads.push(buf);
+    }
+
+    Ok(payloads)
 }
 
 /// Real Apple Silicon / macOS hardware low-latency video encoder (`VTCompressionSession`).
@@ -1043,6 +1635,7 @@ pub struct MacVideoToolboxEncoder {
     frame_counter: u64,
     force_next_keyframe: bool,
     scratch_bgra: Vec<u8>,
+    ltr_slot_tokens: [Option<i64>; LTR_SLOT_COUNT],
 }
 
 impl fmt::Debug for MacVideoToolboxEncoder {
@@ -1050,6 +1643,9 @@ impl fmt::Debug for MacVideoToolboxEncoder {
         f.debug_struct("MacVideoToolboxEncoder")
             .field("config", &self.config)
             .field("is_hardware", &self.handle.is_hardware())
+            .field("ltr_enabled", &self.handle.is_ltr_enabled())
+            .field("effective_chroma", &self.handle.actual_chroma())
+            .field("effective_bit_depth", &self.handle.actual_bit_depth())
             .field("frame_counter", &self.frame_counter)
             .field("force_next_keyframe", &self.force_next_keyframe)
             .finish_non_exhaustive()
@@ -1059,6 +1655,16 @@ impl fmt::Debug for MacVideoToolboxEncoder {
 impl MacVideoToolboxEncoder {
     /// Creates and prepares a hardware-accelerated low-latency `VideoToolbox` compression session.
     pub fn new(config: EncodeConfig) -> HwResult<Self> {
+        Self::new_inner(config, false)
+    }
+
+    /// Creates a hardware-accelerated `VideoToolbox` compression session with Apple Silicon
+    /// Long-Term Reference (`EnableLowLatencyRateControl` + `EnableLTR`) enabled up front.
+    pub fn new_with_hardware_ltr(config: EncodeConfig) -> HwResult<Self> {
+        Self::new_inner(config, true)
+    }
+
+    fn new_inner(config: EncodeConfig, enable_ltr: bool) -> HwResult<Self> {
         config.validate()?;
         if config.codec == VideoCodec::Av1 {
             return Err(HwError::Unsupported(
@@ -1074,6 +1680,11 @@ impl MacVideoToolboxEncoder {
             config.bitrate_bps,
             config.low_latency,
             config.max_keyframe_interval,
+            config.chroma_format,
+            config.bit_depth,
+            config.hdr,
+            config.slice_count,
+            enable_ltr,
         )?;
         Ok(Self {
             config,
@@ -1081,35 +1692,94 @@ impl MacVideoToolboxEncoder {
             frame_counter: 0,
             force_next_keyframe: true,
             scratch_bgra: Vec::new(),
+            ltr_slot_tokens: [None; LTR_SLOT_COUNT],
         })
     }
-}
 
-impl HardwareVideoEncoder for MacVideoToolboxEncoder {
-    fn config(&self) -> &EncodeConfig {
-        &self.config
-    }
-
-    fn is_hardware_accelerated(&self) -> bool {
-        self.handle.is_hardware()
-    }
-
-    fn set_bitrate(&mut self, bitrate_bps: u32) -> HwResult<()> {
-        if bitrate_bps < 100_000 {
-            return Err(HwError::InvalidConfig(format!(
-                "bitrate_bps must be >= 100_000, got {bitrate_bps}"
-            )));
+    /// Transparently upgrades an unused session (before frame 0) to Apple Silicon hardware LTR
+    /// mode when the caller invokes [`HardwareVideoEncoder::encode_frame_with_ltr`] with a
+    /// `mark_ltr_slot`.
+    fn maybe_upgrade_to_hardware_ltr(&mut self) {
+        if self.frame_counter != 0 || self.handle.is_ltr_enabled() {
+            return;
         }
-        self.handle.set_bitrate(bitrate_bps)?;
-        self.config.bitrate_bps = bitrate_bps;
-        Ok(())
+        if let Ok(upgraded) = ffi::VtEncoderHandle::create(
+            self.config.codec,
+            self.config.width,
+            self.config.height,
+            self.config.fps,
+            self.config.bitrate_bps,
+            self.config.low_latency,
+            self.config.max_keyframe_interval,
+            self.config.chroma_format,
+            self.config.bit_depth,
+            self.config.hdr,
+            self.config.slice_count,
+            true,
+        ) && upgraded.is_ltr_enabled()
+        {
+            self.handle = upgraded;
+        }
     }
 
-    fn force_keyframe(&mut self) {
-        self.force_next_keyframe = true;
+    /// Returns `true` when `VideoToolbox` hardware Long-Term Reference (`EnableLTR`) is active.
+    pub const fn is_ltr_enabled(&self) -> bool {
+        self.handle.is_ltr_enabled()
     }
 
-    fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>> {
+    /// Returns the effective chroma format active on the underlying `VTCompressionSession`
+    /// (may fall back from `Yuv444` to `Yuv420` on older hardware/macOS).
+    pub const fn effective_chroma_format(&self) -> ChromaFormat {
+        self.handle.actual_chroma()
+    }
+
+    /// Returns the effective component bit depth active on the underlying `VTCompressionSession`
+    /// (may fall back from `Bit10` to `Bit8` on legacy hardware lacking `Main10`).
+    pub const fn effective_bit_depth(&self) -> BitDepth {
+        self.handle.actual_bit_depth()
+    }
+
+    fn resolve_ltr_encode_directive(
+        &mut self,
+        recover_ltr_slot: Option<u8>,
+    ) -> (bool, bool, Option<i64>) {
+        let mut force_idr = self.force_next_keyframe;
+        self.force_next_keyframe = false;
+
+        let mut force_ltr_refresh = false;
+        let mut ack_ltr_token: Option<i64> = None;
+
+        if let Some(slot) = recover_ltr_slot {
+            let slot_idx = usize::from(slot) % LTR_SLOT_COUNT;
+            let token = self.ltr_slot_tokens[slot_idx];
+            if self.handle.is_ltr_enabled() && token.is_some() {
+                force_ltr_refresh = true;
+                ack_ltr_token = token;
+            } else {
+                force_idr = true;
+            }
+        }
+
+        (force_idr, force_ltr_refresh, ack_ltr_token)
+    }
+
+    fn record_ltr_token(&mut self, mark_ltr_slot: Option<u8>, emitted_token: Option<i64>) {
+        if let Some(slot) = mark_ltr_slot
+            && let Some(tok) = emitted_token
+        {
+            self.ltr_slot_tokens[usize::from(slot) % LTR_SLOT_COUNT] = Some(tok);
+        }
+    }
+
+    fn encode_frame_inner(
+        &mut self,
+        frame: &CapturedFrame,
+        mark_ltr_slot: Option<u8>,
+        recover_ltr_slot: Option<u8>,
+    ) -> HwResult<Vec<EncodedSlice>> {
+        if mark_ltr_slot.is_some() {
+            self.maybe_upgrade_to_hardware_ltr();
+        }
         if frame.width != self.config.width || frame.height != self.config.height {
             return Err(HwError::InvalidInput(format!(
                 "frame dimensions {}x{} do not match encoder {}x{}",
@@ -1138,44 +1808,115 @@ impl HardwareVideoEncoder for MacVideoToolboxEncoder {
                 self.scratch_bgra.resize(needed, 0);
             }
             frame.surface.read_bgra_into(&mut self.scratch_bgra)?;
-            uploaded =
-                ffi::CvPixelBufferHandle::from_bgra(frame.width, frame.height, &self.scratch_bgra)?;
+            uploaded = if self.handle.actual_bit_depth() == BitDepth::Bit10
+                && self.handle.actual_chroma() == ChromaFormat::Yuv420
+            {
+                ffi::CvPixelBufferHandle::from_bgra_as_p010(
+                    frame.width,
+                    frame.height,
+                    &self.scratch_bgra,
+                    self.config.hdr,
+                )?
+            } else {
+                ffi::CvPixelBufferHandle::from_bgra(frame.width, frame.height, &self.scratch_bgra)?
+            };
             &uploaded
         };
 
-        let force_idr = self.force_next_keyframe;
-        self.force_next_keyframe = false;
+        let (force_idr, force_ltr_refresh, ack_ltr_token) =
+            self.resolve_ltr_encode_directive(recover_ltr_slot);
 
         let idx = self.frame_counter;
         self.frame_counter = self.frame_counter.saturating_add(1);
 
-        let raw = self
-            .handle
-            .encode(self.config.codec, pb_handle, idx, force_idr)?;
+        let raw = self.handle.encode(
+            self.config.codec,
+            pb_handle,
+            idx,
+            force_idr,
+            force_ltr_refresh,
+            ack_ltr_token,
+        )?;
         if raw.frame_dropped || raw.avcc_data.is_empty() {
             return Ok(Vec::new());
         }
 
-        let annex_b = avcc_to_annex_b(
+        self.record_ltr_token(mark_ltr_slot, raw.ltr_token);
+
+        let is_ltr = raw.is_keyframe || raw.ltr_token.is_some() || mark_ltr_slot.is_some();
+        let slice_payloads = split_avcc_nalus_into_slices(
+            self.config.codec,
             &raw.avcc_data,
             raw.nal_length_size,
             raw.parameter_sets.as_ref(),
+            self.config.slice_count,
         )?;
+        let slice_count = u8::try_from(slice_payloads.len()).unwrap_or(u8::MAX);
+        let encode_done_ts_us = monotonic_now_us();
+        let mut param_sets = raw.parameter_sets;
 
-        Ok(vec![EncodedSlice {
-            frame_id: frame.frame_id,
-            slice_id: 0,
-            slice_count: 1,
-            codec: self.config.codec,
-            format: BitstreamFormat::AnnexB,
-            is_keyframe: raw.is_keyframe,
-            is_ltr: raw.is_keyframe,
-            capture_ts_us: frame.capture_ts_us,
-            encode_done_ts_us: monotonic_now_us(),
-            encode_latency_us: raw.encode_latency_us,
-            payload: annex_b,
-            parameter_sets: raw.parameter_sets,
-        }])
+        let slices = slice_payloads
+            .into_iter()
+            .enumerate()
+            .map(|(slice_idx, payload)| EncodedSlice {
+                frame_id: frame.frame_id,
+                slice_id: slice_idx as u8,
+                slice_count,
+                codec: self.config.codec,
+                format: BitstreamFormat::AnnexB,
+                is_keyframe: raw.is_keyframe,
+                is_ltr,
+                capture_ts_us: frame.capture_ts_us,
+                encode_done_ts_us,
+                encode_latency_us: raw.encode_latency_us,
+                payload,
+                parameter_sets: if slice_idx == 0 {
+                    param_sets.take()
+                } else {
+                    None
+                },
+            })
+            .collect();
+
+        Ok(slices)
+    }
+}
+
+impl HardwareVideoEncoder for MacVideoToolboxEncoder {
+    fn config(&self) -> &EncodeConfig {
+        &self.config
+    }
+
+    fn is_hardware_accelerated(&self) -> bool {
+        self.handle.is_hardware()
+    }
+
+    fn set_bitrate(&mut self, bitrate_bps: u32) -> HwResult<()> {
+        if bitrate_bps < 100_000 {
+            return Err(HwError::InvalidConfig(format!(
+                "bitrate_bps must be >= 100_000, got {bitrate_bps}"
+            )));
+        }
+        self.handle.set_bitrate(bitrate_bps)?;
+        self.config.bitrate_bps = bitrate_bps;
+        Ok(())
+    }
+
+    fn force_keyframe(&mut self) {
+        self.force_next_keyframe = true;
+    }
+
+    fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>> {
+        self.encode_frame_inner(frame, None, None)
+    }
+
+    fn encode_frame_with_ltr(
+        &mut self,
+        frame: &CapturedFrame,
+        mark_ltr_slot: Option<u8>,
+        recover_ltr_slot: Option<u8>,
+    ) -> HwResult<Vec<EncodedSlice>> {
+        self.encode_frame_inner(frame, mark_ltr_slot, recover_ltr_slot)
     }
 
     fn flush(&mut self) -> HwResult<Vec<EncodedSlice>> {
@@ -1189,6 +1930,10 @@ pub struct MacVideoToolboxDecoder {
     config: DecodeConfig,
     handle: ffi::VtDecoderHandle,
     configured_ps: Option<ParameterSets>,
+    pending_frame_id: Option<u64>,
+    pending_slice_count: u8,
+    pending_slices: Vec<Option<Vec<u8>>>,
+    received_slice_count: u8,
 }
 
 impl fmt::Debug for MacVideoToolboxDecoder {
@@ -1197,7 +1942,7 @@ impl fmt::Debug for MacVideoToolboxDecoder {
             .field("config", &self.config)
             .field("is_hardware", &self.handle.is_hardware())
             .field("configured", &self.configured_ps.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1213,13 +1958,30 @@ impl MacVideoToolboxDecoder {
                 "VideoToolbox decoder wrapper supports HEVC and H.264".to_owned(),
             ));
         }
-        let handle =
-            ffi::VtDecoderHandle::create(config.codec, config.output_format, config.low_latency)?;
+        let handle = ffi::VtDecoderHandle::create(
+            config.codec,
+            config.output_format,
+            config.low_latency,
+            config.chroma_format,
+            config.bit_depth,
+            config.hdr,
+        )?;
         Ok(Self {
             config,
             handle,
             configured_ps: None,
+            pending_frame_id: None,
+            pending_slice_count: 0,
+            pending_slices: Vec::new(),
+            received_slice_count: 0,
         })
+    }
+
+    fn reset_pending_slices(&mut self) {
+        self.pending_frame_id = None;
+        self.pending_slice_count = 0;
+        self.pending_slices.clear();
+        self.received_slice_count = 0;
     }
 }
 
@@ -1264,12 +2026,54 @@ impl HardwareVideoDecoder for MacVideoToolboxDecoder {
             ));
         }
 
-        if avcc_payload.is_empty() {
+        let decode_au: Vec<u8> = if slice.slice_count > 1 {
+            if slice.slice_id >= slice.slice_count {
+                return Err(HwError::InvalidInput(format!(
+                    "invalid slice index {}/{}",
+                    slice.slice_id, slice.slice_count
+                )));
+            }
+            if self.pending_frame_id != Some(slice.frame_id)
+                || self.pending_slice_count != slice.slice_count
+            {
+                self.pending_frame_id = Some(slice.frame_id);
+                self.pending_slice_count = slice.slice_count;
+                self.pending_slices.clear();
+                self.pending_slices
+                    .resize_with(usize::from(slice.slice_count), || None);
+                self.received_slice_count = 0;
+            }
+            let slot = &mut self.pending_slices[usize::from(slice.slice_id)];
+            if slot.is_none() {
+                self.received_slice_count = self.received_slice_count.saturating_add(1);
+            }
+            *slot = Some(avcc_payload);
+
+            if self.received_slice_count < self.pending_slice_count {
+                return Ok(None);
+            }
+
+            let total_len: usize = self
+                .pending_slices
+                .iter()
+                .filter_map(|s| s.as_ref().map(Vec::len))
+                .sum();
+            let mut merged = Vec::with_capacity(total_len);
+            for bytes in self.pending_slices.drain(..).flatten() {
+                merged.extend_from_slice(&bytes);
+            }
+            self.reset_pending_slices();
+            merged
+        } else {
+            self.reset_pending_slices();
+            avcc_payload
+        };
+
+        if decode_au.is_empty() {
             return Ok(None);
         }
 
-        let Some((pb, decode_latency_us)) =
-            self.handle.decode(&avcc_payload, slice.capture_ts_us)?
+        let Some((pb, decode_latency_us)) = self.handle.decode(&decode_au, slice.capture_ts_us)?
         else {
             return Ok(None);
         };
@@ -1292,6 +2096,7 @@ impl HardwareVideoDecoder for MacVideoToolboxDecoder {
     }
 
     fn flush(&mut self) -> HwResult<Vec<DecodedFrame>> {
+        self.reset_pending_slices();
         self.handle.flush();
         Ok(Vec::new())
     }
