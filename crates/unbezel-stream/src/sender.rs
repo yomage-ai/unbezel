@@ -562,7 +562,11 @@ impl UspSender {
         let _ = self.poll_feedback();
         self.frames_submitted += 1;
 
-        if frame.is_idle {
+        // Never skip the initial keyframe even if OS desktop duplication reports `is_idle` on the
+        // first static grab; once synced, idle frames emit zero wire bytes.
+        let needs_initial_frame =
+            self.hybrid_frames_sent == 0 && self.video_frames_sent == 0;
+        if frame.is_idle && !self.pending_hybrid_keyframe && !needs_initial_frame {
             self.idle_frames += 1;
             return Ok(SendFrameReport {
                 is_idle: true,

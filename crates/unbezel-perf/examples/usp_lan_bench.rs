@@ -1056,13 +1056,14 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             cap.start().expect("start hardware capture");
 
             // Grab first real live frame to lock exact desktop resolution.
-            let first = loop {
+            let mut first = loop {
                 match cap.next_frame(Duration::from_millis(200)) {
                     Ok(f) => break f,
                     Err(unbezel_stream_hw::HwError::Timeout(_)) => {}
                     Err(e) => panic!("DXGI capture failed: {e}"),
                 }
             };
+            first.is_idle = false;
             let w = first.width;
             let h = first.height;
 
