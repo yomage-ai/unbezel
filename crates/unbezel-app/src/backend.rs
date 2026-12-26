@@ -117,7 +117,8 @@ pub(crate) struct ScreenshotFrame {
     pub(crate) png_bytes: Vec<u8>,
 }
 
-/// Decoded live USP BGRA8 frame delivered directly from the runtime to CPUI with zero PNG roundtrip.
+/// Decoded live USP opaque RGBA8 frame delivered directly from the runtime to CPUI with zero PNG
+/// roundtrip and zero extra copy (`Arc<[u8]>` passed straight to `cpui::Bitmap::from_rgba`).
 #[derive(Debug, Clone)]
 pub(crate) struct UspUiFrame {
     pub(crate) request_id: u64,
@@ -127,7 +128,7 @@ pub(crate) struct UspUiFrame {
     pub(crate) height: u32,
     pub(crate) logical_width: u32,
     pub(crate) logical_height: u32,
-    pub(crate) bgra: Arc<Vec<u8>>,
+    pub(crate) rgba: Arc<[u8]>,
     pub(crate) telemetry: StreamTelemetrySnapshot,
 }
 
@@ -428,6 +429,7 @@ pub(crate) enum UiCommand {
         request_id: u64,
         target: UiTarget,
         mode: UspStreamMode,
+        max_width: u32,
     },
     StopUspStream {
         session_id: Option<u64>,
@@ -2833,8 +2835,9 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             request_id,
             target,
             mode,
+            max_width,
         } => {
-            handle_start_usp_stream(st, request_id, target, mode);
+            handle_start_usp_stream(st, request_id, target, mode, max_width);
         }
         UiCommand::StopUspStream { session_id } => {
             if let Some(ref hub) = st.hub_client {
@@ -4649,7 +4652,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     height: frame.height,
                     logical_width: frame.logical_width,
                     logical_height: frame.logical_height,
-                    bgra: frame.bgra,
+                    rgba: frame.rgba,
                     telemetry: frame.telemetry,
                 })));
             }
@@ -4970,6 +4973,11 @@ fn format_usp_stream_error(reason: &str) -> String {
         "对端已关闭远端查看权限，极速串流已自动停止".to_owned()
     } else if reason.contains("missing_os_permission") {
         "目标设备缺少系统「屏幕录制」权限，请先在系统设置中授予后重试".to_owned()
+    } else if reason.contains("quic_fallback_unavailable") {
+        "直连 UDP 不可用，且当前会话暂未启用 QUIC 数据报兜底通道，请检查防火墙设置或改用单帧刷新"
+            .to_owned()
+    } else if reason.contains("udp_bind_failed") {
+        "无法绑定 UDP 媒体端口，请检查系统防火墙或网络权限后重试".to_owned()
     } else if reason.contains("timed out") {
         "建立 USP 串流超时，请确认对端版本支持极速串流且局域网 UDP 未被拦截".to_owned()
     } else {
@@ -4982,7 +4990,9 @@ fn handle_start_usp_stream(
     request_id: u64,
     target: UiTarget,
     mode: UspStreamMode,
+    max_width: u32,
 ) {
+    let clamped_width = max_width.clamp(64, 3840);
     let target_label = target.display_label(st.local_device.id.as_str()).to_owned();
     let resolved = match resolve_ui_target(&st.connected_peers, &target) {
         Ok(r) => r,
@@ -5014,7 +5024,7 @@ fn handle_start_usp_stream(
     st.push_log(
         "info",
         &format!(
-            "正在启动 USP 极速串流：{target_label}（{}）",
+            "正在启动 USP 极速串流：{target_label}（{} · ≤{clamped_width}px）",
             stream_mode_label(mode)
         ),
     );
@@ -5022,7 +5032,7 @@ fn handle_start_usp_stream(
         let req = UspStreamRequest {
             request_id,
             mode,
-            max_width: 1600,
+            max_width: clamped_width,
             target_fps: 60,
         };
         if let Err(err) = hub.start_usp_stream(resolved, req).await {

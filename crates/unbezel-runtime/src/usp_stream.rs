@@ -32,9 +32,9 @@ use unbezel_proto::{
 };
 use unbezel_stream::{
     CodecMode, MediaDatagramTransport, PollMode, ReceivedFrame, ReceiverConfig, SenderConfig,
-    SessionCredentials, StreamAccept, StreamCapabilities, StreamMode, StreamOffer, UspReceiver,
-    UspSender, VideoCodec, build_stream_offer, negotiate_stream_accept, video_codec_to_wire,
-    wire_to_video_codec,
+    SessionCredentials, StreamAccept, StreamCapabilities, StreamMode, StreamOffer, TransportMode,
+    UspReceiver, UspSender, VideoCodec, build_stream_offer, negotiate_stream_accept,
+    video_codec_to_wire, wire_to_video_codec,
 };
 use unbezel_stream_hw::{
     CaptureConfig, CapturedFrame, CpuFrameSurface, DecodeConfig, EncodeConfig,
@@ -43,8 +43,8 @@ use unbezel_stream_hw::{
     create_hardware_encoder, monotonic_now_us,
 };
 use unbezel_stream_transport::{
-    LAN_JUMBO_MTU_BYTES, MtuConfig, SAFE_ETHERNET_MTU, SessionRole, UdpMediaTransport,
-    UdpTransportConfig,
+    LAN_JUMBO_MTU_BYTES, MicrosecondPacer, MtuConfig, NoopPacer, PacerHook, SAFE_ETHERNET_MTU,
+    SessionRole, UdpMediaTransport, UdpTransportConfig,
 };
 use unbezel_transport::PeerFingerprint;
 
@@ -62,6 +62,20 @@ const OFFER_NEGOTIATION_TTL: Duration = Duration::from_secs(10);
 const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum consecutive non-timeout capture errors before terminating the sender cleanly.
 const MAX_CONSECUTIVE_CAPTURE_ERRORS: u32 = 10;
+/// Default upper width cap for USP live streams (native 1080p, 2K, 3440×1440 ultrawide, and 4K).
+pub const DEFAULT_USP_MAX_WIDTH: u32 = 3840;
+/// Maximum negotiated stream width in pixels.
+const MAX_STREAM_WIDTH: u32 = 3840;
+/// Maximum negotiated stream height in pixels.
+const MAX_STREAM_HEIGHT: u32 = 2160;
+/// Minimum negotiated even dimension in pixels.
+const MIN_STREAM_DIM: u32 = 64;
+/// Pixel threshold (`>= 720p`) above which BGRA8->RGBA8 conversion uses parallel `std::thread::scope` stripes.
+const PARALLEL_RGBA_MIN_PIXELS: usize = 1280 * 720;
+/// Conservative QUIC datagram MTU ceiling when falling back from raw UDP.
+const QUIC_FALLBACK_DEFAULT_MTU: usize = 1200;
+/// How long to remember that direct UDP failed for a peer before retrying raw UDP.
+const UDP_UNREACHABLE_REMEMBER_TTL: Duration = Duration::from_secs(120);
 
 /// Selects how [`crate::DeskHubRuntime`] acquires screen frames when acting as a USP sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -96,7 +110,7 @@ impl Default for UspStreamRequest {
         Self {
             request_id: 0,
             mode: StreamMode::HybridAdaptive,
-            max_width: 1600,
+            max_width: DEFAULT_USP_MAX_WIDTH,
             target_fps: 60,
         }
     }
@@ -113,9 +127,24 @@ pub struct StreamTelemetrySnapshot {
     pub fec_recovered: u64,
     pub idle_ratio: f32,
     pub mode_label: String,
+    /// Time in microseconds spent preparing/converting the opaque RGBA8 viewer frame on the
+    /// receiver worker thread (`0` if no frame has been prepared yet).
+    #[serde(default)]
+    pub frame_prep_us: u64,
+    /// `true` when running over RFC 9221 QUIC unreliable datagram fallback instead of direct UDP.
+    #[serde(default)]
+    pub quic_fallback: bool,
 }
 
-/// Decoded live screen frame delivered by a USP receiver (packed BGRA8, zero PNG roundtrip).
+impl StreamTelemetrySnapshot {
+    /// Short label for the active datagram transport (`"UDP"` or `"QUIC"`).
+    pub const fn transport_label(&self) -> &'static str {
+        if self.quic_fallback { "QUIC" } else { "UDP" }
+    }
+}
+
+/// Decoded live screen frame delivered by a USP receiver (tightly packed opaque RGBA8, zero PNG
+/// roundtrip, zero extra copy into `cpui::Bitmap::from_rgba`).
 #[derive(Debug, Clone)]
 pub struct UspDecodedFrame {
     pub request_id: u64,
@@ -127,9 +156,21 @@ pub struct UspDecodedFrame {
     pub height: u32,
     pub logical_width: u32,
     pub logical_height: u32,
-    /// Tightly packed BGRA8 pixel data (`width * height * 4` bytes).
-    pub bgra: Arc<Vec<u8>>,
+    /// Tightly packed opaque RGBA8 pixel data (`width * height * 4` bytes) ready for zero-copy
+    /// handoff into `cpui::Bitmap::from_rgba`.
+    pub rgba: Arc<[u8]>,
+    /// Backward-compatible alias sharing the exact same `Arc<[u8]>` pixel buffer (0 extra bytes /
+    /// 0 extra copies) for legacy callers/tests checking `frame.bgra`.
+    pub bgra: Arc<[u8]>,
     pub telemetry: StreamTelemetrySnapshot,
+}
+
+/// Human-readable short transport label for telemetry display.
+pub const fn transport_mode_label(mode: TransportMode) -> &'static str {
+    match mode {
+        TransportMode::RawUdp => "UDP",
+        TransportMode::QuicDatagramFallback => "QUIC",
+    }
 }
 
 /// Human-readable Chinese product label for a USP [`StreamMode`].
@@ -234,13 +275,29 @@ struct LoopbackCodecs {
     decoder: Option<Box<dyn HardwareVideoDecoder>>,
 }
 
+/// Controls whether raw UDP socket binding is attempted first or skipped directly in favor of
+/// `TransportMode::QuicDatagramFallback`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UdpBindPolicy {
+    /// Attempt raw UDP media bind first; fall back to `QuicDatagramFallback` if UDP binding fails
+    /// and a QUIC datagram transport is available.
+    PreferRawUdp,
+    /// Skip raw UDP bind (e.g. direct UDP known blocked/unreachable) and negotiate
+    /// `TransportMode::QuicDatagramFallback` directly.
+    QuicFallbackOnly,
+}
+
 struct PendingViewerStream {
     request_id: u64,
     session_id: u64,
     peer_id: DeviceId,
     remote_ip: IpAddr,
     creds: SessionCredentials,
-    udp: Arc<UdpMediaTransport>,
+    /// Pre-bound 0-RTT direct UDP media socket (`None` when raw UDP failed/skipped and offer
+    /// directly requested `TransportMode::QuicDatagramFallback`).
+    udp: Option<Arc<UdpMediaTransport>>,
+    /// Optional RFC 9221 QUIC datagram fallback transport ready if direct UDP cannot be used.
+    quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
     rtt_us: Arc<AtomicU64>,
     deadline: Instant,
     reply: Option<oneshot::Sender<Result<u64, String>>>,
@@ -298,6 +355,9 @@ pub(crate) struct UspStreamManager {
     pending_viewer: Option<PendingViewerStream>,
     active_viewer: Option<ActiveViewerStream>,
     active_senders: HashMap<DeviceId, ActiveSenderStream>,
+    /// Peers for which direct UDP recently failed binding or reachability, prompting immediate
+    /// `TransportMode::QuicDatagramFallback` preference until TTL expires or peer reconnects.
+    udp_fallback_peers: HashMap<DeviceId, Instant>,
     active_workers: Arc<AtomicUsize>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
@@ -327,9 +387,27 @@ impl UspStreamManager {
             pending_viewer: None,
             active_viewer: None,
             active_senders: HashMap::new(),
+            udp_fallback_peers: HashMap::new(),
             active_workers: Arc::new(AtomicUsize::new(0)),
             notify_tx,
         }
+    }
+
+    /// Marks `peer_id` as requiring `TransportMode::QuicDatagramFallback` for upcoming offers
+    /// until `UDP_UNREACHABLE_REMEMBER_TTL` expires or the peer disconnects.
+    pub(crate) fn mark_peer_udp_unreachable(&mut self, peer_id: DeviceId, now: Instant) {
+        self.udp_fallback_peers
+            .insert(peer_id, now + UDP_UNREACHABLE_REMEMBER_TTL);
+    }
+
+    fn should_prefer_quic_fallback(&mut self, peer_id: &DeviceId, now: Instant) -> bool {
+        if let Some(&until) = self.udp_fallback_peers.get(peer_id) {
+            if now < until {
+                return true;
+            }
+            self.udp_fallback_peers.remove(peer_id);
+        }
+        false
     }
 
     pub(crate) fn active_worker_count(&self) -> usize {
@@ -480,6 +558,7 @@ impl UspStreamManager {
             session_id,
             target: None,
             mode: effective_mode,
+            transport_mode: TransportMode::RawUdp,
             width,
             height,
             logical_width,
@@ -531,6 +610,23 @@ impl UspStreamManager {
         &mut self,
         params: RemoteOfferParams,
     ) -> Result<PreparedRemoteOffer, String> {
+        let policy = if self.should_prefer_quic_fallback(&params.target_peer, Instant::now()) {
+            UdpBindPolicy::QuicFallbackOnly
+        } else {
+            UdpBindPolicy::PreferRawUdp
+        };
+        self.start_remote_offer_with_transport(params, policy, None)
+    }
+
+    /// Initiates a 0-RTT USP stream offer with explicit UDP bind policy and optional RFC 9221
+    /// QUIC datagram fallback transport.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn start_remote_offer_with_transport(
+        &mut self,
+        params: RemoteOfferParams,
+        bind_policy: UdpBindPolicy,
+        quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+    ) -> Result<PreparedRemoteOffer, String> {
         let RemoteOfferParams {
             viewer_id,
             target_peer,
@@ -564,25 +660,34 @@ impl UspStreamManager {
 
             let remote_ip = remote_addr.ip();
             let bind_addr = bind_addr_for_peer_ip(remote_ip);
-            let udp = bind_usp_udp_transport(
-                &creds,
-                SessionRole::Responder,
-                bind_addr,
-                SocketAddr::new(remote_ip, 0),
-                true,
+            let resolved = resolve_offer_transport(
+                bind_policy,
+                || {
+                    bind_usp_udp_transport(
+                        &creds,
+                        SessionRole::Responder,
+                        bind_addr,
+                        SocketAddr::new(remote_ip, 0),
+                        true,
+                    )
+                },
+                quic_fallback,
             )?;
-            let viewer_udp_port = udp.local_addr().port();
 
             let mut offer_cfg = SenderConfig::new(width, height, fps, request.mode);
-            offer_cfg.initial_mtu = SAFE_ETHERNET_MTU;
-            let mut offer =
-                build_stream_offer(&offer_cfg, &creds, viewer_udp_port, None).map_err(|e| {
-                    udp.shutdown();
+            offer_cfg.initial_mtu = resolved.initial_mtu;
+            let mut offer = build_stream_offer(&offer_cfg, &creds, resolved.viewer_udp_port, None)
+                .map_err(|e| {
+                    shutdown_optional_transports(
+                        resolved.udp.clone(),
+                        resolved.quic_fallback.clone(),
+                    );
                     format!("failed to build USP StreamOffer: {e}")
                 })?;
             let mut caps = local_usp_capabilities();
             // Pin offered ciphers strictly to the exact suite already bound into `udp` for 0-RTT RX.
             caps.supported_ciphers = vec![creds.cipher_suite];
+            caps.max_mtu = caps.max_mtu.min(resolved.initial_mtu as u16).max(512);
             offer.capabilities = caps;
 
             let wire_payload = WireStreamOfferPayload {
@@ -591,20 +696,40 @@ impl UspStreamManager {
                 sender_cert_fp,
             };
             let offer_bytes = encode_frame(&wire_payload).map_err(|e| {
-                udp.shutdown();
+                shutdown_optional_transports(resolved.udp.clone(), resolved.quic_fallback.clone());
                 format!("failed to encode USP StreamOffer: {e}")
             })?;
 
-            Ok((remote_ip, creds, udp, viewer_udp_port, offer_bytes))
+            Ok((
+                remote_ip,
+                creds,
+                resolved.udp,
+                resolved.quic_fallback,
+                resolved.viewer_udp_port,
+                resolved.fell_back_from_udp,
+                offer_bytes,
+            ))
         })();
 
-        let (remote_ip, creds, udp, viewer_udp_port, offer_bytes) = match build {
+        let (
+            remote_ip,
+            creds,
+            udp,
+            quic_fallback,
+            viewer_udp_port,
+            fell_back_from_udp,
+            offer_bytes,
+        ) = match build {
             Ok(parts) => parts,
             Err(err) => {
                 let _ = reply.send(Err(err.clone()));
                 return Err(err);
             }
         };
+
+        if fell_back_from_udp {
+            self.mark_peer_udp_unreachable(target_peer.clone(), Instant::now());
+        }
 
         self.pending_viewer = Some(PendingViewerStream {
             request_id: request.request_id,
@@ -613,6 +738,7 @@ impl UspStreamManager {
             remote_ip,
             creds,
             udp,
+            quic_fallback,
             rtt_us: Arc::new(AtomicU64::new(initial_rtt_us)),
             deadline: Instant::now() + OFFER_NEGOTIATION_TTL,
             reply: Some(reply),
@@ -634,7 +760,7 @@ impl UspStreamManager {
             .is_some_and(|p| p.session_id == session_id)
             && let Some(mut pending) = self.pending_viewer.take()
         {
-            shutdown_udp_in_background(pending.udp);
+            shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
             if let Some(reply) = pending.reply.take() {
                 let _ = reply.send(Err(err));
             }
@@ -644,8 +770,19 @@ impl UspStreamManager {
     /// Handles an authorized `ControlMessage::StreamOffer` on the screen-source (sender) peer.
     ///
     /// Callers MUST verify `allow_agent && effective_policy.screenshot` BEFORE invoking this.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn handle_incoming_offer(&mut self, params: IncomingOfferParams) {
+        self.handle_incoming_offer_with_transport(params, UdpBindPolicy::PreferRawUdp, None);
+    }
+
+    /// Handles an authorized `ControlMessage::StreamOffer` with an explicit UDP bind policy and
+    /// optional RFC 9221 QUIC datagram fallback transport.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn handle_incoming_offer_with_transport(
+        &mut self,
+        params: IncomingOfferParams,
+        bind_policy: UdpBindPolicy,
+        quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+    ) {
         let session_id = params.session_id;
         if params.offer_bytes.len() > MAX_NEGOTIATION_PAYLOAD_BYTES {
             let _ = params.control.try_send(ControlMessage::StreamRejected {
@@ -684,10 +821,12 @@ impl UspStreamManager {
                 return;
             }
         }
-        if params.viewer_udp_port == 0 {
+        // Raw UDP offers require a non-zero viewer UDP port; QUIC datagram fallback offers carry 0.
+        if payload.offer.preferred_transport == TransportMode::RawUdp && params.viewer_udp_port == 0
+        {
             let _ = params.control.try_send(ControlMessage::StreamRejected {
                 session_id,
-                reason: "invalid_offer: viewer UDP port must be non-zero".to_owned(),
+                reason: "invalid_offer: viewer UDP port must be non-zero for RawUdp".to_owned(),
             });
             return;
         }
@@ -701,14 +840,32 @@ impl UspStreamManager {
         let stop_for_thread = Arc::clone(&stop);
         let active_workers = Arc::clone(&self.active_workers);
         let viewer_peer = params.viewer_peer.clone();
-        let control_on_err = params.control.clone();
+        let control_tx = params.control.clone();
+        let control_on_err = params.control;
+        let lifecycle_params = SenderLifecycleParams {
+            viewer_peer: params.viewer_peer.clone(),
+            viewer_ip: params.viewer_ip,
+            viewer_udp_port: params.viewer_udp_port,
+            session_id: params.session_id,
+            local_device_id: params.local_device_id,
+            local_display: params.local_display,
+            capture_mode: params.capture_mode,
+            screen_capture: params.screen_capture,
+        };
 
         active_workers.fetch_add(1, Ordering::AcqRel);
         let spawn_res = std::thread::Builder::new()
             .name(format!("unbezel-usp-tx-{session_id}"))
             .spawn(move || {
                 let _guard = WorkerCountGuard(active_workers);
-                run_remote_sender_lifecycle(params, &payload, &stop_for_thread);
+                run_remote_sender_lifecycle(
+                    lifecycle_params,
+                    &payload,
+                    &stop_for_thread,
+                    bind_policy,
+                    quic_fallback,
+                    move |msg| control_tx.try_send(msg),
+                );
             });
 
         match spawn_res {
@@ -777,8 +934,15 @@ impl UspStreamManager {
             self.fail_pending_viewer(pending, err.clone());
             return Err(err);
         }
-        if !wire.accept.accepted || sender_udp_port == 0 {
+        if !wire.accept.accepted {
             let err = format!("peer rejected USP stream: {:?}", wire.accept.reject_reason);
+            self.fail_pending_viewer(pending, err.clone());
+            return Err(err);
+        }
+        let selected_transport = wire.accept.selected_transport;
+        if selected_transport == TransportMode::RawUdp && sender_udp_port == 0 {
+            let err =
+                "invalid_accept: RawUdp accept must carry non-zero sender UDP port".to_owned();
             self.fail_pending_viewer(pending, err.clone());
             return Err(err);
         }
@@ -803,13 +967,13 @@ impl UspStreamManager {
 
         let width = u32::from(wire.accept.negotiated_width);
         let height = u32::from(wire.accept.negotiated_height);
-        if !(64..=3840).contains(&width)
-            || !(64..=2160).contains(&height)
+        if !(MIN_STREAM_DIM..=MAX_STREAM_WIDTH).contains(&width)
+            || !(MIN_STREAM_DIM..=MAX_STREAM_HEIGHT).contains(&height)
             || !width.is_multiple_of(2)
             || !height.is_multiple_of(2)
         {
             let err = format!(
-                "invalid_accept: negotiated dimensions {width}x{height} out of bounds (must be even within 64..=3840 x 64..=2160)"
+                "invalid_accept: negotiated dimensions {width}x{height} out of bounds (must be even within {MIN_STREAM_DIM}..={MAX_STREAM_WIDTH} x {MIN_STREAM_DIM}..={MAX_STREAM_HEIGHT})"
             );
             self.fail_pending_viewer(pending, err.clone());
             return Err(err);
@@ -819,15 +983,42 @@ impl UspStreamManager {
         let logical_width = wire.logical_width.max(1);
         let logical_height = wire.logical_height.max(1);
 
-        // Lock UDP peer address to the authenticated peer IP + negotiated sender UDP port.
-        pending
-            .udp
-            .set_peer_addr(SocketAddr::new(pending.remote_ip, sender_udp_port));
+        let rx_transport: Arc<dyn MediaDatagramTransport> = match selected_transport {
+            TransportMode::RawUdp => {
+                let Some(udp) = pending.udp.take() else {
+                    let err =
+                        "invalid_accept: peer selected RawUdp without a bound viewer UDP socket"
+                            .to_owned();
+                    self.fail_pending_viewer(pending, err.clone());
+                    return Err(err);
+                };
+                // Shut down unused QUIC fallback reader if one was staged.
+                if let Some(unused_quic) = pending.quic_fallback.take() {
+                    shutdown_transport_in_background(unused_quic);
+                }
+                // Lock UDP peer address to the authenticated peer IP + negotiated sender UDP port.
+                udp.set_peer_addr(SocketAddr::new(pending.remote_ip, sender_udp_port));
+                udp as Arc<dyn MediaDatagramTransport>
+            }
+            TransportMode::QuicDatagramFallback => {
+                // Close any unused pre-bound UDP socket cleanly so zero sockets leak.
+                if let Some(unused_udp) = pending.udp.take() {
+                    shutdown_udp_in_background(unused_udp);
+                }
+                let Some(quic) = pending.quic_fallback.take() else {
+                    let err = "quic_fallback_unavailable: peer selected QuicDatagramFallback but no QUIC datagram transport is attached to this session".to_owned();
+                    self.fail_pending_viewer(pending, err.clone());
+                    return Err(err);
+                };
+                quic
+            }
+        };
 
         let video_decoder =
             match build_receiver_decoder(mode, wire.accept.selected_video_codec, width, height) {
                 Ok(dec) => dec,
                 Err(err) => {
+                    shutdown_transport_in_background(rx_transport);
                     self.fail_pending_viewer(pending, err.clone());
                     return Err(err);
                 }
@@ -838,18 +1029,16 @@ impl UspStreamManager {
         rx_cfg.poll_mode = PollMode::Blocking {
             poll_timeout: Duration::from_millis(5),
         };
-        let receiver = match UspReceiver::with_transport(
-            rx_cfg,
-            Arc::clone(&pending.udp) as Arc<dyn MediaDatagramTransport>,
-            video_decoder,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                let err = format!("failed to create USP receiver: {e}");
-                self.fail_pending_viewer(pending, err.clone());
-                return Err(err);
-            }
-        };
+        let receiver =
+            match UspReceiver::with_transport(rx_cfg, Arc::clone(&rx_transport), video_decoder) {
+                Ok(r) => r,
+                Err(e) => {
+                    shutdown_transport_in_background(rx_transport);
+                    let err = format!("failed to create USP receiver: {e}");
+                    self.fail_pending_viewer(pending, err.clone());
+                    return Err(err);
+                }
+            };
 
         let request_id = pending.request_id;
         // Emit `UspStreamStarted` BEFORE spawning `rx_thread` so frame 0 can never overtake it.
@@ -868,6 +1057,7 @@ impl UspStreamManager {
             session_id,
             target: Some(peer_id.clone()),
             mode,
+            transport_mode: selected_transport,
             width,
             height,
             logical_width,
@@ -881,7 +1071,7 @@ impl UspStreamManager {
         }) {
             Ok(t) => t,
             Err(e) => {
-                shutdown_udp_in_background(pending.udp);
+                shutdown_transport_in_background(rx_transport);
                 if let Some(reply) = pending.reply.take() {
                     let _ = reply.send(Err(e.clone()));
                 }
@@ -915,7 +1105,7 @@ impl UspStreamManager {
     }
 
     fn fail_pending_viewer(&self, mut pending: PendingViewerStream, err: String) {
-        shutdown_udp_in_background(pending.udp);
+        shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
         if let Some(reply) = pending.reply.take() {
             let _ = reply.send(Err(err.clone()));
         }
@@ -973,7 +1163,7 @@ impl UspStreamManager {
                 .clone()
                 .unwrap_or_else(|| "remote peer stopped stream".to_owned());
             let is_error = is_error_stop_reason(&msg);
-            shutdown_udp_in_background(pending.udp);
+            shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
             if let Some(reply) = pending.reply.take() {
                 let _ = reply.send(Err(msg.clone()));
             }
@@ -1032,7 +1222,7 @@ impl UspStreamManager {
         {
             let sid = pending.session_id;
             let peer = pending.peer_id.clone();
-            shutdown_udp_in_background(pending.udp);
+            shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
             if let Some(reply) = pending.reply.take() {
                 let _ = reply.send(Err(reason.to_owned()));
             }
@@ -1076,6 +1266,7 @@ impl UspStreamManager {
 
     /// Stops every USP sender & viewer session associated with `peer_id` on disconnect.
     pub(crate) fn stop_all_for_peer(&mut self, peer_id: &DeviceId, reason: &str) {
+        self.udp_fallback_peers.remove(peer_id);
         if let Some(sender) = self.active_senders.remove(peer_id) {
             sender.worker.stop_in_background();
         }
@@ -1086,7 +1277,7 @@ impl UspStreamManager {
             && let Some(mut pending) = self.pending_viewer.take()
         {
             let sid = pending.session_id;
-            shutdown_udp_in_background(pending.udp);
+            shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
             if let Some(reply) = pending.reply.take() {
                 let _ = reply.send(Err(format!("peer disconnected: {reason}")));
             }
@@ -1164,7 +1355,12 @@ impl UspStreamManager {
     /// Synchronously tears down and joins every USP worker thread and UDP socket on hub shutdown.
     pub(crate) fn shutdown_all(&mut self) {
         if let Some(mut pending) = self.pending_viewer.take() {
-            pending.udp.shutdown();
+            if let Some(udp) = pending.udp.take() {
+                udp.shutdown();
+            }
+            if let Some(quic) = pending.quic_fallback.take() {
+                quic.shutdown();
+            }
             if let Some(reply) = pending.reply.take() {
                 let _ = reply.send(Err("hub shut down".to_owned()));
             }
@@ -1263,23 +1459,199 @@ fn shutdown_udp_in_background(udp: Arc<UdpMediaTransport>) {
         });
 }
 
+fn shutdown_transport_in_background(transport: Arc<dyn MediaDatagramTransport>) {
+    let _ = std::thread::Builder::new()
+        .name("unbezel-usp-transport-close".to_owned())
+        .spawn(move || {
+            transport.shutdown();
+        });
+}
+
+fn shutdown_optional_transports(
+    udp: Option<Arc<UdpMediaTransport>>,
+    quic: Option<Arc<dyn MediaDatagramTransport>>,
+) {
+    if let Some(u) = udp {
+        shutdown_udp_in_background(u);
+    }
+    if let Some(q) = quic {
+        shutdown_transport_in_background(q);
+    }
+}
+
+struct ResolvedOfferTransport {
+    udp: Option<Arc<UdpMediaTransport>>,
+    quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+    viewer_udp_port: u16,
+    initial_mtu: usize,
+    fell_back_from_udp: bool,
+}
+
+fn resolve_offer_transport<F>(
+    policy: UdpBindPolicy,
+    try_bind_udp: F,
+    quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+) -> Result<ResolvedOfferTransport, String>
+where
+    F: FnOnce() -> Result<Arc<UdpMediaTransport>, String>,
+{
+    match policy {
+        UdpBindPolicy::QuicFallbackOnly => {
+            let Some(fallback) = quic_fallback else {
+                return Err(
+                    "quic_fallback_unavailable: QUIC datagram fallback requested without attached QUIC transport"
+                        .to_owned(),
+                );
+            };
+            let mtu = fallback
+                .active_mtu()
+                .clamp(512, QUIC_FALLBACK_DEFAULT_MTU.min(SAFE_ETHERNET_MTU));
+            Ok(ResolvedOfferTransport {
+                udp: None,
+                quic_fallback: Some(fallback),
+                viewer_udp_port: 0,
+                initial_mtu: mtu,
+                fell_back_from_udp: false,
+            })
+        }
+        UdpBindPolicy::PreferRawUdp => match try_bind_udp() {
+            Ok(udp) => {
+                let port = udp.local_addr().port();
+                Ok(ResolvedOfferTransport {
+                    udp: Some(udp),
+                    quic_fallback,
+                    viewer_udp_port: port,
+                    initial_mtu: SAFE_ETHERNET_MTU,
+                    fell_back_from_udp: false,
+                })
+            }
+            Err(udp_err) => {
+                if let Some(fallback) = quic_fallback {
+                    let mtu = fallback
+                        .active_mtu()
+                        .clamp(512, QUIC_FALLBACK_DEFAULT_MTU.min(SAFE_ETHERNET_MTU));
+                    Ok(ResolvedOfferTransport {
+                        udp: None,
+                        quic_fallback: Some(fallback),
+                        viewer_udp_port: 0,
+                        initial_mtu: mtu,
+                        fell_back_from_udp: true,
+                    })
+                } else {
+                    Err(udp_err)
+                }
+            }
+        },
+    }
+}
+
+struct ResolvedSenderTransport {
+    transport: Arc<dyn MediaDatagramTransport>,
+    pacer: Option<Arc<MicrosecondPacer>>,
+    sender_udp_port: u16,
+    selected_transport: TransportMode,
+    effective_mtu: usize,
+}
+
+fn resolve_sender_transport<F>(
+    accept: &StreamAccept,
+    policy: UdpBindPolicy,
+    try_bind_udp: F,
+    quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+) -> Result<ResolvedSenderTransport, String>
+where
+    F: FnOnce() -> Result<(Arc<UdpMediaTransport>, Option<Arc<MicrosecondPacer>>), String>,
+{
+    let use_raw_udp =
+        accept.selected_transport == TransportMode::RawUdp && policy == UdpBindPolicy::PreferRawUdp;
+
+    if use_raw_udp {
+        match try_bind_udp() {
+            Ok((udp, pacer)) => {
+                let port = udp.local_addr().port();
+                if port == 0 {
+                    udp.shutdown();
+                    return Err("udp_bind_failed: missing bound sender UDP port".to_owned());
+                }
+                if let Some(unused_quic) = quic_fallback {
+                    shutdown_transport_in_background(unused_quic);
+                }
+                let mtu = usize::from(accept.negotiated_mtu).clamp(512, SAFE_ETHERNET_MTU);
+                return Ok(ResolvedSenderTransport {
+                    transport: udp as Arc<dyn MediaDatagramTransport>,
+                    pacer,
+                    sender_udp_port: port,
+                    selected_transport: TransportMode::RawUdp,
+                    effective_mtu: mtu,
+                });
+            }
+            Err(udp_err) => {
+                let Some(fallback) = quic_fallback else {
+                    return Err(format!("udp_bind_failed: {udp_err}"));
+                };
+                let mtu = usize::from(accept.negotiated_mtu)
+                    .min(fallback.active_mtu())
+                    .clamp(512, SAFE_ETHERNET_MTU);
+                return Ok(ResolvedSenderTransport {
+                    transport: fallback,
+                    pacer: None,
+                    sender_udp_port: 0,
+                    selected_transport: TransportMode::QuicDatagramFallback,
+                    effective_mtu: mtu,
+                });
+            }
+        }
+    }
+
+    let Some(fallback) = quic_fallback else {
+        return Err(
+            "quic_fallback_unavailable: QuicDatagramFallback requested but no QUIC datagram transport is attached"
+                .to_owned(),
+        );
+    };
+    let mtu = usize::from(accept.negotiated_mtu)
+        .min(fallback.active_mtu())
+        .clamp(512, SAFE_ETHERNET_MTU);
+    Ok(ResolvedSenderTransport {
+        transport: fallback,
+        pacer: None,
+        sender_udp_port: 0,
+        selected_transport: TransportMode::QuicDatagramFallback,
+        effective_mtu: mtu,
+    })
+}
+
 /// Computes even, codec-safe `(stream_w, stream_h, logical_w, logical_h)` from a display spec.
+///
+/// Honors `HiDPI` `scale_factor` (e.g. macOS Retina `1512×982 @ 2×` -> native `3024×1964` pixels)
+/// while keeping `logical_w`/`logical_h` aligned with the OS pointer coordinate space, and scales
+/// both axes uniformly under `max_width` and `MAX_STREAM_HEIGHT` (`2160`) so aspect ratio is
+/// preserved for 1080p, 2K, 3440×1440 ultrawide, 16:10 Retina, and 4K displays.
 fn compute_stream_dimensions(display: DisplaySpec, max_width: u32) -> (u32, u32, u32, u32) {
-    let raw_w = display.pixel_width.max(64);
-    let raw_h = display.pixel_height.max(64);
     let logical_w = display.pixel_width.max(1);
     let logical_h = display.pixel_height.max(1);
-    let cap_w = max_width.clamp(64, 3840);
-    let (scaled_w, scaled_h) = if raw_w > cap_w {
-        let ratio = f64::from(cap_w) / f64::from(raw_w);
-        let h = (f64::from(raw_h) * ratio).round() as u32;
-        (cap_w, h.max(64))
+    let scale = if display.scale_factor.is_finite() && display.scale_factor > 1.0 {
+        f64::from(display.scale_factor.clamp(1.0, 4.0))
     } else {
-        (raw_w, raw_h)
+        1.0
     };
+    let raw_w = (f64::from(logical_w) * scale)
+        .round()
+        .max(f64::from(MIN_STREAM_DIM));
+    let raw_h = (f64::from(logical_h) * scale)
+        .round()
+        .max(f64::from(MIN_STREAM_DIM));
+    let cap_w = f64::from(max_width.clamp(MIN_STREAM_DIM, MAX_STREAM_WIDTH));
+    let cap_h = f64::from(MAX_STREAM_HEIGHT);
+
+    // Uniform scale preserving aspect ratio whenever either width or height exceeds its cap.
+    let fit_scale = (cap_w / raw_w).min(cap_h / raw_h).min(1.0);
+    let scaled_w = (raw_w * fit_scale).round() as u32;
+    let scaled_h = (raw_h * fit_scale).round() as u32;
+
     // Hardware video encoders require even dimensions >= 64.
-    let even_w = (scaled_w & !1).clamp(64, 3840);
-    let even_h = (scaled_h & !1).clamp(64, 2160);
+    let even_w = (scaled_w & !1).clamp(MIN_STREAM_DIM, MAX_STREAM_WIDTH);
+    let even_h = (scaled_h & !1).clamp(MIN_STREAM_DIM, MAX_STREAM_HEIGHT);
     (even_w, even_h, logical_w, logical_h)
 }
 
@@ -1653,20 +2025,38 @@ fn build_and_start_capture(
     }
 }
 
+struct SenderLifecycleParams {
+    viewer_peer: DeviceId,
+    viewer_ip: IpAddr,
+    viewer_udp_port: u16,
+    session_id: u64,
+    local_device_id: DeviceId,
+    local_display: DisplaySpec,
+    capture_mode: UspCaptureMode,
+    screen_capture: Arc<dyn ScreenCapture>,
+}
+
 #[allow(clippy::too_many_lines)]
-fn run_remote_sender_lifecycle(
-    params: IncomingOfferParams,
+fn run_remote_sender_lifecycle<F>(
+    params: SenderLifecycleParams,
     payload: &WireStreamOfferPayload,
     stop: &AtomicBool,
-) {
+    bind_policy: UdpBindPolicy,
+    quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+    send_control: F,
+) where
+    F: Fn(ControlMessage) -> Result<(), String> + Send + Sync + 'static,
+{
     let session_id = params.session_id;
+    let send_control = Arc::new(send_control);
     let reject = |reason: String| {
-        let _ = params
-            .control
-            .try_send(ControlMessage::StreamRejected { session_id, reason });
+        let _ = send_control(ControlMessage::StreamRejected { session_id, reason });
     };
 
     if stop.load(Ordering::Acquire) {
+        if let Some(q) = quic_fallback {
+            q.shutdown();
+        }
         return;
     }
 
@@ -1676,16 +2066,24 @@ fn run_remote_sender_lifecycle(
     local_caps.max_width = local_w.min(u32::from(u16::MAX)) as u16;
     local_caps.max_height = local_h.min(u32::from(u16::MAX)) as u16;
 
-    // Provisional negotiation before binding socket port.
-    let mut accept = negotiate_stream_accept(&payload.offer, &local_caps, 1);
+    // Provisional negotiation before binding socket port: preserve QUIC fallback when offered.
+    let provisional_port = u16::from(
+        payload.offer.preferred_transport == TransportMode::RawUdp
+            && params.viewer_udp_port != 0
+            && bind_policy == UdpBindPolicy::PreferRawUdp,
+    );
+    let mut accept = negotiate_stream_accept(&payload.offer, &local_caps, provisional_port);
     if !accept.accepted {
+        if let Some(q) = quic_fallback {
+            q.shutdown();
+        }
         reject(format!("negotiation_rejected: {:?}", accept.reject_reason));
         return;
     }
 
     // Enforce even dimensions matching local display aspect ratio.
-    let width = (u32::from(accept.negotiated_width) & !1).max(64);
-    let height = (u32::from(accept.negotiated_height) & !1).max(64);
+    let width = (u32::from(accept.negotiated_width) & !1).max(MIN_STREAM_DIM);
+    let height = (u32::from(accept.negotiated_height) & !1).max(MIN_STREAM_DIM);
     let fps = u32::from(accept.negotiated_fps).clamp(1, 120);
     accept.negotiated_width = width as u16;
     accept.negotiated_height = height as u16;
@@ -1700,6 +2098,9 @@ fn run_remote_sender_lifecycle(
     ) {
         Ok(c) => c,
         Err(reason) => {
+            if let Some(q) = quic_fallback {
+                q.shutdown();
+            }
             reject(reason);
             return;
         }
@@ -1740,6 +2141,9 @@ fn run_remote_sender_lifecycle(
         Ok(c) => c.with_cipher_suite(accept.selected_cipher),
         Err(e) => {
             let _ = capture.stop();
+            if let Some(q) = quic_fallback {
+                q.shutdown();
+            }
             reject(format!("invalid_credentials: {e}"));
             return;
         }
@@ -1757,28 +2161,65 @@ fn run_remote_sender_lifecycle(
 
     let bind_addr = bind_addr_for_peer_ip(params.viewer_ip);
     let viewer_udp_addr = SocketAddr::new(params.viewer_ip, params.viewer_udp_port);
-    let mut sender = match UspSender::bind_udp(
+    let resolved_tx = match resolve_sender_transport(
+        &accept,
+        bind_policy,
+        || {
+            let cipher = creds
+                .derive_cipher(SessionRole::Initiator)
+                .map_err(|e| format!("failed to derive 0-RTT USP media cipher: {e}"))?;
+            let (pacer_opt, pacer_hook): (Option<Arc<MicrosecondPacer>>, Arc<dyn PacerHook>) =
+                if sender_cfg.enable_pacer {
+                    let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 115) / 100;
+                    let p = Arc::new(MicrosecondPacer::new(initial_pace, 250));
+                    let hook: Arc<dyn PacerHook> = Arc::clone(&p) as Arc<dyn PacerHook>;
+                    (Some(p), hook)
+                } else {
+                    (None, Arc::new(NoopPacer))
+                };
+            let mut udp_cfg = UdpTransportConfig::new(bind_addr, viewer_udp_addr);
+            udp_cfg.poll_mode = sender_cfg.poll_mode;
+            udp_cfg.pool_capacity = sender_cfg.pool_capacity;
+            udp_cfg.pool_buf_size = sender_cfg.initial_mtu.max(LAN_JUMBO_MTU_BYTES);
+            udp_cfg.pacer = pacer_hook;
+            udp_cfg.mtu = MtuConfig {
+                initial_mtu: sender_cfg.initial_mtu,
+                ..MtuConfig::default()
+            };
+            let udp = UdpMediaTransport::bind(udp_cfg, cipher)
+                .map(Arc::new)
+                .map_err(|e| format!("failed to bind USP UDP media socket: {e}"))?;
+            Ok((udp, pacer_opt))
+        },
+        quic_fallback,
+    ) {
+        Ok(tx) => tx,
+        Err(reason) => {
+            let _ = capture.stop();
+            reject(reason);
+            return;
+        }
+    };
+
+    accept.selected_transport = resolved_tx.selected_transport;
+    accept.receiver_udp_port = resolved_tx.sender_udp_port;
+    accept.negotiated_mtu = resolved_tx.effective_mtu as u16;
+    let sender_udp_port = resolved_tx.sender_udp_port;
+    sender_cfg.initial_mtu = resolved_tx.effective_mtu;
+
+    let mut sender = match UspSender::with_transport(
         sender_cfg,
-        &creds,
-        bind_addr,
-        viewer_udp_addr,
+        resolved_tx.transport,
+        resolved_tx.pacer,
         video_encoder,
     ) {
         Ok(s) => s,
         Err(e) => {
             let _ = capture.stop();
-            reject(format!("udp_bind_failed: {e}"));
+            reject(format!("sender_init_failed: {e}"));
             return;
         }
     };
-    let sender_udp_port = sender.local_addr().map_or(0, |a| a.port());
-    if sender_udp_port == 0 {
-        let _ = capture.stop();
-        sender.shutdown();
-        reject("udp_bind_failed: missing bound sender UDP port".to_owned());
-        return;
-    }
-    accept.receiver_udp_port = sender_udp_port;
 
     let accept_bytes = match encode_frame(&WireStreamAcceptPayload {
         accept,
@@ -1801,21 +2242,19 @@ fn run_remote_sender_lifecycle(
         return;
     }
 
-    if params
-        .control
-        .try_send(ControlMessage::StreamAccept {
-            session_id,
-            udp_port: sender_udp_port,
-            accept_bytes,
-        })
-        .is_err()
+    if send_control(ControlMessage::StreamAccept {
+        session_id,
+        udp_port: sender_udp_port,
+        accept_bytes,
+    })
+    .is_err()
     {
         let _ = capture.stop();
         sender.shutdown();
         return;
     }
 
-    let control_for_err = params.control;
+    let send_err = Arc::clone(&send_control);
     run_sender_loop(
         width,
         height,
@@ -1824,7 +2263,7 @@ fn run_remote_sender_lifecycle(
         sender,
         stop,
         Some(&move |err_reason: String| {
-            let _ = control_for_err.try_send(ControlMessage::StreamStop {
+            let _ = send_err(ControlMessage::StreamStop {
                 session_id,
                 reason: Some(err_reason),
             });
@@ -1951,11 +2390,168 @@ fn run_sender_loop(
     sender.shutdown();
 }
 
+fn parallel_stripe_threads(pixel_count: usize) -> usize {
+    if pixel_count < PARALLEL_RGBA_MIN_PIXELS {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    let cap = if pixel_count >= 2560 * 1440 { 6 } else { 4 };
+    avail.clamp(1, cap)
+}
+
+#[inline]
+fn bgra_to_rgba_opaque_chunk(src: &[u8], dst: &mut [u8]) {
+    let (src_px, _) = src.as_chunks::<4>();
+    let (dst_px, _) = dst.as_chunks_mut::<4>();
+    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = 0xFF;
+    }
+}
+
+#[inline]
+fn bgra_to_rgba_opaque_in_place_chunk(buf: &mut [u8]) {
+    let (pxs, _) = buf.as_chunks_mut::<4>();
+    for px in pxs {
+        px.swap(0, 2);
+        px[3] = 0xFF;
+    }
+}
+
+/// Converts tightly packed BGRA8 pixels into opaque RGBA8 directly into `dst` in a single pass.
+///
+/// Frames with `>= 720p` (`921,600` pixels) are split into horizontal stripes and converted in
+/// parallel using `std::thread::scope` (with the calling thread processing the final stripe).
+pub fn bgra_to_rgba_opaque_into(src: &[u8], dst: &mut [u8]) {
+    let usable_bytes = src.len().min(dst.len()) & !3;
+    let total_px = usable_bytes / 4;
+    if total_px == 0 {
+        return;
+    }
+    let src = &src[..usable_bytes];
+    let dst = &mut dst[..usable_bytes];
+    let threads = parallel_stripe_threads(total_px);
+    if threads <= 1 {
+        bgra_to_rgba_opaque_chunk(src, dst);
+        return;
+    }
+    let stripe_bytes = total_px.div_ceil(threads) * 4;
+    std::thread::scope(|scope| {
+        let mut pairs = src.chunks(stripe_bytes).zip(dst.chunks_mut(stripe_bytes));
+        let first = pairs.next();
+        for (sc, dc) in pairs {
+            scope.spawn(move || bgra_to_rgba_opaque_chunk(sc, dc));
+        }
+        if let Some((sc, dc)) = first {
+            bgra_to_rgba_opaque_chunk(sc, dc);
+        }
+    });
+}
+
+/// Converts tightly packed BGRA8 pixels to opaque RGBA8 in-place inside `buf`, parallelizing
+/// across stripes with `std::thread::scope` for frames `>= 720p`.
+pub fn bgra_to_rgba_opaque_in_place(buf: &mut [u8]) {
+    let usable_bytes = buf.len() & !3;
+    let total_px = usable_bytes / 4;
+    if total_px == 0 {
+        return;
+    }
+    let buf = &mut buf[..usable_bytes];
+    let threads = parallel_stripe_threads(total_px);
+    if threads <= 1 {
+        bgra_to_rgba_opaque_in_place_chunk(buf);
+        return;
+    }
+    let stripe_bytes = total_px.div_ceil(threads) * 4;
+    std::thread::scope(|scope| {
+        let mut chunks = buf.chunks_mut(stripe_bytes);
+        let first = chunks.next();
+        for chunk in chunks {
+            scope.spawn(move || bgra_to_rgba_opaque_in_place_chunk(chunk));
+        }
+        if let Some(chunk) = first {
+            bgra_to_rgba_opaque_in_place_chunk(chunk);
+        }
+    });
+}
+
+/// Allocates a single `Arc<[u8]>` (no intermediate `Vec<u8>` copy) and converts BGRA8 into
+/// opaque RGBA8 in one parallelized pass.
+pub fn convert_bgra_to_rgba_opaque_arc(bgra: &[u8]) -> Arc<[u8]> {
+    let usable_bytes = bgra.len() & !3;
+    let mut arc: Arc<[u8]> = std::iter::repeat_n(0u8, usable_bytes).collect();
+    if let Some(dst) = Arc::get_mut(&mut arc) {
+        bgra_to_rgba_opaque_into(&bgra[..usable_bytes], dst);
+    }
+    arc
+}
+
+/// Bounded ring of reusable `Arc<[u8]>` RGBA8 frame buffers on the USP receiver worker thread.
+///
+/// Once downstream consumers (backend + CPUI `Bitmap`) advance to a newer frame and drop their
+/// reference, `Arc::get_mut` reclaims the slot with zero heap allocations and zero OS page faults.
+struct RgbaFramePool {
+    slots: Vec<Arc<[u8]>>,
+    next_evict: usize,
+    byte_len: usize,
+}
+
+impl RgbaFramePool {
+    const MAX_SLOTS: usize = 4;
+
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            next_evict: 0,
+            byte_len: 0,
+        }
+    }
+
+    /// Acquires a uniquely owned `&mut [u8]` slice backed by an `Arc<[u8]>` of `byte_len` bytes,
+    /// fills it via `fill`, and returns the populated `Arc<[u8]>` ready for zero-copy handoff.
+    fn fill_frame<E>(
+        &mut self,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<Arc<[u8]>, E> {
+        if self.byte_len != byte_len {
+            self.slots.clear();
+            self.next_evict = 0;
+            self.byte_len = byte_len;
+        }
+
+        // Fast path: reuse an idle pool slot whose refcount has dropped back to 1.
+        for slot in &mut self.slots {
+            if let Some(dst) = Arc::get_mut(slot) {
+                fill(dst)?;
+                return Ok(Arc::clone(slot));
+            }
+        }
+
+        // Cold path: single direct `Arc<[u8]>` allocation (no Vec->Arc copy).
+        let mut fresh: Arc<[u8]> = std::iter::repeat_n(0u8, byte_len).collect();
+        let dst = Arc::get_mut(&mut fresh).expect("fresh Arc<[u8]> must be uniquely owned");
+        fill(dst)?;
+        let out = Arc::clone(&fresh);
+        if self.slots.len() < Self::MAX_SLOTS {
+            self.slots.push(fresh);
+        } else {
+            let idx = self.next_evict % Self::MAX_SLOTS;
+            self.slots[idx] = fresh;
+            self.next_evict = (idx + 1) % Self::MAX_SLOTS;
+        }
+        Ok(out)
+    }
+}
+
 struct ReceiverWorkerArgs {
     request_id: u64,
     session_id: u64,
     target: Option<DeviceId>,
     mode: StreamMode,
+    transport_mode: TransportMode,
     width: u32,
     height: u32,
     logical_width: u32,
@@ -1979,36 +2575,44 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             let _guard = WorkerCountGuard(active_workers);
             let mut receiver = args.receiver;
             let mode_label = stream_mode_label(args.mode).to_owned();
+            let quic_fallback = args.transport_mode == TransportMode::QuicDatagramFallback;
             let target_fps = f32::from(args.target_fps.clamp(1, 240) as u16);
 
+            let mut rgba_pool = RgbaFramePool::new();
             let mut window_start = Instant::now();
             let mut window_frames = 0u32;
             let mut last_rx_bytes = 0u64;
             let mut last_telemetry_at = Instant::now();
             let mut smoothed_fps = 0.0f32;
             let mut smoothed_kbps = 0u32;
+            let mut last_frame_prep_us = 0u64;
 
-            let build_telemetry =
-                |rx: &UspReceiver, fps: f32, kbps: u32| -> StreamTelemetrySnapshot {
-                    let stats = rx.stats();
-                    let rtt_us = if stats.transport.rtt.sample_count > 0 {
-                        u64::from(stats.transport.rtt.p50_us)
-                    } else {
-                        args.rtt_us.load(Ordering::Relaxed)
-                    };
-                    let loss_pct = ((stats.cc.loss_rate * 100.0) as f32).clamp(0.0, 100.0);
-                    let idle_ratio = (1.0 - (fps / target_fps).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                    StreamTelemetrySnapshot {
-                        session_id,
-                        fps,
-                        bitrate_kbps: kbps,
-                        rtt_us,
-                        loss_pct,
-                        fec_recovered: stats.reassembler.frames_fec_recovered,
-                        idle_ratio,
-                        mode_label: mode_label.clone(),
-                    }
+            let build_telemetry = |rx: &UspReceiver,
+                                   fps: f32,
+                                   kbps: u32,
+                                   frame_prep_us: u64|
+             -> StreamTelemetrySnapshot {
+                let stats = rx.stats();
+                let rtt_us = if stats.transport.rtt.sample_count > 0 {
+                    u64::from(stats.transport.rtt.p50_us)
+                } else {
+                    args.rtt_us.load(Ordering::Relaxed)
                 };
+                let loss_pct = ((stats.cc.loss_rate * 100.0) as f32).clamp(0.0, 100.0);
+                let idle_ratio = (1.0 - (fps / target_fps).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                StreamTelemetrySnapshot {
+                    session_id,
+                    fps,
+                    bitrate_kbps: kbps,
+                    rtt_us,
+                    loss_pct,
+                    fec_recovered: stats.reassembler.frames_fec_recovered,
+                    idle_ratio,
+                    mode_label: mode_label.clone(),
+                    frame_prep_us,
+                    quic_fallback,
+                }
+            };
 
             while !args.stop.load(Ordering::Acquire) {
                 match receiver.poll_frame(Duration::from_millis(15)) {
@@ -2016,20 +2620,66 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                         if args.stop.load(Ordering::Acquire) {
                             break;
                         }
-                        let (frame_id, width, height, bgra_opt) = match received {
+                        let prep_start = Instant::now();
+                        let (frame_id, width, height, rgba_opt) = match received {
                             ReceivedFrame::Desktop { frame_id, .. } => {
-                                let bgra = receiver.compositor().map(|c| c.framebuffer().to_vec());
-                                (frame_id, args.width, args.height, bgra)
+                                let rgba = receiver.compositor().and_then(|c| {
+                                    let fb = c.framebuffer();
+                                    let expected = (args.width as usize)
+                                        .saturating_mul(args.height as usize)
+                                        .saturating_mul(4);
+                                    if fb.len() != expected || expected == 0 {
+                                        return None;
+                                    }
+                                    rgba_pool
+                                        .fill_frame(expected, |dst| -> Result<(), ()> {
+                                            bgra_to_rgba_opaque_into(fb, dst);
+                                            Ok(())
+                                        })
+                                        .ok()
+                                });
+                                (frame_id, args.width, args.height, rgba)
                             }
                             ReceivedFrame::Video {
                                 frame_id, decoded, ..
                             } => {
                                 let w = decoded.width;
                                 let h = decoded.height;
-                                let bgra = decoded.surface.read_bgra().ok();
-                                (frame_id, w, h, bgra)
+                                let expected =
+                                    (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                                let rgba = if expected == 0 {
+                                    None
+                                } else if let Some(cpu) =
+                                    decoded.surface.as_any().downcast_ref::<CpuFrameSurface>()
+                                {
+                                    let src = cpu.bgra_pixels();
+                                    if src.len() == expected {
+                                        rgba_pool
+                                            .fill_frame(expected, |dst| -> Result<(), ()> {
+                                                bgra_to_rgba_opaque_into(src, dst);
+                                                Ok(())
+                                            })
+                                            .ok()
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    // Hardware surface (e.g. VideoToolbox / D3D11): read BGRA8
+                                    // directly into the pooled `Arc<[u8]>` and swap in-place in
+                                    // parallel stripes — zero intermediate Vec allocation/copy!
+                                    rgba_pool
+                                        .fill_frame(expected, |dst| {
+                                            decoded.surface.read_bgra_into(dst)?;
+                                            bgra_to_rgba_opaque_in_place(dst);
+                                            Ok::<(), HwError>(())
+                                        })
+                                        .ok()
+                                };
+                                (frame_id, w, h, rgba)
                             }
                         };
+                        let frame_prep_us =
+                            u64::try_from(prep_start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
                         window_frames = window_frames.saturating_add(1);
                         let dt = window_start.elapsed();
@@ -2053,8 +2703,15 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                             smoothed_fps = (window_frames as f32) / dt.as_secs_f32().max(0.016);
                         }
 
-                        if let Some(bgra) = bgra_opt {
-                            let telemetry = build_telemetry(&receiver, smoothed_fps, smoothed_kbps);
+                        if let Some(rgba) = rgba_opt {
+                            last_frame_prep_us = frame_prep_us;
+                            let telemetry = build_telemetry(
+                                &receiver,
+                                smoothed_fps,
+                                smoothed_kbps,
+                                frame_prep_us,
+                            );
+                            let bgra_alias = Arc::clone(&rgba);
                             let decoded = UspDecodedFrame {
                                 request_id: args.request_id,
                                 session_id,
@@ -2064,7 +2721,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                 height,
                                 logical_width: args.logical_width,
                                 logical_height: args.logical_height,
-                                bgra: Arc::new(bgra),
+                                rgba,
+                                bgra: bgra_alias,
                                 telemetry,
                             };
                             if args
@@ -2110,7 +2768,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                         window_frames = 0;
                         window_start = Instant::now();
                     }
-                    let telemetry = build_telemetry(&receiver, smoothed_fps, smoothed_kbps);
+                    let telemetry =
+                        build_telemetry(&receiver, smoothed_fps, smoothed_kbps, last_frame_prep_us);
                     if args
                         .notify_tx
                         .send(HubNotification::UspStreamTelemetry {
@@ -2266,5 +2925,325 @@ mod tests {
             assert!(err.contains("out of bounds"), "got: {err}");
             mgr.shutdown_all();
         }
+    }
+
+    #[test]
+    fn default_stream_request_and_hidpi_highres_dimensions_support_4k_ultrawide_and_retina() {
+        let def = UspStreamRequest::default();
+        assert_eq!(def.max_width, 3840);
+        assert_eq!(def.target_fps, 60);
+
+        // 1080p, 2K, 3440x1440 ultrawide, and 4K all negotiate natively at default max_width=3840.
+        for (pw, ph) in [(1920u32, 1080u32), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            let disp = DisplaySpec::from_diagonal_inches(pw, ph, 27.0, 1.0);
+            let (w, h, lw, lh) = compute_stream_dimensions(disp, def.max_width);
+            assert_eq!((w, h, lw, lh), (pw, ph, pw, ph));
+        }
+
+        // macOS 14" Retina (1512x982 logical @ 2x) streams full native 3024x1964 backing pixels
+        // while keeping logical_width/height = 1512x982 for exact OS pointer coordinate mapping.
+        let mac14 = DisplaySpec::from_diagonal_inches(1512, 982, 14.2, 2.0);
+        let (w, h, lw, lh) = compute_stream_dimensions(mac14, 3840);
+        assert_eq!((w, h), (3024, 1964));
+        assert_eq!((lw, lh), (1512, 982));
+
+        // macOS 16" Retina (1728x1117 logical @ 2x = 3456x2234) hits 2160 height cap and scales
+        // BOTH axes uniformly so aspect ratio stays exact (no vertical squishing).
+        let mac16 = DisplaySpec::from_diagonal_inches(1728, 1117, 16.2, 2.0);
+        let (w16, h16, lw16, lh16) = compute_stream_dimensions(mac16, 3840);
+        assert_eq!((lw16, lh16), (1728, 1117));
+        assert_eq!(h16, 2160);
+        assert_eq!(w16 % 2, 0);
+        let src_aspect = 1728.0_f64 / 1117.0_f64;
+        let out_aspect = f64::from(w16) / f64::from(h16);
+        assert!(
+            (src_aspect - out_aspect).abs() < 0.005,
+            "aspect distorted: src={src_aspect:.4}, out={out_aspect:.4} ({w16}x{h16})"
+        );
+
+        // Lower toolbar presets (1600, 2560) cleanly cap ultrawide & 4K displays.
+        let ultrawide = DisplaySpec::from_diagonal_inches(3440, 1440, 34.0, 1.0);
+        let (uw_2k_w, uw_2k_h, uw_lw, uw_lh) = compute_stream_dimensions(ultrawide, 2560);
+        assert_eq!((uw_2k_w, uw_lw, uw_lh), (2560, 3440, 1440));
+        assert_eq!(uw_2k_h % 2, 0);
+        assert!((1068..=1074).contains(&uw_2k_h));
+    }
+
+    #[test]
+    fn parallel_single_pass_rgba_conversion_and_arc_pool_reuse() {
+        // Verify exact BGRA -> opaque RGBA conversion for small (<720p), 720p, and 1080p frames.
+        for (w, h) in [(17usize, 9usize), (1280, 720), (1920, 1080)] {
+            let mut bgra = vec![0u8; w * h * 4];
+            for (idx, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[0] = (idx & 0xFF) as u8; // B
+                px[1] = ((idx >> 3) & 0xFF) as u8; // G
+                px[2] = ((idx >> 6) & 0xFF) as u8; // R
+                px[3] = (idx & 0x7F) as u8; // non-opaque A (must become 0xFF)
+            }
+
+            let rgba = convert_bgra_to_rgba_opaque_arc(&bgra);
+            assert_eq!(rgba.len(), bgra.len());
+            for (src, dst) in bgra.as_chunks::<4>().0.iter().zip(rgba.as_chunks::<4>().0) {
+                assert_eq!(dst, &[src[2], src[1], src[0], 0xFF]);
+            }
+
+            // In-place parallel conversion must produce bit-identical opaque RGBA8.
+            let mut inplace = bgra.clone();
+            bgra_to_rgba_opaque_in_place(&mut inplace);
+            assert_eq!(inplace.as_slice(), &*rgba);
+        }
+
+        // Verify `RgbaFramePool` reuses the exact same `Arc<[u8]>` allocation once dropped.
+        let mut pool = RgbaFramePool::new();
+        let f1 = pool
+            .fill_frame(4 * 4 * 4, |dst| -> Result<(), ()> {
+                dst.fill(0x11);
+                Ok(())
+            })
+            .unwrap();
+        let ptr1 = Arc::as_ptr(&f1);
+        // While `f1` is still held, the pool allocates a distinct second slot instead of mutating f1.
+        let f2 = pool
+            .fill_frame(4 * 4 * 4, |dst| -> Result<(), ()> {
+                dst.fill(0x22);
+                Ok(())
+            })
+            .unwrap();
+        assert_ne!(ptr1, Arc::as_ptr(&f2));
+        assert!(f1.iter().all(|&b| b == 0x11));
+        assert!(f2.iter().all(|&b| b == 0x22));
+
+        // Dropping `f1` makes slot 1 uniquely owned again -> zero-allocation reuse!
+        drop(f1);
+        let f3 = pool
+            .fill_frame(4 * 4 * 4, |dst| -> Result<(), ()> {
+                dst.fill(0x33);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            ptr1,
+            Arc::as_ptr(&f3),
+            "pool must reclaim idle Arc<[u8]> slot with zero extra heap allocation"
+        );
+        assert!(f3.iter().all(|&b| b == 0x33));
+        assert!(f2.iter().all(|&b| b == 0x22));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn udp_to_quic_datagram_fallback_negotiation_delivers_live_rgba_frames() {
+        use unbezel_platform::MockPlatform;
+        use unbezel_stream_transport::{
+            InMemoryQuicDatagramPair, QuicDatagramConfig, QuicDatagramFallback,
+        };
+
+        let sender_id = DeviceId::new("win-sender");
+        let viewer_id = DeviceId::new("mac-viewer");
+        let sender_fp = PeerFingerprint([0x77; 32]);
+        let disp = DisplaySpec::from_diagonal_inches(640, 360, 14.0, 1.0);
+
+        // Helper: run a full offer -> sender lifecycle -> accept -> live RGBA8 frame reception
+        // over an in-memory RFC 9221 QUIC datagram pair under the requested viewer/sender policies.
+        let run_fallback_case =
+            |viewer_policy: UdpBindPolicy, sender_policy: UdpBindPolicy| {
+                let (viewer_ep, sender_ep) = InMemoryQuicDatagramPair::connected(256, 1200);
+                let viewer_quic: Arc<dyn MediaDatagramTransport> = Arc::new(
+                    QuicDatagramFallback::new(viewer_ep, QuicDatagramConfig::default(), None),
+                );
+                let sender_quic: Arc<dyn MediaDatagramTransport> = Arc::new(
+                    QuicDatagramFallback::new(sender_ep, QuicDatagramConfig::default(), None),
+                );
+
+                let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+                let mut viewer_mgr = UspStreamManager::new(notify_tx);
+                let (reply_tx, mut reply_rx) = oneshot::channel();
+
+                let prep = viewer_mgr
+                    .start_remote_offer_with_transport(
+                        RemoteOfferParams {
+                            viewer_id: viewer_id.clone(),
+                            target_peer: sender_id.clone(),
+                            target_display: disp,
+                            remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
+                            remote_cert_fp: sender_fp,
+                            initial_rtt_us: 1_500,
+                            request: UspStreamRequest {
+                                request_id: 77,
+                                mode: StreamMode::SharpDesktop,
+                                max_width: 320,
+                                target_fps: 30,
+                            },
+                            reply: reply_tx,
+                        },
+                        viewer_policy,
+                        Some(viewer_quic),
+                    )
+                    .expect("prepare offer");
+
+                let wire_offer: WireStreamOfferPayload = decode_frame(&prep.offer_bytes).unwrap();
+                if viewer_policy == UdpBindPolicy::QuicFallbackOnly {
+                    assert_eq!(prep.udp_port, 0);
+                    assert_eq!(
+                        wire_offer.offer.preferred_transport,
+                        TransportMode::QuicDatagramFallback
+                    );
+                } else {
+                    assert!(prep.udp_port > 0);
+                    assert_eq!(wire_offer.offer.preferred_transport, TransportMode::RawUdp);
+                }
+
+                // Run sender lifecycle in background, capturing its ControlMessage::StreamAccept.
+                let (_mock, bundle) = MockPlatform::create();
+                let stop_sender = Arc::new(AtomicBool::new(false));
+                let stop_sender_bg = Arc::clone(&stop_sender);
+                let (ctl_tx, ctl_rx) = std::sync::mpsc::channel();
+                let sender_params = SenderLifecycleParams {
+                    viewer_peer: viewer_id.clone(),
+                    viewer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    viewer_udp_port: prep.udp_port,
+                    session_id: prep.session_id,
+                    local_device_id: sender_id.clone(),
+                    local_display: disp,
+                    capture_mode: UspCaptureMode::Synthetic,
+                    screen_capture: bundle.screen_capture,
+                };
+                let sender_thread = std::thread::spawn(move || {
+                    run_remote_sender_lifecycle(
+                        sender_params,
+                        &wire_offer,
+                        &stop_sender_bg,
+                        sender_policy,
+                        Some(sender_quic),
+                        move |msg| ctl_tx.send(msg).map_err(|e| e.to_string()),
+                    );
+                });
+
+                let accept_msg = ctl_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("sender must emit StreamAccept");
+                let ControlMessage::StreamAccept {
+                    session_id: acc_sid,
+                    udp_port: sender_udp_port,
+                    accept_bytes,
+                } = accept_msg
+                else {
+                    panic!("expected StreamAccept, got {accept_msg:?}");
+                };
+                assert_eq!(acc_sid, prep.session_id);
+                assert_eq!(
+                    sender_udp_port, 0,
+                    "QUIC fallback accept must use udp_port 0"
+                );
+                let wire_accept: WireStreamAcceptPayload = decode_frame(&accept_bytes).unwrap();
+                assert!(wire_accept.accept.accepted);
+                assert_eq!(
+                    wire_accept.accept.selected_transport,
+                    TransportMode::QuicDatagramFallback
+                );
+                assert_eq!(wire_accept.accept.receiver_udp_port, 0);
+
+                // Viewer accepts the QUIC datagram fallback stream and receives live opaque RGBA8 frames!
+                let started = viewer_mgr
+                    .handle_incoming_accept(&sender_id, acc_sid, sender_udp_port, &accept_bytes)
+                    .expect("viewer must accept QuicDatagramFallback cleanly");
+                assert!(started);
+                assert_eq!(reply_rx.try_recv().unwrap().unwrap(), prep.session_id);
+
+                let deadline = Instant::now() + Duration::from_secs(4);
+                let mut got_frame = None;
+                while Instant::now() < deadline {
+                    if let Ok(note) = notify_rx.try_recv()
+                        && let HubNotification::UspStreamFrame(frame) = note
+                        && frame.session_id == prep.session_id
+                    {
+                        got_frame = Some(frame);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let frame =
+                    got_frame.expect("must receive live RGBA8 frame over QuicDatagramFallback");
+                assert_eq!(
+                    frame.rgba.len(),
+                    (frame.width as usize) * (frame.height as usize) * 4
+                );
+                assert!(Arc::ptr_eq(&frame.rgba, &frame.bgra));
+                assert!(
+                    frame.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF),
+                    "all viewer pixels must be opaque RGBA8"
+                );
+                assert_eq!(frame.telemetry.transport_label(), "QUIC");
+                assert!(frame.telemetry.quic_fallback);
+
+                stop_sender.store(true, Ordering::Release);
+                viewer_mgr.shutdown_all();
+                let _ = sender_thread.join();
+                assert_eq!(viewer_mgr.active_worker_count(), 0);
+            };
+
+        // Case 1: Viewer UDP bind unavailable -> viewer directly offers QuicDatagramFallback.
+        run_fallback_case(UdpBindPolicy::QuicFallbackOnly, UdpBindPolicy::PreferRawUdp);
+        // Case 2: Viewer offers RawUdp with bound socket, sender UDP bind fails -> sender
+        // downgrades to QuicDatagramFallback, viewer closes unused UDP socket & switches cleanly.
+        run_fallback_case(UdpBindPolicy::PreferRawUdp, UdpBindPolicy::QuicFallbackOnly);
+
+        // Case 3: Pure resolver helper automatically falls back when raw UDP bind returns Err(_).
+        let (ep_a, _ep_b) = InMemoryQuicDatagramPair::connected(32, 1180);
+        let fallback_tx: Arc<dyn MediaDatagramTransport> = Arc::new(QuicDatagramFallback::new(
+            ep_a,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let resolved = resolve_offer_transport(
+            UdpBindPolicy::PreferRawUdp,
+            || Err("simulated firewall EACCES".to_owned()),
+            Some(fallback_tx),
+        )
+        .expect("raw UDP bind failure with attached QUIC fallback must fall back");
+        assert!(resolved.udp.is_none());
+        assert!(resolved.quic_fallback.is_some());
+        assert_eq!(resolved.viewer_udp_port, 0);
+        assert!(resolved.fell_back_from_udp);
+        assert_eq!(resolved.initial_mtu, 1180);
+
+        // Case 4: Guardrails — RawUdp accept with port 0 fails; QuicDatagramFallback without
+        // attached QUIC transport returns explicit `quic_fallback_unavailable` error.
+        let (notify_tx, _notify_rx) = mpsc::unbounded_channel();
+        let mut mgr = UspStreamManager::new(notify_tx);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let prep = mgr
+            .start_remote_offer(RemoteOfferParams {
+                viewer_id,
+                target_peer: sender_id.clone(),
+                target_display: disp,
+                remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
+                remote_cert_fp: sender_fp,
+                initial_rtt_us: 1_000,
+                request: UspStreamRequest {
+                    request_id: 88,
+                    mode: StreamMode::SharpDesktop,
+                    max_width: 320,
+                    target_fps: 30,
+                },
+                reply: reply_tx,
+            })
+            .unwrap();
+        let wire_offer: WireStreamOfferPayload = decode_frame(&prep.offer_bytes).unwrap();
+        let mut fallback_accept =
+            negotiate_stream_accept(&wire_offer.offer, &local_usp_capabilities(), 0);
+        fallback_accept.selected_transport = TransportMode::QuicDatagramFallback;
+        let bytes = encode_frame(&WireStreamAcceptPayload {
+            accept: fallback_accept,
+            logical_width: 640,
+            logical_height: 360,
+            hardware_accelerated: false,
+        })
+        .unwrap();
+        let err = mgr
+            .handle_incoming_accept(&sender_id, prep.session_id, 0, &bytes)
+            .expect_err("missing QUIC fallback transport must report explicit error");
+        assert!(err.contains("quic_fallback_unavailable"), "got: {err}");
+        mgr.shutdown_all();
     }
 }
