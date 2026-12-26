@@ -1,0 +1,59 @@
+//! Core hardware streaming traits (`VideoCaptureSource`, `HardwareVideoEncoder`,
+//! `HardwareVideoDecoder`).
+
+use std::fmt;
+use std::time::Duration;
+
+use crate::error::HwResult;
+use crate::types::{CapturedFrame, DecodeConfig, DecodedFrame, EncodeConfig, EncodedSlice};
+
+/// Continuous low-latency desktop frame capture source.
+pub trait VideoCaptureSource: Send + fmt::Debug {
+    /// Starts continuous frame capture.
+    fn start(&mut self) -> HwResult<()>;
+
+    /// Stops capture and releases any buffered GPU/OS surfaces.
+    fn stop(&mut self) -> HwResult<()>;
+
+    /// Blocks up to `timeout` for the next captured frame.
+    fn next_frame(&mut self, timeout: Duration) -> HwResult<CapturedFrame>;
+
+    /// Returns `true` while the capture session is actively running.
+    fn is_running(&self) -> bool;
+}
+
+/// Low-latency hardware (or synthetic) video encoder producing Annex-B / AVCC slices.
+pub trait HardwareVideoEncoder: Send + fmt::Debug {
+    /// Active encoder configuration.
+    fn config(&self) -> &EncodeConfig;
+
+    /// Returns `true` when backed by dedicated silicon video encoding hardware.
+    fn is_hardware_accelerated(&self) -> bool;
+
+    /// Dynamically updates target average bitrate (and rate limits) without recreating the session.
+    fn set_bitrate(&mut self, bitrate_bps: u32) -> HwResult<()>;
+
+    /// Requests that the next encoded frame emit an IDR keyframe with parameter sets.
+    fn force_keyframe(&mut self);
+
+    /// Encodes a single captured frame with zero look-ahead buffering and returns its slice(s).
+    fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>>;
+
+    /// Flushes any remaining in-flight frames from the encoder pipeline.
+    fn flush(&mut self) -> HwResult<Vec<EncodedSlice>>;
+}
+
+/// Low-latency hardware (or synthetic) video decoder outputting zero-copy GPU/CPU surfaces.
+pub trait HardwareVideoDecoder: Send + fmt::Debug {
+    /// Active decoder configuration.
+    fn config(&self) -> &DecodeConfig;
+
+    /// Returns `true` when backed by dedicated silicon video decoding hardware.
+    fn is_hardware_accelerated(&self) -> bool;
+
+    /// Feeds one encoded slice / access unit and returns a [`DecodedFrame`] as soon as available.
+    fn decode_slice(&mut self, slice: &EncodedSlice) -> HwResult<Option<DecodedFrame>>;
+
+    /// Flushes any pending frames buffered inside the decoder.
+    fn flush(&mut self) -> HwResult<Vec<DecodedFrame>>;
+}

@@ -3709,6 +3709,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbezel-stream-hw"
+version = "0.2.18"
+dependencies = [
+ "thiserror 2.0.21",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "unbezel-transport"
 version = "0.2.18"
 dependencies = [

@@ -1,0 +1,322 @@
+//! Pure-Rust, bounds-checked H.264 / HEVC Annex-B <-> AVCC/HVCC bitstream utilities.
+
+use crate::error::{HwError, HwResult};
+use crate::types::{ParameterSets, VideoCodec};
+
+/// Parsed access unit extracted from an Annex-B bitstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAccessUnit {
+    /// Extracted VPS/SPS/PPS if a complete parameter-set group was present in this access unit.
+    pub parameter_sets: Option<ParameterSets>,
+    /// 4-byte big-endian length-prefixed VCL/SEI NAL units ready for `CMSampleBuffer` / MF input.
+    pub avcc_payload: Vec<u8>,
+    /// `true` if any NAL unit in this access unit is an IDR / CRA random-access picture.
+    pub is_keyframe: bool,
+    /// Number of non-parameter-set NAL units written into `avcc_payload`.
+    pub vcl_nal_count: usize,
+}
+
+/// Splits an Annex-B byte stream into individual raw NAL unit slices (without start codes).
+///
+/// Accepts both 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes.
+pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
+    let mut nalus = Vec::new();
+    let len = data.len();
+    let mut i = 0usize;
+
+    // Locate the first start code.
+    let mut nal_start = None;
+    while i + 2 < len {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                nal_start = Some(i + 3);
+                i += 3;
+                break;
+            }
+            if i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1 {
+                nal_start = Some(i + 4);
+                i += 4;
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(mut start) = nal_start else {
+        return nalus;
+    };
+
+    while i + 2 < len {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                let mut end = i;
+                while end > start && data[end - 1] == 0 {
+                    end -= 1;
+                }
+                if end > start {
+                    nalus.push(&data[start..end]);
+                }
+                start = i + 3;
+                i = start;
+                continue;
+            }
+            if i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1 {
+                let mut end = i;
+                while end > start && data[end - 1] == 0 {
+                    end -= 1;
+                }
+                if end > start {
+                    nalus.push(&data[start..end]);
+                }
+                start = i + 4;
+                i = start;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if start < len {
+        nalus.push(&data[start..len]);
+    }
+    nalus
+}
+
+/// Converts a length-prefixed AVCC/HVCC sample buffer into an Annex-B bitstream, optionally
+/// prepending parameter sets (VPS/SPS/PPS) on keyframes.
+pub fn avcc_to_annex_b(
+    avcc: &[u8],
+    nal_length_size: u8,
+    param_sets: Option<&ParameterSets>,
+) -> HwResult<Vec<u8>> {
+    if !matches!(nal_length_size, 1 | 2 | 4) {
+        return Err(HwError::InvalidInput(format!(
+            "unsupported NAL length size {nal_length_size} (expected 1, 2, or 4)"
+        )));
+    }
+
+    let prefix_len = param_sets.map_or(0, |ps| {
+        ps.vps.as_ref().map_or(0, |v| v.len() + 4) + ps.sps.len() + 4 + ps.pps.len() + 4
+    });
+    let mut out = Vec::with_capacity(prefix_len + avcc.len() + 16);
+
+    if let Some(ps) = param_sets {
+        if let Some(vps) = &ps.vps
+            && !vps.is_empty()
+        {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(vps);
+        }
+        if !ps.sps.is_empty() {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(&ps.sps);
+        }
+        if !ps.pps.is_empty() {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(&ps.pps);
+        }
+    }
+
+    let len_size = usize::from(nal_length_size);
+    let mut offset = 0usize;
+    while offset < avcc.len() {
+        let end_hdr = offset.checked_add(len_size).ok_or_else(|| {
+            HwError::InvalidInput("AVCC length header offset overflow".to_owned())
+        })?;
+        if end_hdr > avcc.len() {
+            return Err(HwError::InvalidInput(format!(
+                "truncated AVCC NAL length header at offset {offset} of {}",
+                avcc.len()
+            )));
+        }
+        let nal_len = match nal_length_size {
+            1 => usize::from(avcc[offset]),
+            2 => usize::from(u16::from_be_bytes([avcc[offset], avcc[offset + 1]])),
+            4 => usize::try_from(u32::from_be_bytes([
+                avcc[offset],
+                avcc[offset + 1],
+                avcc[offset + 2],
+                avcc[offset + 3],
+            ]))
+            .map_err(|_| HwError::InvalidInput("NAL unit length overflows usize".to_owned()))?,
+            _ => unreachable!(),
+        };
+        offset = end_hdr;
+
+        let end_nal = offset
+            .checked_add(nal_len)
+            .ok_or_else(|| HwError::InvalidInput("AVCC NAL payload offset overflow".to_owned()))?;
+        if end_nal > avcc.len() {
+            return Err(HwError::InvalidInput(format!(
+                "truncated AVCC NAL payload: expected {nal_len} bytes at offset {offset}, only {} remaining",
+                avcc.len() - offset
+            )));
+        }
+
+        if nal_len > 0 {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(&avcc[offset..end_nal]);
+        }
+        offset = end_nal;
+    }
+
+    Ok(out)
+}
+
+/// Parses an Annex-B bitstream for H.264 or HEVC, extracting parameter sets and converting all
+/// picture NAL units into 4-byte big-endian length-prefixed AVCC/HVCC format.
+pub fn parse_annex_b_to_avcc(codec: VideoCodec, annex_b: &[u8]) -> HwResult<ParsedAccessUnit> {
+    if codec == VideoCodec::Av1 {
+        return Err(HwError::Unsupported(
+            "Annex-B NALU parser does not apply to AV1 OBU bitstreams".to_owned(),
+        ));
+    }
+    let nalus = split_annex_b(annex_b);
+    if nalus.is_empty() {
+        return Err(HwError::InvalidInput(
+            "Annex-B buffer contains no NAL units".to_owned(),
+        ));
+    }
+
+    let mut vps: Option<Vec<u8>> = None;
+    let mut sps: Option<Vec<u8>> = None;
+    let mut pps: Option<Vec<u8>> = None;
+    let mut avcc_payload = Vec::with_capacity(annex_b.len());
+    let mut is_keyframe = false;
+    let mut vcl_nal_count = 0usize;
+
+    for nal in nalus {
+        if nal.is_empty() {
+            continue;
+        }
+        match codec {
+            VideoCodec::Hevc => {
+                if nal.len() < 2 {
+                    continue;
+                }
+                let nal_type = (nal[0] >> 1) & 0x3F;
+                match nal_type {
+                    32 => {
+                        vps = Some(nal.to_vec());
+                        continue;
+                    }
+                    33 => {
+                        sps = Some(nal.to_vec());
+                        continue;
+                    }
+                    34 => {
+                        pps = Some(nal.to_vec());
+                        continue;
+                    }
+                    // Access Unit Delimiter (AUD) is omitted in HVCC sample buffers.
+                    35 => continue,
+                    // BLA / IDR / CRA IRAP pictures.
+                    16..=21 => {
+                        is_keyframe = true;
+                    }
+                    _ => {}
+                }
+            }
+            VideoCodec::H264 => {
+                let nal_type = nal[0] & 0x1F;
+                match nal_type {
+                    7 => {
+                        sps = Some(nal.to_vec());
+                        continue;
+                    }
+                    8 => {
+                        pps = Some(nal.to_vec());
+                        continue;
+                    }
+                    // Access Unit Delimiter (AUD) is omitted in AVCC sample buffers.
+                    9 => continue,
+                    5 => {
+                        is_keyframe = true;
+                    }
+                    _ => {}
+                }
+            }
+            VideoCodec::Av1 => unreachable!(),
+        }
+
+        let len_u32 = u32::try_from(nal.len())
+            .map_err(|_| HwError::InvalidInput("NAL unit exceeds u32::MAX bytes".to_owned()))?;
+        avcc_payload.extend_from_slice(&len_u32.to_be_bytes());
+        avcc_payload.extend_from_slice(nal);
+        vcl_nal_count += 1;
+    }
+
+    let parameter_sets = match codec {
+        VideoCodec::Hevc => match (vps, sps, pps) {
+            (Some(v), Some(s), Some(p)) => Some(ParameterSets {
+                vps: Some(v),
+                sps: s,
+                pps: p,
+            }),
+            _ => None,
+        },
+        VideoCodec::H264 => match (sps, pps) {
+            (Some(s), Some(p)) => Some(ParameterSets {
+                vps: None,
+                sps: s,
+                pps: p,
+            }),
+            _ => None,
+        },
+        VideoCodec::Av1 => unreachable!(),
+    };
+
+    Ok(ParsedAccessUnit {
+        parameter_sets,
+        avcc_payload,
+        is_keyframe,
+        vcl_nal_count,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_annex_b_handles_3_and_4_byte_start_codes() {
+        let stream = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, // SPS (4-byte start code)
+            0, 0, 1, 0x68, 0xCE, 0x3C, // PPS (3-byte start code)
+            0, 0, 0, 1, 0x65, 0x88, 0x84,
+            0x00, // IDR (4-byte start code, trailing zero inside NAL)
+        ];
+        let nalus = split_annex_b(&stream);
+        assert_eq!(nalus.len(), 3);
+        assert_eq!(nalus[0], &[0x67, 0x42, 0x00, 0x1E]);
+        assert_eq!(nalus[1], &[0x68, 0xCE, 0x3C]);
+        assert_eq!(nalus[2], &[0x65, 0x88, 0x84, 0x00]);
+    }
+
+    #[test]
+    fn avcc_annex_b_roundtrip_hevc_and_h264() {
+        let hevc_ps = ParameterSets {
+            vps: Some(vec![0x40, 0x01, 0xAA]),
+            sps: vec![0x42, 0x01, 0xBB, 0xCC],
+            pps: vec![0x44, 0x01, 0xDD],
+        };
+        let mut hvcc = Vec::new();
+        let idr_nal = [0x26, 0x01, 0x11, 0x22, 0x33]; // HEVC IDR_W_RADL (type 19: 19<<1 = 0x26)
+        hvcc.extend_from_slice(&(idr_nal.len() as u32).to_be_bytes());
+        hvcc.extend_from_slice(&idr_nal);
+
+        let annex_b = avcc_to_annex_b(&hvcc, 4, Some(&hevc_ps)).expect("hvcc to annex-b");
+        let parsed = parse_annex_b_to_avcc(VideoCodec::Hevc, &annex_b).expect("parse annex-b");
+        assert!(parsed.is_keyframe);
+        assert_eq!(parsed.vcl_nal_count, 1);
+        assert_eq!(parsed.parameter_sets, Some(hevc_ps));
+        assert_eq!(parsed.avcc_payload, hvcc);
+    }
+
+    #[test]
+    fn avcc_rejects_truncated_payloads() {
+        assert!(avcc_to_annex_b(&[0, 0, 0, 10, 0x65, 0x01], 4, None).is_err());
+        assert!(avcc_to_annex_b(&[0, 0], 4, None).is_err());
+        assert!(avcc_to_annex_b(&[1, 0x65], 3, None).is_err());
+    }
+}
