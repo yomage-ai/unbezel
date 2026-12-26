@@ -80,6 +80,9 @@ pub enum UspCaptureMode {
 /// Parameters requested when initiating a USP live stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UspStreamRequest {
+    /// Optional monotonic caller-assigned attempt ID for correlating `Started`/`Frame`/`Stopped`
+    /// notifications across rapid Stop→Start or mode-switch transitions (`0` = unspecified).
+    pub request_id: u64,
     /// Desired USP operating mode (`HybridAdaptive`, `UltraLowLatencyVideo`, or `SharpDesktop`).
     pub mode: StreamMode,
     /// Upper width cap in pixels (clamped to even dimensions >= 64).
@@ -91,6 +94,7 @@ pub struct UspStreamRequest {
 impl Default for UspStreamRequest {
     fn default() -> Self {
         Self {
+            request_id: 0,
             mode: StreamMode::HybridAdaptive,
             max_width: 1600,
             target_fps: 60,
@@ -114,6 +118,7 @@ pub struct StreamTelemetrySnapshot {
 /// Decoded live screen frame delivered by a USP receiver (packed BGRA8, zero PNG roundtrip).
 #[derive(Debug, Clone)]
 pub struct UspDecodedFrame {
+    pub request_id: u64,
     pub session_id: u64,
     /// `None` for local encrypted UDP loopback self-test, `Some(peer_id)` for a remote peer.
     pub source: Option<DeviceId>,
@@ -230,6 +235,7 @@ struct LoopbackCodecs {
 }
 
 struct PendingViewerStream {
+    request_id: u64,
     session_id: u64,
     peer_id: DeviceId,
     remote_ip: IpAddr,
@@ -274,6 +280,7 @@ impl WorkerHandle {
 }
 
 struct ActiveViewerStream {
+    request_id: u64,
     session_id: u64,
     target: Option<DeviceId>,
     rtt_us: Arc<AtomicU64>,
@@ -458,7 +465,18 @@ impl UspStreamManager {
             on_fatal_error: None,
         })?;
 
-        let rx_thread = spawn_receiver_worker(ReceiverWorkerArgs {
+        // Emit `UspStreamStarted` BEFORE spawning `rx_thread` so frame 0 can never overtake it.
+        let _ = self.notify_tx.send(HubNotification::UspStreamStarted {
+            request_id: request.request_id,
+            session_id,
+            target: None,
+            width,
+            height,
+            mode: effective_mode,
+        });
+
+        let rx_thread = match spawn_receiver_worker(ReceiverWorkerArgs {
+            request_id: request.request_id,
             session_id,
             target: None,
             mode: effective_mode,
@@ -472,9 +490,24 @@ impl UspStreamManager {
             stop: Arc::clone(&stop),
             active_workers: Arc::clone(&self.active_workers),
             notify_tx: self.notify_tx.clone(),
-        })?;
+        }) {
+            Ok(t) => t,
+            Err(err) => {
+                stop.store(true, Ordering::Release);
+                let _ = tx_thread.join();
+                let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                    request_id: request.request_id,
+                    session_id,
+                    target: None,
+                    reason: err.clone(),
+                    is_error: true,
+                });
+                return Err(err);
+            }
+        };
 
         self.active_viewer = Some(ActiveViewerStream {
+            request_id: request.request_id,
             session_id,
             target: None,
             rtt_us,
@@ -482,14 +515,6 @@ impl UspStreamManager {
                 stop,
                 threads: vec![tx_thread, rx_thread],
             },
-        });
-
-        let _ = self.notify_tx.send(HubNotification::UspStreamStarted {
-            session_id,
-            target: None,
-            width,
-            height,
-            mode: effective_mode,
         });
 
         Ok(StartedLocalStream {
@@ -555,7 +580,10 @@ impl UspStreamManager {
                     udp.shutdown();
                     format!("failed to build USP StreamOffer: {e}")
                 })?;
-            offer.capabilities = local_usp_capabilities();
+            let mut caps = local_usp_capabilities();
+            // Pin offered ciphers strictly to the exact suite already bound into `udp` for 0-RTT RX.
+            caps.supported_ciphers = vec![creds.cipher_suite];
+            offer.capabilities = caps;
 
             let wire_payload = WireStreamOfferPayload {
                 offer,
@@ -579,6 +607,7 @@ impl UspStreamManager {
         };
 
         self.pending_viewer = Some(PendingViewerStream {
+            request_id: request.request_id,
             session_id,
             peer_id: target_peer,
             remote_ip,
@@ -672,6 +701,7 @@ impl UspStreamManager {
         let stop_for_thread = Arc::clone(&stop);
         let active_workers = Arc::clone(&self.active_workers);
         let viewer_peer = params.viewer_peer.clone();
+        let control_on_err = params.control.clone();
 
         active_workers.fetch_add(1, Ordering::AcqRel);
         let spawn_res = std::thread::Builder::new()
@@ -696,6 +726,10 @@ impl UspStreamManager {
             }
             Err(e) => {
                 self.active_workers.fetch_sub(1, Ordering::AcqRel);
+                let _ = control_on_err.try_send(ControlMessage::StreamRejected {
+                    session_id,
+                    reason: format!("sender_spawn_failed: {e}"),
+                });
                 let _ = self.notify_tx.send(HubNotification::Warning(format!(
                     "spawn USP sender thread failed: {e}"
                 )));
@@ -753,9 +787,33 @@ impl UspStreamManager {
             self.fail_pending_viewer(pending, err.clone());
             return Err(err);
         }
+        if wire.accept.stream_id != pending.creds.stream_id {
+            let err = "invalid_accept: stream_id mismatch".to_owned();
+            self.fail_pending_viewer(pending, err.clone());
+            return Err(err);
+        }
+        if wire.accept.selected_cipher != pending.creds.cipher_suite {
+            let err = format!(
+                "invalid_accept: selected_cipher {:?} does not match offered {:?}",
+                wire.accept.selected_cipher, pending.creds.cipher_suite
+            );
+            self.fail_pending_viewer(pending, err.clone());
+            return Err(err);
+        }
 
         let width = u32::from(wire.accept.negotiated_width);
         let height = u32::from(wire.accept.negotiated_height);
+        if !(64..=3840).contains(&width)
+            || !(64..=2160).contains(&height)
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+        {
+            let err = format!(
+                "invalid_accept: negotiated dimensions {width}x{height} out of bounds (must be even within 64..=3840 x 64..=2160)"
+            );
+            self.fail_pending_viewer(pending, err.clone());
+            return Err(err);
+        }
         let fps = u32::from(wire.accept.negotiated_fps).clamp(1, 120);
         let mode = wire.accept.selected_mode;
         let logical_width = wire.logical_width.max(1);
@@ -776,6 +834,7 @@ impl UspStreamManager {
             };
 
         let mut rx_cfg = ReceiverConfig::new(width, height, fps, mode);
+        rx_cfg.stream_id = pending.creds.stream_id;
         rx_cfg.poll_mode = PollMode::Blocking {
             poll_timeout: Duration::from_millis(5),
         };
@@ -792,8 +851,20 @@ impl UspStreamManager {
             }
         };
 
+        let request_id = pending.request_id;
+        // Emit `UspStreamStarted` BEFORE spawning `rx_thread` so frame 0 can never overtake it.
+        let _ = self.notify_tx.send(HubNotification::UspStreamStarted {
+            request_id,
+            session_id,
+            target: Some(peer_id.clone()),
+            width,
+            height,
+            mode,
+        });
+
         let stop = Arc::new(AtomicBool::new(false));
         let rx_thread = match spawn_receiver_worker(ReceiverWorkerArgs {
+            request_id,
             session_id,
             target: Some(peer_id.clone()),
             mode,
@@ -815,6 +886,7 @@ impl UspStreamManager {
                     let _ = reply.send(Err(e.clone()));
                 }
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                    request_id,
                     session_id,
                     target: Some(peer_id.clone()),
                     reason: e.clone(),
@@ -825,6 +897,7 @@ impl UspStreamManager {
         };
 
         self.active_viewer = Some(ActiveViewerStream {
+            request_id,
             session_id,
             target: Some(peer_id.clone()),
             rtt_us: pending.rtt_us,
@@ -838,14 +911,6 @@ impl UspStreamManager {
             let _ = reply.send(Ok(session_id));
         }
 
-        let _ = self.notify_tx.send(HubNotification::UspStreamStarted {
-            session_id,
-            target: Some(peer_id.clone()),
-            width,
-            height,
-            mode,
-        });
-
         Ok(true)
     }
 
@@ -855,6 +920,7 @@ impl UspStreamManager {
             let _ = reply.send(Err(err.clone()));
         }
         let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+            request_id: pending.request_id,
             session_id: pending.session_id,
             target: Some(pending.peer_id),
             reason: err,
@@ -912,6 +978,7 @@ impl UspStreamManager {
                 let _ = reply.send(Err(msg.clone()));
             }
             let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                request_id: pending.request_id,
                 session_id,
                 target: Some(peer_id.clone()),
                 reason: msg,
@@ -930,6 +997,7 @@ impl UspStreamManager {
             let is_error = is_error_stop_reason(&msg);
             active.worker.stop_in_background();
             let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                request_id: active.request_id,
                 session_id,
                 target: Some(peer_id.clone()),
                 reason: msg,
@@ -970,6 +1038,7 @@ impl UspStreamManager {
             }
             if emit_stopped {
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                    request_id: pending.request_id,
                     session_id: sid,
                     target: Some(peer.clone()),
                     reason: reason.to_owned(),
@@ -990,6 +1059,7 @@ impl UspStreamManager {
             active.worker.stop_in_background();
             if emit_stopped {
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                    request_id: active.request_id,
                     session_id: sid,
                     target: target.clone(),
                     reason: reason.to_owned(),
@@ -1021,6 +1091,7 @@ impl UspStreamManager {
                 let _ = reply.send(Err(format!("peer disconnected: {reason}")));
             }
             let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                request_id: pending.request_id,
                 session_id: sid,
                 target: Some(peer_id.clone()),
                 reason: format!("peer disconnected: {reason}"),
@@ -1036,6 +1107,7 @@ impl UspStreamManager {
             let sid = active.session_id;
             active.worker.stop_in_background();
             let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                request_id: active.request_id,
                 session_id: sid,
                 target: Some(peer_id.clone()),
                 reason: format!("peer disconnected: {reason}"),
@@ -1216,6 +1288,11 @@ fn local_usp_capabilities() -> StreamCapabilities {
     caps.max_mtu = SAFE_ETHERNET_MTU as u16;
     caps.supports_jumbo_mtu = false;
     caps.supports_audio_opus = false;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        caps.supported_codecs = vec![CodecMode::YCoCgRLossless, CodecMode::BlitOps];
+        caps.supported_modes = vec![StreamMode::HybridAdaptive, StreamMode::SharpDesktop];
+    }
     caps
 }
 
@@ -1253,13 +1330,12 @@ fn build_receiver_decoder(
     };
     let mut cfg = DecodeConfig::low_latency(width, height, codec);
     cfg.output_format = PixelFormat::Bgra8;
-    match create_hardware_decoder(cfg) {
-        Ok(dec) => Ok(Some(dec)),
-        Err(e) if mode == StreamMode::UltraLowLatencyVideo => Err(format!(
-            "hardware video decoder unavailable for {codec:?}: {e}"
-        )),
-        Err(_) => Ok(None),
-    }
+    // Always fail negotiation if the sender negotiated a video codec (`Hevc`/`H264`/`Av1`)
+    // that cannot be decoded locally; returning `Ok(None)` would abort mid-stream in
+    // `UspReceiver::decode_completed_video_frame` on the first motion frame.
+    create_hardware_decoder(cfg)
+        .map(Some)
+        .map_err(|e| format!("hardware video decoder unavailable for {codec:?}: {e}"))
 }
 
 fn build_loopback_codecs(
@@ -1499,6 +1575,28 @@ fn normalize_captured_frame(
     })
 }
 
+fn start_platform_capture_bridge(
+    screen_capture: Arc<dyn ScreenCapture>,
+    width: u32,
+    height: u32,
+    context: &str,
+) -> Result<Box<dyn VideoCaptureSource>, String> {
+    let mut bridge = PlatformScreenCaptureBridge {
+        capture: screen_capture,
+        width,
+        height,
+        running: false,
+        frame_id: 0,
+    };
+    bridge.start().map_err(|e| match e {
+        HwError::PermissionDenied(msg) => {
+            format!("missing_os_permission: 缺少屏幕录制权限（{msg}）")
+        }
+        other => format!("{context}: {other}"),
+    })?;
+    Ok(Box::new(bridge))
+}
+
 fn build_and_start_capture(
     mode: UspCaptureMode,
     screen_capture: Arc<dyn ScreenCapture>,
@@ -1525,20 +1623,7 @@ fn build_and_start_capture(
             Ok(Box::new(src))
         }
         UspCaptureMode::PlatformScreenCapture => {
-            let mut bridge = PlatformScreenCaptureBridge {
-                capture: screen_capture,
-                width,
-                height,
-                running: false,
-                frame_id: 0,
-            };
-            bridge.start().map_err(|e| match e {
-                HwError::PermissionDenied(msg) => {
-                    format!("missing_os_permission: 缺少屏幕录制权限（{msg}）")
-                }
-                other => format!("capture start failed: {other}"),
-            })?;
-            Ok(Box::new(bridge))
+            start_platform_capture_bridge(screen_capture, width, height, "capture start failed")
         }
         UspCaptureMode::Native => match create_hardware_capture(cap_cfg) {
             Ok(mut hw) => match hw.start() {
@@ -1546,40 +1631,23 @@ fn build_and_start_capture(
                 Err(HwError::PermissionDenied(msg)) => Err(format!(
                     "missing_os_permission: 缺少系统屏幕录制权限（{msg}）"
                 )),
-                Err(HwError::Unsupported(_)) => {
-                    let mut bridge = PlatformScreenCaptureBridge {
-                        capture: screen_capture,
-                        width,
-                        height,
-                        running: false,
-                        frame_id: 0,
-                    };
-                    bridge.start().map_err(|e| match e {
-                        HwError::PermissionDenied(msg) => {
-                            format!("missing_os_permission: 缺少屏幕录制权限（{msg}）")
-                        }
-                        other => format!("fallback capture start failed: {other}"),
-                    })?;
-                    Ok(Box::new(bridge))
-                }
+                Err(HwError::Unsupported(_)) => start_platform_capture_bridge(
+                    screen_capture,
+                    width,
+                    height,
+                    "fallback capture start failed",
+                ),
                 Err(other) => Err(format!("hardware capture start failed: {other}")),
             },
             Err(HwError::PermissionDenied(msg)) => Err(format!(
                 "missing_os_permission: 缺少系统屏幕录制权限（{msg}）"
             )),
-            Err(HwError::Unsupported(_)) => {
-                let mut bridge = PlatformScreenCaptureBridge {
-                    capture: screen_capture,
-                    width,
-                    height,
-                    running: false,
-                    frame_id: 0,
-                };
-                bridge
-                    .start()
-                    .map_err(|e| format!("fallback capture start failed: {e}"))?;
-                Ok(Box::new(bridge))
-            }
+            Err(HwError::Unsupported(_)) => start_platform_capture_bridge(
+                screen_capture,
+                width,
+                height,
+                "fallback capture start failed",
+            ),
             Err(other) => Err(format!("hardware capture init failed: {other}")),
         },
     }
@@ -1884,6 +1952,7 @@ fn run_sender_loop(
 }
 
 struct ReceiverWorkerArgs {
+    request_id: u64,
     session_id: u64,
     target: Option<DeviceId>,
     mode: StreamMode,
@@ -1987,6 +2056,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                         if let Some(bgra) = bgra_opt {
                             let telemetry = build_telemetry(&receiver, smoothed_fps, smoothed_kbps);
                             let decoded = UspDecodedFrame {
+                                request_id: args.request_id,
                                 session_id,
                                 source: args.target.clone(),
                                 frame_id,
@@ -2011,6 +2081,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     Err(e) => {
                         if !args.stop.load(Ordering::Acquire) {
                             let _ = args.notify_tx.send(HubNotification::UspStreamStopped {
+                                request_id: args.request_id,
                                 session_id,
                                 target: args.target.clone(),
                                 reason: format!("USP receiver error: {e}"),
@@ -2043,6 +2114,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     if args
                         .notify_tx
                         .send(HubNotification::UspStreamTelemetry {
+                            request_id: args.request_id,
                             target: args.target.clone(),
                             telemetry,
                         })
@@ -2105,5 +2177,94 @@ mod tests {
         assert!((1030..=1044).contains(&h), "unexpected height {h}");
         assert_eq!(lw, 3024);
         assert_eq!(lh, 1964);
+    }
+
+    #[test]
+    fn incoming_accept_rejects_cipher_stream_id_and_dimension_mismatches() {
+        let make_pending_mgr = || {
+            let (notify_tx, _notify_rx) = mpsc::unbounded_channel();
+            let mut mgr = UspStreamManager::new(notify_tx);
+            let (reply_tx, _reply_rx) = oneshot::channel();
+            let prep = mgr
+                .start_remote_offer(RemoteOfferParams {
+                    viewer_id: DeviceId::new("viewer"),
+                    target_peer: DeviceId::new("sender"),
+                    target_display: DisplaySpec::from_diagonal_inches(1280, 720, 14.0, 1.0),
+                    remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
+                    remote_cert_fp: PeerFingerprint([0x55; 32]),
+                    initial_rtt_us: 1_000,
+                    request: UspStreamRequest {
+                        request_id: 1,
+                        mode: StreamMode::SharpDesktop,
+                        max_width: 1280,
+                        target_fps: 60,
+                    },
+                    reply: reply_tx,
+                })
+                .expect("prepare offer");
+            let wire_offer: WireStreamOfferPayload = decode_frame(&prep.offer_bytes).unwrap();
+            assert_eq!(
+                wire_offer.offer.capabilities.supported_ciphers,
+                vec![unbezel_stream::CipherSuite::Aes128Gcm],
+                "offer must restrict ciphers to the pre-bound 0-RTT UDP cipher suite"
+            );
+            (mgr, prep.session_id, wire_offer.offer)
+        };
+
+        let sender_id = DeviceId::new("sender");
+
+        // 1. Cipher mismatch must fail immediately.
+        let (mut mgr, sid, offer) = make_pending_mgr();
+        let mut bad_accept = negotiate_stream_accept(&offer, &local_usp_capabilities(), 55_001);
+        bad_accept.selected_cipher = unbezel_stream::CipherSuite::ChaCha20Poly1305;
+        let bytes = encode_frame(&WireStreamAcceptPayload {
+            accept: bad_accept,
+            logical_width: 1280,
+            logical_height: 720,
+            hardware_accelerated: false,
+        })
+        .unwrap();
+        let err = mgr
+            .handle_incoming_accept(&sender_id, sid, 55_001, &bytes)
+            .expect_err("cipher mismatch must be rejected");
+        assert!(err.contains("selected_cipher"), "got: {err}");
+        mgr.shutdown_all();
+
+        // 2. Stream ID mismatch must fail immediately.
+        let (mut mgr, sid, offer) = make_pending_mgr();
+        let mut bad_accept = negotiate_stream_accept(&offer, &local_usp_capabilities(), 55_002);
+        bad_accept.stream_id = 3;
+        let bytes = encode_frame(&WireStreamAcceptPayload {
+            accept: bad_accept,
+            logical_width: 1280,
+            logical_height: 720,
+            hardware_accelerated: false,
+        })
+        .unwrap();
+        let err = mgr
+            .handle_incoming_accept(&sender_id, sid, 55_002, &bytes)
+            .expect_err("stream_id mismatch must be rejected");
+        assert!(err.contains("stream_id"), "got: {err}");
+        mgr.shutdown_all();
+
+        // 3. Oversized or odd dimensions must be rejected before allocating Compositor.
+        for (w, h) in [(16_000u16, 16_000u16), (321u16, 180u16), (32u16, 32u16)] {
+            let (mut mgr, sid, offer) = make_pending_mgr();
+            let mut bad_accept = negotiate_stream_accept(&offer, &local_usp_capabilities(), 55_003);
+            bad_accept.negotiated_width = w;
+            bad_accept.negotiated_height = h;
+            let bytes = encode_frame(&WireStreamAcceptPayload {
+                accept: bad_accept,
+                logical_width: 1280,
+                logical_height: 720,
+                hardware_accelerated: false,
+            })
+            .unwrap();
+            let err = mgr
+                .handle_incoming_accept(&sender_id, sid, 55_003, &bytes)
+                .expect_err("out-of-bounds or odd dimensions must be rejected");
+            assert!(err.contains("out of bounds"), "got: {err}");
+            mgr.shutdown_all();
+        }
     }
 }

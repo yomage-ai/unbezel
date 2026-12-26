@@ -90,6 +90,8 @@ const SPACE_SYNC_CAP_PROBE: &str = "__unbezel_cap_space_v1__";
 const LAYOUT_SYNC_CAP_PROBE: &str = "__unbezel_cap_layout_v1__";
 /// Peers without this capability would drop the connection on `ScreenActive`.
 const SCREEN_STATE_CAP_PROBE: &str = "__unbezel_cap_screen_v1__";
+/// Peers without this capability would drop the connection on `StreamOffer` / `StreamAccept`.
+const USP_STREAM_CAP_PROBE: &str = "__unbezel_cap_usp_v1__";
 /// Backward-compatible v3 capability probe indicating support for `ControlMessage::ClipboardInline`.
 pub(crate) const CLIPBOARD_INLINE_CAP_PROBE: &str = "__unbezel_cap_clip_inline_v1__";
 /// Backward-compatible v3 application-level acknowledgment prefix correlated to `InlineClipboard.id`
@@ -605,6 +607,7 @@ pub enum HubNotification {
     },
     /// A USP live screen stream was negotiated and started.
     UspStreamStarted {
+        request_id: u64,
         session_id: u64,
         target: Option<DeviceId>,
         width: u32,
@@ -615,11 +618,13 @@ pub enum HubNotification {
     UspStreamFrame(UspDecodedFrame),
     /// Periodic live USP telemetry update (also emitted during 0-byte static idle periods).
     UspStreamTelemetry {
+        request_id: u64,
         target: Option<DeviceId>,
         telemetry: StreamTelemetrySnapshot,
     },
     /// A USP live screen stream stopped cleanly or failed/was rejected.
     UspStreamStopped {
+        request_id: u64,
         session_id: u64,
         target: Option<DeviceId>,
         reason: String,
@@ -1190,6 +1195,7 @@ struct ConnectedPeer {
     supports_clipboard_inline: bool,
     supports_screen_state: bool,
     supports_monitors: bool,
+    supports_usp_stream: bool,
     table_drops: TableDrops,
     conn_gen: u64,
     connected_at: Instant,
@@ -1880,6 +1886,7 @@ impl DeskHubRuntime {
                 supports_clipboard_inline: false,
                 supports_screen_state: false,
                 supports_monitors: false,
+                supports_usp_stream: false,
                 table_drops,
                 conn_gen,
                 connected_at: now,
@@ -1945,6 +1952,12 @@ impl DeskHubRuntime {
             &peer_id,
             ControlMessage::TableSyncRequest {
                 circle_id: SCREEN_STATE_CAP_PROBE.to_owned(),
+            },
+        );
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: USP_STREAM_CAP_PROBE.to_owned(),
             },
         );
         if self.peers[&peer_id].session.personal_link().is_some() {
@@ -2058,7 +2071,7 @@ impl DeskHubRuntime {
                 .retain(|(id, _, _, _), _| id != peer_id);
             self.fail_pending_inline_acks_for_peer(peer_id);
             self.fail_pending_rpcs_for_peer(peer_id, reason);
-        self.usp_streams.stop_all_for_peer(peer_id, reason);
+            self.usp_streams.stop_all_for_peer(peer_id, reason);
             if release_inputs && self.engine.focus().active_device == *peer_id {
                 self.dispatch_engine(EngineInput::PeerDisconnected {
                     device: peer_id.clone(),
@@ -4156,6 +4169,12 @@ impl DeskHubRuntime {
                     }
                     return;
                 }
+                if circle_id == USP_STREAM_CAP_PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.supports_usp_stream = true;
+                    }
+                    return;
+                }
                 if circle_id == DIAG_CAP_PROBE {
                     if let Some(peer) = self.peers.get_mut(peer_id) {
                         peer.supports_diagnostics = true;
@@ -4687,6 +4706,7 @@ impl DeskHubRuntime {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_start_usp_stream(
         &mut self,
         target: Option<DeviceId>,
@@ -4719,6 +4739,7 @@ impl DeskHubRuntime {
                 }
                 Err(err) => {
                     let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                        request_id: request.request_id,
                         session_id: 0,
                         target: None,
                         reason: err.clone(),
@@ -4731,13 +4752,36 @@ impl DeskHubRuntime {
         };
 
         let Some(peer) = self.peers.get(&peer_id) else {
-            let _ = reply.send(Err(format!("peer `{peer_id}` is not connected")));
+            let err = format!("peer `{peer_id}` is not connected");
+            let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                request_id: request.request_id,
+                session_id: 0,
+                target: Some(peer_id),
+                reason: err.clone(),
+                is_error: true,
+            });
+            let _ = reply.send(Err(err));
             return;
         };
+        if !peer.supports_usp_stream {
+            let err = format!(
+                "platform_unsupported: peer `{peer_id}` does not support USP live streaming"
+            );
+            let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                request_id: request.request_id,
+                session_id: 0,
+                target: Some(peer_id),
+                reason: err.clone(),
+                is_error: true,
+            });
+            let _ = reply.send(Err(err));
+            return;
+        }
         let target_display = peer.session.remote_device().display;
         let remote_addr = peer.session.remote_addr();
         let remote_cert_fp = peer.session.remote_fingerprint();
         let initial_rtt_us = u64::try_from(peer.session.rtt().as_micros()).unwrap_or(1_000);
+        let request_id = request.request_id;
 
         match self.usp_streams.start_remote_offer(RemoteOfferParams {
             viewer_id: self.local_device.id.clone(),
@@ -4778,6 +4822,7 @@ impl DeskHubRuntime {
             }
             Err(err) => {
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                    request_id,
                     session_id: 0,
                     target: Some(peer_id),
                     reason: err,

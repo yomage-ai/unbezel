@@ -122,6 +122,8 @@ pub(crate) struct RemoteViewerState {
     pub(crate) refresh_rate: LiveRefreshRate,
     pub(crate) stream_mode: UspStreamMode,
     pub(crate) stream_status: UspStreamStatus,
+    pub(crate) next_stream_request_id: u64,
+    pub(crate) active_stream_request_id: u64,
     pub(crate) active_stream_session_id: Option<u64>,
     pub(crate) stream_telemetry: Option<StreamTelemetrySnapshot>,
     pub(crate) auto_refresh_after_action: bool,
@@ -147,6 +149,8 @@ impl Default for RemoteViewerState {
             refresh_rate: LiveRefreshRate::Manual,
             stream_mode: UspStreamMode::HybridAdaptive,
             stream_status: UspStreamStatus::Idle,
+            next_stream_request_id: 1,
+            active_stream_request_id: 0,
             active_stream_session_id: None,
             stream_telemetry: None,
             auto_refresh_after_action: true,
@@ -186,6 +190,9 @@ impl RemoteViewerState {
     /// Starts a 0-RTT USP live stream to the current target in `self.stream_mode`.
     pub(crate) fn start_stream(&mut self) -> Option<UiCommand> {
         let target = self.target.clone()?;
+        let req_id = self.next_stream_request_id;
+        self.next_stream_request_id = self.next_stream_request_id.saturating_add(1);
+        self.active_stream_request_id = req_id;
         self.refresh_rate = LiveRefreshRate::Manual;
         self.pending_action_refresh_at = None;
         self.in_flight = false;
@@ -194,6 +201,7 @@ impl RemoteViewerState {
         self.active_stream_session_id = None;
         self.stream_telemetry = None;
         Some(UiCommand::StartUspStream {
+            request_id: req_id,
             target,
             mode: self.stream_mode,
         })
@@ -204,6 +212,10 @@ impl RemoteViewerState {
         let was_active =
             self.stream_status != UspStreamStatus::Idle || self.active_stream_session_id.is_some();
         let sid = self.active_stream_session_id.take();
+        // Advance the active attempt token so in-flight notifications from the stopped attempt
+        // can never mutate state or interfere with a subsequent Start attempt.
+        self.active_stream_request_id = self.next_stream_request_id;
+        self.next_stream_request_id = self.next_stream_request_id.saturating_add(1);
         self.stream_status = UspStreamStatus::Idle;
         self.stream_telemetry = None;
         was_active.then_some(UiCommand::StopUspStream { session_id: sid })
@@ -257,13 +269,26 @@ impl RemoteViewerState {
         })
     }
 
+    pub(crate) fn matches_active_usp_frame(&self, frame: &UspUiFrame) -> bool {
+        self.target.as_ref() == Some(&frame.target)
+            && self.stream_status != UspStreamStatus::Idle
+            && frame.request_id == self.active_stream_request_id
+            && self
+                .active_stream_session_id
+                .is_none_or(|sid| sid == frame.session_id)
+    }
+
     pub(crate) fn on_usp_started(
         &mut self,
+        request_id: u64,
         session_id: u64,
         target: &UiTarget,
         mode: UspStreamMode,
     ) {
-        if self.target.as_ref() != Some(target) || self.stream_status == UspStreamStatus::Idle {
+        if self.target.as_ref() != Some(target)
+            || request_id != self.active_stream_request_id
+            || self.stream_status == UspStreamStatus::Idle
+        {
             return;
         }
         self.active_stream_session_id = Some(session_id);
@@ -273,12 +298,7 @@ impl RemoteViewerState {
     }
 
     pub(crate) fn on_usp_frame(&mut self, frame: UspUiFrame) {
-        if self.target.as_ref() != Some(&frame.target)
-            || self.stream_status == UspStreamStatus::Idle
-            || self
-                .active_stream_session_id
-                .is_some_and(|sid| sid != frame.session_id)
-        {
+        if !self.matches_active_usp_frame(&frame) {
             return;
         }
         let expected_len = (frame.width as usize)
@@ -313,10 +333,12 @@ impl RemoteViewerState {
 
     pub(crate) fn on_usp_telemetry(
         &mut self,
+        request_id: u64,
         target: &UiTarget,
         telemetry: StreamTelemetrySnapshot,
     ) {
         if self.target.as_ref() != Some(target)
+            || request_id != self.active_stream_request_id
             || self.stream_status == UspStreamStatus::Idle
             || self
                 .active_stream_session_id
@@ -330,12 +352,16 @@ impl RemoteViewerState {
 
     pub(crate) fn on_usp_stopped(
         &mut self,
+        request_id: u64,
         session_id: Option<u64>,
         target: &UiTarget,
         reason: Option<String>,
         is_error: bool,
     ) {
         if self.target.as_ref() != Some(target) {
+            return;
+        }
+        if request_id > 0 && request_id != self.active_stream_request_id {
             return;
         }
         if let (Some(active), Some(stopped)) = (self.active_stream_session_id, session_id)
@@ -1109,15 +1135,16 @@ mod tests {
         let mut app = ViewerTest::default();
         app.0.select_target(UiTarget::Local);
         let start_cmd = app.0.start_stream().expect("start stream cmd");
-        assert!(matches!(
-            start_cmd,
-            UiCommand::StartUspStream {
-                target: UiTarget::Local,
-                mode: UspStreamMode::HybridAdaptive,
-            }
-        ));
+        let UiCommand::StartUspStream {
+            request_id: req_id,
+            target: UiTarget::Local,
+            mode: UspStreamMode::HybridAdaptive,
+        } = start_cmd
+        else {
+            panic!("expected StartUspStream(Local, HybridAdaptive)");
+        };
         app.0
-            .on_usp_started(42, &UiTarget::Local, UspStreamMode::HybridAdaptive);
+            .on_usp_started(req_id, 42, &UiTarget::Local, UspStreamMode::HybridAdaptive);
 
         // Deliver a live BGRA8 USP frame directly (zero PNG encoding).
         let telemetry = StreamTelemetrySnapshot {
@@ -1135,6 +1162,7 @@ mod tests {
             px.copy_from_slice(&[0xF5, 0x4E, 0x28, 0xFF]);
         }
         app.0.on_usp_frame(UspUiFrame {
+            request_id: req_id,
             session_id: 42,
             target: UiTarget::Local,
             width: 160,
@@ -1183,8 +1211,14 @@ mod tests {
     fn usp_stream_discards_stale_sessions_and_auto_stops_on_switch_or_disconnect() {
         let mut viewer = RemoteViewerState::default();
         viewer.select_target(UiTarget::Peer("win-a".to_owned()));
-        assert!(viewer.start_stream().is_some());
+        let UiCommand::StartUspStream {
+            request_id: req1, ..
+        } = viewer.start_stream().expect("start win-a")
+        else {
+            panic!("expected StartUspStream");
+        };
         viewer.on_usp_started(
+            req1,
             7,
             &UiTarget::Peer("win-a".to_owned()),
             UspStreamMode::SharpDesktop,
@@ -1192,6 +1226,7 @@ mod tests {
 
         // Stale frame from another session ID or another target must be ignored.
         viewer.on_usp_frame(UspUiFrame {
+            request_id: req1,
             session_id: 999,
             target: UiTarget::Peer("win-a".to_owned()),
             width: 4,
@@ -1223,8 +1258,14 @@ mod tests {
         assert_eq!(viewer.stream_status, UspStreamStatus::Idle);
 
         // Starting stream on win-b and then disconnecting (empty snapshot) auto-stops session 8.
-        assert!(viewer.start_stream().is_some());
+        let UiCommand::StartUspStream {
+            request_id: req2, ..
+        } = viewer.start_stream().expect("start win-b")
+        else {
+            panic!("expected StartUspStream");
+        };
         viewer.on_usp_started(
+            req2,
             8,
             &UiTarget::Peer("win-b".to_owned()),
             UspStreamMode::UltraLowLatencyVideo,
@@ -1238,5 +1279,105 @@ mod tests {
         ));
         assert_eq!(viewer.stream_status, UspStreamStatus::Idle);
         assert!(viewer.target.is_none());
+    }
+
+    #[test]
+    fn usp_stream_rapid_stop_start_and_mode_switch_ignore_stale_events() {
+        let mut viewer = RemoteViewerState::default();
+        let peer = UiTarget::Peer("mac-remote".to_owned());
+        viewer.select_target(peer.clone());
+
+        // 1. Start attempt 1 (session 10).
+        let UiCommand::StartUspStream {
+            request_id: req1, ..
+        } = viewer.start_stream().unwrap()
+        else {
+            panic!("expected StartUspStream");
+        };
+        viewer.on_usp_started(req1, 10, &peer, UspStreamMode::HybridAdaptive);
+        assert_eq!(viewer.stream_status, UspStreamStatus::Streaming);
+        assert_eq!(viewer.active_stream_session_id, Some(10));
+
+        // 2. Rapid Stop -> Start (attempt 2): delayed UspStreamStopped(req1, 10) must NOT kill
+        //    the newly Starting attempt 2!
+        assert!(matches!(
+            viewer.stop_stream(),
+            Some(UiCommand::StopUspStream {
+                session_id: Some(10)
+            })
+        ));
+        let UiCommand::StartUspStream {
+            request_id: req2, ..
+        } = viewer.start_stream().unwrap()
+        else {
+            panic!("expected StartUspStream");
+        };
+        assert_ne!(req1, req2);
+        assert_eq!(viewer.stream_status, UspStreamStatus::Starting);
+
+        viewer.on_usp_stopped(req1, Some(10), &peer, Some("stale stop".to_owned()), true);
+        assert_eq!(
+            viewer.stream_status,
+            UspStreamStatus::Starting,
+            "stale Stopped from prior attempt must not drop new Starting attempt to Idle"
+        );
+        assert!(viewer.last_error.is_none());
+
+        // 3. Mode switch while Starting/Streaming: stale Frame/Telemetry from attempt 1 must NOT
+        //    re-bind `active_stream_session_id = Some(10)` while attempt 2 is waiting to start!
+        let stale_tel = StreamTelemetrySnapshot {
+            session_id: 10,
+            fps: 60.0,
+            bitrate_kbps: 2_000,
+            rtt_us: 900,
+            loss_pct: 0.0,
+            fec_recovered: 0,
+            idle_ratio: 0.0,
+            mode_label: "混合自适应".to_owned(),
+        };
+        viewer.on_usp_frame(UspUiFrame {
+            request_id: req1,
+            session_id: 10,
+            target: peer.clone(),
+            width: 4,
+            height: 4,
+            logical_width: 4,
+            logical_height: 4,
+            bgra: Arc::new(vec![0xAA; 4 * 4 * 4]),
+            telemetry: stale_tel.clone(),
+        });
+        viewer.on_usp_telemetry(req1, &peer, stale_tel);
+        assert_eq!(viewer.active_stream_session_id, None);
+        assert!(viewer.last_frame.is_none());
+        assert!(viewer.stream_telemetry.is_none());
+
+        // 4. Now attempt 2 starts (session 11) and delivers its frame cleanly!
+        viewer.on_usp_started(req2, 11, &peer, UspStreamMode::SharpDesktop);
+        assert_eq!(viewer.stream_status, UspStreamStatus::Streaming);
+        assert_eq!(viewer.active_stream_session_id, Some(11));
+
+        let fresh_tel = StreamTelemetrySnapshot {
+            session_id: 11,
+            fps: 58.0,
+            bitrate_kbps: 800,
+            rtt_us: 600,
+            loss_pct: 0.0,
+            fec_recovered: 0,
+            idle_ratio: 0.0,
+            mode_label: "锐利办公".to_owned(),
+        };
+        viewer.on_usp_frame(UspUiFrame {
+            request_id: req2,
+            session_id: 11,
+            target: peer,
+            width: 4,
+            height: 4,
+            logical_width: 4,
+            logical_height: 4,
+            bgra: Arc::new(vec![0xBB; 4 * 4 * 4]),
+            telemetry: fresh_tel,
+        });
+        assert!(viewer.last_frame.is_some());
+        assert_eq!(viewer.stream_telemetry.as_ref().unwrap().session_id, 11);
     }
 }

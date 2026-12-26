@@ -179,6 +179,7 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
         .start_usp_stream(
             Some(sender_peer_id.clone()),
             UspStreamRequest {
+                request_id: 1,
                 mode: UspStreamMode::HybridAdaptive,
                 max_width: 320,
                 target_fps: 30,
@@ -215,6 +216,7 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
             .start_usp_stream(
                 Some(sender_peer_id.clone()),
                 UspStreamRequest {
+                    request_id: 2,
                     mode,
                     max_width: 320,
                     target_fps: 30,
@@ -247,6 +249,7 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
         .start_usp_stream(
             Some(sender_peer_id.clone()),
             UspStreamRequest {
+                request_id: 3,
                 mode: UspStreamMode::SharpDesktop,
                 max_width: 320,
                 target_fps: 30,
@@ -326,6 +329,7 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
         .start_usp_stream(
             Some(sender_peer_id.clone()),
             UspStreamRequest {
+                request_id: 4,
                 mode: UspStreamMode::SharpDesktop,
                 max_width: 320,
                 target_fps: 30,
@@ -350,6 +354,7 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
         .start_usp_stream(
             None,
             UspStreamRequest {
+                request_id: 5,
                 mode: UspStreamMode::HybridAdaptive,
                 max_width: 320,
                 target_fps: 30,
@@ -467,6 +472,7 @@ async fn usp_stream_enforces_peer_access_policy_and_supports_platform_capture_br
         .start_usp_stream(
             Some(sender_peer_id.clone()),
             UspStreamRequest {
+                request_id: 10,
                 mode: UspStreamMode::SharpDesktop,
                 max_width: 320,
                 target_fps: 20,
@@ -491,6 +497,7 @@ async fn usp_stream_enforces_peer_access_policy_and_supports_platform_capture_br
         .start_usp_stream(
             Some(sender_peer_id),
             UspStreamRequest {
+                request_id: 11,
                 mode: UspStreamMode::SharpDesktop,
                 max_width: 320,
                 target_fps: 20,
@@ -526,5 +533,114 @@ async fn usp_stream_enforces_peer_access_policy_and_supports_platform_capture_br
 
     let _ = viewer_hub.shutdown().await;
     let _ = sender_hub.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn usp_stream_rejects_legacy_peer_without_probe_without_dropping_quic() {
+    let base = std::env::temp_dir().join(format!(
+        "unbezel-usp-legacy-e2e-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+
+    let viewer_dev = make_dev("modern-viewer", Platform::MacOs);
+    let legacy_dev = make_dev("legacy-peer", Platform::Windows);
+    let viewer_id = NodeIdentity::generate("modern-viewer").unwrap();
+    let legacy_id = NodeIdentity::generate("legacy-peer").unwrap();
+
+    let legacy_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        legacy_dev.clone(),
+        legacy_id,
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let viewer_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        viewer_dev.clone(),
+        viewer_id.clone(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+
+    let (viewer_sess, legacy_sess) = tokio::join!(
+        viewer_node.connect(legacy_node.local_addr().unwrap()),
+        legacy_node.accept()
+    );
+    let viewer_sess = viewer_sess.unwrap();
+    let legacy_sess = legacy_sess.unwrap().unwrap();
+
+    // Simulate a legacy v3 peer that ignores unknown TableSyncRequest probes and never advertises
+    // USP capability; if a modern hub ever sent `StreamOffer` to it, decoding would fail.
+    let legacy_task = tokio::spawn(async move {
+        let mut saw_stream_offer = false;
+        while let Ok(Some(msg)) = legacy_sess.recv_control().await {
+            if matches!(msg, unbezel_proto::ControlMessage::StreamOffer { .. }) {
+                saw_stream_offer = true;
+                break;
+            }
+            if let unbezel_proto::ControlMessage::Heartbeat { sent_at_ms } = msg {
+                let _ = legacy_sess
+                    .send_control(&unbezel_proto::ControlMessage::HeartbeatAck { sent_at_ms })
+                    .await;
+            }
+        }
+        saw_stream_offer
+    });
+
+    let (_v_mock, v_bundle) = MockPlatform::create();
+    let (v_svcs, v_rx) = split_platform_bundle(v_bundle).unwrap();
+    let mut viewer_cfg = HubConfig::new(Edge::Right, base.join("v"));
+    viewer_cfg.poll_local_clipboard = false;
+    viewer_cfg.local_fingerprint = viewer_id.fingerprint().short_code();
+    let viewer_hub = DeskHubRuntime::spawn(viewer_dev, v_svcs, v_rx, viewer_cfg).unwrap();
+
+    viewer_hub
+        .client()
+        .send(HubCommand::AddPeer {
+            session: viewer_sess,
+            preferred_edge: Some(Edge::Right),
+            origin_mm: None,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let err = viewer_hub
+        .client()
+        .start_usp_stream(
+            Some(DeviceId::new("legacy-peer")),
+            UspStreamRequest {
+                request_id: 99,
+                mode: UspStreamMode::HybridAdaptive,
+                max_width: 320,
+                target_fps: 30,
+            },
+        )
+        .await
+        .expect_err("legacy peer without USP probe must fail gracefully");
+    assert!(
+        err.contains("platform_unsupported"),
+        "expected platform_unsupported error, got: {err}"
+    );
+
+    // QUIC session must stay connected!
+    let peers = viewer_hub.client().list_peers().await.unwrap();
+    assert_eq!(peers.len(), 1);
+    assert!(peers[0].connected);
+
+    let _ = viewer_hub.shutdown().await;
+    let saw_offer = timeout(Duration::from_secs(2), legacy_task)
+        .await
+        .expect("legacy task exits on hub shutdown")
+        .unwrap();
+    assert!(
+        !saw_offer,
+        "modern hub must NEVER send StreamOffer to an older peer that did not advertise USP support"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }

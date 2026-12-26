@@ -120,6 +120,7 @@ pub(crate) struct ScreenshotFrame {
 /// Decoded live USP BGRA8 frame delivered directly from the runtime to CPUI with zero PNG roundtrip.
 #[derive(Debug, Clone)]
 pub(crate) struct UspUiFrame {
+    pub(crate) request_id: u64,
     pub(crate) session_id: u64,
     pub(crate) target: UiTarget,
     pub(crate) width: u32,
@@ -195,16 +196,19 @@ pub(crate) enum UiPushEvent {
     Json(String),
     Screenshot(ScreenshotFrame),
     UspStreamStarted {
+        request_id: u64,
         session_id: u64,
         target: UiTarget,
         mode: UspStreamMode,
     },
-    UspStreamFrame(UspUiFrame),
+    UspStreamFrame(Box<UspUiFrame>),
     UspStreamTelemetry {
+        request_id: u64,
         target: UiTarget,
         telemetry: StreamTelemetrySnapshot,
     },
     UspStreamStopped {
+        request_id: u64,
         session_id: Option<u64>,
         target: UiTarget,
         reason: Option<String>,
@@ -421,6 +425,7 @@ pub(crate) enum UiCommand {
         request_id: u64,
     },
     StartUspStream {
+        request_id: u64,
         target: UiTarget,
         mode: UspStreamMode,
     },
@@ -2824,8 +2829,12 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         } => {
             handle_capture_screen(st, &target, max_width, request_id).await;
         }
-        UiCommand::StartUspStream { target, mode } => {
-            handle_start_usp_stream(st, target, mode);
+        UiCommand::StartUspStream {
+            request_id,
+            target,
+            mode,
+        } => {
+            handle_start_usp_stream(st, request_id, target, mode);
         }
         UiCommand::StopUspStream { session_id } => {
             if let Some(ref hub) = st.hub_client {
@@ -4605,6 +4614,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 st.push_permissions();
             }
             HubNotification::UspStreamStarted {
+                request_id,
                 session_id,
                 target,
                 width,
@@ -4621,6 +4631,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     ),
                 );
                 let _ = st.proxy.send_event(UiPushEvent::UspStreamStarted {
+                    request_id,
                     session_id,
                     target: ui_target,
                     mode,
@@ -4630,7 +4641,8 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 let ui_target = frame
                     .source
                     .map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
-                let _ = st.proxy.send_event(UiPushEvent::UspStreamFrame(UspUiFrame {
+                let _ = st.proxy.send_event(UiPushEvent::UspStreamFrame(Box::new(UspUiFrame {
+                    request_id: frame.request_id,
                     session_id: frame.session_id,
                     target: ui_target,
                     width: frame.width,
@@ -4639,16 +4651,22 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     logical_height: frame.logical_height,
                     bgra: frame.bgra,
                     telemetry: frame.telemetry,
-                }));
+                })));
             }
-            HubNotification::UspStreamTelemetry { target, telemetry } => {
+            HubNotification::UspStreamTelemetry {
+                request_id,
+                target,
+                telemetry,
+            } => {
                 let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
                 let _ = st.proxy.send_event(UiPushEvent::UspStreamTelemetry {
+                    request_id,
                     target: ui_target,
                     telemetry,
                 });
             }
             HubNotification::UspStreamStopped {
+                request_id,
                 session_id,
                 target,
                 reason,
@@ -4664,6 +4682,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     None
                 };
                 let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
+                    request_id,
                     session_id: (session_id > 0).then_some(session_id),
                     target: ui_target,
                     reason: display_reason,
@@ -4943,7 +4962,9 @@ async fn handle_capture_screen(
 }
 
 fn format_usp_stream_error(reason: &str) -> String {
-    if reason.contains("user_denied") {
+    if reason.contains("platform_unsupported") {
+        "对端版本暂不支持 USP 极速串流，请升级对端 Unbezel 或改用单帧刷新".to_owned()
+    } else if reason.contains("user_denied") {
         "对端未开启远端查看权限，请在对方「设置 → 远程访问」中允许查看画面".to_owned()
     } else if reason.contains("permission_revoked") {
         "对端已关闭远端查看权限，极速串流已自动停止".to_owned()
@@ -4956,13 +4977,19 @@ fn format_usp_stream_error(reason: &str) -> String {
     }
 }
 
-fn handle_start_usp_stream(st: &mut BackendState, target: UiTarget, mode: UspStreamMode) {
+fn handle_start_usp_stream(
+    st: &mut BackendState,
+    request_id: u64,
+    target: UiTarget,
+    mode: UspStreamMode,
+) {
     let target_label = target.display_label(st.local_device.id.as_str()).to_owned();
     let resolved = match resolve_ui_target(&st.connected_peers, &target) {
         Ok(r) => r,
         Err(e) => {
             st.push_log("error", &format!("启动 {target_label} USP 串流失败: {e}"));
             let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
+                request_id,
                 session_id: None,
                 target,
                 reason: Some(e),
@@ -4975,6 +5002,7 @@ fn handle_start_usp_stream(st: &mut BackendState, target: UiTarget, mode: UspStr
         let err = "桌面引擎尚未就绪，请先在「设置 → 系统权限」授予权限".to_owned();
         st.push_log("error", &format!("启动 {target_label} USP 串流失败: {err}"));
         let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
+            request_id,
             session_id: None,
             target,
             reason: Some(err),
@@ -4992,19 +5020,18 @@ fn handle_start_usp_stream(st: &mut BackendState, target: UiTarget, mode: UspStr
     );
     tokio::spawn(async move {
         let req = UspStreamRequest {
+            request_id,
             mode,
             max_width: 1600,
             target_fps: 60,
         };
         if let Err(err) = hub.start_usp_stream(resolved, req).await {
-            // Hub emits UspStreamStopped for rejected/negotiation failures; send fallback notice
-            // here only for pre-flight errors so the viewer never stays stuck in "连接串流中…".
-            if err.contains("not connected")
-                || err.contains("timed out")
-                || err.contains("hub closed")
-                || err.contains("shut down")
+            // Hub emits UspStreamStopped for rejected/negotiation/unsupported failures; send
+            // fallback notice here only when the hub itself couldn't be reached or timed out.
+            if err.contains("timed out") || err.contains("hub closed") || err.contains("shut down")
             {
                 let _ = proxy.send_event(UiPushEvent::UspStreamStopped {
+                    request_id,
                     session_id: None,
                     target,
                     reason: Some(format_usp_stream_error(&err)),

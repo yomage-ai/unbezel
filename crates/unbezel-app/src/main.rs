@@ -336,34 +336,44 @@ impl UnbezelApp {
                     self.viewer.on_frame(frame);
                 }
                 UiPushEvent::UspStreamStarted {
+                    request_id,
                     session_id,
                     target,
                     mode,
                 } => {
-                    self.viewer.on_usp_started(session_id, &target, mode);
+                    self.viewer
+                        .on_usp_started(request_id, session_id, &target, mode);
                 }
                 UiPushEvent::UspStreamFrame(frame) => {
                     // Coalesce burst frames within a single UI tick so we only convert the newest
                     // BGRA frame to RGBA and stay locked to the display's refresh cadence.
-                    latest_usp_frame = Some(frame);
+                    if self.viewer.matches_active_usp_frame(&frame) {
+                        latest_usp_frame = Some(*frame);
+                    }
                 }
-                UiPushEvent::UspStreamTelemetry { target, telemetry } => {
-                    self.viewer.on_usp_telemetry(&target, telemetry);
+                UiPushEvent::UspStreamTelemetry {
+                    request_id,
+                    target,
+                    telemetry,
+                } => {
+                    self.viewer.on_usp_telemetry(request_id, &target, telemetry);
                 }
                 UiPushEvent::UspStreamStopped {
+                    request_id,
                     session_id,
                     target,
                     reason,
                     is_error,
                 } => {
-                    if latest_usp_frame
-                        .as_ref()
-                        .is_some_and(|f| f.target == target && session_id.is_none_or(|id| f.session_id == id))
-                    {
+                    if latest_usp_frame.as_ref().is_some_and(|f| {
+                        f.target == target
+                            && (request_id == 0 || f.request_id == request_id)
+                            && session_id.is_none_or(|id| f.session_id == id)
+                    }) {
                         latest_usp_frame = None;
                     }
                     self.viewer
-                        .on_usp_stopped(session_id, &target, reason, is_error);
+                        .on_usp_stopped(request_id, session_id, &target, reason, is_error);
                 }
                 UiPushEvent::TraySync(snap) => {
                     self.tray_snapshot = snap;
