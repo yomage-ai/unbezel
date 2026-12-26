@@ -168,6 +168,45 @@ impl BlitOp {
     }
 }
 
+impl From<BlitOp> for unbezel_stream_proto::BlitOp {
+    #[inline]
+    fn from(op: BlitOp) -> Self {
+        Self {
+            src_x: op.src_x,
+            src_y: op.src_y,
+            dst_x: op.dst_x,
+            dst_y: op.dst_y,
+            width: op.width,
+            height: op.height,
+            surface_id: op.surface_id,
+            flags: unbezel_stream_proto::BlitFlags::from_bits(op.flags),
+        }
+    }
+}
+
+impl From<&BlitOp> for unbezel_stream_proto::BlitOp {
+    #[inline]
+    fn from(op: &BlitOp) -> Self {
+        Self::from(*op)
+    }
+}
+
+impl From<unbezel_stream_proto::BlitOp> for BlitOp {
+    #[inline]
+    fn from(op: unbezel_stream_proto::BlitOp) -> Self {
+        Self {
+            src_x: op.src_x,
+            src_y: op.src_y,
+            dst_x: op.dst_x,
+            dst_y: op.dst_y,
+            width: op.width,
+            height: op.height,
+            surface_id: op.surface_id,
+            flags: op.flags.bits(),
+        }
+    }
+}
+
 /// Configuration knobs for `ScrollDetector`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrollConfig {

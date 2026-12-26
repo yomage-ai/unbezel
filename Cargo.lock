@@ -3709,11 +3709,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbezel-stream"
+version = "0.2.18"
+dependencies = [
+ "thiserror 2.0.21",
+ "unbezel-stream-core",
+ "unbezel-stream-hw",
+ "unbezel-stream-hybrid",
+ "unbezel-stream-proto",
+ "unbezel-stream-transport",
+]
+
+[[package]]
 name = "unbezel-stream-core"
 version = "0.2.18"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
+ "unbezel-stream-proto",
 ]
 
 [[package]]
@@ -3732,6 +3745,7 @@ dependencies = [
  "png",
  "proptest",
  "thiserror 2.0.21",
+ "unbezel-stream-proto",
 ]
 
 [[package]]
@@ -3756,6 +3770,7 @@ dependencies = [
  "rustls",
  "thiserror 2.0.21",
  "tokio",
+ "unbezel-stream-proto",
 ]
 
 [[package]]

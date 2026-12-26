@@ -1,0 +1,18 @@
+[package]
+name = "unbezel-stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified end-to-end Unbezel Stream Protocol (USP v1) streaming engine composing protocol, FEC/CC/LTR/PLL core, 4:4:4 hybrid desktop codec, 0-RTT AEAD UDP transport, and hardware video backends"
+
+[dependencies]
+thiserror.workspace = true
+unbezel-stream-core.workspace = true
+unbezel-stream-hw.workspace = true
+unbezel-stream-hybrid.workspace = true
+unbezel-stream-proto.workspace = true
+unbezel-stream-transport.workspace = true
+
+[lints]
+workspace = true

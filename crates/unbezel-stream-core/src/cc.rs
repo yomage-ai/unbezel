@@ -384,6 +384,19 @@ impl GilbertElliottTracker {
         self.total_lost
     }
 
+    /// Returns `true` if at least one packet sequence number has been observed.
+    #[inline]
+    pub const fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// Returns `(highest_packet_seq, sack_bitmap)` matching USP `FeedbackAck` §4.7 wire semantics:
+    /// bit `i` of `sack_bitmap` is `1` iff `(highest_packet_seq - (i + 1))` was received.
+    #[inline]
+    pub const fn sack_snapshot(&self) -> (u16, u64) {
+        (self.highest_seq, (self.rx_bitmap >> 1) as u64)
+    }
+
     /// Computes optimal `(data_k, parity_m)` for the current channel state.
     ///
     /// - Outputs `parity_m == 0` when the link is clean (zero recent losses and expired hold).

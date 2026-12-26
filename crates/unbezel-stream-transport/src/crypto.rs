@@ -4,6 +4,11 @@ use ring::{
     aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
     hkdf,
 };
+use unbezel_stream_proto::{
+    CipherSuite as ProtoCipherSuite, CodecMode, HKDF_DIR_C2S, HKDF_DIR_S2C, HKDF_INFO_PREFIX,
+    HKDF_KEY_SEGMENT, HKDF_PATH_SEP, HKDF_SALT_SEGMENT, PacketFlags, PacketHeader, PacketType,
+    ProtoError,
+};
 
 use crate::error::CryptoError;
 
@@ -47,13 +52,6 @@ pub const FLAG_IDLE_HEARTBEAT: u8 = 0x80;
 
 /// USP packet type constant for `ControlSync` (MTU probes, RTT pings, sync control).
 pub const PACKET_TYPE_CONTROL_SYNC: u8 = 7;
-
-/// HKDF domain separation prefix for USP v1 media keys.
-const HKDF_INFO_DOMAIN: &[u8] = b"usp-v1-media-key";
-/// HKDF direction label for initiator-to-responder traffic.
-const HKDF_DIR_I2R: &[u8] = b"i2r";
-/// HKDF direction label for responder-to-initiator traffic.
-const HKDF_DIR_R2I: &[u8] = b"r2i";
 
 /// Exact 16-byte Little-Endian USP v1 wire header.
 ///
@@ -197,6 +195,64 @@ impl WireHeader {
     }
 }
 
+impl From<PacketHeader> for WireHeader {
+    #[inline]
+    fn from(h: PacketHeader) -> Self {
+        Self {
+            version: h.version,
+            packet_type: h.packet_type.as_u8(),
+            flags: h.flags.bits(),
+            stream_id: h.stream_id,
+            key_epoch: h.key_epoch,
+            slice_id: h.slice_id,
+            codec_mode: h.codec_mode.as_u8(),
+            packet_seq: h.packet_seq,
+            frame_id: h.frame_id & unbezel_stream_proto::FRAME_ID_MASK,
+            sym_idx: h.sym_idx,
+            data_k: h.data_k,
+            parity_m: h.parity_m,
+            capture_ts_us: h.capture_ts_us,
+        }
+    }
+}
+
+impl From<&PacketHeader> for WireHeader {
+    #[inline]
+    fn from(h: &PacketHeader) -> Self {
+        Self::from(*h)
+    }
+}
+
+impl TryFrom<WireHeader> for PacketHeader {
+    type Error = ProtoError;
+
+    #[inline]
+    fn try_from(h: WireHeader) -> Result<Self, Self::Error> {
+        if h.version != USP_VERSION {
+            return Err(ProtoError::UnsupportedVersion {
+                expected: USP_VERSION,
+                actual: h.version,
+            });
+        }
+        let packet_type = PacketType::from_u8(h.packet_type)?;
+        let codec_mode = CodecMode::from_u8(h.codec_mode)?;
+        Ok(Self::new(
+            packet_type,
+            PacketFlags::from_bits(h.flags),
+            h.stream_id & 0x0F,
+            h.key_epoch & 0x0F,
+            h.slice_id & 0x0F,
+            codec_mode,
+            h.packet_seq,
+            h.frame_id,
+            h.sym_idx,
+            h.data_k,
+            h.parity_m,
+            h.capture_ts_us,
+        ))
+    }
+}
+
 /// Builds the deterministic 12-byte AEAD nonce from the 4-byte directional session salt
 /// and the 16-byte wire header.
 ///
@@ -250,8 +306,28 @@ impl CipherSuite {
     #[inline]
     const fn label(self) -> &'static [u8] {
         match self {
-            Self::Aes128Gcm => b"aes128gcm",
-            Self::ChaCha20Poly1305 => b"chacha20poly1305",
+            Self::Aes128Gcm => ProtoCipherSuite::Aes128Gcm.hkdf_label(),
+            Self::ChaCha20Poly1305 => ProtoCipherSuite::ChaCha20Poly1305.hkdf_label(),
+        }
+    }
+}
+
+impl From<ProtoCipherSuite> for CipherSuite {
+    #[inline]
+    fn from(suite: ProtoCipherSuite) -> Self {
+        match suite {
+            ProtoCipherSuite::Aes128Gcm => Self::Aes128Gcm,
+            ProtoCipherSuite::ChaCha20Poly1305 => Self::ChaCha20Poly1305,
+        }
+    }
+}
+
+impl From<CipherSuite> for ProtoCipherSuite {
+    #[inline]
+    fn from(suite: CipherSuite) -> Self {
+        match suite {
+            CipherSuite::Aes128Gcm => Self::Aes128Gcm,
+            CipherSuite::ChaCha20Poly1305 => Self::ChaCha20Poly1305,
         }
     }
 }
@@ -259,9 +335,9 @@ impl CipherSuite {
 /// Endpoint role determining directional TX/RX key binding for 0-RTT HKDF derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRole {
-    /// Session initiator: transmits with `i2r` keys and receives with `r2i` keys.
+    /// Session initiator/offerer: transmits with `c2s` keys and receives with `s2c` keys.
     Initiator,
-    /// Session responder: transmits with `r2i` keys and receives with `i2r` keys.
+    /// Session responder/acceptor: transmits with `s2c` keys and receives with `c2s` keys.
     Responder,
 }
 
@@ -269,16 +345,16 @@ impl SessionRole {
     #[inline]
     const fn tx_dir_label(self) -> &'static [u8] {
         match self {
-            Self::Initiator => HKDF_DIR_I2R,
-            Self::Responder => HKDF_DIR_R2I,
+            Self::Initiator => HKDF_DIR_C2S,
+            Self::Responder => HKDF_DIR_S2C,
         }
     }
 
     #[inline]
     const fn rx_dir_label(self) -> &'static [u8] {
         match self {
-            Self::Initiator => HKDF_DIR_R2I,
-            Self::Responder => HKDF_DIR_I2R,
+            Self::Initiator => HKDF_DIR_S2C,
+            Self::Responder => HKDF_DIR_C2S,
         }
     }
 }
@@ -404,32 +480,53 @@ impl KeySchedule {
     fn derive_epoch(&self, epoch_counter: u64) -> Result<EpochKey, CryptoError> {
         let alg = self.suite.algorithm();
         let key_len = alg.key_len();
-        let total_len = key_len + USP_SALT_LEN;
         let epoch_le = epoch_counter.to_le_bytes();
-        let info: [&[u8]; 4] = [
-            HKDF_INFO_DOMAIN,
+
+        // Exact RFC §3.1 HKDF-Expand info layout:
+        //   key  info = "usp-v1/" || dir || "/" || suite || "/key/"  || epoch_u64_le
+        //   salt info = "usp-v1/" || dir || "/" || suite || "/salt/" || epoch_u64_le
+        let key_info: [&[u8]; 6] = [
+            HKDF_INFO_PREFIX,
             self.dir_label,
+            HKDF_PATH_SEP,
             self.suite.label(),
+            HKDF_KEY_SEGMENT,
             &epoch_le,
         ];
-        let okm = self
+        let salt_info: [&[u8]; 6] = [
+            HKDF_INFO_PREFIX,
+            self.dir_label,
+            HKDF_PATH_SEP,
+            self.suite.label(),
+            HKDF_SALT_SEGMENT,
+            &epoch_le,
+        ];
+
+        let key_okm = self
             .prk
-            .expand(&info, KeyMaterialLen(total_len))
+            .expand(&key_info, KeyMaterialLen(key_len))
+            .map_err(|_| CryptoError::KeyDerivationFailed)?;
+        let salt_okm = self
+            .prk
+            .expand(&salt_info, KeyMaterialLen(USP_SALT_LEN))
             .map_err(|_| CryptoError::KeyDerivationFailed)?;
 
-        // Maximum key material is 32B (ChaCha20-Poly1305) + 4B salt = 36 bytes on stack.
-        let mut raw = [0u8; 36];
-        okm.fill(&mut raw[..total_len])
+        // Maximum key material is 32B (ChaCha20-Poly1305) on stack.
+        let mut raw_key = [0u8; 32];
+        key_okm
+            .fill(&mut raw_key[..key_len])
             .map_err(|_| CryptoError::KeyDerivationFailed)?;
-
-        let unbound =
-            UnboundKey::new(alg, &raw[..key_len]).map_err(|_| CryptoError::KeyDerivationFailed)?;
         let mut salt = [0u8; USP_SALT_LEN];
-        salt.copy_from_slice(&raw[key_len..total_len]);
+        salt_okm
+            .fill(&mut salt)
+            .map_err(|_| CryptoError::KeyDerivationFailed)?;
+
+        let unbound = UnboundKey::new(alg, &raw_key[..key_len])
+            .map_err(|_| CryptoError::KeyDerivationFailed)?;
 
         // Clear temporary stack key bytes.
-        raw.fill(0);
-        std::hint::black_box(&raw);
+        raw_key.fill(0);
+        std::hint::black_box(&raw_key);
 
         Ok(EpochKey {
             epoch_counter,
@@ -1115,5 +1212,145 @@ mod tests {
             assert_eq!(server.rx().epoch_counter(), step);
             assert_eq!(server.rx().wire_epoch(), wire);
         }
+    }
+
+    #[test]
+    fn hkdf_matches_rfc_section_3_1_byte_for_byte() {
+        let exporter = [0x5Au8; 32];
+        let session_id = [0x11u8; 16];
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &session_id).extract(&exporter);
+
+        for (suite, suite_str, alg) in [
+            (CipherSuite::Aes128Gcm, "aes128gcm", &aead::AES_128_GCM),
+            (
+                CipherSuite::ChaCha20Poly1305,
+                "chacha20poly1305",
+                &aead::CHACHA20_POLY1305,
+            ),
+        ] {
+            let mut initiator = MediaCipher::from_exporter_secret(
+                &exporter,
+                &session_id,
+                SessionRole::Initiator,
+                suite,
+            )
+            .unwrap();
+            let mut responder = MediaCipher::from_exporter_secret(
+                &exporter,
+                &session_id,
+                SessionRole::Responder,
+                suite,
+            )
+            .unwrap();
+
+            for target_epoch in [0u64, 1, 16] {
+                while initiator.tx().epoch_counter() < target_epoch {
+                    initiator.rotate_tx_epoch().unwrap();
+                    responder.rotate_tx_epoch().unwrap();
+                }
+
+                for (dir, tx_cipher) in [("c2s", initiator.tx()), ("s2c", responder.tx())] {
+                    let mut expected_key_info =
+                        format!("usp-v1/{dir}/{suite_str}/key/").into_bytes();
+                    expected_key_info.extend_from_slice(&target_epoch.to_le_bytes());
+                    let mut expected_salt_info =
+                        format!("usp-v1/{dir}/{suite_str}/salt/").into_bytes();
+                    expected_salt_info.extend_from_slice(&target_epoch.to_le_bytes());
+
+                    let mut expected_key = vec![0u8; alg.key_len()];
+                    prk.expand(
+                        &[expected_key_info.as_slice()],
+                        KeyMaterialLen(alg.key_len()),
+                    )
+                    .unwrap()
+                    .fill(&mut expected_key)
+                    .unwrap();
+                    let mut expected_salt = [0u8; USP_SALT_LEN];
+                    prk.expand(
+                        &[expected_salt_info.as_slice()],
+                        KeyMaterialLen(USP_SALT_LEN),
+                    )
+                    .unwrap()
+                    .fill(&mut expected_salt)
+                    .unwrap();
+
+                    assert_eq!(tx_cipher.session_salt(), expected_salt);
+
+                    // Cross-check full AEAD ciphertext + tag against independent RFC derivation.
+                    let proto_hdr = PacketHeader::new(
+                        PacketType::VideoSlice,
+                        PacketFlags::KEYFRAME | PacketFlags::ENCRYPTED,
+                        2,
+                        (target_epoch & 0x0F) as u8,
+                        1,
+                        CodecMode::Hevc,
+                        42 + target_epoch as u16,
+                        99,
+                        0,
+                        4,
+                        1,
+                        123_456,
+                    );
+                    let mut pkt_impl = [0u8; 64];
+                    proto_hdr.encode_into(&mut pkt_impl).unwrap();
+                    let plaintext = b"rfc-3.1-cross-check";
+                    pkt_impl[USP_HEADER_LEN..USP_HEADER_LEN + plaintext.len()]
+                        .copy_from_slice(plaintext);
+                    let wire_len = tx_cipher
+                        .seal_in_place(&mut pkt_impl, plaintext.len())
+                        .unwrap();
+
+                    let mut pkt_ref = [0u8; 64];
+                    proto_hdr.encode_into(&mut pkt_ref).unwrap();
+                    pkt_ref[USP_HEADER_LEN..USP_HEADER_LEN + plaintext.len()]
+                        .copy_from_slice(plaintext);
+                    let nonce_bytes = proto_hdr.aead_nonce(expected_salt);
+                    let ref_key = LessSafeKey::new(UnboundKey::new(alg, &expected_key).unwrap());
+                    let mut aad_bytes = [0u8; USP_HEADER_LEN];
+                    aad_bytes.copy_from_slice(&pkt_ref[..USP_HEADER_LEN]);
+                    let tag = ref_key
+                        .seal_in_place_separate_tag(
+                            Nonce::assume_unique_for_key(nonce_bytes),
+                            Aad::from(&aad_bytes),
+                            &mut pkt_ref[USP_HEADER_LEN..USP_HEADER_LEN + plaintext.len()],
+                        )
+                        .unwrap();
+                    pkt_ref[USP_HEADER_LEN + plaintext.len()..wire_len]
+                        .copy_from_slice(tag.as_ref());
+
+                    assert_eq!(&pkt_impl[..wire_len], &pkt_ref[..wire_len]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wire_header_roundtrips_with_proto_packet_header() {
+        let proto = PacketHeader::new(
+            PacketType::DamageTile,
+            PacketFlags::END_OF_SLICE | PacketFlags::ENCRYPTED | PacketFlags::LTR_CANDIDATE,
+            7,
+            11,
+            5,
+            CodecMode::YCoCgRLossless,
+            0xBEEF,
+            0x00C0_FFEE,
+            13,
+            32,
+            6,
+            0x1234_5678,
+        );
+        let wire_hdr = WireHeader::from(proto);
+        let mut proto_bytes = [0u8; USP_HEADER_LEN];
+        proto.encode_into(&mut proto_bytes).unwrap();
+        assert_eq!(wire_hdr.to_bytes(), proto_bytes);
+        assert_eq!(PacketHeader::try_from(wire_hdr).unwrap(), proto);
+
+        let salt = [0xDE, 0xAD, 0xCA, 0xFE];
+        assert_eq!(build_nonce(salt, &proto_bytes), proto.aead_nonce(salt));
+        assert_eq!(
+            ProtoCipherSuite::from(CipherSuite::from(ProtoCipherSuite::ChaCha20Poly1305)),
+            ProtoCipherSuite::ChaCha20Poly1305
+        );
     }
 }

@@ -2,12 +2,8 @@
 resolver = "3"
 members = [
     "crates/unbezel-proto",
-    "crates/unbezel-stream-proto",
-    "crates/unbezel-stream-hw",
-    "crates/unbezel-stream-core",
     "crates/unbezel-core",
     "crates/unbezel-transport",
-    "crates/unbezel-stream-transport",
     "crates/unbezel-platform",
     "crates/unbezel-runtime",
     "crates/unbezel-cli",
@@ -16,7 +12,12 @@ members = [
     "crates/unbezel-mobile",
     "crates/unbezel-android",
     "crates/unbezel-ios",
+    "crates/unbezel-stream-proto",
+    "crates/unbezel-stream-core",
     "crates/unbezel-stream-hybrid",
+    "crates/unbezel-stream-transport",
+    "crates/unbezel-stream-hw",
+    "crates/unbezel-stream",
 ]
 
 [workspace.package]
@@ -77,16 +78,17 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 unbezel-proto = { path = "crates/unbezel-proto" }
-unbezel-stream-proto = { path = "crates/unbezel-stream-proto" }
-unbezel-stream-hw = { path = "crates/unbezel-stream-hw" }
-unbezel-stream-core = { path = "crates/unbezel-stream-core" }
 unbezel-core = { path = "crates/unbezel-core" }
 unbezel-transport = { path = "crates/unbezel-transport" }
-unbezel-stream-transport = { path = "crates/unbezel-stream-transport" }
 unbezel-platform = { path = "crates/unbezel-platform" }
 unbezel-runtime = { path = "crates/unbezel-runtime" }
 unbezel-mobile = { path = "crates/unbezel-mobile" }
+unbezel-stream-proto = { path = "crates/unbezel-stream-proto" }
+unbezel-stream-core = { path = "crates/unbezel-stream-core" }
 unbezel-stream-hybrid = { path = "crates/unbezel-stream-hybrid" }
+unbezel-stream-transport = { path = "crates/unbezel-stream-transport" }
+unbezel-stream-hw = { path = "crates/unbezel-stream-hw" }
+unbezel-stream = { path = "crates/unbezel-stream" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

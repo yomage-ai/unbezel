@@ -14,10 +14,21 @@
 //!   `TileCodecScratch` and reusable output `Vec<u8>`.
 
 use thiserror::Error;
+pub use unbezel_stream_proto::{TileEncoding, TileFlags};
 
 use crate::tile::{BYTES_PER_PIXEL, FrameView, PixelFormat, Rect};
 
-/// Wire header for an encoded lossless `DamageTile` (exact 12 bytes little-endian).
+/// Wire header for an encoded lossless `DamageTile` (exact 12 bytes little-endian,
+/// byte-identical to `unbezel_stream_proto::DamageTileHeader` and RFC §4.4).
+///
+/// Layout:
+/// - `0..2`: `x: u16` LE
+/// - `2..4`: `y: u16` LE
+/// - `4..6`: `width: u16` LE
+/// - `6..8`: `height: u16` LE
+/// - `8`: `encoding: u8` ([`TileEncoding`])
+/// - `9`: `flags: u8` ([`TileFlags`])
+/// - `10..12`: `payload_len: u16` LE
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DamageTileHeader {
     /// Destination X coordinate in pixels.
@@ -28,8 +39,12 @@ pub struct DamageTileHeader {
     pub width: u16,
     /// Tile height in pixels.
     pub height: u16,
-    /// Byte length of the encoded payload immediately following this header.
-    pub payload_len: u32,
+    /// Pixel encoding algorithm carried in wire byte 8.
+    pub encoding: TileEncoding,
+    /// Format and settle-refinement flags carried in wire byte 9.
+    pub flags: TileFlags,
+    /// Exact byte length of the encoded payload immediately following this header (`u16` LE).
+    pub payload_len: u16,
 }
 
 impl DamageTileHeader {
@@ -38,12 +53,22 @@ impl DamageTileHeader {
 
     /// Creates a new `DamageTileHeader`.
     #[inline]
-    pub const fn new(x: u16, y: u16, width: u16, height: u16, payload_len: u32) -> Self {
+    pub const fn new(
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        encoding: TileEncoding,
+        flags: TileFlags,
+        payload_len: u16,
+    ) -> Self {
         Self {
             x,
             y,
             width,
             height,
+            encoding,
+            flags,
             payload_len,
         }
     }
@@ -55,19 +80,26 @@ impl DamageTileHeader {
         dst[2..4].copy_from_slice(&self.y.to_le_bytes());
         dst[4..6].copy_from_slice(&self.width.to_le_bytes());
         dst[6..8].copy_from_slice(&self.height.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.payload_len.to_le_bytes());
+        dst[8] = self.encoding.as_u8();
+        dst[9] = self.flags.bits();
+        dst[10..12].copy_from_slice(&self.payload_len.to_le_bytes());
     }
 
-    /// Decodes a 12-byte header from `src`.
+    /// Decodes a 12-byte header from `src`, validating byte 8 (`TileEncoding`).
     #[inline]
-    pub const fn decode_from(src: &[u8; Self::WIRE_SIZE]) -> Self {
-        Self {
+    pub const fn decode_from(src: &[u8; Self::WIRE_SIZE]) -> Result<Self, CodecError> {
+        let Ok(encoding) = TileEncoding::from_u8(src[8]) else {
+            return Err(CodecError::UnknownEncoding(src[8]));
+        };
+        Ok(Self {
             x: u16::from_le_bytes([src[0], src[1]]),
             y: u16::from_le_bytes([src[2], src[3]]),
             width: u16::from_le_bytes([src[4], src[5]]),
             height: u16::from_le_bytes([src[6], src[7]]),
-            payload_len: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-        }
+            encoding,
+            flags: TileFlags::from_bits(src[9]),
+            payload_len: u16::from_le_bytes([src[10], src[11]]),
+        })
     }
 
     /// Returns the destination rectangle described by this header.
@@ -79,6 +111,43 @@ impl DamageTileHeader {
             self.width as u32,
             self.height as u32,
         )
+    }
+}
+
+impl From<DamageTileHeader> for unbezel_stream_proto::DamageTileHeader {
+    #[inline]
+    fn from(h: DamageTileHeader) -> Self {
+        Self {
+            x: h.x,
+            y: h.y,
+            width: h.width,
+            height: h.height,
+            payload_len: h.payload_len,
+            encoding: h.encoding,
+            flags: h.flags,
+        }
+    }
+}
+
+impl From<&DamageTileHeader> for unbezel_stream_proto::DamageTileHeader {
+    #[inline]
+    fn from(h: &DamageTileHeader) -> Self {
+        Self::from(*h)
+    }
+}
+
+impl From<unbezel_stream_proto::DamageTileHeader> for DamageTileHeader {
+    #[inline]
+    fn from(h: unbezel_stream_proto::DamageTileHeader) -> Self {
+        Self {
+            x: h.x,
+            y: h.y,
+            width: h.width,
+            height: h.height,
+            encoding: h.encoding,
+            flags: h.flags,
+            payload_len: h.payload_len,
+        }
     }
 }
 
@@ -94,6 +163,12 @@ pub enum CodecError {
     /// Destination framebuffer slice is too small for the declared stride and height.
     #[error("destination buffer too small")]
     DestinationTooSmall,
+    /// Wire header carried an unrecognized `TileEncoding` discriminant in byte 8.
+    #[error("unknown damage tile encoding byte: {0}")]
+    UnknownEncoding(u8),
+    /// Encoded tile payload exceeded the 16-bit wire `payload_len` ceiling (`65,535` bytes).
+    #[error("encoded tile payload length {actual} exceeds maximum {max} bytes")]
+    PayloadTooLarge { actual: usize, max: usize },
 }
 
 /// Spatial predictor used for planar `PredictiveYCoCgR` encoding.
@@ -225,7 +300,6 @@ const fn unpack_ycocg_pixel(bytes: [u8; 5]) -> Option<(u8, i16, i16, u8)> {
     Some((y, co, cg, a))
 }
 
-const MODE_SOLID_YCOCGR: u8 = 0;
 const MODE_PALETTE_YCOCGR: u8 = 1;
 const MODE_PREDICTIVE_YCOCGR: u8 = 2;
 
@@ -310,6 +384,19 @@ impl TileCodec {
         scratch: &mut TileCodecScratch,
         out_payload: &mut Vec<u8>,
     ) -> Result<DamageTileHeader, CodecError> {
+        self.encode_tile_with_flags(frame, rect, TileFlags::NONE, scratch, out_payload)
+    }
+
+    /// Encodes `rect` from `frame` losslessly with additional wire [`TileFlags`]
+    /// (such as [`TileFlags::SETTLE_REFINEMENT`]).
+    pub fn encode_tile_with_flags(
+        &self,
+        frame: FrameView<'_>,
+        rect: Rect,
+        extra_flags: TileFlags,
+        scratch: &mut TileCodecScratch,
+        out_payload: &mut Vec<u8>,
+    ) -> Result<DamageTileHeader, CodecError> {
         if rect.is_empty()
             || rect.right() > frame.width
             || rect.bottom() > frame.height
@@ -327,28 +414,52 @@ impl TileCodec {
 
         out_payload.clear();
         let pixel_count = (rect.width as usize) * (rect.height as usize);
+        let raw_bytes = pixel_count.saturating_mul(BYTES_PER_PIXEL);
+        let base_flags = match frame.format {
+            PixelFormat::Bgra8 => extra_flags | TileFlags::BGR_ORDER,
+            PixelFormat::Rgba8 => extra_flags,
+        };
 
-        if self.mode == CodecModePreference::Auto {
+        let mut encoding = if self.mode == CodecModePreference::Auto {
             // Fast single-pass scan checking Solid and <= 64-color PaletteYCoCgR.
             // Aborts immediately if > 64 unique colors are encountered (~<1 us on video/photo).
-            if try_encode_solid_or_palette(frame, rect, pixel_count, scratch, out_payload) {
-                return Ok(DamageTileHeader::new(
-                    rect.x as u16,
-                    rect.y as u16,
-                    rect.width as u16,
-                    rect.height as u16,
-                    out_payload.len() as u32,
-                ));
+            if let Some(enc) =
+                try_encode_solid_or_palette(frame, rect, pixel_count, scratch, out_payload)
+            {
+                enc
+            } else {
+                encode_predictive_ycocg_r(frame, rect, pixel_count, scratch, out_payload);
+                TileEncoding::YCoCgRLossless
             }
+        } else {
+            encode_predictive_ycocg_r(frame, rect, pixel_count, scratch, out_payload);
+            TileEncoding::YCoCgRLossless
+        };
+
+        // Guarantee lossless tiles never expand past raw uncompressed size (in Auto mode)
+        // or past the 16-bit wire `payload_len` ceiling whenever `raw_bytes <= u16::MAX`.
+        let needs_raw_fallback = u16::try_from(raw_bytes).is_ok()
+            && (u16::try_from(out_payload.len()).is_err()
+                || (self.mode == CodecModePreference::Auto && out_payload.len() > raw_bytes));
+        if needs_raw_fallback {
+            encode_raw_pixels(frame, rect, out_payload);
+            encoding = TileEncoding::RawPixels;
         }
 
-        encode_predictive_ycocg_r(frame, rect, pixel_count, scratch, out_payload);
+        let payload_len =
+            u16::try_from(out_payload.len()).map_err(|_| CodecError::PayloadTooLarge {
+                actual: out_payload.len(),
+                max: usize::from(u16::MAX),
+            })?;
+
         Ok(DamageTileHeader::new(
             rect.x as u16,
             rect.y as u16,
             rect.width as u16,
             rect.height as u16,
-            out_payload.len() as u32,
+            encoding,
+            base_flags,
+            payload_len,
         ))
     }
 
@@ -389,40 +500,100 @@ impl TileCodec {
             return Err(CodecError::CorruptStream("empty tile payload"));
         }
 
-        match payload[0] {
-            MODE_SOLID_YCOCGR => {
-                decode_solid_ycocg_r(&payload[1..], rect, dst_pixels, dst_stride, dst_format)
+        let src_is_bgr = header.flags.contains(TileFlags::BGR_ORDER);
+        match header.encoding {
+            TileEncoding::RawPixels => decode_raw_pixels(
+                payload, rect, src_is_bgr, dst_pixels, dst_stride, dst_format,
+            ),
+            TileEncoding::SolidFill => decode_solid_fill(
+                payload, rect, src_is_bgr, dst_pixels, dst_stride, dst_format,
+            ),
+            TileEncoding::YCoCgRPaletteRle => {
+                if payload[0] != MODE_PALETTE_YCOCGR {
+                    return Err(CodecError::CorruptStream("expected palette YCoCg-R tag"));
+                }
+                decode_palette_ycocg_r(
+                    &payload[1..],
+                    rect,
+                    dst_pixels,
+                    dst_stride,
+                    dst_format,
+                    scratch,
+                )
             }
-            MODE_PALETTE_YCOCGR => decode_palette_ycocg_r(
-                &payload[1..],
-                rect,
-                dst_pixels,
-                dst_stride,
-                dst_format,
-                scratch,
-            ),
-            MODE_PREDICTIVE_YCOCGR => decode_predictive_ycocg_r(
-                &payload[1..],
-                rect,
-                dst_pixels,
-                dst_stride,
-                dst_format,
-                scratch,
-            ),
-            _ => Err(CodecError::CorruptStream("unknown tile mode tag")),
+            TileEncoding::YCoCgRLossless => {
+                if payload[0] != MODE_PREDICTIVE_YCOCGR {
+                    return Err(CodecError::CorruptStream("expected predictive YCoCg-R tag"));
+                }
+                decode_predictive_ycocg_r(
+                    &payload[1..],
+                    rect,
+                    dst_pixels,
+                    dst_stride,
+                    dst_format,
+                    scratch,
+                )
+            }
         }
     }
 }
 
-/// Attempts single-pass `SolidYCoCgR` or `PaletteYCoCgR` encoding.
-/// Returns `true` if encoded into `out_payload`, or `false` if `> MAX_PALETTE_COLORS` unique colors exist.
+/// Copies uncompressed packed 32-bpp pixels from `rect` into `out_payload`.
+fn encode_raw_pixels(frame: FrameView<'_>, rect: Rect, out_payload: &mut Vec<u8>) {
+    out_payload.clear();
+    let x_start = (rect.x as usize) * BYTES_PER_PIXEL;
+    let x_end = (rect.right() as usize) * BYTES_PER_PIXEL;
+    for y in rect.y..rect.bottom() {
+        out_payload.extend_from_slice(&frame.row_bytes(y)[x_start..x_end]);
+    }
+}
+
+/// Decodes uncompressed packed 32-bpp pixels directly into `dst_pixels`, swizzling
+/// RGB/BGR only when wire `TileFlags::BGR_ORDER` differs from `dst_format`.
+fn decode_raw_pixels(
+    payload: &[u8],
+    rect: Rect,
+    src_is_bgr: bool,
+    dst_pixels: &mut [u8],
+    dst_stride: usize,
+    dst_format: PixelFormat,
+) -> Result<(), CodecError> {
+    let w_bytes = (rect.width as usize) * BYTES_PER_PIXEL;
+    let expected = w_bytes * (rect.height as usize);
+    if payload.len() != expected {
+        return Err(CodecError::CorruptStream(
+            "raw tile payload length mismatch",
+        ));
+    }
+    let dst_is_bgr = dst_format == PixelFormat::Bgra8;
+    let x0 = (rect.x as usize) * BYTES_PER_PIXEL;
+    for row in 0..rect.height {
+        let src_off = (row as usize) * w_bytes;
+        let dst_off = ((rect.y + row) as usize) * dst_stride + x0;
+        let src_row = &payload[src_off..src_off + w_bytes];
+        let dst_row = &mut dst_pixels[dst_off..dst_off + w_bytes];
+        if src_is_bgr == dst_is_bgr {
+            dst_row.copy_from_slice(src_row);
+        } else {
+            let (s_chunks, _) = src_row.as_chunks::<4>();
+            let (d_chunks, _) = dst_row.as_chunks_mut::<4>();
+            for (s, d) in s_chunks.iter().zip(d_chunks.iter_mut()) {
+                *d = [s[2], s[1], s[0], s[3]];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Attempts single-pass `SolidFill` or `PaletteYCoCgR` encoding.
+/// Returns `Some(TileEncoding)` if encoded into `out_payload`, or `None` if `> MAX_PALETTE_COLORS` unique colors exist.
 fn try_encode_solid_or_palette(
     frame: FrameView<'_>,
     rect: Rect,
     pixel_count: usize,
     scratch: &mut TileCodecScratch,
     out_payload: &mut Vec<u8>,
-) -> bool {
+) -> Option<TileEncoding> {
     // 256-slot stack open-addressed table mapping packed u32 pixel -> palette index.
     const HT_CAP: usize = 256;
     const HT_MASK: usize = HT_CAP - 1;
@@ -446,7 +617,7 @@ fn try_encode_solid_or_palette(
                 let v = ht_vals[slot];
                 if v == u8::MAX {
                     if palette_len >= MAX_PALETTE_COLORS {
-                        return false;
+                        return None;
                     }
                     let idx = palette_len as u8;
                     ht_keys[slot] = key;
@@ -463,7 +634,7 @@ fn try_encode_solid_or_palette(
                 slot = (slot + 1) & HT_MASK;
             }
             if found_idx == u8::MAX {
-                return false;
+                return None;
             }
             scratch.index_buf.push(found_idx);
         }
@@ -471,17 +642,13 @@ fn try_encode_solid_or_palette(
 
     debug_assert_eq!(scratch.index_buf.len(), pixel_count);
 
-    // Mode 0: Solid single-color tile (6 bytes total).
+    // SolidFill (RFC §4.4): exact 4-byte packed pixel matching `TileFlags::BGR_ORDER`.
     if palette_len == 1 {
-        let px = palette_raw[0].to_le_bytes();
-        let (red, green, blue, alpha) = frame.format.unpack_rgba(px);
-        let (luma, co, cg) = rgb_to_ycocg_r(red, green, blue);
-        out_payload.push(MODE_SOLID_YCOCGR);
-        out_payload.extend_from_slice(&pack_ycocg_pixel(luma, co, cg, alpha));
-        return true;
+        out_payload.extend_from_slice(&palette_raw[0].to_le_bytes());
+        return Some(TileEncoding::SolidFill);
     }
 
-    // Mode 1: PaletteYCoCgR (2..=64 unique colors).
+    // PaletteYCoCgR (2..=64 unique colors).
     let (bpp_code, packed_len) =
         pack_palette_indices(&scratch.index_buf, palette_len, &mut scratch.packed_buf);
     debug_assert_eq!(scratch.packed_buf.len(), packed_len);
@@ -514,7 +681,7 @@ fn try_encode_solid_or_palette(
     } else {
         out_payload.extend_from_slice(&scratch.packed_buf);
     }
-    true
+    Some(TileEncoding::YCoCgRPaletteRle)
 }
 
 /// Bit-packs `indices` into `packed` using 1, 2, 4, or 8 bits per pixel depending on `palette_len`.
@@ -571,19 +738,23 @@ fn pack_palette_indices(indices: &[u8], palette_len: usize, packed: &mut Vec<u8>
     }
 }
 
-fn decode_solid_ycocg_r(
+fn decode_solid_fill(
     data: &[u8],
     rect: Rect,
+    src_is_bgr: bool,
     dst_pixels: &mut [u8],
     dst_stride: usize,
     dst_format: PixelFormat,
 ) -> Result<(), CodecError> {
-    if data.len() != 5 {
-        return Err(CodecError::CorruptStream("solid payload must be 5 bytes"));
+    if data.len() != 4 {
+        return Err(CodecError::CorruptStream("solid payload must be 4 bytes"));
     }
-    let (luma, co, cg, alpha) = unpack_ycocg_pixel([data[0], data[1], data[2], data[3], data[4]])
-        .ok_or(CodecError::CorruptStream("invalid solid YCoCg-R values"))?;
-    let (red, green, blue) = ycocg_r_to_rgb(luma, co, cg);
+    let src_fmt = if src_is_bgr {
+        PixelFormat::Bgra8
+    } else {
+        PixelFormat::Rgba8
+    };
+    let (red, green, blue, alpha) = src_fmt.unpack_rgba([data[0], data[1], data[2], data[3]]);
     let px = dst_format.pack_rgba(red, green, blue, alpha);
     let x0 = (rect.x as usize) * BYTES_PER_PIXEL;
     let w_bytes = (rect.width as usize) * BYTES_PER_PIXEL;
@@ -1762,10 +1933,145 @@ mod tests {
     #[test]
     fn damage_tile_header_wire_roundtrip_12_bytes() {
         assert_eq!(DamageTileHeader::WIRE_SIZE, 12);
-        let h = DamageTileHeader::new(128, 256, 64, 48, 12345);
+        let h = DamageTileHeader::new(
+            128,
+            256,
+            64,
+            48,
+            TileEncoding::YCoCgRLossless,
+            TileFlags::SETTLE_REFINEMENT | TileFlags::BGR_ORDER,
+            12345,
+        );
         let mut wire = [0u8; DamageTileHeader::WIRE_SIZE];
         h.encode_into(&mut wire);
-        assert_eq!(DamageTileHeader::decode_from(&wire), h);
+        assert_eq!(DamageTileHeader::decode_from(&wire).unwrap(), h);
+
+        // Exact cross-crate byte parity with `unbezel_stream_proto::DamageTileHeader`.
+        let proto_h = unbezel_stream_proto::DamageTileHeader::from(h);
+        let mut proto_wire = [0u8; unbezel_stream_proto::DAMAGE_TILE_HEADER_LEN];
+        proto_h.encode_into(&mut proto_wire).unwrap();
+        assert_eq!(wire, proto_wire);
+        assert_eq!(
+            unbezel_stream_proto::decode_damage_tile_header(&wire).unwrap(),
+            proto_h
+        );
+        assert_eq!(DamageTileHeader::from(proto_h), h);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn proto_cross_crate_roundtrip_all_tile_encodings_and_max_incompressible_tile() {
+        let codec = TileCodec::new();
+        let mut scratch = TileCodecScratch::default();
+        let mut payload = Vec::with_capacity(65_536);
+
+        // 1. SolidFill, 2. Palette, 3. Predictive YCoCg-R, 4. Worst-case 16_320-px random noise -> RawPixels.
+        let cases: &[(u32, u32, TileEncoding, u8)] = &[
+            (32, 32, TileEncoding::SolidFill, 0),
+            (32, 32, TileEncoding::YCoCgRPaletteRle, 1),
+            (64, 64, TileEncoding::YCoCgRLossless, 2),
+            (160, 102, TileEncoding::RawPixels, 3), // 16_320 px * 4 = 65_280 B <= 65_535
+        ];
+
+        for &(w, h, expected_enc, kind) in cases {
+            let mut src = vec![0u8; (w * h * 4) as usize];
+            match kind {
+                0 => {
+                    for px in src.as_chunks_mut::<4>().0 {
+                        *px = [0x10, 0x80, 0xE0, 0xFF];
+                    }
+                }
+                1 => {
+                    for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let c = (i % 5) as u8 * 40;
+                        *px = [c, 255 - c, c / 2, 0xFF];
+                    }
+                }
+                2 => {
+                    for py in 0..h {
+                        for px in 0..w {
+                            let off = ((py * w + px) * 4) as usize;
+                            src[off..off + 4].copy_from_slice(&[
+                                (px * 4) as u8,
+                                (py * 4) as u8,
+                                ((px + py) * 2) as u8,
+                                0xFF,
+                            ]);
+                        }
+                    }
+                }
+                _ => {
+                    let mut s = 0xDEAD_BEEF_CAFE_BABEu64;
+                    for b in &mut src {
+                        s ^= s >> 12;
+                        s ^= s << 25;
+                        s ^= s >> 27;
+                        *b = (s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+                    }
+                }
+            }
+
+            let view = FrameView::new(&src, w, h, PixelFormat::Bgra8).unwrap();
+            let rect = Rect::new(0, 0, w, h);
+            let hdr = codec
+                .encode_tile_with_flags(
+                    view,
+                    rect,
+                    TileFlags::SETTLE_REFINEMENT,
+                    &mut scratch,
+                    &mut payload,
+                )
+                .unwrap();
+            assert_eq!(hdr.encoding, expected_enc);
+            assert_eq!(usize::from(hdr.payload_len), payload.len());
+            assert!(
+                hdr.flags
+                    .contains(TileFlags::SETTLE_REFINEMENT | TileFlags::BGR_ORDER)
+            );
+
+            let mut hybrid_wire = [0u8; DamageTileHeader::WIRE_SIZE];
+            hdr.encode_into(&mut hybrid_wire);
+            let proto_hdr = unbezel_stream_proto::decode_damage_tile_header(&hybrid_wire).unwrap();
+            assert_eq!(proto_hdr, unbezel_stream_proto::DamageTileHeader::from(hdr));
+            let mut proto_wire = [0u8; unbezel_stream_proto::DAMAGE_TILE_HEADER_LEN];
+            proto_hdr.encode_into(&mut proto_wire).unwrap();
+            assert_eq!(hybrid_wire, proto_wire);
+
+            let roundtripped_hdr = DamageTileHeader::from(proto_hdr);
+            let mut dst = vec![0xAAu8; src.len()];
+            codec
+                .decode_tile_into(
+                    roundtripped_hdr,
+                    &payload,
+                    &mut dst,
+                    w,
+                    h,
+                    (w * 4) as usize,
+                    PixelFormat::Bgra8,
+                    &mut scratch,
+                )
+                .unwrap();
+            assert_eq!(src, dst);
+        }
+
+        // Verify BlitOp cross-crate wire parity too.
+        let blit = crate::scroll::BlitOp {
+            src_x: 16,
+            src_y: 32,
+            dst_x: 16,
+            dst_y: 8,
+            width: 1920,
+            height: 1000,
+            surface_id: 2,
+            flags: 0x0003,
+        };
+        let mut h_bytes = [0u8; crate::scroll::BlitOp::WIRE_SIZE];
+        blit.encode_into(&mut h_bytes);
+        let p_blit = unbezel_stream_proto::BlitOp::from(blit);
+        let mut p_bytes = [0u8; unbezel_stream_proto::BLIT_OP_LEN];
+        p_blit.encode_into(&mut p_bytes).unwrap();
+        assert_eq!(h_bytes, p_bytes);
+        assert_eq!(crate::scroll::BlitOp::from(p_blit), blit);
     }
 
     #[test]
@@ -1858,39 +2164,50 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn corrupt_and_truncated_streams_return_err_without_panicking() {
         let codec = TileCodec::new();
         let mut scratch = TileCodecScratch::default();
         let mut dst = vec![0u8; 64 * 64 * 4];
-        let hdr = DamageTileHeader::new(0, 0, 8, 8, 0);
 
-        let bad_payloads: &[&[u8]] = &[
-            &[],
-            &[99],
-            &[MODE_SOLID_YCOCGR, 1, 2],
-            &[MODE_PALETTE_YCOCGR, 1, 0],
-            &[
-                MODE_PALETTE_YCOCGR,
-                2,
-                0x04,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0x80,
-                0xFF,
-            ],
-            &[MODE_PREDICTIVE_YCOCGR, PLANE_RAW, 1, 2, 3],
-            &[MODE_PREDICTIVE_YCOCGR, PLANE_LZ, 5, 0xFF, 0xFF],
+        let bad_cases: &[(TileEncoding, &[u8])] = &[
+            (TileEncoding::RawPixels, &[]),
+            (TileEncoding::RawPixels, &[1, 2, 3]),
+            (TileEncoding::SolidFill, &[1, 2, 3]),
+            (TileEncoding::YCoCgRPaletteRle, &[99]),
+            (TileEncoding::YCoCgRPaletteRle, &[MODE_PALETTE_YCOCGR, 1, 0]),
+            (
+                TileEncoding::YCoCgRPaletteRle,
+                &[
+                    MODE_PALETTE_YCOCGR,
+                    2,
+                    0x04,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x80,
+                    0xFF,
+                ],
+            ),
+            (
+                TileEncoding::YCoCgRLossless,
+                &[MODE_PREDICTIVE_YCOCGR, PLANE_RAW, 1, 2, 3],
+            ),
+            (
+                TileEncoding::YCoCgRLossless,
+                &[MODE_PREDICTIVE_YCOCGR, PLANE_LZ, 5, 0xFF, 0xFF],
+            ),
         ];
-        for payload in bad_payloads {
+        for &(enc, payload) in bad_cases {
+            let hdr = DamageTileHeader::new(0, 0, 8, 8, enc, TileFlags::BGR_ORDER, 0);
             assert!(
                 codec
                     .decode_tile_into(
@@ -1909,7 +2226,15 @@ mod tests {
 
         // Corrupt 1x1 PredictiveYCoCgR tile with Co diff = -256 (`[255, 1]`), which unwraps
         // from pred=0 to +256 (outside valid `[-255, +255]`): must fail for ALL 4 predictors.
-        let hdr_1x1 = DamageTileHeader::new(0, 0, 1, 1, 0);
+        let hdr_1x1 = DamageTileHeader::new(
+            0,
+            0,
+            1,
+            1,
+            TileEncoding::YCoCgRLossless,
+            TileFlags::BGR_ORDER,
+            0,
+        );
         for pred in [
             Predictor::None,
             Predictor::Left,

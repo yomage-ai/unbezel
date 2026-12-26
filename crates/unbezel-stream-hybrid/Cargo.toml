@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 png.workspace = true
 thiserror.workspace = true
+unbezel-stream-proto.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

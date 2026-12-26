@@ -4,7 +4,7 @@ use std::{
     hint::black_box,
     net::UdpSocket,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -17,6 +17,10 @@ use unbezel_stream_transport::{
     STANDARD_MTU_BYTES, SessionRole, USP_CRYPTO_OVERHEAD, USP_HEADER_LEN, UdpMediaTransport,
     UdpTransportConfig, WireHeader,
 };
+
+/// Serializes loopback latency/throughput benchmarks so concurrent 12+ Gbps floods do not
+/// perturb microsecond RTT measurements under parallel `cargo test`.
+static BENCH_LOCK: Mutex<()> = Mutex::new(());
 
 fn build_loopback_pair(
     suite: CipherSuite,
@@ -56,6 +60,9 @@ fn build_loopback_pair(
 
 #[test]
 fn bench_zero_rtt_session_setup_latency() {
+    let _guard = BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let exporter = [0xC3u8; 32];
     let trials = 15usize;
     let mut setup_us = Vec::with_capacity(trials);
@@ -177,6 +184,9 @@ fn spawn_echo_responder(
 
 #[test]
 fn bench_encrypted_udp_loopback_rtt_p50_p99() {
+    let _guard = BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mode = PollMode::SpinYield {
         spin_iters: 2048,
         yield_iters: 32,
@@ -393,6 +403,9 @@ fn run_throughput_trial(label: &str, wire_mtu: usize, packet_count: u64) {
 
 #[test]
 fn bench_sustained_encrypted_udp_throughput() {
+    let _guard = BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for (label, wire_mtu, packet_count) in [
         ("Ethernet-1452B", STANDARD_MTU_BYTES, 40_000u64),
         ("Jumbo-8952B", LAN_JUMBO_MTU_BYTES, 25_000u64),
@@ -403,6 +416,9 @@ fn bench_sustained_encrypted_udp_throughput() {
 
 #[test]
 fn live_loopback_mtu_discovery_converges_to_jumbo() {
+    let _guard = BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (client, server) = build_loopback_pair(CipherSuite::Aes128Gcm, PollMode::default(), 64);
     let server = Arc::new(server);
     let stop = Arc::new(AtomicBool::new(false));
@@ -484,6 +500,9 @@ fn live_loopback_mtu_discovery_converges_to_jumbo() {
 
 #[test]
 fn live_udp_epoch_rotation_and_rogue_tamper_rejection() {
+    let _guard = BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (client, server) =
         build_loopback_pair(CipherSuite::ChaCha20Poly1305, PollMode::default(), 64);
 

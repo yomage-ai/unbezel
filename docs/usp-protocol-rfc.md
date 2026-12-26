@@ -47,7 +47,7 @@ Every USP v1 media datagram begins with the exact 16-byte header below. The 16 b
 | `3` | 1 B | `slice_id` / `codec_mode` | `(slice_id: 4b << 4) \| (codec_mode: 4b)`. `slice_id` in `0..=15`. |
 | `4..6` | 2 B | `packet_seq` | `u16` LE per-stream wrapping packet sequence number. |
 | `6..9` | 3 B | `frame_id` | `u24` LE monotonic frame counter stored in `u32` masked to `0x00FF_FFFF` (wraps every 16,777,216 frames ≈ 38.8 hours at 120 fps). |
-| `9` | 1 B | `sym_idx` | Symbol index within the `(frame_id, slice_id)` FEC block: `0..data_k` for source symbols, `data_k..(data_k + parity_m)` for parity symbols. |
+| `9` | 1 B | `sym_idx` | Frame-wide symbol index within the `(stream_id, frame_id)` FEC block: `0..data_k` for source symbols, `data_k..(data_k + parity_m)` for parity symbols. |
 | `10` | 1 B | `data_k` | Number of source data symbols in this FEC block (`0` for non-FEC packets, `1..=128` for FEC blocks). |
 | `11` | 1 B | `parity_m` | Number of Reed-Solomon parity symbols in this FEC block (`0..=64`). |
 | `12..16` | 4 B | `capture_ts_us` | `u32` LE sender monotonic microsecond timestamp at capture/generation (wraps every ~71.58 minutes). |
@@ -115,12 +115,12 @@ USP does **not** perform a separate public-key handshake on the UDP port. Authen
    ```text
    PRK = HKDF-Extract(salt = session_id[0..16], IKM = exporter_secret[0..32])
    ```
-3. For each direction `dir in {"c2s", "s2c"}` (`c2s` = offerer-to-acceptor, `s2c` = acceptor-to-offerer) and 4-bit `key_epoch in 0..=15`, expand independent key and salt material:
+3. For each direction `dir in {"c2s", "s2c"}` (`c2s` = initiator/offerer-to-responder/acceptor, `s2c` = responder/acceptor-to-initiator/offerer), negotiated cipher suite label `suite in {"aes128gcm", "chacha20poly1305"}`, and monotonic 64-bit little-endian key epoch counter `epoch_u64_le` (whose low 4 bits `wire_epoch = (epoch_counter & 0x0F) as u8` travel on the wire in header byte 2), expand independent key and salt material:
    ```text
-   key(dir, epoch)  = HKDF-Expand(PRK, info = "usp-v1/" || dir || "/key/"  || epoch_u8, L = key_len)
-   salt(dir, epoch) = HKDF-Expand(PRK, info = "usp-v1/" || dir || "/salt/" || epoch_u8, L = 4)
+   key(dir, suite, epoch)  = HKDF-Expand(PRK, info = "usp-v1/" || dir || "/" || suite || "/key/"  || epoch_u64_le, L = key_len)
+   salt(dir, suite, epoch) = HKDF-Expand(PRK, info = "usp-v1/" || dir || "/" || suite || "/salt/" || epoch_u64_le, L = 4)
    ```
-   where `key_len = 16` for `CipherSuite::Aes128Gcm` (default; hardware AES-NI / ARMv8 Crypto multi-GB/s) and `key_len = 32` for `CipherSuite::ChaCha20Poly1305`.
+   where `key_len = 16` for `CipherSuite::Aes128Gcm` (default; hardware AES-NI / ARMv8 Crypto multi-GB/s) and `key_len = 32` for `CipherSuite::ChaCha20Poly1305`. Using the 64-bit monotonic `epoch_counter` ensures keys never repeat even after wrapping the 4-bit wire `key_epoch` nibble (`epoch_counter >= 16`).
 
 ### 3.2 Deterministic 12-Byte AEAD Nonce (Zero Wire Nonce Bytes)
 
@@ -163,7 +163,7 @@ All payload layouts below represent the plaintext payload following the 16-byte 
 
 ### 4.2 `PacketType::FecParity` (`1`)
 
-- Carries a raw Cauchy Reed-Solomon parity symbol of length `S` bytes for the `(frame_id, slice_id)` FEC block identified in the 16-byte header, with `sym_idx in data_k..(data_k + parity_m)`. See §5.
+- Carries a raw Cauchy Reed-Solomon parity symbol of length `S` bytes for the frame-wide `(stream_id, frame_id)` FEC block identified in the 16-byte header, with `sym_idx in data_k..(data_k + parity_m)`. See §5.
 
 ### 4.3 `PacketType::BlitOp` (`2`) — Packed 16-Byte Records (`BLIT_OP_LEN = 16`)
 
@@ -199,7 +199,7 @@ Offset  Size  Field        Description
 12..     N B  tile_data    Encoded pixel bytes (N == payload_len)
 ```
 
-Multiple `DamageTile` records MAY be packed back-to-back in a single UDP datagram when MTU permits (each advancing by `12 + payload_len` bytes).
+Multiple `DamageTile` records MAY be packed back-to-back in a single UDP datagram when MTU permits (each advancing by `12 + payload_len` bytes). Because `payload_len` is `u16` (max `65,535` bytes), encoders bound merged tile areas to `<= 16,320` pixels (`16,320 * 4 = 65,280 <= 65,535`) and fall back to `TileEncoding::RawPixels` if lossless coding ever expands beyond `65,535` bytes.
 
 ### 4.5 `PacketType::CursorShape` (`4`) — 20-Byte `CursorShapeHeader` + Optional Bitmap
 
@@ -268,14 +268,14 @@ All variants encode into a fixed 16-byte Little-Endian envelope (`kind: u8`, `su
 
 USP protects latency-sensitive frames using **Systematic Cauchy Reed-Solomon FEC over GF(2^8)** (irreducible polynomial `0x11D`):
 
-1. **Block Identity:** Every FEC block is uniquely identified by `(stream_id, frame_id, slice_id)` with `data_k in 1..=128` source symbols (`sym_idx in 0..data_k`) and `parity_m in 0..=64` parity symbols (`sym_idx in data_k..(data_k + parity_m)`).
-2. **Fast Uncoded Path (`data_k == 1 && parity_m == 0`):** Single-packet slices carry raw payload directly with zero extra bytes.
+1. **Frame-Wide Block Identity & Slice Tagging:** Every FEC block is uniquely scoped to a **frame** `(stream_id, frame_id)` with `data_k in 1..=128` frame-wide source symbols (`sym_idx in 0..data_k`) and `parity_m in 0..=64` frame-wide Cauchy RS parity symbols (`sym_idx in data_k..(data_k + parity_m)`). Each source symbol also tags its 4-bit sub-frame `slice_id` (`0..=15`) in header byte 3, and the final source symbol of each slice sets `PacketFlags::END_OF_SLICE` (`0x02`). Scoping RS parity frame-wide protects against localized burst losses spanning an entire sub-frame slice without duplicating parity per slice.
+2. **Fast Uncoded Path (`data_k == 1 && parity_m == 0`):** Single-packet frames carry raw payload directly with zero extra bytes.
 3. **FEC-Coded Symbol Framing (`data_k > 1 || parity_m > 0`):**
    - Choose uniform symbol payload length `S <= effective_mtu - MEDIA_OVERHEAD_LEN` (32B).
    - Each source symbol begins with a 2-byte LE `valid_len: u16` (`FEC_SYMBOL_PREFIX_LEN = 2`), followed by `valid_len` data bytes (`valid_len <= S - 2`), zero-padded to exactly `S` bytes for GF(2^8) parity calculation.
-   - On the wire, the final source symbol MAY be truncated after `2 + valid_len` bytes when sent (receiver zero-pads to `S` before RS matrix inversion); parity symbols are always transmitted at full length `S`.
-   - Upon receiving any `data_k` out of `data_k + parity_m` symbols, the receiver recovers all missing source symbols in **0-RTT** and strips each symbol to its exact `valid_len`.
-4. **Sub-Frame Slice Pipelining:** Receivers emit each `(frame_id, slice_id)` immediately upon completing its `data_k` symbols (before later slices of the same frame even finish encoding), cutting end-to-end encode+transmit+decode latency.
+   - On the wire, any shorter/final source symbol MAY be truncated after `2 + valid_len` bytes when sent (receiver zero-pads to `S` before RS matrix inversion); parity symbols are always transmitted at full length `S`.
+   - Upon receiving any `data_k` out of `data_k + parity_m` symbols for `(stream_id, frame_id)`, the receiver recovers all missing source symbols in **0-RTT** and strips each symbol to its exact `valid_len`.
+4. **Incremental Sub-Frame Slice Pipelining (`SliceReady`):** Even while the frame's remaining symbols are still in flight, as soon as all contiguous source symbols belonging to `slice_id` (`prev_slice_end + 1 ..= slice_end`, delimited by `PacketFlags::END_OF_SLICE`) have arrived intact, the receiver (`FrameRingReassembler`) immediately emits `IngestEvent::SliceReady(SliceSpan)` so the decoder starts decoding slice `s` before later slices of the same frame even finish encoding or transmitting. If a slice suffers loss, frame-wide 0-RTT FEC completes all symbols on `IngestEvent::FrameReady(CompletedFrame)`.
 5. **LTR Recovery Escalation:** If more than `parity_m` symbols in a block are lost (extreme Wi-Fi outage), the receiver sets `FeedbackFlags::REQUEST_LTR_RECOVERY` (or sends `ControlSync::LtrRequest`) referencing the latest verified `ltr_frame_id`. The sender encodes a compact inter-frame delta from that LTR slot instead of bursting a massive IDR keyframe.
 
 ---

@@ -196,6 +196,31 @@ impl PacketMeta {
         ]
     }
 
+    /// Converts this core metadata into a full [`unbezel_stream_proto::PacketHeader`].
+    #[inline]
+    pub const fn to_packet_header(
+        self,
+        packet_type: unbezel_stream_proto::PacketType,
+        stream_id: u8,
+        key_epoch: u8,
+        codec_mode: unbezel_stream_proto::CodecMode,
+    ) -> unbezel_stream_proto::PacketHeader {
+        unbezel_stream_proto::PacketHeader::new(
+            packet_type,
+            unbezel_stream_proto::PacketFlags::from_bits(self.flags),
+            stream_id & 0x0F,
+            key_epoch & 0x0F,
+            self.slice_id & 0x0F,
+            codec_mode,
+            self.packet_seq,
+            self.frame_id,
+            self.sym_idx,
+            self.data_k,
+            self.parity_m,
+            self.capture_ts_us,
+        )
+    }
+
     /// Derives the deterministic 12-byte AEAD nonce matching the USP v1 wire contract.
     ///
     /// Layout:
@@ -228,6 +253,29 @@ impl PacketMeta {
             self.slice_id & 0x0F,
             self.sym_idx,
         ]
+    }
+}
+
+impl From<&unbezel_stream_proto::PacketHeader> for PacketMeta {
+    #[inline]
+    fn from(h: &unbezel_stream_proto::PacketHeader) -> Self {
+        Self {
+            frame_id: h.frame_id & FRAME_ID_MASK,
+            slice_id: h.slice_id & 0x0F,
+            sym_idx: h.sym_idx,
+            data_k: h.data_k,
+            parity_m: h.parity_m,
+            packet_seq: h.packet_seq,
+            capture_ts_us: h.capture_ts_us,
+            flags: h.flags.bits(),
+        }
+    }
+}
+
+impl From<unbezel_stream_proto::PacketHeader> for PacketMeta {
+    #[inline]
+    fn from(h: unbezel_stream_proto::PacketHeader) -> Self {
+        Self::from(&h)
     }
 }
 
@@ -340,5 +388,49 @@ mod tests {
         assert!(!frame_id_is_newer(FRAME_ID_MASK, 0));
         assert_eq!(seq_diff(0, 65535), 1);
         assert_eq!(seq_diff(65535, 0), -1);
+    }
+
+    #[test]
+    fn packet_meta_roundtrips_with_proto_packet_header() {
+        let proto = unbezel_stream_proto::PacketHeader::new(
+            unbezel_stream_proto::PacketType::FecParity,
+            unbezel_stream_proto::PacketFlags::KEYFRAME
+                | unbezel_stream_proto::PacketFlags::END_OF_SLICE
+                | unbezel_stream_proto::PacketFlags::ENCRYPTED,
+            0x05,
+            0x03,
+            0x0A,
+            unbezel_stream_proto::CodecMode::Hevc,
+            0x1234,
+            0x00AB_CDEF,
+            19,
+            16,
+            4,
+            0x89AB_CDEF,
+        );
+        let meta = PacketMeta::from(&proto);
+        let back = meta.to_packet_header(
+            unbezel_stream_proto::PacketType::FecParity,
+            0x05,
+            0x03,
+            unbezel_stream_proto::CodecMode::Hevc,
+        );
+        assert_eq!(back, proto);
+
+        let mut proto_wire = [0u8; USP_HEADER_LEN];
+        proto.encode_into(&mut proto_wire).unwrap();
+        let meta_wire = meta.to_usp_header_bytes(
+            unbezel_stream_proto::PacketType::FecParity.as_u8(),
+            0x05,
+            0x03,
+            unbezel_stream_proto::CodecMode::Hevc.as_u8(),
+        );
+        assert_eq!(meta_wire, proto_wire);
+
+        let salt = [0xDE, 0xAD, 0xBE, 0xEF];
+        assert_eq!(
+            meta.derive_aead_nonce(salt, 0x05, 0x03),
+            proto.aead_nonce(salt)
+        );
     }
 }

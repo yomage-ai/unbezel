@@ -60,9 +60,10 @@ pub use header::{
     seq_wrapping_diff,
 };
 pub use negotiation::{
-    AudioConfig, CipherSuite, DEFAULT_INITIAL_MTU, HKDF_EXPORTER_LABEL, HKDF_INFO_PREFIX,
-    JUMBO_LAN_MTU, MTU_PROBE_LADDER, STANDARD_LAN_MTU, StreamAccept, StreamCapabilities,
-    StreamMode, StreamOffer, StreamRejectReason, TransportMode,
+    AudioConfig, CipherSuite, DEFAULT_INITIAL_MTU, HKDF_DIR_C2S, HKDF_DIR_S2C, HKDF_EXPORTER_LABEL,
+    HKDF_INFO_PREFIX, HKDF_KEY_SEGMENT, HKDF_PATH_SEP, HKDF_SALT_SEGMENT, JUMBO_LAN_MTU,
+    MTU_PROBE_LADDER, STANDARD_LAN_MTU, StreamAccept, StreamCapabilities, StreamMode, StreamOffer,
+    StreamRejectReason, TransportMode,
 };
 pub use payload::{
     BLIT_OP_LEN, BlitFlags, BlitOp, BlitOpIter, CONTROL_SYNC_LEN, CURSOR_SHAPE_HEADER_LEN,

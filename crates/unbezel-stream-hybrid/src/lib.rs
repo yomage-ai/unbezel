@@ -97,7 +97,9 @@ impl Default for HybridConfig {
             tighten_dirty_rects: true,
             max_tile_merge_width: 3840,
             max_tile_merge_height: 256,
-            max_tile_merge_area: 65_536,
+            // Bounded to <= 16_320 px (16_320 * 4 = 65_280 B <= u16::MAX = 65_535 B) so even
+            // worst-case incompressible tiles fit in the 12-byte USP DamageTileHeader u16 length.
+            max_tile_merge_area: 16_320,
             coalesce_slack_area: 8_192,
             scroll: ScrollConfig::default(),
             classifier: ClassifierConfig::default(),
@@ -650,7 +652,13 @@ fn encode_rect_batch(
     damage_tiles: &mut Vec<EncodedTileRef>,
 ) -> Result<(), HybridError> {
     for &rect in rects {
-        let header = codec.encode_tile(curr, rect, codec_scratch, tile_tmp_buf)?;
+        let extra_flags = if is_settle_refine {
+            crate::codec::TileFlags::SETTLE_REFINEMENT
+        } else {
+            crate::codec::TileFlags::NONE
+        };
+        let header =
+            codec.encode_tile_with_flags(curr, rect, extra_flags, codec_scratch, tile_tmp_buf)?;
         let offset = tile_payload_arena.len();
         tile_payload_arena.extend_from_slice(tile_tmp_buf);
         damage_tiles.push(EncodedTileRef {

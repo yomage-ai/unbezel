@@ -12,6 +12,7 @@ quinn.workspace = true
 ring.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+unbezel-stream-proto.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

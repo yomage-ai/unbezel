@@ -19,6 +19,21 @@ pub const HKDF_EXPORTER_LABEL: &str = "EXPORTER-unbezel-usp-v1";
 /// HKDF-Expand info prefix for directional media key derivation.
 pub const HKDF_INFO_PREFIX: &[u8] = b"usp-v1/";
 
+/// HKDF-Expand direction label for offerer/initiator -> acceptor/responder traffic.
+pub const HKDF_DIR_C2S: &[u8] = b"c2s";
+
+/// HKDF-Expand direction label for acceptor/responder -> offerer/initiator traffic.
+pub const HKDF_DIR_S2C: &[u8] = b"s2c";
+
+/// HKDF-Expand path separator between direction and cipher suite labels.
+pub const HKDF_PATH_SEP: &[u8] = b"/";
+
+/// HKDF-Expand key derivation segment (`"/key/"`).
+pub const HKDF_KEY_SEGMENT: &[u8] = b"/key/";
+
+/// HKDF-Expand 4-byte directional salt derivation segment (`"/salt/"`).
+pub const HKDF_SALT_SEGMENT: &[u8] = b"/salt/";
+
 /// Default safe conservative UDP payload MTU before Path MTU discovery completes.
 pub const DEFAULT_INITIAL_MTU: u16 = 1200;
 
@@ -53,6 +68,17 @@ pub enum CipherSuite {
     Aes128Gcm,
     /// ChaCha20-Poly1305 (fast software fallback on CPUs without hardware AES).
     ChaCha20Poly1305,
+}
+
+impl CipherSuite {
+    /// Normative HKDF-Expand cipher suite domain label (`"aes128gcm"` or `"chacha20poly1305"`).
+    #[inline]
+    pub const fn hkdf_label(self) -> &'static [u8] {
+        match self {
+            Self::Aes128Gcm => b"aes128gcm",
+            Self::ChaCha20Poly1305 => b"chacha20poly1305",
+        }
+    }
 }
 
 /// Underlying datagram transport selected for the USP media plane.
