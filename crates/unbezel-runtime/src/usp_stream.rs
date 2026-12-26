@@ -610,12 +610,7 @@ impl UspStreamManager {
         &mut self,
         params: RemoteOfferParams,
     ) -> Result<PreparedRemoteOffer, String> {
-        let policy = if self.should_prefer_quic_fallback(&params.target_peer, Instant::now()) {
-            UdpBindPolicy::QuicFallbackOnly
-        } else {
-            UdpBindPolicy::PreferRawUdp
-        };
-        self.start_remote_offer_with_transport(params, policy, None)
+        self.start_remote_offer_with_transport(params, UdpBindPolicy::PreferRawUdp, None)
     }
 
     /// Initiates a 0-RTT USP stream offer with explicit UDP bind policy and optional RFC 9221
@@ -643,6 +638,18 @@ impl UspStreamManager {
         let (width, height, _, _) = compute_stream_dimensions(target_display, request.max_width);
         let fps = request.target_fps.clamp(1, 120);
 
+        // Promote to QUIC datagram fallback automatically only when a QUIC fallback transport is
+        // actually attached and direct UDP recently failed for this peer.
+        let effective_policy = if bind_policy == UdpBindPolicy::PreferRawUdp
+            && quic_fallback.is_some()
+            && self.should_prefer_quic_fallback(&target_peer, Instant::now())
+        {
+            UdpBindPolicy::QuicFallbackOnly
+        } else {
+            bind_policy
+        };
+
+        let mut quic_fallback = quic_fallback;
         let build = (|| -> Result<_, String> {
             let usp_session_id = random_bytes_16()?;
             let session_nonce = random_bytes_32()?;
@@ -661,7 +668,7 @@ impl UspStreamManager {
             let remote_ip = remote_addr.ip();
             let bind_addr = bind_addr_for_peer_ip(remote_ip);
             let resolved = resolve_offer_transport(
-                bind_policy,
+                effective_policy,
                 || {
                     bind_usp_udp_transport(
                         &creds,
@@ -671,7 +678,7 @@ impl UspStreamManager {
                         true,
                     )
                 },
-                quic_fallback,
+                quic_fallback.take(),
             )?;
 
             let mut offer_cfg = SenderConfig::new(width, height, fps, request.mode);
@@ -722,6 +729,7 @@ impl UspStreamManager {
         ) = match build {
             Ok(parts) => parts,
             Err(err) => {
+                shutdown_optional_transports(None, quic_fallback.take());
                 let _ = reply.send(Err(err.clone()));
                 return Err(err);
             }
@@ -784,28 +792,31 @@ impl UspStreamManager {
         quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
     ) {
         let session_id = params.session_id;
+        let reject_early = |reason: String, fallback: Option<Arc<dyn MediaDatagramTransport>>| {
+            shutdown_optional_transports(None, fallback);
+            let _ = params
+                .control
+                .try_send(ControlMessage::StreamRejected { session_id, reason });
+        };
         if params.offer_bytes.len() > MAX_NEGOTIATION_PAYLOAD_BYTES {
-            let _ = params.control.try_send(ControlMessage::StreamRejected {
-                session_id,
-                reason: "invalid_offer: offer payload exceeds limit".to_owned(),
-            });
+            reject_early(
+                "invalid_offer: offer payload exceeds limit".to_owned(),
+                quic_fallback,
+            );
             return;
         }
         let payload: WireStreamOfferPayload = match decode_frame(&params.offer_bytes) {
             Ok(p) => p,
             Err(e) => {
-                let _ = params.control.try_send(ControlMessage::StreamRejected {
-                    session_id,
-                    reason: format!("invalid_offer: failed to decode offer: {e}"),
-                });
+                reject_early(
+                    format!("invalid_offer: failed to decode offer: {e}"),
+                    quic_fallback,
+                );
                 return;
             }
         };
         if let Err(e) = payload.offer.validate() {
-            let _ = params.control.try_send(ControlMessage::StreamRejected {
-                session_id,
-                reason: format!("invalid_offer: {e}"),
-            });
+            reject_early(format!("invalid_offer: {e}"), quic_fallback);
             return;
         }
         if !params.local_fingerprint.trim().is_empty() {
@@ -814,20 +825,20 @@ impl UspStreamManager {
             if !local_fp.eq_ignore_ascii_case(&offered_fp.short_code())
                 && !local_fp.eq_ignore_ascii_case(&offered_fp.full_hex())
             {
-                let _ = params.control.try_send(ControlMessage::StreamRejected {
-                    session_id,
-                    reason: "identity_mismatch: peer certificate fingerprint mismatch".to_owned(),
-                });
+                reject_early(
+                    "identity_mismatch: peer certificate fingerprint mismatch".to_owned(),
+                    quic_fallback,
+                );
                 return;
             }
         }
         // Raw UDP offers require a non-zero viewer UDP port; QUIC datagram fallback offers carry 0.
         if payload.offer.preferred_transport == TransportMode::RawUdp && params.viewer_udp_port == 0
         {
-            let _ = params.control.try_send(ControlMessage::StreamRejected {
-                session_id,
-                reason: "invalid_offer: viewer UDP port must be non-zero for RawUdp".to_owned(),
-            });
+            reject_early(
+                "invalid_offer: viewer UDP port must be non-zero for RawUdp".to_owned(),
+                quic_fallback,
+            );
             return;
         }
 
@@ -842,6 +853,7 @@ impl UspStreamManager {
         let viewer_peer = params.viewer_peer.clone();
         let control_tx = params.control.clone();
         let control_on_err = params.control;
+        let quic_on_err = quic_fallback.clone();
         let lifecycle_params = SenderLifecycleParams {
             viewer_peer: params.viewer_peer.clone(),
             viewer_ip: params.viewer_ip,
@@ -883,6 +895,7 @@ impl UspStreamManager {
             }
             Err(e) => {
                 self.active_workers.fetch_sub(1, Ordering::AcqRel);
+                shutdown_optional_transports(None, quic_on_err);
                 let _ = control_on_err.try_send(ControlMessage::StreamRejected {
                     session_id,
                     reason: format!("sender_spawn_failed: {e}"),
@@ -2207,6 +2220,7 @@ fn run_remote_sender_lifecycle<F>(
     let sender_udp_port = resolved_tx.sender_udp_port;
     sender_cfg.initial_mtu = resolved_tx.effective_mtu;
 
+    let tx_for_err = Arc::clone(&resolved_tx.transport);
     let mut sender = match UspSender::with_transport(
         sender_cfg,
         resolved_tx.transport,
@@ -2216,6 +2230,7 @@ fn run_remote_sender_lifecycle<F>(
         Ok(s) => s,
         Err(e) => {
             let _ = capture.stop();
+            tx_for_err.shutdown();
             reject(format!("sender_init_failed: {e}"));
             return;
         }
@@ -3244,6 +3259,92 @@ mod tests {
             .handle_incoming_accept(&sender_id, prep.session_id, 0, &bytes)
             .expect_err("missing QUIC fallback transport must report explicit error");
         assert!(err.contains("quic_fallback_unavailable"), "got: {err}");
+        mgr.shutdown_all();
+    }
+
+    #[test]
+    fn udp_fallback_peer_cache_promotes_only_when_quic_transport_attached() {
+        use unbezel_stream_transport::{
+            InMemoryQuicDatagramPair, QuicDatagramConfig, QuicDatagramFallback,
+        };
+
+        let sender_id = DeviceId::new("win-cache-peer");
+        let viewer_id = DeviceId::new("mac-viewer");
+        let sender_fp = PeerFingerprint([0x88; 32]);
+        let disp = DisplaySpec::from_diagonal_inches(1280, 720, 14.0, 1.0);
+        let make_params = || {
+            let (reply_tx, _reply_rx) = oneshot::channel();
+            RemoteOfferParams {
+                viewer_id: viewer_id.clone(),
+                target_peer: sender_id.clone(),
+                target_display: disp,
+                remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
+                remote_cert_fp: sender_fp,
+                initial_rtt_us: 1_000,
+                request: UspStreamRequest {
+                    request_id: 91,
+                    mode: StreamMode::SharpDesktop,
+                    max_width: 1280,
+                    target_fps: 60,
+                },
+                reply: reply_tx,
+            }
+        };
+
+        let (notify_tx, _notify_rx) = mpsc::unbounded_channel();
+        let mut mgr = UspStreamManager::new(notify_tx);
+        mgr.mark_peer_udp_unreachable(sender_id.clone(), Instant::now());
+
+        // 1. `start_remote_offer` (no QUIC fallback transport attached) must NOT fail with
+        //    `quic_fallback_unavailable`; it still attempts direct RawUdp cleanly.
+        let raw_prep = mgr
+            .start_remote_offer(make_params())
+            .expect("start_remote_offer without QUIC transport must still attempt RawUdp");
+        assert!(raw_prep.udp_port > 0);
+        let raw_wire: WireStreamOfferPayload = decode_frame(&raw_prep.offer_bytes).unwrap();
+        assert_eq!(raw_wire.offer.preferred_transport, TransportMode::RawUdp);
+
+        // 2. `start_remote_offer_with_transport` WITH an attached QUIC fallback transport must
+        //    honor the cached UDP-unreachable entry and promote PreferRawUdp -> QuicFallbackOnly.
+        let (ep_a, _ep_b) = InMemoryQuicDatagramPair::connected(32, 1200);
+        let quic_tx: Arc<dyn MediaDatagramTransport> = Arc::new(QuicDatagramFallback::new(
+            ep_a,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cached_prep = mgr
+            .start_remote_offer_with_transport(
+                make_params(),
+                UdpBindPolicy::PreferRawUdp,
+                Some(quic_tx),
+            )
+            .expect("cached unreachable peer with attached QUIC fallback must promote to QUIC");
+        assert_eq!(cached_prep.udp_port, 0);
+        let cached_wire: WireStreamOfferPayload = decode_frame(&cached_prep.offer_bytes).unwrap();
+        assert_eq!(
+            cached_wire.offer.preferred_transport,
+            TransportMode::QuicDatagramFallback
+        );
+
+        // 3. Disconnecting the peer clears the cache so reconnecting retries RawUdp first.
+        mgr.stop_all_for_peer(&sender_id, "reconnect");
+        let (ep_c, _ep_d) = InMemoryQuicDatagramPair::connected(32, 1200);
+        let quic_tx2: Arc<dyn MediaDatagramTransport> = Arc::new(QuicDatagramFallback::new(
+            ep_c,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let fresh_prep = mgr
+            .start_remote_offer_with_transport(
+                make_params(),
+                UdpBindPolicy::PreferRawUdp,
+                Some(quic_tx2),
+            )
+            .expect("after disconnect cache clear, PreferRawUdp retries RawUdp first");
+        assert!(fresh_prep.udp_port > 0);
+        let fresh_wire: WireStreamOfferPayload = decode_frame(&fresh_prep.offer_bytes).unwrap();
+        assert_eq!(fresh_wire.offer.preferred_transport, TransportMode::RawUdp);
+
         mgr.shutdown_all();
     }
 }
