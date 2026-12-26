@@ -1,0 +1,1113 @@
+//! USP-CC: Delay-Gradient Zero-Queue Congestion Control, Gilbert-Elliott
+//! 2-State Burst/Random Loss Adaptive FEC, and Microsecond [`SlicePacer`].
+//!
+//! All data structures use fixed-size inline arrays so every steady-state
+//! method performs **zero heap allocations** and runs in O(1) nanoseconds per packet.
+
+use crate::{FLAG_END_OF_FRAME, PacketMeta, fec::MAX_PARITY_M, seq_diff};
+
+/// Link queueing profile controlling the zero-queue target delay threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkProfile {
+    /// Auto-detects LAN vs Wi-Fi from observed non-congested jitter floor.
+    #[default]
+    Auto,
+    /// Wired Ethernet / Thunderbolt LAN: keeps queueing strictly `< 0.5 ms` (`400 us` target).
+    Lan,
+    /// Wireless Wi-Fi / 5GHz / 6GHz: keeps queueing strictly `< 3.0 ms` (`1800 us` trigger).
+    Wifi,
+}
+
+/// Congestion detector state driven by the Kalman + OLS trendline OWD estimator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BandwidthState {
+    /// Queuing delay is near zero and flat/falling; safe to probe bitrate smoothly upward.
+    Underusing,
+    /// Queuing delay is stable near target; hold bitrate steady.
+    #[default]
+    Normal,
+    /// Queuing delay is growing or above budget; cut bitrate immediately to drain queue.
+    Overusing,
+}
+
+/// Configuration for the Gilbert-Elliott 2-state burst/random loss tracker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GilbertElliottConfig {
+    /// Reordering tolerance window in packets before declaring a missing seq lost (`0..=96`).
+    pub reorder_window: u8,
+    /// EWMA smoothing factor for transition probabilities (`0.01..=0.5`).
+    pub ewma_alpha: f64,
+    /// Tail-bound sigma multiplier (`z`) for binomial FEC coverage (default `4.5`).
+    pub fec_sigma_z: f64,
+    /// Maximum allowed parity overhead ratio relative to `data_k` (e.g. `1.0` allows up to `M = K`).
+    pub max_overhead_ratio: f64,
+    /// Hard cap on recommended `parity_m` (`<= 64`).
+    pub max_parity_m: u8,
+    /// Number of consecutive clean packets before decaying burst memory and dropping parity to `0`.
+    pub clean_hold_packets: u32,
+}
+
+impl Default for GilbertElliottConfig {
+    fn default() -> Self {
+        Self {
+            reorder_window: 32,
+            ewma_alpha: 0.08,
+            fec_sigma_z: 4.5,
+            max_overhead_ratio: 1.0,
+            max_parity_m: MAX_PARITY_M as u8,
+            clean_hold_packets: 256,
+        }
+    }
+}
+
+/// Dynamic FEC geometry output from [`GilbertElliottTracker`] / [`UspCc`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FecRecommendation {
+    /// Source symbols `K`.
+    pub data_k: u8,
+    /// Recommended Cauchy RS parity symbols `M` (`0` when clean).
+    pub parity_m: u8,
+    /// Estimated effective packet loss rate (`0.0..=1.0`).
+    pub estimated_loss_rate: f64,
+    /// Estimated mean consecutive loss burst length in packets (`>= 1.0`).
+    pub estimated_mean_burst: f64,
+}
+
+/// Online 2-state Gilbert-Elliott burst/random loss tracker and adaptive FEC advisor.
+///
+/// Uses a 64-bit sliding reception bitmap to absorb benign packet reordering
+/// without false loss inflation, and a 256-packet circular loss window for
+/// instant parity ramp-up on loss onset. Zero heap allocations.
+#[derive(Debug, Clone)]
+pub struct GilbertElliottTracker {
+    config: GilbertElliottConfig,
+    initialized: bool,
+    highest_seq: u16,
+    /// Bit `d` is 1 iff sequence `highest_seq - d` has been received (`d in 0..128`).
+    rx_bitmap: u128,
+    /// Total sequence positions observed so far (caps saturation for initial ramp).
+    seq_advance_count: u64,
+
+    // 2-state Markov chain online parameter estimates:
+    in_bad_state: bool,
+    /// `P(G -> B)`: probability of entering burst/loss state from good state.
+    p_g2b: f64,
+    /// `P(B -> G)`: probability of leaving burst/loss state (`1 / mean_burst_len`).
+    p_b2g: f64,
+    /// Fast-reacting EWMA packet loss rate.
+    ewma_loss: f64,
+    /// EWMA of observed consecutive loss burst lengths.
+    ewma_burst_len: f64,
+    /// Current ongoing consecutive loss run length.
+    current_burst_len: u32,
+    /// Peak burst length observed in the current lossy episode.
+    recent_max_burst: u32,
+    /// Consecutive clean (delivered) packets since the most recent loss.
+    clean_streak: u32,
+
+    // Exact 256-packet sliding loss window (zero alloc).
+    loss_ring: [u64; 4],
+    ring_cursor: usize,
+    ring_filled: u32,
+    ring_losses: u32,
+
+    // Lifetime totals.
+    total_delivered: u64,
+    total_lost: u64,
+}
+
+impl Default for GilbertElliottTracker {
+    fn default() -> Self {
+        Self::new(GilbertElliottConfig::default())
+    }
+}
+
+impl GilbertElliottTracker {
+    /// Creates a new tracker assuming an initially clean channel.
+    pub fn new(config: GilbertElliottConfig) -> Self {
+        Self {
+            config: GilbertElliottConfig {
+                reorder_window: config.reorder_window.min(96),
+                max_parity_m: config.max_parity_m.min(MAX_PARITY_M as u8),
+                ..config
+            },
+            initialized: false,
+            highest_seq: 0,
+            rx_bitmap: 0,
+            seq_advance_count: 0,
+            in_bad_state: false,
+            p_g2b: 0.0,
+            p_b2g: 1.0,
+            ewma_loss: 0.0,
+            ewma_burst_len: 1.0,
+            current_burst_len: 0,
+            recent_max_burst: 0,
+            clean_streak: config.clean_hold_packets,
+            loss_ring: [0; 4],
+            ring_cursor: 0,
+            ring_filled: 0,
+            ring_losses: 0,
+            total_delivered: 0,
+            total_lost: 0,
+        }
+    }
+
+    /// Resets tracker state back to a clean channel.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.config);
+    }
+
+    /// Records arrival of a packet carrying 16-bit wrapping `packet_seq`.
+    ///
+    /// Absorbs out-of-order arrivals within `config.reorder_window` before
+    /// classifying older gaps as true losses.
+    #[inline]
+    pub fn on_packet_seq(&mut self, seq: u16) {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_seq = seq;
+            self.rx_bitmap = 1;
+            self.seq_advance_count = 1;
+            return;
+        }
+
+        let diff = seq_diff(seq, self.highest_seq);
+        if diff > 0 {
+            let step = diff as u32;
+            let reorder_w = u32::from(self.config.reorder_window);
+            // Finalize every sequence slot pushed past `reorder_window`.
+            if step >= 128 {
+                let unfinalized = self.seq_advance_count.min(u64::from(reorder_w + 1)) as u32;
+                for offset in (0..unfinalized).rev() {
+                    let received = (self.rx_bitmap & (1u128 << offset)) != 0;
+                    self.observe_finalized(!received);
+                }
+                let extra_lost = (step - 1).saturating_sub(reorder_w).min(256);
+                for _ in 0..extra_lost {
+                    self.observe_finalized(true);
+                }
+                self.rx_bitmap = 1;
+                self.seq_advance_count = self.seq_advance_count.saturating_add(u64::from(step));
+            } else {
+                for _ in 0..step {
+                    if self.seq_advance_count > u64::from(reorder_w) {
+                        let received = (self.rx_bitmap & (1u128 << reorder_w)) != 0;
+                        self.observe_finalized(!received);
+                    }
+                    self.rx_bitmap <<= 1;
+                    self.seq_advance_count += 1;
+                }
+                self.rx_bitmap |= 1;
+            }
+            self.highest_seq = seq;
+        } else if diff < 0 {
+            let age = (-diff) as u32;
+            if age < 128 {
+                self.rx_bitmap |= 1u128 << age;
+            }
+        }
+    }
+
+    /// Directly feeds a known per-packet loss outcome (`true` = lost, `false` = delivered).
+    ///
+    /// Useful when integrating explicit receiver SACK bitmaps from `FeedbackAck`.
+    #[inline]
+    pub fn observe_finalized(&mut self, lost: bool) {
+        // Update 256-packet circular loss window in O(1).
+        let word = self.ring_cursor >> 6;
+        let bit = 1u64 << (self.ring_cursor & 63);
+        if self.ring_filled >= 256 && (self.loss_ring[word] & bit) != 0 {
+            self.ring_losses = self.ring_losses.saturating_sub(1);
+        }
+        if lost {
+            self.loss_ring[word] |= bit;
+            self.ring_losses += 1;
+            self.total_lost += 1;
+        } else {
+            self.loss_ring[word] &= !bit;
+            self.total_delivered += 1;
+        }
+        self.ring_cursor = (self.ring_cursor + 1) & 255;
+        if self.ring_filled < 256 {
+            self.ring_filled += 1;
+        }
+
+        // Update 2-state Gilbert-Elliott Markov transition probabilities.
+        let alpha = self.config.ewma_alpha;
+        let loss_val = if lost { 1.0 } else { 0.0 };
+        self.ewma_loss += alpha * (loss_val - self.ewma_loss);
+
+        if lost {
+            self.clean_streak = 0;
+            self.current_burst_len = self.current_burst_len.saturating_add(1);
+            if self.current_burst_len > self.recent_max_burst {
+                self.recent_max_burst = self.current_burst_len;
+            }
+            if self.in_bad_state {
+                // Remained in Bad -> Bad (burst continuation).
+                self.p_b2g += alpha * (0.0 - self.p_b2g);
+            } else {
+                // Transition Good -> Bad.
+                self.p_g2b += alpha * (1.0 - self.p_g2b);
+                self.in_bad_state = true;
+            }
+        } else {
+            self.clean_streak = self.clean_streak.saturating_add(1);
+            if self.in_bad_state {
+                // Transition Bad -> Good (burst ended).
+                self.p_b2g += alpha * (1.0 - self.p_b2g);
+                let finished_len = f64::from(self.current_burst_len.max(1));
+                self.ewma_burst_len += 0.20 * (finished_len - self.ewma_burst_len);
+                self.current_burst_len = 0;
+                self.in_bad_state = false;
+            } else {
+                // Remained in Good -> Good.
+                self.p_g2b += alpha * (0.0 - self.p_g2b);
+            }
+            if self.clean_streak >= self.config.clean_hold_packets {
+                self.recent_max_burst = 0;
+                if self.ring_losses == 0 {
+                    self.ewma_loss *= 0.5;
+                    self.ewma_burst_len = 1.0;
+                }
+            }
+        }
+    }
+
+    /// Applies receiver-reported loss/burst metrics onto a sender-side tracker
+    /// (zero allocations) so split `rx_cc -> FeedbackAck -> tx_cc` loops drive
+    /// adaptive FEC parity identically to receiver-local tracking.
+    #[inline]
+    pub fn apply_remote_feedback(&mut self, loss_rate: f64, recent_max_burst: u32) {
+        let clamped_loss = loss_rate.clamp(0.0, 1.0);
+        if clamped_loss < 0.0005 && recent_max_burst == 0 {
+            self.loss_ring = [0; 4];
+            self.ring_losses = 0;
+            self.ewma_loss = 0.0;
+            self.p_g2b = 0.0;
+            self.p_b2g = 1.0;
+            self.ewma_burst_len = 1.0;
+            self.current_burst_len = 0;
+            self.recent_max_burst = 0;
+            self.in_bad_state = false;
+            self.clean_streak = self.config.clean_hold_packets;
+            return;
+        }
+
+        self.ewma_loss = clamped_loss;
+        self.recent_max_burst = recent_max_burst;
+        self.clean_streak = 0;
+        if recent_max_burst >= 2 {
+            self.ewma_burst_len = f64::from(recent_max_burst).clamp(1.0, 64.0);
+            self.p_b2g = (1.0 / self.ewma_burst_len).clamp(0.02, 1.0);
+            self.p_g2b =
+                ((clamped_loss * self.p_b2g) / (1.0 - clamped_loss).max(0.05)).clamp(0.0, 1.0);
+        } else {
+            self.ewma_burst_len = 1.0;
+            self.p_b2g = 1.0;
+            self.p_g2b = clamped_loss;
+        }
+    }
+
+    /// Returns the exact recent loss rate over the last up to 256 finalized packets.
+    #[inline]
+    pub fn window_loss_rate(&self) -> f64 {
+        if self.ring_filled == 0 {
+            0.0
+        } else {
+            f64::from(self.ring_losses) / f64::from(self.ring_filled)
+        }
+    }
+
+    /// Returns the effective estimated loss rate (fast-attack max of EWMA, window UCB, and Markov steady state).
+    #[inline]
+    pub fn estimated_loss_rate(&self) -> f64 {
+        let win_p = self.window_loss_rate();
+        // Upper confidence bound for finite-window binomial estimation prevents
+        // premature parity undershoot during brief low-loss statistical dips.
+        let win_ucb = if self.ring_losses > 0 && self.ring_filled > 0 {
+            let n = f64::from(self.ring_filled);
+            let se = (win_p * (1.0 - win_p) / n).sqrt();
+            (win_p + 1.5 * se).min(1.0)
+        } else {
+            win_p
+        };
+        let markov = if self.p_g2b + self.p_b2g > 1e-9 {
+            self.p_g2b / (self.p_g2b + self.p_b2g)
+        } else {
+            0.0
+        };
+        win_ucb
+            .max(self.ewma_loss)
+            .max(markov * 0.8)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Estimated transition probability `P(Good -> Bad)`.
+    #[inline]
+    pub const fn p_good_to_bad(&self) -> f64 {
+        self.p_g2b
+    }
+
+    /// Estimated transition probability `P(Bad -> Good)`.
+    #[inline]
+    pub const fn p_bad_to_good(&self) -> f64 {
+        self.p_b2g
+    }
+
+    /// Estimated mean burst loss length (`>= 1.0`).
+    #[inline]
+    pub fn estimated_mean_burst(&self) -> f64 {
+        let from_markov = if self.p_b2g > 0.02 {
+            1.0 / self.p_b2g
+        } else {
+            50.0
+        };
+        self.ewma_burst_len.max(from_markov).clamp(1.0, 64.0)
+    }
+
+    /// Peak burst length observed in the current loss episode.
+    #[inline]
+    pub const fn recent_max_burst(&self) -> u32 {
+        self.recent_max_burst
+    }
+
+    /// Total finalized packets counted as delivered.
+    #[inline]
+    pub const fn total_delivered(&self) -> u64 {
+        self.total_delivered
+    }
+
+    /// Total finalized packets counted as lost.
+    #[inline]
+    pub const fn total_lost(&self) -> u64 {
+        self.total_lost
+    }
+
+    /// Computes optimal `(data_k, parity_m)` for the current channel state.
+    ///
+    /// - Outputs `parity_m == 0` when the link is clean (zero recent losses and expired hold).
+    /// - Ramps `parity_m` immediately on the first detected loss or burst to achieve
+    ///   near-100% 0-RTT FEC recovery probability.
+    pub fn recommend_fec(&self, data_k: u8) -> FecRecommendation {
+        let loss_rate = self.estimated_loss_rate();
+        let mean_burst = self.estimated_mean_burst();
+
+        let is_clean = self.ring_losses == 0
+            && self.ewma_loss < 0.0005
+            && self.recent_max_burst == 0
+            && self.clean_streak >= self.config.clean_hold_packets;
+
+        if data_k == 0 || is_clean {
+            return FecRecommendation {
+                data_k,
+                parity_m: 0,
+                estimated_loss_rate: loss_rate,
+                estimated_mean_burst: mean_burst,
+            };
+        }
+
+        let k = f64::from(data_k);
+        let p = loss_rate.clamp(0.001, 0.45);
+        let z = self.config.fec_sigma_z;
+
+        // Solve self-consistent binomial tail bound:
+        // M >= N*p + z * sqrt(N * p * (1 - p)), where N = K + M.
+        let mut n_est = k / (1.0 - p);
+        let mut m_rand = 1.0_f64;
+        for _ in 0..3 {
+            let mu = n_est * p;
+            let sigma = (n_est * p * (1.0 - p)).sqrt();
+            m_rand = (mu + z * sigma).ceil();
+            n_est = k + m_rand;
+        }
+        // Extra safety symbol when non-trivial loss is active.
+        if p >= 0.01 {
+            m_rand += 1.0;
+        }
+
+        // Gilbert-Elliott burst protection: cover observed peak burst + expected burst tail.
+        let m_burst = if self.recent_max_burst >= 2 || mean_burst > 1.35 {
+            let expected_burst_events = (n_est * self.p_g2b).max(1.0);
+            let burst_tail = (expected_burst_events * mean_burst).ceil();
+            f64::from(self.recent_max_burst + 1).max(burst_tail)
+        } else {
+            f64::from(self.recent_max_burst)
+        };
+
+        let ratio_cap = (k * self.config.max_overhead_ratio).ceil().max(1.0);
+        let max_m = f64::from(self.config.max_parity_m).min(ratio_cap);
+        let parity_m = m_rand.max(m_burst).clamp(1.0, max_m) as u8;
+
+        FecRecommendation {
+            data_k,
+            parity_m,
+            estimated_loss_rate: loss_rate,
+            estimated_mean_burst: mean_burst,
+        }
+    }
+}
+
+/// Configuration for [`UspCc`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UspCcConfig {
+    /// Link profile controlling target queueing budget (`LAN < 0.5 ms`, `Wi-Fi < 3 ms`).
+    pub profile: LinkProfile,
+    /// Initial target bitrate in bits per second.
+    pub initial_bitrate_bps: u64,
+    /// Minimum floor bitrate in bits per second.
+    pub min_bitrate_bps: u64,
+    /// Maximum ceiling bitrate in bits per second.
+    pub max_bitrate_bps: u64,
+    /// Minimum evaluation interval between full delay-gradient control updates (microseconds).
+    pub control_interval_us: u64,
+    /// Multiplicative decrease factor on overuse (`0.5..=0.95`).
+    pub overuse_beta: f64,
+    /// Additive/multiplicative probe gain per second when underusing (`0.05..=2.0`).
+    pub probe_gain_per_sec: f64,
+    /// Gilbert-Elliott adaptive FEC tracker configuration.
+    pub loss_tracker: GilbertElliottConfig,
+}
+
+impl Default for UspCcConfig {
+    fn default() -> Self {
+        Self {
+            profile: LinkProfile::Auto,
+            initial_bitrate_bps: 30_000_000,
+            min_bitrate_bps: 2_000_000,
+            max_bitrate_bps: 200_000_000,
+            control_interval_us: 8_000,
+            overuse_beta: 0.85,
+            probe_gain_per_sec: 0.45,
+            loss_tracker: GilbertElliottConfig::default(),
+        }
+    }
+}
+
+/// Feedback summary fed back from receiver to sender (mirrors USP `FeedbackAck`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CcFeedback {
+    /// Receiver timestamp (microseconds) when feedback was generated.
+    pub recv_ts_us: u64,
+    /// Estimated queuing delay in microseconds.
+    pub queue_delay_us: f64,
+    /// Estimated delay gradient slope (ms queue / ms elapsed).
+    pub delay_gradient: f64,
+    /// Measured receiver delivery rate in bits per second.
+    pub delivery_rate_bps: u64,
+    /// Estimated packet loss rate (`0.0..=1.0`).
+    pub loss_rate: f64,
+    /// Recent maximum consecutive burst length.
+    pub recent_max_burst: u32,
+}
+
+/// Read-only snapshot of the controller's live state and encoder guidance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CcSnapshot {
+    /// Current target media bitrate (bits per second).
+    pub target_bitrate_bps: u64,
+    /// Suggested encoder QP delta (`< 0` sharper, `> 0` compress harder to drain queue).
+    pub suggested_qp_delta: i8,
+    /// Current congestion detector state.
+    pub state: BandwidthState,
+    /// Active target queueing budget in microseconds (`<= 500` on LAN, `<= 3000` on Wi-Fi).
+    pub target_queue_us: f64,
+    /// EWMA-smoothed estimated queuing delay in microseconds.
+    pub smoothed_queue_us: f64,
+    /// Kalman-filtered inter-group delay gradient in microseconds.
+    pub kalman_gradient_us: f64,
+    /// OLS trendline slope of queuing delay (dimensionless: queue growth per elapsed time).
+    pub trendline_slope: f64,
+    /// Measured delivery rate over recent sliding window (bits per second).
+    pub delivery_rate_bps: u64,
+    /// Estimated packet loss rate (`0.0..=1.0`).
+    pub loss_rate: f64,
+    /// Estimated mean burst length.
+    pub mean_burst_len: f64,
+}
+
+const TREND_WINDOW: usize = 16;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TrendSample {
+    t_ms: f64,
+    q_ms: f64,
+}
+
+/// USP-CC Delay-Gradient Zero-Queue Congestion Controller with integrated
+/// Gilbert-Elliott adaptive FEC tracker.
+#[derive(Debug, Clone)]
+pub struct UspCc {
+    config: UspCcConfig,
+    loss_tracker: GilbertElliottTracker,
+
+    // Bitrate & QP control state:
+    target_bitrate_bps: u64,
+    suggested_qp_delta: i8,
+    state: BandwidthState,
+    last_cut_ts_us: u64,
+    prev_smoothed_queue_us: f64,
+
+    // Clock-offset-free OWD & queuing delay estimator:
+    owd_initialized: bool,
+    owd_anchor_u32: u32,
+    min_rel_owd_us: i64,
+    window_min_owd_us: i64,
+    prev_window_min_owd_us: i64,
+    window_min_reset_ts_us: u64,
+    epoch_min_owd_us: i64,
+    floor_windows_elapsed: u8,
+    smoothed_queue_us: f64,
+    jitter_floor_us: f64,
+    target_queue_us: f64,
+
+    // Packet-group tracking for Kalman + OLS trendline:
+    last_group_frame_id: u32,
+    last_group_send_ts_u32: u32,
+    last_group_recv_ts_us: u64,
+    last_control_ts_us: u64,
+    group_min_queue_us: f64,
+
+    // 1D Kalman filter state for inter-group delay gradient:
+    kalman_gradient_us: f64,
+    kalman_p: f64,
+    kalman_r_var: f64,
+
+    // Fixed-size circular buffer for OLS trendline (zero heap allocation):
+    trend_origin_ts_us: u64,
+    trend_ring: [TrendSample; TREND_WINDOW],
+    trend_head: usize,
+    trend_len: usize,
+    trendline_slope: f64,
+
+    // Sliding delivery-rate measurement:
+    rate_window_start_us: u64,
+    rate_window_bytes: u64,
+    delivery_rate_bps: u64,
+}
+
+impl Default for UspCc {
+    fn default() -> Self {
+        Self::new(UspCcConfig::default())
+    }
+}
+
+impl UspCc {
+    /// Creates a new congestion controller with zero heap allocations.
+    pub fn new(config: UspCcConfig) -> Self {
+        let initial_target_queue_us = match config.profile {
+            LinkProfile::Lan | LinkProfile::Auto => 400.0,
+            LinkProfile::Wifi => 1_800.0,
+        };
+        let initial_bitrate = config
+            .initial_bitrate_bps
+            .clamp(config.min_bitrate_bps, config.max_bitrate_bps);
+
+        Self {
+            config,
+            loss_tracker: GilbertElliottTracker::new(config.loss_tracker),
+            target_bitrate_bps: initial_bitrate,
+            suggested_qp_delta: 0,
+            state: BandwidthState::Normal,
+            last_cut_ts_us: 0,
+            prev_smoothed_queue_us: 0.0,
+            owd_initialized: false,
+            owd_anchor_u32: 0,
+            min_rel_owd_us: 0,
+            window_min_owd_us: i64::MAX,
+            prev_window_min_owd_us: i64::MAX,
+            window_min_reset_ts_us: 0,
+            epoch_min_owd_us: i64::MAX,
+            floor_windows_elapsed: 0,
+            smoothed_queue_us: 0.0,
+            jitter_floor_us: 0.0,
+            target_queue_us: initial_target_queue_us,
+            last_group_frame_id: 0,
+            last_group_send_ts_u32: 0,
+            last_group_recv_ts_us: 0,
+            last_control_ts_us: 0,
+            group_min_queue_us: f64::INFINITY,
+            kalman_gradient_us: 0.0,
+            kalman_p: 100.0,
+            kalman_r_var: 250.0,
+            trend_origin_ts_us: 0,
+            trend_ring: [TrendSample::default(); TREND_WINDOW],
+            trend_head: 0,
+            trend_len: 0,
+            trendline_slope: 0.0,
+            rate_window_start_us: 0,
+            rate_window_bytes: 0,
+            delivery_rate_bps: initial_bitrate,
+        }
+    }
+
+    /// Hot-path per-packet observation (`O(1)`, zero allocations).
+    ///
+    /// Updates the Gilbert-Elliott loss/burst tracker, relative OWD queuing
+    /// delay, and delivery-rate accumulator on every packet; runs the full
+    /// Kalman + OLS trendline bitrate update once per frame/control interval.
+    #[inline]
+    pub fn on_packet_received(&mut self, meta: PacketMeta, recv_ts_us: u64, payload_bytes: usize) {
+        self.loss_tracker.on_packet_seq(meta.packet_seq);
+
+        let recv_u32 = recv_ts_us as u32;
+        if !self.owd_initialized {
+            self.owd_initialized = true;
+            self.owd_anchor_u32 = recv_u32.wrapping_sub(meta.capture_ts_us);
+            self.min_rel_owd_us = 0;
+            self.window_min_owd_us = 0;
+            self.prev_window_min_owd_us = 0;
+            self.epoch_min_owd_us = 0;
+            self.floor_windows_elapsed = 0;
+            self.window_min_reset_ts_us = recv_ts_us;
+            self.last_group_frame_id = meta.frame_id_u24();
+            self.last_group_send_ts_u32 = meta.capture_ts_us;
+            self.last_group_recv_ts_us = recv_ts_us;
+            self.last_control_ts_us = recv_ts_us;
+            self.trend_origin_ts_us = recv_ts_us;
+            self.rate_window_start_us = recv_ts_us;
+            self.rate_window_bytes = payload_bytes as u64;
+            return;
+        }
+
+        // Clock-offset-independent relative OWD in signed microseconds.
+        let rel_owd_us = i64::from(
+            recv_u32
+                .wrapping_sub(meta.capture_ts_us)
+                .wrapping_sub(self.owd_anchor_u32)
+                .cast_signed(),
+        );
+        if rel_owd_us < self.min_rel_owd_us {
+            self.min_rel_owd_us = rel_owd_us;
+        }
+        if rel_owd_us < self.window_min_owd_us {
+            self.window_min_owd_us = rel_owd_us;
+        }
+        // Rotate 500 ms propagation+serialization floor sub-window:
+        // - If two consecutive 500 ms sub-windows share the same OWD floor (within 50 us,
+        //   shift <= 2 ms), recalibrate immediately (handles link-speed serialization shifts like
+        //   1 Gbps -> 20 Mbps even with jitter or 1-MTU pacing bursts).
+        // - Every 10 sub-windows (5 s), unconditionally refresh from the 5 s minimum to track clock skew.
+        if recv_ts_us.saturating_sub(self.window_min_reset_ts_us) >= 500_000 {
+            if self.window_min_owd_us < self.epoch_min_owd_us {
+                self.epoch_min_owd_us = self.window_min_owd_us;
+            }
+            self.floor_windows_elapsed = self.floor_windows_elapsed.saturating_add(1);
+
+            let stable_floor = self.prev_window_min_owd_us != i64::MAX
+                && self.window_min_owd_us.abs_diff(self.prev_window_min_owd_us) <= 50
+                && self.window_min_owd_us.saturating_sub(self.min_rel_owd_us) <= 2_000;
+            if stable_floor {
+                self.min_rel_owd_us = self.window_min_owd_us;
+                self.epoch_min_owd_us = self.window_min_owd_us;
+                self.floor_windows_elapsed = 0;
+            } else if self.floor_windows_elapsed >= 10 {
+                self.min_rel_owd_us = self.epoch_min_owd_us;
+                self.epoch_min_owd_us = rel_owd_us;
+                self.floor_windows_elapsed = 0;
+            }
+
+            self.prev_window_min_owd_us = self.window_min_owd_us;
+            self.window_min_owd_us = rel_owd_us;
+            self.window_min_reset_ts_us = recv_ts_us;
+        }
+
+        let queue_us = (rel_owd_us - self.min_rel_owd_us).max(0) as f64;
+        if queue_us < self.group_min_queue_us {
+            self.group_min_queue_us = queue_us;
+        }
+
+        // Fast delivery-rate window (50 ms).
+        self.rate_window_bytes += payload_bytes as u64;
+        let rate_dt = recv_ts_us.saturating_sub(self.rate_window_start_us);
+        if rate_dt >= 50_000 {
+            let measured_bps = (self.rate_window_bytes.saturating_mul(8_000_000)) / rate_dt;
+            if self.delivery_rate_bps == 0 {
+                self.delivery_rate_bps = measured_bps;
+            } else {
+                // Fast downward tracking on bandwidth drop, smooth upward tracking.
+                if measured_bps < self.delivery_rate_bps {
+                    self.delivery_rate_bps = (self.delivery_rate_bps * 3 + measured_bps * 7) / 10;
+                } else {
+                    self.delivery_rate_bps = (self.delivery_rate_bps * 7 + measured_bps * 3) / 10;
+                }
+            }
+            self.rate_window_start_us = recv_ts_us;
+            self.rate_window_bytes = 0;
+        }
+
+        // Trigger full Kalman + trendline control step at frame boundaries or control_interval_us.
+        let frame_changed = meta.frame_id_u24() != self.last_group_frame_id;
+        let is_eof = (meta.flags & FLAG_END_OF_FRAME) != 0;
+        let dt_control = recv_ts_us.saturating_sub(self.last_control_ts_us);
+        if (frame_changed || is_eof) && dt_control >= self.config.control_interval_us {
+            self.run_control_step(
+                meta.frame_id_u24(),
+                meta.capture_ts_us,
+                recv_ts_us,
+                queue_us,
+            );
+        }
+    }
+
+    /// Cold-ish per-frame/interval Kalman + OLS trendline update and bitrate controller.
+    fn run_control_step(
+        &mut self,
+        frame_id: u32,
+        send_ts_u32: u32,
+        recv_ts_us: u64,
+        latest_queue_us: f64,
+    ) {
+        let send_delta_us = f64::from(
+            send_ts_u32
+                .wrapping_sub(self.last_group_send_ts_u32)
+                .cast_signed(),
+        );
+        let recv_delta_us = recv_ts_us.saturating_sub(self.last_group_recv_ts_us) as f64;
+        let dt_us = recv_ts_us.saturating_sub(self.last_control_ts_us);
+
+        // Inter-group delay delta (positive = queue growing).
+        let delay_delta_us = if send_delta_us > 0.0 && send_delta_us < 1_000_000.0 {
+            recv_delta_us - send_delta_us
+        } else {
+            0.0
+        };
+
+        // 1D Kalman update on inter-group delay gradient.
+        let q_noise = 10.0; // process noise variance (us^2)
+        let p_pred = self.kalman_p + q_noise;
+        let innovation = delay_delta_us - self.kalman_gradient_us;
+        self.kalman_r_var =
+            (0.9 * self.kalman_r_var + 0.1 * innovation * innovation).clamp(25.0, 25_000_000.0);
+        let gain = p_pred / (p_pred + self.kalman_r_var);
+        self.kalman_gradient_us += gain * innovation;
+        self.kalman_p = (1.0 - gain) * p_pred;
+
+        // Standing-queue estimator (LEDBAT/Copa min-filter within each packet group):
+        // symmetric random jitter bounces around the floor while real bottleneck
+        // queueing lifts the entire group's minimum OWD.
+        self.prev_smoothed_queue_us = self.smoothed_queue_us;
+        let min_q = if self.group_min_queue_us.is_finite() {
+            self.group_min_queue_us
+        } else {
+            latest_queue_us
+        };
+        let obs_queue_us = 0.85 * min_q + 0.15 * latest_queue_us;
+        self.group_min_queue_us = f64::INFINITY;
+        self.smoothed_queue_us += 0.30 * (obs_queue_us - self.smoothed_queue_us);
+
+        // Auto-detect LAN vs Wi-Fi jitter floor when profile == Auto.
+        if self.config.profile == LinkProfile::Auto {
+            let abs_delta = delay_delta_us.abs().min(5_000.0);
+            self.jitter_floor_us += 0.05 * (abs_delta - self.jitter_floor_us);
+            self.target_queue_us = if self.jitter_floor_us > 700.0 {
+                1_800.0
+            } else {
+                400.0
+            };
+        }
+
+        // Push into 16-sample OLS trendline ring and compute slope.
+        let elapsed_ms = recv_ts_us.saturating_sub(self.trend_origin_ts_us) as f64 / 1000.0;
+        self.trend_ring[self.trend_head] = TrendSample {
+            t_ms: elapsed_ms,
+            q_ms: self.smoothed_queue_us / 1000.0,
+        };
+        self.trend_head = (self.trend_head + 1) % TREND_WINDOW;
+        if self.trend_len < TREND_WINDOW {
+            self.trend_len += 1;
+        }
+        self.trendline_slope = self.compute_trendline_slope();
+
+        self.apply_rate_control(dt_us, recv_ts_us);
+
+        self.last_group_frame_id = frame_id;
+        self.last_group_send_ts_u32 = send_ts_u32;
+        self.last_group_recv_ts_us = recv_ts_us;
+        self.last_control_ts_us = recv_ts_us;
+    }
+
+    /// Applies sender-side feedback received in a USP `FeedbackAck` packet.
+    ///
+    /// Propagates delay gradient, delivery rate, loss rate, and burst telemetry
+    /// into the bitrate controller and adaptive FEC tracker with zero heap allocations.
+    pub fn on_feedback(&mut self, fb: CcFeedback) {
+        let dt_us = fb
+            .recv_ts_us
+            .saturating_sub(self.last_control_ts_us)
+            .max(self.config.control_interval_us);
+        self.prev_smoothed_queue_us = self.smoothed_queue_us;
+        self.smoothed_queue_us = fb.queue_delay_us.max(0.0);
+        self.trendline_slope = fb.delay_gradient;
+        if fb.delivery_rate_bps > 0 {
+            self.delivery_rate_bps = fb.delivery_rate_bps;
+        }
+        self.loss_tracker
+            .apply_remote_feedback(fb.loss_rate, fb.recent_max_burst);
+        self.apply_rate_control(dt_us, fb.recv_ts_us);
+        self.last_control_ts_us = fb.recv_ts_us;
+    }
+
+    /// Computes ordinary least-squares slope of `q_ms` over `t_ms` in the ring window.
+    fn compute_trendline_slope(&self) -> f64 {
+        if self.trend_len < 3 {
+            return 0.0;
+        }
+        let n = self.trend_len as f64;
+        let mut sum_t = 0.0;
+        let mut sum_q = 0.0;
+        for sample in &self.trend_ring[..self.trend_len] {
+            sum_t += sample.t_ms;
+            sum_q += sample.q_ms;
+        }
+        let mean_t = sum_t / n;
+        let mean_q = sum_q / n;
+
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for sample in &self.trend_ring[..self.trend_len] {
+            let dt = sample.t_ms - mean_t;
+            num += dt * (sample.q_ms - mean_q);
+            den += dt * dt;
+        }
+        if den <= 1e-9 { 0.0 } else { num / den }
+    }
+
+    /// Zero-queue bitrate and QP control law.
+    fn apply_rate_control(&mut self, dt_us: u64, now_us: u64) {
+        let dt_sec = (dt_us as f64 / 1_000_000.0).clamp(0.001, 0.25);
+        let q = self.smoothed_queue_us;
+        let budget = self.target_queue_us;
+
+        let overusing = q > budget
+            || (self.trendline_slope > 0.05 && q > 0.35 * budget)
+            || (self.kalman_gradient_us > 0.25 * budget && q > 0.30 * budget);
+        let underusing = q < 0.45 * budget && self.trendline_slope <= 0.015;
+
+        if overusing {
+            let entering_overuse = self.state != BandwidthState::Overusing;
+            self.state = BandwidthState::Overusing;
+            let queue_growing =
+                q > self.prev_smoothed_queue_us + 20.0 || self.trendline_slope > 0.02;
+            let since_last_cut = now_us.saturating_sub(self.last_cut_ts_us);
+            let should_cut = entering_overuse
+                || (queue_growing && since_last_cut >= 60_000)
+                || (q > 3.0 * budget && since_last_cut >= 180_000);
+
+            if should_cut {
+                let stepped = ((self.target_bitrate_bps as f64) * self.config.overuse_beta) as u64;
+                let next_bps = if self.delivery_rate_bps > 0 {
+                    // Anchor toward 88% of measured bottleneck delivery rate on initial step-down
+                    // so a 1 Gbps -> 20 Mbps drop drains immediately without spiraling below capacity.
+                    let drain_target = ((self.delivery_rate_bps as f64) * 0.88) as u64;
+                    if q > 1.5 * budget && self.target_bitrate_bps > drain_target {
+                        stepped.min(drain_target)
+                    } else {
+                        stepped
+                    }
+                } else {
+                    stepped
+                };
+                self.target_bitrate_bps =
+                    next_bps.clamp(self.config.min_bitrate_bps, self.config.max_bitrate_bps);
+                self.last_cut_ts_us = now_us;
+            }
+            self.suggested_qp_delta = (self.suggested_qp_delta + 2).min(12);
+        } else if underusing {
+            self.state = BandwidthState::Underusing;
+            let mult_inc =
+                (self.target_bitrate_bps as f64) * self.config.probe_gain_per_sec * dt_sec;
+            let add_inc = 500_000.0 * dt_sec; // minimum 500 kbps/s smooth additive ramp
+            let next_bps = self
+                .target_bitrate_bps
+                .saturating_add(mult_inc.max(add_inc) as u64);
+            self.target_bitrate_bps =
+                next_bps.clamp(self.config.min_bitrate_bps, self.config.max_bitrate_bps);
+            self.suggested_qp_delta = (self.suggested_qp_delta - 1).max(-4);
+        } else {
+            self.state = BandwidthState::Normal;
+            if self.suggested_qp_delta > 0 {
+                self.suggested_qp_delta -= 1;
+            } else if self.suggested_qp_delta < 0 {
+                self.suggested_qp_delta += 1;
+            }
+        }
+    }
+
+    /// Returns the current recommended FEC geometry for a frame with `data_k` source symbols.
+    #[inline]
+    pub fn recommend_fec(&self, data_k: u8) -> FecRecommendation {
+        self.loss_tracker.recommend_fec(data_k)
+    }
+
+    /// Borrows the embedded Gilbert-Elliott loss tracker.
+    #[inline]
+    pub const fn loss_tracker(&self) -> &GilbertElliottTracker {
+        &self.loss_tracker
+    }
+
+    /// Mutably borrows the embedded Gilbert-Elliott loss tracker (e.g. for explicit SACK updates).
+    #[inline]
+    pub fn loss_tracker_mut(&mut self) -> &mut GilbertElliottTracker {
+        &mut self.loss_tracker
+    }
+
+    /// Returns current target media bitrate in bits per second.
+    #[inline]
+    pub const fn target_bitrate_bps(&self) -> u64 {
+        self.target_bitrate_bps
+    }
+
+    /// Returns current congestion detector state.
+    #[inline]
+    pub const fn state(&self) -> BandwidthState {
+        self.state
+    }
+
+    /// Produces a feedback packet payload summarizing current receiver measurements.
+    #[inline]
+    pub fn build_feedback(&self, recv_ts_us: u64) -> CcFeedback {
+        CcFeedback {
+            recv_ts_us,
+            queue_delay_us: self.smoothed_queue_us,
+            delay_gradient: self.trendline_slope,
+            delivery_rate_bps: self.delivery_rate_bps,
+            loss_rate: self.loss_tracker.estimated_loss_rate(),
+            recent_max_burst: self.loss_tracker.recent_max_burst(),
+        }
+    }
+
+    /// Returns a complete read-only snapshot of controller state.
+    #[inline]
+    pub fn snapshot(&self) -> CcSnapshot {
+        CcSnapshot {
+            target_bitrate_bps: self.target_bitrate_bps,
+            suggested_qp_delta: self.suggested_qp_delta,
+            state: self.state,
+            target_queue_us: self.target_queue_us,
+            smoothed_queue_us: self.smoothed_queue_us,
+            kalman_gradient_us: self.kalman_gradient_us,
+            trendline_slope: self.trendline_slope,
+            delivery_rate_bps: self.delivery_rate_bps,
+            loss_rate: self.loss_tracker.estimated_loss_rate(),
+            mean_burst_len: self.loss_tracker.estimated_mean_burst(),
+        }
+    }
+}
+
+/// Scheduled transmit timestamp returned by [`SlicePacer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacingDecision {
+    /// Absolute timestamp (microseconds) at which the packet should be sent.
+    pub send_at_us: u64,
+    /// Additional wait relative to `now_us` (`send_at_us - now_us`).
+    pub delay_us: u64,
+}
+
+/// Microsecond-precision packet pacer (GCRA / EDT) that smooths bursts across
+/// slice intervals while honoring a configurable `max_burst_bytes` allowance.
+///
+/// Tracks fractional nanoseconds internally so high bitrates (1 Gbps+) pace
+/// without integer truncation drift. Zero heap allocations.
+#[derive(Debug, Clone, Copy)]
+pub struct SlicePacer {
+    pacing_rate_bps: u64,
+    slice_interval_us: u32,
+    max_burst_bytes: u32,
+    next_tx_ns: u128,
+}
+
+impl SlicePacer {
+    /// Creates a new pacer with target rate `pacing_rate_bps`, slice period `slice_interval_us`,
+    /// and burst allowance `max_burst_bytes`.
+    pub fn new(pacing_rate_bps: u64, slice_interval_us: u32, max_burst_bytes: u32) -> Self {
+        Self {
+            pacing_rate_bps: pacing_rate_bps.max(100_000),
+            slice_interval_us: slice_interval_us.max(100),
+            max_burst_bytes,
+            next_tx_ns: 0,
+        }
+    }
+
+    /// Updates pacing rate (typically `1.10 * cc.target_bitrate_bps()` for clean drain headroom).
+    #[inline]
+    pub fn set_pacing_rate_bps(&mut self, rate_bps: u64) {
+        self.pacing_rate_bps = rate_bps.max(100_000);
+    }
+
+    /// Returns the configured pacing rate in bits per second.
+    #[inline]
+    pub const fn pacing_rate_bps(&self) -> u64 {
+        self.pacing_rate_bps
+    }
+
+    /// Updates the slice interval (microseconds) across which slice bursts are spread.
+    #[inline]
+    pub fn set_slice_interval_us(&mut self, interval_us: u32) {
+        self.slice_interval_us = interval_us.max(100);
+    }
+
+    /// Resets pacing horizon (e.g. after an idle period).
+    #[inline]
+    pub fn reset(&mut self, now_us: u64) {
+        self.next_tx_ns = u128::from(now_us) * 1_000;
+    }
+
+    /// Schedules a single packet of `packet_bytes`, honoring `max_burst_bytes` via
+    /// GCRA earliest-departure-time pacing and returning its exact microsecond send time.
+    #[inline]
+    pub fn schedule_packet(&mut self, now_us: u64, packet_bytes: usize) -> PacingDecision {
+        let now_ns = u128::from(now_us) * 1_000;
+        let tat_ns = self.next_tx_ns.max(now_ns);
+
+        let burst_allowance_ns = (u128::from(self.max_burst_bytes) * 8_000_000_000u128)
+            / u128::from(self.pacing_rate_bps);
+        let tx_ns = tat_ns.saturating_sub(burst_allowance_ns).max(now_ns);
+
+        // Exact serialization duration in nanoseconds: bytes * 8 * 1e9 / rate_bps.
+        let dur_ns = (packet_bytes as u128 * 8_000_000_000u128) / u128::from(self.pacing_rate_bps);
+        self.next_tx_ns = tat_ns.saturating_add(dur_ns.max(1));
+
+        let send_at_us = (tx_ns / 1_000) as u64;
+        PacingDecision {
+            send_at_us,
+            delay_us: send_at_us.saturating_sub(now_us),
+        }
+    }
+
+    /// Spreads `packet_count` packets of a slice evenly across `slice_interval_us`
+    /// (never exceeding `pacing_rate_bps`) into caller-provided `out_send_times_us`.
+    ///
+    /// Returns the number of timestamps written (`min(packet_count, out_send_times_us.len())`).
+    /// Performs **zero heap allocations**.
+    pub fn schedule_slice_burst(
+        &mut self,
+        now_us: u64,
+        packet_count: usize,
+        avg_packet_bytes: usize,
+        out_send_times_us: &mut [u64],
+    ) -> usize {
+        let count = packet_count.min(out_send_times_us.len());
+        if count == 0 {
+            return 0;
+        }
+
+        let now_ns = u128::from(now_us) * 1_000;
+        let start_ns = self.next_tx_ns.max(now_ns);
+
+        let per_pkt_rate_ns =
+            (avg_packet_bytes as u128 * 8_000_000_000u128) / u128::from(self.pacing_rate_bps);
+        // Spread across 85% of the slice interval so the final packet arrives ahead of the next slice.
+        let slice_budget_ns = u128::from(self.slice_interval_us) * 850u128;
+        let per_pkt_slice_ns = slice_budget_ns / (count as u128);
+        let spacing_ns = per_pkt_rate_ns.max(per_pkt_slice_ns).max(1);
+
+        let mut cursor_ns = start_ns;
+        for slot in out_send_times_us.iter_mut().take(count) {
+            *slot = (cursor_ns / 1_000) as u64;
+            cursor_ns = cursor_ns.saturating_add(spacing_ns);
+        }
+        self.next_tx_ns = cursor_ns;
+        count
+    }
+}

@@ -3709,6 +3709,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbezel-stream-core"
+version = "0.2.18"
+dependencies = [
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "unbezel-stream-proto"
 version = "0.2.18"
 dependencies = [

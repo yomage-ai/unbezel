@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/unbezel-proto",
     "crates/unbezel-stream-proto",
+    "crates/unbezel-stream-core",
     "crates/unbezel-core",
     "crates/unbezel-transport",
     "crates/unbezel-platform",
@@ -74,6 +75,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 unbezel-proto = { path = "crates/unbezel-proto" }
 unbezel-stream-proto = { path = "crates/unbezel-stream-proto" }
+unbezel-stream-core = { path = "crates/unbezel-stream-core" }
 unbezel-core = { path = "crates/unbezel-core" }
 unbezel-transport = { path = "crates/unbezel-transport" }
 unbezel-platform = { path = "crates/unbezel-platform" }
