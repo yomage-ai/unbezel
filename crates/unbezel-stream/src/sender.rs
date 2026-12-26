@@ -730,11 +730,23 @@ impl UspSender {
                 .as_ref()
                 .is_some_and(|h| !h.has_pending_settle() && h.is_cpu_overloaded(now_ms));
         if cpu_overloaded_bypass {
+            if self
+                .hybrid
+                .as_ref()
+                .is_some_and(|h| h.is_frame_identical_to_prev(frame))
+            {
+                self.idle_frames += 1;
+                return Ok(SendFrameReport {
+                    is_idle: true,
+                    ..SendFrameReport::default()
+                });
+            }
             let video_rep = match captured_gpu {
                 Some(c) => self.send_video_captured_frame(c)?,
                 None => self.send_view_as_video(frame, capture_ts_us)?,
             };
             if let Some(hybrid) = self.hybrid.as_mut() {
+                hybrid.sync_prev_frame(frame);
                 hybrid.mark_video_fallback_for_settle();
             }
             return Ok(video_rep);

@@ -440,6 +440,48 @@ impl HybridEncoder {
         &self.config
     }
 
+    /// Returns `true` when `curr` is byte-identical to the encoder's retained previous frame.
+    ///
+    /// Zero heap allocations; used to guarantee 0-byte `Idle` frames on static screens even while
+    /// the CPU overload circuit breaker is cooling down.
+    #[inline]
+    pub fn is_frame_identical_to_prev(&self, curr: FrameView<'_>) -> bool {
+        if !self.has_prev_frame
+            || curr.width != self.width
+            || curr.height != self.height
+            || curr.format != self.format
+        {
+            return false;
+        }
+        let row_bytes = (self.width as usize) * 4;
+        if curr.stride == row_bytes {
+            let total = row_bytes * (self.height as usize);
+            return curr.pixels.len() >= total
+                && self.prev_frame.len() >= total
+                && curr.pixels[..total] == self.prev_frame[..total];
+        }
+        for y in 0..self.height {
+            let src_off = (y as usize) * curr.stride;
+            let dst_off = (y as usize) * row_bytes;
+            if curr.pixels.get(src_off..src_off + row_bytes)
+                != self.prev_frame.get(dst_off..dst_off + row_bytes)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Updates the encoder's retained previous frame copy to `curr` without running lossless tile
+    /// encoding (e.g. after CPU overload bypass routed a motion frame to hardware video).
+    /// Zero heap allocations.
+    pub fn sync_prev_frame(&mut self, curr: FrameView<'_>) {
+        if curr.width == self.width && curr.height == self.height && curr.format == self.format {
+            copy_frame_into_tight(&mut self.prev_frame, curr);
+            self.has_prev_frame = true;
+        }
+    }
+
     /// Returns `true` when video-routed or fallback tiles are waiting to settle back to
     /// 4:4:4 lossless `SettleRefine` tiles.
     #[inline]

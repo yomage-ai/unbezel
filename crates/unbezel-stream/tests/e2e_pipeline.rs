@@ -2563,3 +2563,90 @@ fn e2e_usp_full_pipeline_over_wan_encrypted_relay() {
     receiver.shutdown();
     relay_server.shutdown();
 }
+
+#[test]
+fn cpu_overload_breaker_still_settles_to_lossless_and_emits_zero_byte_idle() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let width = 640u32;
+    let height = 416u32;
+    let fps = 60u32;
+    let creds = test_credentials(97);
+
+    let enc_cfg = EncodeConfig::low_latency(width, height, fps, VideoCodec::Hevc);
+    let encoder = SyntheticVideoEncoder::new(enc_cfg).expect("synthetic encoder");
+    let decoder =
+        SyntheticVideoDecoder::new(DecodeConfig::low_latency(width, height, VideoCodec::Hevc))
+            .expect("synthetic decoder");
+
+    let mut sender_cfg = SenderConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    sender_cfg.initial_mtu = 8952;
+    // Deliberately aggressive breaker config (1 strike, 0 us budget) so the breaker trips
+    // deterministically on the first motion frame even on fast release machines.
+    sender_cfg.hybrid.cpu_overload.pass_budget_us = 0;
+    sender_cfg.hybrid.cpu_overload.per_tile_budget_us = 0;
+    sender_cfg.hybrid.cpu_overload.strike_limit = 1;
+    sender_cfg.hybrid.cpu_overload.cooldown_ms = 60_000;
+
+    let mut recv_cfg = ReceiverConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    recv_cfg.max_symbol_bytes = 8952;
+
+    let (mut sender, mut receiver) = bind_loopback_pair(
+        &sender_cfg,
+        &recv_cfg,
+        &creds,
+        Some(Box::new(encoder)),
+        Some(Box::new(decoder)),
+    );
+
+    let mut scene = DesktopScene::new(width, height, HybridPixelFormat::Bgra8);
+    // Frame 0: initial desktop frame -> trips breaker immediately.
+    scene.render_ide(0, 0, false, None, Some(0));
+    let _ = sender
+        .send_desktop_frame(scene.view(), &[], monotonic_now_us() as u32)
+        .unwrap();
+    let _ = receiver.poll_frame(Duration::from_secs(1)).unwrap();
+
+    // Frame 1: changed frame while breaker is tripped -> routes via HW video bypass and arms settle.
+    scene.render_ide(0, 0, false, None, Some(1));
+    let rep1 = sender
+        .send_desktop_frame(scene.view(), &[], monotonic_now_us() as u32)
+        .unwrap();
+    assert!(!rep1.is_idle);
+    let rx1 = receiver
+        .poll_frame(Duration::from_secs(1))
+        .unwrap()
+        .expect("video bypass frame must arrive");
+    assert!(matches!(rx1, ReceivedFrame::Video { .. }));
+
+    // Frame 2: static frame -> runs lossless SettleRefine cleanly (0 pixel errors).
+    let rep2 = sender
+        .send_desktop_frame(scene.view(), &[], monotonic_now_us() as u32)
+        .unwrap();
+    assert!(!rep2.is_idle);
+    let rx2 = receiver
+        .poll_frame(Duration::from_secs(1))
+        .unwrap()
+        .expect("settle frame must arrive");
+    assert!(matches!(rx2, ReceivedFrame::Desktop { .. }));
+    assert_eq!(
+        count_pixel_errors(scene.pixels(), receiver.compositor().unwrap().framebuffer()),
+        0
+    );
+
+    // Frames 3..=6: still static while breaker is STILL tripped -> must emit 0-byte Idle frames
+    // and NEVER ping-pong back to video/settle!
+    for step in 3..=6 {
+        let rep = sender
+            .send_desktop_frame(scene.view(), &[], monotonic_now_us() as u32)
+            .unwrap();
+        assert!(
+            rep.is_idle && rep.wire_bytes == 0,
+            "step {step} static screen while CPU breaker is cooling down must emit 0-byte Idle"
+        );
+    }
+
+    sender.shutdown();
+    receiver.shutdown();
+}
