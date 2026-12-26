@@ -12,11 +12,15 @@ use std::time::Duration;
 
 use crate::error::{HwError, HwResult};
 use crate::nalu::{avcc_to_annex_b, parse_annex_b_to_avcc};
-use crate::traits::{HardwareVideoDecoder, HardwareVideoEncoder, VideoCaptureSource};
+use crate::traits::{
+    AudioRenderSink, CursorCaptureSource, HardwareVideoDecoder, HardwareVideoEncoder,
+    VideoCaptureSource,
+};
 use crate::types::{
-    BitDepth, BitstreamFormat, CaptureConfig, CapturedFrame, ChromaFormat, DecodeConfig,
-    DecodedFrame, EncodeConfig, EncodedSlice, FrameSurface, GpuComposeTiming, GpuPresentTiming,
-    NativeSurfaceHandle, ParameterSets, PixelFormat, VideoCodec, monotonic_now_us,
+    BitDepth, BitstreamFormat, CaptureConfig, CapturedFrame, ChromaFormat, CursorCaptureConfig,
+    CursorSnapshot, DecodeConfig, DecodedFrame, EncodeConfig, EncodedSlice, FrameSurface,
+    GpuComposeTiming, GpuPresentTiming, NativeSurfaceHandle, ParameterSets, PixelFormat,
+    VideoCodec, monotonic_now_us,
 };
 
 #[allow(unsafe_code)]
@@ -377,11 +381,27 @@ mod ffi {
             fps: u32,
             pixfmt: u32,
             show_cursor: u8,
+            capture_audio: u8,
             queue_depth: u32,
             out_handle: *mut *mut c_void,
             err_buf: *mut c_char,
             err_buf_len: usize,
         ) -> i32;
+        fn unbezel_sck_stream_drain_audio(
+            handle: *mut c_void,
+            out_pcm: *mut i16,
+            max_samples: usize,
+        ) -> usize;
+        fn unbezel_mac_audio_out_create(out_handle: *mut *mut c_void) -> i32;
+        fn unbezel_mac_audio_out_write(handle: *mut c_void, pcm: *const i16, sample_count: usize);
+        fn unbezel_mac_audio_out_set_muted(handle: *mut c_void, muted: u8);
+        fn unbezel_mac_audio_out_destroy(handle: *mut c_void);
+        fn unbezel_mac_cursor_capture(
+            last_shape_id: u64,
+            out_meta: *mut RawMacCursorOut,
+            out_bgra_buf: *mut u8,
+            out_bgra_cap: usize,
+        ) -> u8;
         fn unbezel_sck_stream_next_frame(
             handle: *mut c_void,
             timeout_ms: u32,
@@ -1174,7 +1194,95 @@ mod ffi {
         }
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct RawMacCursorOut {
+        pub(super) global_x: f64,
+        pub(super) global_y: f64,
+        pub(super) visible: u8,
+        pub(super) has_pixels: u8,
+        pub(super) width: u16,
+        pub(super) height: u16,
+        pub(super) hotspot_x: u16,
+        pub(super) hotspot_y: u16,
+        pub(super) shape_id: u64,
+    }
+
+    pub(super) struct MacAudioOutHandle {
+        ptr: NonNull<c_void>,
+    }
+
+    // SAFETY: Underlying C struct synchronizes ring buffer access via pthread_mutex and atomics.
+    unsafe impl Send for MacAudioOutHandle {}
+    // SAFETY: `set_muted` uses an atomic bool; `write` locks its internal mutex.
+    unsafe impl Sync for MacAudioOutHandle {}
+
+    impl Drop for MacAudioOutHandle {
+        fn drop(&mut self) {
+            // SAFETY: Synchronously stops and disposes the AudioQueue handle.
+            unsafe { unbezel_mac_audio_out_destroy(self.ptr.as_ptr()) };
+        }
+    }
+
+    impl MacAudioOutHandle {
+        pub(super) fn create() -> HwResult<Self> {
+            let mut raw: *mut c_void = ptr::null_mut();
+            // SAFETY: Writes an owned handle pointer on status == 0.
+            let st = unsafe { unbezel_mac_audio_out_create(&raw mut raw) };
+            if st != 0 {
+                return Err(HwError::Backend {
+                    code: st,
+                    message: format!("macOS AudioQueue output init failed (OSStatus {st})"),
+                });
+            }
+            let ptr = NonNull::new(raw).ok_or_else(|| HwError::Backend {
+                code: -1,
+                message: "macOS AudioQueue output returned null handle".to_owned(),
+            })?;
+            Ok(Self { ptr })
+        }
+
+        pub(super) fn write(&self, pcm: &[i16]) {
+            if pcm.is_empty() {
+                return;
+            }
+            // SAFETY: `self.ptr` is live and `pcm` is valid for `pcm.len()` elements.
+            unsafe { unbezel_mac_audio_out_write(self.ptr.as_ptr(), pcm.as_ptr(), pcm.len()) };
+        }
+
+        pub(super) fn set_muted(&self, muted: bool) {
+            // SAFETY: `self.ptr` is live; updates atomic mute flag.
+            unsafe { unbezel_mac_audio_out_set_muted(self.ptr.as_ptr(), u8::from(muted)) };
+        }
+    }
+
+    pub(super) fn capture_mac_cursor(
+        last_shape_id: u64,
+        scratch: &mut [u8],
+    ) -> Option<(RawMacCursorOut, usize)> {
+        let mut meta = RawMacCursorOut::default();
+        // SAFETY: `meta` and `scratch` are valid for the duration of the FFI call.
+        let ok = unsafe {
+            unbezel_mac_cursor_capture(
+                last_shape_id,
+                &raw mut meta,
+                scratch.as_mut_ptr(),
+                scratch.len(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let byte_len = if meta.has_pixels != 0 {
+            usize::from(meta.width) * usize::from(meta.height) * 4
+        } else {
+            0
+        };
+        Some((meta, byte_len.min(scratch.len())))
+    }
+
     impl SckStreamHandle {
+        #[allow(clippy::too_many_arguments)]
         pub(super) fn start(
             display_index: u32,
             req_width: u32,
@@ -1182,6 +1290,7 @@ mod ffi {
             fps: u32,
             pixel_format: PixelFormat,
             show_cursor: bool,
+            capture_audio: bool,
             queue_depth: u32,
         ) -> HwResult<Self> {
             let mut raw: *mut c_void = ptr::null_mut();
@@ -1195,6 +1304,7 @@ mod ffi {
                     fps,
                     pixfmt_to_id(pixel_format),
                     u8::from(show_cursor),
+                    u8::from(capture_audio),
                     queue_depth,
                     &raw mut raw,
                     err_buf.as_mut_ptr(),
@@ -1212,6 +1322,18 @@ mod ffi {
                 HwError::Capture("sck_stream_start returned null handle".to_owned())
             })?;
             Ok(Self { ptr })
+        }
+
+        pub(super) fn drain_audio(&mut self, out_pcm: &mut Vec<i16>) -> usize {
+            let mut tmp = [0i16; 3_840];
+            // SAFETY: `self.ptr` is live and `tmp` has capacity 3840 i16 samples.
+            let n = unsafe {
+                unbezel_sck_stream_drain_audio(self.ptr.as_ptr(), tmp.as_mut_ptr(), tmp.len())
+            };
+            if n > 0 {
+                out_pcm.extend_from_slice(&tmp[..n]);
+            }
+            n
         }
 
         pub(super) fn next_frame(&mut self, timeout_ms: u32) -> HwResult<SckRawFrame> {
@@ -2298,6 +2420,7 @@ impl VideoCaptureSource for MacSckCaptureSource {
             self.config.fps,
             self.config.pixel_format,
             self.config.show_cursor,
+            self.config.capture_audio,
             self.config.queue_depth,
         )?;
         self.handle = Some(stream);
@@ -2337,7 +2460,137 @@ impl VideoCaptureSource for MacSckCaptureSource {
         })
     }
 
+    fn drain_audio_pcm(&mut self, out_pcm_i16: &mut Vec<i16>) -> usize {
+        self.handle
+            .as_mut()
+            .map_or(0, |h| h.drain_audio(out_pcm_i16))
+    }
+
     fn is_running(&self) -> bool {
         self.handle.is_some()
+    }
+}
+
+/// Native macOS `CoreGraphics` + `AppKit` hardware cursor position & shape capturer.
+pub struct MacCursorCaptureSource {
+    cfg: CursorCaptureConfig,
+    scratch: Vec<u8>,
+}
+
+impl fmt::Debug for MacCursorCaptureSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MacCursorCaptureSource")
+            .field("cfg", &self.cfg)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MacCursorCaptureSource {
+    /// Creates a macOS hardware cursor capturer mapped onto `cfg`.
+    pub fn new(cfg: CursorCaptureConfig) -> Self {
+        Self {
+            cfg,
+            scratch: vec![0u8; 64 * 64 * 4],
+        }
+    }
+}
+
+impl CursorCaptureSource for MacCursorCaptureSource {
+    fn capture(&mut self, last_shape_id: u64) -> Option<CursorSnapshot> {
+        let (meta, byte_len) = ffi::capture_mac_cursor(last_shape_id, &mut self.scratch)?;
+        let logical_w = self.cfg.logical_width.max(1) as f64;
+        let logical_h = self.cfg.logical_height.max(1) as f64;
+        let rel_x = meta.global_x - f64::from(self.cfg.display_origin_x);
+        let rel_y = meta.global_y - f64::from(self.cfg.display_origin_y);
+        let on_display = rel_x >= 0.0 && rel_x <= logical_w && rel_y >= 0.0 && rel_y <= logical_h;
+        let stream_x = ((rel_x / logical_w).clamp(0.0, 1.0)
+            * f64::from(self.cfg.stream_width.saturating_sub(1)))
+        .round() as i32;
+        let stream_y = ((rel_y / logical_h).clamp(0.0, 1.0)
+            * f64::from(self.cfg.stream_height.saturating_sub(1)))
+        .round() as i32;
+        let bgra_pixels = if byte_len > 0 {
+            Some(self.scratch[..byte_len].to_vec())
+        } else {
+            None
+        };
+        Some(CursorSnapshot {
+            x: stream_x,
+            y: stream_y,
+            visible: meta.visible != 0 && on_display,
+            shape_id: meta.shape_id,
+            width: meta.width,
+            height: meta.height,
+            hotspot_x: meta.hotspot_x,
+            hotspot_y: meta.hotspot_y,
+            bgra_pixels,
+        })
+    }
+}
+
+/// Low-latency native macOS `AudioToolbox` output sink (`48 kHz` stereo `i16`).
+pub struct MacAudioRenderSink {
+    handle: Option<ffi::MacAudioOutHandle>,
+    muted: std::sync::atomic::AtomicBool,
+}
+
+impl fmt::Debug for MacAudioRenderSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MacAudioRenderSink")
+            .field("running", &self.handle.is_some())
+            .field("muted", &self.muted.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for MacAudioRenderSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacAudioRenderSink {
+    /// Creates an idle macOS `AudioQueue` output sink (call [`AudioRenderSink::start`] before writing).
+    pub const fn new() -> Self {
+        Self {
+            handle: None,
+            muted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl AudioRenderSink for MacAudioRenderSink {
+    fn start(&mut self) -> HwResult<()> {
+        if self.handle.is_some() {
+            return Ok(());
+        }
+        let h = ffi::MacAudioOutHandle::create()?;
+        if self.muted.load(Ordering::Acquire) {
+            h.set_muted(true);
+        }
+        self.handle = Some(h);
+        Ok(())
+    }
+
+    fn stop(&mut self) -> HwResult<()> {
+        self.handle.take();
+        Ok(())
+    }
+
+    fn write_pcm(&mut self, pcm_i16: &[i16], channels: u8, sample_rate_hz: u32) -> HwResult<()> {
+        if channels != 2 || sample_rate_hz != 48_000 || self.muted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(h) = self.handle.as_ref() {
+            h.write(pcm_i16);
+        }
+        Ok(())
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Release);
+        if let Some(h) = self.handle.as_ref() {
+            h.set_muted(muted);
+        }
     }
 }

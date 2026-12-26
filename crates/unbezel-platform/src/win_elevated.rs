@@ -87,6 +87,8 @@ pub enum ElevatedCommand {
     ReleaseAll,
     Ping,
     Shutdown,
+    /// Triggers the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) via `sas.dll!SendSAS`.
+    SendSas,
 }
 
 /// Splits arbitrary UTF-8 text into UTF-16 unit chunks each `<= max_units` without ever splitting a
@@ -229,6 +231,7 @@ pub fn encode_command(cmd: &ElevatedCommand, out: &mut Vec<u8>) -> Result<(), St
         ElevatedCommand::ReleaseAll => out.push(7),
         ElevatedCommand::Ping => out.push(8),
         ElevatedCommand::Shutdown => out.push(9),
+        ElevatedCommand::SendSas => out.push(10),
     }
     Ok(())
 }
@@ -300,6 +303,7 @@ pub fn read_command<R: std::io::Read>(reader: &mut R) -> std::io::Result<Elevate
         7 => Ok(ElevatedCommand::ReleaseAll),
         8 => Ok(ElevatedCommand::Ping),
         9 => Ok(ElevatedCommand::Shutdown),
+        10 => Ok(ElevatedCommand::SendSas),
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("unknown elevated command tag {other}"),
@@ -428,8 +432,8 @@ mod imp {
     use windows_sys::Win32::{
         Foundation::{
             CloseHandle, ERROR_CANCELLED, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
-            ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LUID,
-            LocalFree, WAIT_OBJECT_0,
+            ERROR_PIPE_CONNECTED, FreeLibrary, GENERIC_READ, GENERIC_WRITE, HANDLE,
+            INVALID_HANDLE_VALUE, LUID, LocalFree, WAIT_OBJECT_0,
         },
         Security::{
             ACL, AdjustTokenPrivileges, Authorization::{
@@ -454,6 +458,7 @@ mod imp {
         },
         System::{
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
                 GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
@@ -2224,6 +2229,7 @@ mod imp {
         let mut held_keys: Vec<(u16, bool)> = Vec::with_capacity(16);
         let mut held_buttons: Vec<u8> = Vec::with_capacity(8);
         let mut failed_inputs: u64 = 0;
+        let mut desktop_sync = InputDesktopSync::new();
 
         loop {
             if shutdown_requested.load(Ordering::Acquire) {
@@ -2239,6 +2245,11 @@ mod imp {
                     Err(_) => break,
                 }
             };
+            // Keep the helper thread attached to the live active input desktop (including
+            // Windows Lock Screen / UAC `Winlogon` Secure Desktop when running elevated/SYSTEM).
+            if !matches!(cmd, ElevatedCommand::Ping | ElevatedCommand::Shutdown) {
+                desktop_sync.sync_to_active_input_desktop();
+            }
             match cmd {
                 ElevatedCommand::MoveDelta { dx, dy } => {
                     failed_inputs =
@@ -2322,6 +2333,15 @@ mod imp {
                 }
                 ElevatedCommand::Shutdown => {
                     break;
+                }
+                ElevatedCommand::SendSas => {
+                    // Release any held modifiers before invoking SAS so no key sticks across
+                    // the desktop transition into the Windows Security / Lock screen.
+                    failed_inputs = failed_inputs
+                        .saturating_add(release_all_held(&mut held_keys, &mut held_buttons));
+                    if !invoke_send_sas_local() {
+                        failed_inputs = failed_inputs.saturating_add(1);
+                    }
                 }
             }
         }
@@ -2450,14 +2470,133 @@ mod imp {
             || std::thread::sleep(Duration::from_millis(12)),
         )
     }
+
+    /// Tracks and switches the calling thread onto the active Windows input desktop (`Default`
+    /// vs `Winlogon` UAC / Lock Screen Secure Desktop) with leak-free `HDESK` cleanup.
+    struct InputDesktopSync {
+        attached_hdesk: Option<windows::Win32::System::StationsAndDesktops::HDESK>,
+        last_name: Vec<u16>,
+    }
+
+    impl InputDesktopSync {
+        fn new() -> Self {
+            Self {
+                attached_hdesk: None,
+                last_name: Vec::new(),
+            }
+        }
+
+        fn sync_to_active_input_desktop(&mut self) {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::StationsAndDesktops::{
+                CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
+                GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
+            };
+
+            // DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_HOOKCONTROL |
+            // DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP
+            const DESKTOP_RW_SWITCH: u32 = 0x0001 | 0x0002 | 0x0008 | 0x0080 | 0x0100;
+
+            // SAFETY: Win32 `OpenInputDesktop` returns an owned `HDESK` or error if denied.
+            let Ok(hdesk) = (unsafe {
+                OpenInputDesktop(
+                    DESKTOP_CONTROL_FLAGS(0),
+                    false,
+                    DESKTOP_ACCESS_FLAGS(DESKTOP_RW_SWITCH),
+                )
+            }) else {
+                return;
+            };
+
+            let mut name_buf = [0u16; 128];
+            let mut needed = 0u32;
+            let name_slice = {
+                // SAFETY: `hdesk` is a valid desktop handle and `name_buf` is valid writable memory.
+                let ok = unsafe {
+                    GetUserObjectInformationW(
+                        HANDLE(hdesk.0),
+                        UOI_NAME,
+                        Some(name_buf.as_mut_ptr().cast()),
+                        (name_buf.len() * size_of::<u16>()) as u32,
+                        Some(&raw mut needed),
+                    )
+                };
+                if ok.is_ok() {
+                    let units = (needed as usize / size_of::<u16>()).min(name_buf.len());
+                    &name_buf[..units]
+                } else {
+                    &[][..]
+                }
+            };
+
+            if !name_slice.is_empty() && name_slice == self.last_name.as_slice() {
+                // Already attached to this desktop; close the transient probe handle.
+                // SAFETY: `hdesk` was opened above and is not attached to this thread.
+                let _ = unsafe { CloseDesktop(hdesk) };
+                return;
+            }
+
+            // SAFETY: Attaches the elevated helper thread to the newly active input desktop.
+            if unsafe { SetThreadDesktop(hdesk) }.is_ok() {
+                if let Some(prev) = self.attached_hdesk.replace(hdesk) {
+                    // SAFETY: `prev` is no longer the thread's active desktop after SetThreadDesktop.
+                    let _ = unsafe { CloseDesktop(prev) };
+                }
+                self.last_name.clear();
+                self.last_name.extend_from_slice(name_slice);
+            } else {
+                // SAFETY: `hdesk` was not attached; close immediately.
+                let _ = unsafe { CloseDesktop(hdesk) };
+            }
+        }
+    }
+
+    impl Drop for InputDesktopSync {
+        fn drop(&mut self) {
+            if let Some(hdesk) = self.attached_hdesk.take() {
+                // SAFETY: Best-effort cleanup of the last opened desktop handle on thread exit.
+                let _ = unsafe { windows::Win32::System::StationsAndDesktops::CloseDesktop(hdesk) };
+            }
+        }
+    }
+
+    /// Dynamically loads `sas.dll` and invokes `SendSAS(FALSE)` to simulate `Ctrl+Alt+Del`.
+    ///
+    /// Returns `true` when `sas.dll!SendSAS` was resolved and invoked. Note that Windows enforces
+    /// `SoftwareSASGeneration` policy (and SYSTEM/uiAccess privilege) inside `SendSAS`.
+    pub fn invoke_send_sas_local() -> bool {
+        let mut dll_wide: Vec<u16> = "sas.dll\0".encode_utf16().collect();
+        // SAFETY: Null-terminated UTF-16 system DLL name.
+        let module = unsafe { LoadLibraryW(dll_wide.as_mut_ptr()) };
+        if module.is_null() {
+            return false;
+        }
+        // SAFETY: `module` is a live `HMODULE` and symbol name is null-terminated ASCII.
+        let proc = unsafe { GetProcAddress(module, c"SendSAS".as_ptr().cast()) };
+        let called = if let Some(func) = proc {
+            // SAFETY: Standard Win32 `VOID WINAPI SendSAS(BOOL AsUser)` signature from `sas.h`.
+            let send_sas: unsafe extern "system" fn(i32) = unsafe { std::mem::transmute(func) };
+            // SAFETY: `AsUser = FALSE (0)` is the canonical service / elevated helper flag.
+            unsafe { send_sas(0) };
+            true
+        } else {
+            false
+        };
+        // SAFETY: Releases reference acquired by `LoadLibraryW` above.
+        unsafe {
+            FreeLibrary(module);
+        }
+        called
+    }
 }
 
 #[cfg(target_os = "windows")]
 pub use imp::{
-    ConnectElevatedError, ElevatedPipeClient, current_user_sid, is_process_elevated,
-    is_scheduled_task_installed, protected_helper_dir, protected_helper_exe_path,
-    run_elevated_input_helper, run_remove_elevated_helper_cli, run_setup_elevated_helper_cli,
-    trigger_remove_scheduled_task_uac, trigger_setup_scheduled_task_uac,
+    ConnectElevatedError, ElevatedPipeClient, current_user_sid, invoke_send_sas_local,
+    is_process_elevated, is_scheduled_task_installed, protected_helper_dir,
+    protected_helper_exe_path, run_elevated_input_helper, run_remove_elevated_helper_cli,
+    run_setup_elevated_helper_cli, trigger_remove_scheduled_task_uac,
+    trigger_setup_scheduled_task_uac,
 };
 
 /// Cross-platform pure queue/coalescing state machine for the Windows elevated pipe client so
@@ -2795,6 +2934,7 @@ mod tests {
             ElevatedCommand::ReleaseAll,
             ElevatedCommand::Ping,
             ElevatedCommand::Shutdown,
+            ElevatedCommand::SendSas,
         ];
 
         let mut wire = Vec::new();

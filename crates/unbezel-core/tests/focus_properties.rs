@@ -348,3 +348,342 @@ fn random_steps_reach_the_interesting_states() {
     assert!(peer_to_peer > 50, "peer to peer switches: {peer_to_peer}");
     assert!(lost_while_holding > 50, "peers lost with keys held: {lost_while_holding}");
 }
+
+#[derive(Debug, Clone)]
+enum RemoteWindowStep {
+    Wait(u64),
+    Connect(usize),
+    Heartbeat(usize),
+    Disconnect(usize),
+    Remove(usize),
+    FocusEdge(usize),
+    FocusLocal,
+    Escape,
+    SetControl(Option<usize>, bool),
+    SetRelativeLock(Option<usize>, bool),
+    PointerMove(usize, f32, f32),
+    LocalPointerDelta(f32, f32),
+    LocalMouseButton(usize, bool),
+    MouseButton(usize, usize, bool),
+    Scroll(usize, f32, f32),
+    Hotkey(usize, usize),
+    LocalKey(usize, bool),
+}
+
+fn remote_window_step() -> impl Strategy<Value = RemoteWindowStep> {
+    let peer = 0..PEERS.len();
+    prop_oneof![
+        2 => (1..400u64).prop_map(RemoteWindowStep::Wait),
+        2 => peer.clone().prop_map(RemoteWindowStep::Connect),
+        2 => peer.clone().prop_map(RemoteWindowStep::Heartbeat),
+        1 => peer.clone().prop_map(RemoteWindowStep::Disconnect),
+        1 => peer.clone().prop_map(RemoteWindowStep::Remove),
+        2 => peer.clone().prop_map(RemoteWindowStep::FocusEdge),
+        1 => Just(RemoteWindowStep::FocusLocal),
+        1 => Just(RemoteWindowStep::Escape),
+        4 => (prop::option::of(peer.clone()), any::<bool>())
+            .prop_map(|(p, kb)| RemoteWindowStep::SetControl(p, kb)),
+        3 => (prop::option::of(peer.clone()), any::<bool>())
+            .prop_map(|(p, locked)| RemoteWindowStep::SetRelativeLock(p, locked)),
+        3 => (peer.clone(), -200.0..2200.0f32, -200.0..1300.0f32)
+            .prop_map(|(p, x, y)| RemoteWindowStep::PointerMove(p, x, y)),
+        3 => (-40.0..40.0f32, -40.0..40.0f32)
+            .prop_map(|(dx, dy)| RemoteWindowStep::LocalPointerDelta(dx, dy)),
+        3 => (0..BUTTONS.len(), any::<bool>())
+            .prop_map(|(b, d)| RemoteWindowStep::LocalMouseButton(b, d)),
+        4 => (peer.clone(), 0..BUTTONS.len(), any::<bool>())
+            .prop_map(|(p, b, d)| RemoteWindowStep::MouseButton(p, b, d)),
+        2 => (peer.clone(), -6.0..6.0f32, -6.0..6.0f32)
+            .prop_map(|(p, dx, dy)| RemoteWindowStep::Scroll(p, dx, dy)),
+        2 => (peer, 0..3usize).prop_map(|(p, h)| RemoteWindowStep::Hotkey(p, h)),
+        6 => (0..KEYS.len(), any::<bool>()).prop_map(|(k, d)| RemoteWindowStep::LocalKey(k, d)),
+    ]
+}
+
+#[derive(Debug, Default)]
+struct RemoteWindowWorld {
+    receivers: BTreeMap<String, Receiver>,
+    captured: bool,
+    kb_passthrough: bool,
+    max_generation: u64,
+}
+
+impl RemoteWindowWorld {
+    fn apply(&mut self, effects: &[EngineEffect]) {
+        for effect in effects {
+            match effect {
+                EngineEffect::SendControl { target, message } => {
+                    let peer = self.receivers.entry(target.to_string()).or_default();
+                    match message {
+                        ControlMessage::FocusEnter { generation, .. } => {
+                            assert!(
+                                *generation > self.max_generation,
+                                "FocusEnter generation went backwards: {generation} <= {}",
+                                self.max_generation
+                            );
+                            self.max_generation = *generation;
+                            peer.focused = true;
+                        }
+                        ControlMessage::FocusLeave { generation, .. } => {
+                            assert!(
+                                *generation >= self.max_generation,
+                                "FocusLeave generation went backwards: {generation} < {}",
+                                self.max_generation
+                            );
+                            self.max_generation = *generation;
+                            peer.focused = false;
+                        }
+                        ControlMessage::Key { code, state } => {
+                            assert!(peer.focused, "Key sent to unfocused peer {target}");
+                            match state {
+                                KeyState::Down => peer.keys.insert(*code),
+                                KeyState::Up => peer.keys.remove(code),
+                            };
+                        }
+                        ControlMessage::MouseButton { button, state } => {
+                            assert!(peer.focused, "MouseButton sent to unfocused peer {target}");
+                            match state {
+                                ButtonState::Down => peer.buttons.insert(*button),
+                                ButtonState::Up => peer.buttons.remove(button),
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                EngineEffect::SendDatagram {
+                    frame: DatagramFrame::PointerWarp { seq, .. },
+                    ..
+                } => {
+                    assert!(
+                        u64::from(*seq) >= self.max_generation,
+                        "PointerWarp seq regressed below generation: {seq} < {}",
+                        self.max_generation
+                    );
+                    self.max_generation = self.max_generation.max(u64::from(*seq));
+                }
+                EngineEffect::CaptureLocalInput { .. } => {
+                    assert!(!self.captured, "captured twice");
+                    self.captured = true;
+                }
+                EngineEffect::ReleaseLocalInput { .. } => {
+                    assert!(self.captured, "released without capture");
+                    self.captured = false;
+                }
+                EngineEffect::SetKeyboardPassthrough { enabled } => {
+                    assert_ne!(
+                        self.kb_passthrough, *enabled,
+                        "duplicate SetKeyboardPassthrough({enabled})"
+                    );
+                    self.kb_passthrough = *enabled;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check(&self, engine: &DeskEngine) {
+        let edge_active = engine.focus().active_device.as_str();
+        let rw_active = engine.remote_window_target().map(DeviceId::as_str);
+        assert!(
+            !(edge_active != LOCAL && rw_active.is_some()),
+            "edge roaming ({edge_active}) and remote window ({rw_active:?}) must be mutually exclusive"
+        );
+        assert_eq!(
+            self.captured,
+            edge_active != LOCAL || engine.remote_window_relative_lock()
+        );
+        assert_eq!(self.kb_passthrough, engine.remote_window_keyboard_capture());
+        if engine.remote_window_relative_lock() {
+            assert!(rw_active.is_some(), "relative lock active without target");
+            assert!(
+                self.kb_passthrough,
+                "relative lock must keep keyboard passthrough active"
+            );
+        }
+        if self.kb_passthrough {
+            assert!(rw_active.is_some(), "kb_passthrough active without target");
+        }
+        let active_remote = if edge_active == LOCAL {
+            rw_active
+        } else {
+            Some(edge_active)
+        };
+        for (id, peer) in &self.receivers {
+            let is_active = active_remote == Some(id.as_str());
+            assert_eq!(peer.focused, is_active, "{id} focus mismatch");
+            if !is_active {
+                assert!(peer.keys.is_empty(), "{id} stranded keys {:?}", peer.keys);
+                assert!(
+                    peer.buttons.is_empty(),
+                    "{id} stranded buttons {:?}",
+                    peer.buttons
+                );
+            }
+        }
+        if let Some(target) = rw_active
+            && let Some(peer) = self.receivers.get(target)
+        {
+            assert!(peer.keys.iter().eq(engine.remote_window_held_keys()));
+            assert!(peer.buttons.iter().eq(engine.remote_window_held_buttons()));
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 1_000, ..ProptestConfig::default() })]
+
+    #[test]
+    fn remote_window_control_never_strands_keys_buttons_or_focus_generation(
+        steps in prop::collection::vec(remote_window_step(), 1..80)
+    ) {
+        let mut layout = SpaceLayout::new();
+        layout
+            .add_device(PlacedDevice::new(device(LOCAL, Platform::Windows), 0.0, 0.0))
+            .unwrap();
+        let mut engine =
+            DeskEngine::new(DeviceId::new(LOCAL), layout, EngineConfig::default()).unwrap();
+        let mut world = RemoteWindowWorld::default();
+        let mut now_ms = 0u64;
+        for (peer, &peer_name) in PEERS.iter().enumerate() {
+            let (info, edge) = placement(peer);
+            engine
+                .place_or_move_peer_relative(info, edge, Alignment::Center, now_ms)
+                .unwrap();
+            let fx = engine.handle(EngineInput::PeerConnected {
+                device: DeviceId::new(peer_name),
+                now_ms,
+            });
+            world.apply(&fx);
+            world.check(&engine);
+        }
+
+        let id = |p: usize| DeviceId::new(PEERS[p]);
+        for step in &steps {
+            let fx = match step {
+                RemoteWindowStep::Wait(ms) => {
+                    now_ms += ms;
+                    engine.handle(EngineInput::Tick { now_ms })
+                }
+                RemoteWindowStep::Connect(p) => {
+                    if engine.layout().get(&id(*p)).is_none() {
+                        let (info, edge) = placement(*p);
+                        engine
+                            .place_or_move_peer_relative(info, edge, Alignment::Center, now_ms)
+                            .unwrap();
+                    }
+                    engine.handle(EngineInput::PeerConnected {
+                        device: id(*p),
+                        now_ms,
+                    })
+                }
+                RemoteWindowStep::Heartbeat(p) => engine.handle(EngineInput::HeartbeatReceived {
+                    device: id(*p),
+                    now_ms,
+                }),
+                RemoteWindowStep::Disconnect(p) => engine.handle(EngineInput::PeerDisconnected {
+                    device: id(*p),
+                    now_ms,
+                }),
+                RemoteWindowStep::Remove(p) => engine.remove_peer_device(&id(*p), now_ms),
+                RemoteWindowStep::FocusEdge(p) => engine.handle(EngineInput::FocusDevice {
+                    target: id(*p),
+                    now_ms,
+                }),
+                RemoteWindowStep::FocusLocal => engine.handle(EngineInput::FocusDevice {
+                    target: DeviceId::new(LOCAL),
+                    now_ms,
+                }),
+                RemoteWindowStep::Escape => engine.handle(EngineInput::EmergencyEscape { now_ms }),
+                RemoteWindowStep::SetControl(p, kb) => {
+                    engine.handle(EngineInput::SetRemoteWindowControl {
+                        target: p.map(id),
+                        keyboard_capture: *kb,
+                        now_ms,
+                    })
+                }
+                RemoteWindowStep::SetRelativeLock(p, locked) => {
+                    engine.handle(EngineInput::SetRemoteWindowRelativeLock {
+                        target: p.map(id),
+                        locked: *locked,
+                        now_ms,
+                    })
+                }
+                RemoteWindowStep::PointerMove(p, x, y) => {
+                    engine.handle(EngineInput::RemoteWindowPointerMove {
+                        target: id(*p),
+                        x_px: *x,
+                        y_px: *y,
+                    })
+                }
+                RemoteWindowStep::LocalPointerDelta(dx, dy) => {
+                    engine.handle(EngineInput::RemotePointerDelta {
+                        dx_px: *dx,
+                        dy_px: *dy,
+                        now_ms,
+                    })
+                }
+                RemoteWindowStep::LocalMouseButton(b, down) => {
+                    engine.handle(EngineInput::LocalMouseButton {
+                        button: BUTTONS[*b],
+                        state: if *down {
+                            ButtonState::Down
+                        } else {
+                            ButtonState::Up
+                        },
+                    })
+                }
+                RemoteWindowStep::MouseButton(p, b, down) => {
+                    engine.handle(EngineInput::RemoteWindowMouseButton {
+                        target: id(*p),
+                        x_px: 300.0,
+                        y_px: 200.0,
+                        button: BUTTONS[*b],
+                        state: if *down {
+                            ButtonState::Down
+                        } else {
+                            ButtonState::Up
+                        },
+                    })
+                }
+                RemoteWindowStep::Scroll(p, dx, dy) => {
+                    engine.handle(EngineInput::RemoteWindowScroll {
+                        target: id(*p),
+                        x_px: 300.0,
+                        y_px: 200.0,
+                        dx: *dx,
+                        dy: *dy,
+                    })
+                }
+                RemoteWindowStep::Hotkey(p, kind) => {
+                    let (modifiers, key) = match kind {
+                        0 => (vec![KeyCode::AltLeft], KeyCode::Tab),
+                        1 => (vec![KeyCode::ControlLeft, KeyCode::ShiftLeft], KeyCode::Escape),
+                        _ => (Vec::new(), KeyCode::MetaLeft),
+                    };
+                    engine.handle(EngineInput::RemoteWindowHotkey {
+                        target: id(*p),
+                        modifiers,
+                        key,
+                    })
+                }
+                RemoteWindowStep::LocalKey(k, down) => engine.handle(EngineInput::LocalKey {
+                    code: KEYS[*k],
+                    state: if *down { KeyState::Down } else { KeyState::Up },
+                    now_ms,
+                }),
+            };
+            world.apply(&fx);
+            world.check(&engine);
+        }
+
+        // Silence from every peer must release both cross-screen focus and remote window control.
+        now_ms += EngineConfig::default().heartbeat_timeout_ms + 1;
+        let fx = engine.handle(EngineInput::Tick { now_ms });
+        world.apply(&fx);
+        world.check(&engine);
+        prop_assert_eq!(engine.focus().active_device.as_str(), LOCAL);
+        prop_assert!(engine.remote_window_target().is_none());
+        prop_assert!(!engine.remote_window_keyboard_capture());
+        prop_assert!(!engine.remote_window_relative_lock());
+    }
+}

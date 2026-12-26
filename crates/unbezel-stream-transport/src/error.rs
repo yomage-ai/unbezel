@@ -96,4 +96,12 @@ pub enum TransportError {
     /// Fallback QUIC datagram transport error.
     #[error("QUIC datagram error: {0}")]
     QuicDatagram(String),
+
+    /// Invalid transport or NAT/relay configuration or malformed wire control frame.
+    #[error("invalid transport configuration or frame: {0}")]
+    InvalidConfig(String),
+
+    /// Operation timed out waiting for a STUN/NAT/relay response.
+    #[error("transport operation timed out")]
+    Timeout,
 }

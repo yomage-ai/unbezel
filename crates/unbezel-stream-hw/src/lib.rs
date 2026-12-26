@@ -24,16 +24,25 @@ pub mod mac;
 #[cfg(target_os = "windows")]
 pub mod win;
 
+#[cfg(target_os = "windows")]
+pub mod win_av;
+
 pub use error::{HwError, HwResult};
 #[cfg(target_os = "macos")]
 pub use mac::MacMetalSurfacePresenter;
-pub use synthetic::{SyntheticCaptureSource, SyntheticVideoDecoder, SyntheticVideoEncoder};
-pub use traits::{HardwareVideoDecoder, HardwareVideoEncoder, VideoCaptureSource};
+pub use synthetic::{
+    NullAudioRenderSink, SyntheticAudioCaptureSource, SyntheticCaptureSource,
+    SyntheticCursorSource, SyntheticVideoDecoder, SyntheticVideoEncoder,
+};
+pub use traits::{
+    AudioCaptureSource, AudioRenderSink, CursorCaptureSource, HardwareVideoDecoder,
+    HardwareVideoEncoder, VideoCaptureSource,
+};
 pub use types::{
-    BitDepth, BitstreamFormat, CaptureConfig, CapturedFrame, ChromaFormat, CpuFrameSurface,
-    DecodeConfig, DecodedFrame, DirtyRect, EncodeConfig, EncodedSlice, FrameSurface,
-    GpuComposeTiming, GpuPresentTiming, MoveRect, NativeSurfaceHandle, ParameterSets, PixelFormat,
-    VideoCodec, monotonic_now_us,
+    AudioChunkMeta, BitDepth, BitstreamFormat, CaptureConfig, CapturedFrame, ChromaFormat,
+    CpuFrameSurface, CursorCaptureConfig, CursorSnapshot, DecodeConfig, DecodedFrame, DirtyRect,
+    EncodeConfig, EncodedSlice, FrameSurface, GpuComposeTiming, GpuPresentTiming, MoveRect,
+    NativeSurfaceHandle, ParameterSets, PixelFormat, VideoCodec, monotonic_now_us,
 };
 
 /// Creates the preferred native hardware video encoder for the current host OS.
@@ -91,6 +100,62 @@ pub fn create_hardware_capture(config: CaptureConfig) -> HwResult<Box<dyn VideoC
         let _ = config;
         Err(HwError::Unsupported(
             "no native hardware capture backend on this OS; use SyntheticCaptureSource".to_owned(),
+        ))
+    }
+}
+
+/// Creates the preferred native OS hardware cursor capture source for the current host OS.
+pub fn create_hardware_cursor_capture(
+    config: CursorCaptureConfig,
+) -> HwResult<Box<dyn CursorCaptureSource>> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(mac::MacCursorCaptureSource::new(config)))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(win_av::WinCursorCaptureSource::new(config)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = config;
+        Err(HwError::Unsupported(
+            "no native cursor capture backend on this OS; use SyntheticCursorSource".to_owned(),
+        ))
+    }
+}
+
+/// Creates a standalone native OS system-audio loopback capture source when audio is captured
+/// separately from video (Windows WASAPI loopback). On macOS, synchronized system audio is
+/// captured inside [`VideoCaptureSource::drain_audio_pcm`] via `ScreenCaptureKit`.
+pub fn create_hardware_audio_capture() -> HwResult<Box<dyn AudioCaptureSource>> {
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(win_av::WinWasapiLoopbackCapture::new()))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(HwError::Unsupported(
+            "standalone audio loopback capture is handled inside ScreenCaptureKit on macOS"
+                .to_owned(),
+        ))
+    }
+}
+
+/// Creates the preferred native low-latency `48 kHz` stereo audio output sink for the current OS.
+pub fn create_hardware_audio_renderer() -> HwResult<Box<dyn AudioRenderSink>> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(mac::MacAudioRenderSink::new()))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(win_av::WinWasapiAudioRenderer::new()))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err(HwError::Unsupported(
+            "no native audio renderer on this OS; use NullAudioRenderSink".to_owned(),
         ))
     }
 }

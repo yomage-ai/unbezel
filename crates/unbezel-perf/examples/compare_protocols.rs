@@ -180,6 +180,7 @@ fn count_pixel_errors(expected: &[u8], actual: &[u8]) -> usize {
         .count()
 }
 
+#[cfg(target_os = "macos")]
 fn compute_rgb_psnr_db(orig_bgra: &[u8], dec_bgra: &[u8]) -> f64 {
     assert_eq!(orig_bgra.len(), dec_bgra.len());
     let mut sq_err = 0.0_f64;

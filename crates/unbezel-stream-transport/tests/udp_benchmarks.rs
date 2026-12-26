@@ -328,16 +328,11 @@ fn run_throughput_trial(label: &str, wire_mtu: usize, packet_count: u64) {
     let received_packets = Arc::new(AtomicU64::new(0));
     let received_checksum = Arc::new(AtomicU64::new(0));
     let sender_done = Arc::new(AtomicBool::new(false));
-    let rx_thread = spawn_throughput_receiver(
-        Arc::clone(&receiver),
-        packet_count,
-        Arc::clone(&received_packets),
-        Arc::clone(&received_checksum),
-        Arc::clone(&sender_done),
-    );
+    let mut rx_thread = None;
 
     let seed_payload = vec![0x4Du8; payload_len];
     let t0 = Instant::now();
+    let prime_burst = packet_count.min(8);
     for i in 0..packet_count {
         let mut pkt = loop {
             if let Some(b) = sender.pool().try_acquire() {
@@ -367,9 +362,20 @@ fn run_throughput_trial(label: &str, wire_mtu: usize, packet_count: u64) {
             std::hint::spin_loop();
         }
         sender.send_packet(pkt).unwrap();
+        if i + 1 == prime_burst {
+            rx_thread = Some(spawn_throughput_receiver(
+                Arc::clone(&receiver),
+                packet_count,
+                Arc::clone(&received_packets),
+                Arc::clone(&received_checksum),
+                Arc::clone(&sender_done),
+            ));
+        }
     }
     sender_done.store(true, Ordering::Release);
-    rx_thread.join().unwrap();
+    if let Some(handle) = rx_thread {
+        handle.join().unwrap();
+    }
     let elapsed = t0.elapsed();
 
     let rx_snap = receiver.telemetry();

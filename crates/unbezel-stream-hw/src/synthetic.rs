@@ -8,14 +8,18 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::{HwError, HwResult};
-use crate::traits::{HardwareVideoDecoder, HardwareVideoEncoder, VideoCaptureSource};
+use crate::traits::{
+    AudioCaptureSource, AudioRenderSink, CursorCaptureSource, HardwareVideoDecoder,
+    HardwareVideoEncoder, VideoCaptureSource,
+};
 use crate::types::{
-    BitstreamFormat, CaptureConfig, CapturedFrame, CpuFrameSurface, DecodeConfig, DecodedFrame,
-    DirtyRect, EncodeConfig, EncodedSlice, MoveRect, ParameterSets, PixelFormat, VideoCodec,
-    monotonic_now_us,
+    AudioChunkMeta, BitstreamFormat, CaptureConfig, CapturedFrame, CpuFrameSurface,
+    CursorCaptureConfig, CursorSnapshot, DecodeConfig, DecodedFrame, DirtyRect, EncodeConfig,
+    EncodedSlice, MoveRect, ParameterSets, PixelFormat, VideoCodec, monotonic_now_us,
 };
 
 const SYNTH_MAGIC: [u8; 4] = *b"UZSY";
@@ -926,5 +930,213 @@ impl HardwareVideoDecoder for SyntheticVideoDecoder {
 
     fn flush(&mut self) -> HwResult<Vec<DecodedFrame>> {
         Ok(Vec::new())
+    }
+}
+
+/// Deterministic zero-permission cursor capture source for CI and E2E tests.
+///
+/// Cycles smoothly across the stream surface and alternates between Arrow and I-Beam 16×16 BGRA8
+/// cursor bitmaps so both shape-miss RLE transfers and 16-byte LRU-hit moves are exercised.
+#[derive(Debug)]
+pub struct SyntheticCursorSource {
+    cfg: CursorCaptureConfig,
+    step: u64,
+    arrow_px: Vec<u8>,
+    ibeam_px: Vec<u8>,
+}
+
+impl SyntheticCursorSource {
+    /// Creates a new deterministic cursor capture source bound to `cfg`.
+    pub fn new(cfg: CursorCaptureConfig) -> Self {
+        let mut arrow_px = vec![0u8; 16 * 16 * 4];
+        for y in 0..16usize {
+            for x in 0..=y.min(11) {
+                let idx = (y * 16 + x) * 4;
+                let border = x == 0 || x == y.min(11) || y == 15;
+                if border {
+                    arrow_px[idx..idx + 4].copy_from_slice(&[0x18, 0x18, 0x18, 0xFF]);
+                } else {
+                    arrow_px[idx..idx + 4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+                }
+            }
+        }
+        let mut ibeam_px = vec![0u8; 16 * 16 * 4];
+        for y in 1..15usize {
+            for x in 7..9usize {
+                let idx = (y * 16 + x) * 4;
+                ibeam_px[idx..idx + 4].copy_from_slice(&[0xF5, 0x4E, 0x28, 0xFF]);
+            }
+        }
+        for x in 4..12usize {
+            for y in [1usize, 14] {
+                let idx = (y * 16 + x) * 4;
+                ibeam_px[idx..idx + 4].copy_from_slice(&[0xF5, 0x4E, 0x28, 0xFF]);
+            }
+        }
+        Self {
+            cfg,
+            step: 0,
+            arrow_px,
+            ibeam_px,
+        }
+    }
+}
+
+impl CursorCaptureSource for SyntheticCursorSource {
+    fn capture(&mut self, last_shape_id: u64) -> Option<CursorSnapshot> {
+        let idx = self.step;
+        self.step = self.step.wrapping_add(1);
+        let w = self.cfg.stream_width.clamp(64, i32::MAX as u32).cast_signed();
+        let h = self.cfg.stream_height.clamp(64, i32::MAX as u32).cast_signed();
+        let x = 24 + (((idx * 17) as i32) % (w - 48).max(1));
+        let y = 24 + (((idx * 11) as i32) % (h - 48).max(1));
+        let is_ibeam = (idx / 8) % 2 == 1;
+        let (shape_id, hx, hy, px) = if is_ibeam {
+            (0x5359_4E54_4849_424Du64, 8u16, 8u16, &self.ibeam_px)
+        } else {
+            (0x5359_4E54_4841_5252u64, 0u16, 0u16, &self.arrow_px)
+        };
+        Some(CursorSnapshot {
+            x,
+            y,
+            visible: true,
+            shape_id,
+            width: 16,
+            height: 16,
+            hotspot_x: hx,
+            hotspot_y: hy,
+            bgra_pixels: (shape_id != last_shape_id).then(|| px.clone()),
+        })
+    }
+}
+
+/// Deterministic 48 kHz stereo 5 ms audio capture source generating a clean 440 Hz test tone.
+#[derive(Debug)]
+pub struct SyntheticAudioCaptureSource {
+    running: bool,
+    last_emit: Option<Instant>,
+    sample_cursor: u64,
+}
+
+impl Default for SyntheticAudioCaptureSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyntheticAudioCaptureSource {
+    /// Creates a new deterministic 48 kHz stereo audio generator.
+    pub const fn new() -> Self {
+        Self {
+            running: false,
+            last_emit: None,
+            sample_cursor: 0,
+        }
+    }
+}
+
+impl AudioCaptureSource for SyntheticAudioCaptureSource {
+    fn start(&mut self) -> HwResult<()> {
+        self.running = true;
+        self.last_emit = Instant::now().checked_sub(Duration::from_millis(5));
+        Ok(())
+    }
+
+    fn stop(&mut self) -> HwResult<()> {
+        self.running = false;
+        self.last_emit = None;
+        Ok(())
+    }
+
+    fn drain_pcm(&mut self, out_pcm_i16: &mut Vec<i16>) -> HwResult<Option<AudioChunkMeta>> {
+        if !self.running {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let last = self.last_emit.get_or_insert(now);
+        let elapsed_ms = now.saturating_duration_since(*last).as_millis() as usize;
+        let chunks = (elapsed_ms / 5).min(4);
+        if chunks == 0 {
+            return Ok(None);
+        }
+        *last += Duration::from_millis((chunks * 5) as u64);
+        let total_frames = chunks * 240;
+        out_pcm_i16.reserve(total_frames * 2);
+        for _ in 0..total_frames {
+            let t = (self.sample_cursor as f32) / 48_000.0;
+            let s = ((t * 440.0 * std::f32::consts::TAU).sin() * 6_000.0) as i16;
+            out_pcm_i16.push(s);
+            out_pcm_i16.push(s);
+            self.sample_cursor = self.sample_cursor.wrapping_add(1);
+        }
+        Ok(Some(AudioChunkMeta {
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frame_samples: total_frames as u16,
+            capture_ts_us: monotonic_now_us(),
+        }))
+    }
+}
+
+/// Headless audio render sink that tracks received PCM frames and mute state for tests and CI.
+#[derive(Debug, Clone)]
+pub struct NullAudioRenderSink {
+    muted: Arc<AtomicBool>,
+    frames_written: Arc<AtomicU64>,
+    samples_written: Arc<AtomicU64>,
+}
+
+impl Default for NullAudioRenderSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NullAudioRenderSink {
+    /// Creates a new headless audio sink.
+    pub fn new() -> Self {
+        Self {
+            muted: Arc::new(AtomicBool::new(false)),
+            frames_written: Arc::new(AtomicU64::new(0)),
+            samples_written: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Number of unmuted PCM packets received.
+    pub fn frames_written(&self) -> u64 {
+        self.frames_written.load(Ordering::Acquire)
+    }
+
+    /// Number of unmuted interleaved `i16` samples received.
+    pub fn samples_written(&self) -> u64 {
+        self.samples_written.load(Ordering::Acquire)
+    }
+
+    /// Whether output is currently muted.
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Acquire)
+    }
+}
+
+impl AudioRenderSink for NullAudioRenderSink {
+    fn start(&mut self) -> HwResult<()> {
+        Ok(())
+    }
+
+    fn stop(&mut self) -> HwResult<()> {
+        Ok(())
+    }
+
+    fn write_pcm(&mut self, pcm_i16: &[i16], _channels: u8, _sample_rate_hz: u32) -> HwResult<()> {
+        if !self.muted.load(Ordering::Acquire) && !pcm_i16.is_empty() {
+            self.frames_written.fetch_add(1, Ordering::AcqRel);
+            self.samples_written
+                .fetch_add(pcm_i16.len() as u64, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Release);
     }
 }

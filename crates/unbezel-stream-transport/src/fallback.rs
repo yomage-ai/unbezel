@@ -28,6 +28,8 @@ use crate::{
 pub enum TransportKind {
     /// Dedicated raw UDP media socket plane with 0-RTT AEAD encryption.
     RawUdp,
+    /// Cross-WAN end-to-end encrypted UDP relay (`UBRL`, zero-trust stateless forwarder).
+    EncryptedRelay,
     /// Fallback RFC 9221 QUIC unreliable datagram plane.
     QuicDatagram,
 }

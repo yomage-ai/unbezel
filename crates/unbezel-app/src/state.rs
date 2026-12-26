@@ -323,6 +323,8 @@ pub(crate) struct AppSnapshot {
     pub(crate) pending_outbound_circle_invites: Vec<PendingOutboundCircleInviteInfo>,
     pub(crate) active_focus: String,
     pub(crate) focus_reason: String,
+    #[serde(default)]
+    pub(crate) controlled_by: Option<unbezel_runtime::HostControlStatus>,
     pub(crate) discovered_peers: Vec<DiscoveredPeerInfo>,
     pub(crate) last_offer: Option<ClipboardOfferInfo>,
     pub(crate) parked_shelf: Vec<ParkedShelfInfo>,
@@ -425,6 +427,7 @@ impl Default for AppSnapshot {
             pending_outbound_circle_invites: Vec::new(),
             active_focus: String::new(),
             focus_reason: String::new(),
+            controlled_by: None,
             discovered_peers: Vec::new(),
             last_offer: None,
             parked_shelf: Vec::new(),

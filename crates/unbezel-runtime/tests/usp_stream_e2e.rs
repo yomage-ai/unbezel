@@ -183,6 +183,8 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
                 mode: UspStreamMode::HybridAdaptive,
                 max_width: 320,
                 target_fps: 30,
+                display_index: 0,
+                enable_audio: false,
             },
         )
         .await
@@ -220,6 +222,8 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
                     mode,
                     max_width: 320,
                     target_fps: 30,
+                    display_index: 0,
+                    enable_audio: false,
                 },
             )
             .await
@@ -253,6 +257,8 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
                 mode: UspStreamMode::SharpDesktop,
                 max_width: 320,
                 target_fps: 30,
+                display_index: 0,
+                enable_audio: false,
             },
         )
         .await
@@ -333,6 +339,8 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
                 mode: UspStreamMode::SharpDesktop,
                 max_width: 320,
                 target_fps: 30,
+                display_index: 0,
+                enable_audio: false,
             },
         )
         .await
@@ -358,6 +366,8 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
                 mode: UspStreamMode::HybridAdaptive,
                 max_width: 320,
                 target_fps: 30,
+                display_index: 0,
+                enable_audio: false,
             },
         )
         .await
@@ -476,6 +486,8 @@ async fn usp_stream_enforces_peer_access_policy_and_supports_platform_capture_br
                 mode: UspStreamMode::SharpDesktop,
                 max_width: 320,
                 target_fps: 20,
+                display_index: 0,
+                enable_audio: false,
             },
         )
         .await
@@ -501,6 +513,8 @@ async fn usp_stream_enforces_peer_access_policy_and_supports_platform_capture_br
                 mode: UspStreamMode::SharpDesktop,
                 max_width: 320,
                 target_fps: 20,
+                display_index: 0,
+                enable_audio: false,
             },
         )
         .await
@@ -619,6 +633,8 @@ async fn usp_stream_rejects_legacy_peer_without_probe_without_dropping_quic() {
                 mode: UspStreamMode::HybridAdaptive,
                 max_width: 320,
                 target_fps: 30,
+                display_index: 0,
+                enable_audio: false,
             },
         )
         .await
@@ -642,5 +658,280 @@ async fn usp_stream_rejects_legacy_peer_without_probe_without_dropping_quic() {
         !saw_offer,
         "modern hub must NEVER send StreamOffer to an older peer that did not advertise USP support"
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn usp_phase2_cursor_plane_5ms_audio_mute_and_host_one_click_disconnect() {
+    let base = std::env::temp_dir().join(format!(
+        "unbezel-usp-phase2-e2e-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let viewer_inbox = base.join("viewer-inbox");
+    let sender_inbox = base.join("sender-inbox");
+    std::fs::create_dir_all(&viewer_inbox).unwrap();
+    std::fs::create_dir_all(&sender_inbox).unwrap();
+
+    let viewer_dev = make_dev("mac-phase2-viewer", Platform::MacOs);
+    let sender_dev = make_dev("win-phase2-host", Platform::Windows);
+    let viewer_id = NodeIdentity::generate("mac-phase2-viewer").unwrap();
+    let sender_id = NodeIdentity::generate("win-phase2-host").unwrap();
+
+    let sender_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sender_dev.clone(),
+        sender_id.clone(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let viewer_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        viewer_dev.clone(),
+        viewer_id.clone(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+
+    let (viewer_sess, sender_sess) = tokio::join!(
+        viewer_node.connect(sender_node.local_addr().unwrap()),
+        sender_node.accept()
+    );
+    let viewer_sess = viewer_sess.expect("viewer connect");
+    let sender_sess = sender_sess.expect("sender accept").expect("some session");
+
+    let (_v_mock, v_bundle) = MockPlatform::create();
+    let (_s_mock, s_bundle) = MockPlatform::create();
+    let (v_svcs, v_rx) = split_platform_bundle(v_bundle).unwrap();
+    let (s_svcs, s_rx) = split_platform_bundle(s_bundle).unwrap();
+
+    let mut viewer_cfg = HubConfig::new(Edge::Right, viewer_inbox);
+    viewer_cfg.poll_local_clipboard = false;
+    viewer_cfg.local_fingerprint = viewer_id.fingerprint().short_code();
+    viewer_cfg.usp_capture_mode = UspCaptureMode::Synthetic;
+    let mut viewer_hub =
+        DeskHubRuntime::spawn(viewer_dev.clone(), v_svcs, v_rx, viewer_cfg).unwrap();
+
+    let mut sender_cfg = HubConfig::new(Edge::Left, sender_inbox);
+    sender_cfg.poll_local_clipboard = false;
+    sender_cfg.allow_agent = true;
+    sender_cfg.permission_policy = PermissionPolicy {
+        screenshot: true,
+        ..PermissionPolicy::default()
+    };
+    sender_cfg.local_fingerprint = sender_id.fingerprint().short_code();
+    sender_cfg.usp_capture_mode = UspCaptureMode::Synthetic;
+    let mut sender_hub =
+        DeskHubRuntime::spawn(sender_dev.clone(), s_svcs, s_rx, sender_cfg).unwrap();
+
+    viewer_hub
+        .client()
+        .send(HubCommand::AddPeer {
+            session: viewer_sess,
+            preferred_edge: Some(Edge::Right),
+            origin_mm: None,
+        })
+        .unwrap();
+    sender_hub
+        .client()
+        .send(HubCommand::AddPeer {
+            session: sender_sess,
+            preferred_edge: Some(Edge::Left),
+            origin_mm: None,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let sender_peer_id = DeviceId::new("win-phase2-host");
+    let viewer_peer_id = DeviceId::new("mac-phase2-viewer");
+
+    // 1. Start stream with 5 ms audio + decoupled hardware cursor plane enabled.
+    let sid = viewer_hub
+        .client()
+        .start_usp_stream(
+            Some(sender_peer_id.clone()),
+            UspStreamRequest {
+                request_id: 21,
+                mode: UspStreamMode::HybridAdaptive,
+                max_width: 320,
+                target_fps: 30,
+                display_index: 0,
+                enable_audio: true,
+            },
+        )
+        .await
+        .expect("start Phase 2 USP stream with audio + cursor");
+    assert!(sid > 0);
+
+    // 2. Host observes `HostControlStateChanged(Some(...))` immediately when stream starts.
+    let host_viewing = timeout(Duration::from_secs(3), async {
+        while let Some(note) = sender_hub.notifications.recv().await {
+            if let HubNotification::HostControlStateChanged(Some(status)) = note {
+                return status;
+            }
+        }
+        panic!("sender notifications closed before HostControlStateChanged(Some)");
+    })
+    .await
+    .expect("host must receive HostControlStateChanged when streaming starts");
+    assert_eq!(host_viewing.peer_id, viewer_peer_id.as_str());
+    assert!(host_viewing.streaming);
+    assert!(host_viewing.audio_streaming);
+    assert!(!host_viewing.input_active);
+
+    // 3. Viewer receives video frames, decoupled cursor shape + LRU-cached move updates, AND active audio telemetry.
+    let mut saw_frames = 0usize;
+    let mut cached_cursor_shape_id: Option<u64> = None;
+    let mut saw_visible_lru_moves = 0usize;
+    let mut saw_audio_telemetry = false;
+    let phase2_rx = timeout(Duration::from_secs(6), async {
+        while let Some(note) = viewer_hub.notifications.recv().await {
+            match note {
+                HubNotification::UspStreamFrame(frame) if frame.session_id == sid => {
+                    saw_frames += 1;
+                    if frame.telemetry.audio_active && frame.telemetry.audio_frames_rx > 0 {
+                        saw_audio_telemetry = true;
+                    }
+                }
+                HubNotification::UspStreamCursor(cur) if cur.session_id == sid => {
+                    assert_ne!(cur.shape_id, 0);
+                    if let Some(shape) = cur.shape {
+                        assert!(shape.width > 0 && shape.height > 0);
+                        assert_eq!(
+                            shape.rgba.len(),
+                            usize::from(shape.width) * usize::from(shape.height) * 4
+                        );
+                        cached_cursor_shape_id = Some(cur.shape_id);
+                    } else {
+                        assert!(
+                            cur.visible,
+                            "synthetic move update must report cursor visible"
+                        );
+                        if let Some(expected_id) = cached_cursor_shape_id {
+                            assert_eq!(
+                                cur.shape_id, expected_id,
+                                "16-byte CursorMove must reference the exact wire shape_id cached from CursorShape"
+                            );
+                        }
+                        saw_visible_lru_moves += 1;
+                    }
+                }
+                HubNotification::UspStreamTelemetry { telemetry, .. }
+                    if telemetry.session_id == sid
+                        && telemetry.audio_active
+                        && telemetry.audio_frames_rx > 0 =>
+                {
+                    saw_audio_telemetry = true;
+                }
+                _ => {}
+            }
+            if saw_frames >= 2
+                && cached_cursor_shape_id.is_some()
+                && saw_visible_lru_moves >= 2
+                && saw_audio_telemetry
+            {
+                return;
+            }
+        }
+        panic!("viewer notifications closed before Phase 2 cursor/audio delivery completed");
+    })
+    .await;
+    assert!(
+        phase2_rx.is_ok(),
+        "expected frames={saw_frames}, cursor_shape={cached_cursor_shape_id:?}, lru_moves={saw_visible_lru_moves}, audio={saw_audio_telemetry}"
+    );
+
+    // 4. Instant 0 ms viewer-side audio mute & unmute MUST NOT restart or interrupt the stream.
+    viewer_hub
+        .client()
+        .set_usp_audio_muted(Some(sid), true)
+        .unwrap();
+    let _ = wait_for_frames(&mut viewer_hub, sid, 1).await;
+    viewer_hub
+        .client()
+        .set_usp_audio_muted(Some(sid), false)
+        .unwrap();
+    let _ = wait_for_frames(&mut viewer_hub, sid, 1).await;
+
+    // 5. Viewer engages real-time remote control -> host banner upgrades to `input_active: true`.
+    viewer_hub
+        .client()
+        .set_remote_window_control(Some(sender_peer_id.clone()), false)
+        .unwrap();
+    viewer_hub
+        .client()
+        .remote_window_pointer_move(sender_peer_id, 180.0, 120.0)
+        .unwrap();
+
+    let host_controlling = timeout(Duration::from_secs(3), async {
+        while let Some(note) = sender_hub.notifications.recv().await {
+            if let HubNotification::HostControlStateChanged(Some(status)) = note
+                && status.input_active
+            {
+                return status;
+            }
+        }
+        panic!("sender notifications closed before input_active=true");
+    })
+    .await
+    .expect("host banner must transition to input_active=true when remote input arrives");
+    assert!(host_controlling.streaming);
+    assert!(host_controlling.audio_streaming);
+    assert!(host_controlling.input_active);
+
+    // 6. Host clicks one-click `断开控制` -> stops outgoing stream, clears host banner, notifies viewer.
+    sender_hub
+        .client()
+        .disconnect_remote_controller(Some(viewer_peer_id))
+        .unwrap();
+
+    let host_cleared = timeout(Duration::from_secs(3), async {
+        while let Some(note) = sender_hub.notifications.recv().await {
+            if matches!(note, HubNotification::HostControlStateChanged(None)) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        host_cleared,
+        "host must emit HostControlStateChanged(None) after one-click disconnect"
+    );
+
+    let viewer_stopped = timeout(Duration::from_secs(3), async {
+        while let Some(note) = viewer_hub.notifications.recv().await {
+            if let HubNotification::UspStreamStopped {
+                session_id,
+                reason,
+                is_error,
+                ..
+            } = note
+                && session_id == sid
+            {
+                return (reason, is_error);
+            }
+        }
+        panic!("viewer notifications closed before host-initiated stop");
+    })
+    .await
+    .expect("viewer must receive UspStreamStopped after host one-click disconnect");
+    assert!(
+        viewer_stopped.0.contains("stopped_by_host"),
+        "expected stopped_by_host reason, got: {}",
+        viewer_stopped.0
+    );
+    assert!(viewer_stopped.1);
+
+    wait_for_zero_workers(&viewer_hub, "viewer after host one-click disconnect").await;
+    wait_for_zero_workers(&sender_hub, "sender after host one-click disconnect").await;
+
+    let _ = viewer_hub.shutdown().await;
+    let _ = sender_hub.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
 }

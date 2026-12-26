@@ -252,6 +252,8 @@ pub struct CaptureConfig {
     pub pixel_format: PixelFormat,
     /// Whether the OS hardware cursor is composited into the captured surface.
     pub show_cursor: bool,
+    /// Whether synchronized 48 kHz stereo system audio capture should be enabled when supported.
+    pub capture_audio: bool,
     /// Number of in-flight surfaces buffered between capture callback and consumer.
     pub queue_depth: u32,
 }
@@ -265,6 +267,7 @@ impl Default for CaptureConfig {
             fps: 60,
             pixel_format: PixelFormat::Bgra8,
             show_cursor: false,
+            capture_audio: false,
             queue_depth: 3,
         }
     }
@@ -725,4 +728,57 @@ pub struct DecodedFrame {
     pub height: u32,
     pub pixel_format: PixelFormat,
     pub surface: Arc<dyn FrameSurface>,
+}
+
+/// Configuration mapping OS desktop cursor coordinates onto a captured display's stream pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorCaptureConfig {
+    /// Virtual desktop logical X origin of the captured display.
+    pub display_origin_x: f32,
+    /// Virtual desktop logical Y origin of the captured display.
+    pub display_origin_y: f32,
+    /// Logical width of the captured display in OS points/pixels.
+    pub logical_width: u32,
+    /// Logical height of the captured display in OS points/pixels.
+    pub logical_height: u32,
+    /// Output stream framebuffer width in pixels.
+    pub stream_width: u32,
+    /// Output stream framebuffer height in pixels.
+    pub stream_height: u32,
+}
+
+/// Snapshot of the host OS hardware cursor position, visibility, and optional BGRA8 bitmap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorSnapshot {
+    /// Cursor X position in output stream framebuffer pixels.
+    pub x: i32,
+    /// Cursor Y position in output stream framebuffer pixels.
+    pub y: i32,
+    /// Whether the cursor is visible on the captured display.
+    pub visible: bool,
+    /// Deterministic non-zero 64-bit shape hash (`0` when shape bitmap is unavailable).
+    pub shape_id: u64,
+    /// Cursor bitmap width in pixels (`1..=64` when `bgra_pixels.is_some()`).
+    pub width: u16,
+    /// Cursor bitmap height in pixels (`1..=64` when `bgra_pixels.is_some()`).
+    pub height: u16,
+    /// Hotspot X offset in bitmap pixels.
+    pub hotspot_x: u16,
+    /// Hotspot Y offset in bitmap pixels.
+    pub hotspot_y: u16,
+    /// Packed straight/premultiplied BGRA8 pixels (`Some` only when `shape_id != last_shape_id`).
+    pub bgra_pixels: Option<Vec<u8>>,
+}
+
+/// Metadata describing one captured 48 kHz interleaved PCM audio chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioChunkMeta {
+    /// Sample rate in Hz (canonical `48_000`).
+    pub sample_rate_hz: u32,
+    /// Channel count (`2` = stereo).
+    pub channels: u8,
+    /// Samples per channel (`240` = 5 ms @ 48 kHz).
+    pub frame_samples: u16,
+    /// Monotonic capture timestamp in microseconds.
+    pub capture_ts_us: u64,
 }

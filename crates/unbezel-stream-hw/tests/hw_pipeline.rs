@@ -680,6 +680,7 @@ mod macos_hw_tests {
             fps: 60,
             pixel_format: PixelFormat::Bgra8,
             show_cursor: false,
+            capture_audio: false,
             queue_depth: 3,
         };
         let mut sck = MacSckCaptureSource::new(cfg).expect("construct MacSckCaptureSource");
@@ -1599,5 +1600,74 @@ mod macos_hw_tests {
             gpu_us[gpu_us.len() / 2],
             gpu_us[(gpu_us.len() * 99) / 100],
         );
+    }
+
+    #[test]
+    fn macos_p010_neon_rgba_and_bgra_exact_match_and_metal_cas() {
+        // Non-multiple-of-16 width (338 = 21*16 + 2) exercises both the 16-pixel ARM64 NEON body
+        // and the scalar tail on every scanline!
+        const WIDTH: u32 = 338;
+        const HEIGHT: u32 = 180;
+        let mut src_bgra = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let off = ((y * WIDTH + x) * 4) as usize;
+                let band = (x * 4) / WIDTH;
+                let px: [u8; 4] = match band {
+                    0 => [24, 32, 232, 255],  // Red
+                    1 => [32, 224, 28, 255],  // Green
+                    2 => [236, 40, 24, 255],  // Blue
+                    _ => [240, 240, 240, 255], // Near-white
+                };
+                src_bgra[off..off + 4].copy_from_slice(&px);
+            }
+        }
+
+        let p010 =
+            MacSurface::from_bgra_as_p010(WIDTH, HEIGHT, &src_bgra, false).expect("create P010");
+        assert!(p010.is_zero_copy_gpu());
+        assert!(p010.iosurface_id().is_some());
+
+        let mut rgba = vec![0u8; src_bgra.len()];
+        let mut bgra = vec![0u8; src_bgra.len()];
+        p010.read_rgba_into(&mut rgba).expect("P010 NEON read_rgba_into");
+        p010.read_bgra_into(&mut bgra).expect("P010 NEON read_bgra_into");
+
+        // RGBA and BGRA must be exact channel-swapped mirrors with alpha == 255 across NEON + tail.
+        for px in 0..(WIDTH * HEIGHT) as usize {
+            let o = px * 4;
+            assert_eq!(rgba[o], bgra[o + 2], "R channel mismatch at px {px}");
+            assert_eq!(rgba[o + 1], bgra[o + 1], "G channel mismatch at px {px}");
+            assert_eq!(rgba[o + 2], bgra[o], "B channel mismatch at px {px}");
+            assert_eq!(rgba[o + 3], 255);
+            assert_eq!(bgra[o + 3], 255);
+        }
+
+        // Verify accurate color reproduction on all 4 vertical color bands (including right tail).
+        let sample_px = |x: u32, y: u32| -> [u8; 4] {
+            let o = ((y * WIDTH + x) * 4) as usize;
+            [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+        };
+        let red = sample_px(20, 90);
+        let green = sample_px(110, 90);
+        let blue = sample_px(200, 90);
+        let white_tail = sample_px(WIDTH - 1, 90);
+        assert!(red[0] > 200 && red[1] < 60 && red[2] < 60, "bad red: {red:?}");
+        assert!(green[1] > 195 && green[0] < 60 && green[2] < 60, "bad green: {green:?}");
+        assert!(blue[2] > 200 && blue[0] < 60 && blue[1] < 70, "bad blue: {blue:?}");
+        assert!(
+            white_tail[0] > 220 && white_tail[1] > 220 && white_tail[2] > 220,
+            "bad white tail: {white_tail:?}"
+        );
+
+        // Verify Metal GPU CAS directly over the zero-copy P010 IOSurface!
+        let presenter = MacMetalSurfacePresenter::new().expect("Metal presenter");
+        let mut metal_rgba = vec![0u8; src_bgra.len()];
+        let timing = presenter
+            .compose_hybrid_cas(&p010, None, None, 0.3, Some(&mut metal_rgba))
+            .expect("Metal P010 CAS compose");
+        assert!(timing.zero_copy);
+        assert!(timing.cas_applied);
+        assert_eq!(metal_rgba.len(), src_bgra.len());
     }
 }

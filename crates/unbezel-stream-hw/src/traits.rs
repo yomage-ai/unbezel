@@ -5,7 +5,10 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::error::HwResult;
-use crate::types::{CapturedFrame, DecodeConfig, DecodedFrame, EncodeConfig, EncodedSlice};
+use crate::types::{
+    AudioChunkMeta, CapturedFrame, CursorSnapshot, DecodeConfig, DecodedFrame, EncodeConfig,
+    EncodedSlice,
+};
 
 /// Continuous low-latency desktop frame capture source.
 pub trait VideoCaptureSource: Send + fmt::Debug {
@@ -18,8 +21,50 @@ pub trait VideoCaptureSource: Send + fmt::Debug {
     /// Blocks up to `timeout` for the next captured frame.
     fn next_frame(&mut self, timeout: Duration) -> HwResult<CapturedFrame>;
 
+    /// Drains any synchronized 48 kHz stereo interleaved `i16` PCM audio samples captured by
+    /// the same OS capture session (e.g. macOS `ScreenCaptureKit` audio). Returns sample count appended.
+    fn drain_audio_pcm(&mut self, _out_pcm_i16: &mut Vec<i16>) -> usize {
+        0
+    }
+
     /// Returns `true` while the capture session is actively running.
     fn is_running(&self) -> bool;
+}
+
+/// Decoupled host OS hardware cursor position & shape capture source.
+pub trait CursorCaptureSource: Send + fmt::Debug {
+    /// Captures the current OS cursor state relative to the target display.
+    ///
+    /// Implementations should omit `bgra_pixels` (returning `None`) whenever `shape_id`
+    /// matches `last_shape_id` so unchanged cursor shapes incur zero bitmap copy overhead.
+    fn capture(&mut self, last_shape_id: u64) -> Option<CursorSnapshot>;
+}
+
+/// Low-latency host system audio loopback capture source (48 kHz stereo interleaved `i16`).
+pub trait AudioCaptureSource: Send + fmt::Debug {
+    /// Starts continuous audio loopback capture.
+    fn start(&mut self) -> HwResult<()>;
+
+    /// Stops capture and releases OS audio handles.
+    fn stop(&mut self) -> HwResult<()>;
+
+    /// Non-blocking drain of newly captured 48 kHz stereo interleaved `i16` samples into `out_pcm_i16`.
+    fn drain_pcm(&mut self, out_pcm_i16: &mut Vec<i16>) -> HwResult<Option<AudioChunkMeta>>;
+}
+
+/// Low-latency viewer audio playback sink (48 kHz stereo interleaved `i16`).
+pub trait AudioRenderSink: Send + fmt::Debug {
+    /// Starts the audio output device.
+    fn start(&mut self) -> HwResult<()>;
+
+    /// Stops playback and releases OS audio handles.
+    fn stop(&mut self) -> HwResult<()>;
+
+    /// Enqueues decoded interleaved `i16` PCM samples for low-latency playout.
+    fn write_pcm(&mut self, pcm_i16: &[i16], channels: u8, sample_rate_hz: u32) -> HwResult<()>;
+
+    /// Toggles instant output muting without tearing down the audio stream.
+    fn set_muted(&self, muted: bool);
 }
 
 /// Low-latency hardware (or synthetic) video encoder producing Annex-B / AVCC slices.

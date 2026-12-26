@@ -6,7 +6,7 @@
 
 ## 品牌与颜色
 
-桌面主窗口、独立远程画面窗口、茶几小窗和移动端固定使用浅色主题，系统外观和旧版本的深色偏好不影响界面。产品名写作 **Unbezel**。使用 [Leap 横排标志](assets/brand/png/horizontal.png)，深色或钴蓝背景使用[反白版](assets/brand/png/horizontal-white.png)。保留 U 与指针之间的空隙，四周至少留出一个 U 左竖笔画的宽度。等比缩放，避免重绘、描边或用系统字体拼字标。托盘和启动图标见[品牌资源说明](assets/brand/README.md)。
+桌面主窗口、独立远程画面窗口、被控端悬浮状态胶囊、茶几小窗和移动端固定使用浅色主题，系统外观和旧版本的深色偏好不影响界面。产品名写作 **Unbezel**。使用 [Leap 横排标志](assets/brand/png/horizontal.png)，深色或钴蓝背景使用[反白版](assets/brand/png/horizontal-white.png)。保留 U 与指针之间的空隙，四周至少留出一个 U 左竖笔画的宽度。等比缩放，避免重绘、描边或用系统字体拼字标。托盘和启动图标见[品牌资源说明](assets/brand/README.md)。
 
 | 用途 | 浅色 | 代码入口 |
 | --- | --- | --- |
@@ -36,7 +36,7 @@
 | 动效 | 常规悬停和选中反馈基准 150 ms。小窗展开 220 ms、收起 190 ms，卡片落位 300 ms。 |
 
 - **操作层级**　同一任务区突出一个主操作。常用次操作用描边或轻量文字按钮，低频操作收进「更多」。退出茶几、撤销配对和撤销授权先显示中性入口，确认时写明对象和后果。
-- **信息密度**　页头左侧放标题，右侧只放当前页面相关的操作。状态、解释和错误靠近对应对象，避免重复标题、大段常驻教程和多层带边框的卡片。全局横幅（权限、版本不兼容、茶几邀请）采用轻投影 `rounded(14)` 卡片配语义图标徽标。
+- **信息密度**　页头左侧放标题，右侧只放当前页面相关的操作。状态、解释和错误靠近对应对象，避免重复标题、大段常驻教程和多层带边框的卡片。全局横幅（被控端远控提示、权限、版本不兼容、茶几邀请）采用轻投影 `rounded(14)` 卡片配语义图标徽标。
 - **窄窗口**　长名称和路径允许截断，并提供查看完整内容的方式。优先保留目标、确认按钮和紧急操作。图标按钮要有明确名称与悬停提示，保留键盘焦点反馈。
 - **弹窗**　正文用 `w_fill()` 填满扣除内边距后的可用宽度。设备名、归属名和版本号放在可收缩的区域，悬停可看全称。添加设备与配对确认弹窗将配对码居中展示在浅色等宽卡片中，邀请弹窗为候选设备配柔和圆形头像。更新说明和设备列表按内容增高，超过上限后各自滚动，底部操作始终可见。单机更新只保留一个主操作，多机更新把单台操作放在对应设备行，批量操作放在底部。
 - **文案**　按钮直接写动作，如「添加设备」「放文件」「复制便签」。空状态告诉用户如何开始，失败时说明原因和可执行的恢复操作。不要只靠颜色传达状态。
@@ -49,10 +49,10 @@
 
 | 页面 | 首屏重点 | 交互边界 |
 | --- | --- | --- |
-| 设备 | 未连接时在附近设备卡片内展示与跨屏画布同源的浅点阵钴蓝光晕引导舞台（双迷你屏幕与等宽配对码胶囊）。已连接时，上方全宽展示 2D 跨屏画布（仅含可跨屏设备），下方轻投影白底卡片展示全部个人设备。 | 设备行直接「发文件」，个人设备可「看画面」，「添加设备」位于设备区页头，以翠绿「键鼠在此」与钴蓝「接收文件」胶囊标注实时状态。点选画布屏幕可在底部栏快捷调整方位与对齐；终端、传统方位项和暂停连接收进「更多操作」。 |
+| 设备 | 未连接时在附近设备卡片内展示与跨屏画布同源的浅点阵钴蓝光晕引导舞台（双迷你屏幕与等宽配对码胶囊）。已连接时，上方全宽展示 2D 跨屏画布（仅含可跨屏设备），下方轻投影白底卡片展示全部个人设备。 | 设备行直接「发文件」，个人设备可一键打开「远程控制」（默认直开 0-RTT USP 极速串流），「添加设备」位于设备区页头，以翠绿「键鼠在此」与钴蓝「接收文件」胶囊标注实时状态。点选画布屏幕可在底部栏快捷调整方位与对齐；终端、传统方位项和暂停连接收进「更多操作」。 |
 | 共享茶几 | 全幅日光暖纸桌面（无外框裁切），顶部悬浮茶几名称下拉、彩色成员头像叠层与「邀请成员」胶囊，底部居中悬浮毛玻璃操作胶囊（「整理 / 写便签 / 放文件」）。 | 新建只需名称，可选「24 小时后关闭」。主操作是底部胶囊的「放文件」，点击「写便签」就地浮出便签栏；茶几小窗、放文件夹与备注收在「更多操作」。成员浮层、便签栏与底部胶囊阻断对下方桌面卡片的误点穿。 |
 | 传输记录 | 顶栏入口显示待接收数。按紧急度依次以轻投影卡片展示待接收文件（钴蓝高亮描边）、跨设备剪贴板（同步状态徽标与直达拉取/推送）、最近发送、已接收文件与页头收件箱入口。收到同名文件时保留原文件，新文件依次存为 `名称 (2).jpg`、`名称 (3).jpg`，列表和提示显示实际保存的名称。 | 发送时使用设备行或屏幕作为目标。历史记录不能改变接收方。默认自动同步「我的设备」剪贴板（≤ 8 MB），超大图片保留手动拉取。 |
-| 设置 | 顶部胶囊切换「常规」「跨屏与茶几」「系统权限」「远程访问」「更新」「网络与日志」，各页采用统一 `rounded(16)` 轻投影卡片。 | 常规页合并为「本机身份与存储」「同步、验证码与后台运行」两张卡片；「跨屏与茶几」提供可视化迷你屏幕停靠位置选择器（左侧 / 顶部 / 右侧，点击示意图或按钮均可切换）。本机远程权限须点「保存授权」生效，文件授权路径按需出现。「AI 接入 · MCP」默认折叠，保留配置复制和调用端撤销入口。终端子页采用深炭黑 `#11141C` 输出控制台配高对比状态胶囊与一键复制输出；独立远程画面窗口保持浅色胶囊顶底工具栏与深炭灰 `#131722` 画面展示舞台，兼容 640 × 420 紧凑尺寸；顶栏第二行提供极速串流启停、模式切换、分辨率上限预设（默认「原生 4K」，可选「2K 2560」「轻量 1600」）与实时遥测胶囊（FPS、码率、RTT，宽窗展开 FEC、静默比例与帧准备耗时，悬停提示完整指标），画布叠加高精度钴蓝指针落点提示并按远端逻辑坐标映射点击。 |
+| 设置 | 顶部胶囊切换「常规」「跨屏与茶几」「系统权限」「远程访问」「更新」「网络与日志」，各页采用统一 `rounded(16)` 轻投影卡片。 | 常规页合并为「本机身份与存储」「同步、验证码与后台运行」两张卡片；「跨屏与茶几」提供可视化迷你屏幕停靠位置选择器（左侧 / 顶部 / 右侧，点击示意图或按钮均可切换）。本机远程权限须点「保存授权」生效，文件授权路径按需出现。「AI 接入 · MCP」默认折叠，保留配置复制和调用端撤销入口。终端子页采用深炭黑 `#11141C` 输出控制台配高对比状态胶囊与一键复制输出；独立远程控制窗口保持浅色胶囊顶底工具栏与深炭灰 `#131722` 画面展示舞台，兼容 640 × 420 紧凑尺寸；顶栏第一行提供设备切换、多显示器选择器（对端 ≥ 2 屏时显示）、实时「可控制 / 仅查看」开关、「相对指针 / 锁定中」模式切换（3D / 全屏游戏原生增量移动，紧凑态缩写为「相对 / 锁定」，失焦、切「仅查看」或 `Esc × 2` 立即解锁）、平台自适应「快捷键」菜单（`Alt+Tab`/`Cmd+Tab`、开始菜单/`Cmd+Space`、任务管理器/强制退出、锁屏、Windows `安全选项 (Ctrl+Alt+Del)` SAS 注入、释放按键）与置顶/全屏；顶栏第二行提供极速串流启停、模式切换、分辨率上限预设（默认「原生 4K」，可选「2K 2560」「轻量 1600」）、零延迟「声音 / 静音」切换（不重启串流）、实时遥测胶囊与「键盘直通」状态徽标（宽窗展开 `Relay` / `QUIC` 传输模式、FEC、静默比例与帧准备耗时，悬停提示含音频帧/PLC 与 Metal GPU CAS / 零拷贝完整指标）；画布独立叠加透明通道硬件指针图层（LRU 缓存），支持实时悬停、左/中键拖拽、右键、侧键、双轴滚轮、多屏逻辑坐标映射、拖入文件直传与聚焦物理键盘直通（失焦、切至底部中文输入框、切「仅查看」或 `Esc × 2` 立即释放全部按键与鼠标键）；被控端在远端查看画面或远程控制期间于主屏顶部居中展示不抢焦点的浅色圆角状态胶囊（可折叠为紧凑胶囊，标明对方设备、控制/查看状态与音频状态），同时在主窗口全局横幅同步提示，支持一键「断开控制」立即中断串流并释放全部输入权限。 |
 
 ### 设备更新
 
@@ -128,11 +128,11 @@
 
 ## 实现与验收
 
-共用主题、导航和页面入口见 [main.rs](crates/unbezel-app/src/main.rs) 中的 `unbezel_theme`、`render_ac_header`、`render_status_footer` 和 `render_main_window`。设备列表、附近发现与配对审核见 [desk.rs](crates/unbezel-app/src/desk.rs)。画布与交互分别见 [stage.rs](crates/unbezel-app/src/stage.rs)、[table_drawer.rs](crates/unbezel-app/src/table_drawer.rs) 和 [remote_viewer.rs](crates/unbezel-app/src/remote_viewer.rs)。文件投放的目标检查见 [delivery.rs](crates/unbezel-app/src/delivery.rs)。文件状态以 [backend.rs](crates/unbezel-app/src/backend.rs) 发出的事件和 [state.rs](crates/unbezel-app/src/state.rs) 的快照为准。移动端共用的状态投影、文案规则与动作校验见 [projection.rs](crates/unbezel-mobile/src/projection.rs)，Android 端基于 Jetpack Compose（[UnbezelApp.kt](android/app/src/main/java/com/yomage/unbezel/ui/UnbezelApp.kt)）、iOS/iPadOS 端基于 SwiftUI（[ContentView.swift](ios/UnbezelIOS/ContentView.swift)）直接渲染同一份快照。两端的颜色和共用控件见 [UnbezelTheme.kt](android/app/src/main/java/com/yomage/unbezel/ui/UnbezelTheme.kt)、[TablePaper.kt](android/app/src/main/java/com/yomage/unbezel/ui/TablePaper.kt) 和 [UnbezelStyle.swift](ios/UnbezelIOS/UnbezelStyle.swift)。茶几界面分别见 [CoffeeTableScreen.kt](android/app/src/main/java/com/yomage/unbezel/ui/CoffeeTableScreen.kt) 和 [CoffeeTableView.swift](ios/UnbezelIOS/CoffeeTableView.swift)。
+共用主题、导航和页面入口见 [main.rs](crates/unbezel-app/src/main.rs) 中的 `unbezel_theme`、`render_ac_header`、`render_status_footer` 和 `render_main_window`。设备列表、附近发现与配对审核见 [desk.rs](crates/unbezel-app/src/desk.rs)。画布与交互分别见 [stage.rs](crates/unbezel-app/src/stage.rs)、[table_drawer.rs](crates/unbezel-app/src/table_drawer.rs)、[remote_viewer.rs](crates/unbezel-app/src/remote_viewer.rs) 和 [control_banner.rs](crates/unbezel-app/src/control_banner.rs)。文件投放的目标检查见 [delivery.rs](crates/unbezel-app/src/delivery.rs)。文件状态以 [backend.rs](crates/unbezel-app/src/backend.rs) 发出的事件和 [state.rs](crates/unbezel-app/src/state.rs) 的快照为准。移动端共用的状态投影、文案规则与动作校验见 [projection.rs](crates/unbezel-mobile/src/projection.rs)，Android 端基于 Jetpack Compose（[UnbezelApp.kt](android/app/src/main/java/com/yomage/unbezel/ui/UnbezelApp.kt)）、iOS/iPadOS 端基于 SwiftUI（[ContentView.swift](ios/UnbezelIOS/ContentView.swift)）直接渲染同一份快照。两端的颜色和共用控件见 [UnbezelTheme.kt](android/app/src/main/java/com/yomage/unbezel/ui/UnbezelTheme.kt)、[TablePaper.kt](android/app/src/main/java/com/yomage/unbezel/ui/TablePaper.kt) 和 [UnbezelStyle.swift](ios/UnbezelIOS/UnbezelStyle.swift)。茶几界面分别见 [CoffeeTableScreen.kt](android/app/src/main/java/com/yomage/unbezel/ui/CoffeeTableScreen.kt) 和 [CoffeeTableView.swift](ios/UnbezelIOS/CoffeeTableView.swift)。
 
 改动后按影响范围检查以下场景。
 
-- [ ] 主窗口在 1180 × 780 和 920 × 620 下检查浅色界面，确认系统切换到深色时仍保持浅色。检查长名称、空状态、主按钮、滚动末尾及弹窗是否可用。独立远程窗口另检查 640 × 420。
+- [ ] 主窗口在 1180 × 780 和 920 × 620 下检查浅色界面，确认系统切换到深色时仍保持浅色。检查长名称、空状态、主按钮、滚动末尾及弹窗是否可用。独立远程窗口另检查 640 × 420、硬件指针叠加、相对指针锁定、Windows `Ctrl+Alt+Del` 快捷键、Relay / GPU CAS 遥测与静音切换，被控端检查顶部悬浮状态胶囊、折叠态与主窗内联横幅的一键「断开控制」。
 - [ ] 底栏右侧检查无更新、静默检查、发现新版本、已跳过和安装中。更新弹窗分别检查单机、多机、长短更新说明、下载中和失败状态。用长设备名、成员名和茶几名称检查邀请、添加设备与配对弹窗，确认两侧留白一致，操作按钮完整可见。
 - [ ] 设备页覆盖附近发现、升级清理、仅茶几成员、个人设备、拖动吸附、重叠与脱离恢复。检查选中设备、键鼠焦点、文件接收端互不影响，滚动后仍能收回键鼠。检查配对请求过期或切换设备时不会沿用授权。
 - [ ] 检查主屏左侧和上方的扩展屏、横竖屏错位、同机屏幕内移动和两端真实外沿跨屏。检查空白处松手不直接发文件、拖动副屏不跳位、热插拔与重连、旧版对端仍显示单个桌面。

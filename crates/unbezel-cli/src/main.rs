@@ -1,6 +1,7 @@
 mod ctl;
 mod mcp;
 mod net;
+mod relay;
 
 use std::io::{self, BufRead, Write};
 
@@ -22,6 +23,7 @@ fn main() {
         Some("net") => net::run_net_command(&args[1..]),
         Some("ctl") => ctl::run_ctl_command(&args[1..]),
         Some("mcp") => mcp::run_mcp_server(),
+        Some("relay") => relay::run_relay_command(&args[1..]),
         Some(other) => {
             eprintln!("Unknown subcommand: {other}\n");
             print_root_help();
@@ -39,6 +41,7 @@ fn print_root_help() {
          \x20 ctl        控制本机正在运行的桌面端（设备列表/状态/截屏/键鼠/命令/文件）\n\
          \x20 mcp        以 stdio 启动标准 MCP Server（供 T3 Code / Claude / Cursor 等 AI 客户端调用）\n\
          \x20 net        局域网连通性诊断与传输测试（doctor / listen / discover / connect）\n\
+         \x20 relay      运行零信任端到端加密 UDP Relay 与可选 RFC 5389 STUN 中继节点\n\
          \x20 demo       运行离线桌面空间状态机演示\n\
          \x20 repl       启动离线交互式状态机沙盒\n\n\
          Examples:\n\

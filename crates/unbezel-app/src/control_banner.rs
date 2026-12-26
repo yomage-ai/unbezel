@@ -1,0 +1,361 @@
+//! Controlled-side floating remote-control status banner & inline main-window notice.
+//!
+//! Design goals (aligned with `DESIGN.md`):
+//! - Whenever a remote peer is streaming or controlling this host, a light-theme `rounded(14)`
+//!   non-focus-stealing pill sits cleanly at top-center of the primary display work area.
+//! - Clearly names the remote peer and mode (`正在远程控制此设备` vs `正在查看此屏幕`, plus `含音频`),
+//!   and offers an unmistakable one-click `断开控制` button (plus compact collapse toggle).
+
+use cpui::{Color, IconName, Options, Rect, Sizing, Ui, Window};
+use unbezel_proto::DisplaySpec;
+use unbezel_runtime::HostControlStatus;
+
+use crate::backend::UiCommand;
+use crate::state::AppSnapshot;
+use crate::{a_card_shadow, brand_ink, brand_wash, render_section_badge};
+
+const BANNER_EXPANDED_W: f32 = 420.0;
+const BANNER_COLLAPSED_W: f32 = 164.0;
+const BANNER_H: f32 = 48.0;
+const BANNER_PAD: f32 = 8.0;
+const TOP_MARGIN: f32 = 10.0;
+
+pub(crate) fn control_banner_window() -> Window {
+    Window::named("unbezel_control_banner")
+}
+
+/// UI state for the controlled-side top-center floating pill banner.
+#[derive(Debug, Default)]
+pub(crate) struct ControlBannerState {
+    pub(crate) collapsed: bool,
+    pub(crate) placed: bool,
+}
+
+impl ControlBannerState {
+    pub(crate) fn reset(&mut self) {
+        self.collapsed = false;
+        self.placed = false;
+    }
+}
+
+/// Computes the top-center origin of the floating controlled-side banner on the primary display.
+pub(crate) fn resolve_banner_origin(
+    work_area: Option<Rect>,
+    fallback_display: Option<DisplaySpec>,
+    win_w: f32,
+) -> (f32, f32) {
+    let area = work_area.unwrap_or_else(|| {
+        let w = fallback_display.map_or(1440.0, |d| f32::from(d.pixel_width.min(u32::from(u16::MAX)) as u16));
+        let h = fallback_display.map_or(900.0, |d| f32::from(d.pixel_height.min(u32::from(u16::MAX)) as u16));
+        let top_inset = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
+        Rect::new(0.0, top_inset, w.max(640.0), (h - top_inset).max(400.0))
+    });
+    let x = (area.x + (area.w - win_w) * 0.5).max(area.x + 8.0);
+    let y = area.y + TOP_MARGIN;
+    (x, y)
+}
+
+/// Window creation options for the non-focusing floating controlled-side banner.
+pub(crate) fn control_banner_window_options(snap: &AppSnapshot, collapsed: bool) -> Options {
+    let win_w = (if collapsed {
+        BANNER_COLLAPSED_W
+    } else {
+        BANNER_EXPANDED_W
+    }) + BANNER_PAD * 2.0;
+    let win_h = BANNER_H + BANNER_PAD * 2.0;
+    let display = snap.local_device.as_ref().map(|d| d.display);
+    let (x, y) = resolve_banner_origin(None, display, win_w);
+    crate::desktop_window("Unbezel 远程控制状态")
+        .size(win_w, win_h)
+        .position(x, y)
+        .always_on_top(true)
+        .decorations(false)
+        .transparent(true)
+        .resizable(false)
+        .focused(false)
+        .skip_taskbar(true)
+}
+
+/// Formats the human-readable controlled-side status summary shown in both the floating banner
+/// and the main window notice.
+pub(crate) fn format_host_control_summary(status: &HostControlStatus) -> String {
+    let action = if status.input_active {
+        "正在远程控制此设备"
+    } else {
+        "正在查看此屏幕"
+    };
+    if status.audio_streaming {
+        format!("「{}」{action} · 含音频", status.peer_name)
+    } else {
+        format!("「{}」{action}", status.peer_name)
+    }
+}
+
+/// Renders the borderless top-center floating controlled-side banner window.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_control_banner_window(
+    ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
+    state: &mut ControlBannerState,
+    commands: &mut Vec<UiCommand>,
+    close_banner: &mut bool,
+) {
+    let Some(status) = snap.controlled_by.as_ref() else {
+        state.reset();
+        *close_banner = true;
+        return;
+    };
+
+    let target_w = if state.collapsed {
+        BANNER_COLLAPSED_W
+    } else {
+        BANNER_EXPANDED_W
+    };
+    let win_w = target_w + BANNER_PAD * 2.0;
+    let win_h = BANNER_H + BANNER_PAD * 2.0;
+    if !state.placed {
+        let primary_wa = ui.monitors().first().map(|m| m.work_area);
+        let display = snap.local_device.as_ref().map(|d| d.display);
+        let (x, y) = resolve_banner_origin(primary_wa, display, win_w);
+        ui.set_window_size(win_w, win_h);
+        ui.set_window_position(x, y);
+        state.placed = true;
+    }
+
+    let theme = ui.theme();
+    let dot_color = if status.input_active {
+        Color::hex(0x10B981)
+    } else {
+        brand_ink(&theme)
+    };
+    let summary = format_host_control_summary(status);
+
+    ui.column()
+        .w_fill()
+        .h_fill()
+        .p(BANNER_PAD)
+        .items_center()
+        .justify_center()
+        .children(|ui| {
+            ui.row()
+                .w(target_w)
+                .h(BANNER_H)
+                .px(12)
+                .gap(8)
+                .rounded(14)
+                .bg(theme.surface.alpha(0.98))
+                .border(1, theme.border_strong)
+                .shadow(12, 3, a_card_shadow())
+                .items_center()
+                .children(|ui| {
+                    // Live indicator badge
+                    ui.row()
+                        .w(8)
+                        .h(8)
+                        .rounded(4)
+                        .bg(dot_color)
+                        .children(|_| {});
+
+                    if state.collapsed {
+                        let expand = ui
+                            .button("远控中")
+                            .ghost()
+                            .small()
+                            .tooltip(&summary);
+                        if expand.clicked() {
+                            state.collapsed = false;
+                            state.placed = false;
+                        }
+                        ui.spacer();
+                        if ui
+                            .button("断开")
+                            .danger()
+                            .small()
+                            .tooltip("立即断开远程查看与控制")
+                            .clicked()
+                        {
+                            commands.push(UiCommand::DisconnectRemoteController {
+                                peer_id: Some(status.peer_id.clone()),
+                            });
+                        }
+                    } else {
+                        ui.text(&summary)
+                            .text_sm()
+                            .font_semibold()
+                            .w(Sizing::FILL)
+                            .truncate()
+                            .tooltip(&summary);
+
+                        if ui
+                            .button("收起")
+                            .ghost()
+                            .small()
+                            .tooltip("折叠为紧凑状态胶囊")
+                            .clicked()
+                        {
+                            state.collapsed = true;
+                            state.placed = false;
+                        }
+
+                        if ui
+                            .button("断开控制")
+                            .danger()
+                            .small()
+                            .tooltip("立即停止对端查看画面并收回全部输入权限")
+                            .clicked()
+                        {
+                            commands.push(UiCommand::DisconnectRemoteController {
+                                peer_id: Some(status.peer_id.clone()),
+                            });
+                        }
+                    }
+                });
+        });
+}
+
+/// Renders an inline controlled-side status banner inside the main desktop window's global banner
+/// area (`DESIGN.md`: `rounded(14)` light surface card with semantic icon badge).
+pub(crate) fn render_inline_host_control_banner(
+    ui: &mut Ui<'_>,
+    status: &HostControlStatus,
+    commands: &mut Vec<UiCommand>,
+) {
+    let theme = ui.theme();
+    let summary = format_host_control_summary(status);
+    let badge_bg = if status.input_active {
+        Color::hex(0xECFDF5)
+    } else {
+        brand_wash(&theme)
+    };
+    let badge_fg = if status.input_active {
+        Color::hex(0x059669)
+    } else {
+        brand_ink(&theme)
+    };
+
+    ui.row().w_fill().px(20).pt(10).children(|ui| {
+        ui.row()
+            .w_fill()
+            .px(14)
+            .py(10)
+            .gap(10)
+            .rounded(14)
+            .bg(theme.surface)
+            .border(1, badge_fg.alpha(0.35))
+            .shadow(12, 3, a_card_shadow())
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                render_section_badge(ui, IconName::Monitor, badge_bg, badge_fg);
+                ui.column().w(Sizing::FILL).gap(2).children(|ui| {
+                    ui.text(&summary).text_sm().font_semibold().truncate();
+                    ui.text("可随时点击右侧按钮立即中断画面传输并释放所有输入。")
+                        .text_sm()
+                        .muted()
+                        .truncate();
+                });
+                if ui
+                    .button("断开控制")
+                    .danger()
+                    .small()
+                    .tooltip("立即停止对端查看画面并收回全部输入权限")
+                    .clicked()
+                {
+                    commands.push(UiCommand::DisconnectRemoteController {
+                        peer_id: Some(status.peer_id.clone()),
+                    });
+                }
+            });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_control_banner_renders_in_bounds_and_emits_disconnect() {
+        struct BannerApp {
+            snap: AppSnapshot,
+            state: ControlBannerState,
+            commands: Vec<UiCommand>,
+            closed: bool,
+        }
+        impl cpui::App for BannerApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                render_control_banner_window(
+                    ui,
+                    &self.snap,
+                    &mut self.state,
+                    &mut self.commands,
+                    &mut self.closed,
+                );
+            }
+        }
+
+        let status = HostControlStatus {
+            peer_id: "mac-ctrl".to_owned(),
+            peer_name: "小丁 MacBook Pro".to_owned(),
+            streaming: true,
+            input_active: true,
+            audio_streaming: true,
+        };
+        assert_eq!(
+            format_host_control_summary(&status),
+            "「小丁 MacBook Pro」正在远程控制此设备 · 含音频"
+        );
+
+        let snap = AppSnapshot {
+            controlled_by: Some(status),
+            ..AppSnapshot::default()
+        };
+
+        let win_w = BANNER_EXPANDED_W + BANNER_PAD * 2.0;
+        let win_h = BANNER_H + BANNER_PAD * 2.0;
+        let mut app = BannerApp {
+            snap,
+            state: ControlBannerState::default(),
+            commands: Vec::new(),
+            closed: false,
+        };
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(win_w, win_h, 1.0).unwrap();
+        for _ in 0..2 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        assert!(!app.closed);
+
+        let nodes = ctx.accessibility().nodes;
+        let disc = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("断开控制"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("missing 断开控制 button");
+        assert!(disc.x0 >= 0.0 && disc.x1 <= f64::from(win_w) + 0.5);
+        assert!(disc.y0 >= 0.0 && disc.y1 <= f64::from(win_h) + 0.5);
+
+        // Clicking "断开控制" emits DisconnectRemoteController for the exact controlling peer.
+        let cx = disc.x0.midpoint(disc.x1) as f32;
+        let cy = disc.y0.midpoint(disc.y1) as f32;
+        for down in [false, true, false, false] {
+            ctx.input.pointer = Some((cx, cy));
+            ctx.input.pressed = down && !ctx.input.down;
+            ctx.input.released = !down && ctx.input.down;
+            ctx.input.down = down;
+            ctx.frame(&mut surface, &mut app);
+        }
+        assert!(app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::DisconnectRemoteController {
+                peer_id: Some(id)
+            } if id == "mac-ctrl"
+        )));
+
+        // Clearing `controlled_by` signals banner window close cleanly.
+        app.snap.controlled_by = None;
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.closed);
+    }
+}

@@ -10,7 +10,9 @@ pub mod crypto;
 pub mod error;
 pub mod fallback;
 pub mod mtu;
+pub mod nat;
 pub mod pool;
+pub mod relay;
 pub mod udp;
 
 pub use crypto::{
@@ -28,8 +30,19 @@ pub use mtu::{
     JUMBO_MTU, MTU_PROBE_LADDER, MtuAction, MtuConfig, MtuDiscovery, MtuDiscoveryState, MtuProbe,
     MtuProbeKind, SAFE_ETHERNET_MTU, SAFE_MIN_MTU,
 };
+pub use nat::{
+    PUNCH_MAGIC, PUNCH_OP_ACK, PUNCH_OP_PROBE, PUNCH_PACKET_LEN, STUN_BINDING_REQUEST,
+    STUN_BINDING_SUCCESS, STUN_HEADER_LEN, STUN_MAGIC_COOKIE, StunResponder, decode_punch_packet,
+    decode_stun_binding_response, derive_punch_token, discover_reflexive_addr, encode_punch_packet,
+    encode_stun_binding_request, encode_stun_binding_response, punch_udp_hole,
+};
 pub use pool::{
     LAN_JUMBO_MTU_BYTES, MIN_MTU_BYTES, PacketBuf, PacketPool, PacketPoolStats, STANDARD_MTU_BYTES,
+};
+pub use relay::{
+    RELAY_HEADER_LEN, RELAY_MAGIC, RELAY_OP_DATA, RELAY_OP_REGISTER, RELAY_OP_REGISTER_ACK,
+    RelayMediaTransport, RelayServerConfig, RelayServerStats, RelayTransportConfig, UdpRelayServer,
+    derive_relay_session_id,
 };
 pub use udp::{
     MicrosecondPacer, NoopPacer, PacerHook, PollMode, RX_BURST_MAX, ReceivedPacket, RttStats,

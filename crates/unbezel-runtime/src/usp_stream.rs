@@ -27,25 +27,29 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use unbezel_platform::ScreenCapture;
 use unbezel_proto::{
-    ControlMessage, DeviceId, DisplaySpec, ImageFormat, ScreenCaptureRequest, decode_frame,
-    encode_frame,
+    ControlMessage, DeviceId, DisplaySpec, ImageFormat, MonitorRect, ScreenCaptureRequest,
+    decode_frame, encode_frame,
 };
 use unbezel_stream::{
-    BitDepth, ChromaFormat, CodecMode, MediaDatagramTransport, PollMode, ReceivedFrame,
-    ReceiverConfig, SenderConfig, SessionCredentials, StreamAccept, StreamCapabilities, StreamMode,
-    StreamOffer, TransportMode, UspReceiver, UspSender, VideoCodec, build_stream_offer,
-    negotiate_stream_accept, video_codec_to_wire, wire_to_bit_depth, wire_to_chroma,
-    wire_to_video_codec,
+    AudioConfig, BitDepth, ChromaFormat, CodecMode, CursorShape, MediaDatagramTransport, PollMode,
+    ReceivedFrame, ReceiverConfig, SenderConfig, SessionCredentials, StreamAccept,
+    StreamCapabilities, StreamMode, StreamOffer, TransportMode, UspReceiver, UspSender, VideoCodec,
+    build_stream_offer, negotiate_stream_accept, video_codec_to_wire, wire_to_bit_depth,
+    wire_to_chroma, wire_to_video_codec,
 };
 use unbezel_stream_hw::{
-    CaptureConfig, CapturedFrame, CpuFrameSurface, DecodeConfig, EncodeConfig,
-    HardwareVideoDecoder, HardwareVideoEncoder, HwError, HwResult, PixelFormat,
-    SyntheticCaptureSource, VideoCaptureSource, create_hardware_capture, create_hardware_decoder,
-    create_hardware_encoder, monotonic_now_us,
+    AudioCaptureSource, AudioRenderSink, CaptureConfig, CapturedFrame, CpuFrameSurface,
+    CursorCaptureConfig, CursorCaptureSource, DecodeConfig, EncodeConfig, HardwareVideoDecoder,
+    HardwareVideoEncoder, HwError, HwResult, NullAudioRenderSink, PixelFormat,
+    SyntheticAudioCaptureSource, SyntheticCaptureSource, SyntheticCursorSource, VideoCaptureSource,
+    create_hardware_audio_capture, create_hardware_audio_renderer, create_hardware_capture,
+    create_hardware_cursor_capture, create_hardware_decoder, create_hardware_encoder,
+    monotonic_now_us,
 };
 use unbezel_stream_transport::{
-    LAN_JUMBO_MTU_BYTES, MicrosecondPacer, MtuConfig, NoopPacer, PacerHook, SAFE_ETHERNET_MTU,
-    SessionRole, UdpMediaTransport, UdpTransportConfig,
+    LAN_JUMBO_MTU_BYTES, MicrosecondPacer, MtuConfig, NoopPacer, PacerHook, RelayMediaTransport,
+    RelayTransportConfig, SAFE_ETHERNET_MTU, SessionRole, TransportKind, UdpMediaTransport,
+    UdpTransportConfig, derive_relay_session_id,
 };
 use unbezel_transport::PeerFingerprint;
 
@@ -104,6 +108,11 @@ pub struct UspStreamRequest {
     pub max_width: u32,
     /// Target frame rate in Hz (`1..=120`).
     pub target_fps: u32,
+    /// Zero-based physical display index to capture (`0` = primary display, clamped to `0..=15`
+    /// and carried in `StreamOffer::stream_id` for 100% wire compatibility).
+    pub display_index: u32,
+    /// Requests synchronized 5 ms 48 kHz stereo audio streaming alongside video.
+    pub enable_audio: bool,
 }
 
 impl Default for UspStreamRequest {
@@ -113,6 +122,8 @@ impl Default for UspStreamRequest {
             mode: StreamMode::HybridAdaptive,
             max_width: DEFAULT_USP_MAX_WIDTH,
             target_fps: 60,
+            display_index: 0,
+            enable_audio: false,
         }
     }
 }
@@ -135,12 +146,63 @@ pub struct StreamTelemetrySnapshot {
     /// `true` when running over RFC 9221 QUIC unreliable datagram fallback instead of direct UDP.
     #[serde(default)]
     pub quic_fallback: bool,
+    /// `true` when 5 ms low-latency audio streaming was negotiated for this session.
+    #[serde(default)]
+    pub audio_active: bool,
+    /// Total decoded audio frames played (or muted-drained) in this session.
+    #[serde(default)]
+    pub audio_frames_rx: u64,
+    /// Total PLC-synthesized audio frames recovered after packet drops.
+    #[serde(default)]
+    pub audio_plc_frames: u64,
+    /// `true` when running over the zero-trust E2E-encrypted UDP relay (`UBRL`) for WAN traversal.
+    #[serde(default)]
+    pub relay_active: bool,
+    /// `true` when the latest video frame arrived on a zero-copy GPU surface (`IOSurface` / D3D11).
+    #[serde(default)]
+    pub gpu_zero_copy: bool,
+    /// `true` when GPU Contrast-Adaptive Sharpening (`FidelityFX CAS` over Metal) processed video.
+    #[serde(default)]
+    pub gpu_cas_active: bool,
+}
+
+/// Pre-converted alpha-preserving RGBA8 hardware cursor bitmap ready for zero-copy CPUI `Bitmap`.
+#[derive(Debug, Clone)]
+pub struct UspCursorShapeRgba {
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub rgba: Arc<[u8]>,
+}
+
+/// Decoupled hardware cursor position, visibility, and optional LRU-miss shape bitmap update.
+#[derive(Debug, Clone)]
+pub struct UspCursorUpdate {
+    pub request_id: u64,
+    pub session_id: u64,
+    pub source: Option<DeviceId>,
+    /// Cursor X coordinate in stream framebuffer pixels.
+    pub x: i32,
+    /// Cursor Y coordinate in stream framebuffer pixels.
+    pub y: i32,
+    pub visible: bool,
+    /// Deterministic 64-bit shape cache identifier (`0` if unspecified).
+    pub shape_id: u64,
+    /// Present only on receiver shape cache miss (`None` for 16-byte move-only updates).
+    pub shape: Option<UspCursorShapeRgba>,
 }
 
 impl StreamTelemetrySnapshot {
-    /// Short label for the active datagram transport (`"UDP"` or `"QUIC"`).
+    /// Short label for the active datagram transport (`"UDP"`, `"Relay"`, or `"QUIC"`).
     pub const fn transport_label(&self) -> &'static str {
-        if self.quic_fallback { "QUIC" } else { "UDP" }
+        if self.relay_active {
+            "Relay"
+        } else if self.quic_fallback {
+            "QUIC"
+        } else {
+            "UDP"
+        }
     }
 }
 
@@ -157,6 +219,12 @@ pub struct UspDecodedFrame {
     pub height: u32,
     pub logical_width: u32,
     pub logical_height: u32,
+    /// Zero-based display index streamed (`0` = primary).
+    pub display_index: u32,
+    /// Virtual desktop logical X origin of the streamed display (`0.0` for primary/single display).
+    pub logical_origin_x: f32,
+    /// Virtual desktop logical Y origin of the streamed display (`0.0` for primary/single display).
+    pub logical_origin_y: f32,
     /// Tightly packed opaque RGBA8 pixel data (`width * height * 4` bytes) ready for zero-copy
     /// handoff into `cpui::Bitmap::from_rgba`.
     pub rgba: Arc<[u8]>,
@@ -230,6 +298,7 @@ pub(crate) struct RemoteOfferParams {
     pub(crate) viewer_id: DeviceId,
     pub(crate) target_peer: DeviceId,
     pub(crate) target_display: DisplaySpec,
+    pub(crate) target_monitors: Vec<MonitorRect>,
     pub(crate) remote_addr: SocketAddr,
     pub(crate) remote_cert_fp: PeerFingerprint,
     pub(crate) initial_rtt_us: u64,
@@ -247,6 +316,7 @@ pub(crate) struct IncomingOfferParams {
     pub(crate) offer_bytes: Vec<u8>,
     pub(crate) local_device_id: DeviceId,
     pub(crate) local_display: DisplaySpec,
+    pub(crate) local_monitors: Vec<MonitorRect>,
     pub(crate) local_fingerprint: String,
     pub(crate) capture_mode: UspCaptureMode,
     pub(crate) screen_capture: Arc<dyn ScreenCapture>,
@@ -277,12 +347,14 @@ struct LoopbackCodecs {
 }
 
 /// Controls whether raw UDP socket binding is attempted first or skipped directly in favor of
-/// `TransportMode::QuicDatagramFallback`.
+/// `TransportMode::QuicDatagramFallback` or `TransportKind::EncryptedRelay`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UdpBindPolicy {
-    /// Attempt raw UDP media bind first; fall back to `QuicDatagramFallback` if UDP binding fails
-    /// and a QUIC datagram transport is available.
+    /// Attempt raw UDP media bind first; fall back to configured WAN Encrypted Relay or
+    /// `QuicDatagramFallback` if UDP binding fails.
     PreferRawUdp,
+    /// Skip raw UDP bind (e.g. symmetric NAT) and route E2E-encrypted USP over `wan_relay_server`.
+    EncryptedRelayOnly,
     /// Skip raw UDP bind (e.g. direct UDP known blocked/unreachable) and negotiate
     /// `TransportMode::QuicDatagramFallback` directly.
     QuicFallbackOnly,
@@ -293,6 +365,9 @@ struct PendingViewerStream {
     session_id: u64,
     peer_id: DeviceId,
     remote_ip: IpAddr,
+    display_index: u32,
+    logical_origin_x: f32,
+    logical_origin_y: f32,
     creds: SessionCredentials,
     /// Pre-bound 0-RTT direct UDP media socket (`None` when raw UDP failed/skipped and offer
     /// directly requested `TransportMode::QuicDatagramFallback`).
@@ -342,11 +417,14 @@ struct ActiveViewerStream {
     session_id: u64,
     target: Option<DeviceId>,
     rtt_us: Arc<AtomicU64>,
+    audio_muted: Arc<AtomicBool>,
     worker: WorkerHandle,
 }
 
 struct ActiveSenderStream {
     session_id: u64,
+    audio_enabled: bool,
+    finished: Arc<AtomicBool>,
     worker: WorkerHandle,
 }
 
@@ -357,8 +435,13 @@ pub(crate) struct UspStreamManager {
     active_viewer: Option<ActiveViewerStream>,
     active_senders: HashMap<DeviceId, ActiveSenderStream>,
     /// Peers for which direct UDP recently failed binding or reachability, prompting immediate
-    /// `TransportMode::QuicDatagramFallback` preference until TTL expires or peer reconnects.
+    /// fallback preference until TTL expires or peer reconnects.
     udp_fallback_peers: HashMap<DeviceId, Instant>,
+    /// Optional RFC 5389 STUN server for cross-WAN NAT reflexive endpoint discovery.
+    wan_stun_server: Option<SocketAddr>,
+    /// Optional zero-trust E2E-encrypted UDP relay (`UBRL`) for cross-WAN symmetric NAT fallback.
+    wan_relay_server: Option<SocketAddr>,
+    use_null_audio_sink: bool,
     active_workers: Arc<AtomicUsize>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
@@ -389,9 +472,30 @@ impl UspStreamManager {
             active_viewer: None,
             active_senders: HashMap::new(),
             udp_fallback_peers: HashMap::new(),
+            wan_stun_server: None,
+            wan_relay_server: None,
+            use_null_audio_sink: false,
             active_workers: Arc::new(AtomicUsize::new(0)),
             notify_tx,
         }
+    }
+
+    pub(crate) fn set_wan_config(
+        &mut self,
+        stun_server: Option<SocketAddr>,
+        relay_server: Option<SocketAddr>,
+    ) {
+        self.wan_stun_server = stun_server;
+        self.wan_relay_server = relay_server;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn wan_stun_server(&self) -> Option<SocketAddr> {
+        self.wan_stun_server
+    }
+
+    pub(crate) fn set_use_null_audio_sink(&mut self, use_null: bool) {
+        self.use_null_audio_sink = use_null;
     }
 
     /// Marks `peer_id` as requiring `TransportMode::QuicDatagramFallback` for upcoming offers
@@ -413,6 +517,64 @@ impl UspStreamManager {
 
     pub(crate) fn active_worker_count(&self) -> usize {
         self.active_workers.load(Ordering::Acquire)
+    }
+
+    /// Toggles instant output muting on the active USP receiver audio sink without restarting the stream.
+    pub(crate) fn set_viewer_audio_muted(&self, session_id: Option<u64>, muted: bool) -> bool {
+        if let Some(ref active) = self.active_viewer
+            && session_id.is_none_or(|id| active.session_id == id)
+        {
+            active.audio_muted.store(muted, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    /// Removes any outbound sender entries whose worker threads have already exited.
+    /// Returns `true` if at least one dead sender entry was pruned.
+    pub(crate) fn prune_finished_senders(&mut self) -> bool {
+        let before = self.active_senders.len();
+        self.active_senders
+            .retain(|_, s| !s.finished.load(Ordering::Acquire));
+        self.active_senders.len() != before
+    }
+
+    /// Returns currently live outbound viewing peers `(peer_id, audio_enabled)`.
+    pub(crate) fn active_outgoing_viewers(&mut self) -> Vec<(DeviceId, bool)> {
+        let _ = self.prune_finished_senders();
+        let mut out: Vec<(DeviceId, bool)> = self
+            .active_senders
+            .iter()
+            .map(|(peer_id, s)| (peer_id.clone(), s.audio_enabled))
+            .collect();
+        out.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        out
+    }
+
+    /// Stops outbound USP sender stream(s) targeting `peer_id` (or all outbound senders when `None`).
+    /// Returns `(peer_id, session_id)` pairs so the hub sends `ControlMessage::StreamStop`.
+    pub(crate) fn stop_outgoing_senders(
+        &mut self,
+        peer_id: Option<&DeviceId>,
+    ) -> Vec<(DeviceId, u64)> {
+        let _ = self.prune_finished_senders();
+        let targets: Vec<DeviceId> = match peer_id {
+            Some(id) => self
+                .active_senders
+                .contains_key(id)
+                .then(|| id.clone())
+                .into_iter()
+                .collect(),
+            None => self.active_senders.keys().cloned().collect(),
+        };
+        let mut stopped = Vec::with_capacity(targets.len());
+        for id in targets {
+            if let Some(sender) = self.active_senders.remove(&id) {
+                stopped.push((id, sender.session_id));
+                sender.worker.stop_in_background();
+            }
+        }
+        stopped
     }
 
     /// Updates live QUIC RTT estimates for active/pending remote viewer streams.
@@ -438,10 +600,12 @@ impl UspStreamManager {
     /// Starts an encrypted UDP local loopback USP stream (`target = None`) for self-testing
     /// capture, codec, FEC, AEAD UDP transport, and BGRA UI rendering without a remote peer.
     #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_local_loopback(
         &mut self,
         local_device_id: &DeviceId,
         local_display: DisplaySpec,
+        local_monitors: &[MonitorRect],
         local_fingerprint: &str,
         capture_mode: UspCaptureMode,
         screen_capture: Arc<dyn ScreenCapture>,
@@ -450,13 +614,35 @@ impl UspStreamManager {
         let prev_remote_stop =
             self.stop_viewer_stream_internal(None, "replaced by local stream", false);
         let session_id = self.alloc_session_id();
+        let (eff_display_index, selected_display, logical_origin_x, logical_origin_y) =
+            resolve_display_selection(local_display, local_monitors, request.display_index);
         let (width, height, logical_width, logical_height) =
-            compute_stream_dimensions(local_display, request.max_width);
+            compute_stream_dimensions(selected_display, request.max_width);
         let fps = request.target_fps.clamp(1, 120);
 
+        let cursor_cfg = CursorCaptureConfig {
+            display_origin_x: logical_origin_x,
+            display_origin_y: logical_origin_y,
+            logical_width,
+            logical_height,
+            stream_width: width,
+            stream_height: height,
+        };
+        let cursor_source = build_cursor_source(capture_mode, cursor_cfg);
+        let hide_os_cursor = cursor_source.is_some();
+
         // Initialize and start capture BEFORE binding sockets so missing OS permissions fail fast.
-        let mut capture =
-            build_and_start_capture(capture_mode, screen_capture, width, height, fps)?;
+        let mut capture = build_and_start_capture(
+            capture_mode,
+            screen_capture,
+            eff_display_index,
+            width,
+            height,
+            fps,
+            !hide_os_cursor,
+            request.enable_audio,
+        )?;
+        let audio_capture = build_and_start_audio_capture(capture_mode, request.enable_audio);
 
         let usp_session_id = random_bytes_16()?;
         let session_nonce = random_bytes_32()?;
@@ -531,6 +717,8 @@ impl UspStreamManager {
 
         let stop = Arc::new(AtomicBool::new(false));
         let rtt_us = Arc::new(AtomicU64::new(350));
+        let audio_muted = Arc::new(AtomicBool::new(false));
+        let audio_sink = build_audio_render_sink(capture_mode, request.enable_audio);
 
         let tx_thread = spawn_sender_worker(SenderWorkerArgs {
             session_id,
@@ -538,6 +726,8 @@ impl UspStreamManager {
             target_height: height,
             fps,
             capture,
+            cursor_source,
+            audio_capture,
             sender,
             stop: Arc::clone(&stop),
             active_workers: Arc::clone(&self.active_workers),
@@ -559,12 +749,18 @@ impl UspStreamManager {
             session_id,
             target: None,
             mode: effective_mode,
-            transport_mode: TransportMode::RawUdp,
+            transport_kind: TransportKind::RawUdp,
             width,
             height,
             logical_width,
             logical_height,
+            display_index: eff_display_index,
+            logical_origin_x,
+            logical_origin_y,
             target_fps: fps,
+            audio_enabled: request.enable_audio,
+            audio_muted: Arc::clone(&audio_muted),
+            audio_sink,
             receiver,
             rtt_us: Arc::clone(&rtt_us),
             stop: Arc::clone(&stop),
@@ -591,6 +787,7 @@ impl UspStreamManager {
             session_id,
             target: None,
             rtt_us,
+            audio_muted,
             worker: WorkerHandle {
                 stop,
                 threads: vec![tx_thread, rx_thread],
@@ -627,6 +824,7 @@ impl UspStreamManager {
             viewer_id,
             target_peer,
             target_display,
+            target_monitors,
             remote_addr,
             remote_cert_fp,
             initial_rtt_us,
@@ -636,16 +834,26 @@ impl UspStreamManager {
         let prev_remote_stop =
             self.stop_viewer_stream_internal(None, "replaced by new stream", false);
         let session_id = self.alloc_session_id();
-        let (width, height, _, _) = compute_stream_dimensions(target_display, request.max_width);
+        let (eff_display_index, selected_display, logical_origin_x, logical_origin_y) =
+            resolve_display_selection(target_display, &target_monitors, request.display_index);
+        let stream_id = eff_display_index.min(15) as u8;
+        let (width, height, _, _) = compute_stream_dimensions(selected_display, request.max_width);
         let fps = request.target_fps.clamp(1, 120);
 
-        // Promote to QUIC datagram fallback automatically only when a QUIC fallback transport is
-        // actually attached and direct UDP recently failed for this peer.
+        let wan_relay_server = self.wan_relay_server;
+
+        // Promote to fallback automatically only when a fallback transport is actually attached
+        // or configured and direct UDP recently failed for this peer.
         let effective_policy = if bind_policy == UdpBindPolicy::PreferRawUdp
-            && quic_fallback.is_some()
             && self.should_prefer_quic_fallback(&target_peer, Instant::now())
         {
-            UdpBindPolicy::QuicFallbackOnly
+            if quic_fallback.is_some() {
+                UdpBindPolicy::QuicFallbackOnly
+            } else if wan_relay_server.is_some() {
+                UdpBindPolicy::EncryptedRelayOnly
+            } else {
+                bind_policy
+            }
         } else {
             bind_policy
         };
@@ -663,12 +871,28 @@ impl UspStreamManager {
                 &usp_session_id,
                 &session_nonce,
             );
-            let creds = SessionCredentials::new(exporter_secret, usp_session_id, 0)
+            let creds = SessionCredentials::new(exporter_secret, usp_session_id, stream_id)
                 .map_err(|e| format!("failed to build USP credentials: {e}"))?;
 
             let remote_ip = remote_addr.ip();
             let bind_addr = bind_addr_for_peer_ip(remote_ip);
-            let resolved = resolve_offer_transport(
+            let fallback_for_offer = if effective_policy == UdpBindPolicy::EncryptedRelayOnly {
+                let relay_addr = wan_relay_server.ok_or_else(|| {
+                    "wan_relay_unavailable: EncryptedRelayOnly requested without wan_relay_server"
+                        .to_owned()
+                })?;
+                if let Some(unused_quic) = quic_fallback.take() {
+                    shutdown_transport_in_background(unused_quic);
+                }
+                Some(connect_usp_relay_transport(
+                    &creds,
+                    SessionRole::Responder,
+                    relay_addr,
+                )?)
+            } else {
+                quic_fallback.take()
+            };
+            let resolved = match resolve_offer_transport(
                 effective_policy,
                 || {
                     bind_usp_udp_transport(
@@ -679,20 +903,48 @@ impl UspStreamManager {
                         true,
                     )
                 },
-                quic_fallback.take(),
-            )?;
+                fallback_for_offer,
+            ) {
+                Ok(r) => r,
+                Err(udp_err)
+                    if effective_policy == UdpBindPolicy::PreferRawUdp
+                        && wan_relay_server.is_some() =>
+                {
+                    let relay_addr = wan_relay_server.expect("checked wan_relay_server");
+                    let relay =
+                        connect_usp_relay_transport(&creds, SessionRole::Responder, relay_addr)
+                            .map_err(|re| format!("{udp_err}; {re}"))?;
+                    let mtu = relay
+                        .active_mtu()
+                        .clamp(512, QUIC_FALLBACK_DEFAULT_MTU.min(SAFE_ETHERNET_MTU));
+                    ResolvedOfferTransport {
+                        udp: None,
+                        quic_fallback: Some(relay),
+                        viewer_udp_port: 0,
+                        initial_mtu: mtu,
+                        fell_back_from_udp: true,
+                    }
+                }
+                Err(err) => return Err(err),
+            };
 
             let mut offer_cfg = SenderConfig::new(width, height, fps, request.mode);
+            offer_cfg.stream_id = stream_id;
             offer_cfg.initial_mtu = resolved.initial_mtu;
-            let mut offer = build_stream_offer(&offer_cfg, &creds, resolved.viewer_udp_port, None)
-                .map_err(|e| {
-                    shutdown_optional_transports(
-                        resolved.udp.clone(),
-                        resolved.quic_fallback.clone(),
-                    );
-                    format!("failed to build USP StreamOffer: {e}")
-                })?;
+            let audio_proposal = request
+                .enable_audio
+                .then(AudioConfig::stereo_low_latency);
+            let mut offer =
+                build_stream_offer(&offer_cfg, &creds, resolved.viewer_udp_port, audio_proposal)
+                    .map_err(|e| {
+                        shutdown_optional_transports(
+                            resolved.udp.clone(),
+                            resolved.quic_fallback.clone(),
+                        );
+                        format!("failed to build USP StreamOffer: {e}")
+                    })?;
             let mut caps = local_usp_capabilities();
+            caps.supports_audio_opus = request.enable_audio;
             // Pin offered ciphers strictly to the exact suite already bound into `udp` for 0-RTT RX.
             caps.supported_ciphers = vec![creds.cipher_suite];
             caps.max_mtu = caps.max_mtu.min(resolved.initial_mtu as u16).max(512);
@@ -745,6 +997,9 @@ impl UspStreamManager {
             session_id,
             peer_id: target_peer,
             remote_ip,
+            display_index: eff_display_index,
+            logical_origin_x,
+            logical_origin_y,
             creds,
             udp,
             quic_fallback,
@@ -850,6 +1105,9 @@ impl UspStreamManager {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_for_thread = Arc::clone(&finished);
+        let audio_enabled = payload.offer.audio.is_some();
         let active_workers = Arc::clone(&self.active_workers);
         let viewer_peer = params.viewer_peer.clone();
         let control_tx = params.control.clone();
@@ -862,8 +1120,10 @@ impl UspStreamManager {
             session_id: params.session_id,
             local_device_id: params.local_device_id,
             local_display: params.local_display,
+            local_monitors: params.local_monitors,
             capture_mode: params.capture_mode,
             screen_capture: params.screen_capture,
+            wan_relay_server: self.wan_relay_server,
         };
 
         active_workers.fetch_add(1, Ordering::AcqRel);
@@ -871,6 +1131,7 @@ impl UspStreamManager {
             .name(format!("unbezel-usp-tx-{session_id}"))
             .spawn(move || {
                 let _guard = WorkerCountGuard(active_workers);
+                let _done = FinishFlagGuard(finished_for_thread);
                 run_remote_sender_lifecycle(
                     lifecycle_params,
                     &payload,
@@ -887,6 +1148,8 @@ impl UspStreamManager {
                     viewer_peer,
                     ActiveSenderStream {
                         session_id,
+                        audio_enabled,
+                        finished,
                         worker: WorkerHandle {
                             stop,
                             threads: vec![thread],
@@ -1073,17 +1336,32 @@ impl UspStreamManager {
         });
 
         let stop = Arc::new(AtomicBool::new(false));
+        let audio_enabled = wire.accept.audio.is_some();
+        let audio_muted = Arc::new(AtomicBool::new(false));
+        let audio_mode = if self.use_null_audio_sink {
+            UspCaptureMode::Synthetic
+        } else {
+            UspCaptureMode::Native
+        };
+        let audio_sink = build_audio_render_sink(audio_mode, audio_enabled);
+        let rx_transport_kind = rx_transport.kind();
         let rx_thread = match spawn_receiver_worker(ReceiverWorkerArgs {
             request_id,
             session_id,
             target: Some(peer_id.clone()),
             mode,
-            transport_mode: selected_transport,
+            transport_kind: rx_transport_kind,
             width,
             height,
             logical_width,
             logical_height,
+            display_index: pending.display_index,
+            logical_origin_x: pending.logical_origin_x,
+            logical_origin_y: pending.logical_origin_y,
             target_fps: fps,
+            audio_enabled,
+            audio_muted: Arc::clone(&audio_muted),
+            audio_sink,
             receiver,
             rtt_us: Arc::clone(&pending.rtt_us),
             stop: Arc::clone(&stop),
@@ -1112,6 +1390,7 @@ impl UspStreamManager {
             session_id,
             target: Some(peer_id.clone()),
             rtt_us: pending.rtt_us,
+            audio_muted,
             worker: WorkerHandle {
                 stop,
                 threads: vec![rx_thread],
@@ -1412,10 +1691,19 @@ impl Drop for WorkerCountGuard {
     }
 }
 
+struct FinishFlagGuard(Arc<AtomicBool>);
+
+impl Drop for FinishFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 fn is_error_stop_reason(reason: &str) -> bool {
     reason.starts_with("user_denied")
         || reason.starts_with("permission_revoked")
         || reason.starts_with("missing_os_permission")
+        || reason.starts_with("stopped_by_host")
         || reason.contains("error")
         || reason.contains("failed")
         || reason.contains("denied")
@@ -1461,6 +1749,8 @@ fn bind_usp_udp_transport(
         poll_timeout: Duration::from_millis(5),
     };
     cfg.pool_capacity = 512;
+    cfg.tx_queue_capacity = cfg.tx_queue_capacity.max(cfg.pool_capacity);
+    cfg.rx_queue_capacity = cfg.rx_queue_capacity.max(cfg.pool_capacity);
     cfg.pool_buf_size = LAN_JUMBO_MTU_BYTES;
     cfg.mtu = MtuConfig {
         initial_mtu: SAFE_ETHERNET_MTU,
@@ -1470,6 +1760,22 @@ fn bind_usp_udp_transport(
     UdpMediaTransport::bind(cfg, cipher)
         .map(Arc::new)
         .map_err(|e| format!("failed to bind USP UDP media socket: {e}"))
+}
+
+fn connect_usp_relay_transport(
+    creds: &SessionCredentials,
+    role: SessionRole,
+    relay_addr: SocketAddr,
+) -> Result<Arc<dyn MediaDatagramTransport>, String> {
+    let cipher = creds
+        .derive_cipher(role)
+        .map_err(|e| format!("failed to derive 0-RTT USP relay cipher: {e}"))?;
+    let relay_id = derive_relay_session_id(&creds.exporter_secret, &creds.session_id);
+    let mut cfg = RelayTransportConfig::new(relay_addr, relay_id, role);
+    cfg.local_bind = bind_addr_for_peer_ip(relay_addr.ip());
+    RelayMediaTransport::connect(cfg, cipher)
+        .map(|t| Arc::new(t) as Arc<dyn MediaDatagramTransport>)
+        .map_err(|e| format!("failed to connect USP encrypted relay {relay_addr}: {e}"))
 }
 
 fn shutdown_udp_in_background(udp: Arc<UdpMediaTransport>) {
@@ -1517,10 +1823,10 @@ where
     F: FnOnce() -> Result<Arc<UdpMediaTransport>, String>,
 {
     match policy {
-        UdpBindPolicy::QuicFallbackOnly => {
+        UdpBindPolicy::QuicFallbackOnly | UdpBindPolicy::EncryptedRelayOnly => {
             let Some(fallback) = quic_fallback else {
                 return Err(
-                    "quic_fallback_unavailable: QUIC datagram fallback requested without attached QUIC transport"
+                    "fallback_transport_unavailable: non-UDP fallback requested without attached transport"
                         .to_owned(),
                 );
             };
@@ -1680,7 +1986,7 @@ fn local_usp_capabilities() -> StreamCapabilities {
     let mut caps = StreamCapabilities::desktop_default();
     caps.max_mtu = SAFE_ETHERNET_MTU as u16;
     caps.supports_jumbo_mtu = false;
-    caps.supports_audio_opus = false;
+    caps.supports_audio_opus = true;
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         caps.supported_codecs = vec![CodecMode::YCoCgRLossless, CodecMode::BlitOps];
@@ -1690,6 +1996,75 @@ fn local_usp_capabilities() -> StreamCapabilities {
         caps.supports_ltr_recovery = false;
     }
     caps
+}
+
+fn build_cursor_source(
+    mode: UspCaptureMode,
+    cfg: CursorCaptureConfig,
+) -> Option<Box<dyn CursorCaptureSource>> {
+    match mode {
+        UspCaptureMode::Synthetic => Some(Box::new(SyntheticCursorSource::new(cfg))),
+        UspCaptureMode::Native => create_hardware_cursor_capture(cfg).ok(),
+        UspCaptureMode::PlatformScreenCapture => None,
+    }
+}
+
+fn build_and_start_audio_capture(
+    mode: UspCaptureMode,
+    enable_audio: bool,
+) -> Option<Box<dyn AudioCaptureSource>> {
+    if !enable_audio {
+        return None;
+    }
+    let mut src: Box<dyn AudioCaptureSource> = match mode {
+        UspCaptureMode::Synthetic => Box::new(SyntheticAudioCaptureSource::new()),
+        UspCaptureMode::Native => create_hardware_audio_capture().ok()?,
+        UspCaptureMode::PlatformScreenCapture => return None,
+    };
+    if src.start().is_ok() {
+        Some(src)
+    } else {
+        None
+    }
+}
+
+fn build_audio_render_sink(
+    mode: UspCaptureMode,
+    enable_audio: bool,
+) -> Option<Box<dyn AudioRenderSink>> {
+    if !enable_audio {
+        return None;
+    }
+    let mut sink: Box<dyn AudioRenderSink> = match mode {
+        UspCaptureMode::Synthetic => Box::new(NullAudioRenderSink::new()),
+        UspCaptureMode::Native | UspCaptureMode::PlatformScreenCapture => {
+            create_hardware_audio_renderer()
+                .unwrap_or_else(|_| Box::new(NullAudioRenderSink::new()))
+        }
+    };
+    if sink.start().is_ok() {
+        Some(sink)
+    } else {
+        let mut fallback = NullAudioRenderSink::new();
+        let _ = fallback.start();
+        Some(Box::new(fallback))
+    }
+}
+
+fn bgra_to_rgba_alpha_arc(bgra: &[u8]) -> Arc<[u8]> {
+    let usable_bytes = bgra.len() & !3;
+    let mut arc: Arc<[u8]> = std::iter::repeat_n(0u8, usable_bytes).collect();
+    if let Some(dst) = Arc::get_mut(&mut arc) {
+        let (src_px, _) = bgra[..usable_bytes].as_chunks::<4>();
+        let (dst_px, _) = dst.as_chunks_mut::<4>();
+        for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+    arc
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2023,20 +2398,49 @@ fn start_platform_capture_bridge(
     Ok(Box::new(bridge))
 }
 
+fn resolve_display_selection(
+    display: DisplaySpec,
+    monitors: &[MonitorRect],
+    requested_index: u32,
+) -> (u32, DisplaySpec, f32, f32) {
+    let idx = requested_index.min(15) as usize;
+    if let Some(m) = monitors.get(idx)
+        && m.width >= MIN_STREAM_DIM
+        && m.height >= MIN_STREAM_DIM
+    {
+        let scale = if display.scale_factor.is_finite() && display.scale_factor >= 1.0 {
+            display.scale_factor
+        } else {
+            1.0
+        };
+        let mut selected = display;
+        selected.pixel_width = m.width;
+        selected.pixel_height = m.height;
+        selected.scale_factor = scale;
+        return (idx as u32, selected, m.x as f32, m.y as f32);
+    }
+    (0, display, 0.0, 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_and_start_capture(
     mode: UspCaptureMode,
     screen_capture: Arc<dyn ScreenCapture>,
+    display_index: u32,
     width: u32,
     height: u32,
     fps: u32,
+    show_cursor: bool,
+    capture_audio: bool,
 ) -> Result<Box<dyn VideoCaptureSource>, String> {
     let cap_cfg = CaptureConfig {
-        display_index: 0,
+        display_index,
         width: Some(width),
         height: Some(height),
         fps,
         pixel_format: PixelFormat::Bgra8,
-        show_cursor: true,
+        show_cursor,
+        capture_audio,
         queue_depth: 3,
     };
 
@@ -2086,8 +2490,10 @@ struct SenderLifecycleParams {
     session_id: u64,
     local_device_id: DeviceId,
     local_display: DisplaySpec,
+    local_monitors: Vec<MonitorRect>,
     capture_mode: UspCaptureMode,
     screen_capture: Arc<dyn ScreenCapture>,
+    wan_relay_server: Option<SocketAddr>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2114,8 +2520,14 @@ fn run_remote_sender_lifecycle<F>(
         return;
     }
 
+    let (eff_display_index, selected_display, logical_origin_x, logical_origin_y) =
+        resolve_display_selection(
+            params.local_display,
+            &params.local_monitors,
+            u32::from(payload.offer.stream_id),
+        );
     let (local_w, local_h, logical_width, logical_height) =
-        compute_stream_dimensions(params.local_display, u32::from(payload.offer.width));
+        compute_stream_dimensions(selected_display, u32::from(payload.offer.width));
     let mut local_caps = local_usp_capabilities();
     local_caps.max_width = local_w.min(u32::from(u16::MAX)) as u16;
     local_caps.max_height = local_h.min(u32::from(u16::MAX)) as u16;
@@ -2143,12 +2555,33 @@ fn run_remote_sender_lifecycle<F>(
     accept.negotiated_height = height as u16;
     accept.negotiated_fps = fps as u16;
 
+    let audio_enabled = accept.audio.is_some();
+    let cursor_source = if accept.cursor_channel_enabled {
+        build_cursor_source(
+            params.capture_mode,
+            CursorCaptureConfig {
+                display_origin_x: logical_origin_x,
+                display_origin_y: logical_origin_y,
+                logical_width,
+                logical_height,
+                stream_width: width,
+                stream_height: height,
+            },
+        )
+    } else {
+        None
+    };
+    let show_cursor_in_video = cursor_source.is_none();
+
     let mut capture = match build_and_start_capture(
         params.capture_mode,
         params.screen_capture,
+        eff_display_index,
         width,
         height,
         fps,
+        show_cursor_in_video,
+        audio_enabled,
     ) {
         Ok(c) => c,
         Err(reason) => {
@@ -2159,6 +2592,7 @@ fn run_remote_sender_lifecycle<F>(
             return;
         }
     };
+    let audio_capture = build_and_start_audio_capture(params.capture_mode, audio_enabled);
 
     let (video_encoder, hardware_accelerated) = if accept.selected_mode == StreamMode::SharpDesktop
     {
@@ -2222,6 +2656,30 @@ fn run_remote_sender_lifecycle<F>(
 
     let bind_addr = bind_addr_for_peer_ip(params.viewer_ip);
     let viewer_udp_addr = SocketAddr::new(params.viewer_ip, params.viewer_udp_port);
+    let need_relay_now = bind_policy == UdpBindPolicy::EncryptedRelayOnly
+        || (accept.selected_transport == TransportMode::QuicDatagramFallback
+            && quic_fallback.is_none()
+            && params.wan_relay_server.is_some());
+    let effective_fallback = if need_relay_now {
+        if let Some(unused_quic) = quic_fallback {
+            shutdown_transport_in_background(unused_quic);
+        }
+        let Some(relay_addr) = params.wan_relay_server else {
+            let _ = capture.stop();
+            reject("wan_relay_unavailable: EncryptedRelayOnly requested without wan_relay_server".to_owned());
+            return;
+        };
+        match connect_usp_relay_transport(&creds, SessionRole::Initiator, relay_addr) {
+            Ok(relay) => Some(relay),
+            Err(reason) => {
+                let _ = capture.stop();
+                reject(reason);
+                return;
+            }
+        }
+    } else {
+        quic_fallback
+    };
     let resolved_tx = match resolve_sender_transport(
         &accept,
         bind_policy,
@@ -2241,6 +2699,8 @@ fn run_remote_sender_lifecycle<F>(
             let mut udp_cfg = UdpTransportConfig::new(bind_addr, viewer_udp_addr);
             udp_cfg.poll_mode = sender_cfg.poll_mode;
             udp_cfg.pool_capacity = sender_cfg.pool_capacity;
+            udp_cfg.tx_queue_capacity = udp_cfg.tx_queue_capacity.max(sender_cfg.pool_capacity);
+            udp_cfg.rx_queue_capacity = udp_cfg.rx_queue_capacity.max(sender_cfg.pool_capacity);
             udp_cfg.pool_buf_size = sender_cfg.initial_mtu.max(LAN_JUMBO_MTU_BYTES);
             udp_cfg.pacer = pacer_hook;
             udp_cfg.mtu = MtuConfig {
@@ -2252,9 +2712,33 @@ fn run_remote_sender_lifecycle<F>(
                 .map_err(|e| format!("failed to bind USP UDP media socket: {e}"))?;
             Ok((udp, pacer_opt))
         },
-        quic_fallback,
+        effective_fallback,
     ) {
         Ok(tx) => tx,
+        Err(reason)
+            if bind_policy == UdpBindPolicy::PreferRawUdp && params.wan_relay_server.is_some() =>
+        {
+            let relay_addr = params.wan_relay_server.expect("checked wan_relay_server");
+            match connect_usp_relay_transport(&creds, SessionRole::Initiator, relay_addr) {
+                Ok(relay) => {
+                    let mtu = usize::from(accept.negotiated_mtu)
+                        .min(relay.active_mtu())
+                        .clamp(512, SAFE_ETHERNET_MTU);
+                    ResolvedSenderTransport {
+                        transport: relay,
+                        pacer: None,
+                        sender_udp_port: 0,
+                        selected_transport: TransportMode::QuicDatagramFallback,
+                        effective_mtu: mtu,
+                    }
+                }
+                Err(relay_err) => {
+                    let _ = capture.stop();
+                    reject(format!("{reason}; {relay_err}"));
+                    return;
+                }
+            }
+        }
         Err(reason) => {
             let _ = capture.stop();
             reject(reason);
@@ -2324,6 +2808,8 @@ fn run_remote_sender_lifecycle<F>(
         height,
         fps,
         capture,
+        cursor_source,
+        audio_capture,
         sender,
         stop,
         Some(&move |err_reason: String| {
@@ -2341,6 +2827,8 @@ struct SenderWorkerArgs {
     target_height: u32,
     fps: u32,
     capture: Box<dyn VideoCaptureSource>,
+    cursor_source: Option<Box<dyn CursorCaptureSource>>,
+    audio_capture: Option<Box<dyn AudioCaptureSource>>,
     sender: UspSender,
     stop: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
@@ -2359,6 +2847,8 @@ fn spawn_sender_worker(args: SenderWorkerArgs) -> Result<JoinHandle<()>, String>
                 args.target_height,
                 args.fps,
                 args.capture,
+                args.cursor_source,
+                args.audio_capture,
                 args.sender,
                 &args.stop,
                 args.on_fatal_error.as_deref(),
@@ -2370,22 +2860,117 @@ fn spawn_sender_worker(args: SenderWorkerArgs) -> Result<JoinHandle<()>, String>
         })
 }
 
+fn poll_and_send_cursor(
+    cursor_source: &mut Option<Box<dyn CursorCaptureSource>>,
+    sender: &mut UspSender,
+    last_cursor: &mut Option<(i32, i32, bool, u64)>,
+    last_source_shape_id: &mut u64,
+    last_wire_shape_id: &mut u64,
+) {
+    let Some(src) = cursor_source.as_mut() else {
+        return;
+    };
+    let Some(snap) = src.capture(*last_source_shape_id) else {
+        return;
+    };
+    let ts_us = monotonic_now_us() as u32;
+    let effective_shape_id = if let Some(pixels) = snap.bgra_pixels
+        && snap.width > 0
+        && snap.height > 0
+        && let Ok(shape) = CursorShape::new(
+            snap.width,
+            snap.height,
+            snap.hotspot_x,
+            snap.hotspot_y,
+            pixels,
+        ) {
+        let _ = sender.send_cursor_shape(&shape, ts_us);
+        *last_source_shape_id = snap.shape_id;
+        *last_wire_shape_id = shape.shape_id;
+        shape.shape_id
+    } else if snap.shape_id == 0 {
+        0
+    } else if snap.shape_id == *last_source_shape_id && *last_wire_shape_id != 0 {
+        *last_wire_shape_id
+    } else {
+        snap.shape_id
+    };
+    let state = (snap.x, snap.y, snap.visible, effective_shape_id);
+    if *last_cursor != Some(state) {
+        *last_cursor = Some(state);
+        let cx = snap.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let cy = snap.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let _ = sender.send_cursor_move(cx, cy, snap.visible, effective_shape_id, ts_us);
+    }
+}
+
+fn drain_and_send_audio(
+    capture: &mut dyn VideoCaptureSource,
+    audio_capture: &mut Option<Box<dyn AudioCaptureSource>>,
+    audio_pending: &mut Vec<i16>,
+    sender: &mut UspSender,
+) {
+    const FRAME_SAMPLES_STEREO: usize = 240 * 2; // 5 ms @ 48 kHz stereo
+    const MAX_PENDING_SAMPLES: usize = 4_800; // 50 ms cap
+
+    let _ = capture.drain_audio_pcm(audio_pending);
+    if let Some(src) = audio_capture.as_mut() {
+        let _ = src.drain_pcm(audio_pending);
+    }
+    if audio_pending.len() > MAX_PENDING_SAMPLES {
+        let drop = (audio_pending.len() - MAX_PENDING_SAMPLES) & !1;
+        audio_pending.drain(..drop);
+    }
+    let mut offset = 0usize;
+    while offset + FRAME_SAMPLES_STEREO <= audio_pending.len() {
+        let ts_us = monotonic_now_us() as u32;
+        let chunk = &audio_pending[offset..offset + FRAME_SAMPLES_STEREO];
+        if sender.send_audio_frame(chunk, 2, 48_000, ts_us).is_err() {
+            break;
+        }
+        offset += FRAME_SAMPLES_STEREO;
+    }
+    if offset > 0 {
+        audio_pending.drain(..offset);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_sender_loop(
     target_width: u32,
     target_height: u32,
     fps: u32,
     mut capture: Box<dyn VideoCaptureSource>,
+    mut cursor_source: Option<Box<dyn CursorCaptureSource>>,
+    mut audio_capture: Option<Box<dyn AudioCaptureSource>>,
     mut sender: UspSender,
     stop: &AtomicBool,
     on_fatal_error: Option<&(dyn Fn(String) + Send)>,
 ) {
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
-    let capture_timeout = Duration::from_millis(16);
+    let capture_timeout = Duration::from_millis(8);
     let mut consecutive_errors = 0u32;
+    let mut last_cursor: Option<(i32, i32, bool, u64)> = None;
+    let mut last_cursor_source_shape_id = 0u64;
+    let mut last_cursor_wire_shape_id = 0u64;
+    let mut audio_pending: Vec<i16> = Vec::with_capacity(4_800);
 
     while !stop.load(Ordering::Acquire) {
         let iter_start = Instant::now();
         let _ = sender.poll_feedback();
+        poll_and_send_cursor(
+            &mut cursor_source,
+            &mut sender,
+            &mut last_cursor,
+            &mut last_cursor_source_shape_id,
+            &mut last_cursor_wire_shape_id,
+        );
+        drain_and_send_audio(
+            capture.as_mut(),
+            &mut audio_capture,
+            &mut audio_pending,
+            &mut sender,
+        );
 
         match capture.next_frame(capture_timeout) {
             Ok(raw_frame) => {
@@ -2417,7 +3002,7 @@ fn run_sender_loop(
                 }
             }
             Err(HwError::Timeout(_)) => {
-                // Static screen / no new OS compositor frame: 0 wire bytes sent.
+                // Static screen / no new OS compositor frame: 0 video wire bytes sent.
                 consecutive_errors = 0;
             }
             Err(HwError::PermissionDenied(msg)) => {
@@ -2439,17 +3024,43 @@ fn run_sender_loop(
             }
         }
 
-        // Pace cleanly to target FPS while remaining responsive to stop signals (<= 5ms).
+        // Flush fresh audio & cursor updates again before pacing sleep so audio stays <= 5 ms.
+        poll_and_send_cursor(
+            &mut cursor_source,
+            &mut sender,
+            &mut last_cursor,
+            &mut last_cursor_source_shape_id,
+            &mut last_cursor_wire_shape_id,
+        );
+        drain_and_send_audio(
+            capture.as_mut(),
+            &mut audio_capture,
+            &mut audio_pending,
+            &mut sender,
+        );
+
+        // Pace cleanly to target FPS while keeping audio/cursor cadence <= 4 ms.
         let elapsed = iter_start.elapsed();
         if let Some(mut remaining) = frame_interval.checked_sub(elapsed) {
             while !remaining.is_zero() && !stop.load(Ordering::Acquire) {
-                let slice = remaining.min(Duration::from_millis(5));
+                let slice = remaining.min(Duration::from_millis(4));
                 std::thread::sleep(slice);
                 remaining = remaining.saturating_sub(slice);
+                if !remaining.is_zero() {
+                    drain_and_send_audio(
+                        capture.as_mut(),
+                        &mut audio_capture,
+                        &mut audio_pending,
+                        &mut sender,
+                    );
+                }
             }
         }
     }
 
+    if let Some(mut src) = audio_capture {
+        let _ = src.stop();
+    }
     let _ = capture.stop();
     sender.shutdown();
 }
@@ -2615,12 +3226,18 @@ struct ReceiverWorkerArgs {
     session_id: u64,
     target: Option<DeviceId>,
     mode: StreamMode,
-    transport_mode: TransportMode,
+    transport_kind: TransportKind,
     width: u32,
     height: u32,
     logical_width: u32,
     logical_height: u32,
+    display_index: u32,
+    logical_origin_x: f32,
+    logical_origin_y: f32,
     target_fps: u32,
+    audio_enabled: bool,
+    audio_muted: Arc<AtomicBool>,
+    audio_sink: Option<Box<dyn AudioRenderSink>>,
     receiver: UspReceiver,
     rtt_us: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -2638,11 +3255,17 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
         .spawn(move || {
             let _guard = WorkerCountGuard(active_workers);
             let mut receiver = args.receiver;
+            let mut audio_sink = args.audio_sink;
             let mode_label = stream_mode_label(args.mode).to_owned();
-            let quic_fallback = args.transport_mode == TransportMode::QuicDatagramFallback;
+            let relay_active = args.transport_kind == TransportKind::EncryptedRelay;
+            let quic_fallback = args.transport_kind == TransportKind::QuicDatagram;
             let target_fps = f32::from(args.target_fps.clamp(1, 240) as u16);
 
             let mut rgba_pool = RgbaFramePool::new();
+            #[cfg(target_os = "macos")]
+            let mut metal_presenter: Option<unbezel_stream_hw::MacMetalSurfacePresenter> = None;
+            #[cfg(target_os = "macos")]
+            let mut metal_init_attempted = false;
             let mut window_start = Instant::now();
             let mut window_frames = 0u32;
             let mut last_rx_bytes = 0u64;
@@ -2650,11 +3273,20 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             let mut smoothed_fps = 0.0f32;
             let mut smoothed_kbps = 0u32;
             let mut last_frame_prep_us = 0u64;
+            let mut last_gpu_zero_copy = false;
+            let mut last_gpu_cas_active = false;
+            let mut audio_frames_rx = 0u64;
+            let mut audio_plc_frames = 0u64;
+            let mut last_muted = false;
 
             let build_telemetry = |rx: &UspReceiver,
                                    fps: f32,
                                    kbps: u32,
-                                   frame_prep_us: u64|
+                                   frame_prep_us: u64,
+                                   aud_rx: u64,
+                                   aud_plc: u64,
+                                   gpu_zero_copy: bool,
+                                   gpu_cas_active: bool|
              -> StreamTelemetrySnapshot {
                 let stats = rx.stats();
                 let rtt_us = if stats.transport.rtt.sample_count > 0 {
@@ -2675,6 +3307,12 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     mode_label: mode_label.clone(),
                     frame_prep_us,
                     quic_fallback,
+                    audio_active: args.audio_enabled,
+                    audio_frames_rx: aud_rx,
+                    audio_plc_frames: aud_plc,
+                    relay_active,
+                    gpu_zero_copy,
+                    gpu_cas_active,
                 }
             };
 
@@ -2728,25 +3366,119 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         None
                                     }
                                 } else {
-                                    // Hardware surface (macOS VideoToolbox / Windows D3D11):
-                                    // single-pass `FrameSurface::read_rgba_into` directly into the
-                                    // pooled `Arc<[u8]>` slot — zero intermediate BGRA Vec!
-                                    rgba_pool
-                                        .fill_frame(expected, |dst| {
-                                            decoded.surface.read_rgba_into(dst)
-                                        })
-                                        .ok()
+                                    // Hardware surface (macOS VideoToolbox IOSurface / Windows D3D11):
+                                    // On macOS, run single-pass zero-copy Metal YUV->RGBA + FidelityFX
+                                    // CAS directly into the pooled `Arc<[u8]>` slot, falling back to
+                                    // NEON `FrameSurface::read_rgba_into` if Metal is unavailable.
+                                    let is_gpu = decoded.surface.is_zero_copy_gpu();
+                                    last_gpu_zero_copy = is_gpu;
+                                    let (filled, used_cas) = {
+                                        #[cfg(target_os = "macos")]
+                                        {
+                                            let mut cas = false;
+                                            if is_gpu && !metal_init_attempted {
+                                                metal_init_attempted = true;
+                                                metal_presenter =
+                                                    unbezel_stream_hw::MacMetalSurfacePresenter::new().ok();
+                                            }
+                                            let buf_opt = if is_gpu
+                                                && let Some(ref presenter) = metal_presenter
+                                            {
+                                                let gpu_res = rgba_pool.fill_frame(expected, |dst| {
+                                                    presenter
+                                                        .compose_hybrid_cas(
+                                                            &*decoded.surface,
+                                                            None,
+                                                            None,
+                                                            0.28,
+                                                            Some(dst),
+                                                        )
+                                                        .map(|timing| {
+                                                            cas = timing.cas_applied;
+                                                        })
+                                                });
+                                                match gpu_res {
+                                                    Ok(buf) => Some(buf),
+                                                    Err(_) => rgba_pool
+                                                        .fill_frame(expected, |dst| {
+                                                            decoded.surface.read_rgba_into(dst)
+                                                        })
+                                                        .ok(),
+                                                }
+                                            } else {
+                                                rgba_pool
+                                                    .fill_frame(expected, |dst| {
+                                                        decoded.surface.read_rgba_into(dst)
+                                                    })
+                                                    .ok()
+                                            };
+                                            (buf_opt, cas)
+                                        }
+                                        #[cfg(not(target_os = "macos"))]
+                                        {
+                                            let buf_opt = rgba_pool
+                                                .fill_frame(expected, |dst| {
+                                                    decoded.surface.read_rgba_into(dst)
+                                                })
+                                                .ok();
+                                            (buf_opt, false)
+                                        }
+                                    };
+                                    last_gpu_cas_active = used_cas;
+                                    filled
                                 };
                                 Some((frame_id, w, h, rgba))
                             }
-                            ReceivedFrame::Audio { .. } => {
-                                // Audio jitter/A-V sync telemetry is already recorded inside
-                                // `UspReceiver`; keep visual FPS cadence unaffected.
+                            ReceivedFrame::Audio {
+                                channels,
+                                sample_rate_hz,
+                                is_plc,
+                                pcm,
+                                ..
+                            } => {
+                                audio_frames_rx = audio_frames_rx.saturating_add(1);
+                                if is_plc {
+                                    audio_plc_frames = audio_plc_frames.saturating_add(1);
+                                }
+                                let muted = args.audio_muted.load(Ordering::Acquire);
+                                if let Some(sink) = audio_sink.as_mut() {
+                                    if muted != last_muted {
+                                        sink.set_muted(muted);
+                                        last_muted = muted;
+                                    }
+                                    if !muted {
+                                        let _ = sink.write_pcm(&pcm, channels, sample_rate_hz);
+                                    }
+                                }
                                 None
                             }
-                            ReceivedFrame::Cursor { .. } => {
-                                // `UspReceiver` has already updated `Compositor::update_cursor`
-                                // and its decoupled LRU cursor cache with 0 framebuffer bytes.
+                            ReceivedFrame::Cursor {
+                                x,
+                                y,
+                                visible,
+                                shape_id,
+                                shape,
+                                ..
+                            } => {
+                                let shape_rgba = shape.map(|s| UspCursorShapeRgba {
+                                    width: s.width,
+                                    height: s.height,
+                                    hotspot_x: s.hotspot_x,
+                                    hotspot_y: s.hotspot_y,
+                                    rgba: bgra_to_rgba_alpha_arc(&s.pixels),
+                                });
+                                let _ = args.notify_tx.send(HubNotification::UspStreamCursor(
+                                    UspCursorUpdate {
+                                        request_id: args.request_id,
+                                        session_id,
+                                        source: args.target.clone(),
+                                        x,
+                                        y,
+                                        visible,
+                                        shape_id,
+                                        shape: shape_rgba,
+                                    },
+                                ));
                                 None
                             }
                         };
@@ -2784,6 +3516,10 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     smoothed_fps,
                                     smoothed_kbps,
                                     frame_prep_us,
+                                    audio_frames_rx,
+                                    audio_plc_frames,
+                                    last_gpu_zero_copy,
+                                    last_gpu_cas_active,
                                 );
                                 let bgra_alias = Arc::clone(&rgba);
                                 let decoded = UspDecodedFrame {
@@ -2795,6 +3531,9 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     height,
                                     logical_width: args.logical_width,
                                     logical_height: args.logical_height,
+                                    display_index: args.display_index,
+                                    logical_origin_x: args.logical_origin_x,
+                                    logical_origin_y: args.logical_origin_y,
                                     rgba,
                                     bgra: bgra_alias,
                                     telemetry,
@@ -2825,6 +3564,14 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     }
                 }
 
+                let cur_muted = args.audio_muted.load(Ordering::Acquire);
+                if cur_muted != last_muted
+                    && let Some(sink) = audio_sink.as_ref()
+                {
+                    sink.set_muted(cur_muted);
+                    last_muted = cur_muted;
+                }
+
                 if last_telemetry_at.elapsed() >= TELEMETRY_INTERVAL {
                     let dt = window_start.elapsed();
                     if dt >= Duration::from_millis(250) {
@@ -2843,8 +3590,16 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                         window_frames = 0;
                         window_start = Instant::now();
                     }
-                    let telemetry =
-                        build_telemetry(&receiver, smoothed_fps, smoothed_kbps, last_frame_prep_us);
+                    let telemetry = build_telemetry(
+                        &receiver,
+                        smoothed_fps,
+                        smoothed_kbps,
+                        last_frame_prep_us,
+                        audio_frames_rx,
+                        audio_plc_frames,
+                        last_gpu_zero_copy,
+                        last_gpu_cas_active,
+                    );
                     if args
                         .notify_tx
                         .send(HubNotification::UspStreamTelemetry {
@@ -2860,6 +3615,9 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                 }
             }
 
+            if let Some(mut sink) = audio_sink {
+                let _ = sink.stop();
+            }
             receiver.shutdown();
         })
         .map_err(|e| {
@@ -2924,6 +3682,7 @@ mod tests {
                     viewer_id: DeviceId::new("viewer"),
                     target_peer: DeviceId::new("sender"),
                     target_display: DisplaySpec::from_diagonal_inches(1280, 720, 14.0, 1.0),
+                    target_monitors: Vec::new(),
                     remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
                     remote_cert_fp: PeerFingerprint([0x55; 32]),
                     initial_rtt_us: 1_000,
@@ -2932,6 +3691,8 @@ mod tests {
                         mode: StreamMode::SharpDesktop,
                         max_width: 1280,
                         target_fps: 60,
+                        display_index: 0,
+                        enable_audio: false,
                     },
                     reply: reply_tx,
                 })
@@ -3140,6 +3901,7 @@ mod tests {
                             viewer_id: viewer_id.clone(),
                             target_peer: sender_id.clone(),
                             target_display: disp,
+                            target_monitors: Vec::new(),
                             remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
                             remote_cert_fp: sender_fp,
                             initial_rtt_us: 1_500,
@@ -3148,6 +3910,8 @@ mod tests {
                                 mode: StreamMode::SharpDesktop,
                                 max_width: 320,
                                 target_fps: 30,
+                                display_index: 0,
+                                enable_audio: false,
                             },
                             reply: reply_tx,
                         },
@@ -3180,8 +3944,10 @@ mod tests {
                     session_id: prep.session_id,
                     local_device_id: sender_id.clone(),
                     local_display: disp,
+                    local_monitors: Vec::new(),
                     capture_mode: UspCaptureMode::Synthetic,
                     screen_capture: bundle.screen_capture,
+                    wan_relay_server: None,
                 };
                 let sender_thread = std::thread::spawn(move || {
                     run_remote_sender_lifecycle(
@@ -3292,6 +4058,7 @@ mod tests {
                 viewer_id,
                 target_peer: sender_id.clone(),
                 target_display: disp,
+                target_monitors: Vec::new(),
                 remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
                 remote_cert_fp: sender_fp,
                 initial_rtt_us: 1_000,
@@ -3300,6 +4067,8 @@ mod tests {
                     mode: StreamMode::SharpDesktop,
                     max_width: 320,
                     target_fps: 30,
+                    display_index: 0,
+                    enable_audio: false,
                 },
                 reply: reply_tx,
             })
@@ -3338,6 +4107,7 @@ mod tests {
                 viewer_id: viewer_id.clone(),
                 target_peer: sender_id.clone(),
                 target_display: disp,
+                target_monitors: Vec::new(),
                 remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
                 remote_cert_fp: sender_fp,
                 initial_rtt_us: 1_000,
@@ -3346,6 +4116,8 @@ mod tests {
                     mode: StreamMode::SharpDesktop,
                     max_width: 1280,
                     target_fps: 60,
+                    display_index: 0,
+                    enable_audio: false,
                 },
                 reply: reply_tx,
             }
@@ -3406,5 +4178,189 @@ mod tests {
         assert_eq!(fresh_wire.offer.preferred_transport, TransportMode::RawUdp);
 
         mgr.shutdown_all();
+    }
+
+    #[test]
+    fn multi_display_selection_maps_secondary_monitor_and_clamps_out_of_range() {
+        let primary = DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 2.0);
+        let monitors = vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            MonitorRect {
+                x: 2560,
+                y: 180,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+
+        let (idx, spec, ox, oy) = resolve_display_selection(primary, &monitors, 1);
+        assert_eq!(idx, 1);
+        assert_eq!((spec.pixel_width, spec.pixel_height), (1920, 1080));
+        assert!((ox - 2560.0).abs() < 1e-3 && (oy - 180.0).abs() < 1e-3);
+
+        let (idx_fb, spec_fb, ox_fb, oy_fb) = resolve_display_selection(primary, &monitors, 99);
+        assert_eq!(idx_fb, 0);
+        assert_eq!((spec_fb.pixel_width, spec_fb.pixel_height), (2560, 1440));
+        assert!((ox_fb).abs() < 1e-3 && (oy_fb).abs() < 1e-3);
+
+        let (notify_tx, _notify_rx) = mpsc::unbounded_channel();
+        let mut mgr = UspStreamManager::new(notify_tx);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let prep = mgr
+            .start_remote_offer(RemoteOfferParams {
+                viewer_id: DeviceId::new("mac-v"),
+                target_peer: DeviceId::new("win-s"),
+                target_display: primary,
+                target_monitors: monitors,
+                remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_477)),
+                remote_cert_fp: PeerFingerprint([0x33; 32]),
+                initial_rtt_us: 1_000,
+                request: UspStreamRequest {
+                    request_id: 7,
+                    mode: StreamMode::HybridAdaptive,
+                    max_width: 3840,
+                    target_fps: 60,
+                    display_index: 1,
+                    enable_audio: false,
+                },
+                reply: reply_tx,
+            })
+            .unwrap();
+        let wire_offer: WireStreamOfferPayload = decode_frame(&prep.offer_bytes).unwrap();
+        assert_eq!(wire_offer.offer.stream_id, 1);
+        mgr.shutdown_all();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wan_encrypted_relay_handshake_streams_end_to_end_and_reports_relay_telemetry() {
+        use unbezel_stream_transport::{RelayServerConfig, UdpRelayServer};
+
+        let mut relay_server = UdpRelayServer::bind(RelayServerConfig {
+            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            max_sessions: 16,
+            session_ttl: Duration::from_secs(30),
+        })
+        .expect("bind test WAN relay");
+
+        let (viewer_tx, mut viewer_rx) = mpsc::unbounded_channel();
+        let (sender_tx, _sender_rx) = mpsc::unbounded_channel();
+        let mut viewer_mgr = UspStreamManager::new(viewer_tx);
+        let mut sender_mgr = UspStreamManager::new(sender_tx);
+        viewer_mgr.set_use_null_audio_sink(true);
+        sender_mgr.set_use_null_audio_sink(true);
+        viewer_mgr.set_wan_config(None, Some(relay_server.local_addr()));
+        sender_mgr.set_wan_config(None, Some(relay_server.local_addr()));
+
+        let viewer_id = DeviceId::new("wan-viewer");
+        let sender_id = DeviceId::new("wan-sender");
+        let sender_fp = PeerFingerprint([0x5Au8; 32]);
+        let display = DisplaySpec::from_diagonal_inches(640, 360, 14.0, 1.0);
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let prep = viewer_mgr
+            .start_remote_offer_with_transport(
+                RemoteOfferParams {
+                    viewer_id: viewer_id.clone(),
+                    target_peer: sender_id.clone(),
+                    target_display: display,
+                    target_monitors: Vec::new(),
+                    remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_477)),
+                    remote_cert_fp: sender_fp,
+                    initial_rtt_us: 12_000,
+                    request: UspStreamRequest {
+                        request_id: 99,
+                        mode: StreamMode::SharpDesktop,
+                        max_width: 640,
+                        target_fps: 30,
+                        display_index: 0,
+                        enable_audio: false,
+                    },
+                    reply: reply_tx,
+                },
+                UdpBindPolicy::EncryptedRelayOnly,
+                None,
+            )
+            .expect("viewer relay offer");
+        assert_eq!(prep.udp_port, 0);
+
+        let wire_offer: WireStreamOfferPayload = decode_frame(&prep.offer_bytes).unwrap();
+        let (_mock, bundle) = unbezel_platform::MockPlatform::create();
+        let stop_sender = Arc::new(AtomicBool::new(false));
+        let stop_sender_bg = Arc::clone(&stop_sender);
+        let (ctl_tx, ctl_rx) = std::sync::mpsc::channel();
+        let sender_params = SenderLifecycleParams {
+            viewer_peer: viewer_id,
+            viewer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            viewer_udp_port: prep.udp_port,
+            session_id: prep.session_id,
+            local_device_id: sender_id.clone(),
+            local_display: display,
+            local_monitors: Vec::new(),
+            capture_mode: UspCaptureMode::Synthetic,
+            screen_capture: bundle.screen_capture,
+            wan_relay_server: Some(relay_server.local_addr()),
+        };
+        let sender_thread = std::thread::spawn(move || {
+            run_remote_sender_lifecycle(
+                sender_params,
+                &wire_offer,
+                &stop_sender_bg,
+                UdpBindPolicy::EncryptedRelayOnly,
+                None,
+                move |msg| ctl_tx.send(msg).map_err(|e| e.to_string()),
+            );
+        });
+
+        let accept_msg = ctl_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("sender must emit StreamAccept for WAN relay");
+        let ControlMessage::StreamAccept {
+            session_id,
+            udp_port,
+            accept_bytes,
+        } = accept_msg
+        else {
+            panic!("expected StreamAccept, got {accept_msg:?}");
+        };
+        assert_eq!(udp_port, 0);
+        assert!(
+            viewer_mgr
+                .handle_incoming_accept(&sender_id, session_id, udp_port, &accept_bytes)
+                .expect("viewer must accept WAN relay stream")
+        );
+
+        let mut got_relay_frame = false;
+        let frame_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < frame_deadline {
+            while let Ok(ev) = viewer_rx.try_recv() {
+                if let HubNotification::UspStreamFrame(frame) = ev {
+                    assert!(frame.telemetry.relay_active);
+                    assert!(!frame.telemetry.quic_fallback);
+                    assert_eq!(frame.telemetry.transport_label(), "Relay");
+                    got_relay_frame = true;
+                    break;
+                }
+            }
+            if got_relay_frame {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            got_relay_frame,
+            "expected decoded USP frame over zero-trust encrypted WAN relay"
+        );
+        assert!(relay_server.stats().packets_forwarded > 0);
+
+        stop_sender.store(true, Ordering::Release);
+        viewer_mgr.shutdown_all();
+        let _ = sender_thread.join();
+        relay_server.shutdown();
     }
 }

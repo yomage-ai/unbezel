@@ -1008,6 +1008,42 @@ static inline void yuv_q10_8px_neon(
     *g_out = vqmovun_s16(vcombine_s16(g_lo, g_hi));
     *b_out = vqmovun_s16(vcombine_s16(b_lo, b_hi));
 }
+
+static inline void p010_q12_8px_neon(
+    int16x8_t y16,
+    int16x8_t u16,
+    int16x8_t v16,
+    int16_t c_y,
+    int16_t c_rv,
+    int16_t c_gu,
+    int16_t c_gv,
+    int16_t c_bu,
+    uint8x8_t *r_out,
+    uint8x8_t *g_out,
+    uint8x8_t *b_out
+) {
+    int32x4_t bias = vdupq_n_s32(2048);
+
+    int16x4_t y_lo = vget_low_s16(y16);
+    int16x4_t u_lo = vget_low_s16(u16);
+    int16x4_t v_lo = vget_low_s16(v16);
+    int32x4_t ys_lo = vmlal_n_s16(bias, y_lo, c_y);
+    int16x4_t r_lo = vshrn_n_s32(vmlal_n_s16(ys_lo, v_lo, c_rv), 12);
+    int16x4_t g_lo = vshrn_n_s32(vmlal_n_s16(vmlal_n_s16(ys_lo, u_lo, c_gu), v_lo, c_gv), 12);
+    int16x4_t b_lo = vshrn_n_s32(vmlal_n_s16(ys_lo, u_lo, c_bu), 12);
+
+    int16x4_t y_hi = vget_high_s16(y16);
+    int16x4_t u_hi = vget_high_s16(u16);
+    int16x4_t v_hi = vget_high_s16(v16);
+    int32x4_t ys_hi = vmlal_n_s16(bias, y_hi, c_y);
+    int16x4_t r_hi = vshrn_n_s32(vmlal_n_s16(ys_hi, v_hi, c_rv), 12);
+    int16x4_t g_hi = vshrn_n_s32(vmlal_n_s16(vmlal_n_s16(ys_hi, u_hi, c_gu), v_hi, c_gv), 12);
+    int16x4_t b_hi = vshrn_n_s32(vmlal_n_s16(ys_hi, u_hi, c_bu), 12);
+
+    *r_out = vqmovun_s16(vcombine_s16(r_lo, r_hi));
+    *g_out = vqmovun_s16(vcombine_s16(g_lo, g_hi));
+    *b_out = vqmovun_s16(vcombine_s16(b_lo, b_hi));
+}
 #endif
 
 static inline void run_striped_rows(size_t h, void (^work)(size_t y_start, size_t y_end)) {
@@ -1235,6 +1271,11 @@ static int32_t pixel_buffer_read_packed_4ch(
                 const int32_t y_off = full_range ? 0 : 64;
 
                 run_striped_rows(h, ^(size_t y0, size_t y1) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                    const uint8x16_t alpha_ff = vdupq_n_u8(255);
+                    const int16x8_t v_y_off = vdupq_n_s16((int16_t)y_off);
+                    const int16x8_t v_uv_off = vdupq_n_s16(512);
+#endif
                     for (size_t y = y0; y < y1; y++) {
                         const uint8_t *y_row = y_plane + y * y_stride;
                         size_t cy = (y >> 1);
@@ -1243,8 +1284,77 @@ static int32_t pixel_buffer_read_packed_4ch(
                         }
                         const uint8_t *uv_row = uv_plane + cy * uv_stride;
                         uint8_t *out_row = dst + y * row_bytes;
+                        size_t x = 0;
 
-                        for (size_t x = 0; x < w; x++) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                        if ((((uintptr_t)y_row | (uintptr_t)uv_row) & 1u) == 0) {
+                            const uint16_t *y_row16 = (const uint16_t *)(const void *)y_row;
+                            const uint16_t *uv_row16 = (const uint16_t *)(const void *)uv_row;
+                            const size_t neon_limit = (w < uv_w * 2) ? w : (uv_w * 2);
+                            for (; x + 16 <= neon_limit; x += 16) {
+                                uint16x8_t y0_raw = vshrq_n_u16(vld1q_u16(y_row16 + x), 6);
+                                uint16x8_t y1_raw = vshrq_n_u16(vld1q_u16(y_row16 + x + 8), 6);
+                                uint16x8x2_t uv8_raw = vld2q_u16(uv_row16 + x);
+                                uint16x8_t u8 = vshrq_n_u16(uv8_raw.val[0], 6);
+                                uint16x8_t v8 = vshrq_n_u16(uv8_raw.val[1], 6);
+
+                                uint16x4x2_t u_lo_dup = vzip_u16(vget_low_u16(u8), vget_low_u16(u8));
+                                uint16x4x2_t u_hi_dup = vzip_u16(vget_high_u16(u8), vget_high_u16(u8));
+                                uint16x4x2_t v_lo_dup = vzip_u16(vget_low_u16(v8), vget_low_u16(v8));
+                                uint16x4x2_t v_hi_dup = vzip_u16(vget_high_u16(v8), vget_high_u16(v8));
+
+                                int16x8_t y0_s = vsubq_s16(vreinterpretq_s16_u16(y0_raw), v_y_off);
+                                int16x8_t y1_s = vsubq_s16(vreinterpretq_s16_u16(y1_raw), v_y_off);
+                                int16x8_t u0_s = vsubq_s16(
+                                    vreinterpretq_s16_u16(vcombine_u16(u_lo_dup.val[0], u_lo_dup.val[1])),
+                                    v_uv_off
+                                );
+                                int16x8_t u1_s = vsubq_s16(
+                                    vreinterpretq_s16_u16(vcombine_u16(u_hi_dup.val[0], u_hi_dup.val[1])),
+                                    v_uv_off
+                                );
+                                int16x8_t v0_s = vsubq_s16(
+                                    vreinterpretq_s16_u16(vcombine_u16(v_lo_dup.val[0], v_lo_dup.val[1])),
+                                    v_uv_off
+                                );
+                                int16x8_t v1_s = vsubq_s16(
+                                    vreinterpretq_s16_u16(vcombine_u16(v_hi_dup.val[0], v_hi_dup.val[1])),
+                                    v_uv_off
+                                );
+
+                                uint8x8_t r0, g0, b0, r1, g1, b1;
+                                p010_q12_8px_neon(
+                                    y0_s, u0_s, v0_s,
+                                    (int16_t)c_y, (int16_t)c_rv,
+                                    (int16_t)c_gu, (int16_t)c_gv, (int16_t)c_bu,
+                                    &r0, &g0, &b0
+                                );
+                                p010_q12_8px_neon(
+                                    y1_s, u1_s, v1_s,
+                                    (int16_t)c_y, (int16_t)c_rv,
+                                    (int16_t)c_gu, (int16_t)c_gv, (int16_t)c_bu,
+                                    &r1, &g1, &b1
+                                );
+
+                                uint8x16_t r_full = vcombine_u8(r0, r1);
+                                uint8x16_t g_full = vcombine_u8(g0, g1);
+                                uint8x16_t b_full = vcombine_u8(b0, b1);
+                                uint8x16x4_t packed;
+                                if (output_rgba) {
+                                    packed.val[0] = r_full;
+                                    packed.val[1] = g_full;
+                                    packed.val[2] = b_full;
+                                } else {
+                                    packed.val[0] = b_full;
+                                    packed.val[1] = g_full;
+                                    packed.val[2] = r_full;
+                                }
+                                packed.val[3] = alpha_ff;
+                                vst4q_u8(out_row + x * 4, packed);
+                            }
+                        }
+#endif
+                        for (; x < w; x++) {
                             size_t cx = (x >> 1);
                             if (cx >= uv_w) {
                                 cx = uv_w - 1;
@@ -3100,6 +3210,8 @@ typedef struct UnbezelSckSlot {
     UnbezelVtRect dirty_rects[UNBEZEL_SCK_MAX_DIRTY_RECTS];
 } UnbezelSckSlot;
 
+#define UNBEZEL_SCK_AUDIO_RING_CAP 19200
+
 API_AVAILABLE(macos(12.3))
 @interface UnbezelSckRingState : NSObject {
 @public
@@ -3111,6 +3223,9 @@ API_AVAILABLE(macos(12.3))
     uint32_t _capacity;
     uint32_t _head;
     uint32_t _count;
+    int16_t _audio_ring[UNBEZEL_SCK_AUDIO_RING_CAP];
+    size_t _audio_head;
+    size_t _audio_count;
     bool _stopped;
     bool _errored;
     int32_t _error_code;
@@ -3145,6 +3260,8 @@ API_AVAILABLE(macos(12.3))
         _capacity = capacity;
         _head = 0;
         _count = 0;
+        _audio_head = 0;
+        _audio_count = 0;
         _stopped = false;
         _errored = false;
         _error_code = UNBEZEL_VT_OK;
@@ -3164,6 +3281,8 @@ API_AVAILABLE(macos(12.3))
     }
     _head = 0;
     _count = 0;
+    _audio_head = 0;
+    _audio_count = 0;
 }
 
 - (void)markStoppedAndDrain {
@@ -3202,6 +3321,139 @@ API_AVAILABLE(macos(12.3))
 @property (nonatomic, strong) UnbezelSckRingState *state;
 @end
 
+static inline int16_t f32_to_i16_sample(float v) {
+    if (v >= 1.0f) {
+        return 32767;
+    }
+    if (v <= -1.0f) {
+        return -32768;
+    }
+    return (int16_t)(v * 32767.0f);
+}
+
+static void sck_push_audio_sample_buffer(UnbezelSckRingState *st, CMSampleBufferRef sampleBuffer) {
+    CMFormatDescriptionRef fmt_desc = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (fmt_desc == NULL) {
+        return;
+    }
+    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt_desc);
+    if (asbd == NULL || asbd->mFormatID != kAudioFormatLinearPCM || asbd->mChannelsPerFrame == 0) {
+        return;
+    }
+
+    size_t abl_size = 0;
+    OSStatus sz_st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer,
+        &abl_size,
+        NULL,
+        0,
+        NULL,
+        NULL,
+        0,
+        NULL
+    );
+    if (sz_st != noErr || abl_size == 0 || abl_size > 4096) {
+        return;
+    }
+    uint8_t abl_storage[4096];
+    AudioBufferList *abl = (AudioBufferList *)abl_storage;
+    CMBlockBufferRef block_buf = NULL;
+    OSStatus st_code = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer,
+        NULL,
+        abl,
+        abl_size,
+        NULL,
+        NULL,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+        &block_buf
+    );
+    if (st_code != noErr || abl->mNumberBuffers == 0) {
+        if (block_buf != NULL) {
+            CFRelease(block_buf);
+        }
+        return;
+    }
+
+    bool is_float = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    bool is_non_interleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    int16_t tmp[3840];
+    size_t out_samples = 0;
+
+    if (is_float && asbd->mBitsPerChannel == 32) {
+        if (is_non_interleaved) {
+            const float *left = (const float *)abl->mBuffers[0].mData;
+            const float *right = abl->mNumberBuffers > 1 ? (const float *)abl->mBuffers[1].mData : left;
+            size_t frames = abl->mBuffers[0].mDataByteSize / sizeof(float);
+            if (left != NULL && right != NULL) {
+                if (frames > 1920) {
+                    frames = 1920;
+                }
+                for (size_t i = 0; i < frames; i++) {
+                    tmp[out_samples++] = f32_to_i16_sample(left[i]);
+                    tmp[out_samples++] = f32_to_i16_sample(right[i]);
+                }
+            }
+        } else {
+            const float *src = (const float *)abl->mBuffers[0].mData;
+            uint32_t ch = asbd->mChannelsPerFrame;
+            size_t frames = abl->mBuffers[0].mDataByteSize / (sizeof(float) * ch);
+            if (src != NULL) {
+                if (frames > 1920) {
+                    frames = 1920;
+                }
+                for (size_t i = 0; i < frames; i++) {
+                    float l = src[i * ch];
+                    float r = ch > 1 ? src[i * ch + 1] : l;
+                    tmp[out_samples++] = f32_to_i16_sample(l);
+                    tmp[out_samples++] = f32_to_i16_sample(r);
+                }
+            }
+        }
+    } else if (!is_float && asbd->mBitsPerChannel == 16 && !is_non_interleaved) {
+        const int16_t *src = (const int16_t *)abl->mBuffers[0].mData;
+        uint32_t ch = asbd->mChannelsPerFrame;
+        size_t frames = abl->mBuffers[0].mDataByteSize / (sizeof(int16_t) * ch);
+        if (src != NULL) {
+            if (frames > 1920) {
+                frames = 1920;
+            }
+            for (size_t i = 0; i < frames; i++) {
+                int16_t l = src[i * ch];
+                int16_t r = ch > 1 ? src[i * ch + 1] : l;
+                tmp[out_samples++] = l;
+                tmp[out_samples++] = r;
+            }
+        }
+    }
+
+    if (block_buf != NULL) {
+        CFRelease(block_buf);
+    }
+    if (out_samples == 0) {
+        return;
+    }
+
+    pthread_mutex_lock(&st->_lock);
+    if (!st->_stopped) {
+        if (st->_audio_count + out_samples > UNBEZEL_SCK_AUDIO_RING_CAP) {
+            size_t drop = (st->_audio_count + out_samples) - UNBEZEL_SCK_AUDIO_RING_CAP;
+            drop = (drop + 1) & ~(size_t)1;
+            if (drop > st->_audio_count) {
+                drop = st->_audio_count;
+            }
+            st->_audio_head = (st->_audio_head + drop) % UNBEZEL_SCK_AUDIO_RING_CAP;
+            st->_audio_count -= drop;
+        }
+        size_t tail = (st->_audio_head + st->_audio_count) % UNBEZEL_SCK_AUDIO_RING_CAP;
+        for (size_t i = 0; i < out_samples; i++) {
+            st->_audio_ring[(tail + i) % UNBEZEL_SCK_AUDIO_RING_CAP] = tmp[i];
+        }
+        st->_audio_count += out_samples;
+    }
+    pthread_mutex_unlock(&st->_lock);
+}
+
 API_AVAILABLE(macos(12.3))
 @implementation UnbezelSckStreamDelegate
 
@@ -3209,12 +3461,22 @@ API_AVAILABLE(macos(12.3))
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                    ofType:(SCStreamOutputType)type {
     (void)stream;
-    if (type != SCStreamOutputTypeScreen || sampleBuffer == NULL) {
+    if (sampleBuffer == NULL) {
         return;
     }
 
     UnbezelSckRingState *st = self.state;
     if (st == nil) {
+        return;
+    }
+
+    if (@available(macOS 13.0, *)) {
+        if (type == SCStreamOutputTypeAudio) {
+            sck_push_audio_sample_buffer(st, sampleBuffer);
+            return;
+        }
+    }
+    if (type != SCStreamOutputTypeScreen) {
         return;
     }
 
@@ -3368,6 +3630,7 @@ API_AVAILABLE(macos(12.3))
 @property (nonatomic, strong, nullable) UnbezelSckStreamDelegate *delegate;
 @property (nonatomic, strong, nullable) UnbezelSckRingState *state;
 @property (nonatomic, strong, nullable) dispatch_queue_t sampleQueue;
+@property (nonatomic, assign) BOOL audioOutputAdded;
 @end
 
 API_AVAILABLE(macos(12.3))
@@ -3385,6 +3648,7 @@ int32_t unbezel_sck_stream_start(
     uint32_t fps,
     uint32_t pixfmt,
     uint8_t show_cursor,
+    uint8_t capture_audio,
     uint32_t queue_depth,
     void **out_handle,
     char *err_buf,
@@ -3501,6 +3765,14 @@ int32_t unbezel_sck_stream_start(
             cfg.showsCursor = show_cursor != 0;
             cfg.scalesToFit = YES;
             cfg.queueDepth = (NSInteger)(queue_depth > 0 ? (queue_depth > 8 ? 8 : queue_depth) : 3);
+            if (@available(macOS 13.0, *)) {
+                if (capture_audio != 0) {
+                    cfg.capturesAudio = YES;
+                    cfg.sampleRate = 48000;
+                    cfg.channelCount = 2;
+                    cfg.excludesCurrentProcessAudio = YES;
+                }
+            }
 
             UnbezelSckRingState *ring_state =
                 [[UnbezelSckRingState alloc] initWithCapacity:queue_depth > 0 ? queue_depth : 3];
@@ -3536,6 +3808,16 @@ int32_t unbezel_sck_stream_start(
                 return is_sck_permission_error(add_err)
                            ? UNBEZEL_VT_PERMISSION_DENIED
                            : UNBEZEL_VT_ERROR;
+            }
+            BOOL audio_added = NO;
+            if (@available(macOS 13.0, *)) {
+                if (capture_audio != 0) {
+                    NSError *audio_err = nil;
+                    audio_added = [stream addStreamOutput:delegate
+                                                     type:SCStreamOutputTypeAudio
+                                       sampleHandlerQueue:sample_queue
+                                                    error:&audio_err];
+                }
             }
 
             NSLock *start_lock = [[NSLock alloc] init];
@@ -3579,6 +3861,7 @@ int32_t unbezel_sck_stream_start(
             handle.delegate = delegate;
             handle.state = ring_state;
             handle.sampleQueue = sample_queue;
+            handle.audioOutputAdded = audio_added;
 
             *out_handle = (void *)CFBridgingRetain(handle);
             return UNBEZEL_VT_OK;
@@ -3673,6 +3956,36 @@ int32_t unbezel_sck_stream_next_frame(
     return UNBEZEL_VT_UNAVAILABLE;
 }
 
+size_t unbezel_sck_stream_drain_audio(
+    void *raw_handle,
+    int16_t *out_pcm,
+    size_t max_samples
+) {
+    if (raw_handle == NULL || out_pcm == NULL || max_samples == 0) {
+        return 0;
+    }
+    if (@available(macOS 12.3, *)) {
+        UnbezelSckCaptureHandle *handle = (__bridge UnbezelSckCaptureHandle *)raw_handle;
+        UnbezelSckRingState *st = handle.state;
+        if (st == nil) {
+            return 0;
+        }
+        pthread_mutex_lock(&st->_lock);
+        size_t avail = st->_audio_count;
+        size_t count = avail < max_samples ? avail : max_samples;
+        /* Keep stereo frame alignment (even sample count). */
+        count &= ~(size_t)1;
+        for (size_t i = 0; i < count; i++) {
+            out_pcm[i] = st->_audio_ring[(st->_audio_head + i) % UNBEZEL_SCK_AUDIO_RING_CAP];
+        }
+        st->_audio_head = (st->_audio_head + count) % UNBEZEL_SCK_AUDIO_RING_CAP;
+        st->_audio_count -= count;
+        pthread_mutex_unlock(&st->_lock);
+        return count;
+    }
+    return 0;
+}
+
 void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
     if (raw_handle == NULL) {
         return;
@@ -3706,6 +4019,13 @@ void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
                     (void)[stream removeStreamOutput:handle.delegate
                                                 type:SCStreamOutputTypeScreen
                                                error:&rem_err];
+                    if (@available(macOS 13.0, *)) {
+                        if (handle.audioOutputAdded) {
+                            (void)[stream removeStreamOutput:handle.delegate
+                                                        type:SCStreamOutputTypeAudio
+                                                       error:&rem_err];
+                        }
+                    }
                 }
             }
             // Drain any in-flight sample callback on our serial queue before returning.

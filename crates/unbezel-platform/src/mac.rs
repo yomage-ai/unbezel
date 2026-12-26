@@ -817,6 +817,7 @@ struct MacHookGlobals {
     dispatcher: HookDispatcher,
     origin: Instant,
     locked: AtomicBool,
+    kb_passthrough: AtomicBool,
     cursor_hidden: AtomicBool,
     anchor_x_bits: AtomicU64,
     anchor_y_bits: AtomicU64,
@@ -940,6 +941,7 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
         dispatcher,
         origin: Instant::now(),
         locked: AtomicBool::new(false),
+        kb_passthrough: AtomicBool::new(false),
         cursor_hidden: AtomicBool::new(false),
         anchor_x_bits: AtomicU64::new((f64::from(display.pixel_width) * 0.5).to_bits()),
         anchor_y_bits: AtomicU64::new((f64::from(display.pixel_height) * 0.5).to_bits()),
@@ -1109,7 +1111,7 @@ unsafe extern "C" fn mac_passive_tap_callback(
             if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
                 g.tap_disabled_by_timeout.fetch_add(1, Ordering::Relaxed);
             }
-            if !g.locked.load(Ordering::Acquire) {
+            if !g.locked.load(Ordering::Acquire) && !g.kb_passthrough.load(Ordering::Acquire) {
                 let tap = g.passive_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
                 if !tap.is_null() {
                     // SAFETY: Re-enables our own passive LISTEN_ONLY tap while unlocked.
@@ -1120,7 +1122,7 @@ unsafe extern "C" fn mac_passive_tap_callback(
             }
             return event;
         }
-        if g.locked.load(Ordering::Acquire) {
+        if g.locked.load(Ordering::Acquire) || g.kb_passthrough.load(Ordering::Acquire) {
             return event;
         }
         let now_ms = g.origin.elapsed().as_millis() as u64;
@@ -1330,10 +1332,13 @@ unsafe extern "C" fn mac_active_tap_callback(
             if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
                 g.tap_disabled_by_timeout.fetch_add(1, Ordering::Relaxed);
             }
-            if g.locked.load(Ordering::Acquire) || g.passive_tap_raw.load(Ordering::Acquire) == 0 {
+            if g.locked.load(Ordering::Acquire)
+                || g.kb_passthrough.load(Ordering::Acquire)
+                || g.passive_tap_raw.load(Ordering::Acquire) == 0
+            {
                 let tap = g.active_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
                 if !tap.is_null() {
-                    // SAFETY: Re-enables active tap only when actively locked or no passive tap exists.
+                    // SAFETY: Re-enables active tap when locked, keyboard-passthrough, or no passive tap exists.
                     unsafe {
                         CGEventTapEnable(tap, true);
                     }
@@ -1343,6 +1348,7 @@ unsafe extern "C" fn mac_active_tap_callback(
         }
         let now_ms = g.origin.elapsed().as_millis() as u64;
         let locked = g.locked.load(Ordering::Acquire);
+        let kb_passthrough = g.kb_passthrough.load(Ordering::Acquire);
         // SAFETY: `event` is a valid CoreGraphics event pointer during the callback.
         unsafe {
             if CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) == UNBEZEL_EVENT_TAG {
@@ -1443,7 +1449,7 @@ unsafe extern "C" fn mac_active_tap_callback(
                     };
                     g.dispatcher
                         .dispatch_unmeasured(PlatformEvent::Key { code, state, now_ms });
-                    if locked {
+                    if locked || kb_passthrough {
                         return ptr::null_mut();
                     }
                 }
@@ -1470,7 +1476,7 @@ unsafe extern "C" fn mac_active_tap_callback(
                             });
                         }
                     }
-                    if locked {
+                    if locked || kb_passthrough {
                         return ptr::null_mut();
                     }
                 }
@@ -1564,10 +1570,14 @@ impl Drop for MacInputCapture {
 impl InputCapture for MacInputCapture {
     fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError> {
         self.globals.locked.store(locked, Ordering::Release);
+        if locked {
+            self.globals.kb_passthrough.store(false, Ordering::Release);
+        }
+        let kb_passthrough = self.globals.kb_passthrough.load(Ordering::Acquire);
         let active_tap = self.globals.active_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
         let passive_tap = self.globals.passive_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
-        // SAFETY: Switches cleanly between active HID interception (locked) and passive LISTEN_ONLY
-        // observation (unlocked) so local macOS clicks/drags/Force Touch are never intercepted.
+        // SAFETY: Switches cleanly between active HID interception (locked/kb_passthrough) and
+        // passive LISTEN_ONLY observation so local macOS clicks/drags/Force Touch stay untouched.
         unsafe {
             if locked {
                 if !passive_tap.is_null() {
@@ -1597,7 +1607,7 @@ impl InputCapture for MacInputCapture {
                     CGEventTapEnable(active_tap, true);
                 }
             } else {
-                if !passive_tap.is_null() {
+                if !kb_passthrough && !passive_tap.is_null() {
                     if !active_tap.is_null() {
                         CGEventTapEnable(active_tap, false);
                     }
@@ -1614,8 +1624,35 @@ impl InputCapture for MacInputCapture {
         Ok(())
     }
 
+    fn set_keyboard_passthrough(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.globals.kb_passthrough.store(enabled, Ordering::Release);
+        if self.globals.locked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let active_tap = self.globals.active_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+        let passive_tap = self.globals.passive_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
+        // SAFETY: Toggles active tap for keyboard-only swallowing without detaching or hiding cursor.
+        unsafe {
+            if enabled {
+                if !passive_tap.is_null() {
+                    CGEventTapEnable(passive_tap, false);
+                }
+                if !active_tap.is_null() {
+                    CGEventTapEnable(active_tap, true);
+                }
+            } else if !passive_tap.is_null() {
+                if !active_tap.is_null() {
+                    CGEventTapEnable(active_tap, false);
+                }
+                CGEventTapEnable(passive_tap, true);
+            }
+        }
+        Ok(())
+    }
+
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         self.globals.locked.store(false, Ordering::Release);
+        self.globals.kb_passthrough.store(false, Ordering::Release);
         let active_tap = self.globals.active_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
         let passive_tap = self.globals.passive_tap_raw.load(Ordering::Acquire) as CFMachPortRef;
         // SAFETY: Disables active HID tap, warps/restores cursor cleanly, then re-enables passive

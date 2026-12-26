@@ -4,6 +4,7 @@
 
 mod backend;
 mod config;
+mod control_banner;
 mod delivery;
 mod desk;
 mod otp_hud;
@@ -32,6 +33,10 @@ use crate::backend::{
     LaunchOptions, TraySnapshot, UiCommand, UiEventSink, UiPushEvent, UiTarget, spawn_backend,
 };
 use crate::config::{DrawerMode, default_inbox_dir};
+use crate::control_banner::{
+    ControlBannerState, control_banner_window, control_banner_window_options,
+    render_control_banner_window, render_inline_host_control_banner,
+};
 use crate::otp_hud::{
     OtpHudState, current_local_pointer_hint, otp_hud_window, otp_hud_window_options,
     render_otp_hud,
@@ -236,6 +241,9 @@ struct UnbezelApp {
     // Floating cursor-side SMS OTP HUD window state
     otp_hud: OtpHudState,
     open_otp_hud_requested: bool,
+
+    // Controlled-side floating top-center remote control banner window state
+    control_banner: ControlBannerState,
 }
 
 impl UnbezelApp {
@@ -319,6 +327,7 @@ impl UnbezelApp {
             table_thumbs: HashMap::new(),
             otp_hud: OtpHudState::default(),
             open_otp_hud_requested: false,
+            control_banner: ControlBannerState::default(),
         }
     }
 
@@ -351,12 +360,16 @@ impl UnbezelApp {
                         latest_usp_frame = Some(*frame);
                     }
                 }
+                UiPushEvent::UspStreamCursor(cursor) => {
+                    self.viewer.on_usp_cursor(*cursor);
+                }
                 UiPushEvent::UspStreamTelemetry {
                     request_id,
                     target,
                     telemetry,
                 } => {
-                    self.viewer.on_usp_telemetry(request_id, &target, telemetry);
+                    self.viewer
+                        .on_usp_telemetry(request_id, &target, *telemetry);
                 }
                 UiPushEvent::UspStreamStopped {
                     request_id,
@@ -634,6 +647,9 @@ impl UnbezelApp {
         if let Some(cmd) = self.viewer.sync_target_from_snapshot(&next) {
             self.send(cmd);
         }
+        for cmd in self.viewer.take_pending_control_release() {
+            self.send(cmd);
+        }
         self.drawer.sync_from_snapshot(&next);
         // Payload counters can be reused after a publisher restarts.
         for old in &self.snap.shared_table_items {
@@ -769,8 +785,11 @@ impl UnbezelApp {
         if let Some(stop_cmd) = self.viewer.select_target(UiTarget::Peer(id.to_owned())) {
             self.send(stop_cmd);
         }
+        for cmd in self.viewer.take_pending_control_release() {
+            self.send(cmd);
+        }
         self.open_viewer_requested = true;
-        if let Some(cmd) = self.viewer.request_capture(None) {
+        if let Some(cmd) = self.viewer.start_stream() {
             self.send(cmd);
         }
     }
@@ -1331,6 +1350,15 @@ impl UnbezelApp {
     fn render_global_banners(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
 
+        // Active controlled-side remote viewing / control banner with one-click disconnect
+        if let Some(status) = self.snap.controlled_by.clone() {
+            let mut cmds = Vec::new();
+            render_inline_host_control_banner(ui, &status, &mut cmds);
+            for cmd in cmds {
+                self.send(cmd);
+            }
+        }
+
         // macOS Accessibility prompt banner
         if self.snap.permissions.needs_accessibility_prompt && !self.snap.permissions.accessibility
         {
@@ -1540,7 +1568,7 @@ impl UnbezelApp {
                             });
                         }
                     }
-                } else if ui.menu_item("看画面").clicked() {
+                } else if ui.menu_item("远程控制").clicked() {
                     self.open_remote_viewer(id);
                 }
                 ui.menu_separator();
@@ -4798,6 +4826,23 @@ impl UnbezelApp {
             }
         });
     }
+
+    fn sync_control_banner_window(&mut self, app: &mut AppControl<'_>) {
+        let banner_win = control_banner_window();
+        let banner_open = app.windows().contains(&banner_win);
+        if self.snap.controlled_by.is_some() {
+            if !banner_open {
+                self.control_banner.reset();
+                app.open_window(
+                    banner_win,
+                    control_banner_window_options(&self.snap, self.control_banner.collapsed),
+                );
+            }
+        } else if banner_open {
+            self.control_banner.reset();
+            app.close_window(banner_win);
+        }
+    }
 }
 
 impl App for UnbezelApp {
@@ -4811,6 +4856,25 @@ impl App for UnbezelApp {
             }
             if close_hud {
                 self.otp_hud.clear();
+                ui.close_window();
+            }
+            return;
+        }
+        if ui.window() == control_banner_window() {
+            let mut cmds = Vec::new();
+            let mut close_banner = false;
+            render_control_banner_window(
+                ui,
+                &self.snap,
+                &mut self.control_banner,
+                &mut cmds,
+                &mut close_banner,
+            );
+            for cmd in cmds {
+                self.send(cmd);
+            }
+            if close_banner {
+                self.control_banner.reset();
                 ui.close_window();
             }
             return;
@@ -4863,10 +4927,17 @@ impl App for UnbezelApp {
             self.otp_hud.clear();
             return true;
         }
+        if window == control_banner_window() {
+            self.control_banner.reset();
+            return true;
+        }
         if window == viewer_window() {
             self.viewer.refresh_rate = LiveRefreshRate::Manual;
             self.viewer.fullscreen = false;
             self.viewer.always_on_top = false;
+            for cmd in self.viewer.release_all_control_now() {
+                self.send(cmd);
+            }
             if let Some(cmd) = self.viewer.stop_stream() {
                 self.send(cmd);
             }
@@ -4964,6 +5035,8 @@ impl App for UnbezelApp {
                 app.open_window(win, otp_hud_window_options(&self.snap, active.pointer_hint));
             }
         }
+
+        self.sync_control_banner_window(app);
 
         if std::mem::take(&mut self.open_viewer_requested) {
             let win = viewer_window();

@@ -159,6 +159,8 @@ impl UspSender {
         let mut udp_cfg = UdpTransportConfig::new(bind_addr, peer_addr);
         udp_cfg.poll_mode = config.poll_mode;
         udp_cfg.pool_capacity = config.pool_capacity;
+        udp_cfg.tx_queue_capacity = udp_cfg.tx_queue_capacity.max(config.pool_capacity);
+        udp_cfg.rx_queue_capacity = udp_cfg.rx_queue_capacity.max(config.pool_capacity);
         udp_cfg.pool_buf_size = config.initial_mtu.max(LAN_JUMBO_MTU_BYTES);
         udp_cfg.pacer = pacer_hook;
         udp_cfg.mtu = MtuConfig {

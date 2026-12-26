@@ -513,7 +513,7 @@ impl UnbezelApp {
                 .children_with_response(|ui| {
                     row.label(ui);
                     if remote {
-                        if ui.button("看画面").ghost().small().clicked() {
+                        if ui.button("远程控制").ghost().small().clicked() {
                             self.open_remote_viewer(id);
                         }
                         if let Some(target) = &recipient

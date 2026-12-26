@@ -35,11 +35,11 @@ use unbezel_platform::{
     windows_elevated_input_status,
 };
 use unbezel_proto::{
-    APP_VERSION, AgentAction, AgentKeyboardAction, AgentPointerAction, CallerIdentity, CallerKind,
-    CirclePreset, CommandOutcome, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole,
-    DeviceUpdateStatus, Edge, FocusReason, ImageFormat, MouseButton, PROTOCOL_VERSION, PayloadId,
-    PayloadKind, PeerAccessPolicy, PeerRelation, PermissionPolicy, Platform, RemoteCommandRequest,
-    ScreenCaptureRequest, UpdateStage, UpdateTriggerRequest,
+    APP_VERSION, AgentAction, AgentKeyboardAction, AgentPointerAction, ButtonState, CallerIdentity,
+    CallerKind, CirclePreset, CommandOutcome, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole,
+    DeviceUpdateStatus, Edge, FocusReason, ImageFormat, KeyCode, MouseButton, PROTOCOL_VERSION,
+    PayloadId, PayloadKind, PeerAccessPolicy, PeerRelation, PermissionPolicy, Platform,
+    RemoteCommandRequest, ScreenCaptureRequest, UpdateStage, UpdateTriggerRequest,
 };
 use unbezel_runtime::{
     AppIpcRequest, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState, DeskHubClient,
@@ -128,8 +128,33 @@ pub(crate) struct UspUiFrame {
     pub(crate) height: u32,
     pub(crate) logical_width: u32,
     pub(crate) logical_height: u32,
+    pub(crate) display_index: u32,
+    pub(crate) logical_origin_x: f32,
+    pub(crate) logical_origin_y: f32,
     pub(crate) rgba: Arc<[u8]>,
     pub(crate) telemetry: StreamTelemetrySnapshot,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UspUiCursorShape {
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) hotspot_x: u16,
+    pub(crate) hotspot_y: u16,
+    pub(crate) rgba: Arc<[u8]>,
+}
+
+/// Decoupled hardware cursor position, visibility, and optional LRU-miss shape bitmap.
+#[derive(Debug, Clone)]
+pub(crate) struct UspUiCursor {
+    pub(crate) request_id: u64,
+    pub(crate) session_id: u64,
+    pub(crate) target: UiTarget,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) visible: bool,
+    pub(crate) shape_id: u64,
+    pub(crate) shape: Option<UspUiCursorShape>,
 }
 
 /// Thread-safe event sink pushing backend updates to the CPUI event loop and waking it.
@@ -203,10 +228,11 @@ pub(crate) enum UiPushEvent {
         mode: UspStreamMode,
     },
     UspStreamFrame(Box<UspUiFrame>),
+    UspStreamCursor(Box<UspUiCursor>),
     UspStreamTelemetry {
         request_id: u64,
         target: UiTarget,
-        telemetry: StreamTelemetrySnapshot,
+        telemetry: Box<StreamTelemetrySnapshot>,
     },
     UspStreamStopped {
         request_id: u64,
@@ -430,9 +456,50 @@ pub(crate) enum UiCommand {
         target: UiTarget,
         mode: UspStreamMode,
         max_width: u32,
+        display_index: u32,
+        enable_audio: bool,
     },
     StopUspStream {
         session_id: Option<u64>,
+    },
+    SetUspAudioMuted {
+        session_id: Option<u64>,
+        muted: bool,
+    },
+    DisconnectRemoteController {
+        peer_id: Option<String>,
+    },
+    SetRemoteWindowControl {
+        target: Option<UiTarget>,
+        keyboard_capture: bool,
+    },
+    SetRemoteWindowRelativeLock {
+        target: Option<UiTarget>,
+        locked: bool,
+    },
+    RemotePointerMove {
+        target: UiTarget,
+        x_px: f32,
+        y_px: f32,
+    },
+    RemoteMouseButton {
+        target: UiTarget,
+        x_px: f32,
+        y_px: f32,
+        button: MouseButton,
+        state: ButtonState,
+    },
+    RemoteScroll {
+        target: UiTarget,
+        x_px: f32,
+        y_px: f32,
+        dx: f32,
+        dy: f32,
+    },
+    RemoteHotkey {
+        target: UiTarget,
+        modifiers: Vec<KeyCode>,
+        key: KeyCode,
     },
     RemoteClick {
         target: UiTarget,
@@ -732,6 +799,7 @@ struct BackendState {
     session_gen: u64,
     active_focus: String,
     focus_reason: String,
+    controlled_by: Option<unbezel_runtime::HostControlStatus>,
     discovered: HashMap<String, PeerCardDto>,
     last_offer: Option<ClipboardOfferDto>,
     parked_shelf: Vec<ParkedShelfDto>,
@@ -905,6 +973,7 @@ async fn run_backend(
         session_gen: 1,
         active_focus: default_id.clone(),
         focus_reason: "初始状态".to_owned(),
+        controlled_by: None,
         discovered: HashMap::new(),
         last_offer: None,
         parked_shelf: Vec::new(),
@@ -1534,6 +1603,7 @@ impl BackendState {
             "pending_outbound_circle_invites": [],
             "active_focus": self.active_focus,
             "focus_reason": self.focus_reason,
+            "controlled_by": self.controlled_by,
             "discovered_peers": peers,
             "last_offer": self.last_offer,
             "parked_shelf": self.parked_shelf,
@@ -2836,12 +2906,100 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             target,
             mode,
             max_width,
+            display_index,
+            enable_audio,
         } => {
-            handle_start_usp_stream(st, request_id, target, mode, max_width);
+            handle_start_usp_stream(
+                st,
+                request_id,
+                target,
+                mode,
+                max_width,
+                display_index,
+                enable_audio,
+            );
         }
         UiCommand::StopUspStream { session_id } => {
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.stop_usp_stream(session_id, Some("viewer stopped".to_owned()));
+            }
+        }
+        UiCommand::SetUspAudioMuted { session_id, muted } => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.set_usp_audio_muted(session_id, muted);
+            }
+        }
+        UiCommand::DisconnectRemoteController { peer_id } => {
+            if let Some(ref hub) = st.hub_client {
+                let id = peer_id.map(DeviceId::new);
+                let _ = hub.disconnect_remote_controller(id);
+            }
+            st.controlled_by = None;
+            st.push_state();
+        }
+        UiCommand::SetRemoteWindowControl {
+            target,
+            keyboard_capture,
+        } => {
+            if let Some(ref hub) = st.hub_client {
+                let resolved = target.and_then(|t| match resolve_ui_target(&st.connected_peers, &t) {
+                    Ok(Some(id)) => Some(id),
+                    _ => None,
+                });
+                let _ = hub.set_remote_window_control(resolved, keyboard_capture);
+            }
+        }
+        UiCommand::SetRemoteWindowRelativeLock { target, locked } => {
+            if let Some(ref hub) = st.hub_client {
+                let resolved = target.and_then(|t| match resolve_ui_target(&st.connected_peers, &t) {
+                    Ok(Some(id)) => Some(id),
+                    _ => None,
+                });
+                let _ = hub.set_remote_window_relative_lock(resolved, locked);
+            }
+        }
+        UiCommand::RemotePointerMove { target, x_px, y_px } => {
+            if let Some(ref hub) = st.hub_client
+                && let Ok(Some(peer_id)) = resolve_ui_target(&st.connected_peers, &target)
+            {
+                let _ = hub.remote_window_pointer_move(peer_id, x_px, y_px);
+            }
+        }
+        UiCommand::RemoteMouseButton {
+            target,
+            x_px,
+            y_px,
+            button,
+            state,
+        } => {
+            if let Some(ref hub) = st.hub_client
+                && let Ok(Some(peer_id)) = resolve_ui_target(&st.connected_peers, &target)
+            {
+                let _ = hub.remote_window_mouse_button(peer_id, x_px, y_px, button, state);
+            }
+        }
+        UiCommand::RemoteScroll {
+            target,
+            x_px,
+            y_px,
+            dx,
+            dy,
+        } => {
+            if let Some(ref hub) = st.hub_client
+                && let Ok(Some(peer_id)) = resolve_ui_target(&st.connected_peers, &target)
+            {
+                let _ = hub.remote_window_scroll(peer_id, x_px, y_px, dx, dy);
+            }
+        }
+        UiCommand::RemoteHotkey {
+            target,
+            modifiers,
+            key,
+        } => {
+            if let Some(ref hub) = st.hub_client
+                && let Ok(Some(peer_id)) = resolve_ui_target(&st.connected_peers, &target)
+            {
+                let _ = hub.remote_window_hotkey(peer_id, modifiers, key);
             }
         }
         UiCommand::RemoteClick {
@@ -4652,9 +4810,56 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     height: frame.height,
                     logical_width: frame.logical_width,
                     logical_height: frame.logical_height,
+                    display_index: frame.display_index,
+                    logical_origin_x: frame.logical_origin_x,
+                    logical_origin_y: frame.logical_origin_y,
                     rgba: frame.rgba,
                     telemetry: frame.telemetry,
                 })));
+            }
+            HubNotification::UspStreamCursor(cur) => {
+                let ui_target = cur
+                    .source
+                    .map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let shape = cur.shape.map(|s| UspUiCursorShape {
+                    width: s.width,
+                    height: s.height,
+                    hotspot_x: s.hotspot_x,
+                    hotspot_y: s.hotspot_y,
+                    rgba: s.rgba,
+                });
+                let _ = st.proxy.send_event(UiPushEvent::UspStreamCursor(Box::new(
+                    UspUiCursor {
+                        request_id: cur.request_id,
+                        session_id: cur.session_id,
+                        target: ui_target,
+                        x: cur.x,
+                        y: cur.y,
+                        visible: cur.visible,
+                        shape_id: cur.shape_id,
+                        shape,
+                    },
+                )));
+            }
+            HubNotification::HostControlStateChanged(status) => {
+                if st.controlled_by != status {
+                    if let Some(ref s) = status {
+                        st.push_log(
+                            "info",
+                            &format!(
+                                "远程会话状态：「{}」{}",
+                                s.peer_name,
+                                if s.input_active {
+                                    "正在远程控制此设备"
+                                } else {
+                                    "正在查看此屏幕"
+                                }
+                            ),
+                        );
+                    }
+                    st.controlled_by = status;
+                    st.push_state();
+                }
             }
             HubNotification::UspStreamTelemetry {
                 request_id,
@@ -4665,7 +4870,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 let _ = st.proxy.send_event(UiPushEvent::UspStreamTelemetry {
                     request_id,
                     target: ui_target,
-                    telemetry,
+                    telemetry: Box::new(telemetry),
                 });
             }
             HubNotification::UspStreamStopped {
@@ -4971,6 +5176,8 @@ fn format_usp_stream_error(reason: &str) -> String {
         "对端未开启远端查看权限，请在对方「设置 → 远程访问」中允许查看画面".to_owned()
     } else if reason.contains("permission_revoked") {
         "对端已关闭远端查看权限，极速串流已自动停止".to_owned()
+    } else if reason.contains("stopped_by_host") {
+        "对方已主动断开远程控制".to_owned()
     } else if reason.contains("missing_os_permission") {
         "目标设备缺少系统「屏幕录制」权限，请先在系统设置中授予后重试".to_owned()
     } else if reason.contains("quic_fallback_unavailable") {
@@ -4991,6 +5198,8 @@ fn handle_start_usp_stream(
     target: UiTarget,
     mode: UspStreamMode,
     max_width: u32,
+    display_index: u32,
+    enable_audio: bool,
 ) {
     let clamped_width = max_width.clamp(64, 3840);
     let target_label = target.display_label(st.local_device.id.as_str()).to_owned();
@@ -5034,6 +5243,8 @@ fn handle_start_usp_stream(
             mode,
             max_width: clamped_width,
             target_fps: 60,
+            display_index,
+            enable_audio,
         };
         if let Err(err) = hub.start_usp_stream(resolved, req).await {
             // Hub emits UspStreamStopped for rejected/negotiation/unsupported failures; send

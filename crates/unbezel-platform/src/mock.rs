@@ -34,6 +34,7 @@ pub enum InjectedAction {
     MouseButton(MouseButton, ButtonState),
     TypeText(String),
     ReleaseAll,
+    SendSas,
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +60,7 @@ struct MockState {
 #[derive(Debug, Clone)]
 pub struct MockPlatform {
     locked: Arc<AtomicBool>,
+    kb_passthrough: Arc<AtomicBool>,
     dispatcher: HookDispatcher,
     state: Arc<Mutex<MockState>>,
 }
@@ -70,6 +72,7 @@ impl MockPlatform {
         let dispatcher = HookDispatcher::new(tx, tracker);
         let handle = Self {
             locked: Arc::new(AtomicBool::new(false)),
+            kb_passthrough: Arc::new(AtomicBool::new(false)),
             dispatcher,
             state: Arc::new(Mutex::new(MockState::default())),
         };
@@ -108,6 +111,10 @@ impl MockPlatform {
 
     pub fn is_capture_locked(&self) -> bool {
         self.locked.load(Ordering::Acquire)
+    }
+
+    pub fn is_keyboard_passthrough(&self) -> bool {
+        self.kb_passthrough.load(Ordering::Acquire)
     }
 
     pub fn injected_actions(&self) -> Vec<InjectedAction> {
@@ -165,11 +172,20 @@ impl InputCapture for MockPlatform {
 
     fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError> {
         self.locked.store(locked, Ordering::Release);
+        if locked {
+            self.kb_passthrough.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn set_keyboard_passthrough(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.kb_passthrough.store(enabled, Ordering::Release);
         Ok(())
     }
 
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         self.locked.store(false, Ordering::Release);
+        self.kb_passthrough.store(false, Ordering::Release);
         self.state.lock().expect("lock").last_warp = Some((x_px, y_px));
         Ok(())
     }
@@ -271,6 +287,15 @@ impl InputInjector for MockPlatform {
 
     fn held_buttons(&self) -> Vec<MouseButton> {
         self.state.lock().expect("lock").held_buttons.clone()
+    }
+
+    fn send_sas(&self) -> Result<(), PlatformError> {
+        self.state
+            .lock()
+            .expect("lock")
+            .injected
+            .push(InjectedAction::SendSas);
+        Ok(())
     }
 }
 

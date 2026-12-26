@@ -2179,17 +2179,34 @@ fn e2e_four_slice_subframe_and_5pct_burst_loss_ltr_adaptive_fec_recovery() {
         let _ = sender.poll_feedback();
     }
 
-    // Phase 3: Restore clean link and verify next 4-slice frame decodes 100% bit-exact!
+    // Phase 3: Restore clean link, drain any in-flight Phase 2 frames, and verify next 4-slice
+    // frame decodes 100% bit-exact (matching by `frame_id` so CPU contention during parallel test
+    // runs cannot compare a newly sent frame against a queued older frame).
     chaos.set_config(ChaosDropConfig::default());
+    while receiver.poll_frame(Duration::from_millis(5)).unwrap().is_some() {}
+    let _ = sender.poll_feedback();
     let mut final_exact = false;
-    for _ in 0..5 {
+    for _ in 0..8 {
         let f = capture.next_frame(Duration::from_millis(50)).unwrap();
-        let _ = sender.send_captured_frame(&f).unwrap();
-        if let Some(ReceivedFrame::Video { decoded, .. }) =
-            receiver.poll_frame(Duration::from_millis(200)).unwrap()
-            && f.surface.read_bgra().unwrap() == decoded.surface.read_bgra().unwrap()
-        {
-            final_exact = true;
+        let rep = sender.send_captured_frame(&f).unwrap();
+        let expected_bgra = f.surface.read_bgra().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            let Some(rx) = receiver.poll_frame(Duration::from_millis(100)).unwrap() else {
+                break;
+            };
+            if let ReceivedFrame::Video {
+                frame_id, decoded, ..
+            } = rx
+                && Some(frame_id) == rep.frame_id
+            {
+                if expected_bgra == decoded.surface.read_bgra().unwrap() {
+                    final_exact = true;
+                }
+                break;
+            }
+        }
+        if final_exact {
             break;
         }
         let _ = sender.poll_feedback();
@@ -2411,4 +2428,138 @@ fn v2_non_idr_ltr_recovery_via_encode_frame_with_ltr() {
     cap.stop().unwrap();
     sender.shutdown();
     receiver.shutdown();
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn e2e_usp_full_pipeline_over_wan_encrypted_relay() {
+    use unbezel_stream_transport::{
+        CipherSuite as TransportCipherSuite, MediaCipher, RelayMediaTransport, RelayServerConfig,
+        RelayTransportConfig, TransportKind, UdpRelayServer, derive_relay_session_id,
+    };
+
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let width = 640u32;
+    let height = 360u32;
+    let fps = 60u32;
+
+    let mut relay_server = UdpRelayServer::bind(RelayServerConfig {
+        bind_addr: loopback_ephemeral(),
+        max_sessions: 32,
+        session_ttl: Duration::from_secs(30),
+    })
+    .expect("bind zero-trust UDP relay server");
+
+    let exporter = [0x4Eu8; 32];
+    let session_label = b"usp-e2e-wan-relay-p3";
+    let relay_id = derive_relay_session_id(&exporter, session_label);
+
+    let host_cipher = MediaCipher::from_exporter_secret(
+        &exporter,
+        session_label,
+        SessionRole::Responder,
+        TransportCipherSuite::Aes128Gcm,
+    )
+    .unwrap();
+    let client_cipher = MediaCipher::from_exporter_secret(
+        &exporter,
+        session_label,
+        SessionRole::Initiator,
+        TransportCipherSuite::Aes128Gcm,
+    )
+    .unwrap();
+
+    let mut host_rcfg =
+        RelayTransportConfig::new(relay_server.local_addr(), relay_id, SessionRole::Responder);
+    host_rcfg.local_bind = loopback_ephemeral();
+    let mut client_rcfg =
+        RelayTransportConfig::new(relay_server.local_addr(), relay_id, SessionRole::Initiator);
+    client_rcfg.local_bind = loopback_ephemeral();
+
+    let host_transport = Arc::new(RelayMediaTransport::connect(host_rcfg, host_cipher).unwrap());
+    let client_transport =
+        Arc::new(RelayMediaTransport::connect(client_rcfg, client_cipher).unwrap());
+    assert_eq!(host_transport.kind(), TransportKind::EncryptedRelay);
+    assert_eq!(client_transport.kind(), TransportKind::EncryptedRelay);
+
+    std::thread::sleep(Duration::from_millis(30));
+
+    let sender_cfg = SenderConfig::new(width, height, fps, StreamMode::SharpDesktop);
+    let recv_cfg = ReceiverConfig::new(width, height, fps, StreamMode::SharpDesktop);
+    let mut sender = UspSender::with_transport(
+        sender_cfg,
+        Arc::clone(&host_transport) as Arc<dyn MediaDatagramTransport>,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut receiver = UspReceiver::with_transport(
+        recv_cfg,
+        Arc::clone(&client_transport) as Arc<dyn MediaDatagramTransport>,
+        None,
+    )
+    .unwrap();
+
+    // 1. Lossless desktop frame over WAN encrypted relay.
+    let mut scene = DesktopScene::new(width, height, HybridPixelFormat::Bgra8);
+    scene.render_ide(12, 3, false, None, None);
+    let _ = sender
+        .send_desktop_frame(scene.view(), &[], monotonic_now_us() as u32)
+        .expect("send desktop over relay");
+    let desk_rx = receiver
+        .poll_frame(Duration::from_secs(2))
+        .unwrap()
+        .expect("desktop frame must arrive over relay");
+    assert!(matches!(desk_rx, ReceivedFrame::Desktop { .. }));
+    assert_eq!(
+        count_pixel_errors(scene.pixels(), receiver.compositor().unwrap().framebuffer()),
+        0,
+        "lossless desktop frame must reconstruct bit-exact over E2E encrypted relay"
+    );
+
+    // 2. 16-byte hardware cursor move over WAN encrypted relay.
+    let _ = sender
+        .send_cursor_move(320, 180, true, 0x1122_3344_5566_7788, monotonic_now_us() as u32)
+        .expect("send cursor move over relay");
+    let cur_rx = receiver
+        .poll_frame(Duration::from_secs(2))
+        .unwrap()
+        .expect("cursor move must arrive over relay");
+    assert!(matches!(
+        cur_rx,
+        ReceivedFrame::Cursor {
+            x: 320,
+            y: 180,
+            visible: true,
+            ..
+        }
+    ));
+
+    // 3. 5ms low-latency audio frame over WAN encrypted relay.
+    let pcm = synth_stereo_sine_pcm(AUDIO_SAMPLES_5MS as usize, 0);
+    let _ = sender
+        .send_audio_frame(&pcm, 2, AUDIO_SAMPLE_RATE_HZ, monotonic_now_us() as u32)
+        .expect("send audio over relay");
+    let aud_rx = receiver
+        .poll_frame(Duration::from_secs(2))
+        .unwrap()
+        .expect("audio frame must arrive over relay");
+    assert!(matches!(
+        aud_rx,
+        ReceivedFrame::Audio {
+            is_plc: false,
+            channels: 2,
+            ..
+        }
+    ));
+
+    let relay_stats = relay_server.stats();
+    assert!(relay_stats.packets_forwarded >= 3);
+    assert_eq!(client_transport.telemetry().rx_decrypt_failures, 0);
+
+    sender.shutdown();
+    receiver.shutdown();
+    relay_server.shutdown();
 }

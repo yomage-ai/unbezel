@@ -169,6 +169,47 @@ pub enum EngineInput {
         target: DeviceId,
     },
     SetStreamRoute(StreamRoute),
+    /// Enables/disables real-time remote viewer window control (keyboard passthrough + release).
+    SetRemoteWindowControl {
+        target: Option<DeviceId>,
+        keyboard_capture: bool,
+        now_ms: u64,
+    },
+    /// Enables/disables relative pointer lock (3D / fullscreen / game mode) for the remote viewer
+    /// window, forwarding raw OS pointer deltas as [`DatagramFrame::PointerDelta`].
+    SetRemoteWindowRelativeLock {
+        target: Option<DeviceId>,
+        locked: bool,
+        now_ms: u64,
+    },
+    /// Absolute logical pointer warp from the dedicated remote viewer window canvas.
+    RemoteWindowPointerMove {
+        target: DeviceId,
+        x_px: f32,
+        y_px: f32,
+    },
+    /// Mouse button press/release from the dedicated remote viewer window canvas.
+    RemoteWindowMouseButton {
+        target: DeviceId,
+        x_px: f32,
+        y_px: f32,
+        button: MouseButton,
+        state: ButtonState,
+    },
+    /// Scroll wheel / trackpad gesture from the dedicated remote viewer window canvas.
+    RemoteWindowScroll {
+        target: DeviceId,
+        x_px: f32,
+        y_px: f32,
+        dx: f32,
+        dy: f32,
+    },
+    /// Sends an explicit remote shortcut chord (e.g. Win/Cmd+Tab, Task Manager, Lock Screen).
+    RemoteWindowHotkey {
+        target: DeviceId,
+        modifiers: Vec<KeyCode>,
+        key: KeyCode,
+    },
 }
 
 /// Deterministic side effects emitted by [`DeskEngine::handle`] for the transport/OS shell.
@@ -176,6 +217,10 @@ pub enum EngineInput {
 pub enum EngineEffect {
     CaptureLocalInput {
         lock_cursor: bool,
+    },
+    /// Enables or disables keyboard-only OS hook swallowing for the focused remote viewer window.
+    SetKeyboardPassthrough {
+        enabled: bool,
     },
     ReleaseLocalInput {
         warp_x_px: f32,
@@ -221,6 +266,11 @@ pub struct DeskEngine {
     physical_held_keys: SmallSortedSet<KeyCode>,
     remote_held_keys: SmallSortedSet<KeyCode>,
     remote_held_buttons: SmallSortedSet<MouseButton>,
+    remote_window_target: Option<DeviceId>,
+    remote_window_kb_capture: bool,
+    remote_window_relative_lock: bool,
+    remote_window_held_keys: SmallSortedSet<KeyCode>,
+    remote_window_held_buttons: SmallSortedSet<MouseButton>,
     last_escape_down_ms: Option<u64>,
     clipboard: ClipboardCoordinator,
     shelf: SpatialShelf,
@@ -271,6 +321,11 @@ impl DeskEngine {
             physical_held_keys: SmallSortedSet::with_capacity(16),
             remote_held_keys: SmallSortedSet::with_capacity(16),
             remote_held_buttons: SmallSortedSet::with_capacity(8),
+            remote_window_target: None,
+            remote_window_kb_capture: false,
+            remote_window_relative_lock: false,
+            remote_window_held_keys: SmallSortedSet::with_capacity(16),
+            remote_window_held_buttons: SmallSortedSet::with_capacity(8),
             last_escape_down_ms: None,
             clipboard: ClipboardCoordinator::new(),
             shelf: SpatialShelf::default(),
@@ -323,6 +378,26 @@ impl DeskEngine {
 
     pub fn remote_held_buttons(&self) -> &[MouseButton] {
         self.remote_held_buttons.as_slice()
+    }
+
+    pub fn remote_window_target(&self) -> Option<&DeviceId> {
+        self.remote_window_target.as_ref()
+    }
+
+    pub const fn remote_window_keyboard_capture(&self) -> bool {
+        self.remote_window_kb_capture
+    }
+
+    pub const fn remote_window_relative_lock(&self) -> bool {
+        self.remote_window_relative_lock
+    }
+
+    pub fn remote_window_held_keys(&self) -> &[KeyCode] {
+        self.remote_window_held_keys.as_slice()
+    }
+
+    pub fn remote_window_held_buttons(&self) -> &[MouseButton] {
+        self.remote_window_held_buttons.as_slice()
     }
 
     pub fn clipboard(&self) -> &ClipboardCoordinator {
@@ -449,6 +524,7 @@ impl DeskEngine {
 
     /// Zero-allocation hot-path variant of [`Self::handle`] that writes emitted effects into
     /// a caller-owned reusable buffer (clearing it first).
+    #[allow(clippy::too_many_lines)]
     pub fn handle_into(&mut self, input: EngineInput, effects: &mut Vec<EngineEffect>) {
         effects.clear();
         match input {
@@ -508,7 +584,50 @@ impl DeskEngine {
                 self.handle_explicit_focus(&target, now_ms, effects);
             }
             EngineInput::EmergencyEscape { now_ms } => {
+                self.release_remote_window_control(effects);
                 self.reclaim_local_focus(FocusReason::EmergencyEscape, now_ms, effects);
+            }
+            EngineInput::SetRemoteWindowControl {
+                target,
+                keyboard_capture,
+                now_ms,
+            } => {
+                self.handle_set_remote_window_control(target, keyboard_capture, now_ms, effects);
+            }
+            EngineInput::SetRemoteWindowRelativeLock {
+                target,
+                locked,
+                now_ms,
+            } => {
+                self.handle_set_remote_window_relative_lock(target, locked, now_ms, effects);
+            }
+            EngineInput::RemoteWindowPointerMove { target, x_px, y_px } => {
+                self.handle_remote_window_pointer_move(&target, x_px, y_px, effects);
+            }
+            EngineInput::RemoteWindowMouseButton {
+                target,
+                x_px,
+                y_px,
+                button,
+                state,
+            } => {
+                self.handle_remote_window_mouse_button(target, x_px, y_px, button, state, effects);
+            }
+            EngineInput::RemoteWindowScroll {
+                target,
+                x_px,
+                y_px,
+                dx,
+                dy,
+            } => {
+                self.handle_remote_window_scroll(target, x_px, y_px, dx, dy, effects);
+            }
+            EngineInput::RemoteWindowHotkey {
+                target,
+                modifiers,
+                key,
+            } => {
+                self.handle_remote_window_hotkey(target, &modifiers, key, effects);
             }
             payload_or_stream => self.handle_payload_or_stream(payload_or_stream, effects),
         }
@@ -587,7 +706,9 @@ impl DeskEngine {
             .peers
             .iter()
             .filter(|(id, peer)| {
-                let timeout = if **id == self.focus.active_device {
+                let is_active = **id == self.focus.active_device
+                    || self.remote_window_target.as_ref() == Some(*id);
+                let timeout = if is_active {
                     self.config.heartbeat_timeout_ms
                 } else {
                     peer.idle_timeout_ms.unwrap_or(self.config.heartbeat_timeout_ms)
@@ -618,6 +739,9 @@ impl DeskEngine {
         if let Some(peer) = self.peers.get_mut(device) {
             peer.connected = false;
         }
+        if self.remote_window_target.as_ref() == Some(device) {
+            self.release_remote_window_control(effects);
+        }
         if self.focus.active_device == *device {
             effects.push(EngineEffect::DiagnosticWarning(format!(
                 "peer `{device}` lost ({reason:?}); reclaiming local focus and releasing {} held key(s)",
@@ -638,6 +762,22 @@ impl DeskEngine {
     ) {
         if self.focus.is_remote() {
             self.handle_remote_pointer_delta(dx_px, dy_px, now_ms, effects);
+            return;
+        }
+        if self.remote_window_relative_lock
+            && let Some(target) = self.remote_window_target.clone()
+        {
+            if dx_px.is_finite() && dy_px.is_finite() && (dx_px != 0.0 || dy_px != 0.0) {
+                self.datagram_seq = self.datagram_seq.wrapping_add(1);
+                effects.push(EngineEffect::SendDatagram {
+                    target,
+                    frame: DatagramFrame::PointerDelta {
+                        seq: self.datagram_seq,
+                        dx: dx_px,
+                        dy: dy_px,
+                    },
+                });
+            }
             return;
         }
 
@@ -711,6 +851,22 @@ impl DeskEngine {
         effects: &mut Vec<EngineEffect>,
     ) {
         if !self.focus.is_remote() {
+            if self.remote_window_relative_lock
+                && let Some(target) = self.remote_window_target.clone()
+                && dx_px.is_finite()
+                && dy_px.is_finite()
+                && (dx_px != 0.0 || dy_px != 0.0)
+            {
+                self.datagram_seq = self.datagram_seq.wrapping_add(1);
+                effects.push(EngineEffect::SendDatagram {
+                    target,
+                    frame: DatagramFrame::PointerDelta {
+                        seq: self.datagram_seq,
+                        dx: dx_px,
+                        dy: dy_px,
+                    },
+                });
+            }
             return;
         }
         let active_id = self.focus.active_device.clone();
@@ -806,15 +962,23 @@ impl DeskEngine {
         }
 
         if self.check_emergency_escape_key(code, state, now_ms) {
+            if self.remote_window_kb_capture || self.remote_window_target.is_some() {
+                self.release_remote_window_control(effects);
+            }
             self.reclaim_local_focus(FocusReason::EmergencyEscape, now_ms, effects);
             return;
         }
 
-        if !self.focus.is_remote() {
+        let (target_id, is_remote_window) = if self.focus.is_remote() {
+            (self.focus.active_device.clone(), false)
+        } else if self.remote_window_kb_capture
+            && let Some(target) = self.remote_window_target.clone()
+        {
+            (target, true)
+        } else {
             return;
-        }
+        };
 
-        let target_id = self.focus.active_device.clone();
         let source_platform = self
             .layout
             .get(&self.local_device)
@@ -833,14 +997,27 @@ impl DeskEngine {
             .keymap
             .translate(code, state, src_plat, dst_plat, target_app);
 
-        match state {
-            KeyState::Down => {
-                self.remote_held_keys.insert(translated);
+        let modifier_mask = if is_remote_window {
+            match state {
+                KeyState::Down => {
+                    self.remote_window_held_keys.insert(translated);
+                }
+                KeyState::Up => {
+                    self.remote_window_held_keys.remove(&translated);
+                }
             }
-            KeyState::Up => {
-                self.remote_held_keys.remove(&translated);
+            modifier_mask_from_keys(self.remote_window_held_keys.as_slice())
+        } else {
+            match state {
+                KeyState::Down => {
+                    self.remote_held_keys.insert(translated);
+                }
+                KeyState::Up => {
+                    self.remote_held_keys.remove(&translated);
+                }
             }
-        }
+            self.remote_modifier_mask()
+        };
 
         if translated.is_modifier() {
             effects.push(EngineEffect::SendControl {
@@ -853,7 +1030,7 @@ impl DeskEngine {
             effects.push(EngineEffect::SendControl {
                 target: target_id,
                 message: ControlMessage::ModifierSync {
-                    mask: self.remote_modifier_mask(),
+                    mask: modifier_mask,
                 },
             });
         } else {
@@ -873,21 +1050,37 @@ impl DeskEngine {
         state: ButtonState,
         effects: &mut Vec<EngineEffect>,
     ) {
-        if !self.focus.is_remote() {
+        if self.focus.is_remote() {
+            match state {
+                ButtonState::Down => {
+                    self.remote_held_buttons.insert(button);
+                }
+                ButtonState::Up => {
+                    self.remote_held_buttons.remove(&button);
+                }
+            }
+            effects.push(EngineEffect::SendControl {
+                target: self.focus.active_device.clone(),
+                message: ControlMessage::MouseButton { button, state },
+            });
             return;
         }
-        match state {
-            ButtonState::Down => {
-                self.remote_held_buttons.insert(button);
+        if self.remote_window_relative_lock
+            && let Some(target) = self.remote_window_target.clone()
+        {
+            match state {
+                ButtonState::Down => {
+                    self.remote_window_held_buttons.insert(button);
+                }
+                ButtonState::Up => {
+                    self.remote_window_held_buttons.remove(&button);
+                }
             }
-            ButtonState::Up => {
-                self.remote_held_buttons.remove(&button);
-            }
+            effects.push(EngineEffect::SendControl {
+                target,
+                message: ControlMessage::MouseButton { button, state },
+            });
         }
-        effects.push(EngineEffect::SendControl {
-            target: self.focus.active_device.clone(),
-            message: ControlMessage::MouseButton { button, state },
-        });
     }
 
     fn handle_explicit_focus(
@@ -967,6 +1160,11 @@ impl DeskEngine {
     ) {
         if self.focus.active_device == next_target {
             return;
+        }
+
+        // Cross-screen focus transitions always supersede remote viewer window control cleanly.
+        if self.remote_window_target.is_some() || self.remote_window_kb_capture {
+            self.release_remote_window_control(effects);
         }
 
         let prev_target = self.focus.active_device.clone();
@@ -1078,8 +1276,379 @@ impl DeskEngine {
         }
     }
 
+    fn can_remote_window_control(&self, target: &DeviceId) -> bool {
+        *target != self.local_device
+            && !self.focus.is_remote()
+            && self.is_peer_connected(target)
+            && !self.layout.is_asleep(target)
+            && !self.layout.is_blocked(target)
+            && !self.layout.is_blocked(&self.local_device)
+            && self.layout.get(target).is_some()
+    }
+
+    fn clamp_remote_coords(&self, target: &DeviceId, x_px: f32, y_px: f32) -> Option<(f32, f32)> {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return None;
+        }
+        let placed = self.layout.get(target)?;
+        let max_x = placed.info.display.pixel_width.saturating_sub(1) as f32;
+        let max_y = placed.info.display.pixel_height.saturating_sub(1) as f32;
+        Some((x_px.clamp(0.0, max_x), y_px.clamp(0.0, max_y)))
+    }
+
+    fn release_remote_window_keys(&mut self, target: &DeviceId, effects: &mut Vec<EngineEffect>) -> bool {
+        let mut extra_keys = SmallSortedSet::with_capacity(16);
+        for &k in self.remote_window_held_keys.as_slice() {
+            extra_keys.insert(k);
+        }
+        self.keymap.drain_active_translated_into(|k| {
+            extra_keys.insert(k);
+        });
+        self.remote_window_held_keys.clear();
+
+        let had_keys = !extra_keys.is_empty();
+        for &code in extra_keys.as_slice() {
+            effects.push(EngineEffect::SendControl {
+                target: target.clone(),
+                message: ControlMessage::Key {
+                    code,
+                    state: KeyState::Up,
+                },
+            });
+        }
+        if had_keys {
+            effects.push(EngineEffect::SendControl {
+                target: target.clone(),
+                message: ControlMessage::ModifierSync { mask: 0 },
+            });
+        }
+        had_keys
+    }
+
+    fn release_remote_window_inputs(&mut self, target: &DeviceId, effects: &mut Vec<EngineEffect>) {
+        let had_keys = self.release_remote_window_keys(target, effects);
+        let had_buttons = !self.remote_window_held_buttons.is_empty();
+        for &button in self.remote_window_held_buttons.as_slice() {
+            effects.push(EngineEffect::SendControl {
+                target: target.clone(),
+                message: ControlMessage::MouseButton {
+                    button,
+                    state: ButtonState::Up,
+                },
+            });
+        }
+        self.remote_window_held_buttons.clear();
+
+        if had_keys || had_buttons {
+            effects.push(EngineEffect::SendControl {
+                target: target.clone(),
+                message: ControlMessage::ReleaseAllInputs,
+            });
+        }
+    }
+
+    fn enter_remote_window_target(
+        &mut self,
+        target: &DeviceId,
+        entry_coords: Option<(f32, f32)>,
+        now_ms: Option<u64>,
+        effects: &mut Vec<EngineEffect>,
+    ) -> bool {
+        if self.remote_window_target.as_ref() == Some(target) {
+            return false;
+        }
+        self.release_remote_window_control(effects);
+        if let Some(ts) = now_ms
+            && let Some(peer) = self.peers.get_mut(target)
+            && peer.idle_timeout_ms.is_some()
+        {
+            peer.last_heartbeat_ms = ts;
+        }
+        self.remote_window_target = Some(target.clone());
+        let coords = entry_coords
+            .or_else(|| self.layout.get(target).map(super::layout::PlacedDevice::primary_center));
+        if let Some((cx, cy)) = coords {
+            self.focus.generation += 1;
+            effects.push(EngineEffect::SendControl {
+                target: target.clone(),
+                message: ControlMessage::FocusEnter {
+                    target: target.clone(),
+                    entry_x_px: cx,
+                    entry_y_px: cy,
+                    generation: self.focus.generation,
+                },
+            });
+            effects.push(EngineEffect::SendDatagram {
+                target: target.clone(),
+                frame: DatagramFrame::PointerWarp {
+                    seq: self.focus.generation as u32,
+                    x_px: cx,
+                    y_px: cy,
+                },
+            });
+        }
+        true
+    }
+
+    fn release_remote_window_control(&mut self, effects: &mut Vec<EngineEffect>) {
+        let had_kb = self.remote_window_kb_capture;
+        let had_rel = self.remote_window_relative_lock;
+        self.remote_window_kb_capture = false;
+        self.remote_window_relative_lock = false;
+        self.last_escape_down_ms = None;
+        if let Some(prev) = self.remote_window_target.take() {
+            self.release_remote_window_inputs(&prev, effects);
+            self.focus.generation += 1;
+            effects.push(EngineEffect::SendControl {
+                target: prev.clone(),
+                message: ControlMessage::FocusLeave {
+                    target: prev,
+                    generation: self.focus.generation,
+                },
+            });
+        }
+        if had_kb {
+            effects.push(EngineEffect::SetKeyboardPassthrough { enabled: false });
+        }
+        if had_rel {
+            effects.push(EngineEffect::ReleaseLocalInput {
+                warp_x_px: self.cursor_x_px,
+                warp_y_px: self.cursor_y_px,
+            });
+        }
+    }
+
+    fn handle_set_remote_window_relative_lock(
+        &mut self,
+        target: Option<DeviceId>,
+        locked: bool,
+        now_ms: u64,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if !locked {
+            if self.remote_window_relative_lock {
+                self.remote_window_relative_lock = false;
+                if let Some(prev) = self.remote_window_target.clone() {
+                    self.release_remote_window_inputs(&prev, effects);
+                }
+                if self.remote_window_kb_capture {
+                    self.remote_window_kb_capture = false;
+                    effects.push(EngineEffect::SetKeyboardPassthrough { enabled: false });
+                }
+                effects.push(EngineEffect::ReleaseLocalInput {
+                    warp_x_px: self.cursor_x_px,
+                    warp_y_px: self.cursor_y_px,
+                });
+            }
+            return;
+        }
+        let Some(next) = target.filter(|t| self.can_remote_window_control(t)) else {
+            self.release_remote_window_control(effects);
+            return;
+        };
+        self.enter_remote_window_target(&next, None, Some(now_ms), effects);
+        if !self.remote_window_kb_capture {
+            self.remote_window_kb_capture = true;
+            effects.push(EngineEffect::SetKeyboardPassthrough { enabled: true });
+        }
+        if !self.remote_window_relative_lock {
+            self.remote_window_relative_lock = true;
+            effects.push(EngineEffect::CaptureLocalInput { lock_cursor: true });
+        }
+    }
+
+    fn handle_set_remote_window_control(
+        &mut self,
+        target: Option<DeviceId>,
+        keyboard_capture: bool,
+        now_ms: u64,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        let Some(next) = target.filter(|t| self.can_remote_window_control(t)) else {
+            self.release_remote_window_control(effects);
+            return;
+        };
+
+        self.enter_remote_window_target(&next, None, Some(now_ms), effects);
+
+        if self.remote_window_kb_capture != keyboard_capture {
+            if !keyboard_capture {
+                let _ = self.release_remote_window_keys(&next, effects);
+                self.last_escape_down_ms = None;
+                if self.remote_window_relative_lock {
+                    self.remote_window_relative_lock = false;
+                    effects.push(EngineEffect::ReleaseLocalInput {
+                        warp_x_px: self.cursor_x_px,
+                        warp_y_px: self.cursor_y_px,
+                    });
+                }
+            }
+            self.remote_window_kb_capture = keyboard_capture;
+            effects.push(EngineEffect::SetKeyboardPassthrough {
+                enabled: keyboard_capture,
+            });
+        }
+    }
+
+    fn emit_remote_window_warp(
+        &mut self,
+        target: &DeviceId,
+        x_px: f32,
+        y_px: f32,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        self.focus.generation += 1;
+        effects.push(EngineEffect::SendDatagram {
+            target: target.clone(),
+            frame: DatagramFrame::PointerWarp {
+                seq: self.focus.generation as u32,
+                x_px,
+                y_px,
+            },
+        });
+    }
+
+    fn handle_remote_window_pointer_move(
+        &mut self,
+        target: &DeviceId,
+        x_px: f32,
+        y_px: f32,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if !self.can_remote_window_control(target) {
+            return;
+        }
+        let Some((cx, cy)) = self.clamp_remote_coords(target, x_px, y_px) else {
+            return;
+        };
+        if !self.enter_remote_window_target(target, Some((cx, cy)), None, effects) {
+            self.emit_remote_window_warp(target, cx, cy, effects);
+        }
+    }
+
+    fn handle_remote_window_mouse_button(
+        &mut self,
+        target: DeviceId,
+        x_px: f32,
+        y_px: f32,
+        button: MouseButton,
+        state: ButtonState,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if !self.can_remote_window_control(&target) {
+            return;
+        }
+        let coords = self.clamp_remote_coords(&target, x_px, y_px);
+        let entered = self.enter_remote_window_target(&target, coords, None, effects);
+        if !entered && let Some((cx, cy)) = coords {
+            self.emit_remote_window_warp(&target, cx, cy, effects);
+        }
+        match state {
+            ButtonState::Down => {
+                self.remote_window_held_buttons.insert(button);
+            }
+            ButtonState::Up => {
+                self.remote_window_held_buttons.remove(&button);
+            }
+        }
+        effects.push(EngineEffect::SendControl {
+            target,
+            message: ControlMessage::MouseButton { button, state },
+        });
+    }
+
+    fn handle_remote_window_scroll(
+        &mut self,
+        target: DeviceId,
+        x_px: f32,
+        y_px: f32,
+        dx: f32,
+        dy: f32,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
+        if !self.can_remote_window_control(&target) {
+            return;
+        }
+        let coords = self.clamp_remote_coords(&target, x_px, y_px);
+        self.enter_remote_window_target(&target, coords, None, effects);
+        self.datagram_seq = self.datagram_seq.wrapping_add(1);
+        effects.push(EngineEffect::SendDatagram {
+            target,
+            frame: DatagramFrame::Scroll {
+                seq: self.datagram_seq,
+                dx,
+                dy,
+            },
+        });
+    }
+
+    fn handle_remote_window_hotkey(
+        &mut self,
+        target: DeviceId,
+        modifiers: &[KeyCode],
+        key: KeyCode,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if !self.can_remote_window_control(&target) {
+            return;
+        }
+        self.enter_remote_window_target(&target, None, None, effects);
+        if !self.remote_window_held_keys.is_empty() {
+            let _ = self.release_remote_window_keys(&target, effects);
+        }
+        for &m in modifiers {
+            effects.push(EngineEffect::SendControl {
+                target: target.clone(),
+                message: ControlMessage::Key {
+                    code: m,
+                    state: KeyState::Down,
+                },
+            });
+        }
+        if !modifiers.is_empty() {
+            effects.push(EngineEffect::SendControl {
+                target: target.clone(),
+                message: ControlMessage::ModifierSync {
+                    mask: modifier_mask_from_keys(modifiers),
+                },
+            });
+        }
+        effects.push(EngineEffect::SendControl {
+            target: target.clone(),
+            message: ControlMessage::Key {
+                code: key,
+                state: KeyState::Down,
+            },
+        });
+        effects.push(EngineEffect::SendControl {
+            target: target.clone(),
+            message: ControlMessage::Key {
+                code: key,
+                state: KeyState::Up,
+            },
+        });
+        for &m in modifiers.iter().rev() {
+            effects.push(EngineEffect::SendControl {
+                target: target.clone(),
+                message: ControlMessage::Key {
+                    code: m,
+                    state: KeyState::Up,
+                },
+            });
+        }
+        if !modifiers.is_empty() {
+            effects.push(EngineEffect::SendControl {
+                target,
+                message: ControlMessage::ModifierSync { mask: 0 },
+            });
+        }
+    }
+
     fn check_emergency_escape_key(&mut self, code: KeyCode, state: KeyState, now_ms: u64) -> bool {
-        if !self.focus.is_remote() || state != KeyState::Down {
+        if (!self.focus.is_remote() && !self.remote_window_kb_capture) || state != KeyState::Down {
             return false;
         }
 

@@ -1962,6 +1962,9 @@ impl LivePeerRuntime {
             EngineEffect::CaptureLocalInput { lock_cursor } => {
                 let _ = self.capture.set_capture_locked(lock_cursor);
             }
+            EngineEffect::SetKeyboardPassthrough { enabled } => {
+                let _ = self.capture.set_keyboard_passthrough(enabled);
+            }
             EngineEffect::ReleaseLocalInput {
                 warp_x_px,
                 warp_y_px,

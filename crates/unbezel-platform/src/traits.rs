@@ -72,6 +72,12 @@ pub struct LocalClipboardMeta {
 /// Host input capture control (passive edge watching vs active locked capture).
 pub trait InputCapture: Send + Sync + std::fmt::Debug {
     fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError>;
+    /// Enables or disables keyboard-only passthrough interception for focused remote control
+    /// viewer windows (mouse stays unlocked locally while physical keyboard events flow directly
+    /// to the remote peer).
+    fn set_keyboard_passthrough(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError>;
     fn hook_latency_snapshot(&self) -> HookLatencySnapshot;
 
@@ -148,6 +154,15 @@ pub trait InputInjector: Send + Sync + std::fmt::Debug {
     /// Cumulative count of OS-level injection denials (e.g., Windows UIPI blocking `SendInput`).
     fn uipi_blocked_count(&self) -> u64 {
         0
+    }
+
+    /// Triggers the OS Secure Attention Sequence (`Ctrl+Alt+Del` on Windows lock screen / UAC).
+    ///
+    /// On Windows this routes through the elevated input helper (`sas.dll!SendSAS(FALSE)`).
+    fn send_sas(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "SendSAS (Ctrl+Alt+Del) is only supported on Windows".to_owned(),
+        ))
     }
 }
 

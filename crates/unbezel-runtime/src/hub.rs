@@ -63,8 +63,8 @@ use crate::{
     telemetry::{ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder},
     usp_stream::{
         IncomingOfferParams, PreparedRemoteOffer, RemoteOfferParams, StartedLocalStream,
-        StreamTelemetrySnapshot, UspCaptureMode, UspDecodedFrame, UspStreamManager, UspStreamMode,
-        UspStreamRequest,
+        StreamTelemetrySnapshot, UspCaptureMode, UspCursorUpdate, UspDecodedFrame,
+        UspStreamManager, UspStreamMode, UspStreamRequest,
     },
 };
 
@@ -134,6 +134,16 @@ pub struct HubPeerSnapshot {
     pub connected: bool,
 }
 
+/// Summary of a remote peer actively streaming or controlling this host device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostControlStatus {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub streaming: bool,
+    pub input_active: bool,
+    pub audio_streaming: bool,
+}
+
 /// Configuration for [`DeskHubRuntime`].
 #[derive(Debug, Clone)]
 pub struct HubConfig {
@@ -160,6 +170,10 @@ pub struct HubConfig {
     pub log_store: Option<Arc<UnbezelLogStore>>,
     /// Screen frame acquisition strategy for USP live streaming sender sessions.
     pub usp_capture_mode: UspCaptureMode,
+    /// Optional RFC 5389 STUN server address for cross-WAN NAT reflexive endpoint discovery.
+    pub wan_stun_server: Option<std::net::SocketAddr>,
+    /// Optional zero-trust E2E-encrypted UDP relay (`UBRL`) for cross-WAN symmetric NAT fallback.
+    pub wan_relay_server: Option<std::net::SocketAddr>,
 }
 
 impl HubConfig {
@@ -190,6 +204,8 @@ impl HubConfig {
             engine_config,
             log_store: None,
             usp_capture_mode: UspCaptureMode::Native,
+            wan_stun_server: None,
+            wan_relay_server: None,
         }
     }
 }
@@ -460,9 +476,58 @@ pub enum HubCommand {
         session_id: Option<u64>,
         reason: Option<String>,
     },
+    /// Instantly mutes or unmutes audio playback on the active USP receiver stream (0 ms, no restart).
+    SetUspAudioMuted {
+        session_id: Option<u64>,
+        muted: bool,
+    },
+    /// Host-side emergency one-click disconnect: stops outbound screen/audio streaming and revokes
+    /// active remote control input lease for `peer_id` (or all active remote controllers if `None`).
+    DisconnectRemoteController {
+        peer_id: Option<DeviceId>,
+    },
     /// Queries the number of currently active USP worker threads (for diagnostics & leak verification).
     GetUspActiveWorkers {
         reply: oneshot::Sender<usize>,
+    },
+    /// Enables or disables real-time remote viewer window control (keyboard passthrough + release).
+    SetRemoteWindowControl {
+        target: Option<DeviceId>,
+        keyboard_capture: bool,
+    },
+    /// Enables or disables relative pointer lock mode (fullscreen / 3D / game capture) for the
+    /// remote viewer window. Automatically unlocked on `Esc × 2`, blur, disconnect, or read-only.
+    SetRemoteWindowRelativeLock {
+        target: Option<DeviceId>,
+        locked: bool,
+    },
+    /// Sends an immediate low-latency absolute pointer move from the remote control viewer canvas.
+    RemoteWindowPointerMove {
+        target: DeviceId,
+        x_px: f32,
+        y_px: f32,
+    },
+    /// Sends a real-time mouse button down/up event from the remote control viewer canvas.
+    RemoteWindowMouseButton {
+        target: DeviceId,
+        x_px: f32,
+        y_px: f32,
+        button: MouseButton,
+        state: ButtonState,
+    },
+    /// Sends a real-time scroll gesture from the remote control viewer canvas.
+    RemoteWindowScroll {
+        target: DeviceId,
+        x_px: f32,
+        y_px: f32,
+        dx: f32,
+        dy: f32,
+    },
+    /// Sends a remote system shortcut chord (e.g. Alt+Tab, Task Manager, Lock Screen).
+    RemoteWindowHotkey {
+        target: DeviceId,
+        modifiers: Vec<KeyCode>,
+        key: KeyCode,
     },
     Shutdown,
 }
@@ -616,6 +681,8 @@ pub enum HubNotification {
     },
     /// A decoded BGRA8 live screen frame + telemetry snapshot arrived from USP.
     UspStreamFrame(UspDecodedFrame),
+    /// A decoupled hardware cursor position/visibility/shape update arrived from USP.
+    UspStreamCursor(UspCursorUpdate),
     /// Periodic live USP telemetry update (also emitted during 0-byte static idle periods).
     UspStreamTelemetry {
         request_id: u64,
@@ -630,6 +697,9 @@ pub enum HubNotification {
         reason: String,
         is_error: bool,
     },
+    /// Emitted on the controlled host whenever a remote peer starts, updates, or stops live
+    /// remote viewing / remote control of this device.
+    HostControlStateChanged(Option<HostControlStatus>),
     Warning(String),
 }
 
@@ -771,11 +841,94 @@ impl DeskHubClient {
         self.send(HubCommand::StopUspStream { session_id, reason })
     }
 
+    pub fn set_usp_audio_muted(&self, session_id: Option<u64>, muted: bool) -> Result<(), String> {
+        self.send(HubCommand::SetUspAudioMuted { session_id, muted })
+    }
+
+    pub fn disconnect_remote_controller(&self, peer_id: Option<DeviceId>) -> Result<(), String> {
+        self.send(HubCommand::DisconnectRemoteController { peer_id })
+    }
+
     pub async fn usp_active_workers(&self) -> Result<usize, String> {
         let (tx, rx) = oneshot::channel();
         self.send(HubCommand::GetUspActiveWorkers { reply: tx })?;
         rx.await
             .map_err(|_| "hub closed before USP worker count reply".to_owned())
+    }
+
+    pub fn set_remote_window_control(
+        &self,
+        target: Option<DeviceId>,
+        keyboard_capture: bool,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SetRemoteWindowControl {
+            target,
+            keyboard_capture,
+        })
+    }
+
+    pub fn set_remote_window_relative_lock(
+        &self,
+        target: Option<DeviceId>,
+        locked: bool,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SetRemoteWindowRelativeLock { target, locked })
+    }
+
+    pub fn remote_window_pointer_move(
+        &self,
+        target: DeviceId,
+        x_px: f32,
+        y_px: f32,
+    ) -> Result<(), String> {
+        self.send(HubCommand::RemoteWindowPointerMove { target, x_px, y_px })
+    }
+
+    pub fn remote_window_mouse_button(
+        &self,
+        target: DeviceId,
+        x_px: f32,
+        y_px: f32,
+        button: MouseButton,
+        state: ButtonState,
+    ) -> Result<(), String> {
+        self.send(HubCommand::RemoteWindowMouseButton {
+            target,
+            x_px,
+            y_px,
+            button,
+            state,
+        })
+    }
+
+    pub fn remote_window_scroll(
+        &self,
+        target: DeviceId,
+        x_px: f32,
+        y_px: f32,
+        dx: f32,
+        dy: f32,
+    ) -> Result<(), String> {
+        self.send(HubCommand::RemoteWindowScroll {
+            target,
+            x_px,
+            y_px,
+            dx,
+            dy,
+        })
+    }
+
+    pub fn remote_window_hotkey(
+        &self,
+        target: DeviceId,
+        modifiers: Vec<KeyCode>,
+        key: KeyCode,
+    ) -> Result<(), String> {
+        self.send(HubCommand::RemoteWindowHotkey {
+            target,
+            modifiers,
+            key,
+        })
     }
 
     pub async fn exec_local_action(
@@ -1416,6 +1569,7 @@ pub struct DeskHubRuntime {
     log_store: Arc<UnbezelLogStore>,
     perf_state: PerfLogState,
     usp_streams: UspStreamManager,
+    last_host_control_status: Option<HostControlStatus>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
 
@@ -1532,6 +1686,9 @@ impl DeskHubRuntime {
             .clone()
             .unwrap_or_else(|| Arc::new(UnbezelLogStore::in_memory_only()));
         let drag_baseline_token = services.capture.drag_pasteboard_token();
+        let use_null_audio_sink = config.usp_capture_mode == UspCaptureMode::Synthetic;
+        let wan_stun_server = config.wan_stun_server;
+        let wan_relay_server = config.wan_relay_server;
         let runtime = Self {
             personal_desk: config.personal_space.clone().map(|space| screens::Desk::start(space, notify_tx.clone())),
             drawer_screen: unbezel_platform::DrawerScreen::query(local_device.display),
@@ -1608,7 +1765,13 @@ impl DeskHubRuntime {
             flight: FlightRecorder::with_default_capacity(),
             log_store,
             perf_state: PerfLogState::new(now),
-            usp_streams: UspStreamManager::new(notify_tx.clone()),
+            usp_streams: {
+                let mut mgr = UspStreamManager::new(notify_tx.clone());
+                mgr.set_use_null_audio_sink(use_null_audio_sink);
+                mgr.set_wan_config(wan_stun_server, wan_relay_server);
+                mgr
+            },
+            last_host_control_status: None,
             notify_tx,
         };
         Ok((runtime, client, cmd_rx, wire_rx, notify_rx))
@@ -2072,6 +2235,7 @@ impl DeskHubRuntime {
             self.fail_pending_inline_acks_for_peer(peer_id);
             self.fail_pending_rpcs_for_peer(peer_id, reason);
             self.usp_streams.stop_all_for_peer(peer_id, reason);
+            self.sync_host_control_status();
             if release_inputs && self.engine.focus().active_device == *peer_id {
                 self.dispatch_engine(EngineInput::PeerDisconnected {
                     device: peer_id.clone(),
@@ -2277,6 +2441,7 @@ impl DeskHubRuntime {
 
         self.fail_pending_rpcs_for_peer(peer_id, reason);
         self.usp_streams.stop_all_for_peer(peer_id, reason);
+        self.sync_host_control_status();
 
         let now_ms = self.now_ms();
         self.flight.remove_peer_rtt(peer_id.as_str());
@@ -2644,7 +2809,7 @@ impl DeskHubRuntime {
                 state,
                 now_ms,
             } => {
-                if !self.engine.focus().is_remote() {
+                if !self.engine.focus().is_remote() && !self.engine.remote_window_keyboard_capture() {
                     if let Some(bit) = code.modifier_bit() {
                         match state {
                             KeyState::Down => self.local_modifier_mask |= bit,
@@ -3131,6 +3296,11 @@ impl DeskHubRuntime {
                 self.dispatch_engine(EngineInput::FocusDevice { target, now_ms });
             }
             HubCommand::FocusLocal => {
+                self.dispatch_engine(EngineInput::SetRemoteWindowControl {
+                    target: None,
+                    keyboard_capture: false,
+                    now_ms,
+                });
                 let target = self.local_device.id.clone();
                 self.dispatch_engine(EngineInput::FocusDevice { target, now_ms });
             }
@@ -3714,8 +3884,121 @@ impl DeskHubRuntime {
                     );
                 }
             }
+            HubCommand::SetUspAudioMuted { session_id, muted } => {
+                let _ = self.usp_streams.set_viewer_audio_muted(session_id, muted);
+            }
+            HubCommand::DisconnectRemoteController { peer_id } => {
+                let stopped = self.usp_streams.stop_outgoing_senders(peer_id.as_ref());
+                for (viewer_id, sid) in stopped {
+                    let _ = self.enqueue_control(
+                        &viewer_id,
+                        ControlMessage::StreamStop {
+                            session_id: sid,
+                            reason: Some("stopped_by_host: 对方已断开远程控制".to_owned()),
+                        },
+                    );
+                }
+                let should_release_lease = match (&peer_id, &self.controlling_peer) {
+                    (None, Some(_)) => true,
+                    (Some(target), Some(holder)) => target == holder,
+                    _ => false,
+                };
+                if should_release_lease {
+                    self.release_control_lease();
+                }
+                self.sync_host_control_status();
+            }
             HubCommand::GetUspActiveWorkers { reply } => {
                 let _ = reply.send(self.usp_streams.active_worker_count());
+            }
+            HubCommand::SetRemoteWindowControl {
+                target,
+                keyboard_capture,
+            } => {
+                let allowed_target = target.filter(|id| {
+                    self.peers.contains_key(id) && self.effective_peer_policy(id).input_control
+                });
+                let now_ms = self.now_ms();
+                self.dispatch_engine(EngineInput::SetRemoteWindowControl {
+                    target: allowed_target,
+                    keyboard_capture,
+                    now_ms,
+                });
+            }
+            HubCommand::SetRemoteWindowRelativeLock { target, locked } => {
+                let allowed_target = target.filter(|id| {
+                    self.peers.contains_key(id) && self.effective_peer_policy(id).input_control
+                });
+                let now_ms = self.now_ms();
+                self.dispatch_engine(EngineInput::SetRemoteWindowRelativeLock {
+                    target: allowed_target,
+                    locked,
+                    now_ms,
+                });
+            }
+            HubCommand::RemoteWindowPointerMove { target, x_px, y_px } => {
+                if self.peers.contains_key(&target)
+                    && self.effective_peer_policy(&target).input_control
+                {
+                    self.dispatch_engine(EngineInput::RemoteWindowPointerMove {
+                        target,
+                        x_px,
+                        y_px,
+                    });
+                }
+            }
+            HubCommand::RemoteWindowMouseButton {
+                target,
+                x_px,
+                y_px,
+                button,
+                state,
+            } => {
+                if self.peers.contains_key(&target)
+                    && self.effective_peer_policy(&target).input_control
+                {
+                    self.dispatch_engine(EngineInput::RemoteWindowMouseButton {
+                        target,
+                        x_px,
+                        y_px,
+                        button,
+                        state,
+                    });
+                }
+            }
+            HubCommand::RemoteWindowScroll {
+                target,
+                x_px,
+                y_px,
+                dx,
+                dy,
+            } => {
+                if self.peers.contains_key(&target)
+                    && self.effective_peer_policy(&target).input_control
+                {
+                    self.dispatch_engine(EngineInput::RemoteWindowScroll {
+                        target,
+                        x_px,
+                        y_px,
+                        dx,
+                        dy,
+                    });
+                }
+            }
+            HubCommand::RemoteWindowHotkey {
+                target,
+                modifiers,
+                key,
+            } => {
+                if self.peers.contains_key(&target)
+                    && self.effective_peer_policy(&target).input_control
+                {
+                    self.dispatch_engine(EngineInput::RemoteWindowHotkey {
+                        target,
+                        modifiers,
+                        key,
+                    });
+                }
             }
             HubCommand::Shutdown => return true,
         }
@@ -3857,6 +4140,21 @@ impl DeskHubRuntime {
             ControlMessage::Key { code, state } => {
                 if !self.authorize_input_event(peer_id, state == KeyState::Down) {
                     return;
+                }
+                if state == KeyState::Down
+                    && code == KeyCode::Delete
+                    && self.local_device.platform == Platform::Windows
+                {
+                    let held = self.injector.held_keys();
+                    let has_ctrl = held.contains(&KeyCode::ControlLeft)
+                        || held.contains(&KeyCode::ControlRight);
+                    let has_alt =
+                        held.contains(&KeyCode::AltLeft) || held.contains(&KeyCode::AltRight);
+                    if has_ctrl && has_alt {
+                        let _ = self.injector.release_all();
+                        let _ = self.injector.send_sas();
+                        return;
+                    }
                 }
                 let _ = self.injector.key(code, state);
             }
@@ -4110,6 +4408,7 @@ impl DeskHubRuntime {
             ControlMessage::StreamStop { session_id, reason } => {
                 self.usp_streams
                     .handle_incoming_stop(peer_id, session_id, reason);
+                self.sync_host_control_status();
             }
             ControlMessage::StreamRejected { session_id, reason } => {
                 self.usp_streams
@@ -4714,9 +5013,15 @@ impl DeskHubRuntime {
         reply: oneshot::Sender<Result<u64, String>>,
     ) {
         let Some(peer_id) = target else {
+            let local_monitors = self
+                .engine
+                .layout()
+                .get(&self.local_device.id)
+                .map_or_default(|p| p.monitors().to_vec());
             match self.usp_streams.start_local_loopback(
                 &self.local_device.id,
                 self.local_device.display,
+                &local_monitors,
                 &self.config.local_fingerprint,
                 self.config.usp_capture_mode,
                 Arc::clone(&self.screen_capture),
@@ -4778,6 +5083,11 @@ impl DeskHubRuntime {
             return;
         }
         let target_display = peer.session.remote_device().display;
+        let target_monitors = self
+            .engine
+            .layout()
+            .get(&peer_id)
+            .map_or_default(|p| p.monitors().to_vec());
         let remote_addr = peer.session.remote_addr();
         let remote_cert_fp = peer.session.remote_fingerprint();
         let initial_rtt_us = u64::try_from(peer.session.rtt().as_micros()).unwrap_or(1_000);
@@ -4787,6 +5097,7 @@ impl DeskHubRuntime {
             viewer_id: self.local_device.id.clone(),
             target_peer: peer_id.clone(),
             target_display,
+            target_monitors,
             remote_addr,
             remote_cert_fp,
             initial_rtt_us,
@@ -4857,6 +5168,11 @@ impl DeskHubRuntime {
         }
         let viewer_ip = peer.session.remote_addr().ip();
         let control = peer.control.clone();
+        let local_monitors = self
+            .engine
+            .layout()
+            .get(&self.local_device.id)
+            .map_or_default(|p| p.monitors().to_vec());
         self.usp_streams.handle_incoming_offer(IncomingOfferParams {
             viewer_peer: peer_id.clone(),
             viewer_ip,
@@ -4865,11 +5181,40 @@ impl DeskHubRuntime {
             offer_bytes,
             local_device_id: self.local_device.id.clone(),
             local_display: self.local_device.display,
+            local_monitors,
             local_fingerprint: self.config.local_fingerprint.clone(),
             capture_mode: self.config.usp_capture_mode,
             screen_capture: Arc::clone(&self.screen_capture),
             control,
         });
+        self.sync_host_control_status();
+    }
+
+    fn sync_host_control_status(&mut self) {
+        let outgoing = self.usp_streams.active_outgoing_viewers();
+        let next = outgoing.first().map(|(viewer_id, audio_streaming)| {
+            let peer_name = self
+                .peers
+                .get(viewer_id)
+                .map_or_else(
+                    || viewer_id.to_string(),
+                    |p| p.session.remote_device().name.clone(),
+                );
+            let input_active = self.controlling_peer.as_ref() == Some(viewer_id);
+            HostControlStatus {
+                peer_id: viewer_id.to_string(),
+                peer_name,
+                streaming: true,
+                input_active,
+                audio_streaming: *audio_streaming,
+            }
+        });
+        if next != self.last_host_control_status {
+            self.last_host_control_status.clone_from(&next);
+            let _ = self
+                .notify_tx
+                .send(HubNotification::HostControlStateChanged(next));
+        }
     }
 
     fn enforce_usp_sender_permissions(&mut self) {
@@ -4896,6 +5241,7 @@ impl DeskHubRuntime {
                 },
             );
         }
+        self.sync_host_control_status();
     }
 
     fn serve_agent_capture(&self, peer_id: &DeviceId, req: ScreenCaptureRequest) {
@@ -5032,6 +5378,9 @@ impl DeskHubRuntime {
                     reason: Some("stream negotiation timed out".to_owned()),
                 },
             );
+        }
+        if self.usp_streams.prune_finished_senders() {
+            self.sync_host_control_status();
         }
 
         // Receiver-side dead-man's switch: if local injector holds synthetic keys/buttons and
@@ -5948,6 +6297,7 @@ impl DeskHubRuntime {
         if had_holder {
             self.broadcast_lease_state();
         }
+        self.sync_host_control_status();
     }
 
     fn authorize_input_event(&mut self, peer_id: &DeviceId, legacy_acquire: bool) -> bool {
@@ -6019,6 +6369,7 @@ impl DeskHubRuntime {
             self.controlling_lease_acquired_ms = now_epoch_ms();
             self.controlling_last_input_at = Some(now);
             self.broadcast_lease_state();
+            self.sync_host_control_status();
         }
         true
     }
@@ -6596,6 +6947,9 @@ impl DeskHubRuntime {
             EngineEffect::CaptureLocalInput { lock_cursor } => {
                 let _ = self.capture.set_capture_locked(lock_cursor);
             }
+            EngineEffect::SetKeyboardPassthrough { enabled } => {
+                let _ = self.capture.set_keyboard_passthrough(enabled);
+            }
             EngineEffect::ReleaseLocalInput {
                 warp_x_px,
                 warp_y_px,
@@ -6608,9 +6962,20 @@ impl DeskHubRuntime {
                 if let Some(peer) = self.peers.get(&target) {
                     // Only send companion Lane-1 PointerWarp to peers that advertised
                     // generation-aware deduplication; legacy v3 receivers use FocusEnter alone.
-                    if matches!(frame, DatagramFrame::PointerWarp { .. })
+                    if let DatagramFrame::PointerWarp { seq, x_px, y_px } = frame
                         && !peer.supports_gen_entry_warp
                     {
+                        if self.engine.remote_window_target() == Some(&target) {
+                            let _ = self.enqueue_control(
+                                &target,
+                                ControlMessage::FocusEnter {
+                                    target: target.clone(),
+                                    entry_x_px: x_px,
+                                    entry_y_px: y_px,
+                                    generation: u64::from(seq),
+                                },
+                            );
+                        }
                         return;
                     }
                     let is_pointer = matches!(
@@ -9206,5 +9571,314 @@ mod tests {
         local_node.close("done");
         node_a.close("done");
         node_b.close("done");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn remote_window_control_pointer_scroll_keyboard_passthrough_and_release() {
+        use unbezel_platform::mock::InjectedAction;
+        use unbezel_proto::{ButtonState, KeyCode, KeyState, MouseButton};
+
+        let dev_a = make_device("rw-ctrl-mac", Platform::MacOs, 1920, 1080, 14.0);
+        let dev_b = make_device("rw-host-win", Platform::Windows, 2560, 1440, 27.0);
+
+        let node_a = bind_test_node(&dev_a);
+        let node_b = bind_test_node(&dev_b);
+        let addr_b = node_b.local_addr().unwrap();
+
+        let (sb_res, sa_res) = tokio::join!(node_b.accept(), node_a.connect(addr_b));
+        let sa = sa_res.unwrap();
+        let sb = sb_res.unwrap().unwrap();
+
+        let (mock_a, bundle_a) = MockPlatform::create();
+        let (mock_b, bundle_b) = MockPlatform::create();
+        let (services_a, plat_rx_a) = split_platform_bundle(bundle_a).unwrap();
+        let (services_b, plat_rx_b) = split_platform_bundle(bundle_b).unwrap();
+        let mut cfg_a = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_a.poll_local_clipboard = false;
+        let mut cfg_b = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_b.poll_local_clipboard = false;
+
+        let hub_a = DeskHubRuntime::spawn(dev_a.clone(), services_a, plat_rx_a, cfg_a).unwrap();
+        let hub_b = DeskHubRuntime::spawn(dev_b.clone(), services_b, plat_rx_b, cfg_b).unwrap();
+
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa,
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_b
+            .send(HubCommand::AddPeer {
+                session: sb,
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let client_a = hub_a.client();
+
+        // 1. Enable focused remote-window keyboard passthrough -> MockPlatform switches kb_passthrough ON.
+        client_a
+            .set_remote_window_control(Some(dev_b.id.clone()), true)
+            .unwrap();
+        let kb_on = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if mock_a.is_keyboard_passthrough() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(kb_on, "MockPlatform must activate keyboard_passthrough");
+        assert!(
+            !mock_a.is_capture_locked(),
+            "remote window keyboard passthrough must NOT lock/hide local mouse cursor"
+        );
+
+        // 2. Real-time absolute pointer move, drag, scroll, hotkey, and OS physical key passthrough.
+        client_a
+            .remote_window_pointer_move(dev_b.id.clone(), 840.0, 520.0)
+            .unwrap();
+        client_a
+            .remote_window_mouse_button(
+                dev_b.id.clone(),
+                840.0,
+                520.0,
+                MouseButton::Left,
+                ButtonState::Down,
+            )
+            .unwrap();
+        client_a
+            .remote_window_pointer_move(dev_b.id.clone(), 920.0, 610.0)
+            .unwrap();
+        client_a
+            .remote_window_mouse_button(
+                dev_b.id.clone(),
+                920.0,
+                610.0,
+                MouseButton::Left,
+                ButtonState::Up,
+            )
+            .unwrap();
+        client_a
+            .remote_window_scroll(dev_b.id.clone(), 920.0, 610.0, 0.0, -2.0)
+            .unwrap();
+        client_a
+            .remote_window_hotkey(dev_b.id.clone(), vec![KeyCode::AltLeft], KeyCode::Tab)
+            .unwrap();
+        // Physical Cmd+C on macOS translates cleanly to Ctrl+C on Windows peer.
+        mock_a.emit_event(unbezel_platform::PlatformEvent::Key {
+            code: KeyCode::MetaLeft,
+            state: KeyState::Down,
+            now_ms: 100,
+        });
+        mock_a.emit_event(unbezel_platform::PlatformEvent::Key {
+            code: KeyCode::KeyC,
+            state: KeyState::Down,
+            now_ms: 101,
+        });
+
+        // 3. Blur / disable remote window control -> turns kb_passthrough OFF & releases held Ctrl+C!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        client_a.set_remote_window_control(None, false).unwrap();
+
+        let verified = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let actions = mock_b.injected_actions();
+                let saw_down = actions.contains(&InjectedAction::MouseButton(
+                    MouseButton::Left,
+                    ButtonState::Down,
+                ));
+                let saw_up = actions.contains(&InjectedAction::MouseButton(
+                    MouseButton::Left,
+                    ButtonState::Up,
+                ));
+                let saw_scroll = actions
+                    .iter()
+                    .any(|a| matches!(a, InjectedAction::Scroll(_, dy) if *dy < -1.0));
+                let saw_tab = actions.contains(&InjectedAction::Key(KeyCode::Tab, KeyState::Down));
+                let saw_ctrl_down =
+                    actions.contains(&InjectedAction::Key(KeyCode::ControlLeft, KeyState::Down));
+                let saw_ctrl_up =
+                    actions.contains(&InjectedAction::Key(KeyCode::ControlLeft, KeyState::Up));
+                let saw_c_up = actions.contains(&InjectedAction::Key(KeyCode::KeyC, KeyState::Up));
+                let saw_release_all = actions.contains(&InjectedAction::ReleaseAll);
+                if saw_down
+                    && saw_up
+                    && saw_scroll
+                    && saw_tab
+                    && saw_ctrl_down
+                    && saw_ctrl_up
+                    && saw_c_up
+                    && saw_release_all
+                    && !mock_a.is_keyboard_passthrough()
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            verified,
+            "remote window control actions did not all arrive cleanly; mock_b actions={:?}, kb_passthrough={}",
+            mock_b.injected_actions(),
+            mock_a.is_keyboard_passthrough()
+        );
+        let (x, y) = mock_b.cursor_position();
+        assert!(
+            (x - 920.0).abs() < 1.5 && (y - 610.0).abs() < 1.5,
+            "expected remote cursor at (920, 610), got ({x}, {y})"
+        );
+
+        node_a.close("done");
+        node_b.close("done");
+        let _ = hub_a.shutdown().await;
+        let _ = hub_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn remote_window_relative_lock_and_windows_ctrl_alt_del_sas() {
+        use unbezel_platform::mock::InjectedAction;
+        use unbezel_proto::{KeyCode, KeyState};
+
+        let dev_a = make_device("mac-rel", Platform::MacOs, 1920, 1080, 14.0);
+        let dev_b = make_device("win-sas", Platform::Windows, 2560, 1440, 27.0);
+
+        let node_a = bind_test_node(&dev_a);
+        let node_b = bind_test_node(&dev_b);
+        let addr_b = node_b.local_addr().unwrap();
+
+        let (sb_res, sa_res) = tokio::join!(node_b.accept(), node_a.connect(addr_b));
+        let sa = sa_res.unwrap();
+        let sb = sb_res.unwrap().unwrap();
+
+        let (mock_a, bundle_a) = MockPlatform::create();
+        let (mock_b, bundle_b) = MockPlatform::create();
+        let (services_a, rx_a) = split_platform_bundle(bundle_a).unwrap();
+        let (services_b, rx_b) = split_platform_bundle(bundle_b).unwrap();
+
+        let mut cfg_a = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_a.poll_local_clipboard = false;
+        let mut cfg_b = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_b.poll_local_clipboard = false;
+
+        let hub_a = DeskHubRuntime::spawn(dev_a.clone(), services_a, rx_a, cfg_a).unwrap();
+        let hub_b = DeskHubRuntime::spawn(dev_b.clone(), services_b, rx_b, cfg_b).unwrap();
+
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa,
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_b
+            .send(HubCommand::AddPeer {
+                session: sb,
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let client_a = hub_a.client();
+
+        // 1. Engage relative pointer lock mode -> locks local cursor & forwards raw PointerDelta.
+        client_a
+            .set_remote_window_relative_lock(Some(dev_b.id.clone()), true)
+            .unwrap();
+        let locked = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if mock_a.is_capture_locked() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(locked, "relative pointer lock must engage OS capture lock");
+
+        mock_a.emit_event(unbezel_platform::PlatformEvent::PointerMove {
+            x_px: 500.0,
+            y_px: 500.0,
+            dx_px: 42.0,
+            dy_px: -18.0,
+            now_ms: 200,
+        });
+        // Double-Esc must immediately unlock relative pointer mode!
+        mock_a.emit_event(unbezel_platform::PlatformEvent::Key {
+            code: KeyCode::Escape,
+            state: KeyState::Down,
+            now_ms: 220,
+        });
+        mock_a.emit_event(unbezel_platform::PlatformEvent::Key {
+            code: KeyCode::Escape,
+            state: KeyState::Up,
+            now_ms: 230,
+        });
+        mock_a.emit_event(unbezel_platform::PlatformEvent::Key {
+            code: KeyCode::Escape,
+            state: KeyState::Down,
+            now_ms: 280,
+        });
+        mock_a.emit_event(unbezel_platform::PlatformEvent::Key {
+            code: KeyCode::Escape,
+            state: KeyState::Up,
+            now_ms: 290,
+        });
+
+        // 2. Send Windows SAS hotkey chord (`Ctrl+Alt+Del`) -> host intercepts & invokes `send_sas()`.
+        client_a
+            .remote_window_hotkey(
+                dev_b.id.clone(),
+                vec![KeyCode::ControlLeft, KeyCode::AltLeft],
+                KeyCode::Delete,
+            )
+            .unwrap();
+
+        let verified = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let actions = mock_b.injected_actions();
+                let saw_delta = actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        InjectedAction::MoveDelta(dx, dy)
+                            if (*dx - 42.0).abs() < 0.5 && (*dy + 18.0).abs() < 0.5
+                    )
+                });
+                let saw_sas = actions.contains(&InjectedAction::SendSas);
+                let unlocked = !mock_a.is_capture_locked();
+                if saw_delta && saw_sas && unlocked {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            verified,
+            "expected relative MoveDelta + Escx2 unlock + Windows SendSas; actions={:?}, locked={}",
+            mock_b.injected_actions(),
+            mock_a.is_capture_locked()
+        );
+        assert!(
+            mock_b.held_keys().is_empty(),
+            "Windows SAS interception must leave zero held modifiers"
+        );
+
+        node_a.close("done");
+        node_b.close("done");
+        let _ = hub_a.shutdown().await;
+        let _ = hub_b.shutdown().await;
     }
 }

@@ -265,6 +265,7 @@ struct HookRuntimeGlobals {
     clipboard_notify_tx: mpsc::SyncSender<()>,
     origin: Instant,
     locked: AtomicBool,
+    kb_passthrough: AtomicBool,
     awaiting_anchor: AtomicBool,
     shutdown: AtomicBool,
     virt_x: AtomicI32,
@@ -756,6 +757,7 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
         clipboard_notify_tx,
         origin: Instant::now(),
         locked: AtomicBool::new(false),
+        kb_passthrough: AtomicBool::new(false),
         awaiting_anchor: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         virt_x: AtomicI32::new(virt_x),
@@ -1123,7 +1125,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     state,
                     now_ms,
                 });
-                if g.locked.load(Ordering::Acquire) {
+                if g.locked.load(Ordering::Acquire) || g.kb_passthrough.load(Ordering::Acquire) {
                     return 1;
                 }
             }
@@ -1353,6 +1355,7 @@ impl InputCapture for WinInputCapture {
             self.globals.awaiting_anchor.store(true, Ordering::Release);
             self.globals.has_drag_down.store(false, Ordering::Release);
             self.globals.hook_ole_capture_hwnd.store(0, Ordering::Release);
+            self.globals.kb_passthrough.store(false, Ordering::Release);
             self.globals.locked.store(true, Ordering::Release);
             // SAFETY: Moves local cursor to neutral center anchor while capturing remote deltas.
             unsafe {
@@ -1365,8 +1368,18 @@ impl InputCapture for WinInputCapture {
         Ok(())
     }
 
+    fn set_keyboard_passthrough(&self, enabled: bool) -> Result<(), PlatformError> {
+        if !self.globals.locked.load(Ordering::Acquire) {
+            self.globals.kb_passthrough.store(enabled, Ordering::Release);
+        } else if !enabled {
+            self.globals.kb_passthrough.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError> {
         self.globals.awaiting_anchor.store(false, Ordering::Release);
+        self.globals.kb_passthrough.store(false, Ordering::Release);
         self.globals.locked.store(false, Ordering::Release);
         let nx = x_px.round() as i32;
         let ny = y_px.round() as i32;
@@ -1772,6 +1785,22 @@ impl InputInjector for WinInputInjector {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn send_sas(&self) -> Result<(), PlatformError> {
+        let _ = self.release_all();
+        if Self::send_via_elevated_if_active(&ElevatedCommand::SendSas) {
+            return Ok(());
+        }
+        if crate::win_elevated::is_process_elevated()
+            && crate::win_elevated::invoke_send_sas_local()
+        {
+            return Ok(());
+        }
+        Err(PlatformError::PermissionDenied(
+            "Windows Ctrl+Alt+Del (SendSAS) requires the Unbezel elevated input helper or Administrator privileges"
+                .to_owned(),
+        ))
     }
 
     fn injector_diagnostics(&self) -> InjectorDiagnostics {

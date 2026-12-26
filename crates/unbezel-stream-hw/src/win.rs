@@ -13,7 +13,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{HwError, HwResult};
 use crate::traits::{HardwareVideoDecoder, HardwareVideoEncoder, VideoCaptureSource};
@@ -84,6 +84,10 @@ mod ffi {
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetUserObjectInformationW,
+        HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
     };
     use windows::Win32::System::Variant::VARIANT;
     use windows_core::{GUID, Interface};
@@ -471,6 +475,91 @@ mod ffi {
             // SAFETY: Always unmap paired with `Map`.
             unsafe { ctx.Unmap(&staging, 0) };
             copy_res
+        }
+    }
+
+    /// Tracks and switches the DXGI capture thread to the active Windows input desktop so UAC
+    /// prompts and Windows Lock Screen (`Winlogon`) transitions recover automatically when running
+    /// with elevated / SYSTEM privileges.
+    pub(super) struct CaptureDesktopSync {
+        attached_raw: Option<usize>,
+        last_name: Vec<u16>,
+    }
+
+    impl CaptureDesktopSync {
+        pub(super) const fn new() -> Self {
+            Self {
+                attached_raw: None,
+                last_name: Vec::new(),
+            }
+        }
+
+        pub(super) fn sync_to_input_desktop(&mut self) -> bool {
+            // DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_HOOKCONTROL |
+            // DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP
+            const DESKTOP_FLAGS: u32 = 0x0001 | 0x0002 | 0x0008 | 0x0080 | 0x0100;
+
+            // SAFETY: Win32 `OpenInputDesktop` returns a valid `HDESK` on success.
+            let Ok(hdesk) = (unsafe {
+                OpenInputDesktop(
+                    DESKTOP_CONTROL_FLAGS(0),
+                    false,
+                    DESKTOP_ACCESS_FLAGS(DESKTOP_FLAGS),
+                )
+            }) else {
+                return false;
+            };
+
+            let mut name_buf = [0u16; 128];
+            let mut needed = 0u32;
+            let name_slice = {
+                // SAFETY: `hdesk` is valid and `name_buf` is writable.
+                let ok = unsafe {
+                    GetUserObjectInformationW(
+                        HANDLE(hdesk.0),
+                        UOI_NAME,
+                        Some(name_buf.as_mut_ptr().cast()),
+                        (name_buf.len() * size_of::<u16>()) as u32,
+                        Some(&raw mut needed),
+                    )
+                };
+                if ok.is_ok() {
+                    let units = (needed as usize / size_of::<u16>()).min(name_buf.len());
+                    &name_buf[..units]
+                } else {
+                    &[][..]
+                }
+            };
+
+            if !name_slice.is_empty() && name_slice == self.last_name.as_slice() {
+                // SAFETY: Transient handle is not attached to the thread.
+                let _ = unsafe { CloseDesktop(hdesk) };
+                return false;
+            }
+
+            // SAFETY: Switches this capture thread onto the active input desktop.
+            if unsafe { SetThreadDesktop(hdesk) }.is_ok() {
+                if let Some(prev_raw) = self.attached_raw.replace(hdesk.0 as usize) {
+                    // SAFETY: Previous handle is detached after `SetThreadDesktop`.
+                    let _ = unsafe { CloseDesktop(HDESK(prev_raw as *mut c_void)) };
+                }
+                self.last_name.clear();
+                self.last_name.extend_from_slice(name_slice);
+                true
+            } else {
+                // SAFETY: Failed to attach; release immediately.
+                let _ = unsafe { CloseDesktop(hdesk) };
+                false
+            }
+        }
+    }
+
+    impl Drop for CaptureDesktopSync {
+        fn drop(&mut self) {
+            if let Some(raw) = self.attached_raw.take() {
+                // SAFETY: Best-effort cleanup of last opened `HDESK`.
+                let _ = unsafe { CloseDesktop(HDESK(raw as *mut c_void)) };
+            }
         }
     }
 
@@ -3194,10 +3283,14 @@ impl FrameSurface for WinDxgiSurface {
     }
 }
 
-/// Windows DXGI Desktop Duplication capture source delivering GPU textures + `DirtyRects` + `MoveRects`.
+/// Windows DXGI Desktop Duplication capture source delivering GPU textures + `DirtyRects` + `MoveRects`,
+/// with automatic Secure Desktop (`Winlogon` / UAC) & display-mode transition recovery.
 pub struct WinDxgiCaptureSource {
     config: CaptureConfig,
     inner: Option<ffi::DxgiCaptureInner>,
+    desktop_sync: ffi::CaptureDesktopSync,
+    started: bool,
+    recover_after: Option<Instant>,
     next_frame_id: u64,
 }
 
@@ -3205,9 +3298,10 @@ impl fmt::Debug for WinDxgiCaptureSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WinDxgiCaptureSource")
             .field("config", &self.config)
-            .field("running", &self.inner.is_some())
+            .field("running", &self.started)
+            .field("attached", &self.inner.is_some())
             .field("next_frame_id", &self.next_frame_id)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -3218,35 +3312,90 @@ impl WinDxgiCaptureSource {
         Ok(Self {
             config,
             inner: None,
+            desktop_sync: ffi::CaptureDesktopSync::new(),
+            started: false,
+            recover_after: None,
             next_frame_id: 0,
         })
+    }
+
+    fn try_reattach(&mut self) -> bool {
+        let _ = self.desktop_sync.sync_to_input_desktop();
+        if let Ok(inner) = ffi::DxgiCaptureInner::start(self.config.display_index) {
+            self.inner = Some(inner);
+            self.recover_after = None;
+            true
+        } else {
+            self.recover_after = Some(Instant::now() + Duration::from_millis(120));
+            false
+        }
     }
 }
 
 impl VideoCaptureSource for WinDxgiCaptureSource {
     fn start(&mut self) -> HwResult<()> {
-        if self.inner.is_some() {
+        if self.started && self.inner.is_some() {
             return Ok(());
         }
+        let _ = self.desktop_sync.sync_to_input_desktop();
         let inner = ffi::DxgiCaptureInner::start(self.config.display_index)?;
         self.inner = Some(inner);
+        self.started = true;
+        self.recover_after = None;
         self.next_frame_id = 0;
         Ok(())
     }
 
     fn stop(&mut self) -> HwResult<()> {
         self.inner.take();
+        self.started = false;
+        self.recover_after = None;
         Ok(())
     }
 
     fn next_frame(&mut self, timeout: Duration) -> HwResult<CapturedFrame> {
-        let Some(inner) = self.inner.as_mut() else {
+        if !self.started {
             return Err(HwError::Capture(
                 "WinDxgiCaptureSource is not started".to_owned(),
             ));
-        };
+        }
+        if self.inner.is_none() {
+            if self
+                .recover_after
+                .is_some_and(|deadline| Instant::now() < deadline)
+            {
+                std::thread::sleep(timeout.min(Duration::from_millis(16)));
+                return Err(HwError::Timeout(
+                    "DXGI desktop transition settling (UAC/Lock Screen)".to_owned(),
+                ));
+            }
+            if !self.try_reattach() {
+                std::thread::sleep(timeout.min(Duration::from_millis(16)));
+                return Err(HwError::Timeout(
+                    "DXGI waiting for active desktop after UAC/Lock Screen switch".to_owned(),
+                ));
+            }
+        }
+
         let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-        let raw = inner.next_frame(timeout_ms)?;
+        let raw = match self
+            .inner
+            .as_mut()
+            .expect("reattached above")
+            .next_frame(timeout_ms)
+        {
+            Ok(raw) => raw,
+            Err(HwError::Capture(msg)) if msg.contains("access lost") => {
+                // Desktop switched (e.g. UAC Secure Desktop, Lock Screen, display mode change):
+                // drop stale duplication, switch thread desktop if permitted, and reattach cleanly.
+                self.inner.take();
+                let _ = self.try_reattach();
+                return Err(HwError::Timeout(
+                    "DXGI duplication reattaching after desktop/mode switch".to_owned(),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
         let width = raw.surface.width();
         let height = raw.surface.height();
         let pixel_format = raw.surface.pixel_format();
@@ -3268,7 +3417,7 @@ impl VideoCaptureSource for WinDxgiCaptureSource {
     }
 
     fn is_running(&self) -> bool {
-        self.inner.is_some()
+        self.started
     }
 }
 

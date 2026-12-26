@@ -30,8 +30,8 @@ pub use agent_exec::execute_agent_action;
 pub use audit::{AuditAndCallerState, CallerRecord};
 pub use hub::{
     DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES,
-    DeskHubClient, DeskHubHandle, DeskHubRuntime, DrawerPlacement, HubCommand, HubConfig,
-    HubNotification, HubPeerSnapshot, MAX_INLINE_CLIPBOARD_BYTES,
+    DeskHubClient, DeskHubHandle, DeskHubRuntime, DrawerPlacement, HostControlStatus, HubCommand,
+    HubConfig, HubNotification, HubPeerSnapshot, MAX_INLINE_CLIPBOARD_BYTES,
 };
 pub use ipc::{
     AppIpcRequest, ControlEndpointInfo, DaemonControlState, IpcCommand, IpcServerGuard,
@@ -55,8 +55,12 @@ pub use telemetry::{
     FlightRecorder, PeerRttStats, TelemetryCounters,
 };
 pub use usp_stream::{
-    StreamTelemetrySnapshot, UspCaptureMode, UspDecodedFrame, UspStreamMode, UspStreamRequest,
-    derive_usp_exporter_secret, stream_mode_label,
+    StreamTelemetrySnapshot, UspCaptureMode, UspCursorShapeRgba, UspCursorUpdate, UspDecodedFrame,
+    UspStreamMode, UspStreamRequest, derive_usp_exporter_secret, stream_mode_label,
+};
+pub use unbezel_stream_transport::{
+    RelayServerConfig, RelayServerStats, StunResponder, UdpRelayServer, discover_reflexive_addr,
+    punch_udp_hole,
 };
 pub use unbezel_core::{
     Alignment, ExtractedOtp, SEAM_EPSILON_MM, default_alignment_for_edge, extract_sms_otp,
