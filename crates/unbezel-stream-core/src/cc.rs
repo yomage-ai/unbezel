@@ -182,11 +182,12 @@ impl GilbertElliottTracker {
                     let received = (self.rx_bitmap & (1u128 << offset)) != 0;
                     self.observe_finalized(!received);
                 }
-                let extra_lost = step.saturating_sub(reorder_w + 1).min(256);
+                let extra_lost = (step - 1).saturating_sub(reorder_w).min(256);
                 for _ in 0..extra_lost {
                     self.observe_finalized(true);
                 }
                 self.rx_bitmap = 1;
+                self.seq_advance_count = self.seq_advance_count.saturating_add(u64::from(step));
             } else {
                 for _ in 0..step {
                     if self.seq_advance_count > u64::from(reorder_w) {
@@ -270,6 +271,41 @@ impl GilbertElliottTracker {
                     self.ewma_burst_len = 1.0;
                 }
             }
+        }
+    }
+
+    /// Applies receiver-reported loss/burst metrics onto a sender-side tracker
+    /// (zero allocations) so split `rx_cc -> FeedbackAck -> tx_cc` loops drive
+    /// adaptive FEC parity identically to receiver-local tracking.
+    #[inline]
+    pub fn apply_remote_feedback(&mut self, loss_rate: f64, recent_max_burst: u32) {
+        let clamped_loss = loss_rate.clamp(0.0, 1.0);
+        if clamped_loss < 0.0005 && recent_max_burst == 0 {
+            self.loss_ring = [0; 4];
+            self.ring_losses = 0;
+            self.ewma_loss = 0.0;
+            self.p_g2b = 0.0;
+            self.p_b2g = 1.0;
+            self.ewma_burst_len = 1.0;
+            self.current_burst_len = 0;
+            self.recent_max_burst = 0;
+            self.in_bad_state = false;
+            self.clean_streak = self.config.clean_hold_packets;
+            return;
+        }
+
+        self.ewma_loss = clamped_loss;
+        self.recent_max_burst = recent_max_burst;
+        self.clean_streak = 0;
+        if recent_max_burst >= 2 {
+            self.ewma_burst_len = f64::from(recent_max_burst).clamp(1.0, 64.0);
+            self.p_b2g = (1.0 / self.ewma_burst_len).clamp(0.02, 1.0);
+            self.p_g2b =
+                ((clamped_loss * self.p_b2g) / (1.0 - clamped_loss).max(0.05)).clamp(0.0, 1.0);
+        } else {
+            self.ewma_burst_len = 1.0;
+            self.p_b2g = 1.0;
+            self.p_g2b = clamped_loss;
         }
     }
 
@@ -517,8 +553,8 @@ pub struct UspCc {
     owd_anchor_u32: u32,
     min_rel_owd_us: i64,
     window_min_owd_us: i64,
+    prev_window_min_owd_us: i64,
     window_min_reset_ts_us: u64,
-    window_max_owd_us: i64,
     epoch_min_owd_us: i64,
     floor_windows_elapsed: u8,
     smoothed_queue_us: f64,
@@ -579,8 +615,8 @@ impl UspCc {
             owd_anchor_u32: 0,
             min_rel_owd_us: 0,
             window_min_owd_us: i64::MAX,
+            prev_window_min_owd_us: i64::MAX,
             window_min_reset_ts_us: 0,
-            window_max_owd_us: i64::MIN,
             epoch_min_owd_us: i64::MAX,
             floor_windows_elapsed: 0,
             smoothed_queue_us: 0.0,
@@ -620,7 +656,7 @@ impl UspCc {
             self.owd_anchor_u32 = recv_u32.wrapping_sub(meta.capture_ts_us);
             self.min_rel_owd_us = 0;
             self.window_min_owd_us = 0;
-            self.window_max_owd_us = 0;
+            self.prev_window_min_owd_us = 0;
             self.epoch_min_owd_us = 0;
             self.floor_windows_elapsed = 0;
             self.window_min_reset_ts_us = recv_ts_us;
@@ -647,12 +683,10 @@ impl UspCc {
         if rel_owd_us < self.window_min_owd_us {
             self.window_min_owd_us = rel_owd_us;
         }
-        if rel_owd_us > self.window_max_owd_us {
-            self.window_max_owd_us = rel_owd_us;
-        }
         // Rotate 500 ms propagation+serialization floor sub-window:
-        // - If an entire 500 ms sub-window is completely flat (spread <= 100 us, shift <= 2 ms),
-        //   recalibrate immediately (handles link-speed serialization shifts like 1 Gbps -> 20 Mbps).
+        // - If two consecutive 500 ms sub-windows share the same OWD floor (within 50 us,
+        //   shift <= 2 ms), recalibrate immediately (handles link-speed serialization shifts like
+        //   1 Gbps -> 20 Mbps even with jitter or 1-MTU pacing bursts).
         // - Every 10 sub-windows (5 s), unconditionally refresh from the 5 s minimum to track clock skew.
         if recv_ts_us.saturating_sub(self.window_min_reset_ts_us) >= 500_000 {
             if self.window_min_owd_us < self.epoch_min_owd_us {
@@ -660,12 +694,10 @@ impl UspCc {
             }
             self.floor_windows_elapsed = self.floor_windows_elapsed.saturating_add(1);
 
-            let flat_empty_floor = self
-                .window_max_owd_us
-                .saturating_sub(self.window_min_owd_us)
-                <= 100
+            let stable_floor = self.prev_window_min_owd_us != i64::MAX
+                && self.window_min_owd_us.abs_diff(self.prev_window_min_owd_us) <= 50
                 && self.window_min_owd_us.saturating_sub(self.min_rel_owd_us) <= 2_000;
-            if flat_empty_floor {
+            if stable_floor {
                 self.min_rel_owd_us = self.window_min_owd_us;
                 self.epoch_min_owd_us = self.window_min_owd_us;
                 self.floor_windows_elapsed = 0;
@@ -675,8 +707,8 @@ impl UspCc {
                 self.floor_windows_elapsed = 0;
             }
 
+            self.prev_window_min_owd_us = self.window_min_owd_us;
             self.window_min_owd_us = rel_owd_us;
-            self.window_max_owd_us = rel_owd_us;
             self.window_min_reset_ts_us = recv_ts_us;
         }
 
@@ -796,6 +828,9 @@ impl UspCc {
     }
 
     /// Applies sender-side feedback received in a USP `FeedbackAck` packet.
+    ///
+    /// Propagates delay gradient, delivery rate, loss rate, and burst telemetry
+    /// into the bitrate controller and adaptive FEC tracker with zero heap allocations.
     pub fn on_feedback(&mut self, fb: CcFeedback) {
         let dt_us = fb
             .recv_ts_us
@@ -807,6 +842,8 @@ impl UspCc {
         if fb.delivery_rate_bps > 0 {
             self.delivery_rate_bps = fb.delivery_rate_bps;
         }
+        self.loss_tracker
+            .apply_remote_feedback(fb.loss_rate, fb.recent_max_burst);
         self.apply_rate_control(dt_us, fb.recv_ts_us);
         self.last_control_ts_us = fb.recv_ts_us;
     }
@@ -967,7 +1004,8 @@ pub struct PacingDecision {
     pub delay_us: u64,
 }
 
-/// Microsecond-precision packet pacer that smooths bursts across slice intervals.
+/// Microsecond-precision packet pacer (GCRA / EDT) that smooths bursts across
+/// slice intervals while honoring a configurable `max_burst_bytes` allowance.
 ///
 /// Tracks fractional nanoseconds internally so high bitrates (1 Gbps+) pace
 /// without integer truncation drift. Zero heap allocations.
@@ -977,18 +1015,17 @@ pub struct SlicePacer {
     slice_interval_us: u32,
     max_burst_bytes: u32,
     next_tx_ns: u128,
-    burst_credits_bytes: u32,
 }
 
 impl SlicePacer {
-    /// Creates a new pacer with target rate `pacing_rate_bps` and slice period `slice_interval_us`.
+    /// Creates a new pacer with target rate `pacing_rate_bps`, slice period `slice_interval_us`,
+    /// and burst allowance `max_burst_bytes`.
     pub fn new(pacing_rate_bps: u64, slice_interval_us: u32, max_burst_bytes: u32) -> Self {
         Self {
             pacing_rate_bps: pacing_rate_bps.max(100_000),
             slice_interval_us: slice_interval_us.max(100),
             max_burst_bytes,
             next_tx_ns: 0,
-            burst_credits_bytes: max_burst_bytes,
         }
     }
 
@@ -1014,27 +1051,22 @@ impl SlicePacer {
     #[inline]
     pub fn reset(&mut self, now_us: u64) {
         self.next_tx_ns = u128::from(now_us) * 1_000;
-        self.burst_credits_bytes = self.max_burst_bytes;
     }
 
-    /// Schedules a single packet of `packet_bytes`, returning its exact microsecond send time.
+    /// Schedules a single packet of `packet_bytes`, honoring `max_burst_bytes` via
+    /// GCRA earliest-departure-time pacing and returning its exact microsecond send time.
     #[inline]
     pub fn schedule_packet(&mut self, now_us: u64, packet_bytes: usize) -> PacingDecision {
         let now_ns = u128::from(now_us) * 1_000;
-        if now_ns >= self.next_tx_ns {
-            self.next_tx_ns = now_ns;
-            self.burst_credits_bytes = self.max_burst_bytes;
-        }
+        let tat_ns = self.next_tx_ns.max(now_ns);
 
-        let tx_ns = self.next_tx_ns;
-        let bytes_u32 = packet_bytes as u32;
-        if bytes_u32 <= self.burst_credits_bytes && tx_ns == now_ns {
-            self.burst_credits_bytes -= bytes_u32;
-        }
+        let burst_allowance_ns = (u128::from(self.max_burst_bytes) * 8_000_000_000u128)
+            / u128::from(self.pacing_rate_bps);
+        let tx_ns = tat_ns.saturating_sub(burst_allowance_ns).max(now_ns);
 
         // Exact serialization duration in nanoseconds: bytes * 8 * 1e9 / rate_bps.
         let dur_ns = (packet_bytes as u128 * 8_000_000_000u128) / u128::from(self.pacing_rate_bps);
-        self.next_tx_ns = tx_ns.saturating_add(dur_ns.max(1));
+        self.next_tx_ns = tat_ns.saturating_add(dur_ns.max(1));
 
         let send_at_us = (tx_ns / 1_000) as u64;
         PacingDecision {

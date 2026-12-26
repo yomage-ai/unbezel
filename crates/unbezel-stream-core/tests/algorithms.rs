@@ -430,8 +430,8 @@ fn slice_pacer_accuracy_and_burst_smoothing() {
         assert!((330..=350).contains(&gap), "unexpected pacing gap {gap} us");
     }
 
-    // High-bitrate fractional nanosecond precision test at 1 Gbps (1200B = 9.6 us exact).
-    let mut fast_pacer = SlicePacer::new(1_000_000_000, 1_000, 1200);
+    // High-bitrate fractional nanosecond precision test at 1 Gbps (1200B = 9.6 us exact) with strict pacing.
+    let mut fast_pacer = SlicePacer::new(1_000_000_000, 1_000, 0);
     let mut last_ts = 0;
     for _ in 0..1_000 {
         last_ts = fast_pacer.schedule_packet(0, 1200).send_at_us;
@@ -441,6 +441,110 @@ fn slice_pacer_accuracy_and_burst_smoothing() {
         (9_588..=9_592).contains(&last_ts),
         "1Gbps pacing drifted: expected ~9590 us, got {last_ts} us"
     );
+
+    // Verify `max_burst_bytes` is actively honored via GCRA earliest-departure-time pacing.
+    let mut burst_pacer = SlicePacer::new(100_000_000, 1_000, 2_400);
+    let d0 = burst_pacer.schedule_packet(1_000, 1_200);
+    let d1 = burst_pacer.schedule_packet(1_000, 1_200);
+    let d2 = burst_pacer.schedule_packet(1_000, 1_200);
+    let d3 = burst_pacer.schedule_packet(1_000, 1_200);
+    // 2400 B burst allowance at 100 Mbps = 192 us -> first 3 packets (tat = 0, 96, 192 us) depart immediately!
+    assert_eq!(d0.delay_us, 0);
+    assert_eq!(d1.delay_us, 0);
+    assert_eq!(d2.delay_us, 0);
+    // 4th packet exceeds burst budget and is paced by 96 us (1200B @ 100 Mbps).
+    assert_eq!(d3.delay_us, 96);
+}
+
+#[test]
+fn gilbert_elliott_early_large_seq_jump_finalizes_all_missing_slots() {
+    let mut tracker = GilbertElliottTracker::new(GilbertElliottConfig {
+        reorder_window: 8,
+        ..GilbertElliottConfig::default()
+    });
+
+    // Packet 0 arrives while `seq_advance_count == 1 <= reorder_window (8)`.
+    tracker.on_packet_seq(0);
+    assert_eq!(tracker.total_delivered(), 0);
+    assert_eq!(tracker.total_lost(), 0);
+
+    // Jump directly to seq 200 (step = 200 >= 128):
+    // - slot 0 (1 packet) is finalized as delivered,
+    // - slots 1..=191 (191 packets) fell past reorder_window=8 and finalize immediately as lost,
+    // - slots 192..=199 (8 packets) sit unfinalized in rx_bitmap[1..=8].
+    tracker.on_packet_seq(200);
+    assert_eq!(tracker.total_delivered(), 1);
+    assert_eq!(tracker.total_lost(), 191);
+
+    // Advancing 8 more packets (201..=208) MUST finalize slots 192..=199 as lost (total 199 lost)!
+    for seq in 201u16..=208 {
+        tracker.on_packet_seq(seq);
+    }
+    assert_eq!(tracker.total_delivered(), 1);
+    assert_eq!(
+        tracker.total_lost(),
+        199,
+        "all 8 post-jump slots in reorder_window must finalize as lost"
+    );
+
+    // Packet 209 finalizes packet 200 as delivered.
+    tracker.on_packet_seq(209);
+    assert_eq!(tracker.total_delivered(), 2);
+    assert_eq!(tracker.total_lost(), 199);
+}
+
+#[test]
+fn usp_cc_split_rx_to_tx_feedback_propagates_loss_burst_and_clean_recovery() {
+    let mut rx_cc = UspCc::new(UspCcConfig::default());
+    let mut tx_cc = UspCc::new(UspCcConfig::default());
+
+    let mk_meta = |seq: u16, ts: u64| PacketMeta {
+        frame_id: u32::from(seq / 16),
+        slice_id: 0,
+        sym_idx: (seq % 16) as u8,
+        data_k: 16,
+        parity_m: 0,
+        packet_seq: seq,
+        capture_ts_us: ts as u32,
+        flags: if seq % 16 == 15 { FLAG_END_OF_FRAME } else { 0 },
+    };
+
+    // 1. Clean phase on receiver -> FeedbackAck -> sender recommends 0 parity.
+    for seq in 0u16..200 {
+        let ts = u64::from(seq) * 500;
+        rx_cc.on_packet_received(mk_meta(seq, ts), ts + 1_000, 1200);
+    }
+    let fb_clean = rx_cc.build_feedback(101_000);
+    tx_cc.on_feedback(fb_clean);
+    assert_eq!(tx_cc.recommend_fec(16).parity_m, 0);
+    assert_eq!(tx_cc.snapshot().loss_rate, 0.0);
+
+    // 2. Burst loss on receiver (drop seq 200..=204, deliver 205..280) -> sender ramps parity!
+    for seq in 205u16..280 {
+        let ts = u64::from(seq) * 500;
+        rx_cc.on_packet_received(mk_meta(seq, ts), ts + 1_000, 1200);
+    }
+    let fb_loss = rx_cc.build_feedback(141_000);
+    assert!(fb_loss.loss_rate > 0.0 && fb_loss.recent_max_burst >= 5);
+    tx_cc.on_feedback(fb_loss);
+    let tx_rec = tx_cc.recommend_fec(16);
+    assert!(
+        tx_rec.parity_m >= 6,
+        "sender must ramp FEC parity >= 6 after FeedbackAck burst report, got {tx_rec:?}"
+    );
+    assert!(tx_cc.snapshot().loss_rate >= fb_loss.loss_rate * 0.95);
+
+    // 3. Sustained clean delivery on receiver -> FeedbackAck -> sender decays back to 0 parity!
+    for seq in 280u16..1_500 {
+        let ts = u64::from(seq) * 500;
+        rx_cc.on_packet_received(mk_meta(seq, ts), ts + 1_000, 1200);
+    }
+    let fb_recovered = rx_cc.build_feedback(751_000);
+    assert_eq!(fb_recovered.recent_max_burst, 0);
+    assert!(fb_recovered.loss_rate < 0.0005);
+    tx_cc.on_feedback(fb_recovered);
+    assert_eq!(tx_cc.recommend_fec(16).parity_m, 0);
+    assert_eq!(tx_cc.snapshot().loss_rate, 0.0);
 }
 
 #[test]

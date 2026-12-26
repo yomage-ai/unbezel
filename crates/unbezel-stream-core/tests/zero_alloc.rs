@@ -200,6 +200,7 @@ fn zero_alloc_steady_state_reassembler_cc_pacer_ltr_pll() {
     })
     .unwrap();
     let mut cc = UspCc::new(UspCcConfig::default());
+    let mut tx_cc = UspCc::new(UspCcConfig::default());
     let mut pacer = SlicePacer::new(50_000_000, 4_000, 1200);
     let mut ltr = LtrController::new(LtrConfig::default());
     let mut pll = VsyncPll::new(VsyncPllConfig::for_refresh_hz(60.0));
@@ -271,7 +272,7 @@ fn zero_alloc_steady_state_reassembler_cc_pacer_ltr_pll() {
             }
 
             let fb = cc.build_feedback(base_ts + 4_000);
-            cc.on_feedback(CcFeedback {
+            tx_cc.on_feedback(CcFeedback {
                 recv_ts_us: fb.recv_ts_us,
                 queue_delay_us: fb.queue_delay_us,
                 delay_gradient: fb.delay_gradient,
@@ -279,6 +280,7 @@ fn zero_alloc_steady_state_reassembler_cc_pacer_ltr_pll() {
                 loss_rate: fb.loss_rate,
                 recent_max_burst: fb.recent_max_burst,
             });
+            let _tx_fec = tx_cc.recommend_fec(k as u8);
             ltr.on_decoder_feedback(
                 DecoderFeedback {
                     last_good_frame_id: fid,

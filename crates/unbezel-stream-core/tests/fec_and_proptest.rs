@@ -275,7 +275,11 @@ fn cauchy_fec_rejects_insufficient_symbols_and_invalid_geometry() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    #![proptest_config(ProptestConfig {
+        cases: 96,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn proptest_cauchy_fec_recovers_any_valid_erasure_pattern(
