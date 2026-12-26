@@ -26,21 +26,23 @@ pub use audio::{
     AUDIO_SAMPLES_5MS, AudioCodec, AudioCodecTag, AudioFrameHeader, AudioJitterBuffer,
     AudioJitterConfig, AudioJitterStats, AudioPlayoutMeta, AudioPushOutcome, AvSyncSnapshot,
     AvSyncTracker, DEFAULT_AV_SYNC_BUDGET_US, ImaAdpcmAudioCodec, Pcm16AudioCodec, SendAudioReport,
-    decode_audio_header, encode_audio_header_into, synthesize_plc_waveform,
+    audio_frame_duration_us, audio_frame_sample_rate_hz, decode_audio_header,
+    encode_audio_header_into, synthesize_plc_waveform,
 };
 pub use chaos_transport::{ChaosDropConfig, ChaosTransport, ChaosTransportStats};
 pub use cursor::{
     CURSOR_KIND_MOVE, CURSOR_KIND_SHAPE, CURSOR_MOVE_LEN, CURSOR_SHAPE_HDR_LEN, CursorPacket,
-    CursorSenderCache, DEFAULT_CURSOR_CACHE_CAPACITY, SendCursorReport, compress_cursor_bgra_into,
-    decode_cursor_packet, decompress_cursor_bgra_into, encode_cursor_move_into,
-    encode_cursor_shape_into, validate_cursor_shape,
+    CursorPacketKind, CursorSenderCache, DEFAULT_CURSOR_CACHE_CAPACITY, SendCursorReport,
+    compress_cursor_bgra_into, decode_cursor_packet, decompress_cursor_bgra_into,
+    encode_cursor_move_into, encode_cursor_shape_into, validate_cursor_shape,
 };
 pub use error::{StreamError, StreamResult};
 pub use receiver::{ReceivedFrame, UspReceiver};
 pub use sender::UspSender;
 pub use session::{
     ReceiverConfig, ReceiverStats, SendFrameReport, SenderConfig, SenderStats, SessionCredentials,
-    build_stream_offer, negotiate_stream_accept, video_codec_to_wire, wire_to_video_codec,
+    bit_depth_to_wire, build_stream_offer, chroma_to_wire, negotiate_stream_accept,
+    video_codec_to_wire, wire_to_bit_depth, wire_to_chroma, wire_to_video_codec,
 };
 
 // Re-export key cross-layer types so callers only need to depend on `unbezel-stream`.
@@ -57,7 +59,7 @@ pub use unbezel_stream_hybrid::{
     tile::PixelFormat as HybridPixelFormat,
 };
 pub use unbezel_stream_proto::{
-    AudioConfig, CipherSuite, CodecMode, StreamAccept, StreamCapabilities, StreamMode, StreamOffer,
-    TransportMode,
+    AudioConfig, BitDepth, ChromaFormat, CipherSuite, CodecMode, StreamAccept, StreamCapabilities,
+    StreamMode, StreamOffer, TransportMode,
 };
 pub use unbezel_stream_transport::{MediaDatagramTransport, PollMode};

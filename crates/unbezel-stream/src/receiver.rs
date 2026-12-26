@@ -410,6 +410,11 @@ impl UspReceiver {
         &self.cc
     }
 
+    /// Returns the formatted `Debug` description of the attached hardware video decoder, if any.
+    pub fn video_decoder_debug(&self) -> Option<String> {
+        self.video_decoder.as_ref().map(|d| format!("{d:?}"))
+    }
+
     /// Returns a read-only reference to the receiver's adaptive [`AudioJitterBuffer`].
     #[inline]
     pub const fn audio_jitter(&self) -> &AudioJitterBuffer {
@@ -688,9 +693,12 @@ impl UspReceiver {
         let Ok(audio_hdr) = decode_audio_header(payload) else {
             return;
         };
+        let Ok(codec_tag) = audio_hdr.codec() else {
+            return;
+        };
         let encoded = &payload[AUDIO_FRAME_HDR_LEN..];
         let frame_samples = usize::from(audio_hdr.frame_samples);
-        let decoded_len = match audio_hdr.codec_tag {
+        let decoded_len = match codec_tag {
             AudioCodecTag::Pcm16 => self.audio_pcm_codec.decode_into(
                 encoded,
                 audio_hdr.channels,
@@ -1204,7 +1212,12 @@ impl UspReceiver {
                 Ok(Some(frame)) => decoded_out = Some(frame),
                 Ok(None) => {}
                 Err(HwError::Codec(_)) => {
-                    self.keyframe_requested_pending = true;
+                    if self.last_ltr_frame_id.is_some() && !sm.is_keyframe && !sm.is_retransmit_hint
+                    {
+                        self.unrecoverable_pending = true;
+                    } else {
+                        self.keyframe_requested_pending = true;
+                    }
                     return Ok(None);
                 }
                 Err(err) => return Err(err.into()),
@@ -1271,7 +1284,14 @@ impl UspReceiver {
                         Ok(Some(frame)) => decoded_out = Some(frame),
                         Ok(None) => {}
                         Err(HwError::Codec(_)) => {
-                            self.keyframe_requested_pending = true;
+                            if self.last_ltr_frame_id.is_some()
+                                && !sm.is_keyframe
+                                && !sm.is_retransmit_hint
+                            {
+                                self.unrecoverable_pending = true;
+                            } else {
+                                self.keyframe_requested_pending = true;
+                            }
                             return Ok(None);
                         }
                         Err(err) => return Err(err.into()),
@@ -1298,7 +1318,11 @@ impl UspReceiver {
         match decoder.decode_slice(&slice) {
             Ok(frame_opt) => Ok(frame_opt),
             Err(HwError::Codec(_)) => {
-                self.keyframe_requested_pending = true;
+                if self.last_ltr_frame_id.is_some() && !sm.is_keyframe && !sm.is_retransmit_hint {
+                    self.unrecoverable_pending = true;
+                } else {
+                    self.keyframe_requested_pending = true;
+                }
                 Ok(None)
             }
             Err(err) => Err(err.into()),
@@ -1399,7 +1423,11 @@ impl UspReceiver {
                     Ok(Some(frame)) => decoded_out = Some(frame),
                     Ok(None) => {}
                     Err(HwError::Codec(_)) => {
-                        self.keyframe_requested_pending = true;
+                        if self.last_ltr_frame_id.is_some() && !is_keyframe {
+                            self.unrecoverable_pending = true;
+                        } else {
+                            self.keyframe_requested_pending = true;
+                        }
                         return Ok(());
                     }
                     Err(err) => return Err(err.into()),

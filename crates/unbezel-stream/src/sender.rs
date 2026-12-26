@@ -402,15 +402,15 @@ impl UspSender {
         let seq = self.audio_seq;
         let fid = self.audio_frame_id;
 
-        let audio_hdr = AudioFrameHeader {
-            codec_tag: codec.codec_tag(),
+        let audio_hdr = AudioFrameHeader::new(
+            codec.codec_tag(),
             channels,
             sample_rate_khz,
-            flags: AUDIO_FLAG_NONE,
             frame_samples,
+            AUDIO_FLAG_NONE,
             seq,
             capture_ts_us,
-        };
+        );
 
         let required_scratch = AUDIO_FRAME_HDR_LEN + pcm_interleaved.len() * 2 + 16;
         if self.audio_payload_buf.len() < required_scratch {
@@ -979,15 +979,20 @@ impl UspSender {
             self.last_encoder_bitrate_bps = target_bps;
         }
 
-        let (mut base_flags, is_ltr_recovery) = apply_ltr_directive_to_encoder(
-            encoder.as_mut(),
-            directive,
-            self.ltr_native_recovery,
-            &mut self.last_ltr_recovery,
-        );
+        let (mut base_flags, is_ltr_recovery, mark_ltr_slot, recover_ltr_slot) =
+            apply_ltr_directive_to_encoder(
+                encoder.as_mut(),
+                directive,
+                self.ltr_native_recovery,
+                &mut self.last_ltr_recovery,
+            );
 
         let start = Instant::now();
-        let slices = encoder.encode_frame(frame)?;
+        let slices = if mark_ltr_slot.is_some() || recover_ltr_slot.is_some() {
+            encoder.encode_frame_with_ltr(frame, mark_ltr_slot, recover_ltr_slot)?
+        } else {
+            encoder.encode_frame(frame)?
+        };
         let encode_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
         if slices.is_empty() {
             return Ok(SendFrameReport {
@@ -1002,8 +1007,12 @@ impl UspSender {
         let is_ltr = slices.iter().any(|s| s.is_ltr);
         if is_keyframe {
             base_flags |= PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE;
-        } else if is_ltr {
-            base_flags |= PacketFlags::LTR_CANDIDATE;
+        } else if mark_ltr_slot.is_some() && !is_ltr {
+            // Encoder did not mark this non-keyframe as an LTR reference (e.g., Media Foundation
+            // fallback); clear the candidate bit so the receiver does not overwrite its confirmed
+            // LTR anchor with an unmarked P-frame.
+            base_flags =
+                PacketFlags::from_bits(base_flags.bits() & !PacketFlags::LTR_CANDIDATE.bits());
         }
 
         let codec_mode = video_codec_to_wire(slices[0].codec);
@@ -1450,14 +1459,19 @@ fn apply_ltr_directive_to_encoder(
     directive: EncodeDirective,
     ltr_native_recovery: bool,
     last_ltr_recovery: &mut Option<(u32, u8)>,
-) -> (PacketFlags, bool) {
+) -> (PacketFlags, bool, Option<u8>, Option<u8>) {
     let mut base_flags = PacketFlags::EMPTY;
     let mut is_ltr_recovery = false;
+    let mut mark_ltr_slot = None;
+    let mut recover_ltr_slot = None;
     match directive {
         EncodeDirective::ForceIdr { mark_as_ltr_slot } => {
             encoder.force_keyframe();
             if mark_as_ltr_slot.is_some() {
                 base_flags |= PacketFlags::LTR_CANDIDATE;
+            }
+            if ltr_native_recovery {
+                mark_ltr_slot = mark_as_ltr_slot;
             }
         }
         EncodeDirective::RecoverFromLtr {
@@ -1471,11 +1485,10 @@ fn apply_ltr_directive_to_encoder(
             if mark_as_ltr_slot.is_some() {
                 base_flags |= PacketFlags::LTR_CANDIDATE;
             }
-            // Wave 2 integration hook: when `HardwareVideoEncoder::encode_frame_with_ltr`
-            // lands from `hw-mac-v2` / `hw-win-v2`, call `encode_frame_with_ltr(frame,
-            // mark_as_ltr_slot, Some(reference_slot))` directly here. For base encoders
-            // without native DPB LTR slot binding, fall back cleanly via `force_keyframe()`.
-            if !ltr_native_recovery {
+            if ltr_native_recovery {
+                mark_ltr_slot = mark_as_ltr_slot;
+                recover_ltr_slot = Some(reference_slot);
+            } else {
                 encoder.force_keyframe();
             }
         }
@@ -1483,9 +1496,12 @@ fn apply_ltr_directive_to_encoder(
             if mark_as_ltr_slot.is_some() {
                 base_flags |= PacketFlags::LTR_CANDIDATE;
             }
+            if ltr_native_recovery {
+                mark_ltr_slot = mark_as_ltr_slot;
+            }
         }
     }
-    (base_flags, is_ltr_recovery)
+    (base_flags, is_ltr_recovery, mark_ltr_slot, recover_ltr_slot)
 }
 
 fn validate_audio_frame_args(

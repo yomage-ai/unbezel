@@ -31,10 +31,11 @@ use unbezel_proto::{
     encode_frame,
 };
 use unbezel_stream::{
-    CodecMode, MediaDatagramTransport, PollMode, ReceivedFrame, ReceiverConfig, SenderConfig,
-    SessionCredentials, StreamAccept, StreamCapabilities, StreamMode, StreamOffer, TransportMode,
-    UspReceiver, UspSender, VideoCodec, build_stream_offer, negotiate_stream_accept,
-    video_codec_to_wire, wire_to_video_codec,
+    BitDepth, ChromaFormat, CodecMode, MediaDatagramTransport, PollMode, ReceivedFrame,
+    ReceiverConfig, SenderConfig, SessionCredentials, StreamAccept, StreamCapabilities, StreamMode,
+    StreamOffer, TransportMode, UspReceiver, UspSender, VideoCodec, build_stream_offer,
+    negotiate_stream_accept, video_codec_to_wire, wire_to_bit_depth, wire_to_chroma,
+    wire_to_video_codec,
 };
 use unbezel_stream_hw::{
     CaptureConfig, CapturedFrame, CpuFrameSurface, DecodeConfig, EncodeConfig,
@@ -1027,15 +1028,22 @@ impl UspStreamManager {
             }
         };
 
-        let video_decoder =
-            match build_receiver_decoder(mode, wire.accept.selected_video_codec, width, height) {
-                Ok(dec) => dec,
-                Err(err) => {
-                    shutdown_transport_in_background(rx_transport);
-                    self.fail_pending_viewer(pending, err.clone());
-                    return Err(err);
-                }
-            };
+        let video_decoder = match build_receiver_decoder(
+            mode,
+            wire.accept.selected_video_codec,
+            width,
+            height,
+            wire.accept.selected_chroma,
+            wire.accept.selected_bit_depth,
+            wire.accept.hdr_enabled,
+        ) {
+            Ok(dec) => dec,
+            Err(err) => {
+                shutdown_transport_in_background(rx_transport);
+                self.fail_pending_viewer(pending, err.clone());
+                return Err(err);
+            }
+        };
 
         let mut rx_cfg = ReceiverConfig::new(width, height, fps, mode);
         rx_cfg.stream_id = pending.creds.stream_id;
@@ -1677,15 +1685,23 @@ fn local_usp_capabilities() -> StreamCapabilities {
     {
         caps.supported_codecs = vec![CodecMode::YCoCgRLossless, CodecMode::BlitOps];
         caps.supported_modes = vec![StreamMode::HybridAdaptive, StreamMode::SharpDesktop];
+        caps.supported_chroma_formats = vec![ChromaFormat::Yuv420];
+        caps.supported_bit_depths = vec![BitDepth::Bit8];
+        caps.supports_ltr_recovery = false;
     }
     caps
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_create_hw_encoder(
     preferred: CodecMode,
     width: u32,
     height: u32,
     fps: u32,
+    slice_count: u8,
+    chroma: ChromaFormat,
+    bit_depth: BitDepth,
+    hdr: bool,
 ) -> Option<(CodecMode, Box<dyn HardwareVideoEncoder>)> {
     let candidates: &[VideoCodec] = match preferred {
         CodecMode::H264 => &[VideoCodec::H264, VideoCodec::Hevc],
@@ -1693,7 +1709,11 @@ fn try_create_hw_encoder(
         _ => &[VideoCodec::Hevc, VideoCodec::H264],
     };
     for &codec in candidates {
-        let cfg = EncodeConfig::low_latency(width, height, fps, codec);
+        let mut cfg = EncodeConfig::low_latency(width, height, fps, codec);
+        cfg.slice_count = slice_count.clamp(1, 16);
+        cfg.chroma_format = wire_to_chroma(chroma);
+        cfg.bit_depth = wire_to_bit_depth(bit_depth);
+        cfg.hdr = hdr;
         if let Ok(enc) = create_hardware_encoder(cfg) {
             return Some((video_codec_to_wire(codec), enc));
         }
@@ -1706,6 +1726,9 @@ fn build_receiver_decoder(
     selected_codec: CodecMode,
     width: u32,
     height: u32,
+    chroma: ChromaFormat,
+    bit_depth: BitDepth,
+    hdr: bool,
 ) -> Result<Option<Box<dyn HardwareVideoDecoder>>, String> {
     if mode == StreamMode::SharpDesktop || selected_codec == CodecMode::YCoCgRLossless {
         return Ok(None);
@@ -1715,6 +1738,9 @@ fn build_receiver_decoder(
     };
     let mut cfg = DecodeConfig::low_latency(width, height, codec);
     cfg.output_format = PixelFormat::Bgra8;
+    cfg.chroma_format = wire_to_chroma(chroma);
+    cfg.bit_depth = wire_to_bit_depth(bit_depth);
+    cfg.hdr = hdr;
     // Always fail negotiation if the sender negotiated a video codec (`Hevc`/`H264`/`Av1`)
     // that cannot be decoded locally; returning `Ok(None)` would abort mid-stream in
     // `UspReceiver::decode_completed_video_frame` on the first motion frame.
@@ -1737,9 +1763,24 @@ fn build_loopback_codecs(
             decoder: None,
         };
     }
-    if let Some((wire_codec, enc)) = try_create_hw_encoder(CodecMode::Hevc, width, height, fps)
-        && let Ok(Some(dec)) = build_receiver_decoder(requested_mode, wire_codec, width, height)
-    {
+    if let Some((wire_codec, enc)) = try_create_hw_encoder(
+        CodecMode::Hevc,
+        width,
+        height,
+        fps,
+        1,
+        ChromaFormat::Yuv420,
+        BitDepth::Bit8,
+        false,
+    ) && let Ok(Some(dec)) = build_receiver_decoder(
+        requested_mode,
+        wire_codec,
+        width,
+        height,
+        ChromaFormat::Yuv420,
+        BitDepth::Bit8,
+        false,
+    ) {
         return LoopbackCodecs {
             mode: requested_mode,
             codec: wire_codec,
@@ -2123,9 +2164,16 @@ fn run_remote_sender_lifecycle<F>(
     {
         accept.selected_video_codec = CodecMode::YCoCgRLossless;
         (None, false)
-    } else if let Some((wire_codec, enc)) =
-        try_create_hw_encoder(accept.selected_video_codec, width, height, fps)
-    {
+    } else if let Some((wire_codec, enc)) = try_create_hw_encoder(
+        accept.selected_video_codec,
+        width,
+        height,
+        fps,
+        accept.negotiated_slices_per_frame,
+        accept.selected_chroma,
+        accept.selected_bit_depth,
+        accept.hdr_enabled,
+    ) {
         let hw = enc.is_hardware_accelerated();
         accept.selected_video_codec = wire_codec;
         (Some(enc), hw)
@@ -2235,6 +2283,7 @@ fn run_remote_sender_lifecycle<F>(
             return;
         }
     };
+    sender.set_ltr_native_recovery(accept.ltr_enabled);
 
     let accept_bytes = match encode_frame(&WireStreamAcceptPayload {
         accept,
@@ -2636,7 +2685,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                             break;
                         }
                         let prep_start = Instant::now();
-                        let (frame_id, width, height, rgba_opt) = match received {
+                        let visual_frame = match received {
                             ReceivedFrame::Desktop { frame_id, .. } => {
                                 let rgba = receiver.compositor().and_then(|c| {
                                     let fb = c.framebuffer();
@@ -2653,7 +2702,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         })
                                         .ok()
                                 });
-                                (frame_id, args.width, args.height, rgba)
+                                Some((frame_id, args.width, args.height, rgba))
                             }
                             ReceivedFrame::Video {
                                 frame_id, decoded, ..
@@ -2679,75 +2728,86 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         None
                                     }
                                 } else {
-                                    // Hardware surface (e.g. VideoToolbox / D3D11): read BGRA8
-                                    // directly into the pooled `Arc<[u8]>` and swap in-place in
-                                    // parallel stripes — zero intermediate Vec allocation/copy!
+                                    // Hardware surface (macOS VideoToolbox / Windows D3D11):
+                                    // single-pass `FrameSurface::read_rgba_into` directly into the
+                                    // pooled `Arc<[u8]>` slot — zero intermediate BGRA Vec!
                                     rgba_pool
                                         .fill_frame(expected, |dst| {
-                                            decoded.surface.read_bgra_into(dst)?;
-                                            bgra_to_rgba_opaque_in_place(dst);
-                                            Ok::<(), HwError>(())
+                                            decoded.surface.read_rgba_into(dst)
                                         })
                                         .ok()
                                 };
-                                (frame_id, w, h, rgba)
+                                Some((frame_id, w, h, rgba))
+                            }
+                            ReceivedFrame::Audio { .. } => {
+                                // Audio jitter/A-V sync telemetry is already recorded inside
+                                // `UspReceiver`; keep visual FPS cadence unaffected.
+                                None
+                            }
+                            ReceivedFrame::Cursor { .. } => {
+                                // `UspReceiver` has already updated `Compositor::update_cursor`
+                                // and its decoupled LRU cursor cache with 0 framebuffer bytes.
+                                None
                             }
                         };
-                        let frame_prep_us =
-                            u64::try_from(prep_start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
-                        window_frames = window_frames.saturating_add(1);
-                        let dt = window_start.elapsed();
-                        if dt >= Duration::from_millis(250) {
-                            let secs = dt.as_secs_f32().max(0.001);
-                            let inst_fps = (window_frames as f32) / secs;
-                            smoothed_fps = if smoothed_fps <= 0.1 {
-                                inst_fps
-                            } else {
-                                smoothed_fps * 0.5 + inst_fps * 0.5
-                            };
-                            let cur_bytes = receiver.stats().transport.rx_bytes;
-                            let delta_bytes = cur_bytes.saturating_sub(last_rx_bytes);
-                            last_rx_bytes = cur_bytes;
-                            smoothed_kbps = (((delta_bytes as f64) * 8.0)
-                                / (f64::from(secs) * 1000.0))
-                                .round() as u32;
-                            window_frames = 0;
-                            window_start = Instant::now();
-                        } else if smoothed_fps <= 0.1 {
-                            smoothed_fps = (window_frames as f32) / dt.as_secs_f32().max(0.016);
-                        }
+                        if let Some((frame_id, width, height, rgba_opt)) = visual_frame {
+                            let frame_prep_us =
+                                u64::try_from(prep_start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
-                        if let Some(rgba) = rgba_opt {
-                            last_frame_prep_us = frame_prep_us;
-                            let telemetry = build_telemetry(
-                                &receiver,
-                                smoothed_fps,
-                                smoothed_kbps,
-                                frame_prep_us,
-                            );
-                            let bgra_alias = Arc::clone(&rgba);
-                            let decoded = UspDecodedFrame {
-                                request_id: args.request_id,
-                                session_id,
-                                source: args.target.clone(),
-                                frame_id,
-                                width,
-                                height,
-                                logical_width: args.logical_width,
-                                logical_height: args.logical_height,
-                                rgba,
-                                bgra: bgra_alias,
-                                telemetry,
-                            };
-                            if args
-                                .notify_tx
-                                .send(HubNotification::UspStreamFrame(decoded))
-                                .is_err()
-                            {
-                                break;
+                            window_frames = window_frames.saturating_add(1);
+                            let dt = window_start.elapsed();
+                            if dt >= Duration::from_millis(250) {
+                                let secs = dt.as_secs_f32().max(0.001);
+                                let inst_fps = (window_frames as f32) / secs;
+                                smoothed_fps = if smoothed_fps <= 0.1 {
+                                    inst_fps
+                                } else {
+                                    smoothed_fps * 0.5 + inst_fps * 0.5
+                                };
+                                let cur_bytes = receiver.stats().transport.rx_bytes;
+                                let delta_bytes = cur_bytes.saturating_sub(last_rx_bytes);
+                                last_rx_bytes = cur_bytes;
+                                smoothed_kbps = (((delta_bytes as f64) * 8.0)
+                                    / (f64::from(secs) * 1000.0))
+                                    .round() as u32;
+                                window_frames = 0;
+                                window_start = Instant::now();
+                            } else if smoothed_fps <= 0.1 {
+                                smoothed_fps = (window_frames as f32) / dt.as_secs_f32().max(0.016);
                             }
-                            last_telemetry_at = Instant::now();
+
+                            if let Some(rgba) = rgba_opt {
+                                last_frame_prep_us = frame_prep_us;
+                                let telemetry = build_telemetry(
+                                    &receiver,
+                                    smoothed_fps,
+                                    smoothed_kbps,
+                                    frame_prep_us,
+                                );
+                                let bgra_alias = Arc::clone(&rgba);
+                                let decoded = UspDecodedFrame {
+                                    request_id: args.request_id,
+                                    session_id,
+                                    source: args.target.clone(),
+                                    frame_id,
+                                    width,
+                                    height,
+                                    logical_width: args.logical_width,
+                                    logical_height: args.logical_height,
+                                    rgba,
+                                    bgra: bgra_alias,
+                                    telemetry,
+                                };
+                                if args
+                                    .notify_tx
+                                    .send(HubNotification::UspStreamFrame(decoded))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                last_telemetry_at = Instant::now();
+                            }
                         }
                     }
                     Ok(None) => {}

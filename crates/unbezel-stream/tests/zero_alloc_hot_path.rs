@@ -124,15 +124,15 @@ fn zero_alloc_audio_cursor_and_annexb_hot_paths_with_canary() {
             } else {
                 (pcm_2_5ms, AUDIO_SAMPLES_2_5MS)
             };
-            let hdr = AudioFrameHeader {
-                codec_tag: AudioCodecTag::ImaAdpcm,
-                channels: 2,
-                sample_rate_khz: AUDIO_SAMPLE_RATE_KHZ,
-                flags: AUDIO_FLAG_NONE,
+            let hdr = AudioFrameHeader::new(
+                AudioCodecTag::ImaAdpcm,
+                2,
+                AUDIO_SAMPLE_RATE_KHZ,
                 frame_samples,
-                seq: i,
-                capture_ts_us: u32::from(i) * 5_000,
-            };
+                AUDIO_FLAG_NONE,
+                i,
+                u32::from(i) * 5_000,
+            );
             let _ = encode_audio_header_into(&hdr, &mut wire_buf).unwrap();
             let n = adpcm_enc
                 .encode_into(black_box(pcm_in), 2, &mut wire_buf[AUDIO_FRAME_HDR_LEN..])

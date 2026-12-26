@@ -1,36 +1,50 @@
-//! Cross-machine real LAN benchmark for Unbezel USP v1 (`Superbia` Windows RTX 4070 SUPER
+//! Cross-machine real LAN benchmark for Unbezel USP v2 (`Superbia` Windows RTX 4070 SUPER
 //! <-> `Mac` Apple M4 Pro).
 //!
 //! Modes:
-//! - `rtt`: Real cross-machine 0-RTT HKDF + AES-128-GCM encrypted UDP ping-pong RTT (500 pkts)
-//!   + sustained encrypted LAN throughput burst (4,000 x 1452B pkts).
+//! - `rtt`: Real cross-machine 0-RTT HKDF + AES-128-GCM encrypted UDP ping-pong RTT (300 pkts)
+//!   + sustained encrypted LAN throughput burst (3,000 x MTU pkts).
 //! - `desktop-hybrid`: Real cross-machine `SharpDesktop` (`BlitOp` + 4:4:4 `YCoCg-R`) over
 //!   AES-128-GCM LAN UDP across Static IDE, IDE Scroll, and Typing+Popup workloads, verifying
 //!   0 pixel errors (PSNR = inf), real wire kbps, and real cross-machine roundtrip latency.
-//! - `video-hw`: Real cross-machine hardware video pipeline (`WinMfVideoEncoder` NVENC on
-//!   Windows -> AES-128-GCM LAN UDP + Cauchy FEC -> `MacVideoToolboxDecoder` `IOSurface` on macOS).
-//! - `live-dxgi-hybrid`: Real live Windows `DXGI Desktop Duplication` (`DirtyRects` + `MoveRects`)
-//!   -> `UspSender` (`SharpDesktop`) -> encrypted LAN UDP -> `UspReceiver` (`Compositor`).
+//! - `video-hw`: Real bidirectional cross-machine hardware video pipeline (`WinMfVideoEncoder`
+//!   Direct NVENC / MF on Windows <-> `MacVideoToolboxEncoder`/`Decoder` on macOS) supporting
+//!   multi-slice (`--slices 4`), YUV 4:4:4 (`--chroma 444`), 10-bit (`--bit-depth 10`), HDR
+//!   (`--hdr`), controlled packet-drop LTR recovery (`--ltr-test`), Metal zero-copy presentation
+//!   timing (`MacMetalSurfacePresenter`), direct single-pass `read_rgba_into` prep timing, and
+//!   optional concurrent cursor (`--with-cursor`) & audio (`--with-audio`) channels.
+//! - `live-dxgi-hybrid`: Real live Windows `DXGI Desktop Duplication` / macOS `ScreenCaptureKit`
+//!   -> `UspSender` (`HybridAdaptive` / `SharpDesktop`) -> encrypted LAN UDP -> `UspReceiver`.
+//! - `audio-cursor`: Dedicated cross-machine LAN benchmark measuring USP v2 48 kHz stereo 5 ms
+//!   IMA-ADPCM audio track + 16-byte decoupled hardware cursor moves + LRU cursor shape caching.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_lines)]
 
 use std::env;
+use std::f64::consts::TAU;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use unbezel_stream::{
-    CipherSuite, HybridPixelFormat, ReceivedFrame, ReceiverConfig, SenderConfig,
-    SessionCredentials, StreamMode, UspReceiver, UspSender, VideoCodec,
+    AUDIO_SAMPLE_RATE_HZ, AUDIO_SAMPLES_5MS, AudioCodecTag, ChaosDropConfig, ChaosTransport,
+    CipherSuite, CursorShape, HybridPixelFormat, MediaDatagramTransport, ReceivedFrame,
+    ReceiverConfig, SenderConfig, SessionCredentials, StreamMode, UspReceiver, UspSender,
+    VideoCodec, bit_depth_to_wire, chroma_to_wire,
 };
+#[cfg(target_os = "macos")]
+use unbezel_stream_hw::MacMetalSurfacePresenter;
 use unbezel_stream_hw::{
-    CaptureConfig, DecodeConfig, EncodeConfig, SyntheticCaptureSource, VideoCaptureSource,
-    create_hardware_capture, create_hardware_decoder, create_hardware_encoder, monotonic_now_us,
+    BitDepth as HwBitDepth, CaptureConfig, ChromaFormat as HwChromaFormat, DecodeConfig,
+    EncodeConfig, PixelFormat, SyntheticCaptureSource, VideoCaptureSource, create_hardware_capture,
+    create_hardware_decoder, create_hardware_encoder, monotonic_now_us,
 };
 use unbezel_stream_hybrid::workload::DesktopScene;
 use unbezel_stream_transport::{
-    MediaCipher, SessionRole, USP_HEADER_LEN, UdpMediaTransport, UdpTransportConfig, WireHeader,
+    LAN_JUMBO_MTU_BYTES, MediaCipher, MtuConfig, SessionRole, USP_HEADER_LEN, UdpMediaTransport,
+    UdpTransportConfig, WireHeader,
 };
 
 const SHARED_EXPORTER_SECRET: [u8; 32] = [0x5A; 32];
@@ -50,6 +64,7 @@ enum BenchMode {
     DesktopHybrid,
     VideoHw,
     LiveDxgiHybrid,
+    AudioCursor,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +82,13 @@ struct CliArgs {
     fec_m: u8,
     mtu: usize,
     save_png: Option<String>,
+    slices: u8,
+    chroma: HwChromaFormat,
+    bit_depth: HwBitDepth,
+    hdr: bool,
+    ltr_test: bool,
+    with_cursor: bool,
+    with_audio: bool,
 }
 
 fn parse_args() -> CliArgs {
@@ -83,6 +105,14 @@ fn parse_args() -> CliArgs {
     let mut fec_m = 0_u8;
     let mut mtu = 1452_usize;
     let mut save_png = None;
+    let mut slices = 1_u8;
+    let mut chroma = HwChromaFormat::Yuv420;
+    let mut bit_depth = HwBitDepth::Bit8;
+    let mut bit_depth_explicit = false;
+    let mut hdr = false;
+    let mut ltr_test = false;
+    let mut with_cursor = false;
+    let mut with_audio = false;
 
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -111,6 +141,7 @@ fn parse_args() -> CliArgs {
                     Some("desktop-hybrid") => BenchMode::DesktopHybrid,
                     Some("video-hw") => BenchMode::VideoHw,
                     Some("live-dxgi-hybrid") => BenchMode::LiveDxgiHybrid,
+                    Some("audio-cursor") => BenchMode::AudioCursor,
                     other => panic!("invalid --mode: {other:?}"),
                 };
             }
@@ -155,9 +186,46 @@ fn parse_args() -> CliArgs {
                 i += 1;
                 save_png = Some(args[i].clone());
             }
+            "--slices" => {
+                i += 1;
+                slices = args[i].parse::<u8>().expect("valid --slices").clamp(1, 16);
+            }
+            "--chroma" => {
+                i += 1;
+                chroma = match args.get(i).map(String::as_str) {
+                    Some("420" | "yuv420" | "4:2:0") => HwChromaFormat::Yuv420,
+                    Some("444" | "yuv444" | "4:4:4") => HwChromaFormat::Yuv444,
+                    other => panic!("invalid --chroma (expected 420|444): {other:?}"),
+                };
+            }
+            "--bit-depth" => {
+                i += 1;
+                bit_depth_explicit = true;
+                bit_depth = match args.get(i).map(String::as_str) {
+                    Some("8" | "8bit") => HwBitDepth::Bit8,
+                    Some("10" | "10bit") => HwBitDepth::Bit10,
+                    other => panic!("invalid --bit-depth (expected 8|10): {other:?}"),
+                };
+            }
+            "--hdr" => {
+                hdr = true;
+            }
+            "--ltr-test" => {
+                ltr_test = true;
+            }
+            "--with-cursor" => {
+                with_cursor = true;
+            }
+            "--with-audio" => {
+                with_audio = true;
+            }
             other => panic!("unknown arg: {other}"),
         }
         i += 1;
+    }
+
+    if hdr && !bit_depth_explicit {
+        bit_depth = HwBitDepth::Bit10;
     }
 
     CliArgs {
@@ -174,18 +242,128 @@ fn parse_args() -> CliArgs {
         fec_m,
         mtu,
         save_png,
+        slices,
+        chroma,
+        bit_depth,
+        hdr,
+        ltr_test,
+        with_cursor,
+        with_audio,
     }
 }
 
-fn percentile_ms(samples_us: &[u64], pct: f64) -> f64 {
+fn percentile_us(samples_us: &[u64], pct: f64) -> u64 {
     if samples_us.is_empty() {
-        return 0.0;
+        return 0;
     }
     let mut sorted = samples_us.to_vec();
     sorted.sort_unstable();
     let max_idx = sorted.len() - 1;
     let idx = ((max_idx as f64) * pct / 100.0).round() as usize;
-    sorted[idx.min(max_idx)] as f64 / 1000.0
+    sorted[idx.min(max_idx)]
+}
+
+fn percentile_ms(samples_us: &[u64], pct: f64) -> f64 {
+    percentile_us(samples_us, pct) as f64 / 1000.0
+}
+
+fn detect_encoder_backend_kind(debug_str: &str) -> &'static str {
+    if debug_str.contains("backend_kind: \"nvenc_direct\"") {
+        "nvenc_direct"
+    } else if debug_str.contains("backend_kind: \"mf_gpu_nv12\"") {
+        "mf_gpu_nv12"
+    } else if debug_str.contains("backend_kind: \"mf_cpu\"") {
+        "mf_cpu"
+    } else if debug_str.contains("MacVideoToolboxEncoder") {
+        "videotoolbox"
+    } else if debug_str.contains("SyntheticVideoEncoder") {
+        "synthetic"
+    } else {
+        "none"
+    }
+}
+
+fn detect_decoder_backend_kind(debug_str: &str) -> &'static str {
+    if debug_str.contains("MacVideoToolboxDecoder") {
+        "videotoolbox"
+    } else if debug_str.contains("WinMfVideoDecoder") {
+        let async_mft = debug_str.contains("uses_async_mft: true");
+        let gpu_vp = debug_str.contains("uses_gpu_vp: true");
+        match (async_mft, gpu_vp) {
+            (true, true) => "mf_async_gpu",
+            (true, false) => "mf_async_cpu",
+            (false, true) => "mf_sync_gpu",
+            (false, false) => "mf_sync_cpu",
+        }
+    } else if debug_str.contains("SyntheticVideoDecoder") {
+        "synthetic"
+    } else {
+        "none"
+    }
+}
+
+struct OptionalMetalPresenter {
+    #[cfg(target_os = "macos")]
+    inner: Option<MacMetalSurfacePresenter>,
+}
+
+impl OptionalMetalPresenter {
+    fn new() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            inner: MacMetalSurfacePresenter::new().ok(),
+        }
+    }
+
+    fn present_latency_us(&self, surface: &dyn unbezel_stream::FrameSurface) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner
+                .as_ref()
+                .and_then(|p| p.present_surface(surface).ok())
+                .map(|t| t.bind_latency_us)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = surface;
+            None
+        }
+    }
+}
+
+fn cursor_coord(val: usize, bound: u32) -> i16 {
+    let clamped_bound = usize::try_from(bound.clamp(1, i16::MAX as u32)).unwrap_or(1);
+    i16::try_from(val % clamped_bound).unwrap_or(0)
+}
+
+fn build_test_cursor_shape() -> CursorShape {
+    let mut pixels = vec![0u8; 32 * 32 * 4];
+    for y in 0..20usize {
+        for x in 0..=y.min(12) {
+            let off = (y * 32 + x) * 4;
+            let border = x == 0 || x == y.min(12) || y == 19;
+            if border {
+                pixels[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            } else {
+                pixels[off..off + 4].copy_from_slice(&[235, 118, 37, 255]);
+            }
+        }
+    }
+    CursorShape::new(32, 32, 0, 0, pixels).expect("valid test cursor shape")
+}
+
+fn generate_audio_pcm_5ms(frame_idx: usize) -> Vec<i16> {
+    let samples = usize::from(AUDIO_SAMPLES_5MS);
+    let mut pcm = Vec::with_capacity(samples * 2);
+    let base = frame_idx * samples;
+    for i in 0..samples {
+        let t = ((base + i) as f64) / f64::from(AUDIO_SAMPLE_RATE_HZ);
+        let left = ((t * 440.0 * TAU).sin() * 18_000.0) as i16;
+        let right = ((t * 660.0 * TAU).sin() * 16_000.0) as i16;
+        pcm.push(left);
+        pcm.push(right);
+    }
+    pcm
 }
 
 fn count_pixel_errors(expected: &[u8], actual: &[u8]) -> usize {
@@ -747,8 +925,13 @@ struct VideoHwLanReport {
     codec: String,
     resolution: String,
     fps: u32,
+    backend_kind: &'static str,
     gpu_nv12_active: bool,
     gpu_nv12_diag: String,
+    slice_count: u8,
+    chroma_format: &'static str,
+    bit_depth: u8,
+    hdr: bool,
     frames_target: usize,
     frames_processed: usize,
     wall_ms: f64,
@@ -757,10 +940,20 @@ struct VideoHwLanReport {
     encode_or_decode_p99_ms: f64,
     frame_rtt_p50_ms: f64,
     frame_rtt_p99_ms: f64,
+    metal_bind_p50_us: u64,
+    metal_bind_p99_us: u64,
+    rgba_prep_p50_us: u64,
     wire_mbps: f64,
     packets: u64,
     fec_parity_packets: u64,
     fec_recovered_frames: u64,
+    ltr_confirmations: u64,
+    ltr_recoveries: u64,
+    idr_fallbacks: u64,
+    cursor_moves: u64,
+    cursor_wire_bytes: u64,
+    audio_frames: u64,
+    audio_e2e_p50_us: u64,
     iosurface_zero_copy_frames: usize,
     psnr_min_db: f64,
     psnr_avg_db: f64,
@@ -777,17 +970,58 @@ fn run_video_hw_mode(args: &CliArgs) {
         Role::Host => {
             let mut enc_cfg = EncodeConfig::low_latency(width, height, fps, args.codec);
             enc_cfg.bitrate_bps = args.bitrate_mbps * 1_000_000;
+            enc_cfg.slice_count = args.slices;
+            enc_cfg.chroma_format = args.chroma;
+            enc_cfg.bit_depth = args.bit_depth;
+            enc_cfg.hdr = args.hdr;
             let hw_enc = create_hardware_encoder(enc_cfg).expect("create hardware video encoder");
 
             let mut s_cfg = SenderConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
             s_cfg.video_codec = args.codec;
             s_cfg.initial_mtu = args.mtu;
-            s_cfg.min_fec_parity_m = args.fec_m;
+            s_cfg.min_fec_parity_m = if args.ltr_test { 0 } else { args.fec_m };
+            s_cfg.preferred_slices_per_frame = args.slices;
+            s_cfg.chroma_format = chroma_to_wire(args.chroma);
+            s_cfg.bit_depth = bit_depth_to_wire(args.bit_depth);
+            s_cfg.hdr = args.hdr;
             s_cfg.cc.initial_bitrate_bps = u64::from(args.bitrate_mbps) * 1_000_000;
             s_cfg.pool_capacity = 2048;
+            if args.ltr_test {
+                s_cfg.ltr.refresh_interval_frames = 8;
+            }
 
-            let mut sender = UspSender::bind_udp(s_cfg, &creds, args.bind, args.peer, Some(hw_enc))
-                .expect("bind video host");
+            let (mut sender, chaos_opt) = if args.ltr_test {
+                let cipher = creds
+                    .derive_cipher(SessionRole::Initiator)
+                    .expect("derive initiator cipher");
+                let mut udp_cfg = UdpTransportConfig::new(args.bind, args.peer);
+                udp_cfg.poll_mode = s_cfg.poll_mode;
+                udp_cfg.pool_capacity = s_cfg.pool_capacity;
+                udp_cfg.pool_buf_size = s_cfg.initial_mtu.max(LAN_JUMBO_MTU_BYTES);
+                udp_cfg.mtu = MtuConfig {
+                    initial_mtu: s_cfg.initial_mtu,
+                    ..MtuConfig::default()
+                };
+                let udp = Arc::new(UdpMediaTransport::bind(udp_cfg, cipher).expect("bind udp"));
+                let chaos = Arc::new(ChaosTransport::new(
+                    udp as Arc<dyn MediaDatagramTransport>,
+                    ChaosDropConfig::default(),
+                ));
+                let s = UspSender::with_transport(
+                    s_cfg,
+                    Arc::clone(&chaos) as Arc<dyn MediaDatagramTransport>,
+                    None,
+                    Some(hw_enc),
+                )
+                .expect("bind video host with chaos");
+                (s, Some(chaos))
+            } else {
+                let s = UspSender::bind_udp(s_cfg, &creds, args.bind, args.peer, Some(hw_enc))
+                    .expect("bind video host");
+                (s, None)
+            };
+            sender.set_ltr_native_recovery(args.ltr_test);
+            sender.set_audio_codec(AudioCodecTag::ImaAdpcm);
 
             let mut capture =
                 SyntheticCaptureSource::with_resolution(width, height, fps).expect("synth");
@@ -831,13 +1065,24 @@ fn run_video_hw_mode(args: &CliArgs) {
             // Force a clean self-contained IDR (with VPS/SPS/PPS) on frame 0 of the steady window.
             sender.request_keyframe();
 
+            let cursor_shape = args.with_cursor.then(build_test_cursor_shape);
+            let mut cursor_wire_bytes = 0_u64;
+            if let Some(ref shape) = cursor_shape
+                && let Ok(crep) = sender.send_cursor_shape(shape, monotonic_now_us() as u32)
+            {
+                cursor_wire_bytes += crep.wire_bytes as u64;
+            }
+
             let mut enc_us = Vec::with_capacity(args.frames);
             let mut rtt_us = Vec::with_capacity(args.frames);
+            let mut audio_enc_us = Vec::new();
             let wire_start = sender.stats().wire_bytes_sent;
             let pkts_start = sender.stats().packets_sent;
             let par_start = sender.stats().fec_parity_packets_sent;
             let wall_t0 = Instant::now();
             let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+            let drop_trigger_idx = (args.frames / 3).clamp(5, 20);
+            let mut ltr_drop_injected = false;
 
             for (idx, f) in frames.iter().enumerate() {
                 let target_t = wall_t0 + frame_period * (idx as u32);
@@ -845,10 +1090,57 @@ fn run_video_hw_mode(args: &CliArgs) {
                     let _ = sender.poll_feedback();
                     std::thread::sleep(Duration::from_micros(300));
                 }
+                if let Some(ref chaos) = chaos_opt
+                    && !ltr_drop_injected
+                    && idx >= drop_trigger_idx
+                    && sender.stats().ltr_confirmations >= 1
+                {
+                    chaos.set_config(ChaosDropConfig {
+                        seed: 0x1720_2026_CAFE_0001,
+                        random_loss_rate: 1.0,
+                        burst_period_packets: 0,
+                        burst_drop_len: 0,
+                        protect_control: true,
+                    });
+                    ltr_drop_injected = true;
+                }
+
                 let acks_before = sender.stats().feedback_acks_received;
                 let t0 = Instant::now();
                 let rep = sender.send_captured_frame(f).expect("send video frame");
                 enc_us.push(rep.encode_us);
+
+                if let Some(ref chaos) = chaos_opt
+                    && ltr_drop_injected
+                {
+                    chaos.set_config(ChaosDropConfig::default());
+                }
+
+                if let Some(ref shape) = cursor_shape {
+                    let cx = cursor_coord(100 + idx * 5, width);
+                    let cy = cursor_coord(80 + idx * 3, height);
+                    if let Ok(mrep) = sender.send_cursor_move(
+                        cx,
+                        cy,
+                        true,
+                        shape.shape_id,
+                        monotonic_now_us() as u32,
+                    ) {
+                        cursor_wire_bytes += mrep.wire_bytes as u64;
+                    }
+                }
+                if args.with_audio {
+                    let pcm = generate_audio_pcm_5ms(idx);
+                    if let Ok(arep) = sender.send_audio_frame(
+                        &pcm,
+                        2,
+                        AUDIO_SAMPLE_RATE_HZ,
+                        monotonic_now_us() as u32,
+                    ) {
+                        audio_enc_us.push(arep.encode_us);
+                    }
+                }
+
                 // Wait briefly for feedback RTT measurement (non-blocking past 12ms so fps stays real-time).
                 let ack_wait = Instant::now() + Duration::from_millis(12);
                 while Instant::now() < ack_wait {
@@ -865,9 +1157,21 @@ fn run_video_hw_mode(args: &CliArgs) {
             let _ = sender.poll_feedback();
             let stats = sender.stats();
             let enc_dbg = sender.video_encoder_debug().unwrap_or_default();
-            let gpu_nv12_active = enc_dbg.contains("uses_gpu_nv12: true");
+            let backend_kind = detect_encoder_backend_kind(&enc_dbg);
+            let gpu_nv12_active =
+                backend_kind == "nvenc_direct" || enc_dbg.contains("uses_gpu_nv12: true");
             let sent_bytes = stats.wire_bytes_sent.saturating_sub(wire_start);
             let wire_mbps = (sent_bytes as f64) * 8.0 / (wall_ms / 1000.0).max(1e-6) / 1_000_000.0;
+            let audio_e2e_p50_us = if args.with_audio {
+                let half_rtt = if stats.transport.rtt.sample_count > 0 {
+                    u64::from(stats.transport.rtt.p50_us) / 2
+                } else {
+                    percentile_us(&rtt_us, 50.0) / 2
+                };
+                percentile_us(&audio_enc_us, 50.0) + half_rtt
+            } else {
+                0
+            };
 
             let rep = VideoHwLanReport {
                 role: "host",
@@ -875,8 +1179,13 @@ fn run_video_hw_mode(args: &CliArgs) {
                 codec: format!("{:?}", args.codec),
                 resolution: format!("{width}x{height}"),
                 fps,
+                backend_kind,
                 gpu_nv12_active,
                 gpu_nv12_diag: enc_dbg,
+                slice_count: args.slices,
+                chroma_format: args.chroma.as_str(),
+                bit_depth: args.bit_depth.bits(),
+                hdr: args.hdr,
                 frames_target: args.frames,
                 frames_processed: enc_us.len(),
                 wall_ms,
@@ -885,10 +1194,20 @@ fn run_video_hw_mode(args: &CliArgs) {
                 encode_or_decode_p99_ms: percentile_ms(&enc_us, 99.0),
                 frame_rtt_p50_ms: percentile_ms(&rtt_us, 50.0),
                 frame_rtt_p99_ms: percentile_ms(&rtt_us, 99.0),
+                metal_bind_p50_us: 0,
+                metal_bind_p99_us: 0,
+                rgba_prep_p50_us: 0,
                 wire_mbps,
                 packets: stats.packets_sent.saturating_sub(pkts_start),
                 fec_parity_packets: stats.fec_parity_packets_sent.saturating_sub(par_start),
                 fec_recovered_frames: 0,
+                ltr_confirmations: stats.ltr_confirmations,
+                ltr_recoveries: stats.ltr_recoveries,
+                idr_fallbacks: stats.idr_fallbacks,
+                cursor_moves: stats.cursor_moves_sent,
+                cursor_wire_bytes,
+                audio_frames: stats.audio_frames_sent,
+                audio_e2e_p50_us,
                 iosurface_zero_copy_frames: 0,
                 psnr_min_db: 0.0,
                 psnr_avg_db: 0.0,
@@ -898,7 +1217,15 @@ fn run_video_hw_mode(args: &CliArgs) {
             sender.shutdown();
         }
         Role::Client => {
-            let dec_cfg = DecodeConfig::low_latency(width, height, args.codec);
+            let mut dec_cfg = DecodeConfig::low_latency(width, height, args.codec);
+            dec_cfg.chroma_format = args.chroma;
+            dec_cfg.bit_depth = args.bit_depth;
+            dec_cfg.hdr = args.hdr;
+            dec_cfg.output_format = if args.bit_depth == HwBitDepth::Bit10 || args.hdr {
+                PixelFormat::P010
+            } else {
+                PixelFormat::Nv12
+            };
             let hw_dec = create_hardware_decoder(dec_cfg).expect("create hardware video decoder");
 
             let mut r_cfg =
@@ -906,32 +1233,48 @@ fn run_video_hw_mode(args: &CliArgs) {
             r_cfg.max_symbol_bytes = args.mtu;
             r_cfg.reassembler_slots = 32;
             r_cfg.pool_capacity = 2048;
+            if args.ltr_test {
+                r_cfg.feedback_interval = Duration::from_millis(2);
+            }
 
             let mut receiver =
                 UspReceiver::bind_udp(r_cfg, &creds, args.bind, args.peer, Some(hw_dec))
                     .expect("bind video client");
 
-            // Pre-generate reference BGRA frames for exact frame-index-aligned PSNR checks.
+            let metal_presenter = OptionalMetalPresenter::new();
+
+            // Pre-generate reference RGBA frames for exact frame-index-aligned PSNR checks.
             let mut capture =
                 SyntheticCaptureSource::with_resolution(width, height, fps).expect("synth");
             capture.start().expect("start synth");
-            let mut ref_bgra = Vec::with_capacity(args.frames);
+            let mut ref_rgba = Vec::with_capacity(args.frames);
             for _ in 0..args.frames {
                 let f = capture.next_frame(Duration::from_millis(50)).expect("ref");
-                ref_bgra.push(f.surface.read_bgra().expect("read bgra"));
+                ref_rgba.push(f.surface.read_rgba().expect("read rgba"));
             }
             capture.stop().expect("stop synth");
 
+            let mut rgba_buf = vec![0u8; (width as usize) * (height as usize) * 4];
             let mut dec_us = Vec::with_capacity(args.frames);
+            let mut metal_bind_us = Vec::with_capacity(args.frames);
+            let mut rgba_prep_us = Vec::with_capacity(args.frames);
             let mut iosurface_hits = 0_usize;
             let mut psnr_samples = Vec::new();
+            let mut cursor_moves = 0_u64;
+            let mut cursor_wire_bytes = 0_u64;
+            let mut audio_frames = 0_u64;
             let mut first_rx: Option<Instant> = None;
             let mut last_rx: Option<Instant> = None;
 
             // Receive warmup frame(s) (capture_ts_us < 10_000) + steady stream (10_000..10_000+N).
+            let target_rx = if args.ltr_test {
+                args.frames.saturating_sub(1)
+            } else {
+                args.frames
+            };
             let mut steady_rx = 0_usize;
             let overall_deadline = Instant::now() + Duration::from_secs(25);
-            while Instant::now() < overall_deadline && steady_rx < args.frames {
+            while Instant::now() < overall_deadline && steady_rx < target_rx {
                 let timeout = if first_rx.is_some() {
                     Duration::from_millis(1200)
                 } else {
@@ -953,17 +1296,41 @@ fn run_video_hw_mode(args: &CliArgs) {
                         if decoded.surface.is_zero_copy_gpu() {
                             iosurface_hits += 1;
                         }
-                        let sample_idx = (capture_ts_us - 10_000) as usize;
-                        if sample_idx < ref_bgra.len()
-                            && (sample_idx == 0 || sample_idx == 1 || sample_idx.is_multiple_of(20))
-                            && let Ok(dec_bgra) = decoded.surface.read_bgra()
+                        if let Some(bind_us) =
+                            metal_presenter.present_latency_us(decoded.surface.as_ref())
                         {
-                            psnr_samples
-                                .push(compute_rgb_psnr_db(&ref_bgra[sample_idx], &dec_bgra));
+                            metal_bind_us.push(bind_us);
+                        }
+                        let prep_t0 = Instant::now();
+                        let rgba_ok = decoded.surface.read_rgba_into(&mut rgba_buf).is_ok();
+                        if rgba_ok {
+                            rgba_prep_us
+                                .push(u64::try_from(prep_t0.elapsed().as_micros()).unwrap_or(0));
+                            let sample_idx = (capture_ts_us - 10_000) as usize;
+                            if sample_idx < ref_rgba.len()
+                                && (sample_idx == 0
+                                    || sample_idx == 1
+                                    || sample_idx.is_multiple_of(20))
+                            {
+                                psnr_samples
+                                    .push(compute_rgb_psnr_db(&ref_rgba[sample_idx], &rgba_buf));
+                            }
                         }
                         steady_rx += 1;
                     }
-                    Ok(Some(_)) | Err(_) => {}
+                    Ok(Some(ReceivedFrame::Cursor { shape, .. })) => {
+                        if let Some(s) = shape {
+                            cursor_wire_bytes +=
+                                (unbezel_stream::CURSOR_SHAPE_HDR_LEN + s.pixels.len()) as u64;
+                        } else {
+                            cursor_moves += 1;
+                            cursor_wire_bytes += unbezel_stream::CURSOR_MOVE_LEN as u64;
+                        }
+                    }
+                    Ok(Some(ReceivedFrame::Audio { .. })) => {
+                        audio_frames += 1;
+                    }
+                    Ok(Some(ReceivedFrame::Desktop { .. })) | Err(_) => {}
                     Ok(None) => break,
                 }
             }
@@ -972,6 +1339,8 @@ fn run_video_hw_mode(args: &CliArgs) {
                 _ => 1.0,
             };
             let stats = receiver.stats();
+            let dec_dbg = receiver.video_decoder_debug().unwrap_or_default();
+            let backend_kind = detect_decoder_backend_kind(&dec_dbg);
             let psnr_min = psnr_samples.iter().copied().fold(f64::INFINITY, f64::min);
             let psnr_avg = if psnr_samples.is_empty() {
                 0.0
@@ -985,8 +1354,13 @@ fn run_video_hw_mode(args: &CliArgs) {
                 codec: format!("{:?}", args.codec),
                 resolution: format!("{width}x{height}"),
                 fps,
-                gpu_nv12_active: false,
-                gpu_nv12_diag: String::new(),
+                backend_kind,
+                gpu_nv12_active: dec_dbg.contains("uses_gpu_vp: true") || iosurface_hits > 0,
+                gpu_nv12_diag: dec_dbg,
+                slice_count: args.slices,
+                chroma_format: args.chroma.as_str(),
+                bit_depth: args.bit_depth.bits(),
+                hdr: args.hdr,
                 frames_target: args.frames,
                 frames_processed: steady_rx,
                 wall_ms,
@@ -999,10 +1373,20 @@ fn run_video_hw_mode(args: &CliArgs) {
                 encode_or_decode_p99_ms: percentile_ms(&dec_us, 99.0),
                 frame_rtt_p50_ms: 0.0,
                 frame_rtt_p99_ms: 0.0,
+                metal_bind_p50_us: percentile_us(&metal_bind_us, 50.0),
+                metal_bind_p99_us: percentile_us(&metal_bind_us, 99.0),
+                rgba_prep_p50_us: percentile_us(&rgba_prep_us, 50.0),
                 wire_mbps: 0.0,
                 packets: stats.packets_received,
                 fec_parity_packets: 0,
                 fec_recovered_frames: stats.reassembler.frames_fec_recovered,
+                ltr_confirmations: 0,
+                ltr_recoveries: 0,
+                idr_fallbacks: 0,
+                cursor_moves,
+                cursor_wire_bytes,
+                audio_frames,
+                audio_e2e_p50_us: 0,
                 iosurface_zero_copy_frames: iosurface_hits,
                 psnr_min_db: if psnr_min.is_finite() { psnr_min } else { 0.0 },
                 psnr_avg_db: psnr_avg,
@@ -1020,8 +1404,13 @@ struct LiveDxgiReport {
     os: &'static str,
     resolution: String,
     mode: &'static str,
+    backend_kind: &'static str,
     gpu_nv12_active: bool,
     gpu_nv12_diag: String,
+    slice_count: u8,
+    chroma_format: &'static str,
+    bit_depth: u8,
+    hdr: bool,
     duration_ms: f64,
     total_ticks: usize,
     idle_ticks: usize,
@@ -1029,10 +1418,19 @@ struct LiveDxgiReport {
     hybrid_frames: u64,
     video_frames: u64,
     encode_or_decode_p50_ms: f64,
+    metal_bind_p50_us: u64,
+    metal_bind_p99_us: u64,
+    rgba_prep_p50_us: u64,
     wire_bytes: u64,
     avg_kbps: f64,
     blits: usize,
     fec_recovered_frames: u64,
+    ltr_recoveries: u64,
+    idr_fallbacks: u64,
+    cursor_moves: u64,
+    cursor_wire_bytes: u64,
+    audio_frames: u64,
+    audio_e2e_p50_us: u64,
     feedback_acks: u64,
     saved_png: Option<String>,
 }
@@ -1048,7 +1446,7 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             let mut cap = create_hardware_capture(CaptureConfig {
                 display_index: 0,
                 fps,
-                pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
+                pixel_format: PixelFormat::Bgra8,
                 show_cursor: false,
                 ..CaptureConfig::default()
             })
@@ -1070,6 +1468,10 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             // Attach real HW encoder for AutoHybrid (`HybridAdaptive`) oversized-delta fallback!
             let mut enc_cfg = EncodeConfig::low_latency(w, h, fps, args.codec);
             enc_cfg.bitrate_bps = args.bitrate_mbps * 1_000_000;
+            enc_cfg.slice_count = args.slices;
+            enc_cfg.chroma_format = args.chroma;
+            enc_cfg.bit_depth = args.bit_depth;
+            enc_cfg.hdr = args.hdr;
             let hw_enc = create_hardware_encoder(enc_cfg).ok();
             let mode = if hw_enc.is_some() {
                 StreamMode::HybridAdaptive
@@ -1082,11 +1484,17 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             s_cfg.video_codec = args.codec;
             s_cfg.initial_mtu = args.mtu;
             s_cfg.min_fec_parity_m = args.fec_m;
+            s_cfg.preferred_slices_per_frame = args.slices;
+            s_cfg.chroma_format = chroma_to_wire(args.chroma);
+            s_cfg.bit_depth = bit_depth_to_wire(args.bit_depth);
+            s_cfg.hdr = args.hdr;
             s_cfg.cc.initial_bitrate_bps = u64::from(args.bitrate_mbps) * 1_000_000;
             s_cfg.pool_capacity = 4096;
 
             let mut sender = UspSender::bind_udp(s_cfg, &creds, args.bind, args.peer, hw_enc)
                 .expect("bind host");
+            sender.set_ltr_native_recovery(args.ltr_test);
+            sender.set_audio_codec(AudioCodecTag::ImaAdpcm);
 
             // Handshake with initial live desktop keyframe (routes via HW video or chunked tiles).
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -1113,6 +1521,14 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             std::thread::sleep(Duration::from_millis(30));
             let _ = sender.poll_feedback();
 
+            let cursor_shape = args.with_cursor.then(build_test_cursor_shape);
+            let mut cursor_wire_bytes = 0_u64;
+            if let Some(ref shape) = cursor_shape
+                && let Ok(crep) = sender.send_cursor_shape(shape, monotonic_now_us() as u32)
+            {
+                cursor_wire_bytes += crep.wire_bytes as u64;
+            }
+
             // Stream live desktop for `args.frames` ticks (e.g. 180 ticks = 3s @ 60Hz).
             let wire_start = sender.stats().wire_bytes_sent;
             let hybrid_start = sender.stats().hybrid_frames_sent;
@@ -1122,30 +1538,52 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             let mut active_frames = 0_usize;
             let mut blits = 0_usize;
             let mut enc_us = Vec::with_capacity(args.frames);
+            let mut audio_enc_us = Vec::new();
 
-            for _ in 0..args.frames {
+            for tick in 0..args.frames {
                 let _ = sender.poll_feedback();
                 match cap.next_frame(Duration::from_millis(16)) {
                     Ok(f) => {
                         if f.is_idle {
                             idle_ticks += 1;
-                            continue;
-                        }
-                        let rep = sender.send_captured_frame(&f).expect("send live");
-                        if rep.is_idle {
-                            idle_ticks += 1;
                         } else {
-                            active_frames += 1;
-                            blits += rep.blit_count;
-                            enc_us.push(rep.encode_us);
+                            let rep = sender.send_captured_frame(&f).expect("send live");
+                            if rep.is_idle {
+                                idle_ticks += 1;
+                            } else {
+                                active_frames += 1;
+                                blits += rep.blit_count;
+                                enc_us.push(rep.encode_us);
+                            }
                         }
                     }
-                    Err(unbezel_stream_hw::HwError::Timeout(_)) => {
+                    Err(_) => {
                         // DXGI reported 0 screen updates during 16ms -> true 0 B/s idle!
                         idle_ticks += 1;
                     }
-                    Err(_) => {
-                        idle_ticks += 1;
+                }
+                if let Some(ref shape) = cursor_shape {
+                    let cx = cursor_coord(120 + tick * 4, w);
+                    let cy = cursor_coord(90 + tick * 2, h);
+                    if let Ok(mrep) = sender.send_cursor_move(
+                        cx,
+                        cy,
+                        true,
+                        shape.shape_id,
+                        monotonic_now_us() as u32,
+                    ) {
+                        cursor_wire_bytes += mrep.wire_bytes as u64;
+                    }
+                }
+                if args.with_audio {
+                    let pcm = generate_audio_pcm_5ms(tick);
+                    if let Ok(arep) = sender.send_audio_frame(
+                        &pcm,
+                        2,
+                        AUDIO_SAMPLE_RATE_HZ,
+                        monotonic_now_us() as u32,
+                    ) {
+                        audio_enc_us.push(arep.encode_us);
                     }
                 }
             }
@@ -1154,9 +1592,16 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             let _ = sender.poll_feedback();
             let stats = sender.stats();
             let enc_dbg = sender.video_encoder_debug().unwrap_or_default();
-            let gpu_nv12_active = enc_dbg.contains("uses_gpu_nv12: true");
+            let backend_kind = detect_encoder_backend_kind(&enc_dbg);
+            let gpu_nv12_active =
+                backend_kind == "nvenc_direct" || enc_dbg.contains("uses_gpu_nv12: true");
             let sent = stats.wire_bytes_sent.saturating_sub(wire_start);
             let avg_kbps = (sent as f64) * 8.0 / (dur_ms / 1000.0).max(1e-6) / 1000.0;
+            let audio_e2e_p50_us = if args.with_audio {
+                percentile_us(&audio_enc_us, 50.0) + u64::from(stats.transport.rtt.p50_us) / 2
+            } else {
+                0
+            };
             let rep = LiveDxgiReport {
                 role: "host",
                 os: env::consts::OS,
@@ -1166,8 +1611,13 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                 } else {
                     "SharpDesktop"
                 },
+                backend_kind,
                 gpu_nv12_active,
                 gpu_nv12_diag: enc_dbg,
+                slice_count: args.slices,
+                chroma_format: args.chroma.as_str(),
+                bit_depth: args.bit_depth.bits(),
+                hdr: args.hdr,
                 duration_ms: dur_ms,
                 total_ticks: args.frames,
                 idle_ticks,
@@ -1175,10 +1625,19 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                 hybrid_frames: stats.hybrid_frames_sent.saturating_sub(hybrid_start),
                 video_frames: stats.video_frames_sent.saturating_sub(video_start),
                 encode_or_decode_p50_ms: percentile_ms(&enc_us, 50.0),
+                metal_bind_p50_us: 0,
+                metal_bind_p99_us: 0,
+                rgba_prep_p50_us: 0,
                 wire_bytes: sent,
                 avg_kbps,
                 blits,
                 fec_recovered_frames: 0,
+                ltr_recoveries: stats.ltr_recoveries,
+                idr_fallbacks: stats.idr_fallbacks,
+                cursor_moves: stats.cursor_moves_sent,
+                cursor_wire_bytes,
+                audio_frames: stats.audio_frames_sent,
+                audio_e2e_p50_us,
                 feedback_acks: stats.feedback_acks_received,
                 saved_png: None,
             };
@@ -1187,7 +1646,15 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             sender.shutdown();
         }
         Role::Client => {
-            let dec_cfg = DecodeConfig::low_latency(width, height, args.codec);
+            let mut dec_cfg = DecodeConfig::low_latency(width, height, args.codec);
+            dec_cfg.chroma_format = args.chroma;
+            dec_cfg.bit_depth = args.bit_depth;
+            dec_cfg.hdr = args.hdr;
+            dec_cfg.output_format = if args.bit_depth == HwBitDepth::Bit10 || args.hdr {
+                PixelFormat::P010
+            } else {
+                PixelFormat::Nv12
+            };
             let hw_dec = create_hardware_decoder(dec_cfg).ok();
             let mode = if hw_dec.is_some() {
                 StreamMode::HybridAdaptive
@@ -1203,8 +1670,16 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             let mut receiver = UspReceiver::bind_udp(r_cfg, &creds, args.bind, args.peer, hw_dec)
                 .expect("bind live client");
 
+            let metal_presenter = OptionalMetalPresenter::new();
+
+            let mut rgba_buf = vec![0u8; (width as usize) * (height as usize) * 4];
             let mut active_frames = 0_usize;
             let mut dec_us = Vec::new();
+            let mut metal_bind_us = Vec::new();
+            let mut rgba_prep_us = Vec::new();
+            let mut cursor_moves = 0_u64;
+            let mut cursor_wire_bytes = 0_u64;
+            let mut audio_frames = 0_u64;
             let mut first_received: Option<Instant> = None;
             let mut saved = None;
             let overall = Instant::now() + Duration::from_secs(20);
@@ -1239,21 +1714,43 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                         first_received.get_or_insert_with(Instant::now);
                         active_frames += 1;
                         dec_us.push(decoded.decode_latency_us);
-                        if saved.is_none()
-                            && let Some(ref path) = args.save_png
-                            && let Ok(bgra) = decoded.surface.read_bgra()
+                        if let Some(bind_us) =
+                            metal_presenter.present_latency_us(decoded.surface.as_ref())
                         {
-                            let mut rgba = Vec::with_capacity(bgra.len());
-                            for &[b, g, r, a] in bgra.as_chunks::<4>().0 {
-                                rgba.extend_from_slice(&[r, g, b, a]);
-                            }
-                            if let Ok(png) =
-                                unbezel_platform::capture::encode_rgba_png(width, height, &rgba)
+                            metal_bind_us.push(bind_us);
+                        }
+                        let needed = (decoded.width as usize) * (decoded.height as usize) * 4;
+                        if rgba_buf.len() != needed {
+                            rgba_buf.resize(needed, 0);
+                        }
+                        let prep_t0 = Instant::now();
+                        if decoded.surface.read_rgba_into(&mut rgba_buf).is_ok() {
+                            rgba_prep_us
+                                .push(u64::try_from(prep_t0.elapsed().as_micros()).unwrap_or(0));
+                            if saved.is_none()
+                                && let Some(ref path) = args.save_png
+                                && let Ok(png) = unbezel_platform::capture::encode_rgba_png(
+                                    decoded.width,
+                                    decoded.height,
+                                    &rgba_buf,
+                                )
                                 && std::fs::write(path, png).is_ok()
                             {
                                 saved = Some(path.clone());
                             }
                         }
+                    }
+                    Ok(Some(ReceivedFrame::Cursor { shape, .. })) => {
+                        if let Some(s) = shape {
+                            cursor_wire_bytes +=
+                                (unbezel_stream::CURSOR_SHAPE_HDR_LEN + s.pixels.len()) as u64;
+                        } else {
+                            cursor_moves += 1;
+                            cursor_wire_bytes += unbezel_stream::CURSOR_MOVE_LEN as u64;
+                        }
+                    }
+                    Ok(Some(ReceivedFrame::Audio { .. })) => {
+                        audio_frames += 1;
                     }
                     Err(_) => {}
                     Ok(None) => break,
@@ -1261,6 +1758,8 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             }
             let dur_ms = first_received.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
             let stats = receiver.stats();
+            let dec_dbg = receiver.video_decoder_debug().unwrap_or_default();
+            let backend_kind = detect_decoder_backend_kind(&dec_dbg);
             let rep = LiveDxgiReport {
                 role: "client",
                 os: env::consts::OS,
@@ -1270,8 +1769,13 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                 } else {
                     "SharpDesktop"
                 },
-                gpu_nv12_active: false,
-                gpu_nv12_diag: String::new(),
+                backend_kind,
+                gpu_nv12_active: dec_dbg.contains("uses_gpu_vp: true"),
+                gpu_nv12_diag: dec_dbg,
+                slice_count: args.slices,
+                chroma_format: args.chroma.as_str(),
+                bit_depth: args.bit_depth.bits(),
+                hdr: args.hdr,
                 duration_ms: dur_ms,
                 total_ticks: args.frames,
                 idle_ticks: 0,
@@ -1279,12 +1783,248 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
                 hybrid_frames: stats.hybrid_frames_applied,
                 video_frames: stats.video_frames_decoded,
                 encode_or_decode_p50_ms: percentile_ms(&dec_us, 50.0),
+                metal_bind_p50_us: percentile_us(&metal_bind_us, 50.0),
+                metal_bind_p99_us: percentile_us(&metal_bind_us, 99.0),
+                rgba_prep_p50_us: percentile_us(&rgba_prep_us, 50.0),
                 wire_bytes: 0,
                 avg_kbps: 0.0,
                 blits: 0,
                 fec_recovered_frames: stats.reassembler.frames_fec_recovered,
+                ltr_recoveries: 0,
+                idr_fallbacks: 0,
+                cursor_moves,
+                cursor_wire_bytes,
+                audio_frames,
+                audio_e2e_p50_us: stats.audio_frames_received.min(1)
+                    * (stats.av_sync_skew_us.abs() as u64),
                 feedback_acks: stats.feedback_acks_sent,
                 saved_png: saved,
+            };
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            receiver.shutdown();
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AudioCursorLanReport {
+    role: &'static str,
+    os: &'static str,
+    audio_frames: u64,
+    audio_wire_bytes: u64,
+    audio_kbps: f64,
+    audio_encode_p50_us: u64,
+    audio_e2e_p50_us: u64,
+    audio_plc_frames: u64,
+    av_sync_skew_us: f64,
+    cursor_moves: u64,
+    cursor_shapes: u64,
+    cursor_cache_hits: u64,
+    cursor_wire_bytes: u64,
+    rtt_p50_us: u64,
+    rtt_p99_us: u64,
+    feedback_acks: u64,
+}
+
+fn run_audio_cursor_mode(args: &CliArgs) {
+    let creds = shared_creds(5);
+    let count = args.frames.max(60);
+
+    match args.role {
+        Role::Host => {
+            let mut s_cfg = SenderConfig::new(640, 360, 60, StreamMode::SharpDesktop);
+            s_cfg.initial_mtu = args.mtu;
+            s_cfg.pool_capacity = 2048;
+
+            let mut sender =
+                UspSender::bind_udp(s_cfg, &creds, args.bind, args.peer, None).expect("bind host");
+            sender.set_audio_codec(AudioCodecTag::ImaAdpcm);
+
+            let cursor_shape = build_test_cursor_shape();
+            let warmup_pcm = generate_audio_pcm_5ms(0);
+            // Handshake: send warmup cursor move + audio frame until Client returns FeedbackAck.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut synced = false;
+            while Instant::now() < deadline {
+                let _ = sender.send_cursor_move(0, 0, true, 0, monotonic_now_us() as u32);
+                let _ = sender.send_audio_frame(
+                    &warmup_pcm,
+                    2,
+                    AUDIO_SAMPLE_RATE_HZ,
+                    monotonic_now_us() as u32,
+                );
+                let wait_end = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < wait_end {
+                    let _ = sender.poll_feedback();
+                    if sender.stats().feedback_acks_received > 0 {
+                        synced = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if synced {
+                    break;
+                }
+            }
+            assert!(
+                synced,
+                "timed out waiting for audio-cursor client FeedbackAck"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = sender.poll_feedback();
+
+            // Upload shape twice: first is a miss, second proves sender LRU cache hit (0 wire bytes).
+            let mut cursor_wire_bytes = 0_u64;
+            let s1 = sender
+                .send_cursor_shape(&cursor_shape, monotonic_now_us() as u32)
+                .expect("send cursor shape 1");
+            cursor_wire_bytes += s1.wire_bytes as u64;
+            let s2 = sender
+                .send_cursor_shape(&cursor_shape, monotonic_now_us() as u32)
+                .expect("send cursor shape 2");
+            assert!(s2.cache_hit && s2.wire_bytes == 0);
+
+            let mut audio_enc_us = Vec::with_capacity(count);
+            let mut rtt_us = Vec::with_capacity(count);
+            let mut audio_wire_bytes = 0_u64;
+            let audio_sent_before = sender.stats().audio_frames_sent;
+            let cursor_moves_before = sender.stats().cursor_moves_sent;
+            let wall_t0 = Instant::now();
+            let audio_period = Duration::from_millis(5);
+
+            for idx in 0..count {
+                let target_t = wall_t0 + audio_period * (idx as u32);
+                while Instant::now() < target_t {
+                    let _ = sender.poll_feedback();
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                let acks_before = sender.stats().feedback_acks_received;
+                let t0 = Instant::now();
+                let pcm = generate_audio_pcm_5ms(idx + 1);
+                let arep = sender
+                    .send_audio_frame(&pcm, 2, AUDIO_SAMPLE_RATE_HZ, monotonic_now_us() as u32)
+                    .expect("send audio frame");
+                audio_enc_us.push(arep.encode_us);
+                audio_wire_bytes += arep.wire_bytes as u64;
+
+                let cx = cursor_coord(100 + idx * 4, 1920);
+                let cy = cursor_coord(80 + idx * 2, 1080);
+                let mrep = sender
+                    .send_cursor_move(
+                        cx,
+                        cy,
+                        true,
+                        cursor_shape.shape_id,
+                        monotonic_now_us() as u32,
+                    )
+                    .expect("send cursor move");
+                cursor_wire_bytes += mrep.wire_bytes as u64;
+
+                let ack_wait = Instant::now() + Duration::from_millis(4);
+                while Instant::now() < ack_wait {
+                    let _ = sender.poll_feedback();
+                    if sender.stats().feedback_acks_received > acks_before {
+                        rtt_us.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(0));
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+            let elapsed_s = wall_t0.elapsed().as_secs_f64().max(1e-6);
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = sender.poll_feedback();
+            let stats = sender.stats();
+            let rtt_p50_us = if stats.transport.rtt.sample_count > 0 {
+                u64::from(stats.transport.rtt.p50_us)
+            } else {
+                percentile_us(&rtt_us, 50.0)
+            };
+            let rtt_p99_us = if stats.transport.rtt.sample_count > 0 {
+                u64::from(stats.transport.rtt.p99_us)
+            } else {
+                percentile_us(&rtt_us, 99.0)
+            };
+            let audio_encode_p50_us = percentile_us(&audio_enc_us, 50.0);
+            let rep = AudioCursorLanReport {
+                role: "host",
+                os: env::consts::OS,
+                audio_frames: stats.audio_frames_sent.saturating_sub(audio_sent_before),
+                audio_wire_bytes,
+                audio_kbps: (audio_wire_bytes as f64) * 8.0 / elapsed_s / 1000.0,
+                audio_encode_p50_us,
+                audio_e2e_p50_us: audio_encode_p50_us + (rtt_p50_us / 2),
+                audio_plc_frames: 0,
+                av_sync_skew_us: 0.0,
+                cursor_moves: stats.cursor_moves_sent.saturating_sub(cursor_moves_before),
+                cursor_shapes: stats.cursor_shapes_sent,
+                cursor_cache_hits: stats.cursor_cache_hits,
+                cursor_wire_bytes,
+                rtt_p50_us,
+                rtt_p99_us,
+                feedback_acks: stats.feedback_acks_received,
+            };
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            sender.shutdown();
+        }
+        Role::Client => {
+            let mut r_cfg = ReceiverConfig::new(640, 360, 60, StreamMode::SharpDesktop);
+            r_cfg.max_symbol_bytes = args.mtu;
+            r_cfg.feedback_interval = Duration::from_millis(2);
+            r_cfg.pool_capacity = 2048;
+
+            let mut receiver = UspReceiver::bind_udp(r_cfg, &creds, args.bind, args.peer, None)
+                .expect("bind audio-cursor client");
+
+            let mut audio_frames = 0_u64;
+            let mut cursor_moves = 0_u64;
+            let mut cursor_shapes = 0_u64;
+            let mut cursor_wire_bytes = 0_u64;
+            let mut first_rx: Option<Instant> = None;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                let wait = if first_rx.is_some() {
+                    Duration::from_millis(600)
+                } else {
+                    Duration::from_secs(15)
+                };
+                match receiver.poll_frame(wait) {
+                    Ok(Some(ReceivedFrame::Audio { .. })) => {
+                        first_rx.get_or_insert_with(Instant::now);
+                        audio_frames += 1;
+                    }
+                    Ok(Some(ReceivedFrame::Cursor { shape, .. })) => {
+                        first_rx.get_or_insert_with(Instant::now);
+                        if let Some(s) = shape {
+                            cursor_shapes += 1;
+                            cursor_wire_bytes +=
+                                (unbezel_stream::CURSOR_SHAPE_HDR_LEN + s.pixels.len()) as u64;
+                        } else {
+                            cursor_moves += 1;
+                            cursor_wire_bytes += unbezel_stream::CURSOR_MOVE_LEN as u64;
+                        }
+                    }
+                    Ok(Some(_)) | Err(_) => {}
+                    Ok(None) => break,
+                }
+            }
+            let stats = receiver.stats();
+            let rep = AudioCursorLanReport {
+                role: "client",
+                os: env::consts::OS,
+                audio_frames,
+                audio_wire_bytes: 0,
+                audio_kbps: 0.0,
+                audio_encode_p50_us: 0,
+                audio_e2e_p50_us: 0,
+                audio_plc_frames: stats.audio_plc_frames,
+                av_sync_skew_us: stats.av_sync_skew_us,
+                cursor_moves,
+                cursor_shapes,
+                cursor_cache_hits: receiver.cursor_cache().hits(),
+                cursor_wire_bytes,
+                rtt_p50_us: u64::from(stats.transport.rtt.p50_us),
+                rtt_p99_us: u64::from(stats.transport.rtt.p99_us),
+                feedback_acks: stats.feedback_acks_sent,
             };
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
             receiver.shutdown();
@@ -1299,5 +2039,6 @@ fn main() {
         BenchMode::DesktopHybrid => run_desktop_hybrid_mode(&args),
         BenchMode::VideoHw => run_video_hw_mode(&args),
         BenchMode::LiveDxgiHybrid => run_live_dxgi_hybrid_mode(&args),
+        BenchMode::AudioCursor => run_audio_cursor_mode(&args),
     }
 }

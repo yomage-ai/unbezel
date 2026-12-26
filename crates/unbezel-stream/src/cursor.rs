@@ -8,20 +8,17 @@
 //!   transmitted only on sender LRU shape cache misses.
 
 use unbezel_stream_hybrid::compositor::CursorShape;
+pub use unbezel_stream_proto::{
+    CURSOR_MOVE_LEN, CURSOR_SHAPE_HDR_LEN, CursorPacket, CursorPacketKind,
+};
 
 use crate::error::{StreamError, StreamResult};
 
-/// Fixed wire byte length of a [`CursorPacket::Move`] payload (`16` bytes).
-pub const CURSOR_MOVE_LEN: usize = 16;
-
-/// Fixed wire header byte length of a [`CursorPacket::Shape`] payload (`20` bytes).
-pub const CURSOR_SHAPE_HDR_LEN: usize = 20;
-
 /// Wire discriminant byte for [`CursorPacket::Move`].
-pub const CURSOR_KIND_MOVE: u8 = 0;
+pub const CURSOR_KIND_MOVE: u8 = CursorPacketKind::Move.as_u8();
 
 /// Wire discriminant byte for [`CursorPacket::Shape`].
-pub const CURSOR_KIND_SHAPE: u8 = 1;
+pub const CURSOR_KIND_SHAPE: u8 = CursorPacketKind::Shape.as_u8();
 
 /// Default LRU cache capacity matching `unbezel_stream_hybrid::compositor::Compositor`.
 pub const DEFAULT_CURSOR_CACHE_CAPACITY: usize = 32;
@@ -34,46 +31,8 @@ const CURSOR_COMPRESS_RAW: u8 = 0x00;
 /// Inner compression tag byte inside `compressed_bgra[0]`: 32-bit pixel RLE.
 const CURSOR_COMPRESS_RLE: u8 = 0x01;
 
-/// Zero-allocation borrowed wire view of a decoded `PacketType::CursorShape` payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CursorPacket<'a> {
-    /// Fixed 16-byte compact cursor position/visibility update (0 screen bytes).
-    Move {
-        /// Cursor X coordinate in framebuffer pixels.
-        x: i16,
-        /// Cursor Y coordinate in framebuffer pixels.
-        y: i16,
-        /// Whether the cursor is visible.
-        visible: bool,
-        /// Active 64-bit cursor shape cache ID (`0` if unchanged / unspecified).
-        shape_id: u64,
-    },
-    /// 20-byte cursor shape header + compressed 32-bpp BGRA bitmap payload.
-    Shape {
-        /// Deterministic 64-bit cursor shape hash ID.
-        shape_id: u64,
-        /// Cursor bitmap width in pixels.
-        width: u16,
-        /// Cursor bitmap height in pixels.
-        height: u16,
-        /// Hotspot X offset in pixels.
-        hotspot_x: u16,
-        /// Hotspot Y offset in pixels.
-        hotspot_y: u16,
-        /// Compressed BGRA payload (`compressed_bgra.len() <= u16::MAX`).
-        compressed_bgra: &'a [u8],
-    },
-}
-
-/// Encodes a fixed 16-byte [`CursorPacket::Move`] directly into `buf` with zero heap allocations.
-///
-/// Exact Little-Endian layout (`CURSOR_MOVE_LEN = 16`):
-/// - `[0]` `kind = 0`
-/// - `[1]` `visible` (`0` or `1`)
-/// - `[2..4]` `reserved = 0`
-/// - `[4..6]` `x: i16` LE
-/// - `[6..8]` `y: i16` LE
-/// - `[8..16]` `shape_id: u64` LE
+/// Encodes a fixed 16-byte [`CursorPacket::Move`] directly into `buf` with zero heap allocations,
+/// delegating wire encoding directly to `unbezel-stream-proto`.
 #[inline]
 pub fn encode_cursor_move_into(
     x: i16,
@@ -82,20 +41,13 @@ pub fn encode_cursor_move_into(
     shape_id: u64,
     buf: &mut [u8],
 ) -> StreamResult<usize> {
-    if buf.len() < CURSOR_MOVE_LEN {
-        return Err(StreamError::InvalidConfig(
-            "buffer shorter than 16-byte CursorPacket::Move",
-        ));
-    }
-    let out = &mut buf[..CURSOR_MOVE_LEN];
-    out[0] = CURSOR_KIND_MOVE;
-    out[1] = u8::from(visible);
-    out[2] = 0;
-    out[3] = 0;
-    out[4..6].copy_from_slice(&x.to_le_bytes());
-    out[6..8].copy_from_slice(&y.to_le_bytes());
-    out[8..16].copy_from_slice(&shape_id.to_le_bytes());
-    Ok(CURSOR_MOVE_LEN)
+    let pkt = CursorPacket::Move {
+        x,
+        y,
+        visible,
+        shape_id,
+    };
+    unbezel_stream_proto::encode_cursor_packet_into(&pkt, buf).map_err(StreamError::from)
 }
 
 /// Validates cursor dimensions (`1..=256`) and exact `width * height * 4` BGRA byte length.
@@ -120,108 +72,43 @@ pub fn validate_cursor_shape(shape: &CursorShape) -> StreamResult<()> {
 }
 
 /// Encodes a 20-byte [`CursorPacket::Shape`] header + `compressed_bgra` into `dst` (reusing
-/// `dst`'s existing capacity for zero steady-state allocations).
-///
-/// Exact Little-Endian header layout (`CURSOR_SHAPE_HDR_LEN = 20`):
-/// - `[0]` `kind = 1`
-/// - `[1]` `flags = 0`
-/// - `[2..4]` `payload_len: u16` LE
-/// - `[4..6]` `width: u16` LE
-/// - `[6..8]` `height: u16` LE
-/// - `[8..16]` `shape_id: u64` LE
-/// - `[16..18]` `hotspot_x: u16` LE
-/// - `[18..20]` `hotspot_y: u16` LE
-/// - `[20..20+payload_len]` `compressed_bgra`
+/// `dst`'s existing capacity for zero steady-state allocations), delegating wire encoding
+/// directly to `unbezel-stream-proto`.
 pub fn encode_cursor_shape_into(
     shape: &CursorShape,
     compressed_bgra: &[u8],
     dst: &mut Vec<u8>,
 ) -> StreamResult<usize> {
     validate_cursor_shape(shape)?;
-    let payload_len = u16::try_from(compressed_bgra.len())
+    let _ = u16::try_from(compressed_bgra.len())
         .map_err(|_| StreamError::InvalidConfig("compressed cursor bitmap exceeds 65535 bytes"))?;
     let total = CURSOR_SHAPE_HDR_LEN + compressed_bgra.len();
-    dst.clear();
-    dst.resize(CURSOR_SHAPE_HDR_LEN, 0);
-    dst[0] = CURSOR_KIND_SHAPE;
-    dst[1] = 0;
-    dst[2..4].copy_from_slice(&payload_len.to_le_bytes());
-    dst[4..6].copy_from_slice(&shape.width.to_le_bytes());
-    dst[6..8].copy_from_slice(&shape.height.to_le_bytes());
-    dst[8..16].copy_from_slice(&shape.shape_id.to_le_bytes());
-    dst[16..18].copy_from_slice(&shape.hotspot_x.to_le_bytes());
-    dst[18..20].copy_from_slice(&shape.hotspot_y.to_le_bytes());
-    dst.extend_from_slice(compressed_bgra);
-    Ok(total)
+    dst.resize(total, 0);
+    let pkt = CursorPacket::Shape {
+        shape_id: shape.shape_id,
+        width: shape.width,
+        height: shape.height,
+        hotspot_x: shape.hotspot_x,
+        hotspot_y: shape.hotspot_y,
+        compressed_bgra,
+    };
+    unbezel_stream_proto::encode_cursor_packet_into(&pkt, &mut dst[..total])
+        .map_err(StreamError::from)
 }
 
-/// Decodes a [`CursorPacket`] directly from a wire payload slice with zero heap allocations.
+/// Decodes a [`CursorPacket`] directly from a wire payload slice with zero heap allocations,
+/// delegating wire parsing directly to `unbezel-stream-proto` and validating cursor dimensions.
 pub fn decode_cursor_packet(buf: &[u8]) -> StreamResult<CursorPacket<'_>> {
-    if buf.is_empty() {
-        return Err(StreamError::CorruptPayload("empty CursorPacket payload"));
+    let pkt = unbezel_stream_proto::decode_cursor_packet(buf)
+        .map_err(|_| StreamError::CorruptPayload("invalid or truncated CursorPacket"))?;
+    if let CursorPacket::Shape { width, height, .. } = pkt
+        && (width == 0 || height == 0 || width > MAX_CURSOR_DIM || height > MAX_CURSOR_DIM)
+    {
+        return Err(StreamError::CorruptPayload(
+            "CursorPacket::Shape dimensions out of range",
+        ));
     }
-    match buf[0] {
-        CURSOR_KIND_MOVE => {
-            if buf.len() < CURSOR_MOVE_LEN {
-                return Err(StreamError::CorruptPayload("truncated CursorPacket::Move"));
-            }
-            let visible = match buf[1] {
-                0 => false,
-                1 => true,
-                _ => {
-                    return Err(StreamError::CorruptPayload(
-                        "invalid boolean byte in CursorPacket::Move.visible",
-                    ));
-                }
-            };
-            let x = i16::from_le_bytes([buf[4], buf[5]]);
-            let y = i16::from_le_bytes([buf[6], buf[7]]);
-            let shape_id = u64::from_le_bytes([
-                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-            ]);
-            Ok(CursorPacket::Move {
-                x,
-                y,
-                visible,
-                shape_id,
-            })
-        }
-        CURSOR_KIND_SHAPE => {
-            if buf.len() < CURSOR_SHAPE_HDR_LEN {
-                return Err(StreamError::CorruptPayload(
-                    "truncated CursorPacket::Shape header",
-                ));
-            }
-            let payload_len = usize::from(u16::from_le_bytes([buf[2], buf[3]]));
-            let width = u16::from_le_bytes([buf[4], buf[5]]);
-            let height = u16::from_le_bytes([buf[6], buf[7]]);
-            let shape_id = u64::from_le_bytes([
-                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-            ]);
-            let hotspot_x = u16::from_le_bytes([buf[16], buf[17]]);
-            let hotspot_y = u16::from_le_bytes([buf[18], buf[19]]);
-            if width == 0 || height == 0 || width > MAX_CURSOR_DIM || height > MAX_CURSOR_DIM {
-                return Err(StreamError::CorruptPayload(
-                    "CursorPacket::Shape dimensions out of range",
-                ));
-            }
-            let end = CURSOR_SHAPE_HDR_LEN + payload_len;
-            if buf.len() < end {
-                return Err(StreamError::CorruptPayload(
-                    "truncated CursorPacket::Shape compressed_bgra",
-                ));
-            }
-            Ok(CursorPacket::Shape {
-                shape_id,
-                width,
-                height,
-                hotspot_x,
-                hotspot_y,
-                compressed_bgra: &buf[CURSOR_SHAPE_HDR_LEN..end],
-            })
-        }
-        _ => Err(StreamError::CorruptPayload("unknown CursorPacket kind")),
-    }
+    Ok(pkt)
 }
 
 /// Compresses a 32-bpp BGRA cursor bitmap into `out` using fast 4-byte pixel RLE (falling back

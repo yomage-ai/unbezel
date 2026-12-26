@@ -6,11 +6,12 @@ use std::time::Duration;
 use unbezel_stream_core::{
     CcSnapshot, LtrConfig, MAX_DATA_K, MAX_PARITY_M, ReassemblerStats, UspCcConfig, VsyncPllConfig,
 };
-use unbezel_stream_hw::VideoCodec;
+use unbezel_stream_hw::{BitDepth as HwBitDepth, ChromaFormat as HwChromaFormat, VideoCodec};
 use unbezel_stream_hybrid::{HybridConfig, tile::PixelFormat as HybridPixelFormat};
 use unbezel_stream_proto::{
-    AudioConfig, CipherSuite, CodecMode, MAX_STREAM_ID, StreamAccept, StreamCapabilities,
-    StreamMode, StreamOffer, StreamRejectReason, TransportMode, USP_VERSION,
+    AudioConfig, BitDepth, ChromaFormat, CipherSuite, CodecMode,
+    DEFAULT_PREFERRED_SLICES_PER_FRAME, MAX_SLICE_ID, MAX_STREAM_ID, StreamAccept,
+    StreamCapabilities, StreamMode, StreamOffer, StreamRejectReason, TransportMode, USP_VERSION,
 };
 use unbezel_stream_transport::{
     CipherSuite as TransportCipherSuite, MediaCipher, PollMode, SAFE_ETHERNET_MTU, SessionRole,
@@ -78,6 +79,19 @@ pub fn build_stream_offer(
     audio: Option<AudioConfig>,
 ) -> StreamResult<StreamOffer> {
     config.validate()?;
+    let mut capabilities = StreamCapabilities::desktop_default();
+    if config.chroma_format == ChromaFormat::Yuv444 {
+        capabilities.supported_chroma_formats = vec![ChromaFormat::Yuv444, ChromaFormat::Yuv420];
+    }
+    if config.bit_depth == BitDepth::Bit10 || config.hdr {
+        capabilities.supported_bit_depths = vec![BitDepth::Bit10, BitDepth::Bit8];
+    }
+    capabilities.supports_hdr = config.hdr;
+    capabilities.max_slices_per_frame = capabilities
+        .max_slices_per_frame
+        .max(config.preferred_slices_per_frame)
+        .clamp(1, MAX_SLICE_ID + 1);
+
     let offer = StreamOffer {
         protocol_version: USP_VERSION,
         session_id: creds.session_id,
@@ -101,19 +115,19 @@ pub fn build_stream_offer(
         initial_mtu: u16::try_from(config.initial_mtu)
             .map_err(|_| StreamError::InvalidConfig("initial_mtu must fit in u16"))?,
         audio,
-        capabilities: StreamCapabilities::desktop_default(),
+        capabilities,
+        preferred_slices_per_frame: config.preferred_slices_per_frame,
     };
     offer.validate()?;
     Ok(offer)
 }
 
-/// Negotiates a validated [`StreamAccept`] response against local receiver capabilities.
-pub fn negotiate_stream_accept(
+fn rejected_stream_accept(
     offer: &StreamOffer,
     local_caps: &StreamCapabilities,
-    receiver_udp_port: u16,
+    reason: StreamRejectReason,
 ) -> StreamAccept {
-    let reject = |reason: StreamRejectReason| StreamAccept {
+    StreamAccept {
         protocol_version: USP_VERSION,
         session_id: offer.session_id,
         stream_id: offer.stream_id,
@@ -132,13 +146,41 @@ pub fn negotiate_stream_accept(
         initial_key_epoch: 0,
         audio: None,
         capabilities: local_caps.clone(),
-    };
+        selected_chroma: ChromaFormat::Yuv420,
+        selected_bit_depth: BitDepth::Bit8,
+        hdr_enabled: false,
+        cursor_channel_enabled: false,
+        ltr_enabled: false,
+    }
+}
 
+fn select_common_video_codec(
+    offer: &StreamOffer,
+    local_caps: &StreamCapabilities,
+) -> Option<CodecMode> {
+    match offer.preferred_mode {
+        StreamMode::SharpDesktop => Some(CodecMode::YCoCgRLossless),
+        StreamMode::HybridAdaptive | StreamMode::UltraLowLatencyVideo => offer
+            .capabilities
+            .supported_codecs
+            .iter()
+            .filter(|c| matches!(c, CodecMode::Hevc | CodecMode::H264 | CodecMode::Av1))
+            .find(|c| local_caps.supported_codecs.contains(c))
+            .copied(),
+    }
+}
+
+/// Negotiates a validated [`StreamAccept`] response against local receiver capabilities.
+pub fn negotiate_stream_accept(
+    offer: &StreamOffer,
+    local_caps: &StreamCapabilities,
+    receiver_udp_port: u16,
+) -> StreamAccept {
     if offer.validate().is_err() {
-        return reject(StreamRejectReason::UnsupportedVersion);
+        return rejected_stream_accept(offer, local_caps, StreamRejectReason::UnsupportedVersion);
     }
     if !local_caps.supported_modes.contains(&offer.preferred_mode) {
-        return reject(StreamRejectReason::UnsupportedMode);
+        return rejected_stream_accept(offer, local_caps, StreamRejectReason::UnsupportedMode);
     }
 
     let Some(&selected_cipher) = offer
@@ -147,23 +189,11 @@ pub fn negotiate_stream_accept(
         .iter()
         .find(|c| local_caps.supported_ciphers.contains(c))
     else {
-        return reject(StreamRejectReason::NoCommonCipher);
+        return rejected_stream_accept(offer, local_caps, StreamRejectReason::NoCommonCipher);
     };
 
-    let selected_video_codec = match offer.preferred_mode {
-        StreamMode::SharpDesktop => CodecMode::YCoCgRLossless,
-        StreamMode::HybridAdaptive | StreamMode::UltraLowLatencyVideo => {
-            let Some(&codec) = offer
-                .capabilities
-                .supported_codecs
-                .iter()
-                .filter(|c| matches!(c, CodecMode::Hevc | CodecMode::H264 | CodecMode::Av1))
-                .find(|c| local_caps.supported_codecs.contains(c))
-            else {
-                return reject(StreamRejectReason::NoCommonCodec);
-            };
-            codec
-        }
+    let Some(selected_video_codec) = select_common_video_codec(offer, local_caps) else {
+        return rejected_stream_accept(offer, local_caps, StreamRejectReason::NoCommonCodec);
     };
 
     let selected_transport = if offer.preferred_transport == TransportMode::RawUdp
@@ -184,15 +214,38 @@ pub fn negotiate_stream_accept(
         .min(offer.capabilities.max_mtu)
         .max(512);
     let negotiated_slices = offer
-        .capabilities
-        .max_slices_per_frame
+        .preferred_slices_per_frame
+        .min(offer.capabilities.max_slices_per_frame)
         .min(local_caps.max_slices_per_frame)
-        .clamp(1, 16);
+        .clamp(1, MAX_SLICE_ID + 1);
     let audio = if local_caps.supports_audio_opus {
         offer.audio
     } else {
         None
     };
+    let selected_chroma = offer
+        .capabilities
+        .supported_chroma_formats
+        .iter()
+        .copied()
+        .find(|c| local_caps.supported_chroma_formats.contains(c))
+        .unwrap_or(ChromaFormat::Yuv420);
+    let selected_bit_depth = offer
+        .capabilities
+        .supported_bit_depths
+        .iter()
+        .copied()
+        .find(|d| local_caps.supported_bit_depths.contains(d))
+        .unwrap_or(BitDepth::Bit8);
+    let hdr_enabled = offer.capabilities.supports_hdr
+        && local_caps.supports_hdr
+        && selected_bit_depth == BitDepth::Bit10;
+    let cursor_channel_enabled =
+        offer.capabilities.supports_hardware_cursor && local_caps.supports_hardware_cursor;
+    let ltr_enabled = offer.capabilities.supports_ltr
+        && local_caps.supports_ltr
+        && offer.capabilities.supports_ltr_recovery
+        && local_caps.supports_ltr_recovery;
 
     StreamAccept {
         protocol_version: USP_VERSION,
@@ -213,6 +266,47 @@ pub fn negotiate_stream_accept(
         initial_key_epoch: 0,
         audio,
         capabilities: local_caps.clone(),
+        selected_chroma,
+        selected_bit_depth,
+        hdr_enabled,
+        cursor_channel_enabled,
+        ltr_enabled,
+    }
+}
+
+/// Converts a hardware [`HwChromaFormat`] to its USP wire [`ChromaFormat`].
+#[inline]
+pub const fn chroma_to_wire(chroma: HwChromaFormat) -> ChromaFormat {
+    match chroma {
+        HwChromaFormat::Yuv420 => ChromaFormat::Yuv420,
+        HwChromaFormat::Yuv444 => ChromaFormat::Yuv444,
+    }
+}
+
+/// Converts a USP wire [`ChromaFormat`] to a hardware [`HwChromaFormat`].
+#[inline]
+pub const fn wire_to_chroma(chroma: ChromaFormat) -> HwChromaFormat {
+    match chroma {
+        ChromaFormat::Yuv420 => HwChromaFormat::Yuv420,
+        ChromaFormat::Yuv444 => HwChromaFormat::Yuv444,
+    }
+}
+
+/// Converts a hardware [`HwBitDepth`] to its USP wire [`BitDepth`].
+#[inline]
+pub const fn bit_depth_to_wire(depth: HwBitDepth) -> BitDepth {
+    match depth {
+        HwBitDepth::Bit8 => BitDepth::Bit8,
+        HwBitDepth::Bit10 => BitDepth::Bit10,
+    }
+}
+
+/// Converts a USP wire [`BitDepth`] to a hardware [`HwBitDepth`].
+#[inline]
+pub const fn wire_to_bit_depth(depth: BitDepth) -> HwBitDepth {
+    match depth {
+        BitDepth::Bit8 => HwBitDepth::Bit8,
+        BitDepth::Bit10 => HwBitDepth::Bit10,
     }
 }
 
@@ -276,6 +370,14 @@ pub struct SenderConfig {
     pub enable_pacer: bool,
     /// UDP packet pool capacity (number of pre-allocated MTU buffers).
     pub pool_capacity: usize,
+    /// Preferred sub-frame video slice count (`1..=16`, defaults to `4` for USP v2).
+    pub preferred_slices_per_frame: u8,
+    /// Preferred video chroma subsampling format (`Yuv420` default, or `Yuv444`).
+    pub chroma_format: ChromaFormat,
+    /// Preferred per-channel video bit depth (`Bit8` default, or `Bit10`).
+    pub bit_depth: BitDepth,
+    /// Whether to advertise HDR10 / Rec.2020 PQ signaling in `StreamOffer`.
+    pub hdr: bool,
 }
 
 impl SenderConfig {
@@ -306,6 +408,10 @@ impl SenderConfig {
             },
             enable_pacer: false,
             pool_capacity: 512,
+            preferred_slices_per_frame: DEFAULT_PREFERRED_SLICES_PER_FRAME,
+            chroma_format: ChromaFormat::Yuv420,
+            bit_depth: BitDepth::Bit8,
+            hdr: false,
         }
     }
 
@@ -340,6 +446,13 @@ impl SenderConfig {
         if usize::from(self.min_fec_parity_m) > self.max_fec_parity_m {
             return Err(StreamError::InvalidConfig(
                 "min_fec_parity_m cannot exceed max_fec_parity_m",
+            ));
+        }
+        if self.preferred_slices_per_frame == 0
+            || self.preferred_slices_per_frame > (MAX_SLICE_ID + 1)
+        {
+            return Err(StreamError::InvalidConfig(
+                "preferred_slices_per_frame must be in 1..=16",
             ));
         }
         Ok(())

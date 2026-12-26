@@ -18,8 +18,9 @@ use std::time::Duration;
 use crate::error::{HwError, HwResult};
 use crate::traits::{HardwareVideoDecoder, HardwareVideoEncoder, VideoCaptureSource};
 use crate::types::{
-    CaptureConfig, CapturedFrame, CpuFrameSurface, DecodeConfig, DecodedFrame, EncodeConfig,
-    EncodedSlice, FrameSurface, NativeSurfaceHandle, ParameterSets, PixelFormat, monotonic_now_us,
+    BitDepth, CaptureConfig, CapturedFrame, ChromaFormat, CpuFrameSurface, DecodeConfig,
+    DecodedFrame, EncodeConfig, EncodedSlice, FrameSurface, NativeSurfaceHandle, ParameterSets,
+    PixelFormat, monotonic_now_us,
 };
 
 #[allow(unsafe_code)]
@@ -78,8 +79,8 @@ mod ffi {
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
         MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_ARGB32, MFVideoFormat_AV1,
-        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-        eAVEncCommonRateControlMode_LowDelayVBR,
+        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
+        MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_LowDelayVBR,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -88,7 +89,7 @@ mod ffi {
     use windows_core::{GUID, Interface};
 
     use crate::error::{HwError, HwResult};
-    use crate::types::{DirtyRect, MoveRect, PixelFormat, VideoCodec};
+    use crate::types::{BitDepth, DirtyRect, MoveRect, PixelFormat, VideoCodec};
 
     pub(super) fn map_win_err(ctx: &str, err: &windows_core::Error) -> HwError {
         let code = err.code().0;
@@ -2348,6 +2349,13 @@ mod ffi {
         pub(super) decode_latency_us: u64,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DecoderOutputFormat {
+        Nv12,
+        P010,
+        Argb32,
+    }
+
     pub(super) struct MfDecoderInner {
         // Drop order: release queued GPU outputs, event generator, MFT, GPU VP, DXGI device
         // manager, context, and D3D11 device BEFORE `MFShutdown()`.
@@ -2363,7 +2371,8 @@ mod ffi {
         width: u32,
         height: u32,
         low_latency: bool,
-        output_is_nv12: bool,
+        prefer_p010: bool,
+        output_format: DecoderOutputFormat,
         d3d_manager_bound: bool,
         pending_need_input: u32,
         pending_have_output: u32,
@@ -2383,18 +2392,34 @@ mod ffi {
     impl MfDecoderInner {
         fn select_output_type(
             mft: &IMFTransform,
-            prefer_nv12: bool,
+            prefer_gpu_yuv: bool,
+            prefer_p010: bool,
             fallback_w: u32,
             fallback_h: u32,
-        ) -> HwResult<(bool, u32, u32)> {
-            // When D3D11 GPU VP is active, prefer native hardware NV12 output to stay 100% in VRAM;
-            // otherwise prefer ARGB32 when natively offered, falling back to NV12 + parallel CPU.
-            let order = if prefer_nv12 {
-                [(MFVideoFormat_NV12, true), (MFVideoFormat_ARGB32, false)]
+        ) -> HwResult<(DecoderOutputFormat, u32, u32)> {
+            // Prefer native hardware YUV (P010 for 10-bit/HDR, NV12 for 8-bit) when D3D11 GPU VP
+            // is active so conversion stays 100% in VRAM; always include P010 as a fallback so
+            // Main10 stream changes never fail on Windows HEVC hardware decoders.
+            let order = if prefer_p010 {
+                [
+                    (MFVideoFormat_P010, DecoderOutputFormat::P010),
+                    (MFVideoFormat_NV12, DecoderOutputFormat::Nv12),
+                    (MFVideoFormat_ARGB32, DecoderOutputFormat::Argb32),
+                ]
+            } else if prefer_gpu_yuv {
+                [
+                    (MFVideoFormat_NV12, DecoderOutputFormat::Nv12),
+                    (MFVideoFormat_P010, DecoderOutputFormat::P010),
+                    (MFVideoFormat_ARGB32, DecoderOutputFormat::Argb32),
+                ]
             } else {
-                [(MFVideoFormat_ARGB32, false), (MFVideoFormat_NV12, true)]
+                [
+                    (MFVideoFormat_ARGB32, DecoderOutputFormat::Argb32),
+                    (MFVideoFormat_NV12, DecoderOutputFormat::Nv12),
+                    (MFVideoFormat_P010, DecoderOutputFormat::P010),
+                ]
             };
-            for (preferred_guid, is_nv12) in order {
+            for (preferred_guid, fmt) in order {
                 let mut idx = 0u32;
                 loop {
                     // SAFETY: Enumerating available decoder output types.
@@ -2417,13 +2442,14 @@ mod ffi {
                                 }
                             },
                         );
-                        return Ok((is_nv12, w, h));
+                        return Ok((fmt, w, h));
                     }
                     idx = idx.saturating_add(1);
                 }
             }
             Err(HwError::Codec(
-                "Windows MF hardware decoder offered neither NV12 nor ARGB32 output".to_owned(),
+                "Windows MF hardware decoder offered neither NV12, P010, nor ARGB32 output"
+                    .to_owned(),
             ))
         }
 
@@ -2432,7 +2458,12 @@ mod ffi {
             width: u32,
             height: u32,
             low_latency: bool,
+            bit_depth: BitDepth,
+            output_format: PixelFormat,
+            hdr: bool,
         ) -> HwResult<Self> {
+            let prefer_p010 =
+                bit_depth == BitDepth::Bit10 || output_format == PixelFormat::P010 || hdr;
             ensure_thread_com_initialized();
             let mf = MfSessionGuard::startup()?;
             let (device, ctx, adapter_luid) = create_d3d11_device()?;
@@ -2509,8 +2540,8 @@ mod ffi {
                 None
             };
 
-            let (output_is_nv12, actual_w, actual_h) =
-                Self::select_output_type(&mft, gpu_bgra.is_some(), width, height)?;
+            let (selected_output_format, actual_w, actual_h) =
+                Self::select_output_type(&mft, gpu_bgra.is_some(), prefer_p010, width, height)?;
 
             let gpu_bgra = if gpu_bgra.is_some() && (actual_w != width || actual_h != height) {
                 GpuNv12ToBgra::new(&device, &ctx, actual_w, actual_h).ok()
@@ -2536,7 +2567,8 @@ mod ffi {
                 width: actual_w,
                 height: actual_h,
                 low_latency,
-                output_is_nv12,
+                prefer_p010,
+                output_format: selected_output_format,
                 d3d_manager_bound,
                 pending_need_input: 0,
                 pending_have_output: 0,
@@ -2554,13 +2586,14 @@ mod ffi {
         }
 
         fn handle_stream_change(&mut self) -> HwResult<()> {
-            let (is_nv12, new_w, new_h) = Self::select_output_type(
+            let (fmt, new_w, new_h) = Self::select_output_type(
                 &self.mft,
                 self.d3d_manager_bound && self.gpu_bgra.is_some(),
+                self.prefer_p010,
                 self.width,
                 self.height,
             )?;
-            self.output_is_nv12 = is_nv12;
+            self.output_format = fmt;
             if new_w != self.width || new_h != self.height {
                 self.width = new_w;
                 self.height = new_h;
@@ -2624,7 +2657,10 @@ mod ffi {
             start: Instant,
         ) -> Option<MfDecodedRaw> {
             let (decoded_tex, subresource_idx) = Self::extract_dxgi_texture(sample)?;
-            if self.output_is_nv12 {
+            if matches!(
+                self.output_format,
+                DecoderOutputFormat::Nv12 | DecoderOutputFormat::P010
+            ) {
                 let vp = self.gpu_bgra.as_mut()?;
                 let surf = vp
                     .convert_nv12_subresource(
@@ -2720,38 +2756,59 @@ mod ffi {
                 let stride = pitch as usize;
                 let h = self.height as usize;
                 let mut bgra = vec![0u8; bgra_len];
-                if self.output_is_nv12 {
-                    let y_bytes = h * stride;
-                    let uv_bytes = h.div_ceil(2) * stride;
-                    // SAFETY: 2D NV12 lock covers `(h + h/2) * stride` readable bytes.
-                    let bytes = unsafe { slice::from_raw_parts(scanline0, y_bytes + uv_bytes) };
-                    let (y_p, uv_p) = bytes.split_at(y_bytes);
-                    nv12_to_bgra_or_rgba_strided(
-                        y_p,
-                        stride,
-                        uv_p,
-                        stride,
-                        self.width,
-                        self.height,
-                        &mut bgra,
-                        false,
-                    )
-                    .ok()
-                    .map(|()| bgra)
-                } else if stride >= (self.width as usize) * 4 {
-                    // SAFETY: 2D ARGB32 lock covers `h * stride` readable bytes.
-                    let bytes = unsafe { slice::from_raw_parts(scanline0, h * stride) };
-                    copy_or_swap_bgra_strided(
-                        bytes,
-                        stride,
-                        self.width as usize,
-                        h,
-                        &mut bgra,
-                        false,
-                    );
-                    Some(bgra)
-                } else {
-                    None
+                match self.output_format {
+                    DecoderOutputFormat::Nv12 => {
+                        let y_bytes = h * stride;
+                        let uv_bytes = h.div_ceil(2) * stride;
+                        // SAFETY: 2D NV12 lock covers `(h + h/2) * stride` readable bytes.
+                        let bytes = unsafe { slice::from_raw_parts(scanline0, y_bytes + uv_bytes) };
+                        let (y_p, uv_p) = bytes.split_at(y_bytes);
+                        nv12_to_bgra_or_rgba_strided(
+                            y_p,
+                            stride,
+                            uv_p,
+                            stride,
+                            self.width,
+                            self.height,
+                            &mut bgra,
+                            false,
+                        )
+                        .ok()
+                        .map(|()| bgra)
+                    }
+                    DecoderOutputFormat::P010 if stride >= (self.width as usize) * 2 => {
+                        let y_bytes = h * stride;
+                        let uv_bytes = h.div_ceil(2) * stride;
+                        // SAFETY: 2D P010 lock covers `(h + h/2) * stride` readable bytes.
+                        let bytes = unsafe { slice::from_raw_parts(scanline0, y_bytes + uv_bytes) };
+                        let (y_p, uv_p) = bytes.split_at(y_bytes);
+                        p010_to_bgra_or_rgba_strided(
+                            y_p,
+                            stride,
+                            uv_p,
+                            stride,
+                            self.width,
+                            self.height,
+                            &mut bgra,
+                            false,
+                        )
+                        .ok()
+                        .map(|()| bgra)
+                    }
+                    DecoderOutputFormat::Argb32 if stride >= (self.width as usize) * 4 => {
+                        // SAFETY: 2D ARGB32 lock covers `h * stride` readable bytes.
+                        let bytes = unsafe { slice::from_raw_parts(scanline0, h * stride) };
+                        copy_or_swap_bgra_strided(
+                            bytes,
+                            stride,
+                            self.width as usize,
+                            h,
+                            &mut bgra,
+                            false,
+                        );
+                        Some(bgra)
+                    }
+                    _ => None,
                 }
             } else {
                 None
@@ -2794,15 +2851,44 @@ mod ffi {
             let bgra_res = if !data_ptr.is_null() && cur_len > 0 {
                 // SAFETY: Valid readable byte range until `Unlock`.
                 let raw = unsafe { slice::from_raw_parts(data_ptr, cur_len as usize) };
-                if self.output_is_nv12 {
-                    nv12_to_bgra(raw, self.width, self.height)
-                } else if raw.len() >= bgra_len {
-                    Ok(raw[..bgra_len].to_vec())
-                } else {
-                    Err(HwError::Surface(format!(
-                        "decoded ARGB32 buffer too short: need {bgra_len}, got {}",
-                        raw.len()
-                    )))
+                match self.output_format {
+                    DecoderOutputFormat::Nv12 => nv12_to_bgra(raw, self.width, self.height),
+                    DecoderOutputFormat::P010 => {
+                        let y_stride = (self.width as usize) * 2;
+                        let y_bytes = (self.height as usize) * y_stride;
+                        let uv_bytes = (self.height as usize).div_ceil(2) * y_stride;
+                        if raw.len() >= y_bytes + uv_bytes {
+                            let (y_p, uv_p) = raw.split_at(y_bytes);
+                            let mut bgra = vec![0u8; bgra_len];
+                            p010_to_bgra_or_rgba_strided(
+                                y_p,
+                                y_stride,
+                                uv_p,
+                                y_stride,
+                                self.width,
+                                self.height,
+                                &mut bgra,
+                                false,
+                            )
+                            .map(|()| bgra)
+                        } else {
+                            Err(HwError::Surface(format!(
+                                "decoded P010 buffer too short: need {}, got {}",
+                                y_bytes + uv_bytes,
+                                raw.len()
+                            )))
+                        }
+                    }
+                    DecoderOutputFormat::Argb32 => {
+                        if raw.len() >= bgra_len {
+                            Ok(raw[..bgra_len].to_vec())
+                        } else {
+                            Err(HwError::Surface(format!(
+                                "decoded ARGB32 buffer too short: need {bgra_len}, got {}",
+                                raw.len()
+                            )))
+                        }
+                    }
                 }
             } else {
                 Err(HwError::Surface("decoder output buffer was empty".into()))
@@ -3099,6 +3185,10 @@ impl FrameSurface for WinDxgiSurface {
         self.inner.read_bgra_into(dst)
     }
 
+    fn read_rgba_into(&self, dst: &mut [u8]) -> HwResult<()> {
+        self.inner.read_rgba_into(dst)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -3215,6 +3305,9 @@ impl fmt::Debug for WinMfVideoEncoder {
         match &self.backend {
             WinEncoderBackend::DirectNvenc(nvenc) => {
                 s.field("nvenc", nvenc);
+                if let Some(ref reason) = self.nvenc_fallback_reason {
+                    s.field("nvenc_fallback_reason", reason);
+                }
             }
             WinEncoderBackend::MediaFoundation(mf) => {
                 s.field("gpu_nv12_diag", &mf.gpu_nv12_diag())
@@ -3228,12 +3321,52 @@ impl fmt::Debug for WinMfVideoEncoder {
 impl WinMfVideoEncoder {
     /// Creates a new Windows hardware video encoder, preferring Direct NVENC (`nvEncodeAPI64.dll`)
     /// with transparent fallback to the Media Foundation D3D11 hardware MFT backend.
+    ///
+    /// Automatically honors `config.chroma_format`, `config.bit_depth`, and `config.hdr` via
+    /// Direct NVENC (falling back cleanly to 4:2:0 8-bit Direct NVENC or Media Foundation if the
+    /// host GPU does not support the requested color profile).
     pub fn new(config: EncodeConfig) -> HwResult<Self> {
         config.validate()?;
-        let color_profile = win_nvenc::NvencColorProfile::default();
-        let (backend, nvenc_fallback_reason) =
-            match win_nvenc::DirectNvencBackend::try_new(&config, color_profile) {
-                Ok(nvenc) => (WinEncoderBackend::DirectNvenc(Box::new(nvenc)), None),
+        let requested_profile = win_nvenc::NvencColorProfile {
+            chroma_444: config.chroma_format == ChromaFormat::Yuv444,
+            bit_depth_10: config.bit_depth == BitDepth::Bit10,
+            hdr: config.hdr,
+        };
+        let default_profile = win_nvenc::NvencColorProfile::default();
+        let (backend, color_profile, nvenc_fallback_reason) =
+            match win_nvenc::DirectNvencBackend::try_new(&config, requested_profile) {
+                Ok(nvenc) => (
+                    WinEncoderBackend::DirectNvenc(Box::new(nvenc)),
+                    requested_profile,
+                    None,
+                ),
+                Err(nvenc_err) if requested_profile != default_profile => {
+                    match win_nvenc::DirectNvencBackend::try_new(&config, default_profile) {
+                        Ok(nvenc) => (
+                            WinEncoderBackend::DirectNvenc(Box::new(nvenc)),
+                            default_profile,
+                            Some(format!(
+                                "requested NVENC color profile {requested_profile:?} unsupported ({nvenc_err}); fell back to 4:2:0 8-bit Direct NVENC"
+                            )),
+                        ),
+                        Err(fallback_err) => {
+                            let mf = ffi::MfEncoderInner::create(
+                                config.codec,
+                                config.width,
+                                config.height,
+                                config.fps,
+                                config.bitrate_bps,
+                                config.low_latency,
+                                config.max_keyframe_interval,
+                            )?;
+                            (
+                                WinEncoderBackend::MediaFoundation(Box::new(mf)),
+                                default_profile,
+                                Some(format!("{nvenc_err}; 4:2:0 fallback: {fallback_err}")),
+                            )
+                        }
+                    }
+                }
                 Err(nvenc_err) => {
                     let mf = ffi::MfEncoderInner::create(
                         config.codec,
@@ -3246,6 +3379,7 @@ impl WinMfVideoEncoder {
                     )?;
                     (
                         WinEncoderBackend::MediaFoundation(Box::new(mf)),
+                        default_profile,
                         Some(nvenc_err.to_string()),
                     )
                 }
@@ -3277,11 +3411,35 @@ impl WinMfVideoEncoder {
         }
     }
 
+    /// Returns `true` when zero-copy VRAM -> GPU NVENC / D3D11 `VideoProcessor` pipeline is active
+    /// (`"nvenc_direct"` or `"mf_gpu_nv12"`).
+    pub const fn uses_gpu_nv12(&self) -> bool {
+        self.uses_gpu_nv12_pipeline()
+    }
+
     /// Returns `true` when zero-copy VRAM -> GPU NVENC / D3D11 `VideoProcessor` pipeline is active.
     pub const fn uses_gpu_nv12_pipeline(&self) -> bool {
         match &self.backend {
             WinEncoderBackend::DirectNvenc(_) => true,
             WinEncoderBackend::MediaFoundation(mf) => mf.uses_gpu_nv12(),
+        }
+    }
+
+    /// Returns the effective chroma subsampling format active on this encoder session.
+    pub const fn effective_chroma_format(&self) -> ChromaFormat {
+        if self.color_profile.chroma_444 {
+            ChromaFormat::Yuv444
+        } else {
+            ChromaFormat::Yuv420
+        }
+    }
+
+    /// Returns the effective component bit depth active on this encoder session.
+    pub const fn effective_bit_depth(&self) -> BitDepth {
+        if self.color_profile.bit_depth_10 {
+            BitDepth::Bit10
+        } else {
+            BitDepth::Bit8
         }
     }
 
@@ -3424,6 +3582,17 @@ impl WinMfVideoEncoder {
         let upgraded = win_nvenc::DirectNvencBackend::try_new(&self.config, requested)?;
         self.backend = WinEncoderBackend::DirectNvenc(Box::new(upgraded));
         self.color_profile = requested;
+        self.config.chroma_format = if chroma_444 {
+            ChromaFormat::Yuv444
+        } else {
+            ChromaFormat::Yuv420
+        };
+        self.config.bit_depth = if bit_depth_10 {
+            BitDepth::Bit10
+        } else {
+            BitDepth::Bit8
+        };
+        self.config.hdr = hdr;
         self.nvenc_fallback_reason = None;
         self.cached_param_sets = None;
         self.force_next_keyframe = true;
@@ -3461,6 +3630,15 @@ impl HardwareVideoEncoder for WinMfVideoEncoder {
 
     fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>> {
         self.encode_with_ltr_internal(frame, None, None)
+    }
+
+    fn encode_frame_with_ltr(
+        &mut self,
+        frame: &CapturedFrame,
+        mark_ltr_slot: Option<u8>,
+        recover_ltr_slot: Option<u8>,
+    ) -> HwResult<Vec<EncodedSlice>> {
+        self.encode_with_ltr_internal(frame, mark_ltr_slot, recover_ltr_slot)
     }
 
     fn flush(&mut self) -> HwResult<Vec<EncodedSlice>> {
@@ -3572,6 +3750,9 @@ impl WinMfVideoDecoder {
             config.width,
             config.height,
             config.low_latency,
+            config.bit_depth,
+            config.output_format,
+            config.hdr,
         )?;
         Ok(Self {
             config,

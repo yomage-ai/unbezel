@@ -14,11 +14,12 @@
 use std::fmt;
 
 use unbezel_stream_core::seq_diff;
+pub use unbezel_stream_proto::{
+    AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_NONE, AUDIO_FLAG_PLC_HINT, AUDIO_FLAG_SILENCE,
+    AUDIO_FRAME_HDR_LEN, AudioCodecTag, AudioFrameHeader,
+};
 
 use crate::error::{StreamError, StreamResult};
-
-/// Fixed byte length of the Little-Endian [`AudioFrameHeader`] sub-header.
-pub const AUDIO_FRAME_HDR_LEN: usize = 12;
 
 /// Canonical USP audio sample rate in Hz (`48 kHz`).
 pub const AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
@@ -44,115 +45,27 @@ pub const MAX_AUDIO_PCM_LEN: usize = MAX_AUDIO_FRAME_SAMPLES * MAX_AUDIO_CHANNEL
 /// Default A/V synchronization skew budget in microseconds (`5 ms`).
 pub const DEFAULT_AV_SYNC_BUDGET_US: u64 = 5_000;
 
-/// Audio sub-header flag: normal frame.
-pub const AUDIO_FLAG_NONE: u8 = 0x00;
-/// Audio sub-header flag: stream discontinuity / predictor reset.
-pub const AUDIO_FLAG_DISCONTINUITY: u8 = 0x01;
-/// Audio sub-header flag: silent / DTX frame.
-pub const AUDIO_FLAG_SILENCE: u8 = 0x02;
-/// Audio sub-header flag: PLC advisory hint.
-pub const AUDIO_FLAG_PLC_HINT: u8 = 0x04;
-
-/// Audio payload codec tag carried in byte `0` of [`AudioFrameHeader`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(u8)]
-pub enum AudioCodecTag {
-    /// Uncompressed 16-bit Little-Endian interleaved signed PCM.
-    Pcm16 = 0,
-    /// Self-contained per-frame 4:1 IMA-ADPCM (`< 10 us`, zero lookahead, loss-resilient).
-    #[default]
-    ImaAdpcm = 1,
-    /// External Opus payload (for pluggable external Opus codecs).
-    Opus = 2,
+/// Frame duration in microseconds derived from `hdr.frame_samples` and `hdr.sample_rate_khz`.
+#[inline]
+pub const fn audio_frame_duration_us(hdr: &AudioFrameHeader) -> u32 {
+    let khz = if hdr.sample_rate_khz == 0 {
+        AUDIO_SAMPLE_RATE_KHZ as u32
+    } else {
+        hdr.sample_rate_khz as u32
+    };
+    (hdr.frame_samples as u32).saturating_mul(1_000) / khz
 }
 
-impl AudioCodecTag {
-    /// Returns the wire discriminant byte (`0..=2`).
-    #[inline]
-    pub const fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    /// Parses a wire byte into an [`AudioCodecTag`], rejecting unknown tags (`>= 3`).
-    #[inline]
-    pub const fn from_u8(raw: u8) -> StreamResult<Self> {
-        match raw {
-            0 => Ok(Self::Pcm16),
-            1 => Ok(Self::ImaAdpcm),
-            2 => Ok(Self::Opus),
-            _ => Err(StreamError::CorruptPayload("unknown audio codec_tag")),
-        }
-    }
+/// Sample rate in Hz (`hdr.sample_rate_khz * 1000`).
+#[inline]
+pub const fn audio_frame_sample_rate_hz(hdr: &AudioFrameHeader) -> u32 {
+    (hdr.sample_rate_khz as u32).saturating_mul(1_000)
 }
 
-/// Compact 12-byte Little-Endian sub-header carried at the start of every `PacketType::AudioFrame`
-/// payload (naturally aligned, byte-identical to `unbezel-stream-proto`).
-///
-/// Wire layout (12 bytes):
-/// - `[0]` `codec_tag: u8` (`0=Pcm16`, `1=ImaAdpcm`, `2=Opus`)
-/// - `[1]` `channels: u8` (`1` = mono, `2` = stereo)
-/// - `[2]` `sample_rate_khz: u8` (`48`)
-/// - `[3]` `flags: u8` (`0x00=NONE`, `0x01=DISCONTINUITY`, `0x02=SILENCE`, `0x04=PLC_HINT`)
-/// - `[4..6]` `frame_samples: u16` LE (`120` for 2.5 ms, `240` for 5 ms)
-/// - `[6..8]` `seq: u16` LE
-/// - `[8..12]` `capture_ts_us: u32` LE
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AudioFrameHeader {
-    /// Inner audio codec tag.
-    pub codec_tag: AudioCodecTag,
-    /// Number of interleaved audio channels (`1` or `2`).
-    pub channels: u8,
-    /// Sample rate in kHz (`48` for 48 kHz).
-    pub sample_rate_khz: u8,
-    /// Frame status flags (`AUDIO_FLAG_*`).
-    pub flags: u8,
-    /// Samples per channel in this frame (`120` = 2.5 ms, `240` = 5 ms at 48 kHz).
-    pub frame_samples: u16,
-    /// 16-bit wrapping audio frame sequence number.
-    pub seq: u16,
-    /// Sender monotonic capture timestamp in microseconds (shared clock domain with video).
-    pub capture_ts_us: u32,
-}
-
-impl AudioFrameHeader {
-    /// Frame duration in microseconds derived from `frame_samples` and `sample_rate_khz`.
-    #[inline]
-    pub const fn duration_us(&self) -> u32 {
-        let khz = if self.sample_rate_khz == 0 {
-            AUDIO_SAMPLE_RATE_KHZ as u32
-        } else {
-            self.sample_rate_khz as u32
-        };
-        (self.frame_samples as u32).saturating_mul(1_000) / khz
-    }
-
-    /// Sample rate in Hz (`sample_rate_khz * 1000`).
-    #[inline]
-    pub const fn sample_rate_hz(&self) -> u32 {
-        (self.sample_rate_khz as u32).saturating_mul(1_000)
-    }
-
-    /// Encodes this 12-byte header into `buf` with zero heap allocations.
-    #[inline]
-    pub fn encode_into(&self, buf: &mut [u8]) -> StreamResult<usize> {
-        encode_audio_header_into(self, buf)
-    }
-
-    /// Decodes a 12-byte header from `buf` with zero heap allocations.
-    #[inline]
-    pub fn decode(buf: &[u8]) -> StreamResult<Self> {
-        decode_audio_header(buf)
-    }
-}
-
-/// Encodes a 12-byte Little-Endian [`AudioFrameHeader`] into `buf` with zero heap allocations.
+/// Encodes a 12-byte Little-Endian [`AudioFrameHeader`] into `buf` with zero heap allocations,
+/// delegating wire encoding directly to `unbezel-stream-proto`.
 #[inline]
 pub fn encode_audio_header_into(hdr: &AudioFrameHeader, buf: &mut [u8]) -> StreamResult<usize> {
-    if buf.len() < AUDIO_FRAME_HDR_LEN {
-        return Err(StreamError::InvalidConfig(
-            "destination buffer shorter than 12-byte AudioFrameHeader",
-        ));
-    }
     if hdr.channels == 0 || usize::from(hdr.channels) > MAX_AUDIO_CHANNELS {
         return Err(StreamError::InvalidConfig("audio channels must be 1 or 2"));
     }
@@ -166,56 +79,31 @@ pub fn encode_audio_header_into(hdr: &AudioFrameHeader, buf: &mut [u8]) -> Strea
             "audio frame_samples must be in 1..=960",
         ));
     }
-    let out = &mut buf[..AUDIO_FRAME_HDR_LEN];
-    out[0] = hdr.codec_tag.as_u8();
-    out[1] = hdr.channels;
-    out[2] = hdr.sample_rate_khz;
-    out[3] = hdr.flags;
-    out[4..6].copy_from_slice(&hdr.frame_samples.to_le_bytes());
-    out[6..8].copy_from_slice(&hdr.seq.to_le_bytes());
-    out[8..12].copy_from_slice(&hdr.capture_ts_us.to_le_bytes());
-    Ok(AUDIO_FRAME_HDR_LEN)
+    unbezel_stream_proto::encode_audio_frame_header_into(hdr, buf).map_err(StreamError::from)
 }
 
-/// Decodes a 12-byte Little-Endian [`AudioFrameHeader`] from `buf` with zero heap allocations.
+/// Decodes a 12-byte Little-Endian [`AudioFrameHeader`] from `buf` with zero heap allocations,
+/// delegating wire parsing directly to `unbezel-stream-proto` and validating stream bounds.
 #[inline]
 pub fn decode_audio_header(buf: &[u8]) -> StreamResult<AudioFrameHeader> {
-    if buf.len() < AUDIO_FRAME_HDR_LEN {
-        return Err(StreamError::CorruptPayload("truncated AudioFrameHeader"));
-    }
-    let b = &buf[..AUDIO_FRAME_HDR_LEN];
-    let codec_tag = AudioCodecTag::from_u8(b[0])?;
-    let channels = b[1];
-    let sample_rate_khz = b[2];
-    let flags = b[3];
-    let frame_samples = u16::from_le_bytes([b[4], b[5]]);
-    let seq = u16::from_le_bytes([b[6], b[7]]);
-    let capture_ts_us = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
-
-    if channels == 0 || usize::from(channels) > MAX_AUDIO_CHANNELS {
+    let hdr = unbezel_stream_proto::decode_audio_frame_header(buf)
+        .map_err(|_| StreamError::CorruptPayload("invalid or truncated AudioFrameHeader"))?;
+    if hdr.channels == 0 || usize::from(hdr.channels) > MAX_AUDIO_CHANNELS {
         return Err(StreamError::CorruptPayload(
             "audio channels out of range (expected 1..=2)",
         ));
     }
-    if sample_rate_khz == 0 {
+    if hdr.sample_rate_khz == 0 {
         return Err(StreamError::CorruptPayload(
             "audio sample_rate_khz cannot be 0",
         ));
     }
-    if frame_samples == 0 || usize::from(frame_samples) > MAX_AUDIO_FRAME_SAMPLES {
+    if hdr.frame_samples == 0 || usize::from(hdr.frame_samples) > MAX_AUDIO_FRAME_SAMPLES {
         return Err(StreamError::CorruptPayload(
             "audio frame_samples out of range (expected 1..=960)",
         ));
     }
-    Ok(AudioFrameHeader {
-        codec_tag,
-        channels,
-        sample_rate_khz,
-        flags,
-        frame_samples,
-        seq,
-        capture_ts_us,
-    })
+    Ok(hdr)
 }
 
 /// Pluggable zero-allocation low-latency audio codec interface.
@@ -586,7 +474,7 @@ impl AudioCodec for ImaAdpcmAudioCodec {
 }
 
 /// Summary returned by [`crate::UspSender::send_audio_frame`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendAudioReport {
     /// 16-bit wrapping audio sequence number transmitted.
     pub seq: u16,
@@ -602,6 +490,20 @@ pub struct SendAudioReport {
     pub wire_bytes: usize,
     /// Audio encode duration in microseconds.
     pub encode_us: u64,
+}
+
+impl Default for SendAudioReport {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            frame_samples: 0,
+            channels: 0,
+            codec: AudioCodecTag::ImaAdpcm,
+            payload_bytes: 0,
+            wire_bytes: 0,
+            encode_us: 0,
+        }
+    }
 }
 
 /// Configuration for the adaptive receiver [`AudioJitterBuffer`].
@@ -1003,7 +905,7 @@ impl AudioJitterBuffer {
                 // RFC 3550 EWMA jitter filter (gain 1/16).
                 self.jitter_us += (transit_diff - self.jitter_us) / 16.0;
 
-                let frame_dur_us = f64::from(header.duration_us().max(1_000));
+                let frame_dur_us = f64::from(audio_frame_duration_us(&header).max(1_000));
                 let desired = ((self.jitter_us * 2.0) / frame_dur_us).ceil() as u8;
                 let clamped =
                     desired.clamp(self.config.min_delay_frames, self.config.max_delay_frames);
@@ -1270,17 +1172,17 @@ mod tests {
 
     #[test]
     fn audio_header_exact_12b_le_roundtrip_and_rejection() {
-        let hdr = AudioFrameHeader {
-            codec_tag: AudioCodecTag::ImaAdpcm,
-            channels: 2,
-            sample_rate_khz: 48,
-            flags: AUDIO_FLAG_DISCONTINUITY | AUDIO_FLAG_SILENCE,
-            frame_samples: AUDIO_SAMPLES_5MS,
-            seq: 0xBEEF,
-            capture_ts_us: 0x1234_5678,
-        };
+        let hdr = AudioFrameHeader::new(
+            AudioCodecTag::ImaAdpcm,
+            2,
+            48,
+            AUDIO_SAMPLES_5MS,
+            AUDIO_FLAG_DISCONTINUITY | AUDIO_FLAG_SILENCE,
+            0xBEEF,
+            0x1234_5678,
+        );
         let mut buf = [0u8; AUDIO_FRAME_HDR_LEN];
-        assert_eq!(hdr.encode_into(&mut buf).unwrap(), 12);
+        assert_eq!(encode_audio_header_into(&hdr, &mut buf).unwrap(), 12);
         // Verify exact byte offsets aligned with `proto-v2`.
         assert_eq!(buf[0], 1);
         assert_eq!(buf[1], 2);
@@ -1292,12 +1194,12 @@ mod tests {
             u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
             0x1234_5678
         );
-        assert_eq!(AudioFrameHeader::decode(&buf).unwrap(), hdr);
-        assert_eq!(hdr.duration_us(), 5_000);
+        assert_eq!(decode_audio_header(&buf).unwrap(), hdr);
+        assert_eq!(audio_frame_duration_us(&hdr), 5_000);
 
         // Reject unknown codec_tag >= 3.
         buf[0] = 3;
-        assert!(AudioFrameHeader::decode(&buf).is_err());
+        assert!(decode_audio_header(&buf).is_err());
     }
 
     #[test]
@@ -1367,15 +1269,15 @@ mod tests {
 
         // Frame 0 arrives cleanly -> immediate playout.
         let pcm0 = generate_stereo_sine(samples, 0);
-        let h0 = AudioFrameHeader {
-            codec_tag: AudioCodecTag::ImaAdpcm,
-            channels: 2,
-            sample_rate_khz: 48,
-            flags: AUDIO_FLAG_NONE,
-            frame_samples: AUDIO_SAMPLES_5MS,
-            seq: 0,
-            capture_ts_us: 10_000,
-        };
+        let h0 = AudioFrameHeader::new(
+            AudioCodecTag::ImaAdpcm,
+            2,
+            48,
+            AUDIO_SAMPLES_5MS,
+            AUDIO_FLAG_NONE,
+            0,
+            10_000,
+        );
         assert_eq!(
             jb.push_frame(h0, &pcm0, 100_000).unwrap(),
             AudioPushOutcome::Buffered

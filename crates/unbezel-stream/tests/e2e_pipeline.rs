@@ -2245,3 +2245,170 @@ fn e2e_four_slice_subframe_and_5pct_burst_loss_ltr_adaptive_fec_recovery() {
     sender.shutdown();
     receiver.shutdown();
 }
+
+#[test]
+fn v2_negotiation_chroma_bitdepth_hdr_slices_and_v1_compat() {
+    let creds = test_credentials(45);
+
+    // 1. V2 sender requests 4-slice HEVC 4:4:4 10-bit HDR.
+    let mut cfg = SenderConfig::new(3840, 2160, 60, StreamMode::UltraLowLatencyVideo);
+    cfg.preferred_slices_per_frame = 4;
+    cfg.chroma_format = unbezel_stream::ChromaFormat::Yuv444;
+    cfg.bit_depth = unbezel_stream::BitDepth::Bit10;
+    cfg.hdr = true;
+
+    let offer = build_stream_offer(&cfg, &creds, 55_100, None).expect("build v2 offer");
+    assert_eq!(offer.preferred_slices_per_frame, 4);
+
+    let mut v2_caps = StreamCapabilities::desktop_default();
+    v2_caps.supports_hdr = true;
+    let accept_v2 = negotiate_stream_accept(&offer, &v2_caps, 55_101);
+    assert!(accept_v2.accepted);
+    accept_v2.validate().expect("v2 accept valid");
+    assert_eq!(accept_v2.negotiated_slices_per_frame, 4);
+    assert_eq!(
+        accept_v2.selected_chroma,
+        unbezel_stream::ChromaFormat::Yuv444
+    );
+    assert_eq!(
+        accept_v2.selected_bit_depth,
+        unbezel_stream::BitDepth::Bit10
+    );
+    assert!(accept_v2.hdr_enabled);
+    assert!(accept_v2.cursor_channel_enabled);
+    assert!(accept_v2.ltr_enabled);
+
+    // 2. V1 peer with legacy capabilities cleanly negotiates 4:2:0 8-bit SDR without v2 extensions.
+    let mut v1_caps = StreamCapabilities::desktop_default();
+    v1_caps.max_slices_per_frame = 1;
+    v1_caps.supported_chroma_formats = vec![unbezel_stream::ChromaFormat::Yuv420];
+    v1_caps.supported_bit_depths = vec![unbezel_stream::BitDepth::Bit8];
+    v1_caps.supports_hdr = false;
+    v1_caps.supports_hardware_cursor = false;
+    v1_caps.supports_ltr_recovery = false;
+    let accept_v1 = negotiate_stream_accept(&offer, &v1_caps, 55_102);
+    assert!(accept_v1.accepted);
+    accept_v1.validate().expect("v1 fallback accept valid");
+    assert_eq!(accept_v1.negotiated_slices_per_frame, 1);
+    assert_eq!(
+        accept_v1.selected_chroma,
+        unbezel_stream::ChromaFormat::Yuv420
+    );
+    assert_eq!(accept_v1.selected_bit_depth, unbezel_stream::BitDepth::Bit8);
+    assert!(!accept_v1.hdr_enabled);
+    assert!(!accept_v1.cursor_channel_enabled);
+    assert!(!accept_v1.ltr_enabled);
+}
+
+#[test]
+fn v2_non_idr_ltr_recovery_via_encode_frame_with_ltr() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let creds = test_credentials(46);
+
+    // Verify `UspSender` emits true non-IDR LTR recovery (`is_ltr_recovery && !is_keyframe`)
+    // via `HardwareVideoEncoder::encode_frame_with_ltr`.
+    let width = 320u32;
+    let height = 180u32;
+    let fps = 60u32;
+    let enc = SyntheticVideoEncoder::new(EncodeConfig::low_latency(
+        width,
+        height,
+        fps,
+        VideoCodec::Hevc,
+    ))
+    .unwrap();
+    let dec =
+        SyntheticVideoDecoder::new(DecodeConfig::low_latency(width, height, VideoCodec::Hevc))
+            .unwrap();
+
+    let placeholder = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+    let tx_cipher = creds.derive_cipher(SessionRole::Initiator).unwrap();
+    let rx_cipher = creds.derive_cipher(SessionRole::Responder).unwrap();
+    let mut tx_udp_cfg = UdpTransportConfig::new(loopback_ephemeral(), placeholder);
+    tx_udp_cfg.pool_capacity = 512;
+    tx_udp_cfg.pool_buf_size = LAN_JUMBO_MTU_BYTES;
+    let tx_udp = Arc::new(UdpMediaTransport::bind(tx_udp_cfg, tx_cipher).unwrap());
+    let mut rx_udp_cfg = UdpTransportConfig::new(loopback_ephemeral(), tx_udp.local_addr());
+    rx_udp_cfg.pool_capacity = 512;
+    rx_udp_cfg.pool_buf_size = LAN_JUMBO_MTU_BYTES;
+    let rx_udp = Arc::new(UdpMediaTransport::bind(rx_udp_cfg, rx_cipher).unwrap());
+    tx_udp.set_peer_addr(rx_udp.local_addr());
+
+    let chaos = Arc::new(ChaosTransport::new(
+        Arc::clone(&tx_udp) as Arc<dyn MediaDatagramTransport>,
+        ChaosDropConfig::default(),
+    ));
+    let mut s_cfg = SenderConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
+    s_cfg.initial_mtu = 8952;
+    s_cfg.min_fec_parity_m = 0;
+    s_cfg.ltr.refresh_interval_frames = 8;
+    let mut r_cfg = ReceiverConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
+    r_cfg.max_symbol_bytes = 8952;
+    r_cfg.feedback_interval = Duration::from_millis(1);
+
+    let mut sender = UspSender::with_transport(
+        s_cfg,
+        Arc::clone(&chaos) as Arc<dyn MediaDatagramTransport>,
+        None,
+        Some(Box::new(enc)),
+    )
+    .unwrap();
+    sender.set_ltr_native_recovery(true);
+    let mut receiver = UspReceiver::with_transport(
+        r_cfg,
+        Arc::clone(&rx_udp) as Arc<dyn MediaDatagramTransport>,
+        Some(Box::new(dec)),
+    )
+    .unwrap();
+
+    let mut cap = SyntheticCaptureSource::with_resolution(width, height, fps).unwrap();
+    cap.start().unwrap();
+
+    // Prime and confirm LTR slot 0.
+    for _ in 0..3 {
+        let f = cap.next_frame(Duration::from_millis(50)).unwrap();
+        let _ = sender.send_captured_frame(&f).unwrap();
+        let _ = receiver.poll_frame(Duration::from_secs(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        let _ = sender.poll_feedback();
+    }
+    assert!(sender.stats().ltr_confirmations >= 1);
+
+    // Drop one frame completely, then restore clean link and verify non-IDR LTR recovery!
+    chaos.set_config(ChaosDropConfig {
+        seed: 0xABCD_1234,
+        random_loss_rate: 1.0,
+        burst_period_packets: 0,
+        burst_drop_len: 0,
+        protect_control: true,
+    });
+    let dropped_f = cap.next_frame(Duration::from_millis(50)).unwrap();
+    let _ = sender.send_captured_frame(&dropped_f).unwrap();
+    chaos.set_config(ChaosDropConfig::default());
+
+    let mut saw_non_idr_ltr = false;
+    for _ in 0..10 {
+        let f = cap.next_frame(Duration::from_millis(50)).unwrap();
+        let rep = sender.send_captured_frame(&f).unwrap();
+        if rep.is_ltr_recovery && !rep.is_keyframe {
+            saw_non_idr_ltr = true;
+        }
+        let _ = receiver.poll_frame(Duration::from_millis(50)).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = sender.poll_feedback();
+        if saw_non_idr_ltr {
+            break;
+        }
+    }
+    assert!(
+        saw_non_idr_ltr,
+        "expected UspSender to emit true non-IDR LTR recovery via encode_frame_with_ltr"
+    );
+    assert_eq!(sender.stats().idr_fallbacks, 0);
+
+    cap.stop().unwrap();
+    sender.shutdown();
+    receiver.shutdown();
+}
