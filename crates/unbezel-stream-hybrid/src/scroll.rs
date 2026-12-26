@@ -1625,7 +1625,12 @@ mod tests {
                 let idx = ((y * w + x) * 4) as usize;
                 let make_px = |lx: u32, ly: u32| -> [u8; 4] {
                     let v = ((lx.wrapping_mul(17) ^ ly.wrapping_mul(29)) & 0xFF) as u8;
-                    [v, ((lx * 3) & 0xFF) as u8, ((ly * 5) & 0xFF) as u8, 255]
+                    [
+                        v,
+                        (lx.wrapping_mul(3) & 0xFF) as u8,
+                        (ly.wrapping_mul(5) & 0xFF) as u8,
+                        255,
+                    ]
                 };
                 prev_buf[idx..idx + 4].copy_from_slice(&make_px(x, y));
                 // Shift right by 20px (dx = +20)
