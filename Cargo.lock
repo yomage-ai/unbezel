@@ -3709,6 +3709,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbezel-stream-transport"
+version = "0.2.18"
+dependencies = [
+ "bytes",
+ "quinn",
+ "rcgen",
+ "ring",
+ "rustls",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "unbezel-transport"
 version = "0.2.18"
 dependencies = [

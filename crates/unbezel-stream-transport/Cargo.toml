@@ -1,0 +1,21 @@
+[package]
+name = "unbezel-stream-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Ultra-low-latency raw UDP media transport plane, 0-RTT AEAD cipher, and QUIC datagram fallback for Unbezel Stream Protocol (USP v1)"
+
+[dependencies]
+bytes.workspace = true
+quinn.workspace = true
+ring.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+
+[lints]
+workspace = true

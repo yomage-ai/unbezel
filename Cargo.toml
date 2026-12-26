@@ -4,6 +4,7 @@ members = [
     "crates/unbezel-proto",
     "crates/unbezel-core",
     "crates/unbezel-transport",
+    "crates/unbezel-stream-transport",
     "crates/unbezel-platform",
     "crates/unbezel-runtime",
     "crates/unbezel-cli",
@@ -74,6 +75,7 @@ windows-sys = { version = "0.59", features = [
 unbezel-proto = { path = "crates/unbezel-proto" }
 unbezel-core = { path = "crates/unbezel-core" }
 unbezel-transport = { path = "crates/unbezel-transport" }
+unbezel-stream-transport = { path = "crates/unbezel-stream-transport" }
 unbezel-platform = { path = "crates/unbezel-platform" }
 unbezel-runtime = { path = "crates/unbezel-runtime" }
 unbezel-mobile = { path = "crates/unbezel-mobile" }
