@@ -315,6 +315,7 @@ impl OptionalMetalPresenter {
         }
     }
 
+    #[allow(clippy::unused_self)]
     fn present_latency_us(&self, surface: &dyn unbezel_stream::FrameSurface) -> Option<u64> {
         #[cfg(target_os = "macos")]
         {
