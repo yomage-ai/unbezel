@@ -39,6 +39,27 @@ pub trait HardwareVideoEncoder: Send + fmt::Debug {
     /// Encodes a single captured frame with zero look-ahead buffering and returns its slice(s).
     fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>>;
 
+    /// Encodes a single captured frame with optional Long-Term Reference (LTR) marking and
+    /// recovery directives.
+    ///
+    /// - `mark_ltr_slot`: when `Some(slot)`, requests marking this encoded frame as a long-term
+    ///   reference candidate for `slot` (`EncodedSlice::is_ltr = true`).
+    /// - `recover_ltr_slot`: when `Some(slot)`, requests encoding a recovery frame referencing
+    ///   the previously acknowledged LTR `slot`, falling back to a forced IDR keyframe when
+    ///   hardware LTR is unavailable or `slot` has not been acknowledged.
+    fn encode_frame_with_ltr(
+        &mut self,
+        frame: &CapturedFrame,
+        mark_ltr_slot: Option<u8>,
+        recover_ltr_slot: Option<u8>,
+    ) -> HwResult<Vec<EncodedSlice>> {
+        let _ = mark_ltr_slot;
+        if recover_ltr_slot.is_some() {
+            self.force_keyframe();
+        }
+        self.encode_frame(frame)
+    }
+
     /// Flushes any remaining in-flight frames from the encoder pipeline.
     fn flush(&mut self) -> HwResult<Vec<EncodedSlice>>;
 }

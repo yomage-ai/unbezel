@@ -34,6 +34,54 @@ impl VideoCodec {
     }
 }
 
+/// Chroma subsampling format for hardware video encoding and decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ChromaFormat {
+    /// Standard 4:2:0 subsampled chroma (`NV12` / `P010`).
+    #[default]
+    Yuv420,
+    /// Full-resolution 4:4:4 chroma for sharp desktop text and UI edges (HEVC `RExt`).
+    Yuv444,
+}
+
+impl ChromaFormat {
+    /// Short human-readable chroma format name for logs and telemetry.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Yuv420 => "4:2:0",
+            Self::Yuv444 => "4:4:4",
+        }
+    }
+}
+
+/// Component bit depth per color channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BitDepth {
+    /// Standard 8-bit SDR color depth.
+    #[default]
+    Bit8,
+    /// 10-bit wide-gamut / HDR color depth (HEVC `Main10` / `P010`).
+    Bit10,
+}
+
+impl BitDepth {
+    /// Number of bits per color component (`8` or `10`).
+    pub const fn bits(self) -> u8 {
+        match self {
+            Self::Bit8 => 8,
+            Self::Bit10 => 10,
+        }
+    }
+
+    /// Short human-readable bit-depth label for logs and telemetry.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bit8 => "8-bit",
+            Self::Bit10 => "10-bit",
+        }
+    }
+}
+
 /// Surface pixel layout for capture, encoder input, and decoder output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PixelFormat {
@@ -258,6 +306,9 @@ pub struct EncodeConfig {
     pub intra_refresh: bool,
     pub low_latency: bool,
     pub max_keyframe_interval: u32,
+    pub chroma_format: ChromaFormat,
+    pub bit_depth: BitDepth,
+    pub hdr: bool,
 }
 
 impl EncodeConfig {
@@ -273,6 +324,9 @@ impl EncodeConfig {
             intra_refresh: false,
             low_latency: true,
             max_keyframe_interval: 120,
+            chroma_format: ChromaFormat::Yuv420,
+            bit_depth: BitDepth::Bit8,
+            hdr: false,
         }
     }
 
@@ -319,6 +373,9 @@ pub struct DecodeConfig {
     pub low_latency: bool,
     pub width: u32,
     pub height: u32,
+    pub chroma_format: ChromaFormat,
+    pub bit_depth: BitDepth,
+    pub hdr: bool,
 }
 
 impl DecodeConfig {
@@ -330,6 +387,9 @@ impl DecodeConfig {
             low_latency: true,
             width,
             height,
+            chroma_format: ChromaFormat::Yuv420,
+            bit_depth: BitDepth::Bit8,
+            hdr: false,
         }
     }
 
@@ -342,6 +402,58 @@ impl DecodeConfig {
             )));
         }
         Ok(())
+    }
+}
+
+/// Telemetry from zero-copy GPU surface plane binding / presentation
+/// (e.g. macOS `IOSurface` -> `CVMetalTextureCache` -> `MTLTexture`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuPresentTiming {
+    /// Time spent binding the surface planes into GPU textures (microseconds).
+    pub bind_latency_us: u64,
+    /// Number of GPU texture planes bound (`1` for packed BGRA8, `2` for bi-planar NV12/P010/YUV444).
+    pub plane_count: u8,
+    /// Surface width in pixels.
+    pub width: u32,
+    /// Surface height in pixels.
+    pub height: u32,
+    /// Logical pixel format of the presented surface.
+    pub pixel_format: PixelFormat,
+    /// Native OS GPU surface identifier (macOS `IOSurfaceID`, `0` if unavailable).
+    pub surface_id: u32,
+    /// `true` when GPU textures were bound directly to unified/VRAM memory with zero CPU copy.
+    pub zero_copy: bool,
+    /// Plane 0 GPU texture width in texels.
+    pub plane0_width: u32,
+    /// Plane 0 GPU texture height in texels.
+    pub plane0_height: u32,
+    /// Plane 1 (chroma) GPU texture width in texels (`0` for single-plane formats).
+    pub plane1_width: u32,
+    /// Plane 1 (chroma) GPU texture height in texels (`0` for single-plane formats).
+    pub plane1_height: u32,
+    /// Plane 0 Metal `MTLPixelFormat` raw value (`0` on non-Metal backends).
+    pub plane0_mtl_pixel_format: u32,
+    /// Plane 1 Metal `MTLPixelFormat` raw value (`0` for single-plane or non-Metal backends).
+    pub plane1_mtl_pixel_format: u32,
+}
+
+impl Default for GpuPresentTiming {
+    fn default() -> Self {
+        Self {
+            bind_latency_us: 0,
+            plane_count: 0,
+            width: 0,
+            height: 0,
+            pixel_format: PixelFormat::Bgra8,
+            surface_id: 0,
+            zero_copy: false,
+            plane0_width: 0,
+            plane0_height: 0,
+            plane1_width: 0,
+            plane1_height: 0,
+            plane0_mtl_pixel_format: 0,
+            plane1_mtl_pixel_format: 0,
+        }
     }
 }
 
@@ -408,6 +520,36 @@ pub trait FrameSurface: Send + Sync + fmt::Debug {
         let len = PixelFormat::bgra_byte_len(self.width(), self.height())?;
         let mut buf = vec![0u8; len];
         self.read_bgra_into(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Copies the surface pixels into `dst` as tightly-packed RGBA8 (`width * height * 4` bytes),
+    /// performing color conversion from NV12/P010/YUV444 directly when supported.
+    ///
+    /// The default implementation delegates to [`Self::read_bgra_into`] and swaps B/R channels
+    /// in-place with zero extra allocation; platform backends such as `MacSurface` override this
+    /// with a direct single-pass conversion.
+    fn read_rgba_into(&self, dst: &mut [u8]) -> HwResult<()> {
+        let expected = PixelFormat::bgra_byte_len(self.width(), self.height())?;
+        if dst.len() < expected {
+            return Err(HwError::InvalidInput(format!(
+                "destination buffer too small: need {expected}, got {}",
+                dst.len()
+            )));
+        }
+        self.read_bgra_into(&mut dst[..expected])?;
+        let (pixels, _) = dst[..expected].as_chunks_mut::<4>();
+        for px in pixels {
+            px.swap(0, 2);
+        }
+        Ok(())
+    }
+
+    /// Convenience helper allocating and returning a tightly-packed RGBA8 frame buffer.
+    fn read_rgba(&self) -> HwResult<Vec<u8>> {
+        let len = PixelFormat::bgra_byte_len(self.width(), self.height())?;
+        let mut buf = vec![0u8; len];
+        self.read_rgba_into(&mut buf)?;
         Ok(buf)
     }
 
@@ -487,6 +629,22 @@ impl FrameSurface for CpuFrameSurface {
             )));
         }
         dst[..self.bgra.len()].copy_from_slice(&self.bgra);
+        Ok(())
+    }
+
+    fn read_rgba_into(&self, dst: &mut [u8]) -> HwResult<()> {
+        if dst.len() < self.bgra.len() {
+            return Err(HwError::InvalidInput(format!(
+                "destination buffer too small: need {}, got {}",
+                self.bgra.len(),
+                dst.len()
+            )));
+        }
+        let (src_px, _) = self.bgra.as_chunks::<4>();
+        let (dst_px, _) = dst[..self.bgra.len()].as_chunks_mut::<4>();
+        for (d, s) in dst_px.iter_mut().zip(src_px.iter()) {
+            *d = [s[2], s[1], s[0], s[3]];
+        }
         Ok(())
     }
 
