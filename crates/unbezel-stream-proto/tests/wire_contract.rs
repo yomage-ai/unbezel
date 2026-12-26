@@ -8,20 +8,25 @@ use core::mem::{align_of, size_of};
 
 use proptest::prelude::*;
 use unbezel_stream_proto::{
-    AEAD_NONCE_LEN, AEAD_TAG_LEN, AudioConfig, BLIT_OP_LEN, BlitFlags, BlitOp, BlitOpIter,
-    CONTROL_SYNC_LEN, CURSOR_SHAPE_HEADER_LEN, CipherSuite, CodecMode, ControlSync,
-    ControlSyncKind, CursorFlags, CursorPixelFormat, CursorShapeHeader, DAMAGE_TILE_HEADER_LEN,
-    DEFAULT_INITIAL_MTU, DamageTileHeader, FEC_SYMBOL_PREFIX_LEN, FEEDBACK_ACK_LEN, FRAME_ID_MASK,
-    FeedbackAck, FeedbackFlags, HEADER_LEN, MAX_FRAME_ID, MAX_KEY_EPOCH, MAX_SLICE_ID,
-    MAX_STREAM_ID, MEDIA_OVERHEAD_LEN, PacketFlags, PacketHeader, PacketType, ProtoError,
-    StreamAccept, StreamCapabilities, StreamMode, StreamOffer, StreamRejectReason, TileEncoding,
-    TileFlags, TransportMode, USP_VERSION, build_aead_nonce, build_aead_nonce_from_wire,
-    decode_blit_op, decode_control_sync, decode_cursor_shape_header, decode_damage_tile_header,
-    decode_fec_symbol_len, decode_feedback_ack, decode_header, encode_blit_op_into,
-    encode_blit_ops_into, encode_control_sync_into, encode_cursor_shape_header_into,
-    encode_damage_tile_header_into, encode_fec_symbol_len_into, encode_feedback_ack_into,
-    encode_header_into, frame_id_cmp, frame_id_diff, frame_id_is_newer, frame_id_wrapping_add,
-    frame_id_wrapping_sub, mask_frame_id, seq_is_newer, seq_wrapping_diff,
+    AEAD_NONCE_LEN, AEAD_TAG_LEN, AUDIO_CODEC_IMA_ADPCM, AUDIO_CODEC_OPUS, AUDIO_CODEC_PCM16,
+    AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_NONE, AUDIO_FLAG_PLC_HINT, AUDIO_FLAG_SILENCE,
+    AUDIO_FRAME_HDR_LEN, AudioCodecTag, AudioConfig, AudioFrameHeader, BLIT_OP_LEN, BitDepth,
+    BlitFlags, BlitOp, BlitOpIter, CONTROL_SYNC_LEN, CURSOR_MOVE_LEN, CURSOR_SHAPE_HDR_LEN,
+    CURSOR_SHAPE_HEADER_LEN, ChromaFormat, CipherSuite, CodecMode, ControlSync, ControlSyncKind,
+    CursorFlags, CursorPacket, CursorPacketKind, CursorPixelFormat, CursorShapeHeader,
+    DAMAGE_TILE_HEADER_LEN, DEFAULT_INITIAL_MTU, DEFAULT_PREFERRED_SLICES_PER_FRAME,
+    DESKTOP_MAX_HEIGHT, DESKTOP_MAX_WIDTH, DamageTileHeader, FEC_SYMBOL_PREFIX_LEN,
+    FEEDBACK_ACK_LEN, FRAME_ID_MASK, FeedbackAck, FeedbackFlags, HEADER_LEN, MAX_FRAME_ID,
+    MAX_KEY_EPOCH, MAX_SLICE_ID, MAX_STREAM_ID, MEDIA_OVERHEAD_LEN, PacketFlags, PacketHeader,
+    PacketType, ProtoError, StreamAccept, StreamCapabilities, StreamMode, StreamOffer,
+    StreamRejectReason, TileEncoding, TileFlags, TransportMode, USP_VERSION, build_aead_nonce,
+    build_aead_nonce_from_wire, decode_audio_frame_header, decode_blit_op, decode_control_sync,
+    decode_cursor_packet, decode_cursor_shape_header, decode_damage_tile_header,
+    decode_fec_symbol_len, decode_feedback_ack, decode_header, encode_audio_frame_header_into,
+    encode_blit_op_into, encode_blit_ops_into, encode_control_sync_into, encode_cursor_packet_into,
+    encode_cursor_shape_header_into, encode_damage_tile_header_into, encode_fec_symbol_len_into,
+    encode_feedback_ack_into, encode_header_into, frame_id_cmp, frame_id_diff, frame_id_is_newer,
+    frame_id_wrapping_add, frame_id_wrapping_sub, mask_frame_id, seq_is_newer, seq_wrapping_diff,
 };
 
 #[test]
@@ -35,6 +40,9 @@ fn exact_wire_sizes_and_struct_alignments() {
     assert_eq!(DAMAGE_TILE_HEADER_LEN, 12);
     assert_eq!(FEEDBACK_ACK_LEN, 28);
     assert_eq!(CURSOR_SHAPE_HEADER_LEN, 20);
+    assert_eq!(CURSOR_MOVE_LEN, 16);
+    assert_eq!(CURSOR_SHAPE_HDR_LEN, 20);
+    assert_eq!(AUDIO_FRAME_HDR_LEN, 12);
     assert_eq!(CONTROL_SYNC_LEN, 16);
     assert_eq!(FEC_SYMBOL_PREFIX_LEN, 2);
 
@@ -47,6 +55,12 @@ fn exact_wire_sizes_and_struct_alignments() {
     assert_eq!(align_of::<PacketFlags>(), 1);
     assert_eq!(size_of::<PacketHeader>(), 20);
     assert_eq!(align_of::<PacketHeader>(), 4);
+    assert_eq!(size_of::<ChromaFormat>(), 1);
+    assert_eq!(size_of::<BitDepth>(), 1);
+    assert_eq!(size_of::<CursorPacketKind>(), 1);
+    assert_eq!(size_of::<AudioCodecTag>(), 1);
+    assert_eq!(size_of::<AudioFrameHeader>(), 12);
+    assert_eq!(align_of::<AudioFrameHeader>(), 4);
 
     assert_eq!(size_of::<BlitOp>(), 16);
     assert_eq!(align_of::<BlitOp>(), 2);
@@ -531,13 +545,15 @@ fn negotiation_structs_serde_roundtrip_and_validation() {
         initial_mtu: DEFAULT_INITIAL_MTU,
         audio: Some(AudioConfig::stereo_low_latency()),
         capabilities: StreamCapabilities::desktop_default(),
+        preferred_slices_per_frame: DEFAULT_PREFERRED_SLICES_PER_FRAME,
     };
     offer.validate().expect("valid offer");
 
     let offer_bin = postcard::to_allocvec(&offer).expect("postcard encode offer");
     assert!(
         offer_bin.len() < 128,
-        "offer should stay compact on QUIC control stream"
+        "offer should stay compact on QUIC control stream (got {} bytes)",
+        offer_bin.len()
     );
     let offer_dec: StreamOffer = postcard::from_bytes(&offer_bin).expect("postcard decode offer");
     assert_eq!(offer_dec, offer);
@@ -565,12 +581,21 @@ fn negotiation_structs_serde_roundtrip_and_validation() {
         initial_key_epoch: 0,
         audio: offer.audio,
         capabilities: StreamCapabilities::desktop_default(),
+        selected_chroma: ChromaFormat::Yuv444,
+        selected_bit_depth: BitDepth::Bit10,
+        hdr_enabled: true,
+        cursor_channel_enabled: true,
+        ltr_enabled: true,
     };
     accept.validate().expect("valid accept");
     let accept_bin = postcard::to_allocvec(&accept).expect("postcard encode accept");
     let accept_dec: StreamAccept =
         postcard::from_bytes(&accept_bin).expect("postcard decode accept");
     assert_eq!(accept_dec, accept);
+    let accept_json = serde_json::to_string(&accept).expect("json encode accept");
+    let accept_json_dec: StreamAccept =
+        serde_json::from_str(&accept_json).expect("json decode accept");
+    assert_eq!(accept_json_dec, accept);
 
     // Rejected offer validation
     let mut reject = accept.clone();
@@ -584,9 +609,443 @@ fn negotiation_structs_serde_roundtrip_and_validation() {
     bad_offer.stream_id = MAX_STREAM_ID + 1;
     assert!(bad_offer.validate().is_err());
 
+    let mut bad_slices_zero = offer.clone();
+    bad_slices_zero.preferred_slices_per_frame = 0;
+    assert_eq!(
+        bad_slices_zero.validate(),
+        Err(ProtoError::FieldOutOfRange {
+            field: "preferred_slices_per_frame",
+            value: 0,
+            max: 16,
+        })
+    );
+
+    let mut bad_slices_over = offer.clone();
+    bad_slices_over.preferred_slices_per_frame = 17;
+    assert_eq!(
+        bad_slices_over.validate(),
+        Err(ProtoError::FieldOutOfRange {
+            field: "preferred_slices_per_frame",
+            value: 17,
+            max: 16,
+        })
+    );
+
     let mut bad_bitrate = offer;
     bad_bitrate.min_bitrate_kbps = 50_000;
     assert!(bad_bitrate.validate().is_err());
+}
+
+#[test]
+fn desktop_default_capabilities_support_8k_444_10bit_cursor_ltr_and_4_slices() {
+    let caps = StreamCapabilities::desktop_default();
+    assert_eq!(caps.max_width, DESKTOP_MAX_WIDTH);
+    assert_eq!(caps.max_height, DESKTOP_MAX_HEIGHT);
+    assert!(caps.max_width >= 7680);
+    assert!(caps.max_height >= 4320);
+
+    // Native 3440x1440 ultrawide, 4K, 5K, and 8K displays all fit cleanly without downscaling.
+    for (w, h) in [(3440u16, 1440u16), (3840, 2160), (5120, 2880), (7680, 4320)] {
+        assert!(w <= caps.max_width && h <= caps.max_height);
+    }
+
+    assert_eq!(caps.max_slices_per_frame, 4);
+    assert!(caps.supports_ltr);
+    assert!(caps.supports_ltr_recovery);
+    assert!(caps.supports_cursor_overlay);
+    assert!(caps.supports_hardware_cursor);
+    assert_eq!(
+        caps.supported_chroma_formats,
+        vec![ChromaFormat::Yuv420, ChromaFormat::Yuv444]
+    );
+    assert_eq!(
+        caps.supported_bit_depths,
+        vec![BitDepth::Bit8, BitDepth::Bit10]
+    );
+    assert!(!caps.supports_hdr, "HDR should remain opt-in by default");
+}
+
+#[test]
+fn negotiation_serde_v1_json_backward_compatibility() {
+    // Exact USP v1 JSON payload with NONE of the v2 fields present.
+    let v1_caps_json = r#"{
+        "supported_codecs": ["Hevc", "H264", "YCoCgRLossless"],
+        "supported_ciphers": ["Aes128Gcm"],
+        "supported_modes": ["HybridAdaptive", "SharpDesktop"],
+        "max_width": 3840,
+        "max_height": 2160,
+        "max_fps": 120,
+        "max_slices_per_frame": 4,
+        "max_fec_data_k": 128,
+        "max_fec_parity_m": 64,
+        "max_mtu": 1452,
+        "supports_ltr": true,
+        "supports_blit_ops": true,
+        "supports_ycocgr_444": true,
+        "supports_cursor_overlay": true,
+        "supports_jumbo_mtu": false,
+        "supports_audio_opus": true
+    }"#;
+    let caps: StreamCapabilities =
+        serde_json::from_str(v1_caps_json).expect("v1 StreamCapabilities JSON must decode");
+    assert_eq!(caps.supported_chroma_formats, vec![ChromaFormat::Yuv420]);
+    assert_eq!(caps.supported_bit_depths, vec![BitDepth::Bit8]);
+    assert!(!caps.supports_hdr);
+    assert!(!caps.supports_hardware_cursor);
+    assert!(!caps.supports_ltr_recovery);
+
+    let v1_offer_json = format!(
+        r#"{{
+            "protocol_version": 1,
+            "session_id": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],
+            "stream_id": 0,
+            "preferred_mode": "HybridAdaptive",
+            "preferred_transport": "RawUdp",
+            "sender_udp_port": 50000,
+            "width": 3440,
+            "height": 1440,
+            "target_fps": 120,
+            "initial_bitrate_kbps": 25000,
+            "min_bitrate_kbps": 2000,
+            "max_bitrate_kbps": 100000,
+            "initial_mtu": 1452,
+            "audio": null,
+            "capabilities": {v1_caps_json}
+        }}"#
+    );
+    let offer: StreamOffer =
+        serde_json::from_str(&v1_offer_json).expect("v1 StreamOffer JSON must decode");
+    assert_eq!(
+        offer.preferred_slices_per_frame,
+        DEFAULT_PREFERRED_SLICES_PER_FRAME
+    );
+    assert_eq!(offer.width, 3440);
+    assert_eq!(offer.height, 1440);
+    offer.validate().expect("v1 decoded offer must validate");
+
+    let v1_accept_json = format!(
+        r#"{{
+            "protocol_version": 1,
+            "session_id": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],
+            "stream_id": 0,
+            "accepted": true,
+            "reject_reason": null,
+            "selected_mode": "HybridAdaptive",
+            "selected_transport": "RawUdp",
+            "selected_video_codec": "Hevc",
+            "selected_cipher": "Aes128Gcm",
+            "receiver_udp_port": 50001,
+            "negotiated_width": 3440,
+            "negotiated_height": 1440,
+            "negotiated_fps": 120,
+            "negotiated_mtu": 1452,
+            "negotiated_slices_per_frame": 4,
+            "initial_key_epoch": 0,
+            "audio": null,
+            "capabilities": {v1_caps_json}
+        }}"#
+    );
+    let accept: StreamAccept =
+        serde_json::from_str(&v1_accept_json).expect("v1 StreamAccept JSON must decode");
+    assert_eq!(accept.selected_chroma, ChromaFormat::Yuv420);
+    assert_eq!(accept.selected_bit_depth, BitDepth::Bit8);
+    assert!(!accept.hdr_enabled);
+    assert!(!accept.cursor_channel_enabled);
+    assert!(!accept.ltr_enabled);
+    accept.validate().expect("v1 decoded accept must validate");
+}
+
+#[test]
+fn golden_cursor_packet_move_and_shape_wire_contract() {
+    // 1. CursorPacket::Move exact 16-byte Little-Endian layout
+    let mv = CursorPacket::Move {
+        x: -320,
+        y: 1440,
+        visible: true,
+        shape_id: 0x0102_0304_0506_0708,
+    };
+    assert_eq!(mv.kind(), CursorPacketKind::Move);
+    assert_eq!(mv.encoded_len(), CURSOR_MOVE_LEN);
+
+    let mut move_wire = [0xFFu8; CURSOR_MOVE_LEN];
+    assert_eq!(encode_cursor_packet_into(&mv, &mut move_wire), Ok(16));
+    let expected_move: [u8; 16] = [
+        0x00, // kind = Move (0)
+        0x01, // visible = true
+        0x00, 0x00, // reserved = 0
+        0xC0, 0xFE, // x = -320i16 LE
+        0xA0, 0x05, // y = 1440i16 LE
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // shape_id LE
+    ];
+    assert_eq!(move_wire, expected_move);
+    assert_eq!(decode_cursor_packet(&move_wire), Ok(mv));
+    assert_eq!(CursorPacket::decode(&move_wire), Ok(mv));
+
+    // 2. CursorPacket::Shape exact 20-byte header + zero-copy borrowed payload slice
+    let payload: [u8; 8] = [0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44];
+    let shape = CursorPacket::Shape {
+        shape_id: 0xFEDC_BA98_7654_3210,
+        width: 32,
+        height: 48,
+        hotspot_x: 4,
+        hotspot_y: 7,
+        compressed_bgra: &payload,
+    };
+    assert_eq!(shape.kind(), CursorPacketKind::Shape);
+    assert_eq!(shape.encoded_len(), CURSOR_SHAPE_HDR_LEN + payload.len());
+
+    // Extra trailing scratch bytes confirm exact payload_len slicing without copying.
+    let mut shape_wire = [0xAAu8; CURSOR_SHAPE_HDR_LEN + 16];
+    assert_eq!(shape.encode_into(&mut shape_wire), Ok(28));
+    let expected_hdr: [u8; 20] = [
+        0x01, // kind = Shape (1)
+        0x00, // flags/reserved = 0
+        0x08, 0x00, // payload_len = 8 LE
+        0x20, 0x00, // width = 32 LE
+        0x30, 0x00, // height = 48 LE
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE, // shape_id LE
+        0x04, 0x00, // hotspot_x = 4 LE
+        0x07, 0x00, // hotspot_y = 7 LE
+    ];
+    assert_eq!(&shape_wire[..20], &expected_hdr);
+    assert_eq!(&shape_wire[20..28], &payload);
+
+    let decoded = decode_cursor_packet(&shape_wire).expect("decode shape");
+    assert_eq!(decoded, shape);
+    if let CursorPacket::Shape {
+        compressed_bgra, ..
+    } = decoded
+    {
+        assert!(core::ptr::eq(
+            compressed_bgra.as_ptr(),
+            shape_wire[20..].as_ptr()
+        ));
+    } else {
+        panic!("expected CursorPacket::Shape");
+    }
+
+    // Empty shape payload is valid (20B exact).
+    let empty_shape = CursorPacket::Shape {
+        shape_id: 0,
+        width: 0,
+        height: 0,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        compressed_bgra: &[],
+    };
+    let mut hdr_only = [0u8; CURSOR_SHAPE_HDR_LEN];
+    assert_eq!(
+        encode_cursor_packet_into(&empty_shape, &mut hdr_only),
+        Ok(20)
+    );
+    assert_eq!(decode_cursor_packet(&hdr_only), Ok(empty_shape));
+
+    // Max-size shape payload (u16::MAX = 65535 bytes) roundtrips cleanly.
+    let max_payload = vec![0x5Au8; usize::from(u16::MAX)];
+    let max_shape = CursorPacket::Shape {
+        shape_id: u64::MAX,
+        width: 128,
+        height: 128,
+        hotspot_x: 64,
+        hotspot_y: 64,
+        compressed_bgra: &max_payload,
+    };
+    let mut max_wire = vec![0u8; max_shape.encoded_len()];
+    assert_eq!(
+        encode_cursor_packet_into(&max_shape, &mut max_wire),
+        Ok(CURSOR_SHAPE_HDR_LEN + usize::from(u16::MAX))
+    );
+    assert_eq!(decode_cursor_packet(&max_wire), Ok(max_shape));
+}
+
+#[test]
+fn cursor_packet_error_rejection_cases() {
+    let mv = CursorPacket::Move {
+        x: i16::MIN,
+        y: i16::MAX,
+        visible: false,
+        shape_id: 42,
+    };
+    let mut move_wire = [0u8; CURSOR_MOVE_LEN];
+    assert_eq!(encode_cursor_packet_into(&mv, &mut move_wire), Ok(16));
+    assert_eq!(decode_cursor_packet(&move_wire), Ok(mv));
+
+    let payload = [0x11u8; 8];
+    let shape = CursorPacket::Shape {
+        shape_id: 99,
+        width: 16,
+        height: 16,
+        hotspot_x: 2,
+        hotspot_y: 2,
+        compressed_bgra: &payload,
+    };
+    let mut shape_wire = [0u8; CURSOR_SHAPE_HDR_LEN + 8];
+    assert_eq!(encode_cursor_packet_into(&shape, &mut shape_wire), Ok(28));
+
+    assert_eq!(
+        decode_cursor_packet(&[]),
+        Err(ProtoError::BufferTooShort {
+            expected: CURSOR_MOVE_LEN,
+            actual: 0
+        })
+    );
+    assert_eq!(
+        decode_cursor_packet(&move_wire[..15]),
+        Err(ProtoError::BufferTooShort {
+            expected: CURSOR_MOVE_LEN,
+            actual: 15
+        })
+    );
+    let mut bad_vis = move_wire;
+    bad_vis[1] = 2;
+    assert_eq!(
+        decode_cursor_packet(&bad_vis),
+        Err(ProtoError::InvalidBooleanByte {
+            field: "visible",
+            value: 2
+        })
+    );
+    let mut bad_kind = move_wire;
+    bad_kind[0] = 7;
+    assert_eq!(
+        decode_cursor_packet(&bad_kind),
+        Err(ProtoError::UnknownCursorPacketKind(7))
+    );
+    assert_eq!(
+        CursorPacketKind::try_from(2),
+        Err(ProtoError::UnknownCursorPacketKind(2))
+    );
+    assert_eq!(
+        decode_cursor_packet(&shape_wire[..19]),
+        Err(ProtoError::BufferTooShort {
+            expected: CURSOR_SHAPE_HDR_LEN,
+            actual: 19
+        })
+    );
+    assert_eq!(
+        decode_cursor_packet(&shape_wire[..27]),
+        Err(ProtoError::BufferTooShort {
+            expected: 28,
+            actual: 27
+        })
+    );
+    assert_eq!(
+        encode_cursor_packet_into(&mv, &mut [0u8; 15]),
+        Err(ProtoError::BufferTooShort {
+            expected: CURSOR_MOVE_LEN,
+            actual: 15
+        })
+    );
+    assert_eq!(
+        encode_cursor_packet_into(&shape, &mut [0u8; 27]),
+        Err(ProtoError::BufferTooShort {
+            expected: 28,
+            actual: 27
+        })
+    );
+    let oversized = vec![0u8; usize::from(u16::MAX) + 1];
+    let oversized_shape = CursorPacket::Shape {
+        shape_id: 1,
+        width: 128,
+        height: 128,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        compressed_bgra: &oversized,
+    };
+    let mut big_out = vec![0u8; CURSOR_SHAPE_HDR_LEN + oversized.len()];
+    assert_eq!(
+        encode_cursor_packet_into(&oversized_shape, &mut big_out),
+        Err(ProtoError::FieldOutOfRange {
+            field: "compressed_bgra_len",
+            value: 65_536,
+            max: 65_535
+        })
+    );
+}
+
+#[test]
+fn golden_audio_frame_header_12_byte_wire_contract() {
+    assert_eq!(AudioCodecTag::Pcm16.as_u8(), AUDIO_CODEC_PCM16);
+    assert_eq!(AudioCodecTag::ImaAdpcm.as_u8(), AUDIO_CODEC_IMA_ADPCM);
+    assert_eq!(AudioCodecTag::Opus.as_u8(), AUDIO_CODEC_OPUS);
+    assert_eq!(AudioCodecTag::try_from(0), Ok(AudioCodecTag::Pcm16));
+    assert_eq!(AudioCodecTag::try_from(1), Ok(AudioCodecTag::ImaAdpcm));
+    assert_eq!(AudioCodecTag::try_from(2), Ok(AudioCodecTag::Opus));
+    assert_eq!(
+        AudioCodecTag::try_from(3),
+        Err(ProtoError::UnknownAudioCodec(3))
+    );
+
+    // 2.5 ms @ 48 kHz stereo IMA-ADPCM frame (120 samples)
+    let hdr_2_5ms = AudioFrameHeader::new(
+        AudioCodecTag::ImaAdpcm,
+        2,
+        48,
+        120,
+        AUDIO_FLAG_DISCONTINUITY | AUDIO_FLAG_PLC_HINT,
+        0x1234,
+        0x89AB_CDEF,
+    );
+    assert_eq!(hdr_2_5ms.codec(), Ok(AudioCodecTag::ImaAdpcm));
+
+    let mut wire = [0xAAu8; AUDIO_FRAME_HDR_LEN];
+    assert_eq!(
+        encode_audio_frame_header_into(&hdr_2_5ms, &mut wire),
+        Ok(12)
+    );
+    let expected: [u8; 12] = [
+        0x01, // codec_tag = ImaAdpcm (1)
+        0x02, // channels = 2
+        0x30, // sample_rate_khz = 48
+        0x05, // flags = DISCONTINUITY (0x01) | PLC_HINT (0x04)
+        0x78, 0x00, // frame_samples = 120 LE
+        0x34, 0x12, // seq = 0x1234 LE
+        0xEF, 0xCD, 0xAB, 0x89, // capture_ts_us = 0x89ABCDEF LE
+    ];
+    assert_eq!(wire, expected);
+    assert_eq!(decode_audio_frame_header(&wire), Ok(hdr_2_5ms));
+    assert_eq!(AudioFrameHeader::decode(&wire), Ok(hdr_2_5ms));
+
+    // 5 ms @ 48 kHz stereo Opus silence frame (240 samples)
+    let hdr_5ms = AudioFrameHeader {
+        codec_tag: AUDIO_CODEC_OPUS,
+        channels: 2,
+        sample_rate_khz: 48,
+        frame_samples: 240,
+        flags: AUDIO_FLAG_NONE | AUDIO_FLAG_SILENCE,
+        seq: 65_535,
+        capture_ts_us: 5_000,
+    };
+    assert_eq!(hdr_5ms.encode_into(&mut wire), Ok(12));
+    assert_eq!(decode_audio_frame_header(&wire), Ok(hdr_5ms));
+
+    // Error rejection cases
+    let mut short = [0u8; 11];
+    assert_eq!(
+        encode_audio_frame_header_into(&hdr_2_5ms, &mut short),
+        Err(ProtoError::BufferTooShort {
+            expected: AUDIO_FRAME_HDR_LEN,
+            actual: 11,
+        })
+    );
+    assert_eq!(
+        decode_audio_frame_header(&short),
+        Err(ProtoError::BufferTooShort {
+            expected: AUDIO_FRAME_HDR_LEN,
+            actual: 11,
+        })
+    );
+    let mut bad_codec_hdr = hdr_2_5ms;
+    bad_codec_hdr.codec_tag = 9;
+    assert_eq!(
+        encode_audio_frame_header_into(&bad_codec_hdr, &mut wire),
+        Err(ProtoError::UnknownAudioCodec(9))
+    );
+    wire[0] = 42;
+    assert_eq!(
+        decode_audio_frame_header(&wire),
+        Err(ProtoError::UnknownAudioCodec(42))
+    );
 }
 
 // ============================================================================
@@ -707,6 +1166,22 @@ fn arb_cursor_format() -> impl Strategy<Value = CursorPixelFormat> {
         Just(CursorPixelFormat::MonochromeMask),
         Just(CursorPixelFormat::CachedReference),
     ]
+}
+
+fn arb_audio_codec_tag() -> impl Strategy<Value = AudioCodecTag> {
+    prop_oneof![
+        Just(AudioCodecTag::Pcm16),
+        Just(AudioCodecTag::ImaAdpcm),
+        Just(AudioCodecTag::Opus),
+    ]
+}
+
+fn arb_chroma_format() -> impl Strategy<Value = ChromaFormat> {
+    prop_oneof![Just(ChromaFormat::Yuv420), Just(ChromaFormat::Yuv444)]
+}
+
+fn arb_bit_depth() -> impl Strategy<Value = BitDepth> {
+    prop_oneof![Just(BitDepth::Bit8), Just(BitDepth::Bit10)]
 }
 
 fn arb_control_sync() -> impl Strategy<Value = ControlSync> {
@@ -900,5 +1375,155 @@ proptest! {
         prop_assert!(!frame_id_is_newer(base, advanced));
         prop_assert_eq!(frame_id_cmp(advanced, base), Ordering::Greater);
         prop_assert_eq!(frame_id_cmp(base, advanced), Ordering::Less);
+    }
+
+    #[test]
+    fn prop_cursor_packet_move_roundtrip(
+        x in any::<i16>(),
+        y in any::<i16>(),
+        visible in any::<bool>(),
+        shape_id in any::<u64>(),
+    ) {
+        let pkt = CursorPacket::Move {
+            x,
+            y,
+            visible,
+            shape_id,
+        };
+        let mut buf = [0u8; CURSOR_MOVE_LEN];
+        prop_assert_eq!(encode_cursor_packet_into(&pkt, &mut buf).unwrap(), CURSOR_MOVE_LEN);
+        prop_assert_eq!(decode_cursor_packet(&buf).unwrap(), pkt);
+    }
+
+    #[test]
+    fn prop_cursor_packet_shape_roundtrip(
+        shape_id in any::<u64>(),
+        width in any::<u16>(),
+        height in any::<u16>(),
+        hotspot_x in any::<u16>(),
+        hotspot_y in any::<u16>(),
+        payload in prop::collection::vec(any::<u8>(), 0..512),
+    ) {
+        let pkt = CursorPacket::Shape {
+            shape_id,
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            compressed_bgra: &payload,
+        };
+        let mut buf = vec![0u8; pkt.encoded_len()];
+        let written = encode_cursor_packet_into(&pkt, &mut buf).unwrap();
+        prop_assert_eq!(written, CURSOR_SHAPE_HDR_LEN + payload.len());
+        prop_assert_eq!(decode_cursor_packet(&buf).unwrap(), pkt);
+    }
+
+    #[test]
+    fn prop_audio_frame_header_roundtrip(
+        codec in arb_audio_codec_tag(),
+        channels in any::<u8>(),
+        sample_rate_khz in any::<u8>(),
+        frame_samples in any::<u16>(),
+        flags in any::<u8>(),
+        seq in any::<u16>(),
+        capture_ts_us in any::<u32>(),
+    ) {
+        let hdr = AudioFrameHeader::new(
+            codec,
+            channels,
+            sample_rate_khz,
+            frame_samples,
+            flags,
+            seq,
+            capture_ts_us,
+        );
+        let mut buf = [0u8; AUDIO_FRAME_HDR_LEN];
+        prop_assert_eq!(
+            encode_audio_frame_header_into(&hdr, &mut buf).unwrap(),
+            AUDIO_FRAME_HDR_LEN
+        );
+        let decoded = decode_audio_frame_header(&buf).unwrap();
+        prop_assert_eq!(decoded, hdr);
+        prop_assert_eq!(decoded.codec(), Ok(codec));
+    }
+
+    #[test]
+    fn prop_negotiation_v2_roundtrip(
+        chroma in arb_chroma_format(),
+        bit_depth in arb_bit_depth(),
+        hdr_enabled in any::<bool>(),
+        cursor_channel_enabled in any::<bool>(),
+        ltr_enabled in any::<bool>(),
+        preferred_slices in 1u8..=16,
+        width in 64u16..=7680,
+        height in 64u16..=4320,
+    ) {
+        let mut caps = StreamCapabilities::desktop_default();
+        caps.supports_hdr = hdr_enabled;
+        caps.supports_hardware_cursor = cursor_channel_enabled;
+        caps.supports_ltr_recovery = ltr_enabled;
+
+        let offer = StreamOffer {
+            protocol_version: USP_VERSION,
+            session_id: [0x5A; 16],
+            stream_id: 2,
+            preferred_mode: StreamMode::HybridAdaptive,
+            preferred_transport: TransportMode::RawUdp,
+            sender_udp_port: 44_000,
+            width,
+            height,
+            target_fps: 120,
+            initial_bitrate_kbps: 20_000,
+            min_bitrate_kbps: 1_000,
+            max_bitrate_kbps: 100_000,
+            initial_mtu: DEFAULT_INITIAL_MTU,
+            audio: Some(AudioConfig::stereo_low_latency()),
+            capabilities: caps.clone(),
+            preferred_slices_per_frame: preferred_slices,
+        };
+        prop_assert!(offer.validate().is_ok());
+
+        let offer_bin = postcard::to_allocvec(&offer).unwrap();
+        let offer_from_bin: StreamOffer = postcard::from_bytes(&offer_bin).unwrap();
+        prop_assert_eq!(&offer_from_bin, &offer);
+
+        let offer_json = serde_json::to_string(&offer).unwrap();
+        let offer_from_json: StreamOffer = serde_json::from_str(&offer_json).unwrap();
+        prop_assert_eq!(&offer_from_json, &offer);
+
+        let accept = StreamAccept {
+            protocol_version: USP_VERSION,
+            session_id: offer.session_id,
+            stream_id: offer.stream_id,
+            accepted: true,
+            reject_reason: None,
+            selected_mode: StreamMode::HybridAdaptive,
+            selected_transport: TransportMode::RawUdp,
+            selected_video_codec: CodecMode::Hevc,
+            selected_cipher: CipherSuite::Aes128Gcm,
+            receiver_udp_port: 44_001,
+            negotiated_width: width,
+            negotiated_height: height,
+            negotiated_fps: 120,
+            negotiated_mtu: 1452,
+            negotiated_slices_per_frame: preferred_slices,
+            initial_key_epoch: 0,
+            audio: offer.audio,
+            capabilities: caps,
+            selected_chroma: chroma,
+            selected_bit_depth: bit_depth,
+            hdr_enabled,
+            cursor_channel_enabled,
+            ltr_enabled,
+        };
+        prop_assert!(accept.validate().is_ok());
+
+        let accept_bin = postcard::to_allocvec(&accept).unwrap();
+        let accept_from_bin: StreamAccept = postcard::from_bytes(&accept_bin).unwrap();
+        prop_assert_eq!(&accept_from_bin, &accept);
+
+        let accept_json = serde_json::to_string(&accept).unwrap();
+        let accept_from_json: StreamAccept = serde_json::from_str(&accept_json).unwrap();
+        prop_assert_eq!(&accept_from_json, &accept);
     }
 }

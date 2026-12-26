@@ -4,9 +4,11 @@
 //! - [`header`]: Exact 16-byte Little-Endian wire header codec, deterministic 12-byte AEAD
 //!   nonce builder (zero wire nonce overhead), and wrap-aware 24-bit `frame_id` helpers.
 //! - [`payload`]: Zero-allocation fixed binary codecs for hot-plane packet payloads
-//!   ([`BlitOp`], [`DamageTileHeader`], [`FeedbackAck`], [`CursorShapeHeader`], [`ControlSync`]).
+//!   ([`BlitOp`], [`DamageTileHeader`], [`FeedbackAck`], [`CursorShapeHeader`],
+//!   [`CursorPacket`], [`AudioFrameHeader`], [`ControlSync`]).
 //! - [`negotiation`]: `serde`-enabled 0-RTT QUIC control-plane session negotiation structs
-//!   ([`StreamOffer`], [`StreamAccept`], [`StreamCapabilities`], [`StreamMode`]).
+//!   ([`StreamOffer`], [`StreamAccept`], [`StreamCapabilities`], [`StreamMode`],
+//!   [`ChromaFormat`], [`BitDepth`]).
 //!
 //! All hot-path codecs operate strictly on `&[u8]` / `&mut [u8]` with **zero heap allocations**
 //! and `#![forbid(unsafe_code)]`.
@@ -60,18 +62,23 @@ pub use header::{
     seq_wrapping_diff,
 };
 pub use negotiation::{
-    AudioConfig, CipherSuite, DEFAULT_INITIAL_MTU, HKDF_DIR_C2S, HKDF_DIR_S2C, HKDF_EXPORTER_LABEL,
-    HKDF_INFO_PREFIX, HKDF_KEY_SEGMENT, HKDF_PATH_SEP, HKDF_SALT_SEGMENT, JUMBO_LAN_MTU,
-    MTU_PROBE_LADDER, STANDARD_LAN_MTU, StreamAccept, StreamCapabilities, StreamMode, StreamOffer,
-    StreamRejectReason, TransportMode,
+    AudioConfig, BitDepth, ChromaFormat, CipherSuite, DEFAULT_INITIAL_MTU,
+    DEFAULT_PREFERRED_SLICES_PER_FRAME, DESKTOP_MAX_HEIGHT, DESKTOP_MAX_WIDTH, HKDF_DIR_C2S,
+    HKDF_DIR_S2C, HKDF_EXPORTER_LABEL, HKDF_INFO_PREFIX, HKDF_KEY_SEGMENT, HKDF_PATH_SEP,
+    HKDF_SALT_SEGMENT, JUMBO_LAN_MTU, MTU_PROBE_LADDER, STANDARD_LAN_MTU, StreamAccept,
+    StreamCapabilities, StreamMode, StreamOffer, StreamRejectReason, TransportMode,
 };
 pub use payload::{
-    BLIT_OP_LEN, BlitFlags, BlitOp, BlitOpIter, CONTROL_SYNC_LEN, CURSOR_SHAPE_HEADER_LEN,
-    ControlSync, ControlSyncKind, CursorFlags, CursorPixelFormat, CursorShapeHeader,
+    AUDIO_CODEC_IMA_ADPCM, AUDIO_CODEC_OPUS, AUDIO_CODEC_PCM16, AUDIO_FLAG_DISCONTINUITY,
+    AUDIO_FLAG_NONE, AUDIO_FLAG_PLC_HINT, AUDIO_FLAG_SILENCE, AUDIO_FRAME_HDR_LEN, AudioCodecTag,
+    AudioFrameHeader, BLIT_OP_LEN, BlitFlags, BlitOp, BlitOpIter, CONTROL_SYNC_LEN,
+    CURSOR_MOVE_LEN, CURSOR_SHAPE_HDR_LEN, CURSOR_SHAPE_HEADER_LEN, ControlSync, ControlSyncKind,
+    CursorFlags, CursorPacket, CursorPacketKind, CursorPixelFormat, CursorShapeHeader,
     DAMAGE_TILE_HEADER_LEN, DamageTileHeader, FEC_SYMBOL_PREFIX_LEN, FEEDBACK_ACK_LEN, FeedbackAck,
-    FeedbackFlags, TileEncoding, TileFlags, decode_blit_op, decode_control_sync,
-    decode_cursor_shape_header, decode_damage_tile_header, decode_fec_symbol_len,
-    decode_feedback_ack, encode_blit_op_into, encode_blit_ops_into, encode_control_sync_into,
-    encode_cursor_shape_header_into, encode_damage_tile_header_into, encode_fec_symbol_len_into,
-    encode_feedback_ack_into,
+    FeedbackFlags, TileEncoding, TileFlags, decode_audio_frame_header, decode_blit_op,
+    decode_control_sync, decode_cursor_packet, decode_cursor_shape_header,
+    decode_damage_tile_header, decode_fec_symbol_len, decode_feedback_ack,
+    encode_audio_frame_header_into, encode_blit_op_into, encode_blit_ops_into,
+    encode_control_sync_into, encode_cursor_packet_into, encode_cursor_shape_header_into,
+    encode_damage_tile_header_into, encode_fec_symbol_len_into, encode_feedback_ack_into,
 };

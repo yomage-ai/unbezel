@@ -39,6 +39,14 @@ pub enum ProtoError {
     #[error("unknown cursor pixel format: {0}")]
     UnknownCursorFormat(u8),
 
+    /// Cursor packet carries an unrecognized [`crate::CursorPacketKind`] tag byte.
+    #[error("unknown cursor packet kind: {0}")]
+    UnknownCursorPacketKind(u8),
+
+    /// Audio frame header carries an unrecognized [`crate::AudioCodecTag`] byte.
+    #[error("unknown audio codec tag: {0}")]
+    UnknownAudioCodec(u8),
+
     /// Control sync payload carries an unrecognized [`crate::ControlSyncKind`] byte.
     #[error("unknown control sync kind: {0}")]
     UnknownControlSyncKind(u8),

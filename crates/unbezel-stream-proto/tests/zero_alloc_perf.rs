@@ -17,15 +17,18 @@ use std::{
 };
 
 use unbezel_stream_proto::{
-    BLIT_OP_LEN, BlitFlags, BlitOp, BlitOpIter, CONTROL_SYNC_LEN, CURSOR_SHAPE_HEADER_LEN,
-    CodecMode, ControlSync, CursorFlags, CursorPixelFormat, CursorShapeHeader,
-    DAMAGE_TILE_HEADER_LEN, DamageTileHeader, FEEDBACK_ACK_LEN, FeedbackAck, FeedbackFlags,
-    HEADER_LEN, PacketFlags, PacketHeader, PacketType, TileEncoding, TileFlags, build_aead_nonce,
-    build_aead_nonce_from_wire, decode_blit_op, decode_control_sync, decode_cursor_shape_header,
+    AUDIO_FLAG_NONE, AUDIO_FRAME_HDR_LEN, AudioCodecTag, AudioFrameHeader, BLIT_OP_LEN, BlitFlags,
+    BlitOp, BlitOpIter, CONTROL_SYNC_LEN, CURSOR_MOVE_LEN, CURSOR_SHAPE_HDR_LEN,
+    CURSOR_SHAPE_HEADER_LEN, CodecMode, ControlSync, CursorFlags, CursorPacket, CursorPixelFormat,
+    CursorShapeHeader, DAMAGE_TILE_HEADER_LEN, DamageTileHeader, FEEDBACK_ACK_LEN, FeedbackAck,
+    FeedbackFlags, HEADER_LEN, PacketFlags, PacketHeader, PacketType, TileEncoding, TileFlags,
+    build_aead_nonce, build_aead_nonce_from_wire, decode_audio_frame_header, decode_blit_op,
+    decode_control_sync, decode_cursor_packet, decode_cursor_shape_header,
     decode_damage_tile_header, decode_fec_symbol_len, decode_feedback_ack, decode_header,
-    encode_blit_op_into, encode_blit_ops_into, encode_control_sync_into,
-    encode_cursor_shape_header_into, encode_damage_tile_header_into, encode_fec_symbol_len_into,
-    encode_feedback_ack_into, encode_header_into, frame_id_wrapping_add,
+    encode_audio_frame_header_into, encode_blit_op_into, encode_blit_ops_into,
+    encode_control_sync_into, encode_cursor_packet_into, encode_cursor_shape_header_into,
+    encode_damage_tile_header_into, encode_fec_symbol_len_into, encode_feedback_ack_into,
+    encode_header_into, frame_id_wrapping_add,
 };
 
 static ANY_TRACKING: AtomicBool = AtomicBool::new(false);
@@ -243,8 +246,35 @@ fn all_hot_plane_codecs_perform_zero_heap_allocations() {
     let mut tile_buf = [0u8; DAMAGE_TILE_HEADER_LEN];
     let mut ack_buf = [0u8; FEEDBACK_ACK_LEN];
     let mut cur_buf = [0u8; CURSOR_SHAPE_HEADER_LEN];
+    let mut cur_move_buf = [0u8; CURSOR_MOVE_LEN];
+    let mut cur_shape_buf = [0u8; CURSOR_SHAPE_HDR_LEN + 64];
+    let mut audio_buf = [0u8; AUDIO_FRAME_HDR_LEN];
     let mut ctrl_buf = [0u8; CONTROL_SYNC_LEN];
     let mut sym_buf = [0u8; 32];
+    let cursor_bitmap = [0x5Au8; 64];
+    let cursor_move = CursorPacket::Move {
+        x: 1920,
+        y: 1080,
+        visible: true,
+        shape_id: 0xABCD_EF01_2345_6789,
+    };
+    let cursor_shape = CursorPacket::Shape {
+        shape_id: 0xABCD_EF01_2345_6789,
+        width: 4,
+        height: 4,
+        hotspot_x: 1,
+        hotspot_y: 1,
+        compressed_bgra: &cursor_bitmap,
+    };
+    let audio_hdr = AudioFrameHeader::new(
+        AudioCodecTag::ImaAdpcm,
+        2,
+        48,
+        120,
+        AUDIO_FLAG_NONE,
+        42,
+        9_999,
+    );
 
     let (checksum, stats) = measure_allocs(|| {
         let mut acc: u64 = 0;
@@ -275,6 +305,23 @@ fn all_hot_plane_codecs_perform_zero_heap_allocations() {
         encode_cursor_shape_header_into(&s.cursor, &mut cur_buf).expect("encode cursor");
         let c_dec = decode_cursor_shape_header(&cur_buf).expect("decode cursor");
         acc ^= c_dec.shape_hash;
+
+        let mv_len =
+            encode_cursor_packet_into(&cursor_move, &mut cur_move_buf).expect("encode cursor move");
+        let mv_dec = decode_cursor_packet(&cur_move_buf[..mv_len]).expect("decode cursor move");
+        assert_eq!(mv_dec, cursor_move);
+        acc ^= u64::from(mv_len as u32);
+
+        let sh_len = encode_cursor_packet_into(&cursor_shape, &mut cur_shape_buf)
+            .expect("encode cursor shape");
+        let sh_dec = decode_cursor_packet(&cur_shape_buf[..sh_len]).expect("decode cursor shape");
+        assert_eq!(sh_dec, cursor_shape);
+        acc ^= u64::from(sh_len as u32);
+
+        encode_audio_frame_header_into(&audio_hdr, &mut audio_buf).expect("encode audio hdr");
+        let aud_dec = decode_audio_frame_header(&audio_buf).expect("decode audio hdr");
+        assert_eq!(aud_dec, audio_hdr);
+        acc ^= u64::from(aud_dec.capture_ts_us);
 
         for msg in &s.controls {
             encode_control_sync_into(msg, &mut ctrl_buf).expect("encode ctrl");
