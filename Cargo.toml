@@ -14,6 +14,7 @@ members = [
     "crates/unbezel-mobile",
     "crates/unbezel-android",
     "crates/unbezel-ios",
+    "crates/unbezel-stream-hybrid",
 ]
 
 [workspace.package]
@@ -81,6 +82,7 @@ unbezel-transport = { path = "crates/unbezel-transport" }
 unbezel-platform = { path = "crates/unbezel-platform" }
 unbezel-runtime = { path = "crates/unbezel-runtime" }
 unbezel-mobile = { path = "crates/unbezel-mobile" }
+unbezel-stream-hybrid = { path = "crates/unbezel-stream-hybrid" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
