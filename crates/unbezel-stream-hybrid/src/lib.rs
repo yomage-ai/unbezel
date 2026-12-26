@@ -355,6 +355,41 @@ impl HybridEncoder {
         self.has_prev_frame = false;
     }
 
+    /// Returns a read-only view of the active [`HybridConfig`].
+    #[inline]
+    pub const fn config(&self) -> &HybridConfig {
+        &self.config
+    }
+
+    /// Returns `true` when video-routed or fallback tiles are waiting to settle back to
+    /// 4:4:4 lossless `SettleRefine` tiles.
+    #[inline]
+    pub const fn has_pending_settle(&self) -> bool {
+        self.config.enable_video_routing && self.classifier.has_active_video()
+    }
+
+    /// Marks the entire framebuffer as containing lossy video fallback pixels (e.g. after
+    /// `HybridAdaptive` routed an oversized frame to the hardware video track) so that once
+    /// the frame stays static for `classifier.settle_delay_frames`, `HybridEncoder` emits
+    /// 4:4:4 lossless `SettleRefine` `DamageTile`s converging to exact `0` pixel errors.
+    ///
+    /// No-op when `enable_video_routing` or `enable_settle_refinement` is disabled.
+    /// Zero heap allocations.
+    pub fn mark_video_fallback_for_settle(&mut self) {
+        if self.config.enable_video_routing {
+            self.classifier.mark_all_as_video_for_settle();
+        }
+    }
+
+    /// Marks all tiles intersecting `rect` for lossless `SettleRefine` after `settle_delay_frames`
+    /// stationary frames. Zero heap allocations.
+    pub fn mark_rect_for_settle(&mut self, rect: Rect) {
+        if self.config.enable_video_routing {
+            self.classifier
+                .mark_rect_as_video_for_settle(&self.grid, rect);
+        }
+    }
+
     /// Returns a snapshot of internal buffer pointers and capacities for zero-alloc auditing.
     pub fn buffer_snapshot(&self) -> BufferSnapshot {
         BufferSnapshot {
@@ -620,6 +655,7 @@ fn encode_core_fields(
         codec,
         curr,
         text_rects,
+        config.max_tile_merge_area,
         false,
         codec_scratch,
         tile_tmp_buf,
@@ -630,6 +666,7 @@ fn encode_core_fields(
         codec,
         curr,
         settle_rects,
+        config.max_tile_merge_area,
         true,
         codec_scratch,
         tile_tmp_buf,
@@ -645,28 +682,51 @@ fn encode_rect_batch(
     codec: TileCodec,
     curr: FrameView<'_>,
     rects: &[Rect],
+    max_tile_area: u64,
     is_settle_refine: bool,
     codec_scratch: &mut TileCodecScratch,
     tile_tmp_buf: &mut Vec<u8>,
     tile_payload_arena: &mut Vec<u8>,
     damage_tiles: &mut Vec<EncodedTileRef>,
 ) -> Result<(), HybridError> {
+    let extra_flags = if is_settle_refine {
+        crate::codec::TileFlags::SETTLE_REFINEMENT
+    } else {
+        crate::codec::TileFlags::NONE
+    };
+    let area_cap = max_tile_area.max(64);
     for &rect in rects {
-        let extra_flags = if is_settle_refine {
-            crate::codec::TileFlags::SETTLE_REFINEMENT
+        if rect.is_empty() {
+            continue;
+        }
+        // Guarantee even individual grid tiles never exceed `max_tile_merge_area` (e.g. when a
+        // constrained FEC block size caps single-tile payload bytes below 64x64 incompressible raw).
+        let strip_h = if rect.area() > area_cap {
+            ((area_cap / u64::from(rect.width)).max(1) as u32).min(rect.height)
         } else {
-            crate::codec::TileFlags::NONE
+            rect.height
         };
-        let header =
-            codec.encode_tile_with_flags(curr, rect, extra_flags, codec_scratch, tile_tmp_buf)?;
-        let offset = tile_payload_arena.len();
-        tile_payload_arena.extend_from_slice(tile_tmp_buf);
-        damage_tiles.push(EncodedTileRef {
-            header,
-            offset,
-            len: tile_tmp_buf.len(),
-            is_settle_refine,
-        });
+        let mut y = rect.y;
+        while y < rect.bottom() {
+            let h = strip_h.min(rect.bottom() - y);
+            let sub = Rect::new(rect.x, y, rect.width, h);
+            let header = codec.encode_tile_with_flags(
+                curr,
+                sub,
+                extra_flags,
+                codec_scratch,
+                tile_tmp_buf,
+            )?;
+            let offset = tile_payload_arena.len();
+            tile_payload_arena.extend_from_slice(tile_tmp_buf);
+            damage_tiles.push(EncodedTileRef {
+                header,
+                offset,
+                len: tile_tmp_buf.len(),
+                is_settle_refine,
+            });
+            y += h;
+        }
     }
     Ok(())
 }

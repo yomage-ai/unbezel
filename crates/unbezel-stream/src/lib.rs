@@ -11,14 +11,30 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audio;
 pub mod chaos_transport;
+pub mod cursor;
 pub mod error;
 pub mod packetizer;
 pub mod receiver;
 pub mod sender;
 pub mod session;
 
+pub use audio::{
+    AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_NONE, AUDIO_FLAG_PLC_HINT, AUDIO_FLAG_SILENCE,
+    AUDIO_FRAME_HDR_LEN, AUDIO_SAMPLE_RATE_HZ, AUDIO_SAMPLE_RATE_KHZ, AUDIO_SAMPLES_2_5MS,
+    AUDIO_SAMPLES_5MS, AudioCodec, AudioCodecTag, AudioFrameHeader, AudioJitterBuffer,
+    AudioJitterConfig, AudioJitterStats, AudioPlayoutMeta, AudioPushOutcome, AvSyncSnapshot,
+    AvSyncTracker, DEFAULT_AV_SYNC_BUDGET_US, ImaAdpcmAudioCodec, Pcm16AudioCodec, SendAudioReport,
+    decode_audio_header, encode_audio_header_into, synthesize_plc_waveform,
+};
 pub use chaos_transport::{ChaosDropConfig, ChaosTransport, ChaosTransportStats};
+pub use cursor::{
+    CURSOR_KIND_MOVE, CURSOR_KIND_SHAPE, CURSOR_MOVE_LEN, CURSOR_SHAPE_HDR_LEN, CursorPacket,
+    CursorSenderCache, DEFAULT_CURSOR_CACHE_CAPACITY, SendCursorReport, compress_cursor_bgra_into,
+    decode_cursor_packet, decompress_cursor_bgra_into, encode_cursor_move_into,
+    encode_cursor_shape_into,
+};
 pub use error::{StreamError, StreamResult};
 pub use receiver::{ReceivedFrame, UspReceiver};
 pub use sender::UspSender;
@@ -34,8 +50,11 @@ pub use unbezel_stream_hw::{
     VideoCodec,
 };
 pub use unbezel_stream_hybrid::{
-    HybridConfig, compositor::Compositor, scroll::MoveRect as HybridMoveRect,
-    tile::FrameView as HybridFrameView, tile::PixelFormat as HybridPixelFormat,
+    HybridConfig,
+    compositor::{Compositor, CursorCache, CursorShape, CursorState, CursorUpdate},
+    scroll::MoveRect as HybridMoveRect,
+    tile::FrameView as HybridFrameView,
+    tile::PixelFormat as HybridPixelFormat,
 };
 pub use unbezel_stream_proto::{
     AudioConfig, CipherSuite, CodecMode, StreamAccept, StreamCapabilities, StreamMode, StreamOffer,

@@ -456,6 +456,10 @@ pub struct SendFrameReport {
     pub damage_tile_count: usize,
     /// `true` if this frame carried a hardware video keyframe/IDR.
     pub is_keyframe: bool,
+    /// `true` if this video frame honored an `LtrController` `RecoverFromLtr` directive.
+    pub is_ltr_recovery: bool,
+    /// Number of consecutive USP FEC blocks emitted for this frame (`>= 2` on oversized IDR/tile splits).
+    pub blocks_sent: usize,
     /// Encode duration in microseconds.
     pub encode_us: u64,
 }
@@ -471,6 +475,16 @@ pub struct SenderStats {
     pub hybrid_frames_sent: u64,
     /// Hardware/synthetic video frames transmitted (`VideoSlice`).
     pub video_frames_sent: u64,
+    /// Video frames split cleanly across multiple consecutive `VideoSlice` FEC blocks.
+    pub video_multi_block_frames: u64,
+    /// Audio frames transmitted (`PacketType::AudioFrame`).
+    pub audio_frames_sent: u64,
+    /// Compact 16-byte hardware cursor move packets transmitted (`0` screen bytes).
+    pub cursor_moves_sent: u64,
+    /// Cursor shape bitmap packets transmitted on LRU cache misses.
+    pub cursor_shapes_sent: u64,
+    /// Redundant cursor shape uploads suppressed by the sender LRU cache.
+    pub cursor_cache_hits: u64,
     /// Total media packets transmitted (source + parity).
     pub packets_sent: u64,
     /// Total Cauchy RS parity packets transmitted.
@@ -491,6 +505,8 @@ pub struct SenderStats {
     pub ltr_recoveries: u64,
     /// Number of IDR fallback directives issued.
     pub idr_fallbacks: u64,
+    /// Number of LTR anchor frames confirmed by the receiver.
+    pub ltr_confirmations: u64,
     /// Current `VSync` PLL recommended capture interval in microseconds.
     pub vsync_capture_interval_us: f64,
     /// Live snapshot of the sender's congestion controller.
@@ -510,6 +526,18 @@ pub struct ReceiverStats {
     pub hybrid_frames_applied: u64,
     /// Video frames decoded by the `HardwareVideoDecoder`.
     pub video_frames_decoded: u64,
+    /// Multi-block oversized video frames reassembled cleanly before decode.
+    pub video_multi_block_frames_reassembled: u64,
+    /// Audio frames decoded from `PacketType::AudioFrame`.
+    pub audio_frames_received: u64,
+    /// Audio frames synthesized via deterministic PLC after packet loss.
+    pub audio_plc_frames: u64,
+    /// Hardware cursor updates processed from `PacketType::CursorShape`.
+    pub cursor_updates_received: u64,
+    /// Latest EWMA-smoothed audio-vs-video `capture_ts_us` skew in microseconds.
+    pub av_sync_skew_us: f64,
+    /// Peak absolute audio-vs-video skew observed in microseconds.
+    pub av_sync_max_abs_skew_us: u64,
     /// Total `FeedbackAck` packets transmitted back to the sender.
     pub feedback_acks_sent: u64,
     /// Total `ControlSync` packets transmitted back to the sender.

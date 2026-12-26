@@ -60,8 +60,12 @@ pub struct ClassifierConfig {
     pub video_min_gradient_ratio: f32,
     /// Tiles with flat-pixel ratio at or above this threshold stay `TextUi` (solid UI backgrounds + text).
     pub max_flat_ratio_for_video: f32,
-    /// Emit automatic 1-frame `SettleRefine` lossless 4:4:4 tiles once `MotionVideo` tiles stop moving.
+    /// Emit automatic `SettleRefine` lossless 4:4:4 tiles once `MotionVideo` tiles stop moving.
     pub enable_settle_refinement: bool,
+    /// Number of consecutive stationary frames required after video motion stops before
+    /// emitting lossless 4:4:4 `SettleRefine` `DamageTile`s (clamped to `>= 1`, default `1`;
+    /// set to `8..=10` for ~133–167 ms debounce on 60 Hz streams with 24/30 fps video).
+    pub settle_delay_frames: u16,
 }
 
 impl Default for ClassifierConfig {
@@ -73,6 +77,7 @@ impl Default for ClassifierConfig {
             video_min_gradient_ratio: 0.18,
             max_flat_ratio_for_video: 0.78,
             enable_settle_refinement: true,
+            settle_delay_frames: 1,
         }
     }
 }
@@ -85,6 +90,7 @@ pub struct TileClassifier {
     rows: u32,
     motion_streak: Vec<u16>,
     was_video: Vec<bool>,
+    still_streak: Vec<u16>,
     active_video_count: usize,
     classified: Vec<ClassifiedTile>,
 }
@@ -99,6 +105,7 @@ impl TileClassifier {
             rows,
             motion_streak: vec![0u16; total],
             was_video: vec![false; total],
+            still_streak: vec![0u16; total],
             active_video_count: 0,
             classified: Vec::with_capacity(total),
         }
@@ -114,8 +121,49 @@ impl TileClassifier {
     pub fn reset(&mut self) {
         self.motion_streak.fill(0);
         self.was_video.fill(false);
+        self.still_streak.fill(0);
         self.active_video_count = 0;
         self.classified.clear();
+    }
+
+    /// Marks every tile in the grid as having received lossy video pixels (e.g. after an
+    /// `AutoHybrid` full-frame video fallback) so stationary tiles converge back to exact
+    /// 4:4:4 lossless `SettleRefine` tiles once motion pauses for `settle_delay_frames`.
+    ///
+    /// Performs zero heap allocations.
+    pub fn mark_all_as_video_for_settle(&mut self) {
+        if !self.config.enable_settle_refinement {
+            return;
+        }
+        self.was_video.fill(true);
+        self.still_streak.fill(0);
+        self.active_video_count = self.was_video.len();
+    }
+
+    /// Marks all tiles intersecting `rect` as having received lossy video pixels so they
+    /// emit lossless 4:4:4 `SettleRefine` tiles after `settle_delay_frames` stationary frames.
+    ///
+    /// Performs zero heap allocations.
+    pub fn mark_rect_as_video_for_settle(&mut self, grid: &TileGrid, rect: Rect) {
+        if !self.config.enable_settle_refinement || rect.is_empty() {
+            return;
+        }
+        debug_assert_eq!(self.cols, grid.cols());
+        debug_assert_eq!(self.rows, grid.rows());
+        let cols = grid.cols() as usize;
+        for ty in 0..grid.rows() {
+            let base = (ty as usize) * cols;
+            for tx in 0..grid.cols() {
+                if grid.tile_rect(tx, ty).intersects(rect) {
+                    let idx = base + tx as usize;
+                    if !self.was_video[idx] {
+                        self.was_video[idx] = true;
+                        self.active_video_count += 1;
+                    }
+                    self.still_streak[idx] = 0;
+                }
+            }
+        }
     }
 
     /// Returns `true` if any tiles were `MotionVideo` on the previous frame and may need
@@ -148,6 +196,7 @@ impl TileClassifier {
         let cols = grid.cols() as usize;
         let dirty_flags = grid.dirty_flags();
         let ts = grid.tile_size();
+        let settle_delay = self.config.settle_delay_frames.max(1);
         let mut next_video_count = 0usize;
 
         for ty in 0..grid.rows() {
@@ -159,27 +208,39 @@ impl TileClassifier {
                 if !is_dirty {
                     self.motion_streak[idx] = 0;
                     if self.was_video[idx] {
-                        self.was_video[idx] = false;
                         if self.config.enable_settle_refinement {
-                            let rect = grid.tile_rect(tx, ty);
-                            self.classified.push(ClassifiedTile {
-                                coord: TileCoord::new(tx, ty),
-                                rect,
-                                class: TileClass::SettleRefine,
-                                features: TileFeatures {
-                                    unique_colors: 0,
-                                    flat_ratio: 0.0,
-                                    sharp_edge_ratio: 0.0,
-                                    gradient_ratio: 0.0,
-                                    motion_streak: 0,
-                                },
-                            });
+                            let still = self.still_streak[idx].saturating_add(1);
+                            if still >= settle_delay {
+                                self.was_video[idx] = false;
+                                self.still_streak[idx] = 0;
+                                let rect = grid.tile_rect(tx, ty);
+                                self.classified.push(ClassifiedTile {
+                                    coord: TileCoord::new(tx, ty),
+                                    rect,
+                                    class: TileClass::SettleRefine,
+                                    features: TileFeatures {
+                                        unique_colors: 0,
+                                        flat_ratio: 0.0,
+                                        sharp_edge_ratio: 0.0,
+                                        gradient_ratio: 0.0,
+                                        motion_streak: 0,
+                                    },
+                                });
+                            } else {
+                                self.still_streak[idx] = still;
+                                next_video_count += 1;
+                            }
+                        } else {
+                            self.was_video[idx] = false;
+                            self.still_streak[idx] = 0;
                         }
                     }
                     continue;
                 }
 
                 let rect = grid.tile_rect(tx, ty);
+                let was_paused_video = self.was_video[idx] && self.still_streak[idx] > 0;
+                self.still_streak[idx] = 0;
 
                 // Freshly scrolled regions (adjacent to or exposed by a BlitOp) stay sharp TextUi.
                 if is_scroll_affected(rect, scroll_blits, ts) {
@@ -195,7 +256,11 @@ impl TileClassifier {
                     continue;
                 }
 
-                let streak = self.motion_streak[idx].saturating_add(1);
+                let streak = if was_paused_video {
+                    self.config.motion_streak_threshold
+                } else {
+                    self.motion_streak[idx].saturating_add(1)
+                };
                 self.motion_streak[idx] = streak;
                 let features = extract_tile_features(frame, rect, streak);
 
@@ -399,5 +464,111 @@ mod tests {
         assert_eq!(grid.diff_frame(view).unwrap(), 0);
         let idle = classifier.classify_frame(view, &grid, &[]);
         assert!(idle.is_empty());
+    }
+
+    #[test]
+    fn settle_delay_frames_debounces_brief_pauses_and_refines_after_delay() {
+        let width = 64u32;
+        let height = 64u32;
+        let mut grid = TileGrid::new(width, height, 64).unwrap();
+        let cfg = ClassifierConfig {
+            settle_delay_frames: 8,
+            ..ClassifierConfig::default()
+        };
+        let mut classifier = TileClassifier::new(grid.cols(), grid.rows(), cfg);
+        let mut buf = vec![0u8; (width * height * 4) as usize];
+
+        let fill_video = |buf: &mut [u8], frame_idx: u32| {
+            for py in 0..height {
+                for px in 0..width {
+                    let off = ((py * width + px) * 4) as usize;
+                    let red =
+                        ((px.wrapping_mul(5) + py.wrapping_mul(3) + frame_idx * 17) & 0xFF) as u8;
+                    let green =
+                        ((px.wrapping_mul(3) + py.wrapping_mul(7) + frame_idx * 29) & 0xFF) as u8;
+                    let blue = ((px.wrapping_mul(11) ^ py.wrapping_mul(5))
+                        .wrapping_add(frame_idx * 13)
+                        & 0xFF) as u8;
+                    buf[off..off + 4].copy_from_slice(&[blue, green, red, 255]);
+                }
+            }
+        };
+
+        // 4 moving frames -> enters MotionVideo.
+        for f in 0..4u32 {
+            fill_video(&mut buf, f);
+            let view = FrameView::new(&buf, width, height, PixelFormat::Bgra8).unwrap();
+            grid.diff_frame(view).unwrap();
+            let res = classifier.classify_frame(view, &grid, &[]);
+            if f >= 2 {
+                assert_eq!(res[0].class, TileClass::MotionVideo);
+            }
+        }
+        assert!(classifier.has_active_video());
+
+        // Brief 2-frame pause (like 24/30 fps video on 60 Hz display) must NOT settle prematurely.
+        let view = FrameView::new(&buf, width, height, PixelFormat::Bgra8).unwrap();
+        for _ in 0..2 {
+            assert_eq!(grid.diff_frame(view).unwrap(), 0);
+            assert!(classifier.classify_frame(view, &grid, &[]).is_empty());
+            assert!(classifier.has_active_video());
+        }
+
+        // Motion resumes -> stays MotionVideo immediately, resetting still_streak.
+        fill_video(&mut buf, 10);
+        let view_move = FrameView::new(&buf, width, height, PixelFormat::Bgra8).unwrap();
+        assert_eq!(grid.diff_frame(view_move).unwrap(), 1);
+        let resumed = classifier.classify_frame(view_move, &grid, &[]);
+        assert_eq!(resumed[0].class, TileClass::MotionVideo);
+
+        // Now pause for full settle_delay_frames = 8: frames 1..=7 stay silent, frame 8 settles!
+        for step in 1..=7 {
+            assert_eq!(grid.diff_frame(view_move).unwrap(), 0);
+            let pending = classifier.classify_frame(view_move, &grid, &[]);
+            assert!(
+                pending.is_empty(),
+                "must not settle before settle_delay_frames (step {step})"
+            );
+            assert!(classifier.has_active_video());
+        }
+        assert_eq!(grid.diff_frame(view_move).unwrap(), 0);
+        let settled = classifier.classify_frame(view_move, &grid, &[]);
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].class, TileClass::SettleRefine);
+        assert!(!classifier.has_active_video());
+
+        // Subsequent stationary frame is completely idle.
+        assert_eq!(grid.diff_frame(view_move).unwrap(), 0);
+        assert!(classifier.classify_frame(view_move, &grid, &[]).is_empty());
+    }
+
+    #[test]
+    fn mark_all_as_video_for_settle_refines_every_tile_after_delay() {
+        let width = 128u32;
+        let height = 128u32;
+        let mut grid = TileGrid::new(width, height, 64).unwrap();
+        let cfg = ClassifierConfig {
+            settle_delay_frames: 3,
+            ..ClassifierConfig::default()
+        };
+        let mut classifier = TileClassifier::new(grid.cols(), grid.rows(), cfg);
+        let buf = vec![42u8; (width * height * 4) as usize];
+        let view = FrameView::new(&buf, width, height, PixelFormat::Bgra8).unwrap();
+        let _ = grid.diff_frame(view).unwrap();
+
+        classifier.mark_all_as_video_for_settle();
+        assert!(classifier.has_active_video());
+
+        // 2 stationary frames -> silent countdown.
+        for _ in 0..2 {
+            assert_eq!(grid.diff_frame(view).unwrap(), 0);
+            assert!(classifier.classify_frame(view, &grid, &[]).is_empty());
+        }
+        // 3rd stationary frame -> all 4 tiles emit SettleRefine.
+        assert_eq!(grid.diff_frame(view).unwrap(), 0);
+        let settled = classifier.classify_frame(view, &grid, &[]);
+        assert_eq!(settled.len(), 4);
+        assert!(settled.iter().all(|t| t.class == TileClass::SettleRefine));
+        assert!(!classifier.has_active_video());
     }
 }

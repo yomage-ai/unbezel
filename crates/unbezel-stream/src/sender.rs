@@ -17,27 +17,43 @@ use unbezel_stream_hw::{
 };
 use unbezel_stream_hybrid::{
     FramePlan, HybridEncoder,
+    compositor::CursorShape,
     scroll::MoveRect as HybridMoveRect,
     tile::{FrameView as HybridFrameView, PixelFormat as HybridPixelFormat},
 };
 use unbezel_stream_proto::{
-    CONTROL_SYNC_LEN, CodecMode, ControlSync, FeedbackAck, FeedbackFlags, HEADER_LEN, PacketFlags,
-    PacketHeader, PacketType, StreamMode, decode_control_sync, decode_feedback_ack, decode_header,
-    encode_control_sync_into, frame_id_wrapping_sub,
+    CONTROL_SYNC_LEN, CodecMode, ControlSync, FeedbackAck, FeedbackFlags, HEADER_LEN,
+    MEDIA_OVERHEAD_LEN, PacketFlags, PacketHeader, PacketType, StreamMode, decode_control_sync,
+    decode_feedback_ack, decode_header, encode_control_sync_into, frame_id_wrapping_sub,
 };
 use unbezel_stream_transport::{
     LAN_JUMBO_MTU_BYTES, MediaDatagramTransport, MicrosecondPacer, MtuConfig, NoopPacer, PacerHook,
     ReceivedPacket, SessionRole, UdpMediaTransport, UdpTransportConfig,
 };
 
+use crate::audio::{
+    AUDIO_FLAG_NONE, AUDIO_FRAME_HDR_LEN, AUDIO_SAMPLE_RATE_HZ, AUDIO_SAMPLE_RATE_KHZ, AudioCodec,
+    AudioCodecTag, AudioFrameHeader, ImaAdpcmAudioCodec, MAX_AUDIO_CHANNELS,
+    MAX_AUDIO_FRAME_SAMPLES, Pcm16AudioCodec, SendAudioReport, encode_audio_header_into,
+};
+use crate::cursor::{
+    CURSOR_MOVE_LEN, CursorSenderCache, SendCursorReport, compress_cursor_bgra_into,
+    encode_cursor_move_into, encode_cursor_shape_into,
+};
 use crate::error::{StreamError, StreamResult};
 use crate::packetizer::{
     FramePacketizer, encode_hybrid_blits, encode_hybrid_tiles, send_usp_packet,
-    split_encoded_tiles_into_batches,
+    split_annexb_into_blocks, split_encoded_tiles_into_batches,
 };
 use crate::session::{
     SendFrameReport, SenderConfig, SenderStats, SessionCredentials, video_codec_to_wire,
 };
+
+/// Dedicated 4-bit wire `slice_id` domain tag for low-latency `PacketType::AudioFrame` packets
+/// (provides deterministic AEAD nonce domain separation from video/hybrid `slice_id`s `0..=13`).
+const AUDIO_WIRE_SLICE_ID: u8 = 14;
+/// Dedicated 4-bit wire `slice_id` domain tag for hardware `PacketType::CursorShape` packets.
+const CURSOR_WIRE_SLICE_ID: u8 = 15;
 
 /// Unified USP v1 media sender supporting `HybridAdaptive`, `UltraLowLatencyVideo`, and
 /// `SharpDesktop` modes over encrypted UDP or QUIC datagrams.
@@ -61,19 +77,41 @@ pub struct UspSender {
     last_sack_high: Option<u16>,
     last_encoder_bitrate_bps: u64,
     last_fec_parity_m: u8,
+    ltr_native_recovery: bool,
+    last_ltr_recovery: Option<(u32, u8)>,
     shutdown_called: bool,
+
+    // Decoupled low-latency audio track state (zero steady-state alloc):
+    audio_codec_tag: AudioCodecTag,
+    audio_pcm_codec: Pcm16AudioCodec,
+    audio_adpcm_codec: ImaAdpcmAudioCodec,
+    audio_seq: u16,
+    audio_frame_id: u32,
+    audio_payload_buf: Vec<u8>,
+
+    // Decoupled hardware cursor track state (zero steady-state alloc):
+    cursor_cache: CursorSenderCache,
+    cursor_frame_id: u32,
+    cursor_rle_buf: Vec<u8>,
+    cursor_wire_buf: Vec<u8>,
 
     // Reusable buffers (avoid steady-state heap churn):
     blit_payload_buf: Vec<u8>,
     tile_payload_buf: Vec<u8>,
     bgra_scratch: Vec<u8>,
     rx_batch: Vec<ReceivedPacket>,
+    video_block_ranges: Vec<(usize, usize)>,
+    video_chunk_plan: Vec<(usize, usize, usize, bool)>,
 
     // Telemetry counters:
     frames_submitted: u64,
     idle_frames: u64,
     hybrid_frames_sent: u64,
     video_frames_sent: u64,
+    video_multi_block_frames: u64,
+    audio_frames_sent: u64,
+    cursor_moves_sent: u64,
+    cursor_shapes_sent: u64,
     packets_sent: u64,
     fec_parity_packets_sent: u64,
     payload_bytes_sent: u64,
@@ -160,38 +198,12 @@ impl UspSender {
             config.max_fec_parity_m,
             max_sym_bytes,
         )?;
-        let max_single_tile_area =
-            ((packetizer.max_frame_payload_bytes(transport.as_ref()).saturating_sub(64)) / 4)
-                .max(1024) as u64;
-
-        let hybrid = match config.mode {
-            StreamMode::UltraLowLatencyVideo => None,
-            StreamMode::SharpDesktop => {
-                let mut hcfg = config.hybrid;
-                hcfg.enable_video_routing = false;
-                hcfg.max_tile_merge_area = hcfg.max_tile_merge_area.min(max_single_tile_area);
-                Some(HybridEncoder::new(
-                    config.width,
-                    config.height,
-                    config.hybrid_pixel_format,
-                    hcfg,
-                )?)
-            }
-            StreamMode::HybridAdaptive => {
-                let mut hcfg = config.hybrid;
-                if video_encoder.is_none() {
-                    // Never drop MotionVideo pixels when no HW video encoder is attached.
-                    hcfg.enable_video_routing = false;
-                }
-                hcfg.max_tile_merge_area = hcfg.max_tile_merge_area.min(max_single_tile_area);
-                Some(HybridEncoder::new(
-                    config.width,
-                    config.height,
-                    config.hybrid_pixel_format,
-                    hcfg,
-                )?)
-            }
-        };
+        let max_single_tile_area = ((packetizer
+            .max_frame_payload_bytes(transport.as_ref())
+            .saturating_sub(64))
+            / 4)
+        .max(1024) as u64;
+        let hybrid = build_hybrid_encoder(&config, video_encoder.is_some(), max_single_tile_area)?;
 
         let mut cc_cfg = config.cc;
         cc_cfg.loss_tracker.reorder_window = cc_cfg.loss_tracker.reorder_window.min(12);
@@ -216,15 +228,33 @@ impl UspSender {
             last_sack_high: None,
             last_encoder_bitrate_bps: initial_bitrate,
             last_fec_parity_m: config.min_fec_parity_m,
+            ltr_native_recovery: false,
+            last_ltr_recovery: None,
             shutdown_called: false,
+            audio_codec_tag: AudioCodecTag::ImaAdpcm,
+            audio_pcm_codec: Pcm16AudioCodec,
+            audio_adpcm_codec: ImaAdpcmAudioCodec::new(),
+            audio_seq: 0,
+            audio_frame_id: 0,
+            audio_payload_buf: vec![0u8; 2048],
+            cursor_cache: CursorSenderCache::default(),
+            cursor_frame_id: 0,
+            cursor_rle_buf: Vec::with_capacity(4096),
+            cursor_wire_buf: Vec::with_capacity(4096),
             blit_payload_buf: Vec::with_capacity(512),
             tile_payload_buf: Vec::with_capacity(65_536),
             bgra_scratch: Vec::new(),
             rx_batch: Vec::with_capacity(64),
+            video_block_ranges: Vec::with_capacity(8),
+            video_chunk_plan: Vec::with_capacity(16),
             frames_submitted: 0,
             idle_frames: 0,
             hybrid_frames_sent: 0,
             video_frames_sent: 0,
+            video_multi_block_frames: 0,
+            audio_frames_sent: 0,
+            cursor_moves_sent: 0,
+            cursor_shapes_sent: 0,
             packets_sent: 0,
             fec_parity_packets_sent: 0,
             payload_bytes_sent: 0,
@@ -275,6 +305,316 @@ impl UspSender {
     /// verifying GPU zero-copy pipeline status in benchmarks and diagnostics.
     pub fn video_encoder_debug(&self) -> Option<String> {
         self.video_encoder.as_ref().map(|e| format!("{e:?}"))
+    }
+
+    /// Selects the active built-in inner audio codec (`AudioCodecTag::ImaAdpcm` default or
+    /// `AudioCodecTag::Pcm16`) used by [`Self::send_audio_frame`].
+    pub fn set_audio_codec(&mut self, codec: AudioCodecTag) {
+        self.audio_codec_tag = codec;
+    }
+
+    /// Returns the active inner audio codec tag used by [`Self::send_audio_frame`].
+    #[inline]
+    pub const fn audio_codec(&self) -> AudioCodecTag {
+        self.audio_codec_tag
+    }
+
+    /// Enables or disables non-IDR native LTR reference recovery when the attached video encoder
+    /// manages DPB LTR slots natively (default `false` falls back cleanly to IDR on recovery).
+    pub fn set_ltr_native_recovery(&mut self, enabled: bool) {
+        self.ltr_native_recovery = enabled;
+    }
+
+    /// Returns the most recent `(reference_frame_id, reference_slot)` honored from an
+    /// `EncodeDirective::RecoverFromLtr`, if any.
+    #[inline]
+    pub const fn last_ltr_recovery(&self) -> Option<(u32, u8)> {
+        self.last_ltr_recovery
+    }
+
+    /// Returns read-only access to the sender-side LRU cursor shape cache.
+    #[inline]
+    pub const fn cursor_cache(&self) -> &CursorSenderCache {
+        &self.cursor_cache
+    }
+
+    /// Clears the sender-side LRU cursor shape cache so the next shape submission re-uploads
+    /// the bitmap (e.g. after receiver restart).
+    pub fn reset_cursor_cache(&mut self) {
+        self.cursor_cache.clear();
+    }
+
+    /// Encodes and transmits a 48 kHz low-latency audio frame (`2.5 ms = 120 samples` or
+    /// `5 ms = 240 samples` per channel) over `PacketType::AudioFrame` (`CodecMode::Opus` wire
+    /// tag + 12B LE [`AudioFrameHeader`]) with **zero steady-state heap allocations**.
+    pub fn send_audio_frame(
+        &mut self,
+        pcm_interleaved: &[i16],
+        channels: u8,
+        sample_rate_hz: u32,
+        capture_ts_us: u32,
+    ) -> StreamResult<SendAudioReport> {
+        match self.audio_codec_tag {
+            AudioCodecTag::Pcm16 => {
+                let mut codec = self.audio_pcm_codec;
+                let rep = self.send_audio_frame_with_codec(
+                    &mut codec,
+                    pcm_interleaved,
+                    channels,
+                    sample_rate_hz,
+                    capture_ts_us,
+                )?;
+                self.audio_pcm_codec = codec;
+                Ok(rep)
+            }
+            AudioCodecTag::ImaAdpcm | AudioCodecTag::Opus => {
+                let mut codec = self.audio_adpcm_codec;
+                let rep = self.send_audio_frame_with_codec(
+                    &mut codec,
+                    pcm_interleaved,
+                    channels,
+                    sample_rate_hz,
+                    capture_ts_us,
+                )?;
+                self.audio_adpcm_codec = codec;
+                Ok(rep)
+            }
+        }
+    }
+
+    /// Encodes and transmits an audio frame using any pluggable [`AudioCodec`] implementation
+    /// with zero steady-state heap allocations.
+    pub fn send_audio_frame_with_codec<C: AudioCodec>(
+        &mut self,
+        codec: &mut C,
+        pcm_interleaved: &[i16],
+        channels: u8,
+        sample_rate_hz: u32,
+        capture_ts_us: u32,
+    ) -> StreamResult<SendAudioReport> {
+        if self.shutdown_called {
+            return Err(StreamError::Shutdown);
+        }
+        let (sample_rate_khz, frame_samples) =
+            validate_audio_frame_args(pcm_interleaved.len(), channels, sample_rate_hz)?;
+
+        let start = Instant::now();
+        let seq = self.audio_seq;
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        let fid = self.audio_frame_id;
+        self.audio_frame_id = frame_id_wrapping_add(self.audio_frame_id, 1);
+
+        let audio_hdr = AudioFrameHeader {
+            codec_tag: codec.codec_tag(),
+            channels,
+            sample_rate_khz,
+            flags: AUDIO_FLAG_NONE,
+            frame_samples,
+            seq,
+            capture_ts_us,
+        };
+
+        let required_scratch = AUDIO_FRAME_HDR_LEN + pcm_interleaved.len() * 2 + 16;
+        if self.audio_payload_buf.len() < required_scratch {
+            self.audio_payload_buf.resize(required_scratch, 0);
+        }
+        encode_audio_header_into(
+            &audio_hdr,
+            &mut self.audio_payload_buf[..AUDIO_FRAME_HDR_LEN],
+        )?;
+        let encoded_bytes = codec.encode_into(
+            pcm_interleaved,
+            channels,
+            &mut self.audio_payload_buf[AUDIO_FRAME_HDR_LEN..],
+        )?;
+        let encode_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let payload_len = AUDIO_FRAME_HDR_LEN + encoded_bytes;
+
+        let max_datagram = self.transport.max_datagram_payload();
+        if payload_len > max_datagram {
+            return Err(StreamError::FrameTooLarge {
+                bytes: payload_len,
+                max_bytes: max_datagram,
+            });
+        }
+
+        let wire_seq = self.next_packet_seq;
+        self.next_packet_seq = self.next_packet_seq.wrapping_add(1);
+        let mut flags = PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME;
+        if self.transport.active_mtu() > 1500 {
+            flags |= PacketFlags::JUMBO_MTU;
+        }
+        let wire_hdr = PacketHeader::new(
+            PacketType::AudioFrame,
+            flags,
+            self.config.stream_id,
+            0,
+            AUDIO_WIRE_SLICE_ID,
+            CodecMode::Opus,
+            wire_seq,
+            fid,
+            0,
+            1,
+            0,
+            capture_ts_us,
+        );
+        send_usp_packet(
+            self.transport.as_ref(),
+            &wire_hdr,
+            &self.audio_payload_buf[..payload_len],
+        )?;
+
+        let wire_bytes = payload_len + MEDIA_OVERHEAD_LEN;
+        self.audio_frames_sent += 1;
+        self.packets_sent += 1;
+        self.payload_bytes_sent += payload_len as u64;
+        self.wire_bytes_sent += wire_bytes as u64;
+
+        Ok(SendAudioReport {
+            seq,
+            frame_samples,
+            channels,
+            codec: codec.codec_tag(),
+            payload_bytes: payload_len,
+            wire_bytes,
+            encode_us,
+        })
+    }
+
+    /// Transmits a compact **16-byte** hardware cursor position/visibility packet over
+    /// `PacketType::CursorShape` (**0 screen pixel bytes**, **0 heap allocations**).
+    pub fn send_cursor_move(
+        &mut self,
+        x: i16,
+        y: i16,
+        visible: bool,
+        shape_id: u64,
+        capture_ts_us: u32,
+    ) -> StreamResult<SendCursorReport> {
+        if self.shutdown_called {
+            return Err(StreamError::Shutdown);
+        }
+        let mut payload = [0u8; CURSOR_MOVE_LEN];
+        encode_cursor_move_into(x, y, visible, shape_id, &mut payload)?;
+
+        let seq = self.next_packet_seq;
+        self.next_packet_seq = self.next_packet_seq.wrapping_add(1);
+        let fid = self.cursor_frame_id;
+        self.cursor_frame_id = frame_id_wrapping_add(self.cursor_frame_id, 1);
+
+        let flags = PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME;
+        let hdr = PacketHeader::new(
+            PacketType::CursorShape,
+            flags,
+            self.config.stream_id,
+            0,
+            CURSOR_WIRE_SLICE_ID,
+            CodecMode::RawControl,
+            seq,
+            fid,
+            0,
+            1,
+            0,
+            capture_ts_us,
+        );
+        send_usp_packet(self.transport.as_ref(), &hdr, &payload)?;
+
+        let wire_bytes = CURSOR_MOVE_LEN + MEDIA_OVERHEAD_LEN;
+        self.cursor_moves_sent += 1;
+        self.packets_sent += 1;
+        self.payload_bytes_sent += CURSOR_MOVE_LEN as u64;
+        self.wire_bytes_sent += wire_bytes as u64;
+
+        Ok(SendCursorReport {
+            shape_id,
+            sent: true,
+            cache_hit: true,
+            payload_bytes: CURSOR_MOVE_LEN,
+            wire_bytes,
+        })
+    }
+
+    /// Transmits a compressed cursor bitmap over `PacketType::CursorShape` **only on a sender LRU
+    /// shape cache miss** (returning `sent == false, wire_bytes == 0` on cache hits).
+    pub fn send_cursor_shape(
+        &mut self,
+        shape: &CursorShape,
+        capture_ts_us: u32,
+    ) -> StreamResult<SendCursorReport> {
+        if self.shutdown_called {
+            return Err(StreamError::Shutdown);
+        }
+        if self.cursor_cache.check_or_insert(shape.shape_id) {
+            return Ok(SendCursorReport {
+                shape_id: shape.shape_id,
+                sent: false,
+                cache_hit: true,
+                payload_bytes: 0,
+                wire_bytes: 0,
+            });
+        }
+
+        compress_cursor_bgra_into(&shape.pixels, &mut self.cursor_rle_buf)?;
+        let payload_len =
+            encode_cursor_shape_into(shape, &self.cursor_rle_buf, &mut self.cursor_wire_buf)?;
+
+        let mtu_payload = self.transport.max_datagram_payload().max(64);
+        let chunk_count = payload_len.div_ceil(mtu_payload);
+        if chunk_count > usize::from(u8::MAX) {
+            return Err(StreamError::FrameTooLarge {
+                bytes: payload_len,
+                max_bytes: mtu_payload * usize::from(u8::MAX),
+            });
+        }
+
+        let fid = self.cursor_frame_id;
+        self.cursor_frame_id = frame_id_wrapping_add(self.cursor_frame_id, 1);
+        let data_k = chunk_count as u8;
+        let mut total_wire_bytes = 0usize;
+
+        for c in 0..chunk_count {
+            let start = c * mtu_payload;
+            let end = (start + mtu_payload).min(payload_len);
+            let chunk = &self.cursor_wire_buf[start..end];
+            let seq = self.next_packet_seq;
+            self.next_packet_seq = self.next_packet_seq.wrapping_add(1);
+            let mut flags = PacketFlags::EMPTY;
+            if c + 1 == chunk_count {
+                flags |= PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME;
+            }
+            if self.transport.active_mtu() > 1500 {
+                flags |= PacketFlags::JUMBO_MTU;
+            }
+            let hdr = PacketHeader::new(
+                PacketType::CursorShape,
+                flags,
+                self.config.stream_id,
+                0,
+                CURSOR_WIRE_SLICE_ID,
+                CodecMode::RawControl,
+                seq,
+                fid,
+                c as u8,
+                data_k,
+                0,
+                capture_ts_us,
+            );
+            send_usp_packet(self.transport.as_ref(), &hdr, chunk)?;
+            total_wire_bytes += chunk.len() + MEDIA_OVERHEAD_LEN;
+        }
+
+        self.cursor_shapes_sent += 1;
+        self.packets_sent += chunk_count as u64;
+        self.payload_bytes_sent += payload_len as u64;
+        self.wire_bytes_sent += total_wire_bytes as u64;
+
+        Ok(SendCursorReport {
+            shape_id: shape.shape_id,
+            sent: true,
+            cache_hit: false,
+            payload_bytes: payload_len,
+            wire_bytes: total_wire_bytes,
+        })
     }
 
     /// Forces the next encoded video frame to emit an IDR keyframe and resets the hybrid
@@ -389,6 +729,7 @@ impl UspSender {
                 let blit_count = update.blits().len();
                 let damage_tile_count = update.damage_tile_count();
                 let has_video_regions = !update.video_regions().is_empty();
+                let is_settle_frame = update.settle_refine_count() > 0;
 
                 encode_hybrid_blits(update.blits(), &mut self.blit_payload_buf)?;
                 encode_hybrid_tiles(update, &mut self.tile_payload_buf)?;
@@ -399,28 +740,26 @@ impl UspSender {
 
                 // AutoHybrid oversized-delta fallback: when a large full-screen redraw / high-motion
                 // burst exceeds a single lossless FEC block and a hardware video encoder is attached,
-                // seamlessly fall back to the hardware video track (zero-copy GPU when captured).
-                // If an ultra-high-resolution video keyframe itself exceeds the single-block FEC cap,
-                // gracefully fall back to multi-block chunked lossless tiles instead of erroring.
+                // seamlessly route to the hardware video track (zero-copy GPU when captured).
+                // Never fall back on `SettleRefine` frames so post-video static text/UI converges
+                // cleanly to exact 4:4:4 lossless (`0` pixel errors, `PSNR = inf`).
                 if self.config.mode == StreamMode::HybridAdaptive
                     && self.video_encoder.is_some()
+                    && !is_settle_frame
                     && self.tile_payload_buf.len() > max_block_bytes
                 {
-                    let video_res = match captured_gpu {
-                        Some(c) => self.send_video_captured_frame(c),
-                        None => self.send_view_as_video(frame, capture_ts_us),
+                    let mut video_rep = match captured_gpu {
+                        Some(c) => self.send_video_captured_frame(c)?,
+                        None => self.send_view_as_video(frame, capture_ts_us)?,
                     };
-                    match video_res {
-                        Ok(mut video_rep) => {
-                            self.pending_hybrid_keyframe = false;
-                            video_rep.encode_us = video_rep.encode_us.saturating_add(encode_us);
-                            return Ok(video_rep);
-                        }
-                        Err(StreamError::FrameTooLarge { .. }) => {
-                            // Fall through to chunked lossless tile transmission below.
-                        }
-                        Err(err) => return Err(err),
+                    self.pending_hybrid_keyframe = false;
+                    // Arm `HybridEncoder` settle refinement so once motion stops for
+                    // `settle_delay_frames`, static pixels converge back to exact 4:4:4 lossless!
+                    if let Some(hybrid) = self.hybrid.as_mut() {
+                        hybrid.mark_video_fallback_for_settle();
                     }
+                    video_rep.encode_us = video_rep.encode_us.saturating_add(encode_us);
+                    return Ok(video_rep);
                 }
 
                 let mut report = SendFrameReport {
@@ -564,8 +903,7 @@ impl UspSender {
 
         // Never skip the initial keyframe even if OS desktop duplication reports `is_idle` on the
         // first static grab; once synced, idle frames emit zero wire bytes.
-        let needs_initial_frame =
-            self.hybrid_frames_sent == 0 && self.video_frames_sent == 0;
+        let needs_initial_frame = self.hybrid_frames_sent == 0 && self.video_frames_sent == 0;
         if frame.is_idle && !self.pending_hybrid_keyframe && !needs_initial_frame {
             self.idle_frames += 1;
             return Ok(SendFrameReport {
@@ -632,30 +970,12 @@ impl UspSender {
             self.last_encoder_bitrate_bps = target_bps;
         }
 
-        let mut extra_flags = PacketFlags::END_OF_FRAME;
-        match directive {
-            EncodeDirective::ForceIdr { mark_as_ltr_slot } => {
-                encoder.force_keyframe();
-                if mark_as_ltr_slot.is_some() {
-                    extra_flags |= PacketFlags::LTR_CANDIDATE;
-                }
-            }
-            EncodeDirective::RecoverFromLtr {
-                mark_as_ltr_slot, ..
-            } => {
-                // Hardware encoders without explicit LTR DPB slot bindings recover cleanly via IDR.
-                encoder.force_keyframe();
-                extra_flags |= PacketFlags::RETRANSMIT_HINT;
-                if mark_as_ltr_slot.is_some() {
-                    extra_flags |= PacketFlags::LTR_CANDIDATE;
-                }
-            }
-            EncodeDirective::NormalPFrame { mark_as_ltr_slot } => {
-                if mark_as_ltr_slot.is_some() {
-                    extra_flags |= PacketFlags::LTR_CANDIDATE;
-                }
-            }
-        }
+        let (mut base_flags, is_ltr_recovery) = apply_ltr_directive_to_encoder(
+            encoder.as_mut(),
+            directive,
+            self.ltr_native_recovery,
+            &mut self.last_ltr_recovery,
+        );
 
         let start = Instant::now();
         let slices = encoder.encode_frame(frame)?;
@@ -663,6 +983,7 @@ impl UspSender {
         if slices.is_empty() {
             return Ok(SendFrameReport {
                 frame_id: Some(fid),
+                is_ltr_recovery,
                 encode_us,
                 ..SendFrameReport::default()
             });
@@ -671,37 +992,148 @@ impl UspSender {
         let is_keyframe = slices.iter().any(|s| s.is_keyframe);
         let is_ltr = slices.iter().any(|s| s.is_ltr);
         if is_keyframe {
-            extra_flags |= PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE;
+            base_flags |= PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE;
         } else if is_ltr {
-            extra_flags |= PacketFlags::LTR_CANDIDATE;
+            base_flags |= PacketFlags::LTR_CANDIDATE;
         }
 
         let codec_mode = video_codec_to_wire(slices[0].codec);
-        let total_slice_bytes: usize = slices.iter().map(|s| s.payload.len()).sum();
-        let parity_m = self.select_parity_m(total_slice_bytes);
-
-        let slice_refs: Vec<&[u8]> = slices.iter().map(|s| s.payload.as_slice()).collect();
-        let summary = self.packetizer.packetize_and_send(
-            self.transport.as_ref(),
-            self.config.stream_id,
-            PacketType::VideoSlice,
-            codec_mode,
-            extra_flags,
-            fid,
-            frame.capture_ts_us as u32,
-            &mut self.next_packet_seq,
-            &slice_refs,
-            parity_m,
-        )?;
+        let max_chunk = self
+            .packetizer
+            .max_symbol_chunk_bytes(self.transport.as_ref())
+            .max(1);
+        let max_block_bytes = self
+            .packetizer
+            .max_frame_payload_bytes(self.transport.as_ref());
+        let single_block_syms: usize = slices
+            .iter()
+            .filter(|s| !s.payload.is_empty())
+            .map(|s| s.payload.len().div_ceil(max_chunk))
+            .sum();
 
         let mut report = SendFrameReport {
             is_keyframe,
+            is_ltr_recovery,
             encode_us,
             ..SendFrameReport::default()
         };
-        self.record_tx_summary(&mut report, fid, summary);
+
+        if single_block_syms <= self.config.max_fec_data_k {
+            // Fast single-block path (preserves 4-slice sub-frame FEC block pipelining).
+            let total_slice_bytes: usize = slices.iter().map(|s| s.payload.len()).sum();
+            let parity_m = self.select_parity_m(total_slice_bytes);
+            let slice_refs: Vec<&[u8]> = slices.iter().map(|s| s.payload.as_slice()).collect();
+            let summary = self.packetizer.packetize_and_send(
+                self.transport.as_ref(),
+                self.config.stream_id,
+                PacketType::VideoSlice,
+                codec_mode,
+                base_flags | PacketFlags::END_OF_FRAME,
+                fid,
+                frame.capture_ts_us as u32,
+                &mut self.next_packet_seq,
+                &slice_refs,
+                parity_m,
+            )?;
+            self.record_tx_summary(&mut report, fid, summary);
+            report.blocks_sent = 1;
+        } else {
+            self.send_video_multi_block(
+                &slices,
+                codec_mode,
+                base_flags,
+                fid,
+                frame.capture_ts_us as u32,
+                max_block_bytes,
+                &mut report,
+            )?;
+        }
+
         self.video_frames_sent += 1;
         Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_video_multi_block(
+        &mut self,
+        slices: &[unbezel_stream_hw::EncodedSlice],
+        codec_mode: CodecMode,
+        base_flags: PacketFlags,
+        first_fid: u32,
+        capture_ts_us: u32,
+        max_block_bytes: usize,
+        report: &mut SendFrameReport,
+    ) -> StreamResult<()> {
+        // Oversized video IDR / 4K / 3440x1440 multi-block splitting along Annex-B NALU /
+        // chunk boundaries: `END_OF_FRAME` is emitted ONLY on the final block and
+        // `END_OF_SLICE` ONLY on slice boundaries -> ZERO `FrameTooLarge`!
+        self.video_chunk_plan.clear();
+        for (s_idx, s) in slices.iter().enumerate() {
+            if s.payload.is_empty() {
+                continue;
+            }
+            if s.payload.len() <= max_block_bytes {
+                self.video_chunk_plan
+                    .push((s_idx, 0, s.payload.len(), true));
+            } else {
+                split_annexb_into_blocks(
+                    &s.payload,
+                    max_block_bytes,
+                    &mut self.video_block_ranges,
+                )?;
+                let chunk_total = self.video_block_ranges.len();
+                for (c_idx, &(start_off, end_off)) in self.video_block_ranges.iter().enumerate() {
+                    self.video_chunk_plan.push((
+                        s_idx,
+                        start_off,
+                        end_off,
+                        c_idx + 1 == chunk_total,
+                    ));
+                }
+            }
+        }
+
+        let total_blocks = self.video_chunk_plan.len();
+        let chunk_plan = std::mem::take(&mut self.video_chunk_plan);
+        for (block_idx, &(s_idx, start_off, end_off, is_slice_end)) in chunk_plan.iter().enumerate()
+        {
+            let block_fid = if block_idx == 0 {
+                first_fid
+            } else {
+                self.alloc_frame_id()
+            };
+            let is_last_block = block_idx + 1 == total_blocks;
+            let block_flags = if is_last_block {
+                base_flags | PacketFlags::END_OF_FRAME
+            } else {
+                base_flags
+            };
+            // Block 0 always carries `slice_id = 0`; continuation blocks carry `>= 1` so the
+            // receiver unambiguously identifies continuation blocks even under UDP reordering.
+            let wire_slice_id = block_idx.min(13) as u8;
+            let block_payload = &slices[s_idx].payload[start_off..end_off];
+            let parity_m = self.select_parity_m(block_payload.len());
+            let summary = self.packetizer.packetize_and_send_block(
+                self.transport.as_ref(),
+                self.config.stream_id,
+                PacketType::VideoSlice,
+                codec_mode,
+                block_flags,
+                block_fid,
+                capture_ts_us,
+                &mut self.next_packet_seq,
+                wire_slice_id,
+                is_slice_end,
+                block_payload,
+                parity_m,
+            )?;
+            self.record_tx_summary(report, block_fid, summary);
+        }
+        self.video_chunk_plan = chunk_plan;
+        report.frame_id = Some(first_fid);
+        report.blocks_sent = total_blocks;
+        self.video_multi_block_frames += 1;
+        Ok(())
     }
 
     /// Returns a live telemetry snapshot of sender congestion control, FEC, LTR, PLL, and transport.
@@ -712,6 +1144,11 @@ impl UspSender {
             idle_frames: self.idle_frames,
             hybrid_frames_sent: self.hybrid_frames_sent,
             video_frames_sent: self.video_frames_sent,
+            video_multi_block_frames: self.video_multi_block_frames,
+            audio_frames_sent: self.audio_frames_sent,
+            cursor_moves_sent: self.cursor_moves_sent,
+            cursor_shapes_sent: self.cursor_shapes_sent,
+            cursor_cache_hits: self.cursor_cache.hits(),
             packets_sent: self.packets_sent,
             fec_parity_packets_sent: self.fec_parity_packets_sent,
             payload_bytes_sent: self.payload_bytes_sent,
@@ -722,6 +1159,7 @@ impl UspSender {
             last_fec_parity_m: self.last_fec_parity_m,
             ltr_recoveries: ltr_stats.ltr_recoveries,
             idr_fallbacks: ltr_stats.idr_fallbacks,
+            ltr_confirmations: ltr_stats.ltr_confirmations,
             vsync_capture_interval_us: self.vsync_pll.snapshot().capture_interval_us,
             cc: self.cc.snapshot(),
             transport: self.transport.telemetry(),
@@ -777,6 +1215,7 @@ impl UspSender {
         report.parity_packets_sent += usize::from(summary.parity_m);
         report.payload_bytes += summary.payload_bytes;
         report.wire_bytes += summary.wire_bytes;
+        report.blocks_sent += 1;
 
         self.packets_sent += pkts as u64;
         self.fec_parity_packets_sent += u64::from(summary.parity_m);
@@ -851,11 +1290,8 @@ impl UspSender {
         }
 
         // 3. Drive LtrController from receiver's LTR ACK / recovery flags.
-        let acked_ltr = if ack.flags.contains(FeedbackFlags::LTR_ACK_VALID) {
-            Some(ack.ltr_frame_id)
-        } else {
-            None
-        };
+        //    Never pass a bogus `last_good_frame_id: 0` when `LTR_ACK_VALID` is clear (which
+        //    would falsely confirm PendingAck frame 0 even if the initial IDR was dropped!).
         let unrecoverable = if ack.flags.contains(FeedbackFlags::REQUEST_LTR_RECOVERY) {
             Some(frame_id_wrapping_sub(self.next_frame_id, 1))
         } else {
@@ -864,14 +1300,28 @@ impl UspSender {
         let decoder_reset = ack.flags.contains(FeedbackFlags::REQUEST_KEYFRAME);
         if decoder_reset {
             self.request_keyframe();
+            self.ltr.on_decoder_feedback(
+                DecoderFeedback {
+                    last_good_frame_id: ack.ltr_frame_id,
+                    acked_ltr_frame_id: None,
+                    unrecoverable_frame_id: unrecoverable,
+                    decoder_reset: true,
+                },
+                now_us,
+            );
+        } else if ack.flags.contains(FeedbackFlags::LTR_ACK_VALID) {
+            self.ltr.on_decoder_feedback(
+                DecoderFeedback {
+                    last_good_frame_id: ack.ltr_frame_id,
+                    acked_ltr_frame_id: Some(ack.ltr_frame_id),
+                    unrecoverable_frame_id: unrecoverable,
+                    decoder_reset: false,
+                },
+                now_us,
+            );
+        } else if let Some(lost_id) = unrecoverable {
+            self.ltr.on_unrecoverable_loss(lost_id);
         }
-        let ltr_fb = DecoderFeedback {
-            last_good_frame_id: ack.ltr_frame_id,
-            acked_ltr_frame_id: acked_ltr,
-            unrecoverable_frame_id: unrecoverable,
-            decoder_reset,
-        };
-        self.ltr.on_decoder_feedback(ltr_fb, now_us);
     }
 
     fn handle_control_sync(&mut self, ctrl: ControlSync, now_us: u64) -> StreamResult<()> {
@@ -949,6 +1399,118 @@ impl Drop for UspSender {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn build_hybrid_encoder(
+    config: &SenderConfig,
+    has_video_encoder: bool,
+    max_single_tile_area: u64,
+) -> StreamResult<Option<HybridEncoder>> {
+    match config.mode {
+        StreamMode::UltraLowLatencyVideo => Ok(None),
+        StreamMode::SharpDesktop => {
+            let mut hcfg = config.hybrid;
+            hcfg.enable_video_routing = false;
+            hcfg.max_tile_merge_area = hcfg.max_tile_merge_area.min(max_single_tile_area);
+            Ok(Some(HybridEncoder::new(
+                config.width,
+                config.height,
+                config.hybrid_pixel_format,
+                hcfg,
+            )?))
+        }
+        StreamMode::HybridAdaptive => {
+            let mut hcfg = config.hybrid;
+            if !has_video_encoder {
+                // Never drop MotionVideo pixels when no HW video encoder is attached.
+                hcfg.enable_video_routing = false;
+            }
+            hcfg.max_tile_merge_area = hcfg.max_tile_merge_area.min(max_single_tile_area);
+            Ok(Some(HybridEncoder::new(
+                config.width,
+                config.height,
+                config.hybrid_pixel_format,
+                hcfg,
+            )?))
+        }
+    }
+}
+
+fn apply_ltr_directive_to_encoder(
+    encoder: &mut dyn HardwareVideoEncoder,
+    directive: EncodeDirective,
+    ltr_native_recovery: bool,
+    last_ltr_recovery: &mut Option<(u32, u8)>,
+) -> (PacketFlags, bool) {
+    let mut base_flags = PacketFlags::EMPTY;
+    let mut is_ltr_recovery = false;
+    match directive {
+        EncodeDirective::ForceIdr { mark_as_ltr_slot } => {
+            encoder.force_keyframe();
+            if mark_as_ltr_slot.is_some() {
+                base_flags |= PacketFlags::LTR_CANDIDATE;
+            }
+        }
+        EncodeDirective::RecoverFromLtr {
+            reference_frame_id,
+            reference_slot,
+            mark_as_ltr_slot,
+        } => {
+            *last_ltr_recovery = Some((reference_frame_id, reference_slot));
+            is_ltr_recovery = true;
+            base_flags |= PacketFlags::RETRANSMIT_HINT;
+            if mark_as_ltr_slot.is_some() {
+                base_flags |= PacketFlags::LTR_CANDIDATE;
+            }
+            // Wave 2 integration hook: when `HardwareVideoEncoder::encode_frame_with_ltr`
+            // lands from `hw-mac-v2` / `hw-win-v2`, call `encode_frame_with_ltr(frame,
+            // mark_as_ltr_slot, Some(reference_slot))` directly here. For base encoders
+            // without native DPB LTR slot binding, fall back cleanly via `force_keyframe()`.
+            if !ltr_native_recovery {
+                encoder.force_keyframe();
+            }
+        }
+        EncodeDirective::NormalPFrame { mark_as_ltr_slot } => {
+            if mark_as_ltr_slot.is_some() {
+                base_flags |= PacketFlags::LTR_CANDIDATE;
+            }
+        }
+    }
+    (base_flags, is_ltr_recovery)
+}
+
+fn validate_audio_frame_args(
+    pcm_len: usize,
+    channels: u8,
+    sample_rate_hz: u32,
+) -> StreamResult<(u8, u16)> {
+    let ch = usize::from(channels);
+    if ch == 0 || ch > MAX_AUDIO_CHANNELS {
+        return Err(StreamError::InvalidConfig("audio channels must be 1 or 2"));
+    }
+    if sample_rate_hz == 0 || !sample_rate_hz.is_multiple_of(1_000) {
+        return Err(StreamError::InvalidConfig(
+            "audio sample_rate_hz must be a non-zero multiple of 1000 (e.g. 48000)",
+        ));
+    }
+    let khz = if sample_rate_hz == AUDIO_SAMPLE_RATE_HZ {
+        AUDIO_SAMPLE_RATE_KHZ
+    } else {
+        u8::try_from(sample_rate_hz / 1_000)
+            .map_err(|_| StreamError::InvalidConfig("audio sample_rate_hz out of range"))?
+    };
+    if !pcm_len.is_multiple_of(ch) {
+        return Err(StreamError::InvalidConfig(
+            "audio PCM buffer length must be a multiple of channels",
+        ));
+    }
+    let frame_samples = pcm_len / ch;
+    if frame_samples == 0 || frame_samples > MAX_AUDIO_FRAME_SAMPLES {
+        return Err(StreamError::InvalidConfig(
+            "audio frame_samples must be in 1..=960",
+        ));
+    }
+    Ok((khz, frame_samples as u16))
 }
 
 fn copy_view_to_bgra(frame: HybridFrameView<'_>, dst: &mut [u8]) {
