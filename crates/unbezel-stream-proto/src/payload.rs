@@ -1,8 +1,10 @@
-//! Zero-allocation fixed binary codecs for all USP v1 hot-plane packet payloads:
+//! Zero-allocation fixed binary codecs for all USP v1/v2 hot-plane packet payloads:
 //! - [`BlitOp`] (16 bytes each)
 //! - [`DamageTileHeader`] (12 bytes)
 //! - [`FeedbackAck`] (28 bytes)
 //! - [`CursorShapeHeader`] (20 bytes)
+//! - [`CursorPacket`] (`Move`: 16 bytes, `Shape`: 20-byte header + borrowed bitmap slice)
+//! - [`AudioFrameHeader`] (12 bytes)
 //! - [`ControlSync`] (16 bytes)
 //! - FEC symbol length prefix helpers (2 bytes)
 
@@ -22,6 +24,36 @@ pub const FEEDBACK_ACK_LEN: usize = 28;
 
 /// Fixed wire size of a [`CursorShapeHeader`] (bytes).
 pub const CURSOR_SHAPE_HEADER_LEN: usize = 20;
+
+/// Fixed wire size of a compact [`CursorPacket::Move`] payload (bytes).
+pub const CURSOR_MOVE_LEN: usize = 16;
+
+/// Fixed wire header size of a [`CursorPacket::Shape`] payload before `compressed_bgra` bytes.
+pub const CURSOR_SHAPE_HDR_LEN: usize = 20;
+
+/// Fixed wire size of an [`AudioFrameHeader`] payload prefix (bytes).
+pub const AUDIO_FRAME_HDR_LEN: usize = 12;
+
+/// Wire [`AudioFrameHeader::codec_tag`] value for raw 16-bit LE signed PCM (`0`).
+pub const AUDIO_CODEC_PCM16: u8 = 0;
+
+/// Wire [`AudioFrameHeader::codec_tag`] value for low-latency 4:1 IMA-ADPCM (`1`).
+pub const AUDIO_CODEC_IMA_ADPCM: u8 = 1;
+
+/// Wire [`AudioFrameHeader::codec_tag`] value for Opus compressed audio (`2`).
+pub const AUDIO_CODEC_OPUS: u8 = 2;
+
+/// [`AudioFrameHeader::flags`] value indicating no special audio frame flags (`0x00`).
+pub const AUDIO_FLAG_NONE: u8 = 0x00;
+
+/// [`AudioFrameHeader::flags`] bit indicating an audio timeline discontinuity or stream reset.
+pub const AUDIO_FLAG_DISCONTINUITY: u8 = 0x01;
+
+/// [`AudioFrameHeader::flags`] bit indicating a DTX / digital-silence frame.
+pub const AUDIO_FLAG_SILENCE: u8 = 0x02;
+
+/// [`AudioFrameHeader::flags`] bit advising the receiver to apply packet loss concealment.
+pub const AUDIO_FLAG_PLC_HINT: u8 = 0x04;
 
 /// Fixed wire size of a [`ControlSync`] payload (bytes).
 pub const CONTROL_SYNC_LEN: usize = 16;
@@ -1306,4 +1338,428 @@ pub fn decode_fec_symbol_len(buf: &[u8]) -> Result<u16, ProtoError> {
         });
     }
     Ok(len)
+}
+
+// ============================================================================
+// CursorPacket (Move: 16 bytes | Shape: 20-byte header + borrowed payload)
+// ============================================================================
+
+/// Discriminant tag byte (`buf[0]`) distinguishing [`CursorPacket`] variants inside
+/// `PacketType::CursorShape`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CursorPacketKind {
+    /// Fixed 16-byte compact cursor position / visibility update (`CURSOR_MOVE_LEN = 16`).
+    Move = 0,
+    /// Cursor shape definition with 20-byte header (`CURSOR_SHAPE_HDR_LEN = 20`) + bitmap bytes.
+    Shape = 1,
+}
+
+impl CursorPacketKind {
+    /// Returns the wire tag byte (`0` or `1`).
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Parses a wire tag byte into a [`CursorPacketKind`].
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Result<Self, ProtoError> {
+        match raw {
+            0 => Ok(Self::Move),
+            1 => Ok(Self::Shape),
+            other => Err(ProtoError::UnknownCursorPacketKind(other)),
+        }
+    }
+}
+
+impl TryFrom<u8> for CursorPacketKind {
+    type Error = ProtoError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(value)
+    }
+}
+
+/// Zero-allocation Little-Endian wire representation of a decoupled hardware cursor packet
+/// carried in `PacketType::CursorShape`.
+///
+/// Wire layouts (all multi-byte fields naturally aligned):
+/// - `Move` (`CURSOR_MOVE_LEN = 16` bytes):
+///   - `0`: `kind: u8 = 0`
+///   - `1`: `visible: u8` (`0` = false, `1` = true)
+///   - `2..4`: `reserved: u16 = 0` LE
+///   - `4..6`: `x: i16` LE
+///   - `6..8`: `y: i16` LE
+///   - `8..16`: `shape_id: u64` LE
+/// - `Shape` (`CURSOR_SHAPE_HDR_LEN = 20` bytes + `compressed_bgra.len()`):
+///   - `0`: `kind: u8 = 1`
+///   - `1`: `flags: u8 = 0` (reserved)
+///   - `2..4`: `payload_len: u16` LE (`compressed_bgra.len()`)
+///   - `4..6`: `width: u16` LE
+///   - `6..8`: `height: u16` LE
+///   - `8..16`: `shape_id: u64` LE
+///   - `16..18`: `hotspot_x: u16` LE
+///   - `18..20`: `hotspot_y: u16` LE
+///   - `20..20 + payload_len`: `compressed_bgra` bytes
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CursorPacket<'a> {
+    /// Fixed 16-byte compact cursor motion and visibility update (zero screen bytes).
+    Move {
+        /// Cursor display X coordinate in pixels (signed for negative multi-monitor origins).
+        x: i16,
+        /// Cursor display Y coordinate in pixels (signed for negative multi-monitor origins).
+        y: i16,
+        /// `true` if the cursor is currently visible.
+        visible: bool,
+        /// 64-bit deterministic hash identifying the active shape in the receiver LRU cache.
+        shape_id: u64,
+    },
+    /// Cursor bitmap definition sent on receiver LRU shape-cache miss.
+    Shape {
+        /// 64-bit deterministic hash identifying this cursor shape.
+        shape_id: u64,
+        /// Cursor width in pixels.
+        width: u16,
+        /// Cursor height in pixels.
+        height: u16,
+        /// Cursor hotspot X offset in pixels.
+        hotspot_x: u16,
+        /// Cursor hotspot Y offset in pixels.
+        hotspot_y: u16,
+        /// Borrowed compressed (or raw) BGRA8 cursor bitmap payload.
+        compressed_bgra: &'a [u8],
+    },
+}
+
+impl CursorPacket<'_> {
+    /// Returns the wire discriminant tag for this cursor packet.
+    #[inline]
+    pub const fn kind(&self) -> CursorPacketKind {
+        match self {
+            Self::Move { .. } => CursorPacketKind::Move,
+            Self::Shape { .. } => CursorPacketKind::Shape,
+        }
+    }
+
+    /// Returns the exact encoded wire byte length of this cursor packet.
+    #[inline]
+    pub const fn encoded_len(&self) -> usize {
+        match self {
+            Self::Move { .. } => CURSOR_MOVE_LEN,
+            Self::Shape {
+                compressed_bgra, ..
+            } => CURSOR_SHAPE_HDR_LEN + compressed_bgra.len(),
+        }
+    }
+
+    /// Encodes this [`CursorPacket`] directly into `buf` with zero heap allocations.
+    #[inline]
+    pub fn encode_into(&self, buf: &mut [u8]) -> Result<usize, ProtoError> {
+        encode_cursor_packet_into(self, buf)
+    }
+}
+
+impl<'a> CursorPacket<'a> {
+    /// Decodes a [`CursorPacket`] borrowing any shape bitmap slice directly from `buf`
+    /// with zero heap allocations.
+    #[inline]
+    pub fn decode(buf: &'a [u8]) -> Result<Self, ProtoError> {
+        decode_cursor_packet(buf)
+    }
+}
+
+/// Encodes a [`CursorPacket`] into `buf` with **zero heap allocations**.
+///
+/// Returns `Ok(CURSOR_MOVE_LEN)` for `Move` or `Ok(CURSOR_SHAPE_HDR_LEN + compressed_bgra.len())`
+/// for `Shape`.
+#[inline]
+pub fn encode_cursor_packet_into(
+    packet: &CursorPacket<'_>,
+    buf: &mut [u8],
+) -> Result<usize, ProtoError> {
+    match *packet {
+        CursorPacket::Move {
+            x,
+            y,
+            visible,
+            shape_id,
+        } => {
+            if buf.len() < CURSOR_MOVE_LEN {
+                return Err(ProtoError::BufferTooShort {
+                    expected: CURSOR_MOVE_LEN,
+                    actual: buf.len(),
+                });
+            }
+            let out = &mut buf[..CURSOR_MOVE_LEN];
+            out[0] = CursorPacketKind::Move.as_u8();
+            out[1] = u8::from(visible);
+            out[2..4].copy_from_slice(&0u16.to_le_bytes());
+            out[4..6].copy_from_slice(&x.to_le_bytes());
+            out[6..8].copy_from_slice(&y.to_le_bytes());
+            out[8..16].copy_from_slice(&shape_id.to_le_bytes());
+            Ok(CURSOR_MOVE_LEN)
+        }
+        CursorPacket::Shape {
+            shape_id,
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            compressed_bgra,
+        } => {
+            let Ok(payload_len) = u16::try_from(compressed_bgra.len()) else {
+                return Err(ProtoError::FieldOutOfRange {
+                    field: "compressed_bgra_len",
+                    value: u32::try_from(compressed_bgra.len()).unwrap_or(u32::MAX),
+                    max: u32::from(u16::MAX),
+                });
+            };
+            let total = CURSOR_SHAPE_HDR_LEN + compressed_bgra.len();
+            if buf.len() < total {
+                return Err(ProtoError::BufferTooShort {
+                    expected: total,
+                    actual: buf.len(),
+                });
+            }
+            let out = &mut buf[..total];
+            out[0] = CursorPacketKind::Shape.as_u8();
+            out[1] = 0;
+            out[2..4].copy_from_slice(&payload_len.to_le_bytes());
+            out[4..6].copy_from_slice(&width.to_le_bytes());
+            out[6..8].copy_from_slice(&height.to_le_bytes());
+            out[8..16].copy_from_slice(&shape_id.to_le_bytes());
+            out[16..18].copy_from_slice(&hotspot_x.to_le_bytes());
+            out[18..20].copy_from_slice(&hotspot_y.to_le_bytes());
+            out[CURSOR_SHAPE_HDR_LEN..total].copy_from_slice(compressed_bgra);
+            Ok(total)
+        }
+    }
+}
+
+/// Decodes a [`CursorPacket`] directly from `buf` with **zero heap allocations**.
+///
+/// For `CursorPacket::Shape`, `compressed_bgra` borrows directly from `buf[20..20 + payload_len]`.
+#[inline]
+pub fn decode_cursor_packet(buf: &[u8]) -> Result<CursorPacket<'_>, ProtoError> {
+    if buf.is_empty() {
+        return Err(ProtoError::BufferTooShort {
+            expected: CURSOR_MOVE_LEN,
+            actual: 0,
+        });
+    }
+    match CursorPacketKind::from_u8(buf[0])? {
+        CursorPacketKind::Move => {
+            if buf.len() < CURSOR_MOVE_LEN {
+                return Err(ProtoError::BufferTooShort {
+                    expected: CURSOR_MOVE_LEN,
+                    actual: buf.len(),
+                });
+            }
+            let b = &buf[..CURSOR_MOVE_LEN];
+            let visible = decode_bool_byte(b[1], "visible")?;
+            Ok(CursorPacket::Move {
+                x: i16::from_le_bytes([b[4], b[5]]),
+                y: i16::from_le_bytes([b[6], b[7]]),
+                visible,
+                shape_id: u64::from_le_bytes([
+                    b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+                ]),
+            })
+        }
+        CursorPacketKind::Shape => {
+            if buf.len() < CURSOR_SHAPE_HDR_LEN {
+                return Err(ProtoError::BufferTooShort {
+                    expected: CURSOR_SHAPE_HDR_LEN,
+                    actual: buf.len(),
+                });
+            }
+            let payload_len = usize::from(u16::from_le_bytes([buf[2], buf[3]]));
+            let total = CURSOR_SHAPE_HDR_LEN + payload_len;
+            if buf.len() < total {
+                return Err(ProtoError::BufferTooShort {
+                    expected: total,
+                    actual: buf.len(),
+                });
+            }
+            let b = &buf[..CURSOR_SHAPE_HDR_LEN];
+            Ok(CursorPacket::Shape {
+                shape_id: u64::from_le_bytes([
+                    b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+                ]),
+                width: u16::from_le_bytes([b[4], b[5]]),
+                height: u16::from_le_bytes([b[6], b[7]]),
+                hotspot_x: u16::from_le_bytes([b[16], b[17]]),
+                hotspot_y: u16::from_le_bytes([b[18], b[19]]),
+                compressed_bgra: &buf[CURSOR_SHAPE_HDR_LEN..total],
+            })
+        }
+    }
+}
+
+// ============================================================================
+// AudioFrameHeader (12 bytes)
+// ============================================================================
+
+/// Wire audio payload codec tag carried in byte `0` of [`AudioFrameHeader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum AudioCodecTag {
+    /// Uncompressed 16-bit Little-Endian interleaved signed PCM (`0`).
+    Pcm16 = AUDIO_CODEC_PCM16,
+    /// Low-latency 4:1 IMA-ADPCM with zero lookahead (`1`).
+    ImaAdpcm = AUDIO_CODEC_IMA_ADPCM,
+    /// Opus low-latency compressed audio (`2`).
+    Opus = AUDIO_CODEC_OPUS,
+}
+
+impl AudioCodecTag {
+    /// Returns the wire codec discriminant byte (`0..=2`).
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Parses a wire codec discriminant byte into an [`AudioCodecTag`].
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Result<Self, ProtoError> {
+        match raw {
+            AUDIO_CODEC_PCM16 => Ok(Self::Pcm16),
+            AUDIO_CODEC_IMA_ADPCM => Ok(Self::ImaAdpcm),
+            AUDIO_CODEC_OPUS => Ok(Self::Opus),
+            other => Err(ProtoError::UnknownAudioCodec(other)),
+        }
+    }
+}
+
+impl TryFrom<u8> for AudioCodecTag {
+    type Error = ProtoError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(value)
+    }
+}
+
+/// Fixed 12-byte Little-Endian audio sub-header carried at the start of `PacketType::AudioFrame`
+/// payloads (`AUDIO_FRAME_HDR_LEN = 12`).
+///
+/// Wire layout (12 bytes, all multi-byte fields naturally aligned):
+/// - `0`: `codec_tag: u8` (`0 = Pcm16`, `1 = ImaAdpcm`, `2 = Opus`)
+/// - `1`: `channels: u8` (`1` = mono, `2` = stereo)
+/// - `2`: `sample_rate_khz: u8` (e.g., `48` for 48 kHz)
+/// - `3`: `flags: u8` (`AUDIO_FLAG_*` bitmask)
+/// - `4..6`: `frame_samples: u16` LE (per-channel samples: `120` for 2.5 ms / `240` for 5 ms)
+/// - `6..8`: `seq: u16` LE (wrapping audio frame sequence number)
+/// - `8..12`: `capture_ts_us: u32` LE (monotonic microsecond capture timestamp for A/V sync)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct AudioFrameHeader {
+    /// Monotonic microsecond capture timestamp shared with video for A/V sync.
+    pub capture_ts_us: u32,
+    /// Per-channel sample count in this frame (`120` for 2.5 ms / `240` for 5 ms at 48 kHz).
+    pub frame_samples: u16,
+    /// Wrapping 16-bit audio frame sequence number for jitter-buffer ordering and PLC.
+    pub seq: u16,
+    /// Wire audio codec discriminant (`0 = Pcm16`, `1 = ImaAdpcm`, `2 = Opus`).
+    pub codec_tag: u8,
+    /// Audio channel count (`1` = mono, `2` = stereo).
+    pub channels: u8,
+    /// Sample rate in kHz (e.g., `48` for 48 kHz).
+    pub sample_rate_khz: u8,
+    /// Audio frame status/concealment flags (`AUDIO_FLAG_*`).
+    pub flags: u8,
+}
+
+impl AudioFrameHeader {
+    /// Creates a new [`AudioFrameHeader`] from a typed [`AudioCodecTag`].
+    #[inline]
+    pub const fn new(
+        codec: AudioCodecTag,
+        channels: u8,
+        sample_rate_khz: u8,
+        frame_samples: u16,
+        flags: u8,
+        seq: u16,
+        capture_ts_us: u32,
+    ) -> Self {
+        Self {
+            capture_ts_us,
+            frame_samples,
+            seq,
+            codec_tag: codec.as_u8(),
+            channels,
+            sample_rate_khz,
+            flags,
+        }
+    }
+
+    /// Parses `self.codec_tag` into a typed [`AudioCodecTag`].
+    #[inline]
+    pub const fn codec(&self) -> Result<AudioCodecTag, ProtoError> {
+        AudioCodecTag::from_u8(self.codec_tag)
+    }
+
+    /// Encodes this 12-byte [`AudioFrameHeader`] into `buf` with zero heap allocations.
+    #[inline]
+    pub fn encode_into(&self, buf: &mut [u8]) -> Result<usize, ProtoError> {
+        encode_audio_frame_header_into(self, buf)
+    }
+
+    /// Decodes a 12-byte [`AudioFrameHeader`] from `buf` with zero heap allocations.
+    #[inline]
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        decode_audio_frame_header(buf)
+    }
+}
+
+/// Encodes a fixed 12-byte [`AudioFrameHeader`] into `buf` with **zero heap allocations**.
+///
+/// Validates `hdr.codec_tag` against [`AudioCodecTag`] (`0..=2`).
+#[inline]
+pub fn encode_audio_frame_header_into(
+    hdr: &AudioFrameHeader,
+    buf: &mut [u8],
+) -> Result<usize, ProtoError> {
+    if buf.len() < AUDIO_FRAME_HDR_LEN {
+        return Err(ProtoError::BufferTooShort {
+            expected: AUDIO_FRAME_HDR_LEN,
+            actual: buf.len(),
+        });
+    }
+    let _ = AudioCodecTag::from_u8(hdr.codec_tag)?;
+    let out = &mut buf[..AUDIO_FRAME_HDR_LEN];
+    out[0] = hdr.codec_tag;
+    out[1] = hdr.channels;
+    out[2] = hdr.sample_rate_khz;
+    out[3] = hdr.flags;
+    out[4..6].copy_from_slice(&hdr.frame_samples.to_le_bytes());
+    out[6..8].copy_from_slice(&hdr.seq.to_le_bytes());
+    out[8..12].copy_from_slice(&hdr.capture_ts_us.to_le_bytes());
+    Ok(AUDIO_FRAME_HDR_LEN)
+}
+
+/// Decodes a fixed 12-byte [`AudioFrameHeader`] from `buf` with **zero heap allocations**.
+///
+/// Rejects buffers shorter than 12 bytes and unrecognized `codec_tag` values (`>= 3`).
+#[inline]
+pub fn decode_audio_frame_header(buf: &[u8]) -> Result<AudioFrameHeader, ProtoError> {
+    if buf.len() < AUDIO_FRAME_HDR_LEN {
+        return Err(ProtoError::BufferTooShort {
+            expected: AUDIO_FRAME_HDR_LEN,
+            actual: buf.len(),
+        });
+    }
+    let b = &buf[..AUDIO_FRAME_HDR_LEN];
+    let _ = AudioCodecTag::from_u8(b[0])?;
+    Ok(AudioFrameHeader {
+        capture_ts_us: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        frame_samples: u16::from_le_bytes([b[4], b[5]]),
+        seq: u16::from_le_bytes([b[6], b[7]]),
+        codec_tag: b[0],
+        channels: b[1],
+        sample_rate_khz: b[2],
+        flags: b[3],
+    })
 }

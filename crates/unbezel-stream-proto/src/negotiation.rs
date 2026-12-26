@@ -46,6 +46,49 @@ pub const JUMBO_LAN_MTU: u16 = 8952;
 /// Canonical Path MTU probe ladder (bytes of UDP payload).
 pub const MTU_PROBE_LADDER: [u16; 4] = [1200, 1452, 4096, 8952];
 
+/// Default maximum desktop display width advertised by [`StreamCapabilities::desktop_default`] (8K UHD).
+pub const DESKTOP_MAX_WIDTH: u16 = 7680;
+
+/// Default maximum desktop display height advertised by [`StreamCapabilities::desktop_default`] (8K UHD).
+pub const DESKTOP_MAX_HEIGHT: u16 = 4320;
+
+/// Default preferred sub-frame slice count per video frame for low-latency 4-slice delivery.
+pub const DEFAULT_PREFERRED_SLICES_PER_FRAME: u8 = 4;
+
+/// Video chroma subsampling format negotiated for the USP media plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ChromaFormat {
+    /// Standard 4:2:0 chroma subsampling (universally hardware-accelerated; v1 default).
+    #[default]
+    Yuv420 = 0,
+    /// Full-resolution 4:4:4 chroma preserving crisp colored text and UI details.
+    Yuv444 = 1,
+}
+
+/// Per-channel video bit depth negotiated for the USP media plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum BitDepth {
+    /// Standard 8-bit SDR per channel (v1 default).
+    #[default]
+    Bit8 = 0,
+    /// 10-bit per channel (HEVC Main10 / P010 / HDR10 & smooth gradients).
+    Bit10 = 1,
+}
+
+fn default_supported_chroma_formats() -> Vec<ChromaFormat> {
+    vec![ChromaFormat::Yuv420]
+}
+
+fn default_supported_bit_depths() -> Vec<BitDepth> {
+    vec![BitDepth::Bit8]
+}
+
+const fn default_preferred_slices_per_frame() -> u8 {
+    DEFAULT_PREFERRED_SLICES_PER_FRAME
+}
+
 /// High-level streaming operating mode negotiated between sender and receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum StreamMode {
@@ -152,10 +195,26 @@ pub struct StreamCapabilities {
     pub supports_jumbo_mtu: bool,
     /// Supports Opus audio frames.
     pub supports_audio_opus: bool,
+    /// Video chroma subsampling formats supported by this endpoint, ordered by preference.
+    #[serde(default = "default_supported_chroma_formats")]
+    pub supported_chroma_formats: Vec<ChromaFormat>,
+    /// Per-channel video bit depths supported by this endpoint, ordered by preference.
+    #[serde(default = "default_supported_bit_depths")]
+    pub supported_bit_depths: Vec<BitDepth>,
+    /// Supports High Dynamic Range (10-bit Rec.2020 PQ / HLG) signaling.
+    #[serde(default)]
+    pub supports_hdr: bool,
+    /// Supports decoupled hardware cursor channel (`CursorPacket::Move` / `CursorPacket::Shape`).
+    #[serde(default)]
+    pub supports_hardware_cursor: bool,
+    /// Supports active Long-Term Reference (LTR) loss recovery directives without IDR fallback.
+    #[serde(default)]
+    pub supports_ltr_recovery: bool,
 }
 
 impl StreamCapabilities {
-    /// Typical full-featured desktop capability set (4K 120Hz, HEVC + H.264 + `YCoCg-R` + `BlitOps`).
+    /// Typical full-featured desktop capability set (up to 8K `7680x4320` @ 120Hz,
+    /// HEVC + H.264 + `YCoCg-R` + `BlitOps`, 4:2:0/4:4:4, 8/10-bit, hardware cursor, LTR, 4 slices).
     pub fn desktop_default() -> Self {
         Self {
             supported_codecs: vec![
@@ -171,10 +230,10 @@ impl StreamCapabilities {
                 StreamMode::UltraLowLatencyVideo,
                 StreamMode::SharpDesktop,
             ],
-            max_width: 3840,
-            max_height: 2160,
+            max_width: DESKTOP_MAX_WIDTH,
+            max_height: DESKTOP_MAX_HEIGHT,
             max_fps: 120,
-            max_slices_per_frame: 4,
+            max_slices_per_frame: DEFAULT_PREFERRED_SLICES_PER_FRAME,
             max_fec_data_k: MAX_FEC_DATA_K,
             max_fec_parity_m: MAX_FEC_PARITY_M,
             max_mtu: JUMBO_LAN_MTU,
@@ -184,6 +243,11 @@ impl StreamCapabilities {
             supports_cursor_overlay: true,
             supports_jumbo_mtu: true,
             supports_audio_opus: true,
+            supported_chroma_formats: vec![ChromaFormat::Yuv420, ChromaFormat::Yuv444],
+            supported_bit_depths: vec![BitDepth::Bit8, BitDepth::Bit10],
+            supports_hdr: false,
+            supports_hardware_cursor: true,
+            supports_ltr_recovery: true,
         }
     }
 }
@@ -240,6 +304,9 @@ pub struct StreamOffer {
     pub audio: Option<AudioConfig>,
     /// Sender endpoint capabilities.
     pub capabilities: StreamCapabilities,
+    /// Preferred sub-frame slice count per frame (`1..=16`, defaults to `4` for v1/v2 compatibility).
+    #[serde(default = "default_preferred_slices_per_frame")]
+    pub preferred_slices_per_frame: u8,
 }
 
 impl StreamOffer {
@@ -280,6 +347,15 @@ impl StreamOffer {
             return Err(ProtoError::InvalidNegotiation(
                 "supported_ciphers must not be empty",
             ));
+        }
+        if self.preferred_slices_per_frame == 0
+            || self.preferred_slices_per_frame > (MAX_SLICE_ID + 1)
+        {
+            return Err(ProtoError::FieldOutOfRange {
+                field: "preferred_slices_per_frame",
+                value: u32::from(self.preferred_slices_per_frame),
+                max: u32::from(MAX_SLICE_ID + 1),
+            });
         }
         Ok(())
     }
@@ -324,6 +400,21 @@ pub struct StreamAccept {
     pub audio: Option<AudioConfig>,
     /// Receiver endpoint capabilities.
     pub capabilities: StreamCapabilities,
+    /// Selected video chroma subsampling format (`Yuv420` default for v1 compatibility).
+    #[serde(default)]
+    pub selected_chroma: ChromaFormat,
+    /// Selected per-channel video bit depth (`Bit8` default for v1 compatibility).
+    #[serde(default)]
+    pub selected_bit_depth: BitDepth,
+    /// Whether High Dynamic Range signaling is active for this session.
+    #[serde(default)]
+    pub hdr_enabled: bool,
+    /// Whether the decoupled hardware cursor packet channel is active for this session.
+    #[serde(default)]
+    pub cursor_channel_enabled: bool,
+    /// Whether active Long-Term Reference (LTR) recovery is enabled for this session.
+    #[serde(default)]
+    pub ltr_enabled: bool,
 }
 
 impl StreamAccept {
