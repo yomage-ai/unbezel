@@ -129,6 +129,11 @@ impl MtuProbe {
         capture_ts_us: u32,
         buf: &mut [u8],
     ) -> Result<usize, TransportError> {
+        let target_mtu_u16 =
+            u16::try_from(target_mtu).map_err(|_| TransportError::PacketTooLarge {
+                len: target_mtu,
+                max: usize::from(u16::MAX),
+            })?;
         let min_wire = USP_CRYPTO_OVERHEAD + MTU_PROBE_BODY_MIN_LEN;
         if target_mtu < min_wire {
             return Err(TransportError::PacketTooLarge {
@@ -168,7 +173,7 @@ impl MtuProbe {
         body[0..4].copy_from_slice(&MTU_PROBE_MAGIC);
         body[4] = MtuProbeKind::Request as u8;
         body[5..9].copy_from_slice(&probe_id.to_le_bytes());
-        body[9..11].copy_from_slice(&(target_mtu as u16).to_le_bytes());
+        body[9..11].copy_from_slice(&target_mtu_u16.to_le_bytes());
         body[11..].fill(0);
         Ok(payload_len)
     }
@@ -595,5 +600,17 @@ mod tests {
         assert_eq!(decoded.kind, MtuProbeKind::Request);
         assert_eq!(decoded.probe_id, 42);
         assert_eq!(decoded.target_mtu, 4096);
+
+        // Reject target_mtu > u16::MAX without silent truncation.
+        let overflow_err =
+            MtuProbe::encode_request_packet(43, usize::from(u16::MAX) + 1, 10, 1, 0, &mut buf)
+                .unwrap_err();
+        assert!(matches!(
+            overflow_err,
+            TransportError::PacketTooLarge {
+                max,
+                ..
+            } if max == usize::from(u16::MAX)
+        ));
     }
 }

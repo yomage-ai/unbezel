@@ -159,6 +159,17 @@ fn run_suite_zero_alloc_check(
 
 #[test]
 fn steady_state_crypto_pool_pacer_rtt_mtu_zero_alloc() {
+    // Positive canary: prove `CountingAllocator` genuinely detects real heap allocations in release mode.
+    let (canary_allocs, canary_bytes) = measure_allocs(|| {
+        let mut canary = Vec::<u8>::with_capacity(64);
+        canary.push(black_box(0xA5));
+        black_box(canary.as_ptr());
+    });
+    assert!(
+        canary_allocs >= 1 && canary_bytes >= 64,
+        "CountingAllocator canary failed: allocs={canary_allocs}, bytes={canary_bytes}"
+    );
+
     let exporter = [0x99u8; 32];
     let session_id = b"zero-alloc-session-001";
     let pool = PacketPool::jumbo(64);

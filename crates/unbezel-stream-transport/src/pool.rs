@@ -271,6 +271,12 @@ impl PacketBuf {
         self.data.as_deref_mut().map_or(&mut [], |d| &mut d[..len])
     }
 
+    /// Returns an immutable slice over the entire backing capacity `&buf[..capacity]`.
+    #[inline]
+    pub fn as_full_slice(&self) -> &[u8] {
+        self.data.as_deref().map_or(&[], |d| d)
+    }
+
     /// Returns a mutable slice over the entire backing capacity `&mut buf[..capacity]`.
     ///
     /// Use this for zero-copy socket receives or in-place AEAD seal operations that append

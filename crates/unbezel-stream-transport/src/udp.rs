@@ -684,7 +684,9 @@ pub struct UdpTransportConfig {
     pub pacer: Arc<dyn PacerHook>,
     /// Path MTU discovery configuration.
     pub mtu: MtuConfig,
-    /// When `true`, reject packets from non-peer source addresses unless authenticated roaming occurs.
+    /// When `false` (default), inbound datagrams from source addresses other than `peer_addr`
+    /// are rejected before decryption. When `true`, packets from any source address are verified
+    /// via AEAD and `peer_addr` roams to the authenticated source address on success.
     pub allow_peer_roaming: bool,
 }
 
@@ -1352,16 +1354,18 @@ impl RxLoopContext {
         match recv_res {
             Ok(n) if n > 0 => {
                 let recv_at = Instant::now();
-                for (pkt, meta) in staged.drain(0..n).zip(metas[..n].iter()) {
+                for (mut pkt, meta) in staged.drain(0..n).zip(metas[..n].iter()) {
                     if meta.len == 0 {
                         continue;
                     }
                     if meta.stride > 0 && meta.stride < meta.len {
+                        let valid_len = meta.len.min(pkt.capacity());
+                        pkt.set_len(valid_len);
                         self.handle_gro_buffer(&pkt, meta, recv_at, decrypted_batch);
                     } else if let Some(received) =
                         self.process_datagram(pkt, meta.len, meta.addr, recv_at)
                     {
-                        decrypted_batch.push(received);
+                        self.push_decrypted(received, decrypted_batch);
                     }
                 }
                 Some(n)
@@ -1371,6 +1375,19 @@ impl RxLoopContext {
         }
     }
 
+    #[inline]
+    fn push_decrypted(&self, received: ReceivedPacket, decrypted_batch: &mut Vec<ReceivedPacket>) {
+        if decrypted_batch.len() == decrypted_batch.capacity() && !decrypted_batch.is_empty() {
+            let dropped = self.rx_ring.try_push_batch(decrypted_batch);
+            if dropped > 0 {
+                self.telemetry
+                    .rx_queue_drops
+                    .fetch_add(dropped as u64, Ordering::Relaxed);
+            }
+        }
+        decrypted_batch.push(received);
+    }
+
     fn handle_gro_buffer(
         &mut self,
         gro_buf: &PacketBuf,
@@ -1378,8 +1395,8 @@ impl RxLoopContext {
         recv_at: Instant,
         decrypted_batch: &mut Vec<ReceivedPacket>,
     ) {
-        let raw = gro_buf.as_ref();
-        let total = meta.len.min(raw.len());
+        let backing = gro_buf.as_full_slice();
+        let total = meta.len.min(backing.len());
         let stride = meta.stride.max(1);
         let mut offset = 0;
         while offset < total {
@@ -1391,11 +1408,11 @@ impl RxLoopContext {
                 break;
             };
             if seg_buf
-                .copy_from_slice(&raw[offset..offset + seg_len])
+                .copy_from_slice(&backing[offset..offset + seg_len])
                 .is_ok()
                 && let Some(received) = self.process_datagram(seg_buf, seg_len, meta.addr, recv_at)
             {
-                decrypted_batch.push(received);
+                self.push_decrypted(received, decrypted_batch);
             }
             offset += seg_len;
         }
@@ -1409,6 +1426,15 @@ impl RxLoopContext {
         src: SocketAddr,
         recv_at: Instant,
     ) -> Option<ReceivedPacket> {
+        if !self.allow_peer_roaming
+            && let Ok(guard) = self.peer_addr.lock()
+            && *guard != src
+        {
+            self.telemetry
+                .rx_decrypt_failures
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         if wire_len < USP_CRYPTO_OVERHEAD || wire_len > pkt.capacity() {
             self.telemetry
                 .rx_decrypt_failures
@@ -1570,5 +1596,209 @@ mod tests {
             client.shutdown();
             server.shutdown();
         }
+    }
+
+    #[test]
+    fn gro_buffer_unpacks_multiple_segments_without_realloc() {
+        let exporter = [0x44u8; 32];
+        let session_id = b"gro-unpack-unit";
+        let tx_cipher = MediaCipher::from_exporter_secret(
+            &exporter,
+            session_id,
+            SessionRole::Initiator,
+            CipherSuite::Aes128Gcm,
+        )
+        .unwrap();
+        let (_, rx_cipher) = MediaCipher::from_exporter_secret(
+            &exporter,
+            session_id,
+            SessionRole::Responder,
+            CipherSuite::Aes128Gcm,
+        )
+        .unwrap()
+        .split();
+
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer: SocketAddr = "127.0.0.1:42424".parse().unwrap();
+        let pool = PacketPool::jumbo(16);
+        let rx_ring = Arc::new(BoundedRing::with_capacity(16));
+        let telemetry = Arc::new(TransportTelemetry::new());
+        let mut ctx = RxLoopContext {
+            socket,
+            udp_state: None,
+            rx_cipher,
+            pool: pool.clone(),
+            rx_ring: Arc::clone(&rx_ring),
+            telemetry: Arc::clone(&telemetry),
+            peer_addr: Arc::new(Mutex::new(peer)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            poll_mode: PollMode::default(),
+            max_rx_burst: RX_BURST_MAX,
+            allow_peer_roaming: false,
+        };
+
+        // Pack 3 sealed USP packets into a single GRO buffer (2 full-stride + 1 shorter tail).
+        // Deliberately leave `gro_buf.len() == 0` (matching raw `as_full_mut()` socket recv).
+        let stride = 128usize;
+        let full_payload_len = stride - USP_CRYPTO_OVERHEAD;
+        let tail_payload_len = 40usize;
+        let mut gro_buf = pool.try_acquire().unwrap();
+        assert_eq!(gro_buf.len(), 0);
+
+        let mut offset = 0usize;
+        let expected_payloads: [Vec<u8>; 3] = [
+            vec![0x11u8; full_payload_len],
+            vec![0x22u8; full_payload_len],
+            vec![0x33u8; tail_payload_len],
+        ];
+        for (idx, payload) in expected_payloads.iter().enumerate() {
+            let mut seg = vec![0u8; stride];
+            WireHeader {
+                packet_seq: (idx as u16) + 1,
+                frame_id: (idx as u32) + 1,
+                ..WireHeader::default()
+            }
+            .encode_into(&mut seg)
+            .unwrap();
+            seg[USP_HEADER_LEN..USP_HEADER_LEN + payload.len()].copy_from_slice(payload);
+            let wire_len = tx_cipher.seal_in_place(&mut seg, payload.len()).unwrap();
+            gro_buf.as_full_mut()[offset..offset + wire_len].copy_from_slice(&seg[..wire_len]);
+            offset += wire_len;
+        }
+
+        let meta = RecvMeta {
+            addr: peer,
+            len: offset,
+            stride,
+            ecn: None,
+            dst_ip: None,
+        };
+
+        // Use a tiny pre-allocated batch capacity (2) to also prove flush-before-push avoids realloc.
+        let mut decrypted_batch = Vec::with_capacity(2);
+        let initial_cap = decrypted_batch.capacity();
+        ctx.handle_gro_buffer(&gro_buf, &meta, Instant::now(), &mut decrypted_batch);
+        assert_eq!(
+            decrypted_batch.capacity(),
+            initial_cap,
+            "GRO unpack must never reallocate decrypted_batch"
+        );
+        let _ = rx_ring.try_push_batch(&mut decrypted_batch);
+
+        let mut delivered = Vec::new();
+        while let Some(pkt) = rx_ring.try_pop() {
+            delivered.push(pkt);
+        }
+        assert_eq!(delivered.len(), 3);
+        for (pkt, expected) in delivered.iter().zip(expected_payloads.iter()) {
+            assert_eq!(pkt.payload(), expected.as_slice());
+        }
+        assert_eq!(telemetry.snapshot().rx_packets, 3);
+        assert_eq!(telemetry.snapshot().rx_decrypt_failures, 0);
+    }
+
+    #[test]
+    fn non_peer_source_rejected_when_roaming_disabled_and_allowed_when_enabled() {
+        let exporter = [0x88u8; 32];
+        let session_id = b"peer-filter-unit";
+        let make_pair = |allow_roaming: bool| {
+            let c_cipher = MediaCipher::from_exporter_secret(
+                &exporter,
+                session_id,
+                SessionRole::Initiator,
+                CipherSuite::Aes128Gcm,
+            )
+            .unwrap();
+            let s_cipher = MediaCipher::from_exporter_secret(
+                &exporter,
+                session_id,
+                SessionRole::Responder,
+                CipherSuite::Aes128Gcm,
+            )
+            .unwrap();
+            let mut s_cfg = UdpTransportConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1:1".parse().unwrap(),
+            );
+            s_cfg.allow_peer_roaming = allow_roaming;
+            let server = UdpMediaTransport::bind(s_cfg, s_cipher).unwrap();
+
+            let c_cfg =
+                UdpTransportConfig::new("127.0.0.1:0".parse().unwrap(), server.local_addr());
+            let client = UdpMediaTransport::bind(c_cfg, c_cipher).unwrap();
+            server.set_peer_addr(client.local_addr());
+            (client, server)
+        };
+
+        // Case 1: allow_peer_roaming == false -> valid ciphertext from wrong source port is rejected.
+        let (client, server) = make_pair(false);
+        let rogue_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dup_cipher = MediaCipher::from_exporter_secret(
+            &exporter,
+            session_id,
+            SessionRole::Initiator,
+            CipherSuite::Aes128Gcm,
+        )
+        .unwrap();
+        let mut raw = [0u8; 64];
+        WireHeader {
+            packet_seq: 1,
+            frame_id: 1,
+            ..WireHeader::default()
+        }
+        .encode_into(&mut raw)
+        .unwrap();
+        raw[USP_HEADER_LEN..USP_HEADER_LEN + 7].copy_from_slice(b"spoofed");
+        let wire_len = dup_cipher.seal_in_place(&mut raw, 7).unwrap();
+        rogue_sock
+            .send_to(&raw[..wire_len], server.local_addr())
+            .unwrap();
+
+        assert!(
+            server
+                .recv_packet_timeout(Duration::from_millis(30))
+                .unwrap()
+                .is_none(),
+            "packet from non-peer source must be rejected when allow_peer_roaming == false"
+        );
+        assert!(server.telemetry().rx_decrypt_failures >= 1);
+        assert_eq!(server.peer_addr(), client.local_addr());
+
+        // Same packet_seq=1 from legitimate peer still succeeds (rejected non-peer did NOT consume replay slot).
+        let mut legit = client.pool().try_acquire().unwrap();
+        WireHeader {
+            packet_seq: 1,
+            frame_id: 1,
+            ..WireHeader::default()
+        }
+        .encode_into(legit.as_full_mut())
+        .unwrap();
+        legit.as_full_mut()[USP_HEADER_LEN..USP_HEADER_LEN + 5].copy_from_slice(b"legit");
+        legit.set_len(USP_HEADER_LEN + 5);
+        client.send_packet(legit).unwrap();
+        let got = server
+            .recv_packet_timeout(Duration::from_secs(1))
+            .unwrap()
+            .expect("legitimate peer accepted");
+        assert_eq!(got.payload(), b"legit");
+        client.shutdown();
+        server.shutdown();
+
+        // Case 2: allow_peer_roaming == true -> authenticated packet from new source roams peer_addr.
+        let (client2, server2) = make_pair(true);
+        let roamed_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let roamed_addr = roamed_sock.local_addr().unwrap();
+        roamed_sock
+            .send_to(&raw[..wire_len], server2.local_addr())
+            .unwrap();
+        let roamed_pkt = server2
+            .recv_packet_timeout(Duration::from_secs(1))
+            .unwrap()
+            .expect("authenticated roaming packet accepted");
+        assert_eq!(roamed_pkt.payload(), b"spoofed");
+        assert_eq!(roamed_pkt.from, roamed_addr);
+        assert_eq!(server2.peer_addr(), roamed_addr);
+        client2.shutdown();
+        server2.shutdown();
     }
 }
