@@ -90,6 +90,11 @@ const SPACE_SYNC_CAP_PROBE: &str = "__unbezel_cap_space_v1__";
 const LAYOUT_SYNC_CAP_PROBE: &str = "__unbezel_cap_layout_v1__";
 /// Peers without this capability would drop the connection on `ScreenActive`.
 const SCREEN_STATE_CAP_PROBE: &str = "__unbezel_cap_screen_v1__";
+/// Reserved non-zero USP `request_id` used by hub-initiated 0-RTT pre-warming and slide-in
+/// streams so UI state can deterministically adopt frames without colliding with monotonic
+/// UI-initiated request IDs (`1..`) or wildcard `0` stop notices.
+pub const USP_PREWARM_REQUEST_ID: u64 = u64::MAX;
+
 /// Peers without this capability would drop the connection on `StreamOffer` / `StreamAccept`.
 const USP_STREAM_CAP_PROBE: &str = "__unbezel_cap_usp_v1__";
 /// Backward-compatible v3 capability probe indicating support for `ControlMessage::ClipboardInline`.
@@ -7287,10 +7292,25 @@ impl DeskHubRuntime {
             return;
         };
         if !peer.supports_usp_stream {
+            if !is_prewarm {
+                let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                    request_id: USP_PREWARM_REQUEST_ID,
+                    session_id: 0,
+                    target: Some(target.clone()),
+                    reason: format!(
+                        "platform_unsupported: peer `{target}` does not support USP live streaming"
+                    ),
+                    is_error: true,
+                });
+            }
             return;
         }
         let (reply_tx, _reply_rx) = oneshot::channel();
-        self.handle_start_usp_stream(Some(target.clone()), UspStreamRequest::default(), reply_tx);
+        let req = UspStreamRequest {
+            request_id: USP_PREWARM_REQUEST_ID,
+            ..UspStreamRequest::default()
+        };
+        self.handle_start_usp_stream(Some(target.clone()), req, reply_tx);
         if is_prewarm && let Some((ref active_id, sid)) = self.active_usp_viewer
             && active_id == target
         {

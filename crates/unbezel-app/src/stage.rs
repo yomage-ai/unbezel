@@ -474,8 +474,8 @@ impl UnbezelApp {
             return;
         }
         let theme = ui.theme();
-        let pill_theme = seam_pill_theme(theme, false);
-        let slide_pill_theme = seam_pill_theme(theme, true);
+        let pill_theme = seam_pill_theme(&theme, false);
+        let slide_pill_theme = seam_pill_theme(&theme, true);
         let mut focus_target: Option<String> = None;
         for m in midpoints {
             let label = if m.is_slide {
@@ -1201,7 +1201,7 @@ impl UnbezelApp {
     }
 }
 
-fn seam_pill_theme(theme: Theme, is_slide: bool) -> Theme {
+fn seam_pill_theme(theme: &Theme, is_slide: bool) -> Theme {
     if is_slide {
         return Theme {
             control_height_sm: 28.0,
@@ -1210,7 +1210,7 @@ fn seam_pill_theme(theme: Theme, is_slide: bool) -> Theme {
             muted: Color::hex(0x2144DD),
             border_strong: Color::hex(0x1737C7),
             foreground: Color::hex(0xFFFFFF),
-            ..theme
+            ..*theme
         };
     }
     let dark = theme.is_dark();
@@ -1233,7 +1233,7 @@ fn seam_pill_theme(theme: Theme, is_slide: bool) -> Theme {
         } else {
             Color::hex(0x284EF5)
         },
-        ..theme
+        ..*theme
     }
 }
 
@@ -2320,7 +2320,7 @@ fn compute_focused_hud_layout(
         let mid_gap = plate.y - upper_bottom;
         let pointer_center = (glass.w >= 96.0 && mid_gap >= 26.0).then_some((
             glass.x + glass.w * 0.52,
-            (upper_bottom + plate.y) * 0.5,
+            f32::midpoint(upper_bottom, plate.y),
         ));
         return ScreenHudLayout {
             focus: Some(focus),

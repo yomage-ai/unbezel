@@ -32,6 +32,7 @@ pub use hub::{
     DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES,
     DeskHubClient, DeskHubHandle, DeskHubRuntime, DrawerPlacement, HostControlStatus, HubCommand,
     HubConfig, HubNotification, HubPeerSnapshot, MAX_INLINE_CLIPBOARD_BYTES,
+    USP_PREWARM_REQUEST_ID,
 };
 pub use ipc::{
     AppIpcRequest, ControlEndpointInfo, DaemonControlState, IpcCommand, IpcServerGuard,

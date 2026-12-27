@@ -294,9 +294,10 @@ impl SlideViewportState {
         }
     }
 
-    /// Pre-warms the 0-RTT USP stream while the user pushes against a `SlideScreen` edge
-    /// (`EdgeApproach` `progress >= 0.25`) so the first frame is already ready when sliding in.
-    pub(crate) fn prewarm_target(
+    /// Attaches to the hub-initiated 0-RTT pre-warmed USP stream (`USP_PREWARM_REQUEST_ID`) while
+    /// pushing against a `SlideScreen` edge (`EdgeApproach` `progress >= 0.25`) without issuing a
+    /// duplicate `StartUspStream` command.
+    pub(crate) fn attach_hub_prewarm(
         &mut self,
         target: UiTarget,
         edge: Edge,
@@ -311,20 +312,82 @@ impl SlideViewportState {
         self.monitor_index = monitor_index;
         let mut cmds = Vec::new();
         if self.target.as_ref() != Some(&target) {
-            if let Some(stop_cmd) = self.viewer.select_target(target.clone()) {
-                cmds.push(stop_cmd);
-            }
-            cmds.extend(self.viewer.take_pending_control_release());
+            cmds.extend(self.viewer.release_all_control_now());
+            self.viewer.target = Some(target.clone());
+            self.viewer.display_index = 0;
+            self.viewer.control_enabled = matches!(target, UiTarget::Peer(_));
+            self.viewer.auto_stream_pending = false;
+            self.viewer.clear_frame_state();
+            self.viewer.stream_status = UspStreamStatus::Idle;
+            self.viewer.active_stream_session_id = None;
             self.target = Some(target);
         }
-        if !self.viewer.is_usp_active() && let Some(start_cmd) = self.viewer.start_stream() {
-            cmds.push(start_cmd);
+        if !self.viewer.is_usp_active() {
+            self.viewer.active_stream_request_id = unbezel_runtime::USP_PREWARM_REQUEST_ID;
+            self.viewer.active_stream_session_id = None;
+            self.viewer.stream_status = UspStreamStatus::Starting;
+            self.viewer.last_error = None;
+            self.viewer.auto_stream_pending = false;
         }
         cmds
     }
 
-    /// Starts the 220 ms slide-in animation onto `monitor_bounds` from `edge` for `target`.
-    /// Reuses an already pre-warmed USP stream for the same target without reconnecting.
+    /// Starts the 220 ms slide-in animation onto `monitor_bounds` from `edge` for `target`,
+    /// adopting either an already-active stream (pre-warmed or handed off from the standalone
+    /// viewer) or the hub-initiated `USP_PREWARM_REQUEST_ID` stream without sending a duplicate
+    /// `StartUspStream` command.
+    pub(crate) fn begin_slide_in_with_hub_stream(
+        &mut self,
+        target: UiTarget,
+        edge: Edge,
+        monitor_bounds: Rect,
+        monitor_index: usize,
+        now: Instant,
+    ) -> Vec<UiCommand> {
+        let mut cmds = Vec::new();
+        let same_target = self.target.as_ref() == Some(&target);
+        if !same_target {
+            cmds.extend(self.viewer.release_all_control_now());
+            self.viewer.target = Some(target.clone());
+            self.viewer.display_index = 0;
+            self.viewer.control_enabled = matches!(target, UiTarget::Peer(_));
+            self.viewer.auto_stream_pending = false;
+            self.viewer.clear_frame_state();
+            self.viewer.stream_status = UspStreamStatus::Idle;
+            self.viewer.active_stream_session_id = None;
+            self.target = Some(target);
+        }
+        if !self.viewer.is_usp_active() {
+            self.viewer.active_stream_request_id = unbezel_runtime::USP_PREWARM_REQUEST_ID;
+            self.viewer.active_stream_session_id = None;
+            self.viewer.stream_status = UspStreamStatus::Starting;
+            self.viewer.last_error = None;
+            self.viewer.auto_stream_pending = false;
+        }
+        self.edge = edge;
+        self.monitor_bounds = monitor_bounds;
+        self.monitor_index = monitor_index;
+        self.last_frame_at = now;
+        if self.phase == SlidePhase::Hidden {
+            self.anim_t = 0.0;
+            self.placed = false;
+        }
+        self.phase = SlidePhase::SlidingIn;
+        self.hud_revealed = false;
+        self.hud_reveal_t = 0.0;
+        self.hud_hide_at = None;
+        self.popover_open = false;
+        self.hotkeys_open = false;
+        self.ime_open = false;
+        self.viewer.ime_open = false;
+        self.viewer.bottom_input_focused = false;
+        self.esc_last_pressed_at = None;
+        cmds
+    }
+
+    /// Starts the 220 ms slide-in animation onto `monitor_bounds` from `edge` for `target`,
+    /// explicitly starting a UI-initiated USP stream when not already streaming (used by tests).
+    #[cfg(test)]
     pub(crate) fn begin_slide_in(
         &mut self,
         target: UiTarget,

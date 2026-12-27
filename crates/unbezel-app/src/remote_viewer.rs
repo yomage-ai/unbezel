@@ -532,14 +532,18 @@ impl RemoteViewerState {
     /// and playback settings to `dst` without stopping or reconnecting the underlying stream.
     ///
     /// Releases transient input holds on `self` and stops any previous unrelated stream on `dst`.
-    #[allow(dead_code)]
     pub(crate) fn handoff_stream_to(&mut self, dst: &mut Self) -> Vec<UiCommand> {
         let mut cmds = self.release_all_control_now();
         cmds.extend(dst.release_all_control_now());
-        // Stop any stale unrelated session on `dst` before adopting `self`'s live stream.
+        // Stop any stale unrelated *established* session on `dst` before adopting `self`'s live
+        // stream. Never emit wildcard `StopUspStream { session_id: None }` during a handoff, as
+        // that would tear down `self`'s live session inside the hub!
         let same_session = dst.active_stream_session_id.is_some()
             && dst.active_stream_session_id == self.active_stream_session_id;
-        if !same_session && let Some(stop_cmd) = dst.stop_stream() {
+        if !same_session
+            && let Some(stop_cmd) = dst.stop_stream()
+            && matches!(stop_cmd, UiCommand::StopUspStream { session_id: Some(_) })
+        {
             cmds.push(stop_cmd);
         }
 
