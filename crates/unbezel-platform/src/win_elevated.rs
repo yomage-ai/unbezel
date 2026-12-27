@@ -1,36 +1,45 @@
-//! Windows Option-1 elevated input helper (`--elevated-input-helper`) over a per-user,
-//! mutually authenticated Named Pipe + per-SID on-demand `RunLevel=HighestAvailable` Scheduled Task.
-//!
-//! Security architecture:
-//! - The desktop GUI (`unbezel-app.exe`) stays at Medium Integrity Level (preserving Windows Explorer
-//!   OLE drag-and-drop and Per-User silent self-updates).
-//! - During one-time UAC setup (`--setup-elevated-helper`), the elevated process copies itself into
-//!   an Administrator-only directory (`<SystemDrive>\ProgramData\Unbezel\elevated\unbezel-helper.exe`)
-//!   with owner/group set to `BUILTIN\Administrators` and an explicit protected DACL
-//!   `O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)` on both parent and child directories, and records
-//!   the authorized `unbezel-app.exe` canonical path in an Admin-only install record.
-//! - A per-SID on-demand Scheduled Task (`RunLevel=HighestAvailable`) points exclusively at that
-//!   Admin-protected binary and is registered in memory (no temp XML files) via Task Scheduler 2.0
-//!   COM with explicit SDDL `D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;{user_sid})`.
-//! - Before transmitting the single-use CSPRNG nonce or any input command, the Medium-IL client
-//!   authenticates the connected pipe server via `GetNamedPipeServerProcessId` +
-//!   `QueryFullProcessImageNameW == <SystemDrive>\ProgramData\Unbezel\elevated\unbezel-helper.exe`,
-//!   and the server verifies the client matches the Admin-recorded canonical `unbezel-app.exe` path
-//!   and exchanges helper version metadata so stale protected copies are detected across app updates.
+//! Windows elevated input architecture:
+//! - **Primary (`LocalSystem` Windows Service — `UnbezelInputService`)**:
+//!   - Installed once with the `perMachine` Windows installer (`--ensure-windows-service`) or on
+//!     demand from Settings, running `unbezel-app.exe --windows-service` as `LocalSystem` in
+//!     Session 0.
+//!   - Monitors the active interactive console session (`WTSGetActiveConsoleSessionId`) and spawns
+//!     a `LocalSystem` Session-N worker (`--elevated-input-agent`) inside that session so `SendInput`,
+//!     `OpenInputDesktop` / `SetThreadDesktop` (`Default` + `Winlogon` UAC / Lock Screen Secure
+//!     Desktop), and `sas.dll!SendSAS` work out-of-the-box for Administrator windows, consoles,
+//!     Task Manager, and UAC prompts.
+//!   - The desktop GUI (`unbezel-app.exe`) stays at Medium Integrity Level (preserving Windows
+//!     Explorer OLE drag-and-drop onto the Shared Coffee Table and viewer windows).
+//!   - When running from an Admin-protected install path (`Program Files`), the service points
+//!     directly at the installed binary (zero duplicate copy, zero version drift). When enabled from
+//!     a user-writable directory, the binary is copied into Admin+SYSTEM-only
+//!     `<SystemDrive>\ProgramData\Unbezel\elevated\unbezel-helper.exe` with protected DACL
+//!     `O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)` so `LocalSystem` never executes a user-writable
+//!     file.
+//! - **Legacy fallback (per-SID `RunLevel=HighestAvailable` Scheduled Task, `--elevated-input-helper`)**:
+//!   - Preserved seamlessly for existing installations that have a registered scheduled task but no
+//!     system service.
 //! - All pipe I/O uses `FILE_FLAG_OVERLAPPED` with strict deadlines (`CancelIoEx`), a dedicated
-//!   non-blocking client worker thread, and graceful parent-exit watchdog cleanup that always
-//!   releases held synthetic keys and mouse buttons before exiting.
+//!   non-blocking client worker thread, and disconnect/watchdog cleanup that always releases held
+//!   synthetic keys and mouse buttons.
 
 #![allow(unsafe_code, clippy::cast_possible_wrap)]
 
 use serde::{Deserialize, Serialize};
 
-/// Prefix for per-SID Task Scheduler task names registered once via UAC.
+/// Prefix for per-SID Task Scheduler task names registered once via UAC (legacy fallback).
 pub const ELEVATED_TASK_PREFIX: &str = "UnbezelElevatedInputHelper";
+/// Canonical Windows SCM service name for the `LocalSystem` elevated input supervisor.
+pub const ELEVATED_SERVICE_NAME: &str = "UnbezelInputService";
+/// Human-readable display name shown in `services.msc`.
+pub const ELEVATED_SERVICE_DISPLAY_NAME: &str = "Unbezel Elevated Input Service";
 
-/// Magic header for the binary Named Pipe handshake (`UBEL` + protocol version `3`).
+/// Magic header for the binary Named Pipe handshake (`UBEL`).
 pub const HANDSHAKE_MAGIC: [u8; 4] = *b"UBEL";
+/// Legacy per-SID scheduled-task handshake version (includes 32-byte single-use nonce).
 pub const HANDSHAKE_VERSION: u8 = 3;
+/// `LocalSystem` session-agent service pipe handshake version (same-session + canonical exe check).
+pub const SERVICE_HANDSHAKE_VERSION: u8 = 4;
 pub const HANDSHAKE_NONCE_LEN: usize = 32;
 pub const HANDSHAKE_ACK_OK: u8 = 0x01;
 pub const PING_ACK_BYTE: u8 = 0xAA;
@@ -58,17 +67,22 @@ pub struct WindowsElevatedInputStatus {
     pub supported: bool,
     /// True when the current `unbezel-app.exe` process itself already runs at High IL (Admin).
     pub process_elevated: bool,
-    /// True when the current user's per-SID elevated helper scheduled task is registered.
+    /// True when the `LocalSystem` Windows service (`UnbezelInputService`) is registered in SCM.
+    pub service_installed: bool,
+    /// True when `UnbezelInputService` is currently `SERVICE_RUNNING`.
+    pub service_running: bool,
+    /// True when the current user's legacy per-SID elevated helper scheduled task is registered.
     pub task_installed: bool,
-    /// True when the Named Pipe connection to the High-IL helper is currently active.
+    /// True when the Named Pipe connection to either the `LocalSystem` service agent or legacy
+    /// High-IL helper is currently active.
     pub helper_connected: bool,
-    /// True when the Admin-protected helper binary copy is older/incompatible with the current app
-    /// version and requires a one-click elevated repair/upgrade.
+    /// True when the Admin-protected helper/service binary copy is older/incompatible with the
+    /// current app version and requires a one-click elevated repair/upgrade.
     pub helper_outdated: bool,
     /// Cumulative count of local Medium-IL `SendInput` calls returning `0` (possible UIPI block).
     pub uipi_blocked_count: u64,
-    /// Cumulative count of High-IL helper `SendInput` calls that returned fewer events than requested
-    /// (e.g. Secure Desktop / UAC prompt).
+    /// Cumulative count of elevated helper/service `SendInput` calls that returned fewer events
+    /// than requested (e.g. Secure Desktop / UAC prompt).
     pub helper_failed_count: u64,
 }
 
@@ -154,10 +168,68 @@ pub fn task_name_for_sid(user_sid: &str) -> String {
     format!("{ELEVATED_TASK_PREFIX}-{hash:016x}")
 }
 
-/// Builds the deterministic per-user Named Pipe name scoped to the user's SID hash.
+/// Builds the deterministic per-user Named Pipe name scoped to the user's SID hash (legacy task).
 pub fn pipe_name_for_sid(user_sid: &str) -> String {
     let hash = fnv1a_64(user_sid.as_bytes());
     format!(r"\\.\pipe\unbezel-elevated-input-{hash:016x}")
+}
+
+/// Builds the session-scoped Named Pipe name served by the `LocalSystem` Session-N input agent.
+pub fn service_pipe_name_for_session(session_id: u32) -> String {
+    format!(r"\\.\pipe\unbezel-input-service-s{session_id}")
+}
+
+/// Builds the global named manual-reset stop event signaled by Session-0 `UnbezelInputService`
+/// to gracefully terminate its Session-N input agent before releasing held keys.
+pub fn service_agent_stop_event_name(session_id: u32) -> String {
+    format!(r"Global\UnbezelInputAgentStop-s{session_id}")
+}
+
+/// SDDL for the `LocalSystem` Session-N service pipe: owned by `SYSTEM` (`O:SY`), full access for
+/// `SYSTEM`/`Administrators`, and read/write for interactive authenticated desktop clients at
+/// Medium IL or higher (blocking Low-IL / `AppContainer` sandboxes; clients are further pinned by
+/// Session ID + canonical path).
+pub const fn service_pipe_sddl() -> &'static str {
+    "O:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGW;;;AU)S:(ML;;NW;;;ME)"
+}
+
+/// SDDL for the `LocalSystem` Session-N input agent process object: full access for `SYSTEM` and
+/// `Administrators`, plus strictly read-only `PROCESS_QUERY_LIMITED_INFORMATION` (`0x1000`) for
+/// `Authenticated Users` so the non-elevated GUI client can verify the agent's canonical binary path.
+pub const fn service_agent_process_sddl() -> &'static str {
+    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x1000;;;AU)"
+}
+
+/// SDDL for the Session-0 → Session-N stop event (`SYSTEM` & `Administrators` only).
+pub const fn service_stop_event_sddl() -> &'static str {
+    "D:(A;;GA;;;SY)(A;;GA;;;BA)"
+}
+
+/// Returns `true` when `raw_path` resides inside a standard Windows Administrator-protected
+/// directory (`<drive>\Program Files\`, `<drive>\Program Files (x86)\`, or
+/// `<drive>\ProgramData\Unbezel\elevated\`), so `LocalSystem` can safely execute it in place
+/// without copying or risking non-admin binary replacement.
+pub fn is_admin_protected_install_path(raw_path: &str, system_drive: &str) -> bool {
+    let norm = raw_path
+        .trim()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(raw_path.trim())
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if norm.contains(r"\..\") || norm.ends_with(r"\..") {
+        return false;
+    }
+    let drive = system_drive.trim().trim_end_matches('\\').to_ascii_lowercase();
+    if drive.len() != 2 || !drive.as_bytes()[0].is_ascii_alphabetic() || drive.as_bytes()[1] != b':'
+    {
+        return false;
+    }
+    let prefixes = [
+        format!(r"{drive}\program files\"),
+        format!(r"{drive}\program files (x86)\"),
+        format!(r"{drive}\programdata\unbezel\elevated\"),
+    ];
+    prefixes.iter().any(|p| norm.starts_with(p))
 }
 
 /// Builds the SDDL string allowing ONLY `user_sid` read/write access to the Named Pipe while
@@ -423,7 +495,7 @@ mod imp {
         ptr,
         sync::{
             Arc, Condvar, Mutex,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
         },
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
@@ -433,20 +505,23 @@ mod imp {
         Foundation::{
             CloseHandle, ERROR_CANCELLED, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
             ERROR_PIPE_CONNECTED, FreeLibrary, GENERIC_READ, GENERIC_WRITE, HANDLE,
-            INVALID_HANDLE_VALUE, LUID, LocalFree, WAIT_OBJECT_0,
+            INVALID_HANDLE_VALUE, LUID, LocalFree, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
             ACL, AdjustTokenPrivileges, Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+                GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
+                SetSecurityInfo,
             },
             Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
-            DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-            GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, GetTokenInformation,
-            LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED,
-            SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
-            TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+            DACL_SECURITY_INFORMATION, DuplicateTokenEx, GROUP_SECURITY_INFORMATION,
+            GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
+            GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            PSID, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SecurityIdentification,
+            SetTokenInformation, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_ELEVATION,
+            TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenPrimary,
+            TokenSessionId, TokenUser,
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -464,11 +539,28 @@ mod imp {
                 GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
                 PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
             },
+            RemoteDesktop::{
+                ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
+                WTSEnumerateProcessesW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+            },
+            Services::{
+                CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW,
+                QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_MANAGER_CONNECT,
+                SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
+                SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_POWEREVENT,
+                SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+                SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING,
+                SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOP_PENDING,
+                SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+                StartServiceCtrlDispatcherW, StartServiceW,
+            },
             SystemInformation::GetSystemDirectoryW,
             Threading::{
-                CreateEventW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-                QueryFullProcessImageNameW, ResetEvent, WaitForSingleObject,
+                CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessAsUserW, GetCurrentProcess,
+                GetCurrentProcessId, GetExitCodeProcess, OpenEventW, OpenProcess, OpenProcessToken,
+                PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                QueryFullProcessImageNameW, ResetEvent, STARTUPINFOW, SetEvent, TerminateProcess,
+                WaitForMultipleObjects, WaitForSingleObject,
             },
         },
         UI::{
@@ -487,11 +579,14 @@ mod imp {
     };
 
     use super::{
-        ClientQueueState, ElevatedCommand, HANDSHAKE_ACK_OK, HANDSHAKE_MAGIC, HANDSHAKE_NONCE_LEN,
-        HANDSHAKE_VERSION, PING_ACK_BYTE, PROTECTED_HELPER_DIR_SDDL, build_scheduled_task_xml,
-        encode_base64, encode_command, encode_powershell_utf16le_base64, is_valid_windows_sid,
-        pipe_name_for_sid, pipe_sddl_for_sid, read_command, release_held_with_retries,
-        task_name_for_sid, task_sddl_for_sid,
+        ClientQueueState, ELEVATED_SERVICE_DISPLAY_NAME, ELEVATED_SERVICE_NAME, ElevatedCommand,
+        HANDSHAKE_ACK_OK, HANDSHAKE_MAGIC, HANDSHAKE_NONCE_LEN, HANDSHAKE_VERSION, PING_ACK_BYTE,
+        PROTECTED_HELPER_DIR_SDDL, SERVICE_HANDSHAKE_VERSION, build_scheduled_task_xml,
+        encode_base64, encode_command, encode_powershell_utf16le_base64,
+        is_admin_protected_install_path, is_valid_windows_sid, pipe_name_for_sid,
+        pipe_sddl_for_sid, read_command, release_held_with_retries, service_agent_process_sddl,
+        service_agent_stop_event_name, service_pipe_name_for_session, service_pipe_sddl,
+        service_stop_event_sddl, task_name_for_sid, task_sddl_for_sid,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -530,6 +625,14 @@ mod imp {
         system32_dir().join("schtasks.exe")
     }
 
+    fn sc_exe_path() -> PathBuf {
+        system32_dir().join("sc.exe")
+    }
+
+    fn reg_exe_path() -> PathBuf {
+        system32_dir().join("reg.exe")
+    }
+
     fn powershell_exe_path() -> PathBuf {
         system32_dir()
             .join("WindowsPowerShell")
@@ -537,17 +640,42 @@ mod imp {
             .join("powershell.exe")
     }
 
+    fn system_drive_prefix() -> String {
+        let sys = system32_dir();
+        let s = sys.to_string_lossy();
+        if s.len() >= 2 && s.as_bytes()[1] == b':' {
+            s[..2].to_owned()
+        } else {
+            "C:".to_owned()
+        }
+    }
+
     /// Resolves `<SystemDrive>\ProgramData` strictly from kernel `GetSystemDirectoryW` without
     /// trusting process environment variables.
     fn program_data_dir() -> PathBuf {
+        PathBuf::from(format!("{}\\", system_drive_prefix())).join("ProgramData")
+    }
+
+    fn windows_dir() -> PathBuf {
         let sys = system32_dir();
-        let s = sys.to_string_lossy();
-        let root = if s.len() >= 2 && s.as_bytes()[1] == b':' {
-            PathBuf::from(format!("{}\\", &s[..2]))
-        } else {
-            PathBuf::from(r"C:\")
-        };
-        root.join("ProgramData")
+        sys.parent().map_or_else(
+            || PathBuf::from(format!("{}\\Windows", system_drive_prefix())),
+            Path::to_path_buf,
+        )
+    }
+
+    fn current_process_session_id() -> Option<u32> {
+        let mut sid = 0u32;
+        // SAFETY: Queries Terminal Services session ID for the current process.
+        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut sid) };
+        (ok != 0).then_some(sid)
+    }
+
+    fn process_session_id(pid: u32) -> Option<u32> {
+        let mut sid = 0u32;
+        // SAFETY: Read-only Win32 query for `pid`'s session ID.
+        let ok = unsafe { ProcessIdToSessionId(pid, &raw mut sid) };
+        (ok != 0).then_some(sid)
     }
 
     /// Administrator-only directory holding the verified elevated helper copy.
@@ -1111,6 +1239,419 @@ mod imp {
         normalize_win_path(&ca) == normalize_win_path(&cb)
     }
 
+    /// Returns `true` iff the kernel object referenced by `handle` (e.g., the service Named Pipe)
+    /// is owned by `NT AUTHORITY\SYSTEM` (`S-1-5-18`), preventing any non-SYSTEM process from
+    /// squatting on the service pipe name.
+    fn is_handle_owned_by_system(handle: HANDLE) -> bool {
+        // SAFETY: Read-only Win32 `GetSecurityInfo(OWNER_SECURITY_INFORMATION)` + `ConvertSidToStringSidW`.
+        unsafe {
+            let mut owner_sid: PSID = ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let status = GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &raw mut owner_sid,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut sd,
+            );
+            if status != NO_ERROR || owner_sid.is_null() {
+                if !sd.is_null() {
+                    LocalFree(sd);
+                }
+                return false;
+            }
+            let mut sid_w: *mut u16 = ptr::null_mut();
+            let ok = ConvertSidToStringSidW(owner_sid, &raw mut sid_w) != 0 && !sid_w.is_null();
+            let is_system = if ok {
+                let mut len = 0usize;
+                while *sid_w.add(len) != 0 && len < 64 {
+                    len += 1;
+                }
+                let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_w, len));
+                LocalFree(sid_w.cast());
+                sid == "S-1-5-18"
+            } else {
+                false
+            };
+            if !sd.is_null() {
+                LocalFree(sd);
+            }
+            is_system
+        }
+    }
+
+    /// Queries SCM for `UnbezelInputService` without spawning any subprocesses.
+    /// Returns `(service_installed, service_running)`.
+    pub fn query_windows_service_status() -> (bool, bool) {
+        let svc_w = to_wide_nul(ELEVATED_SERVICE_NAME);
+        // SAFETY: Read-only SCM query with `SC_MANAGER_CONNECT` + `SERVICE_QUERY_STATUS`.
+        unsafe {
+            let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+            if scm.is_null() {
+                return (false, false);
+            }
+            let svc = OpenServiceW(scm, svc_w.as_ptr(), SERVICE_QUERY_STATUS);
+            if svc.is_null() {
+                CloseServiceHandle(scm);
+                return (false, false);
+            }
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            let running = QueryServiceStatus(svc, &raw mut status) != 0
+                && status.dwCurrentState == SERVICE_RUNNING;
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            (true, running)
+        }
+    }
+
+    /// Stops `UnbezelInputService` via SCM and waits up to `max_wait` for `SERVICE_STOPPED`.
+    pub fn stop_windows_service_and_wait(max_wait: Duration) -> bool {
+        let svc_w = to_wide_nul(ELEVATED_SERVICE_NAME);
+        let deadline = Instant::now() + max_wait;
+        // SAFETY: Connects to local SCM to request a clean stop of `UnbezelInputService`.
+        unsafe {
+            let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+            if scm.is_null() {
+                return false;
+            }
+            let svc = OpenServiceW(scm, svc_w.as_ptr(), SERVICE_STOP | SERVICE_QUERY_STATUS);
+            if svc.is_null() {
+                CloseServiceHandle(scm);
+                return true;
+            }
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            if QueryServiceStatus(svc, &raw mut status) != 0
+                && status.dwCurrentState == SERVICE_STOPPED
+            {
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                return true;
+            }
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &raw mut status);
+            let mut stopped = false;
+            while Instant::now() < deadline {
+                if QueryServiceStatus(svc, &raw mut status) != 0
+                    && status.dwCurrentState == SERVICE_STOPPED
+                {
+                    stopped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            stopped
+        }
+    }
+
+    /// Starts `UnbezelInputService` via SCM and waits up to `max_wait` for `SERVICE_RUNNING`.
+    pub fn start_windows_service_and_wait(max_wait: Duration) -> bool {
+        let svc_w = to_wide_nul(ELEVATED_SERVICE_NAME);
+        let deadline = Instant::now() + max_wait;
+        // SAFETY: Connects to local SCM to start `UnbezelInputService`.
+        unsafe {
+            let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+            if scm.is_null() {
+                return false;
+            }
+            let svc = OpenServiceW(scm, svc_w.as_ptr(), SERVICE_START | SERVICE_QUERY_STATUS);
+            if svc.is_null() {
+                CloseServiceHandle(scm);
+                return false;
+            }
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            while QueryServiceStatus(svc, &raw mut status) != 0
+                && status.dwCurrentState == SERVICE_STOP_PENDING
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            if QueryServiceStatus(svc, &raw mut status) != 0
+                && status.dwCurrentState == SERVICE_RUNNING
+            {
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                return true;
+            }
+            let _ = StartServiceW(svc, 0, ptr::null());
+            let mut running = false;
+            while Instant::now() < deadline {
+                if QueryServiceStatus(svc, &raw mut status) != 0
+                    && status.dwCurrentState == SERVICE_RUNNING
+                {
+                    running = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            running
+        }
+    }
+
+    /// Triggers a single UAC prompt to install/repair and start `UnbezelInputService` (`LocalSystem`).
+    pub fn trigger_ensure_windows_service_uac() -> Result<(), String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("resolve current executable failed: {e}"))?;
+        shell_execute_runas_and_wait(&exe, "--ensure-windows-service")
+    }
+
+    /// Triggers a single UAC prompt to stop and uninstall `UnbezelInputService` (and any legacy tasks).
+    pub fn trigger_remove_windows_service_uac() -> Result<(), String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("resolve current executable failed: {e}"))?;
+        let args = match current_user_sid() {
+            Ok(sid) => format!("--remove-windows-service --user-sid {sid}"),
+            Err(_) => "--remove-windows-service".to_owned(),
+        };
+        shell_execute_runas_and_wait(&exe, &args)
+    }
+
+    /// Launches an executable with UAC elevation (`runas`) without waiting for completion.
+    /// Used by the self-updater when running a `perMachine` Inno Setup installer or elevated applier.
+    pub fn shell_execute_runas_detached(exe: &Path, args: &str) -> Result<(), String> {
+        let verb = to_wide_nul("runas");
+        let file = to_wide_nul(&exe.to_string_lossy());
+        let params = to_wide_nul(args);
+        // SAFETY: Standard Win32 `ShellExecuteExW` launching `exe` with `runas` verb.
+        unsafe {
+            let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+            sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+            sei.lpVerb = verb.as_ptr();
+            sei.lpFile = file.as_ptr();
+            sei.lpParameters = params.as_ptr();
+            sei.nShow = SW_HIDE;
+            if ShellExecuteExW(&raw mut sei) == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_CANCELLED.cast_signed()) {
+                    return Err("已取消 UAC 管理员授权".to_owned());
+                }
+                return Err(format!("启动管理员更新程序失败：{err}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Relaunches `exe` in the interactive desktop user's non-elevated Medium-IL session when the
+    /// current process is elevated (using `explorer.exe`), preserving Windows Explorer OLE
+    /// drag-and-drop into the Coffee Table and remote viewer.
+    pub fn relaunch_deelevated(exe: &Path) {
+        if is_process_elevated() {
+            let explorer = windows_dir().join("explorer.exe");
+            let _ = Command::new(explorer)
+                .arg(exe)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        } else {
+            let _ = Command::new(exe).arg("--cleanup-old").spawn();
+        }
+    }
+
+    /// Runs inside `--ensure-windows-service` (invoked elevated by Inno Setup postinstall,
+    /// elevated self-update, or Settings UAC):
+    /// 1. Ensures `SoftwareSASGeneration = 3` so `Ctrl+Alt+Del` (`SendSAS`) works natively.
+    /// 2. Selects a strictly Admin-protected service binary path:
+    ///    - If `current_exe` already resides under `Program Files` / `ProgramData\Unbezel\elevated`,
+    ///      registers it directly (single binary, zero version drift).
+    ///    - Otherwise copies into Admin+SYSTEM-only `%ProgramData%\Unbezel\elevated\unbezel-helper.exe`
+    ///      so `LocalSystem` never executes a user-writable file.
+    /// 3. Creates or updates `UnbezelInputService` (`obj= LocalSystem`, `start= auto`, automatic
+    ///    crash recovery) and starts it immediately.
+    #[allow(clippy::too_many_lines)]
+    pub fn run_ensure_windows_service_cli() -> i32 {
+        let err_path = op_error_file_path();
+        let _ = std::fs::remove_file(&err_path);
+
+        if !is_process_elevated() {
+            write_diag_error_file(&err_path, "service setup process is not elevated");
+            return 2;
+        }
+        let _ = enable_token_privilege("SeTakeOwnershipPrivilege");
+        let _ = enable_token_privilege("SeRestorePrivilege");
+
+        let exe_raw = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                write_diag_error_file(&err_path, &format!("current_exe: {e}"));
+                return 4;
+            }
+        };
+        let exe_canon = std::fs::canonicalize(&exe_raw).unwrap_or(exe_raw);
+        let exe_str_clean = exe_canon
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&exe_canon.to_string_lossy())
+            .to_owned();
+        let sys_drive = system_drive_prefix();
+
+        let service_exe_path = if is_admin_protected_install_path(&exe_str_clean, &sys_drive) {
+            let p = PathBuf::from(&exe_str_clean);
+            if !same_executable_path(&p, &protected_helper_exe_path()) {
+                // Clear any stale portable-mode helper copy/record so only the Program Files binary is trusted.
+                let _ = std::fs::remove_file(protected_install_record_path());
+                let _ = std::fs::remove_file(protected_helper_exe_path());
+            }
+            p
+        } else {
+            match install_protected_helper_copy(&exe_canon) {
+                Ok(p) => p,
+                Err(e) => {
+                    write_diag_error_file(
+                        &err_path,
+                        &format!("install_protected_helper_copy: {e}"),
+                    );
+                    return 5;
+                }
+            }
+        };
+
+        // Enable Software SAS (`Ctrl+Alt+Del`) policy for Services & Ease-of-Access.
+        let _ = Command::new(reg_exe_path())
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "add",
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                "/v",
+                "SoftwareSASGeneration",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                "3",
+                "/f",
+            ])
+            .output();
+
+        let svc_bin = format!("\"{}\" --windows-service", service_exe_path.display());
+        let (installed, _) = query_windows_service_status();
+        if installed {
+            let _ = stop_windows_service_and_wait(Duration::from_secs(5));
+        }
+        let sc_verb = if installed { "config" } else { "create" };
+        let sc_out = match Command::new(sc_exe_path())
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                sc_verb,
+                ELEVATED_SERVICE_NAME,
+                "binPath=",
+                &svc_bin,
+                "start=",
+                "auto",
+                "obj=",
+                "LocalSystem",
+                "DisplayName=",
+                ELEVATED_SERVICE_DISPLAY_NAME,
+            ])
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => {
+                write_diag_error_file(&err_path, &format!("spawn sc.exe {sc_verb} failed: {e}"));
+                return 6;
+            }
+        };
+        if !sc_out.status.success() {
+            let stderr = String::from_utf8_lossy(&sc_out.stderr);
+            let stdout = String::from_utf8_lossy(&sc_out.stdout);
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim().to_owned()
+            } else {
+                stderr.trim().to_owned()
+            };
+            write_diag_error_file(
+                &err_path,
+                &format!("sc {sc_verb} {ELEVATED_SERVICE_NAME} failed: {detail}"),
+            );
+            return 7;
+        }
+
+        let _ = Command::new(sc_exe_path())
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "description",
+                ELEVATED_SERVICE_NAME,
+                "Provides elevated LocalSystem remote input and UAC Secure Desktop support for Unbezel while keeping the GUI non-elevated.",
+            ])
+            .output();
+        let _ = Command::new(sc_exe_path())
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "failure",
+                ELEVATED_SERVICE_NAME,
+                "reset=",
+                "60",
+                "actions=",
+                "restart/1000/restart/2000/restart/5000",
+            ])
+            .output();
+
+        if !start_windows_service_and_wait(Duration::from_secs(6)) {
+            write_diag_error_file(
+                &err_path,
+                "UnbezelInputService registered but did not reach SERVICE_RUNNING within 6s",
+            );
+            return 8;
+        }
+        0
+    }
+
+    /// Runs inside `--remove-windows-service` (invoked elevated by uninstaller or Settings UI):
+    /// stops and deletes `UnbezelInputService`, cleans up any legacy per-SID scheduled tasks,
+    /// and removes `%ProgramData%\Unbezel\elevated` helper artifacts.
+    pub fn run_remove_windows_service_cli() -> i32 {
+        let err_path = op_error_file_path();
+        let _ = std::fs::remove_file(&err_path);
+
+        if !is_process_elevated() {
+            write_diag_error_file(&err_path, "service removal process is not elevated");
+            return 2;
+        }
+
+        let _ = stop_windows_service_and_wait(Duration::from_secs(5));
+        let (installed, _) = query_windows_service_status();
+        if installed {
+            let del_out = Command::new(sc_exe_path())
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["delete", ELEVATED_SERVICE_NAME])
+                .output();
+            if let Ok(o) = del_out
+                && !o.status.success()
+            {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                let detail = if stderr.trim().is_empty() {
+                    stdout.trim().to_owned()
+                } else {
+                    stderr.trim().to_owned()
+                };
+                write_diag_error_file(
+                    &err_path,
+                    &format!("sc delete {ELEVATED_SERVICE_NAME} failed: {detail}"),
+                );
+                return 3;
+            }
+        }
+
+        // Also clean up any legacy per-SID or global scheduled task if present.
+        if let Some(target_sid) = parse_requested_user_sid().or_else(|| current_user_sid().ok()) {
+            let task_name = task_name_for_sid(&target_sid);
+            let _ = Command::new(schtasks_exe_path())
+                .args(["/Delete", "/F", "/TN", &task_name])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+        let _ = Command::new(schtasks_exe_path())
+            .args(["/Delete", "/F", "/TN", super::ELEVATED_TASK_PREFIX])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = std::fs::remove_file(protected_helper_exe_path());
+        let _ = std::fs::remove_file(protected_install_record_path());
+        0
+    }
+
     /// Checks whether the current user's per-SID elevated input scheduled task is installed.
     pub fn is_scheduled_task_installed() -> bool {
         let Ok(sid) = current_user_sid() else {
@@ -1562,8 +2103,9 @@ mod imp {
         }
     }
 
-    /// Non-blocking, deadline-bounded client communicating with the running High-IL helper on a
-    /// dedicated worker thread so `DeskHubRuntime` and GUI shutdown can never stall on pipe I/O.
+    /// Non-blocking, deadline-bounded client communicating with either the persistent `LocalSystem`
+    /// Session-N service agent or the legacy High-IL scheduled-task helper on a dedicated worker
+    /// thread so `DeskHubRuntime` and GUI shutdown can never stall on pipe I/O.
     #[derive(Debug)]
     pub struct ElevatedPipeClient {
         queue_state: Arc<(Mutex<ClientQueueState>, Condvar)>,
@@ -1571,19 +2113,182 @@ mod imp {
         pipe_cancel_lock: Arc<Mutex<isize>>,
         helper_failed_count: Arc<AtomicU64>,
         server_pid: u32,
+        wait_for_server_exit: bool,
         worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     }
 
     #[derive(Debug)]
     pub enum ConnectElevatedError {
-        /// The protected helper binary is installed but runs an older/incompatible version.
+        /// The protected helper/service binary is installed but runs an older/incompatible version.
         Outdated(String),
         /// Any other connection, authentication, or task-scheduler error.
         Other(String),
     }
 
     impl ElevatedPipeClient {
-        /// Launches the registered High-IL helper via Task Scheduler (zero UAC) and completes
+        /// Connects directly to the persistent `LocalSystem` Session-N input agent
+        /// (`\\.\pipe\unbezel-input-service-s{session_id}`) managed by `UnbezelInputService`.
+        /// Zero UAC prompts and zero subprocess spawning.
+        #[allow(clippy::too_many_lines)]
+        pub fn connect_service(wait_timeout: Duration) -> Result<Arc<Self>, ConnectElevatedError> {
+            let session_id = current_process_session_id().ok_or_else(|| {
+                ConnectElevatedError::Other("无法获取当前 Windows 会话 ID".to_owned())
+            })?;
+            let pipe_name = service_pipe_name_for_session(session_id);
+            let pipe_w = to_wide_nul(&pipe_name);
+            let current_exe = std::env::current_exe().map_err(|e| {
+                ConnectElevatedError::Other(format!("解析当前可执行文件路径失败: {e}"))
+            })?;
+            let protected_exe = protected_helper_exe_path();
+
+            let deadline = Instant::now() + wait_timeout;
+            let mut handle: HANDLE = INVALID_HANDLE_VALUE;
+            let mut last_open_err: Option<io::Error> = None;
+            loop {
+                // SAFETY: Attempts to open the session-scoped overlapped service Named Pipe.
+                let h = unsafe {
+                    CreateFileW(
+                        pipe_w.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                        ptr::null_mut(),
+                    )
+                };
+                if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                    handle = h;
+                    break;
+                }
+                last_open_err = Some(io::Error::last_os_error());
+                if Instant::now() >= deadline {
+                    break;
+                }
+                // SAFETY: Brief wait for the Session-N agent pipe instance to become ready.
+                unsafe {
+                    WaitNamedPipeW(pipe_w.as_ptr(), 50);
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                let open_detail =
+                    last_open_err.map_or_else(|| "unknown".to_owned(), |e| e.to_string());
+                return Err(ConnectElevatedError::Other(format!(
+                    "未连接到 Unbezel 系统输入服务（session={session_id}, open={open_detail}）"
+                )));
+            }
+
+            // Mutual authentication (Client -> Server):
+            // 1. Verify kernel-enforced pipe owner is `NT AUTHORITY\SYSTEM` (`S-1-5-18`), which no
+            //    non-SYSTEM user process can forge.
+            // 2. When `query_process_image_path` is readable (enabled by `service_agent_process_sddl`),
+            //    also verify the server binary matches our own Admin-protected executable or helper copy.
+            let mut server_pid = 0u32;
+            // SAFETY: Queries server PID on the connected Named Pipe handle.
+            let pid_ok = unsafe { GetNamedPipeServerProcessId(handle, &raw mut server_pid) != 0 };
+            let pipe_is_system = is_handle_owned_by_system(handle);
+            let path_matches = query_process_image_path(server_pid).map(|p| {
+                same_executable_path(&p, &current_exe)
+                    || same_executable_path(&p, &protected_exe)
+            });
+            let server_verified = pid_ok && pipe_is_system && path_matches.unwrap_or(true);
+            if !server_verified {
+                // SAFETY: Close unverified pipe handle immediately.
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(ConnectElevatedError::Other(
+                    "系统输入服务身份校验失败（已拒绝连接）".to_owned(),
+                ));
+            }
+
+            let mut pipe = OverlappedPipe::new(handle).map_err(|e| {
+                ConnectElevatedError::Other(format!("初始化系统输入服务管道事件失败: {e}"))
+            })?;
+            let mut hs = [0u8; 5];
+            hs[0..4].copy_from_slice(&HANDSHAKE_MAGIC);
+            hs[4] = SERVICE_HANDSHAKE_VERSION;
+            if let Err(e) = pipe.write_all_timeout(&hs, HANDSHAKE_IO_TIMEOUT_MS) {
+                return Err(ConnectElevatedError::Other(format!(
+                    "发送系统输入服务握手失败: {e}"
+                )));
+            }
+            let mut ack_hdr = [0u8; 2];
+            if let Err(e) = pipe.read_exact_timeout(&mut ack_hdr, HANDSHAKE_IO_TIMEOUT_MS) {
+                return Err(ConnectElevatedError::Outdated(format!(
+                    "系统输入服务协议不兼容或版本已过期（{e}），请在「系统权限」点击「更新服务」"
+                )));
+            }
+            if ack_hdr[0] != HANDSHAKE_ACK_OK {
+                return Err(ConnectElevatedError::Other(
+                    "系统输入服务拒绝握手认证".to_owned(),
+                ));
+            }
+            let ver_len = usize::from(ack_hdr[1]);
+            if ver_len == 0 || ver_len > 64 {
+                return Err(ConnectElevatedError::Outdated(
+                    "系统输入服务版本信息异常，请在「系统权限」点击「更新服务」".to_owned(),
+                ));
+            }
+            let mut ver_buf = vec![0u8; ver_len];
+            if let Err(e) = pipe.read_exact_timeout(&mut ver_buf, HANDSHAKE_IO_TIMEOUT_MS) {
+                return Err(ConnectElevatedError::Other(format!(
+                    "读取系统输入服务版本信息失败: {e}"
+                )));
+            }
+            let server_version = String::from_utf8_lossy(&ver_buf);
+            if server_version != HELPER_APP_VERSION {
+                return Err(ConnectElevatedError::Outdated(format!(
+                    "系统输入服务版本已过期（服务 v{server_version}，当前应用 v{HELPER_APP_VERSION}），请在「系统权限」点击「更新服务」"
+                )));
+            }
+
+            Self::spawn_worker_client(pipe, server_pid, false)
+        }
+
+        fn spawn_worker_client(
+            pipe: OverlappedPipe,
+            server_pid: u32,
+            wait_for_server_exit: bool,
+        ) -> Result<Arc<Self>, ConnectElevatedError> {
+            let queue_state = Arc::new((Mutex::new(ClientQueueState::new()), Condvar::new()));
+            let connected = Arc::new(AtomicBool::new(true));
+            let pipe_cancel_lock = Arc::new(Mutex::new(pipe.raw_handle_isize()));
+            let helper_failed_count = Arc::new(AtomicU64::new(0));
+
+            let worker_q = Arc::clone(&queue_state);
+            let worker_conn = Arc::clone(&connected);
+            let worker_cancel = Arc::clone(&pipe_cancel_lock);
+            let worker_failed = Arc::clone(&helper_failed_count);
+            let worker_handle = std::thread::Builder::new()
+                .name("unbezel-elevated-pipe-client".to_owned())
+                .spawn(move || {
+                    run_client_worker(
+                        pipe,
+                        &worker_q,
+                        &worker_conn,
+                        &worker_cancel,
+                        &worker_failed,
+                    );
+                })
+                .map_err(|e| {
+                    ConnectElevatedError::Other(format!("spawn elevated pipe worker failed: {e}"))
+                })?;
+
+            Ok(Arc::new(Self {
+                queue_state,
+                connected,
+                pipe_cancel_lock,
+                helper_failed_count,
+                server_pid,
+                wait_for_server_exit,
+                worker: Mutex::new(Some(worker_handle)),
+            }))
+        }
+
+        /// Launches the legacy per-SID High-IL helper via Task Scheduler (zero UAC) and completes
         /// mutually authenticated Named Pipe setup (verifying the server is our Admin-protected
         /// `<SystemDrive>\ProgramData\Unbezel\elevated\unbezel-helper.exe` BEFORE sending the nonce,
         /// and checking helper version compatibility).
@@ -1749,38 +2454,7 @@ mod imp {
                 )));
             }
 
-            let queue_state = Arc::new((Mutex::new(ClientQueueState::new()), Condvar::new()));
-            let connected = Arc::new(AtomicBool::new(true));
-            let pipe_cancel_lock = Arc::new(Mutex::new(pipe.raw_handle_isize()));
-            let helper_failed_count = Arc::new(AtomicU64::new(0));
-
-            let worker_q = Arc::clone(&queue_state);
-            let worker_conn = Arc::clone(&connected);
-            let worker_cancel = Arc::clone(&pipe_cancel_lock);
-            let worker_failed = Arc::clone(&helper_failed_count);
-            let worker_handle = std::thread::Builder::new()
-                .name("unbezel-elevated-pipe-client".to_owned())
-                .spawn(move || {
-                    run_client_worker(
-                        pipe,
-                        &worker_q,
-                        &worker_conn,
-                        &worker_cancel,
-                        &worker_failed,
-                    );
-                })
-                .map_err(|e| {
-                    ConnectElevatedError::Other(format!("spawn elevated pipe worker failed: {e}"))
-                })?;
-
-            Ok(Arc::new(Self {
-                queue_state,
-                connected,
-                pipe_cancel_lock,
-                helper_failed_count,
-                server_pid,
-                worker: Mutex::new(Some(worker_handle)),
-            }))
+            Self::spawn_worker_client(pipe, server_pid, true)
         }
 
         pub fn is_connected(&self) -> bool {
@@ -1860,7 +2534,7 @@ mod imp {
             {
                 let _ = handle.join();
             }
-            if wait_timeout.is_zero() || self.server_pid == 0 {
+            if wait_timeout.is_zero() || self.server_pid == 0 || !self.wait_for_server_exit {
                 return true;
             }
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -2196,35 +2870,85 @@ mod imp {
             return 13;
         }
 
-        // Watch parent GUI process: on parent exit, cancel pipe I/O cleanly so the command loop
-        // always runs `release_all_held()` before terminating (never leaving stuck modifiers/buttons!).
+        serve_elevated_command_loop(&mut pipe, client_pid, None);
+        // SAFETY: Clean disconnect before overlapped pipe handle drops.
+        unsafe {
+            DisconnectNamedPipe(pipe.handle);
+        }
+        0
+    }
+
+    /// Serves a single authenticated Named Pipe client until `Shutdown`, pipe EOF, client exit,
+    /// or `external_stop_event` is signaled. Always releases all held synthetic keys/buttons and
+    /// joins its watchdog thread before returning.
+    #[allow(clippy::too_many_lines)]
+    fn serve_elevated_command_loop(
+        pipe: &mut OverlappedPipe,
+        client_pid: u32,
+        external_stop_event: Option<HANDLE>,
+    ) {
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let server_pipe_cancel = Arc::new(Mutex::new(pipe.raw_handle_isize()));
-        {
+        // Manual-reset event signaled when the main command loop exits so the watchdog thread
+        // terminates cleanly without leaking handles or threads across reconnects.
+        // SAFETY: Creates an unnamed manual-reset event owned by this scope.
+        let conn_done_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        let conn_done_raw = conn_done_event as isize;
+        let ext_stop_raw = external_stop_event.map_or(0isize, |h| h as isize);
+
+        let watchdog = {
             let flag = Arc::clone(&shutdown_requested);
             let cancel_slot = Arc::clone(&server_pipe_cancel);
-            std::thread::spawn(move || {
-                // SAFETY: Waits for parent GUI process exit, then cancels server pipe I/O cleanly.
-                unsafe {
-                    let proc = OpenProcess(PROCESS_SYNCHRONIZE, 0, client_pid);
-                    if !proc.is_null() {
-                        WaitForSingleObject(proc, u32::MAX);
-                        CloseHandle(proc);
-                        flag.store(true, Ordering::Release);
-                        let guard = cancel_slot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *guard != 0 {
-                            CancelIoEx(*guard as HANDLE, ptr::null());
+            std::thread::Builder::new()
+                .name("unbezel-elevated-watchdog".to_owned())
+                .spawn(move || {
+                    // SAFETY: Waits on client process exit, connection-done event, and optional
+                    // service stop event, cancelling server pipe I/O immediately on client exit or stop.
+                    unsafe {
+                        let proc = OpenProcess(PROCESS_SYNCHRONIZE, 0, client_pid);
+                        let mut handles: [HANDLE; 3] = [ptr::null_mut(); 3];
+                        let mut count = 0u32;
+                        let done_idx = if conn_done_raw != 0 {
+                            let idx = count;
+                            handles[count as usize] = conn_done_raw as HANDLE;
+                            count += 1;
+                            Some(idx)
+                        } else {
+                            None
+                        };
+                        if !proc.is_null() {
+                            handles[count as usize] = proc;
+                            count += 1;
                         }
-                        drop(guard);
-                        // Grace period so main thread always completes `release_all_held()`.
-                        std::thread::sleep(Duration::from_millis(1500));
-                        std::process::exit(0);
+                        if ext_stop_raw != 0 {
+                            handles[count as usize] = ext_stop_raw as HANDLE;
+                            count += 1;
+                        }
+                        let mut triggered_cancel = false;
+                        if count > 0 {
+                            let wait =
+                                WaitForMultipleObjects(count, handles.as_ptr(), 0, u32::MAX);
+                            let signalled_idx = wait.wrapping_sub(WAIT_OBJECT_0);
+                            if done_idx != Some(signalled_idx) {
+                                triggered_cancel = true;
+                            }
+                        }
+                        if !proc.is_null() {
+                            CloseHandle(proc);
+                        }
+                        if triggered_cancel {
+                            flag.store(true, Ordering::Release);
+                            let guard = cancel_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if *guard != 0 {
+                                CancelIoEx(*guard as HANDLE, ptr::null());
+                            }
+                        }
                     }
-                }
-            });
-        }
+                })
+                .ok()
+        };
 
         let mut held_keys: Vec<(u16, bool)> = Vec::with_capacity(16);
         let mut held_buttons: Vec<u8> = Vec::with_capacity(8);
@@ -2237,7 +2961,7 @@ mod imp {
             }
             let cmd = {
                 let mut reader = TimeoutReader {
-                    pipe: &mut pipe,
+                    pipe,
                     timeout_ms: u32::MAX,
                 };
                 match read_command(&mut reader) {
@@ -2245,8 +2969,8 @@ mod imp {
                     Err(_) => break,
                 }
             };
-            // Keep the helper thread attached to the live active input desktop (including
-            // Windows Lock Screen / UAC `Winlogon` Secure Desktop when running elevated/SYSTEM).
+            // Keep the elevated thread attached to the live active input desktop (including
+            // Windows Lock Screen / UAC `Winlogon` Secure Desktop when running as LocalSystem).
             if !matches!(cmd, ElevatedCommand::Ping | ElevatedCommand::Shutdown) {
                 desktop_sync.sync_to_active_input_desktop();
             }
@@ -2352,12 +3076,646 @@ mod imp {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *cancel_guard = 0;
         }
+        if !conn_done_event.is_null() {
+            // SAFETY: Signals watchdog thread to exit cleanly before handle close.
+            unsafe {
+                SetEvent(conn_done_event);
+            }
+        }
+        if let Some(handle) = watchdog {
+            let _ = handle.join();
+        }
+        if !conn_done_event.is_null() {
+            // SAFETY: Watchdog thread has joined; safe to close event handle.
+            unsafe {
+                CloseHandle(conn_done_event);
+            }
+        }
         let _ = release_all_held(&mut held_keys, &mut held_buttons);
-        // SAFETY: Clean disconnect before overlapped pipe handle drops.
+    }
+
+    fn is_stop_event_signaled(stop_event: Option<HANDLE>) -> bool {
+        let Some(h) = stop_event else {
+            return false;
+        };
+        // SAFETY: Zero-timeout poll of an owned manual-reset stop event handle.
+        unsafe { WaitForSingleObject(h, 0) == WAIT_OBJECT_0 }
+    }
+
+    fn wait_connect_with_stop(pipe: &OverlappedPipe, stop_event: Option<HANDLE>) -> bool {
+        // SAFETY: Overlapped `ConnectNamedPipe` wait interruptible by `stop_event`.
         unsafe {
-            DisconnectNamedPipe(pipe.handle);
+            ResetEvent(pipe.event);
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ov.hEvent = pipe.event;
+            let ok = ConnectNamedPipe(pipe.handle, &raw mut ov);
+            if ok != 0 {
+                return true;
+            }
+            match io::Error::last_os_error().raw_os_error() {
+                Some(c) if c == ERROR_PIPE_CONNECTED.cast_signed() => true,
+                Some(c) if c == ERROR_IO_PENDING.cast_signed() => {
+                    let connected = if let Some(stop_h) = stop_event {
+                        let handles = [pipe.event, stop_h];
+                        let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX);
+                        wait == WAIT_OBJECT_0
+                    } else {
+                        WaitForSingleObject(pipe.event, u32::MAX) == WAIT_OBJECT_0
+                    };
+                    if connected {
+                        let mut ignored = 0u32;
+                        GetOverlappedResult(pipe.handle, &raw const ov, &raw mut ignored, 0) != 0
+                    } else {
+                        CancelIoEx(pipe.handle, &raw const ov);
+                        let mut ignored = 0u32;
+                        if GetOverlappedResult(pipe.handle, &raw const ov, &raw mut ignored, 1) != 0
+                        {
+                            DisconnectNamedPipe(pipe.handle);
+                        }
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+    }
+
+    fn verify_service_pipe_client(
+        pipe_handle: HANDLE,
+        expected_session_id: u32,
+        self_exe: &Path,
+    ) -> Option<u32> {
+        let mut client_pid = 0u32;
+        // SAFETY: Queries client PID of the connected Named Pipe handle.
+        if unsafe { GetNamedPipeClientProcessId(pipe_handle, &raw mut client_pid) } == 0
+            || client_pid == 0
+        {
+            return None;
+        }
+        // Must belong to the exact same interactive desktop session.
+        if process_session_id(client_pid) != Some(expected_session_id) {
+            return None;
+        }
+        let client_path = query_process_image_path(client_pid)?;
+        let authorized = same_executable_path(&client_path, self_exe)
+            || read_protected_install_record().is_some_and(|rec| {
+                same_executable_path(&client_path, Path::new(&rec.client_exe_path))
+            });
+        authorized.then_some(client_pid)
+    }
+
+    /// Persistent `LocalSystem` Session-N input agent spawned by Session-0 `UnbezelInputService`
+    /// (`unbezel-app.exe --elevated-input-agent`). Serves `\\.\pipe\unbezel-input-service-s{sid}`
+    /// across GUI reconnects until `Global\UnbezelInputAgentStop-s{sid}` is signaled.
+    #[allow(clippy::too_many_lines)]
+    pub fn run_elevated_input_agent() -> i32 {
+        // SAFETY: Align DPI coordinate space with the GUI process before any mouse injection.
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        if !is_process_elevated() {
+            return 2;
+        }
+        let Some(session_id) = current_process_session_id() else {
+            return 3;
+        };
+        let Ok(self_exe) = std::env::current_exe() else {
+            return 4;
+        };
+
+        // Open the named stop event created by Session-0 `UnbezelInputService` (if present).
+        let stop_event_name_w = to_wide_nul(&service_agent_stop_event_name(session_id));
+        // SAFETY: Opens existing synchronization stop event for graceful shutdown.
+        let stop_handle_raw = unsafe {
+            OpenEventW(
+                PROCESS_SYNCHRONIZE,
+                0,
+                stop_event_name_w.as_ptr(),
+            )
+        };
+        let stop_guard = if stop_handle_raw.is_null() {
+            None
+        } else {
+            Some(ScopedHandle(stop_handle_raw))
+        };
+        let stop_event = stop_guard.as_ref().map(|g| g.0);
+
+        let pipe_name = service_pipe_name_for_session(session_id);
+        let pipe_w = to_wide_nul(&pipe_name);
+        let sddl_w = to_wide_nul(service_pipe_sddl());
+
+        // Retry briefly in case a previous Session-N agent is still tearing down its pipe instance.
+        let mut raw_pipe: HANDLE = INVALID_HANDLE_VALUE;
+        for _ in 0..20 {
+            if is_stop_event_signaled(stop_event) {
+                return 0;
+            }
+            // SAFETY: Creates the session-scoped SDDL-restricted overlapped Named Pipe.
+            let h = unsafe {
+                let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+                if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &raw mut sd,
+                    ptr::null_mut(),
+                ) == 0
+                    || sd.is_null()
+                {
+                    return 5;
+                }
+                let sa = SECURITY_ATTRIBUTES {
+                    nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd,
+                    bInheritHandle: 0,
+                };
+                let created = CreateNamedPipeW(
+                    pipe_w.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    8192,
+                    8192,
+                    0,
+                    &raw const sa,
+                );
+                LocalFree(sd);
+                created
+            };
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                raw_pipe = h;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if raw_pipe == INVALID_HANDLE_VALUE || raw_pipe.is_null() {
+            return 6;
+        }
+
+        let Ok(mut pipe) = OverlappedPipe::new(raw_pipe) else {
+            return 6;
+        };
+
+        let ver_bytes = HELPER_APP_VERSION.as_bytes();
+        let ver_len = ver_bytes.len().min(64);
+        let mut ack = Vec::with_capacity(2 + ver_len);
+        ack.push(HANDSHAKE_ACK_OK);
+        ack.push(ver_len as u8);
+        ack.extend_from_slice(&ver_bytes[..ver_len]);
+
+        while !is_stop_event_signaled(stop_event) {
+            if !wait_connect_with_stop(&pipe, stop_event) {
+                if is_stop_event_signaled(stop_event) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+
+            let client_pid = verify_service_pipe_client(pipe.handle, session_id, &self_exe);
+            let mut hs = [0u8; 5];
+            let handshake_ok = client_pid.is_some()
+                && pipe
+                    .read_exact_timeout(&mut hs, HANDSHAKE_IO_TIMEOUT_MS)
+                    .is_ok()
+                && hs[0..4] == HANDSHAKE_MAGIC
+                && hs[4] == SERVICE_HANDSHAKE_VERSION
+                && pipe
+                    .write_all_timeout(&ack, HANDSHAKE_IO_TIMEOUT_MS)
+                    .is_ok();
+
+            if handshake_ok && let Some(pid) = client_pid {
+                serve_elevated_command_loop(&mut pipe, pid, stop_event);
+            }
+
+            // SAFETY: Disconnects client cleanly before accepting the next session reconnect.
+            unsafe {
+                DisconnectNamedPipe(pipe.handle);
+            }
         }
         0
+    }
+
+    // -------------------------------------------------------------------------
+    // Session-0 `LocalSystem` Windows Service (`UnbezelInputService`)
+    // -------------------------------------------------------------------------
+
+    static SVC_STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static SVC_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static SVC_WAKE_EVENT: AtomicIsize = AtomicIsize::new(0);
+
+    fn signal_service_wakeup() {
+        let raw = SVC_WAKE_EVENT.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: Signals the service supervisor's manual/auto-reset wake event.
+            unsafe {
+                SetEvent(raw as HANDLE);
+            }
+        }
+    }
+
+    fn report_scm_status(state: u32, controls_accepted: u32, wait_hint_ms: u32) {
+        let raw = SVC_STATUS_HANDLE.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: controls_accepted,
+            dwWin32ExitCode: NO_ERROR,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: 0,
+            dwWaitHint: wait_hint_ms,
+        };
+        // SAFETY: Reports valid `SERVICE_STATUS` to SCM using registered status handle.
+        unsafe {
+            SetServiceStatus(raw as SERVICE_STATUS_HANDLE, &raw const status);
+        }
+    }
+
+    unsafe extern "system" fn unbezel_service_ctrl_handler(
+        control: u32,
+        _event_type: u32,
+        _event_data: *mut std::ffi::c_void,
+        _context: *mut std::ffi::c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                SVC_STOP_REQUESTED.store(true, Ordering::Release);
+                report_scm_status(SERVICE_STOP_PENDING, 0, 3_000);
+                signal_service_wakeup();
+            }
+            SERVICE_CONTROL_SESSIONCHANGE | SERVICE_CONTROL_POWEREVENT => {
+                signal_service_wakeup();
+            }
+            SERVICE_CONTROL_INTERROGATE => return NO_ERROR,
+            _ => {}
+        }
+        NO_ERROR
+    }
+
+    fn create_service_stop_event(session_id: u32) -> Option<ScopedHandle> {
+        let name_w = to_wide_nul(&service_agent_stop_event_name(session_id));
+        let sddl_w = to_wide_nul(service_stop_event_sddl());
+        // SAFETY: Creates a manual-reset named event restricted to SYSTEM & Administrators.
+        unsafe {
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut sd,
+                ptr::null_mut(),
+            ) == 0
+                || sd.is_null()
+            {
+                return None;
+            }
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            let h = CreateEventW(&raw const sa, 1, 0, name_w.as_ptr());
+            LocalFree(sd);
+            if h.is_null() {
+                None
+            } else {
+                ResetEvent(h);
+                Some(ScopedHandle(h))
+            }
+        }
+    }
+
+    fn find_session_winlogon_pid(console_sid: u32) -> Option<u32> {
+        // SAFETY: Enumerates Terminal Services processes to locate `winlogon.exe` in `console_sid`.
+        unsafe {
+            let mut p_info: *mut WTS_PROCESS_INFOW = ptr::null_mut();
+            let mut count: u32 = 0;
+            if WTSEnumerateProcessesW(
+                WTS_CURRENT_SERVER_HANDLE,
+                0,
+                1,
+                &raw mut p_info,
+                &raw mut count,
+            ) == 0
+                || p_info.is_null()
+            {
+                return None;
+            }
+            let mut found = None;
+            let entries = std::slice::from_raw_parts(p_info, count as usize);
+            for entry in entries {
+                if entry.SessionId != console_sid || entry.pProcessName.is_null() {
+                    continue;
+                }
+                let mut len = 0usize;
+                while *entry.pProcessName.add(len) != 0 && len < 260 {
+                    len += 1;
+                }
+                let name =
+                    String::from_utf16_lossy(std::slice::from_raw_parts(entry.pProcessName, len));
+                if name.eq_ignore_ascii_case("winlogon.exe") && entry.ProcessId > 0 {
+                    found = Some(entry.ProcessId);
+                    break;
+                }
+            }
+            WTSFreeMemory(p_info.cast());
+            found
+        }
+    }
+
+    fn obtain_session_system_token(session_id: u32) -> Option<ScopedHandle> {
+        // Primary path: duplicate our own Session-0 LocalSystem primary token and retarget its
+        // TokenSessionId to `session_id` (works across Default + Winlogon desktops).
+        // SAFETY: Standard Win32 token duplication + `TokenSessionId` assignment under LocalSystem.
+        unsafe {
+            let mut cur_tok: HANDLE = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &raw mut cur_tok) != 0
+                && !cur_tok.is_null()
+            {
+                let cur_guard = ScopedHandle(cur_tok);
+                let mut dup_tok: HANDLE = ptr::null_mut();
+                if DuplicateTokenEx(
+                    cur_guard.0,
+                    TOKEN_ALL_ACCESS,
+                    ptr::null(),
+                    SecurityIdentification,
+                    TokenPrimary,
+                    &raw mut dup_tok,
+                ) != 0
+                    && !dup_tok.is_null()
+                {
+                    let dup_guard = ScopedHandle(dup_tok);
+                    let sid_val = session_id;
+                    if SetTokenInformation(
+                        dup_guard.0,
+                        TokenSessionId,
+                        (&raw const sid_val).cast(),
+                        size_of::<u32>() as u32,
+                    ) != 0
+                    {
+                        return Some(dup_guard);
+                    }
+                }
+            }
+
+            // Fallback path: clone `winlogon.exe`'s LocalSystem token in `session_id`.
+            let winlogon_pid = find_session_winlogon_pid(session_id)?;
+            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, winlogon_pid);
+            if proc.is_null() {
+                return None;
+            }
+            let proc_guard = ScopedHandle(proc);
+            let mut wl_tok: HANDLE = ptr::null_mut();
+            if OpenProcessToken(proc_guard.0, TOKEN_ALL_ACCESS, &raw mut wl_tok) == 0
+                || wl_tok.is_null()
+            {
+                return None;
+            }
+            let wl_guard = ScopedHandle(wl_tok);
+            let mut dup_tok: HANDLE = ptr::null_mut();
+            if DuplicateTokenEx(
+                wl_guard.0,
+                TOKEN_ALL_ACCESS,
+                ptr::null(),
+                SecurityIdentification,
+                TokenPrimary,
+                &raw mut dup_tok,
+            ) == 0
+                || dup_tok.is_null()
+            {
+                return None;
+            }
+            Some(ScopedHandle(dup_tok))
+        }
+    }
+
+    struct RunningSessionAgent {
+        session_id: u32,
+        process: ScopedHandle,
+        stop_event: Option<ScopedHandle>,
+        started_at: Instant,
+    }
+
+    impl RunningSessionAgent {
+        fn is_alive(&self) -> bool {
+            // SAFETY: Non-blocking liveness poll on child process handle.
+            unsafe { WaitForSingleObject(self.process.0, 0) == WAIT_TIMEOUT }
+        }
+
+        fn stop_gracefully(&mut self) {
+            if let Some(ref ev) = self.stop_event {
+                // SAFETY: Signals the Session-N agent to release held keys and exit cleanly.
+                unsafe {
+                    SetEvent(ev.0);
+                }
+            }
+            // SAFETY: Waits briefly for graceful agent shutdown; terminates only if wedged.
+            unsafe {
+                if WaitForSingleObject(self.process.0, 2_000) != WAIT_OBJECT_0 {
+                    let _ = TerminateProcess(self.process.0, 0);
+                    let _ = WaitForSingleObject(self.process.0, 500);
+                }
+            }
+        }
+    }
+
+    fn spawn_session_input_agent(exe: &Path, session_id: u32) -> Option<RunningSessionAgent> {
+        let stop_event = create_service_stop_event(session_id);
+        let token = obtain_session_system_token(session_id)?;
+        let exe_w = to_wide_nul(&exe.to_string_lossy());
+        let mut cmdline_w = to_wide_nul(&format!(
+            "\"{}\" --elevated-input-agent --session-id {session_id}",
+            exe.display()
+        ));
+        let mut desktop_w = to_wide_nul(r"winsta0\default");
+        let proc_sddl_w = to_wide_nul(service_agent_process_sddl());
+
+        // SAFETY: Spawns our own verified executable as `LocalSystem` inside `session_id` with a
+        // process DACL that keeps full access for SYSTEM/Administrators while allowing Medium-IL
+        // `PROCESS_QUERY_LIMITED_INFORMATION` for client-side binary verification.
+        unsafe {
+            let mut proc_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let proc_sa = if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                proc_sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut proc_sd,
+                ptr::null_mut(),
+            ) != 0
+                && !proc_sd.is_null()
+            {
+                Some(SECURITY_ATTRIBUTES {
+                    nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: proc_sd,
+                    bInheritHandle: 0,
+                })
+            } else {
+                None
+            };
+            let proc_sa_ptr = proc_sa
+                .as_ref()
+                .map_or(ptr::null(), ptr::from_ref::<SECURITY_ATTRIBUTES>);
+
+            let mut si: STARTUPINFOW = std::mem::zeroed();
+            si.cb = size_of::<STARTUPINFOW>() as u32;
+            si.lpDesktop = desktop_w.as_mut_ptr();
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let ok = CreateProcessAsUserW(
+                token.0,
+                exe_w.as_ptr(),
+                cmdline_w.as_mut_ptr(),
+                proc_sa_ptr,
+                ptr::null(),
+                0,
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                ptr::null(),
+                ptr::null(),
+                &raw const si,
+                &raw mut pi,
+            );
+            if !proc_sd.is_null() {
+                LocalFree(proc_sd);
+            }
+            if ok == 0 || pi.hProcess.is_null() {
+                return None;
+            }
+            if !pi.hThread.is_null() {
+                CloseHandle(pi.hThread);
+            }
+            Some(RunningSessionAgent {
+                session_id,
+                process: ScopedHandle(pi.hProcess),
+                stop_event,
+                started_at: Instant::now(),
+            })
+        }
+    }
+
+    unsafe extern "system" fn unbezel_service_main(_argc: u32, _argv: *mut *mut u16) {
+        let svc_w = to_wide_nul(ELEVATED_SERVICE_NAME);
+        // SAFETY: Registers service control handler with SCM.
+        let handle = unsafe {
+            RegisterServiceCtrlHandlerExW(
+                svc_w.as_ptr(),
+                Some(unbezel_service_ctrl_handler),
+                ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return;
+        }
+        SVC_STATUS_HANDLE.store(handle as isize, Ordering::Release);
+        SVC_STOP_REQUESTED.store(false, Ordering::Release);
+        report_scm_status(SERVICE_START_PENDING, 0, 3_000);
+
+        for priv_name in [
+            "SeDebugPrivilege",
+            "SeTcbPrivilege",
+            "SeAssignPrimaryTokenPrivilege",
+            "SeIncreaseQuotaPrivilege",
+        ] {
+            let _ = enable_token_privilege(priv_name);
+        }
+
+        // Auto-reset wake event signaled by SCM control callbacks.
+        // SAFETY: Creates unnamed auto-reset event for service supervisor wakeup.
+        let wake_raw = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        let _wake_guard = if wake_raw.is_null() {
+            None
+        } else {
+            SVC_WAKE_EVENT.store(wake_raw as isize, Ordering::Release);
+            Some(ScopedHandle(wake_raw))
+        };
+
+        let controls = SERVICE_ACCEPT_STOP
+            | SERVICE_ACCEPT_SHUTDOWN
+            | SERVICE_ACCEPT_SESSIONCHANGE
+            | SERVICE_ACCEPT_POWEREVENT;
+        report_scm_status(SERVICE_RUNNING, controls, 0);
+
+        let self_exe = std::env::current_exe().ok();
+        let mut active_agent: Option<RunningSessionAgent> = None;
+        let mut consecutive_fast_exits: u32 = 0;
+        let mut next_spawn_allowed = Instant::now();
+
+        while !SVC_STOP_REQUESTED.load(Ordering::Acquire) {
+            // SAFETY: Queries the currently active interactive console session ID.
+            let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+
+            // Reap exited agent and apply bounded respawn backoff if it died quickly.
+            if let Some(ref agent) = active_agent
+                && !agent.is_alive()
+            {
+                let uptime = agent.started_at.elapsed();
+                active_agent = None;
+                if uptime < Duration::from_secs(5) {
+                    consecutive_fast_exits = consecutive_fast_exits.saturating_add(1);
+                    let delay_ms = (500u64 << consecutive_fast_exits.min(3)).min(4_000);
+                    next_spawn_allowed = Instant::now() + Duration::from_millis(delay_ms);
+                } else {
+                    consecutive_fast_exits = 0;
+                    next_spawn_allowed = Instant::now();
+                }
+            }
+
+            // Switch agent if active interactive console session changed.
+            if let Some(ref mut agent) = active_agent
+                && (console_sid == u32::MAX || agent.session_id != console_sid)
+            {
+                agent.stop_gracefully();
+                active_agent = None;
+                consecutive_fast_exits = 0;
+                next_spawn_allowed = Instant::now();
+            }
+
+            if active_agent.is_none()
+                && console_sid != u32::MAX
+                && Instant::now() >= next_spawn_allowed
+                && let Some(ref exe) = self_exe
+            {
+                if let Some(spawned) = spawn_session_input_agent(exe, console_sid) {
+                    active_agent = Some(spawned);
+                } else {
+                    consecutive_fast_exits = consecutive_fast_exits.saturating_add(1);
+                    let delay_ms = (500u64 << consecutive_fast_exits.min(3)).min(4_000);
+                    next_spawn_allowed = Instant::now() + Duration::from_millis(delay_ms);
+                }
+            }
+
+            if wake_raw.is_null() {
+                std::thread::sleep(Duration::from_millis(500));
+            } else {
+                // SAFETY: Bounded 500ms wait on SCM wake event.
+                unsafe {
+                    WaitForSingleObject(wake_raw, 500);
+                }
+            }
+        }
+
+        if let Some(mut agent) = active_agent.take() {
+            agent.stop_gracefully();
+        }
+        SVC_WAKE_EVENT.store(0, Ordering::Release);
+        report_scm_status(SERVICE_STOPPED, 0, 0);
+        SVC_STATUS_HANDLE.store(0, Ordering::Release);
+    }
+
+    /// Entry point for `unbezel-app.exe --windows-service` launched by Windows SCM as `LocalSystem`.
+    pub fn run_windows_service() -> i32 {
+        let mut svc_w = to_wide_nul(ELEVATED_SERVICE_NAME);
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: svc_w.as_mut_ptr(),
+                lpServiceProc: Some(unbezel_service_main),
+            },
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: ptr::null_mut(),
+                lpServiceProc: None,
+            },
+        ];
+        // SAFETY: Standard Win32 SCM service control dispatcher entry point.
+        let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+        i32::from(ok == 0)
     }
 
     fn send_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> u64 {
@@ -2594,8 +3952,12 @@ mod imp {
 pub use imp::{
     ConnectElevatedError, ElevatedPipeClient, current_user_sid, invoke_send_sas_local,
     is_process_elevated, is_scheduled_task_installed, protected_helper_dir,
-    protected_helper_exe_path, run_elevated_input_helper, run_remove_elevated_helper_cli,
-    run_setup_elevated_helper_cli, trigger_remove_scheduled_task_uac,
+    protected_helper_exe_path, query_windows_service_status, relaunch_deelevated,
+    run_elevated_input_agent, run_elevated_input_helper, run_ensure_windows_service_cli,
+    run_remove_elevated_helper_cli, run_remove_windows_service_cli, run_setup_elevated_helper_cli,
+    run_windows_service, shell_execute_runas_detached, start_windows_service_and_wait,
+    stop_windows_service_and_wait, trigger_ensure_windows_service_uac,
+    trigger_remove_scheduled_task_uac, trigger_remove_windows_service_uac,
     trigger_setup_scheduled_task_uac,
 };
 
@@ -3230,5 +4592,51 @@ mod tests {
             })
         );
         assert_eq!(q.pop_next(), None);
+    }
+
+    #[test]
+    fn windows_service_pipe_sddl_and_protected_install_path_validation() {
+        assert_eq!(
+            service_pipe_name_for_session(1),
+            r"\\.\pipe\unbezel-input-service-s1"
+        );
+        assert_eq!(
+            service_agent_stop_event_name(2),
+            r"Global\UnbezelInputAgentStop-s2"
+        );
+        assert!(service_pipe_sddl().starts_with("O:SY"));
+        assert!(service_pipe_sddl().contains("SY"));
+        assert!(service_pipe_sddl().contains("BA"));
+        assert!(service_pipe_sddl().contains("S:(ML;;NW;;;ME)"));
+        assert_eq!(
+            service_agent_process_sddl(),
+            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x1000;;;AU)"
+        );
+        assert_eq!(service_stop_event_sddl(), "D:(A;;GA;;;SY)(A;;GA;;;BA)");
+
+        assert!(is_admin_protected_install_path(
+            r"C:\Program Files\Unbezel\unbezel-app.exe",
+            "C:"
+        ));
+        assert!(is_admin_protected_install_path(
+            r"\\?\C:\Program Files (x86)\Unbezel\unbezel-app.exe",
+            "C:\\"
+        ));
+        assert!(is_admin_protected_install_path(
+            r"C:\ProgramData\Unbezel\elevated\unbezel-helper.exe",
+            "C:"
+        ));
+        assert!(!is_admin_protected_install_path(
+            r"C:\Users\alice\AppData\Local\Programs\Unbezel\unbezel-app.exe",
+            "C:"
+        ));
+        assert!(!is_admin_protected_install_path(
+            r"C:\Program Files\..\Users\alice\unbezel-app.exe",
+            "C:"
+        ));
+        assert!(!is_admin_protected_install_path(
+            r"D:\Program Files\Unbezel\unbezel-app.exe",
+            "C:"
+        ));
     }
 }

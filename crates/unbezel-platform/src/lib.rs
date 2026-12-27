@@ -369,14 +369,28 @@ pub fn clear_os_outbound_drag() {
     }
 }
 
-/// Intercepts internal Windows elevated helper CLI modes (`--elevated-input-helper`,
-/// `--setup-elevated-helper`, `--remove-elevated-helper`) before GUI initialization.
+/// Intercepts internal Windows elevated service & helper CLI modes (`--windows-service`,
+/// `--elevated-input-agent`, `--ensure-windows-service`, `--remove-windows-service`, and legacy
+/// `--elevated-input-helper`, `--setup-elevated-helper`, `--remove-elevated-helper`) before GUI
+/// initialization.
 ///
-/// Returns `Some(exit_code)` when a helper mode ran and the caller should exit immediately.
+/// Returns `Some(exit_code)` when a service/helper mode ran and the caller should exit immediately.
 pub fn maybe_run_windows_helper_cli() -> Option<i32> {
     #[cfg(target_os = "windows")]
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.iter().any(|a| a == "--windows-service") {
+            return Some(win_elevated::run_windows_service());
+        }
+        if args.iter().any(|a| a == "--elevated-input-agent") {
+            return Some(win_elevated::run_elevated_input_agent());
+        }
+        if args.iter().any(|a| a == "--ensure-windows-service") {
+            return Some(win_elevated::run_ensure_windows_service_cli());
+        }
+        if args.iter().any(|a| a == "--remove-windows-service") {
+            return Some(win_elevated::run_remove_windows_service_cli());
+        }
         if args.iter().any(|a| a == "--elevated-input-helper") {
             return Some(win_elevated::run_elevated_input_helper());
         }
@@ -391,6 +405,58 @@ pub fn maybe_run_windows_helper_cli() -> Option<i32> {
     #[cfg(not(target_os = "windows"))]
     {
         None
+    }
+}
+
+/// Returns `true` on Windows when `UnbezelInputService` is registered in SCM.
+pub fn windows_input_service_installed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_elevated::query_windows_service_status().0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Stops `UnbezelInputService` cleanly on Windows before in-place binary upgrades.
+pub fn stop_windows_input_service(max_wait: std::time::Duration) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_elevated::stop_windows_service_and_wait(max_wait)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = max_wait;
+        true
+    }
+}
+
+/// Launches an executable elevated via Windows `ShellExecuteExW("runas")` without waiting.
+pub fn run_windows_elevated_detached(exe: &std::path::Path, args: &str) -> Result<(), PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        win_elevated::shell_execute_runas_detached(exe, args).map_err(PlatformError::Os)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (exe, args);
+        Err(PlatformError::Unsupported(
+            "runas elevation is only supported on Windows".to_owned(),
+        ))
+    }
+}
+
+/// Relaunches `exe` in the interactive user's non-elevated Medium-IL session on Windows.
+pub fn relaunch_windows_deelevated(exe: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        win_elevated::relaunch_deelevated(exe);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = exe;
     }
 }
 

@@ -1216,7 +1216,7 @@ impl BackendState {
     }
 
     fn spawn_startup_win_elevated_connect(&mut self) {
-        if !(cfg!(target_os = "windows") && self.config.win_elevated_input) {
+        if !cfg!(target_os = "windows") {
             return;
         }
         if self.updating_for_restart || self.win_elevated_active_op.is_some() {
@@ -1225,17 +1225,27 @@ impl BackendState {
         let op_id = self.alloc_win_elevated_op();
         let tx = self.internal_tx.clone();
         let op_lock = Arc::clone(&self.win_elevated_op_lock);
+        let auto_connect_legacy = self.config.win_elevated_input;
         tokio::spawn(async move {
             let _guard = op_lock.lock().await;
-            let (status, result) = tokio::task::spawn_blocking(|| {
+            let (status, result) = tokio::task::spawn_blocking(move || {
                 let st = refresh_windows_elevated_input_status();
                 if st.process_elevated || st.helper_connected {
+                    return (st, Ok(()));
+                }
+                // Always auto-connect when `UnbezelInputService` (LocalSystem) is installed so
+                // perMachine installer builds get zero-click Administrator & UAC window control.
+                if st.service_installed {
+                    let res = connect_windows_elevated_input().map_err(|e| e.to_string());
+                    return (refresh_windows_elevated_input_status(), res);
+                }
+                if !auto_connect_legacy {
                     return (st, Ok(()));
                 }
                 if !st.task_installed {
                     return (
                         st,
-                        Err("未找到管理员输入助手任务计划，请在「系统权限」重新开启".to_owned()),
+                        Err("未找到管理员输入服务或任务计划，请在「系统权限」重新开启".to_owned()),
                     );
                 }
                 let res = connect_windows_elevated_input().map_err(|e| e.to_string());
@@ -1995,65 +2005,63 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                         if initial.process_elevated {
                             return (initial, Ok(()));
                         }
-                        if !initial.task_installed || initial.helper_outdated {
-                            let upgrading_existing = initial.task_installed && initial.helper_outdated;
+                        if !initial.service_installed || !initial.service_running || initial.helper_outdated {
                             if let Err(e) = setup_windows_elevated_input() {
                                 return (refresh_windows_elevated_input_status(), Err(e.to_string()));
                             }
-                            if upgrading_existing {
-                                let mut last_err = "提权输入助手更新后重连失败".to_owned();
-                                for attempt in 0..5 {
-                                    match connect_windows_elevated_input() {
-                                        Ok(()) => {
-                                            return (refresh_windows_elevated_input_status(), Ok(()));
-                                        }
-                                        Err(e) => {
-                                            last_err = e.to_string();
-                                            if attempt < 4 {
-                                                std::thread::sleep(Duration::from_millis(300));
-                                            }
+                            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                            let mut st_now = refresh_windows_elevated_input_status();
+                            while !st_now.service_running && std::time::Instant::now() < deadline {
+                                std::thread::sleep(Duration::from_millis(200));
+                                st_now = refresh_windows_elevated_input_status();
+                            }
+                            if !st_now.service_installed {
+                                return (
+                                    st_now,
+                                    Err("管理员配置已退出但无法查询到系统输入服务（UnbezelInputService）".to_owned()),
+                                );
+                            }
+                            let mut last_err = "系统输入服务启动后连接失败".to_owned();
+                            for attempt in 0..5 {
+                                match connect_windows_elevated_input() {
+                                    Ok(()) => {
+                                        return (refresh_windows_elevated_input_status(), Ok(()));
+                                    }
+                                    Err(e) => {
+                                        last_err = e.to_string();
+                                        if attempt < 4 {
+                                            std::thread::sleep(Duration::from_millis(300));
                                         }
                                     }
                                 }
-                                return (refresh_windows_elevated_input_status(), Err(last_err));
                             }
-                            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                            let mut installed = refresh_windows_elevated_input_status().task_installed;
-                            while !installed && std::time::Instant::now() < deadline {
-                                std::thread::sleep(Duration::from_millis(200));
-                                installed = refresh_windows_elevated_input_status().task_installed;
-                            }
-                            if !installed {
-                                return (
-                                    refresh_windows_elevated_input_status(),
-                                    Err("管理员配置已退出但无法查询到计划任务（请检查 Windows 任务计划程序服务或权限）".to_owned()),
-                                );
-                            }
+                            return (refresh_windows_elevated_input_status(), Err(last_err));
                         }
                         let res = connect_windows_elevated_input().map_err(|e| e.to_string());
                         (refresh_windows_elevated_input_status(), res)
                     } else {
                         let initial = refresh_windows_elevated_input_status();
                         let _ = disconnect_windows_elevated_input();
-                        if !initial.task_installed {
+                        if !initial.service_installed && !initial.task_installed {
                             return (refresh_windows_elevated_input_status(), Ok(()));
                         }
                         if let Err(e) = remove_windows_elevated_input() {
                             return (refresh_windows_elevated_input_status(), Err(e.to_string()));
                         }
-                        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                        let mut removed = !refresh_windows_elevated_input_status().task_installed;
-                        while !removed && std::time::Instant::now() < deadline {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                        let mut st_now = refresh_windows_elevated_input_status();
+                        while (st_now.service_installed || st_now.task_installed)
+                            && std::time::Instant::now() < deadline
+                        {
                             std::thread::sleep(Duration::from_millis(200));
-                            removed = !refresh_windows_elevated_input_status().task_installed;
+                            st_now = refresh_windows_elevated_input_status();
                         }
-                        let final_st = refresh_windows_elevated_input_status();
-                        if removed {
-                            (final_st, Ok(()))
+                        if !st_now.service_installed && !st_now.task_installed {
+                            (st_now, Ok(()))
                         } else {
                             (
-                                final_st,
-                                Err("计划任务删除命令已返回但任务仍存在".to_owned()),
+                                st_now,
+                                Err("卸载命令已返回但系统输入服务仍存在（可能正在等待停止）".to_owned()),
                             )
                         }
                     }
@@ -4385,12 +4393,12 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                             st.push_diag_log(
                                 "ok",
                                 "platform",
-                                "已开启 Windows 管理员窗口控制，助手已连接",
+                                "已启用 Windows 系统输入服务（LocalSystem），并已建立连接",
                             );
                             st.push_toast(
                                 "ok",
                                 "已开启管理员窗口控制",
-                                "现在可以从其他设备直接操作任务管理器与管理员窗口，后续启动无需再次 UAC。",
+                                "Unbezel 系统输入服务已启动，可直接操作管理员控制台、任务管理器与 UAC 界面。",
                                 None,
                             );
                         }
@@ -4398,21 +4406,21 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                             st.push_diag_log(
                                 "info",
                                 "platform",
-                                "已关闭 Windows 管理员窗口控制并移除计划任务",
+                                "已关闭 Windows 管理员窗口控制并卸载系统输入服务",
                             );
                             st.push_toast(
                                 "info",
                                 "已关闭管理员窗口控制",
-                                "已断开提权输入助手并移除对应计划任务。",
+                                "已断开连接并卸载 Unbezel 系统输入服务。",
                                 None,
                             );
                         }
                         "reconnect" => {
-                            st.push_diag_log("ok", "platform", "Windows 管理员输入助手已重新连接");
+                            st.push_diag_log("ok", "platform", "Windows 管理员输入服务已重新连接");
                             st.push_toast(
                                 "ok",
-                                "管理员输入助手已连接",
-                                "已恢复控制管理员窗口，并已开启启动自动连接。",
+                                "系统输入服务已连接",
+                                "已恢复控制管理员窗口与 UAC 安全桌面。",
                                 None,
                             );
                         }
@@ -4421,7 +4429,11 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                                 st.push_diag_log(
                                     "ok",
                                     "platform",
-                                    "启动时已自动连接 Windows 管理员输入助手",
+                                    if status.service_installed {
+                                        "启动时已自动连接 Windows LocalSystem 系统输入服务"
+                                    } else {
+                                        "启动时已自动连接 Windows 管理员输入助手"
+                                    },
                                 );
                             }
                         }

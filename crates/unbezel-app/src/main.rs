@@ -4047,6 +4047,7 @@ impl UnbezelApp {
             });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_windows_permissions(&mut self, ui: &mut Ui<'_>) {
         let elev = self.snap.windows_elevated.clone();
         let active = elev.process_elevated || elev.helper_connected;
@@ -4063,10 +4064,19 @@ impl UnbezelApp {
                         ui.text("管理员窗口控制").font_semibold();
                         if busy {
                             ui.badge("处理中…").primary();
+                        } else if elev.service_installed && elev.helper_connected {
+                            ui.badge("系统服务运行中").success();
                         } else if active {
                             ui.badge("已启用").success();
                         } else if elev.helper_outdated {
                             ui.badge("需更新").warning();
+                        } else if elev.service_installed {
+                            ui.badge(if elev.service_running {
+                                "未连接"
+                            } else {
+                                "服务已停止"
+                            })
+                            .warning();
                         } else if elev.task_installed {
                             ui.badge("未连接").warning();
                         } else if elev.uipi_blocked_count > 0 {
@@ -4076,27 +4086,35 @@ impl UnbezelApp {
                         }
                     });
                     let desc = if busy {
-                        "正在等待系统管理员授权或连接提权输入助手…"
+                        "正在等待系统管理员授权或连接 Unbezel 系统输入服务…"
                     } else if elev.process_elevated {
-                        "当前进程已具备管理员权限，可直接操作任务管理器等管理员窗口。"
+                        "当前进程已具备管理员权限，可直接操作任务管理器与管理员控制台。"
+                    } else if elev.service_installed && elev.helper_connected {
+                        "Unbezel 系统输入服务（LocalSystem）运行中，主程序保持普通权限（保留文件拖拽），可直接操作管理员窗口、控制台、任务管理器与 UAC 安全桌面。"
                     } else if elev.helper_connected {
                         if auto_connect {
-                            "主程序保持普通权限（保留文件拖拽与静默更新），提权助手已连接且已开启启动自动连接。"
+                            "主程序保持普通权限（保留文件拖拽），提权输入助手已连接且已开启启动自动连接。"
                         } else {
-                            "主程序保持普通权限（保留文件拖拽与静默更新），提权助手已连接。"
+                            "主程序保持普通权限（保留文件拖拽），提权输入助手已连接。"
                         }
                     } else if elev.helper_outdated {
-                        "主程序已更新，受保护的提权输入助手需同步更新后才能继续控制管理员窗口。"
+                        "主程序已更新，系统输入服务需同步更新后才能继续控制管理员窗口。"
+                    } else if elev.service_installed {
+                        if elev.service_running {
+                            "Unbezel 系统输入服务正在运行，点击「连接服务」可立即恢复管理员窗口控制。"
+                        } else {
+                            "Unbezel 系统输入服务已注册但未运行，点击「启动服务」即可恢复。"
+                        }
                     } else if elev.task_installed {
                         if auto_connect {
-                            "计划任务已就绪（启动自动连接：已开启），点击「连接助手」可立即恢复控制管理员窗口。"
+                            "旧版计划任务已就绪（启动自动连接：已开启），点击「连接助手」恢复控制，或重新开启升级为系统输入服务。"
                         } else {
-                            "计划任务已就绪（启动自动连接：未开启），点击「连接助手」即可启用并自动记忆。"
+                            "旧版计划任务已就绪，点击「连接助手」即可启用。"
                         }
                     } else if elev.uipi_blocked_count > 0 {
-                        "检测到远端输入注入失败（可能是任务管理器等管理员窗口拦截）；开启后首次需一次 UAC 授权，后续自动生效。"
+                        "检测到远端输入注入受阻（目标窗口为管理员权限）；开启系统输入服务后即可直接操作管理员窗口与 UAC。"
                     } else {
-                        "主程序保持普通权限，按需通过受保护的提权助手操作任务管理器等管理员窗口；首次开启需一次 UAC 授权。"
+                        "安装 Unbezel 系统输入服务（LocalSystem），主程序保持普通权限保留文件拖拽，同时支持操作管理员窗口、控制台与 UAC 安全桌面。"
                     };
                     ui.text(desc).text_sm().muted();
                 });
@@ -4106,14 +4124,43 @@ impl UnbezelApp {
                     } else if elev.process_elevated {
                         ui.text("已提权").text_sm().muted();
                     } else if elev.helper_connected {
-                        if ui.button("关闭").outline().small().clicked() {
+                        if ui
+                            .button(if elev.service_installed {
+                                "卸载服务"
+                            } else {
+                                "关闭"
+                            })
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
                             self.send(UiCommand::SetWinElevatedInput { enabled: false });
                         }
                     } else if elev.helper_outdated {
-                        if ui.button("更新助手").primary().small().clicked() {
+                        if ui
+                            .button(if elev.service_installed {
+                                "更新服务"
+                            } else {
+                                "更新助手"
+                            })
+                            .primary()
+                            .small()
+                            .clicked()
+                        {
                             self.send(UiCommand::SetWinElevatedInput { enabled: true });
                         }
                         if ui.button("关闭").outline().small().clicked() {
+                            self.send(UiCommand::SetWinElevatedInput { enabled: false });
+                        }
+                    } else if elev.service_installed {
+                        if elev.service_running {
+                            if ui.button("连接服务").primary().small().clicked() {
+                                self.send(UiCommand::ReconnectWinElevatedInput);
+                            }
+                        } else if ui.button("启动服务").primary().small().clicked() {
+                            self.send(UiCommand::SetWinElevatedInput { enabled: true });
+                        }
+                        if ui.button("卸载服务").outline().small().clicked() {
                             self.send(UiCommand::SetWinElevatedInput { enabled: false });
                         }
                     } else if elev.task_installed {
@@ -6386,6 +6433,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn windows_permissions_card_renders_cleanly_across_sizes_and_states() {
         use cpui::accesskit::Role;
         let states = [
@@ -6393,6 +6441,8 @@ mod tests {
                 unbezel_platform::WindowsElevatedInputStatus {
                     supported: true,
                     process_elevated: false,
+                    service_installed: false,
+                    service_running: false,
                     task_installed: false,
                     helper_connected: false,
                     helper_outdated: false,
@@ -6405,6 +6455,50 @@ mod tests {
                 unbezel_platform::WindowsElevatedInputStatus {
                     supported: true,
                     process_elevated: false,
+                    service_installed: true,
+                    service_running: true,
+                    task_installed: false,
+                    helper_connected: true,
+                    helper_outdated: false,
+                    uipi_blocked_count: 0,
+                    helper_failed_count: 0,
+                },
+                vec!["卸载服务", "防火墙设置"],
+            ),
+            (
+                unbezel_platform::WindowsElevatedInputStatus {
+                    supported: true,
+                    process_elevated: false,
+                    service_installed: true,
+                    service_running: false,
+                    task_installed: false,
+                    helper_connected: false,
+                    helper_outdated: false,
+                    uipi_blocked_count: 2,
+                    helper_failed_count: 0,
+                },
+                vec!["启动服务", "卸载服务", "防火墙设置"],
+            ),
+            (
+                unbezel_platform::WindowsElevatedInputStatus {
+                    supported: true,
+                    process_elevated: false,
+                    service_installed: true,
+                    service_running: true,
+                    task_installed: false,
+                    helper_connected: false,
+                    helper_outdated: true,
+                    uipi_blocked_count: 0,
+                    helper_failed_count: 0,
+                },
+                vec!["更新服务", "关闭", "防火墙设置"],
+            ),
+            (
+                unbezel_platform::WindowsElevatedInputStatus {
+                    supported: true,
+                    process_elevated: false,
+                    service_installed: false,
+                    service_running: false,
                     task_installed: true,
                     helper_connected: false,
                     helper_outdated: false,
@@ -6417,6 +6511,8 @@ mod tests {
                 unbezel_platform::WindowsElevatedInputStatus {
                     supported: true,
                     process_elevated: false,
+                    service_installed: false,
+                    service_running: false,
                     task_installed: true,
                     helper_connected: false,
                     helper_outdated: true,
@@ -6429,6 +6525,8 @@ mod tests {
                 unbezel_platform::WindowsElevatedInputStatus {
                     supported: true,
                     process_elevated: false,
+                    service_installed: false,
+                    service_running: false,
                     task_installed: true,
                     helper_connected: true,
                     helper_outdated: false,

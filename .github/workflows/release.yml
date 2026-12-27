@@ -100,7 +100,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build Windows Desktop & CLI
         run: cargo build --release -p unbezel-app -p unbezel-cli
-      - name: Build Windows Per-User Installer (Inno Setup) + Legacy Zip
+      - name: Build Windows Per-Machine Installer (Inno Setup) + Zip
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value

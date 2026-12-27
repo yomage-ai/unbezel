@@ -108,7 +108,7 @@ pub(crate) enum InstallTarget {
         exe_path: PathBuf,
         cli_path: Option<PathBuf>,
     },
-    /// Windows Inno Setup per-user installer executed silently to upgrade in place.
+    /// Windows Inno Setup per-machine installer executed elevated via UAC to upgrade in place.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     WindowsSetup {
         install_dir: Option<PathBuf>,
@@ -476,7 +476,16 @@ where
 
     if archive_kind == ArchiveKind::WindowsSetup {
         let install_dir = match &target {
-            InstallTarget::StandaloneBinary { exe_path, .. } => exe_path.parent().map(Path::to_path_buf),
+            InstallTarget::StandaloneBinary { exe_path, .. } => exe_path
+                .parent()
+                .map(Path::to_path_buf)
+                .filter(|dir| {
+                    // When migrating from a legacy per-user install under `%LOCALAPPDATA%`,
+                    // omit `/DIR=` so the per-machine Inno Setup installer moves cleanly into
+                    // `C:\Program Files\Unbezel` (where `LocalSystem` can run directly).
+                    let lower = dir.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+                    !lower.contains(r"\appdata\local\")
+                }),
             InstallTarget::WindowsSetup { install_dir } => install_dir.clone(),
             InstallTarget::MacAppBundle { .. } => None,
         };
@@ -1056,32 +1065,98 @@ pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
     Ok(())
 }
 
+/// Quotes a single argument according to Windows `CommandLineToArgvW` rules for `ShellExecuteExW`.
+#[cfg(any(target_os = "windows", test))]
+fn windows_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .bytes()
+            .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'"'))
+    {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..=(backslashes * 2) {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('"');
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Checks whether writing into `dir` requires Windows UAC elevation (e.g., `C:\Program Files\Unbezel`).
+#[cfg(target_os = "windows")]
+fn dir_requires_elevation_windows(dir: &Path) -> bool {
+    let probe = dir.join(format!(".unbezel-write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            false
+        }
+        Err(err) => err.kind() == io::ErrorKind::PermissionDenied,
+    }
+}
+
 /// Copies the current executable to a temporary applier directory and spawns it detached
 /// with `--apply-update` so the running app can exit cleanly while the swap proceeds.
 #[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     if let InstallTarget::WindowsSetup { ref install_dir } = staged.target {
-        let mut cmd = Command::new(&staged.staged_primary);
-        cmd.args([
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/SP-",
-            "/CLOSEAPPLICATIONS",
-        ]);
-        if let Some(dir) = install_dir {
-            let mut arg = std::ffi::OsString::from("/DIR=");
-            arg.push(dir.as_os_str());
-            cmd.arg(arg);
+        #[cfg(target_os = "windows")]
+        {
+            let mut args = vec![
+                "/VERYSILENT".to_owned(),
+                "/SUPPRESSMSGBOXES".to_owned(),
+                "/NORESTART".to_owned(),
+                "/SP-".to_owned(),
+                "/CLOSEAPPLICATIONS".to_owned(),
+            ];
+            if let Some(dir) = install_dir {
+                args.push(format!("/DIR={}", dir.display()));
+            }
+            let arg_line = args
+                .iter()
+                .map(|a| windows_quote_arg(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            return unbezel_platform::run_windows_elevated_detached(
+                &staged.staged_primary,
+                &arg_line,
+            )
+            .map_err(|e| format!("启动 Windows 安装程序失败: {e}"));
         }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cmd.spawn()
-            .map_err(|e| format!("启动 Windows 安装程序失败: {e}"))?;
-        return Ok(());
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = install_dir;
+            return Err("当前平台不支持执行 Windows 安装程序".to_owned());
+        }
     }
 
     let current_exe =
@@ -1107,25 +1182,42 @@ pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
     }
 
     let pid = std::process::id().to_string();
-    let mut cmd = Command::new(&helper_path);
-    cmd.arg("--apply-update").arg("--pid").arg(&pid);
+    let mut raw_args: Vec<String> = vec!["--apply-update".to_owned(), "--pid".to_owned(), pid];
+
+    #[cfg(target_os = "windows")]
+    let service_installed = unbezel_platform::windows_input_service_installed();
+    #[cfg(target_os = "windows")]
+    let mut needs_elevation = service_installed;
 
     match &staged.target {
         InstallTarget::MacAppBundle { app_bundle } => {
-            cmd.arg("--kind")
-                .arg("mac-app")
-                .arg("--src")
-                .arg(&staged.staged_primary)
-                .arg("--dst")
-                .arg(app_bundle);
+            raw_args.extend([
+                "--kind".to_owned(),
+                "mac-app".to_owned(),
+                "--src".to_owned(),
+                staged.staged_primary.to_string_lossy().into_owned(),
+                "--dst".to_owned(),
+                app_bundle.to_string_lossy().into_owned(),
+            ]);
         }
         InstallTarget::StandaloneBinary { exe_path, cli_path } => {
-            cmd.arg("--kind")
-                .arg("binary")
-                .arg("--src")
-                .arg(&staged.staged_primary)
-                .arg("--dst")
-                .arg(exe_path);
+            #[cfg(target_os = "windows")]
+            {
+                if exe_path
+                    .parent()
+                    .is_some_and(dir_requires_elevation_windows)
+                {
+                    needs_elevation = true;
+                }
+            }
+            raw_args.extend([
+                "--kind".to_owned(),
+                "binary".to_owned(),
+                "--src".to_owned(),
+                staged.staged_primary.to_string_lossy().into_owned(),
+                "--dst".to_owned(),
+                exe_path.to_string_lossy().into_owned(),
+            ]);
             if let Some(ref cli_src) = staged.staged_cli {
                 let cli_dst = cli_path.clone().unwrap_or_else(|| {
                     let cli_name = if cfg!(target_os = "windows") {
@@ -1137,13 +1229,36 @@ pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
                         .parent()
                         .map_or_else(|| PathBuf::from(cli_name), |d| d.join(cli_name))
                 });
-                cmd.arg("--cli-src").arg(cli_src).arg("--cli-dst").arg(cli_dst);
+                raw_args.extend([
+                    "--cli-src".to_owned(),
+                    cli_src.to_string_lossy().into_owned(),
+                    "--cli-dst".to_owned(),
+                    cli_dst.to_string_lossy().into_owned(),
+                ]);
             }
         }
         InstallTarget::WindowsSetup { .. } => unreachable!("handled above"),
     }
 
-    cmd.stdin(Stdio::null())
+    #[cfg(target_os = "windows")]
+    {
+        if service_installed {
+            raw_args.push("--refresh-windows-service".to_owned());
+        }
+        if needs_elevation {
+            let arg_line = raw_args
+                .iter()
+                .map(|a| windows_quote_arg(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            return unbezel_platform::run_windows_elevated_detached(&helper_path, &arg_line)
+                .map_err(|e| format!("启动管理员更新辅助进程失败: {e}"));
+        }
+    }
+
+    let mut cmd = Command::new(&helper_path);
+    cmd.args(&raw_args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
@@ -1233,6 +1348,7 @@ fn run_apply_update(args: &[String]) -> Result<(), String> {
     let dst = PathBuf::from(arg_value(args, "--dst").ok_or_else(|| "缺少 --dst 参数".to_owned())?);
     let cli_src = arg_value(args, "--cli-src").map(PathBuf::from);
     let cli_dst = arg_value(args, "--cli-dst").map(PathBuf::from);
+    let refresh_windows_service = args.iter().any(|a| a == "--refresh-windows-service");
 
     if old_pid > 0 {
         wait_for_pid_exit(old_pid, Duration::from_secs(15));
@@ -1240,7 +1356,13 @@ fn run_apply_update(args: &[String]) -> Result<(), String> {
 
     match kind.as_str() {
         "mac-app" => apply_mac_app_bundle(&src, &dst),
-        "binary" => apply_standalone_binary(&src, &dst, cli_src.as_deref(), cli_dst.as_deref()),
+        "binary" => apply_standalone_binary(
+            &src,
+            &dst,
+            cli_src.as_deref(),
+            cli_dst.as_deref(),
+            refresh_windows_service,
+        ),
         other => Err(format!("不支持的更新类型: {other}")),
     }
 }
@@ -1340,9 +1462,23 @@ fn apply_standalone_binary(
     dst_bin: &Path,
     cli_src: Option<&Path>,
     cli_dst: Option<&Path>,
+    refresh_windows_service: bool,
 ) -> Result<(), String> {
     if !src_bin.is_file() {
         return Err(format!("暂存主程序不存在: {}", src_bin.display()));
+    }
+
+    #[cfg(target_os = "windows")]
+    let should_refresh_service =
+        refresh_windows_service || unbezel_platform::windows_input_service_installed();
+    #[cfg(not(target_os = "windows"))]
+    let _ = refresh_windows_service;
+
+    // Stop `UnbezelInputService` (and its Session-N LocalSystem agent) before renaming so Windows
+    // releases file locks on `C:\Program Files\Unbezel\unbezel-app.exe`.
+    #[cfg(target_os = "windows")]
+    if should_refresh_service {
+        let _ = unbezel_platform::stop_windows_input_service(Duration::from_secs(6));
     }
 
     let backup = old_backup_path(dst_bin);
@@ -1381,24 +1517,38 @@ fn apply_standalone_binary(
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(c_dst, fs::Permissions::from_mode(0o755));
             }
-            if !cfg!(target_os = "windows") {
-                let _ = fs::remove_file(&c_bak);
-            }
+            let _ = fs::remove_file(&c_bak);
         } else if moved_cli_old {
             let _ = fs::rename(&c_bak, c_dst);
         }
     }
 
-    if !cfg!(target_os = "windows") {
-        let _ = fs::remove_file(&backup);
+    // Best-effort removal of `.unbezel-old` right away (while elevated on Windows, since a
+    // Medium-IL relaunched GUI cannot delete backup files inside `Program Files`).
+    let _ = fs::remove_file(&backup);
+
+    #[cfg(target_os = "windows")]
+    {
+        if should_refresh_service {
+            let _ = Command::new(dst_bin)
+                .arg("--ensure-windows-service")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        unbezel_platform::relaunch_windows_deelevated(dst_bin);
     }
 
-    let _ = Command::new(dst_bin)
-        .arg("--cleanup-old")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new(dst_bin)
+            .arg("--cleanup-old")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 
     Ok(())
 }
@@ -1745,5 +1895,23 @@ mod tests {
         assert!(!extract_dir.join(".dmg-mount").exists());
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn windows_quote_arg_preserves_spaces_quotes_and_trailing_backslashes() {
+        assert_eq!(windows_quote_arg("--apply-update"), "--apply-update");
+        assert_eq!(windows_quote_arg(""), "\"\"");
+        assert_eq!(
+            windows_quote_arg(r"C:\Program Files\Unbezel\unbezel-app.exe"),
+            r#""C:\Program Files\Unbezel\unbezel-app.exe""#
+        );
+        assert_eq!(
+            windows_quote_arg(r"C:\Program Files\Unbezel\"),
+            r#""C:\Program Files\Unbezel\\""#
+        );
+        assert_eq!(
+            windows_quote_arg(r#"say "hello\" world"#),
+            r#""say \"hello\\\" world""#
+        );
     }
 }

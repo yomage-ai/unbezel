@@ -92,7 +92,8 @@ use crate::{
         AnchorSettleDecision, ConnectElevatedError, DEFAULT_TYPE_CHUNK_UTF16_UNITS,
         ElevatedCommand, ElevatedPipeClient, WinAbsoluteCursor, WindowsElevatedInputStatus,
         evaluate_win_anchor_settle, is_process_elevated, is_scheduled_task_installed,
-        split_utf16_chunks, trigger_remove_scheduled_task_uac, trigger_setup_scheduled_task_uac,
+        query_windows_service_status, split_utf16_chunks, start_windows_service_and_wait,
+        trigger_ensure_windows_service_uac, trigger_remove_windows_service_uac,
     },
 };
 
@@ -106,6 +107,9 @@ static HELPER_OUTDATED: AtomicBool = AtomicBool::new(false);
 /// Cached `is_scheduled_task_installed()` state (`0` = unknown, `1` = false, `2` = true) so
 /// hot-path/async callers of `elevated_input_status()` never spawn `schtasks.exe`.
 static CACHED_TASK_INSTALLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Cached `UnbezelInputService` SCM registration & running state (`0` = unknown, `1` = false, `2` = true).
+static CACHED_SERVICE_INSTALLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static CACHED_SERVICE_RUNNING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn elevated_client_slot() -> &'static Mutex<Option<Arc<ElevatedPipeClient>>> {
     ELEVATED_CLIENT.get_or_init(|| Mutex::new(None))
@@ -158,8 +162,8 @@ fn detach_elevated_client_async() {
     }
 }
 
-/// Connects (launching via the registered High-IL scheduled task if needed) to the Windows
-/// elevated input helper so `SendInput` works across Task Manager and Administrator windows.
+/// Connects to the Windows `LocalSystem` input service (`UnbezelInputService`) if installed,
+/// falling back seamlessly to the legacy per-SID High-IL scheduled task helper when present.
 pub fn connect_elevated_input_helper() -> Result<(), PlatformError> {
     if is_process_elevated() {
         HELPER_OUTDATED.store(false, Ordering::Release);
@@ -172,20 +176,51 @@ pub fn connect_elevated_input_helper() -> Result<(), PlatformError> {
         return Ok(());
     }
     let _ = detach_elevated_client(Duration::from_millis(500));
-    let client = match ElevatedPipeClient::launch_and_connect() {
-        Ok(client) => {
-            HELPER_OUTDATED.store(false, Ordering::Release);
-            client
+
+    let (svc_installed, mut svc_running) = query_windows_service_status();
+    CACHED_SERVICE_INSTALLED.store(if svc_installed { 2 } else { 1 }, Ordering::Relaxed);
+    if svc_installed && !svc_running {
+        svc_running = start_windows_service_and_wait(Duration::from_secs(2));
+    }
+    CACHED_SERVICE_RUNNING.store(if svc_running { 2 } else { 1 }, Ordering::Relaxed);
+
+    let client = if svc_installed {
+        let wait = if svc_running {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_millis(250)
+        };
+        match ElevatedPipeClient::connect_service(wait) {
+            Ok(client) => {
+                HELPER_OUTDATED.store(false, Ordering::Release);
+                CACHED_SERVICE_RUNNING.store(2, Ordering::Relaxed);
+                client
+            }
+            Err(ConnectElevatedError::Outdated(msg)) => {
+                HELPER_OUTDATED.store(true, Ordering::Release);
+                return Err(PlatformError::Os(msg));
+            }
+            Err(ConnectElevatedError::Other(msg)) => {
+                return Err(PlatformError::Os(msg));
+            }
         }
-        Err(ConnectElevatedError::Outdated(msg)) => {
-            HELPER_OUTDATED.store(true, Ordering::Release);
-            return Err(PlatformError::Os(msg));
-        }
-        Err(ConnectElevatedError::Other(msg)) => {
-            return Err(PlatformError::Os(msg));
+    } else {
+        match ElevatedPipeClient::launch_and_connect() {
+            Ok(client) => {
+                HELPER_OUTDATED.store(false, Ordering::Release);
+                CACHED_TASK_INSTALLED.store(2, Ordering::Relaxed);
+                client
+            }
+            Err(ConnectElevatedError::Outdated(msg)) => {
+                HELPER_OUTDATED.store(true, Ordering::Release);
+                return Err(PlatformError::Os(msg));
+            }
+            Err(ConnectElevatedError::Other(msg)) => {
+                return Err(PlatformError::Os(msg));
+            }
         }
     };
-    CACHED_TASK_INSTALLED.store(2, Ordering::Relaxed);
+
     let mut guard = elevated_client_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -193,26 +228,32 @@ pub fn connect_elevated_input_helper() -> Result<(), PlatformError> {
     Ok(())
 }
 
-/// Cleanly stops, detaches, and waits briefly for the active Windows elevated input helper to exit
-/// (falling back to local `SendInput`). Returns `true` iff termination was confirmed.
+/// Cleanly stops, detaches, and waits briefly for the active Windows elevated input client
+/// (falling back to local `SendInput`). Returns `true` iff teardown is confirmed.
 pub fn disconnect_elevated_input_helper() -> bool {
     detach_elevated_client(Duration::from_millis(1500))
 }
 
-/// Triggers the one-time UAC setup prompt to register/upgrade the High-IL scheduled task.
+/// Triggers a single UAC prompt to install/update and start `UnbezelInputService` (`LocalSystem`).
 pub fn setup_elevated_input_task() -> Result<(), PlatformError> {
     let _ = detach_elevated_client(Duration::from_millis(1500));
-    let res = trigger_setup_scheduled_task_uac().map_err(PlatformError::Os);
+    let res = trigger_ensure_windows_service_uac().map_err(PlatformError::Os);
+    let (svc_installed, svc_running) = query_windows_service_status();
+    CACHED_SERVICE_INSTALLED.store(if svc_installed { 2 } else { 1 }, Ordering::Relaxed);
+    CACHED_SERVICE_RUNNING.store(if svc_running { 2 } else { 1 }, Ordering::Relaxed);
     if res.is_ok() {
         HELPER_OUTDATED.store(false, Ordering::Release);
     }
     res
 }
 
-/// Triggers the UAC removal prompt to delete the High-IL scheduled task and detaches any running helper.
+/// Triggers a single UAC prompt to stop and uninstall `UnbezelInputService` (plus any legacy tasks).
 pub fn remove_elevated_input_task() -> Result<(), PlatformError> {
     let _ = detach_elevated_client(Duration::from_millis(1500));
-    let res = trigger_remove_scheduled_task_uac().map_err(PlatformError::Os);
+    let res = trigger_remove_windows_service_uac().map_err(PlatformError::Os);
+    let (svc_installed, svc_running) = query_windows_service_status();
+    CACHED_SERVICE_INSTALLED.store(if svc_installed { 2 } else { 1 }, Ordering::Relaxed);
+    CACHED_SERVICE_RUNNING.store(if svc_running { 2 } else { 1 }, Ordering::Relaxed);
     if res.is_ok() {
         CACHED_TASK_INSTALLED.store(1, Ordering::Relaxed);
         HELPER_OUTDATED.store(false, Ordering::Release);
@@ -220,26 +261,39 @@ pub fn remove_elevated_input_task() -> Result<(), PlatformError> {
     res
 }
 
-/// Queries Windows Task Scheduler (`schtasks /Query`) to refresh the cached task-installed flag,
-/// then returns the up-to-date [`WindowsElevatedInputStatus`]. Call from a blocking thread.
+/// Queries Windows SCM (`UnbezelInputService`) and legacy Task Scheduler (`schtasks /Query`) to
+/// refresh cached flags, then returns the up-to-date [`WindowsElevatedInputStatus`].
 pub fn refresh_elevated_input_status() -> WindowsElevatedInputStatus {
-    let installed = is_scheduled_task_installed();
-    CACHED_TASK_INSTALLED.store(if installed { 2 } else { 1 }, Ordering::Relaxed);
-    if !installed {
+    let (svc_installed, svc_running) = query_windows_service_status();
+    CACHED_SERVICE_INSTALLED.store(if svc_installed { 2 } else { 1 }, Ordering::Relaxed);
+    CACHED_SERVICE_RUNNING.store(if svc_running { 2 } else { 1 }, Ordering::Relaxed);
+    let task_installed = if svc_installed {
+        false
+    } else {
+        is_scheduled_task_installed()
+    };
+    CACHED_TASK_INSTALLED.store(if task_installed { 2 } else { 1 }, Ordering::Relaxed);
+    if !svc_installed && !task_installed {
         HELPER_OUTDATED.store(false, Ordering::Release);
     }
     elevated_input_status()
 }
 
 /// Returns current Windows elevated input state without spawning any subprocess (uses cached
-/// scheduled-task presence refreshed by [`refresh_elevated_input_status`]).
+/// SCM and Task Scheduler flags refreshed by [`refresh_elevated_input_status`]).
 pub fn elevated_input_status() -> WindowsElevatedInputStatus {
     let process_elevated = is_process_elevated();
     let helper_connected = active_elevated_client().is_some();
-    let task_installed = CACHED_TASK_INSTALLED.load(Ordering::Relaxed) == 2 || helper_connected;
+    let service_installed = CACHED_SERVICE_INSTALLED.load(Ordering::Relaxed) == 2;
+    let service_running =
+        CACHED_SERVICE_RUNNING.load(Ordering::Relaxed) == 2 || (service_installed && helper_connected);
+    let task_installed = CACHED_TASK_INSTALLED.load(Ordering::Relaxed) == 2
+        || (!service_installed && helper_connected);
     WindowsElevatedInputStatus {
         supported: true,
         process_elevated,
+        service_installed,
+        service_running,
         task_installed,
         helper_connected,
         helper_outdated: HELPER_OUTDATED.load(Ordering::Acquire),
