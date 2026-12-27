@@ -16,8 +16,11 @@ on:
       macos_runner:
         description: "macOS runner label for this release run"
         type: choice
-        default: macos-15
+        default: unbezel-macmini
         options:
+          - unbezel-macmini
+          - macos-26-intel
+          - macos-15-intel
           - macos-15
           - macos-latest
 
@@ -42,8 +45,9 @@ jobs:
 
   # Consolidate all macOS work (CI checks, darwin-aarch64, darwin-x86_64, and iOS TestFlight)
   # onto a single macOS runner so a release only acquires one macOS runner instead of four.
+  # Defaults to the self-hosted Mac mini runner; workflow_dispatch can fall back to GitHub-hosted.
   build-macos:
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'macos-15' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'unbezel-macmini' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -54,6 +58,19 @@ jobs:
           components: clippy
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+      - name: Attach persistent Cargo target cache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          CACHE_DIR="$HOME/actions-runner-unbezel/cargo-target"
+          FREE_KB="$(df -k / | awk 'NR==2 {print $4}')"
+          if [[ "${FREE_KB:-0}" -lt 10485760 ]]; then
+            echo "Free disk below 10 GiB (${FREE_KB} KiB); clearing persistent cargo-target cache..."
+            rm -rf "${CACHE_DIR}"
+          fi
+          mkdir -p "${CACHE_DIR}"
+          rm -rf target
+          ln -sfn "${CACHE_DIR}" target
       - name: Run macOS clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run macOS tests
@@ -131,16 +148,25 @@ jobs:
             echo "Skipping iOS TestFlight upload: Apple API Key secrets not configured."
             exit 0
           fi
-          # macos-15 defaults to Xcode 16.4; select the newest preinstalled Xcode 26.x so
-          # App Store Connect / TestFlight receives a build compiled with the iOS 26 SDK.
-          LATEST_XCODE26="$(find /Applications -maxdepth 1 -type d -name 'Xcode_26*.app' 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [[ -n "${LATEST_XCODE26}" ]]; then
-            echo "Selecting Xcode for iOS TestFlight: ${LATEST_XCODE26}"
-            sudo xcode-select -s "${LATEST_XCODE26}/Contents/Developer"
+          # GitHub-hosted macos-15 defaults to Xcode 16.4; select the newest preinstalled Xcode 26.x
+          # so App Store Connect / TestFlight receives a build compiled with the iOS 26 SDK.
+          # Self-hosted Mac mini already uses Xcode 26.x by default and needs no sudo.
+          if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
+            LATEST_XCODE26="$(find /Applications -maxdepth 1 -type d -name 'Xcode_26*.app' 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "${LATEST_XCODE26}" ]]; then
+              echo "Selecting Xcode for iOS TestFlight: ${LATEST_XCODE26}"
+              sudo xcode-select -s "${LATEST_XCODE26}/Contents/Developer"
+            fi
           fi
           xcodebuild -version
           chmod +x scripts/package-ios-ipa.sh
           ./scripts/package-ios-ipa.sh --upload-testflight
+      - name: Detach persistent Cargo target symlink (self-hosted)
+        if: always() && runner.environment == 'self-hosted'
+        run: |
+          if [[ -L target ]]; then
+            rm -f target
+          fi
 
   build-windows:
     needs: checks-windows
