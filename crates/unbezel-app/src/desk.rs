@@ -24,6 +24,8 @@ struct DeskRow<'a> {
     focused: bool,
     selected: bool,
     receiving: bool,
+    viewing: bool,
+    slide_screen: bool,
 }
 
 pub(super) fn focus_ink(theme: &Theme) -> Color {
@@ -78,6 +80,24 @@ impl DeskRow<'_> {
                                 .text_color(focus_ink(&theme));
                         });
                 }
+                if self.viewing {
+                    ui.row()
+                        .px(8)
+                        .py(2)
+                        .gap(5)
+                        .rounded(10)
+                        .bg(brand_wash(&theme))
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Monitor)
+                                .size(13)
+                                .text_color(ink);
+                            ui.text("画面中")
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(ink);
+                        });
+                }
                 if self.receiving {
                     ui.row()
                         .px(8)
@@ -93,11 +113,19 @@ impl DeskRow<'_> {
                         });
                 }
             });
-            let detail = format!(
-                "{}  ·  {}",
-                platform_enum_label(Some(self.device.platform)),
-                self.detail
-            );
+            let detail = if self.slide_screen {
+                format!(
+                    "{}  ·  {}  ·  滑入本屏",
+                    platform_enum_label(Some(self.device.platform)),
+                    self.detail
+                )
+            } else {
+                format!(
+                    "{}  ·  {}",
+                    platform_enum_label(Some(self.device.platform)),
+                    self.detail
+                )
+            };
             ui.text(&detail)
                 .text_sm()
                 .muted()
@@ -481,12 +509,16 @@ impl UnbezelApp {
         } else {
             self.selected_peer_id.as_deref() == Some(id)
         };
+        let viewing = remote && self.active_remote_screen_id() == Some(id);
+        let slide_screen = remote && self.snap.is_slide_screen(id);
         let row = DeskRow {
             device,
             detail,
             focused: self.snap.active_focus == id,
             selected,
             receiving,
+            viewing,
+            slide_screen,
         };
         ui.key(id, |ui| {
             let bg = if selected {
@@ -513,7 +545,7 @@ impl UnbezelApp {
                 .children_with_response(|ui| {
                     row.label(ui);
                     if remote {
-                        if ui.button("远程控制").ghost().small().clicked() {
+                        if remote_screen_action_button(ui, viewing) {
                             self.open_remote_viewer(id);
                         }
                         if let Some(target) = &recipient
@@ -543,6 +575,35 @@ impl UnbezelApp {
             }
             response.clicked()
         })
+    }
+}
+
+fn remote_screen_action_button(ui: &mut Ui<'_>, viewing: bool) -> bool {
+    if viewing {
+        let theme = ui.theme();
+        let mut clicked = false;
+        ui.with_theme(
+            Theme {
+                secondary: brand_wash(&theme),
+                secondary_foreground: brand_ink(&theme),
+                foreground: brand_ink(&theme),
+                ..theme
+            },
+            |ui| {
+                clicked = ui
+                    .button("回到画面")
+                    .icon(IconName::Monitor)
+                    .small()
+                    .clicked();
+            },
+        );
+        clicked
+    } else {
+        ui.button("远程画面")
+            .icon(IconName::Monitor)
+            .ghost()
+            .small()
+            .clicked()
     }
 }
 

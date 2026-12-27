@@ -6,7 +6,7 @@ use cpui::{
     Color, ColorStop, CursorIcon, FillRule, Font, GradientShape, IconName, LineCap, Painter, Path,
     Rect, Sizing, StrokeStyle, Theme, Ui,
 };
-use unbezel_proto::Platform;
+use unbezel_proto::{Edge, Platform};
 use unbezel_runtime::{SEAM_EPSILON_MM, screens_can_cross};
 
 use crate::{
@@ -94,6 +94,7 @@ enum EdgeAlign {
 struct SeamMidpoint {
     center: Point,
     vertical: bool,
+    is_slide: bool,
     target_id: String,
     target_is_local: bool,
     target_gen: u64,
@@ -212,6 +213,8 @@ struct ScreenBox {
     is_focused: bool,
     is_selected: bool,
     is_receiving: bool,
+    is_slide_screen: bool,
+    is_viewing: bool,
     accepts_crossing: bool,
     /// In place, but dark. The pointer cannot enter until it wakes.
     screen_off: bool,
@@ -274,6 +277,7 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
         app.selected_peer_id.as_deref()
     };
     let dragging = app.stage_drag.active.as_ref().filter(|d| d.moved);
+    let active_remote = app.active_remote_screen_id();
     let mut boxes = Vec::with_capacity(1 + snap.connected_peers.len());
     let local = snap.local_device.as_ref();
     let local_platform = local.map_or(Platform::MacOs, |d| d.platform);
@@ -293,6 +297,8 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
         is_focused: snap.active_focus == snap.local_id(),
         is_selected: selected == Some(snap.local_id()),
         is_receiving: false,
+        is_slide_screen: false,
+        is_viewing: false,
         accepts_crossing: true,
         screen_off: false,
         origin_mm: (0., 0.),
@@ -320,6 +326,8 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
             is_focused: snap.active_focus == id,
             is_selected: selected == Some(id) || receiving,
             is_receiving: receiving,
+            is_slide_screen: snap.is_slide_screen(id),
+            is_viewing: active_remote == Some(id),
             accepts_crossing: !peer.layout_conflict || pos.is_some(),
             screen_off: peer.screen_off,
             origin_mm: pos.map_or((peer.origin_x_mm, peer.origin_y_mm), |d| d.live_mm),
@@ -466,35 +474,28 @@ impl UnbezelApp {
             return;
         }
         let theme = ui.theme();
-        let dark = theme.is_dark();
-        let pill_theme = Theme {
-            control_height_sm: 28.0,
-            radius: 14.0,
-            surface: if dark {
-                Color::hex(0x1D2535)
-            } else {
-                Color::hex(0xFFFFFF)
-            },
-            muted: if dark {
-                Color::hex(0x283550)
-            } else {
-                Color::hex(0xEEF3FF)
-            },
-            border_strong: Color::hex(0x284EF5).alpha(if dark { 0.55 } else { 0.36 }),
-            foreground: if dark {
-                Color::hex(0x8BB2FF)
-            } else {
-                Color::hex(0x284EF5)
-            },
-            ..theme
-        };
+        let pill_theme = seam_pill_theme(theme, false);
+        let slide_pill_theme = seam_pill_theme(theme, true);
         let mut focus_target: Option<String> = None;
         for m in midpoints {
-            let label = format!("切换键鼠到 {}", m.target_id);
+            let label = if m.is_slide {
+                if m.target_is_local {
+                    format!("返回 {}", m.target_id)
+                } else {
+                    format!("滑入 {} 画面", m.target_id)
+                }
+            } else {
+                format!("切换键鼠到 {}", m.target_id)
+            };
             let icon = if m.vertical {
                 IconName::ArrowLeftRight
             } else {
                 IconName::ChevronUpDown
+            };
+            let btn_theme = if m.is_slide {
+                slide_pill_theme
+            } else {
+                pill_theme
             };
             let (clicked, resp) = ui.key(
                 (
@@ -504,6 +505,7 @@ impl UnbezelApp {
                     m.gen_a,
                     m.gen_b,
                     m.target_id.as_str(),
+                    m.is_slide,
                     m.layout_sig,
                 ),
                 |ui| {
@@ -513,7 +515,7 @@ impl UnbezelApp {
                         .top(m.center.1 - 14.0)
                         .children_with_response(|ui| {
                             let mut hit = false;
-                            ui.with_theme(pill_theme, |ui| {
+                            ui.with_theme(btn_theme, |ui| {
                                 hit = ui
                                     .button(&label)
                                     .icon(icon)
@@ -612,16 +614,28 @@ impl UnbezelApp {
             } else {
                 CursorIcon::Grab
             });
+            let mode_suffix = if screen.is_local {
+                ""
+            } else if screen.is_viewing {
+                " · 画面中"
+            } else if screen.is_slide_screen {
+                " · 滑入本屏"
+            } else {
+                " · 实体邻屏"
+            };
             ui.tooltip(
                 response,
                 format!(
-                    "{}（{} × {} mm）· {} · {}",
+                    "{}（{} × {} mm）· {}{} · {}",
                     screen.id,
                     screen.size_mm.0.round() as i32,
                     screen.size_mm.1.round() as i32,
                     if screen.is_local { "本机" } else if screen.panel_number > 0 { "拖动整台设备" } else { "拖动排列" },
+                    mode_suffix,
                     if screen.screen_off {
                         "已息屏，亮屏后可切换键鼠"
+                    } else if screen.is_slide_screen {
+                        "双击滑入画面"
                     } else {
                         "双击切换键鼠"
                     }
@@ -900,9 +914,18 @@ impl UnbezelApp {
                 });
         }
 
+        if moving.is_none()
+            && let Some((_, sel)) = selected_reachable
+        {
+            let (cur_side, _, touching_local) = relative_side_and_align(sel, &boxes[0]);
+            if slide_tea_table_edge_conflict(&self.snap, sel, touching_local, cur_side) {
+                self.render_slide_edge_conflict_hint(ui);
+            }
+        }
+
         ui.row()
             .absolute()
-            .inset_x(16)
+            .inset_x(10)
             .bottom(10)
             .h(38)
             .items_center()
@@ -940,6 +963,49 @@ impl UnbezelApp {
             });
     }
 
+    fn render_slide_edge_conflict_hint(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let (warn, warn_bg, warn_border) = if theme.is_dark() {
+            (
+                Color::hex(0xFFC96F),
+                Color::hex(0x2E2212),
+                Color::hex(0x6E4E1F),
+            )
+        } else {
+            (
+                Color::hex(0x995700),
+                Color::hex(0xFFF7EA),
+                Color::hex(0xF2C785),
+            )
+        };
+        ui.row()
+            .absolute()
+            .inset_x(16)
+            .bottom(50)
+            .h(26)
+            .items_center()
+            .justify_center()
+            .children(|ui| {
+                let ((), resp) = ui
+                    .row()
+                    .px(10)
+                    .h(26)
+                    .gap(6)
+                    .rounded(10)
+                    .bg(warn_bg.alpha(0.96))
+                    .border(1, warn_border)
+                    .items_center()
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::Warning).size(13).text_color(warn);
+                        ui.text("与茶几停靠边相同，建议错开")
+                            .text_sm()
+                            .text_color(warn);
+                    });
+                self.delivery.block(resp.rect());
+            });
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn render_quick_position_dock(
         &mut self,
         ui: &mut Ui<'_>,
@@ -955,27 +1021,34 @@ impl UnbezelApp {
         let local = &boxes[0];
         let (cur_side, cur_align, touching_local) = relative_side_and_align(sel, local);
         let is_lr = matches!(cur_side, RelativeSide::Left | RelativeSide::Right);
+        let is_slide = sel.is_slide_screen;
+        let is_viewing = sel.is_viewing;
+        let compact_name_w = if ui.window_size().0 < 1060. { 78. } else { 128. };
         let mut requested: Option<(RelativeSide, EdgeAlign)> = None;
+        let mut slide_mode_request: Option<bool> = None;
+        let mut open_remote = false;
         let mut clear_selection = false;
 
         // Key the dock by (device_id, generation) so a peer reconnect cancels any held button press.
         let resp = ui.key(("quick_dock", sel.id.as_str(), generation), |ui| {
             let ((), resp) = ui
                 .row()
-                .px(10)
+                .px(8)
                 .h(36)
-                .gap(6)
+                .gap(4)
                 .rounded(12)
                 .bg(theme.surface.alpha(0.96))
                 .border(1, theme.border)
                 .items_center()
                 .children_with_response(|ui| {
                     ui.icon(sel.icon).size(15).text_color(brand_ink(&theme));
-                    ui.text(&sel.id)
-                        .text_sm()
-                        .font_semibold()
-                        .truncate()
-                        .tooltip(&sel.id);
+                    ui.row().max_w(compact_name_w).items_center().children(|ui| {
+                        ui.text(&sel.id)
+                            .text_sm()
+                            .font_semibold()
+                            .truncate()
+                            .tooltip(&sel.id);
+                    });
                     ui.text("·").text_sm().muted();
 
                     for (side, label, icon, tip) in [
@@ -1017,6 +1090,45 @@ impl UnbezelApp {
                         }
                     }
 
+                    ui.text("·").text_sm().muted();
+
+                    if dock_choice_button(
+                        ui,
+                        "实体邻屏",
+                        None,
+                        !is_slide,
+                        "实体邻屏：鼠标越过蓝线直接进入对方显示器",
+                    ) {
+                        slide_mode_request = Some(false);
+                    }
+                    if dock_choice_button(
+                        ui,
+                        "滑入本屏",
+                        None,
+                        is_slide,
+                        "滑入本屏：鼠标推过蓝线将对方画面滑入当前屏幕",
+                    ) {
+                        slide_mode_request = Some(true);
+                    }
+
+                    ui.text("·").text_sm().muted();
+
+                    let remote_label = if is_viewing { "回到画面" } else { "远程画面" };
+                    let remote_tip = if is_viewing {
+                        "回到当前正在查看的远程画面"
+                    } else {
+                        "打开该设备的远程画面"
+                    };
+                    if dock_choice_button(
+                        ui,
+                        remote_label,
+                        Some(IconName::Monitor),
+                        is_viewing,
+                        remote_tip,
+                    ) {
+                        open_remote = true;
+                    }
+
                     if ui
                         .button("取消选中")
                         .icon(IconName::Close)
@@ -1036,6 +1148,15 @@ impl UnbezelApp {
         if clear_selection {
             self.selected_peer_id = None;
             return;
+        }
+        if let Some(target_slide) = slide_mode_request
+            && self.snap.screen_generation(&sel.id) == Some(generation)
+            && let Some(cmd) = quick_dock_mode_toggle_command(&sel.id, is_slide, target_slide)
+        {
+            self.send(cmd);
+        }
+        if open_remote && self.snap.screen_generation(&sel.id) == Some(generation) {
+            self.open_remote_viewer(&sel.id);
         }
         if let Some((side, align)) = requested
             && self.snap.screen_generation(&sel.id) == Some(generation)
@@ -1078,6 +1199,76 @@ impl UnbezelApp {
             }
         }
     }
+}
+
+fn seam_pill_theme(theme: Theme, is_slide: bool) -> Theme {
+    if is_slide {
+        return Theme {
+            control_height_sm: 28.0,
+            radius: 14.0,
+            surface: Color::hex(0x284EF5),
+            muted: Color::hex(0x2144DD),
+            border_strong: Color::hex(0x1737C7),
+            foreground: Color::hex(0xFFFFFF),
+            ..theme
+        };
+    }
+    let dark = theme.is_dark();
+    Theme {
+        control_height_sm: 28.0,
+        radius: 14.0,
+        surface: if dark {
+            Color::hex(0x1D2535)
+        } else {
+            Color::hex(0xFFFFFF)
+        },
+        muted: if dark {
+            Color::hex(0x283550)
+        } else {
+            Color::hex(0xEEF3FF)
+        },
+        border_strong: Color::hex(0x284EF5).alpha(if dark { 0.55 } else { 0.36 }),
+        foreground: if dark {
+            Color::hex(0x8BB2FF)
+        } else {
+            Color::hex(0x284EF5)
+        },
+        ..theme
+    }
+}
+
+fn quick_dock_mode_toggle_command(
+    device_id: &str,
+    current_is_slide: bool,
+    target_is_slide: bool,
+) -> Option<UiCommand> {
+    (current_is_slide != target_is_slide).then(|| UiCommand::SetPeerSlideMode {
+        device_id: device_id.to_owned(),
+        enabled: target_is_slide,
+    })
+}
+
+fn relative_side_matches_edge(side: RelativeSide, edge: Edge) -> bool {
+    matches!(
+        (side, edge),
+        (RelativeSide::Left, Edge::Left)
+            | (RelativeSide::Right, Edge::Right)
+            | (RelativeSide::Top, Edge::Top)
+            | (RelativeSide::Bottom, Edge::Bottom)
+    )
+}
+
+fn slide_tea_table_edge_conflict(
+    snap: &AppSnapshot,
+    sel: &ScreenBox,
+    touching_local: bool,
+    cur_side: RelativeSide,
+) -> bool {
+    sel.is_slide_screen
+        && touching_local
+        && snap
+            .automatic_drawer_edge()
+            .is_some_and(|edge| relative_side_matches_edge(cur_side, edge))
 }
 
 fn dock_choice_button(
@@ -1363,16 +1554,58 @@ fn crossing_hint(boxes: &[ScreenBox]) -> (IconName, &'static str) {
         && (a.is_focused || b.is_focused)
     {
         let (from, to) = if a.is_focused { (a, b) } else { (b, a) };
+        let slide = slide_seam_direction(a, b).is_some();
+        let entering_slide = slide && to.is_slide_screen;
+        let exiting_slide = slide && from.is_slide_screen;
         if (from.origin_mm.0 + from.size_mm.0 - to.origin_mm.0).abs() <= SEAM_EPSILON_MM {
-            return (IconName::ArrowRight, "向右滑过蓝线即可跨屏");
+            return (
+                IconName::ArrowRight,
+                if entering_slide {
+                    "向右滑过双轨蓝线即可滑入画面"
+                } else if exiting_slide {
+                    "向右滑过双轨蓝线即可返回本机"
+                } else {
+                    "向右滑过蓝线即可跨屏"
+                },
+            );
         }
         if (to.origin_mm.0 + to.size_mm.0 - from.origin_mm.0).abs() <= SEAM_EPSILON_MM {
-            return (IconName::ArrowLeft, "向左滑过蓝线即可跨屏");
+            return (
+                IconName::ArrowLeft,
+                if entering_slide {
+                    "向左滑过双轨蓝线即可滑入画面"
+                } else if exiting_slide {
+                    "向左滑过双轨蓝线即可返回本机"
+                } else {
+                    "向左滑过蓝线即可跨屏"
+                },
+            );
         }
         if from.origin_mm.1 < to.origin_mm.1 {
-            return (IconName::ArrowDown, "向下滑过蓝线即可跨屏");
+            return (
+                IconName::ArrowDown,
+                if entering_slide {
+                    "向下滑过双轨蓝线即可滑入画面"
+                } else if exiting_slide {
+                    "向下滑过双轨蓝线即可返回本机"
+                } else {
+                    "向下滑过蓝线即可跨屏"
+                },
+            );
         }
-        return (IconName::ArrowUp, "向上滑过蓝线即可跨屏");
+        return (
+            IconName::ArrowUp,
+            if entering_slide {
+                "向上滑过双轨蓝线即可滑入画面"
+            } else if exiting_slide {
+                "向上滑过双轨蓝线即可返回本机"
+            } else {
+                "向上滑过蓝线即可跨屏"
+            },
+        );
+    }
+    if boxes.iter().any(|b| b.is_slide_screen) {
+        return (IconName::Layers, "滑过蓝线跨屏 · 双轨蓝线可滑入画面");
     }
     (IconName::ArrowLeftRight, "滑过蓝线即可跨屏")
 }
@@ -1808,8 +2041,8 @@ fn paint_screen(
         );
     }
 
-    // 3. Outer halo ring for Selected / Detached / Overlap / File-Drop states
-    if blocked || detached || screen.is_selected || screen.is_receiving {
+    // 3. Outer halo ring for Selected / Viewing / Detached / Overlap / File-Drop states
+    if blocked || detached || screen.is_selected || screen.is_receiving || screen.is_viewing {
         let halo_rect = Rect::new(rect.x - 3.5, rect.y - 3.5, rect.w + 7.0, rect.h + 7.0);
         let halo_r = radius + 3.5;
         let mut ring = Path::new();
@@ -1829,8 +2062,10 @@ fn paint_screen(
                 StrokeStyle::new(2.2).cap(LineCap::Round).dash(&dashes, 0.0),
                 blue,
             );
-        } else {
+        } else if screen.is_selected {
             p.stroke_path(&ring, StrokeStyle::new(2.0), blue);
+        } else {
+            p.stroke_path(&ring, StrokeStyle::new(2.0), blue.alpha(0.76));
         }
     }
 
@@ -2017,94 +2252,155 @@ struct HudSlot {
     compact: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenBadgeKind {
+    None,
+    Slide,
+    Viewing,
+}
+
+fn screen_badge_kind(screen: &ScreenBox) -> ScreenBadgeKind {
+    if screen.is_local || screen.panel_number > 1 {
+        return ScreenBadgeKind::None;
+    }
+    if screen.is_viewing {
+        ScreenBadgeKind::Viewing
+    } else if screen.is_slide_screen && !screen.screen_off {
+        ScreenBadgeKind::Slide
+    } else {
+        ScreenBadgeKind::None
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ScreenHudLayout {
     focus: Option<HudSlot>,
+    badge: Option<HudSlot>,
     plate: Option<HudSlot>,
     pointer_center: Option<Point>,
+}
+
+fn compute_focused_hud_layout(
+    glass: Rect,
+    top_y: f32,
+    bot_y: f32,
+    safe_h: f32,
+    has_badge: bool,
+) -> ScreenHudLayout {
+    let compact_focus = glass.w < 96.0 || safe_h < 54.0;
+    let compact_badge = glass.w < 78.0 || safe_h < 54.0;
+    let compact_plate = glass.w < 92.0 || safe_h < 54.0;
+    let focus_h = if compact_focus { 20.0 } else { 22.0 };
+    let badge_h = if compact_badge { 18.0 } else { 20.0 };
+    let plate_h = if compact_plate { 20.0 } else { 23.0 };
+    let gap = 4.0;
+
+    if safe_h >= focus_h + gap + plate_h {
+        let focus = HudSlot {
+            x_override: None,
+            y: top_y,
+            h: focus_h,
+            compact: compact_focus,
+        };
+        let plate = HudSlot {
+            x_override: None,
+            y: bot_y - plate_h,
+            h: plate_h,
+            compact: compact_plate,
+        };
+        let badge = (has_badge && safe_h >= focus_h + gap + badge_h + gap + plate_h).then_some(
+            HudSlot {
+                x_override: None,
+                y: focus.y + focus.h + gap,
+                h: badge_h,
+                compact: compact_badge,
+            },
+        );
+        let upper_bottom = badge.map_or(focus.y + focus.h, |b| b.y + b.h);
+        let mid_gap = plate.y - upper_bottom;
+        let pointer_center = (glass.w >= 96.0 && mid_gap >= 26.0).then_some((
+            glass.x + glass.w * 0.52,
+            (upper_bottom + plate.y) * 0.5,
+        ));
+        return ScreenHudLayout {
+            focus: Some(focus),
+            badge,
+            plate: Some(plate),
+            pointer_center,
+        };
+    }
+    // Tight vertical budget: prioritize focus badge and omit secondary plate.
+    if safe_h >= 16.0 && glass.w >= 20.0 {
+        let h = safe_h.min(20.0);
+        return ScreenHudLayout {
+            focus: Some(HudSlot {
+                x_override: None,
+                y: top_y + (safe_h - h) * 0.5,
+                h,
+                compact: true,
+            }),
+            badge: None,
+            plate: None,
+            pointer_center: None,
+        };
+    }
+    // When both top & bottom seam buttons pinch vertical space below 16px, shift the compact
+    // focus badge into the clear left wing beside the 28px centered seam button if room allows.
+    let side_w = (glass.w - 32.0) * 0.5;
+    if side_w >= 16.0 && glass.h >= 20.0 {
+        let h = 16.0_f32.min(glass.h - 4.0);
+        return ScreenHudLayout {
+            focus: Some(HudSlot {
+                x_override: Some(glass.x + ((side_w - h) * 0.5).max(2.0)),
+                y: glass.y + (glass.h - h) * 0.5,
+                h,
+                compact: true,
+            }),
+            badge: None,
+            plate: None,
+            pointer_center: None,
+        };
+    }
+    ScreenHudLayout {
+        focus: None,
+        badge: None,
+        plate: None,
+        pointer_center: None,
+    }
 }
 
 fn compute_screen_hud_layout(
     glass: Rect,
     is_focused: bool,
+    badge_kind: ScreenBadgeKind,
     top_seam_btn: bool,
     bottom_seam_btn: bool,
 ) -> ScreenHudLayout {
     let top_y = glass.y + if top_seam_btn { 14.0 } else { 6.0 };
     let bot_y = glass.y + glass.h - if bottom_seam_btn { 14.0 } else { 6.0 };
     let safe_h = (bot_y - top_y).max(0.0);
+    let has_badge = badge_kind != ScreenBadgeKind::None;
 
-    let compact_focus = glass.w < 96.0 || safe_h < 54.0;
+    if is_focused {
+        return compute_focused_hud_layout(glass, top_y, bot_y, safe_h, has_badge);
+    }
+
+    let compact_badge = glass.w < 78.0 || safe_h < 54.0;
     let compact_plate = glass.w < 92.0 || safe_h < 54.0;
-    let focus_h = if compact_focus { 20.0 } else { 22.0 };
+    let badge_h = if compact_badge { 18.0 } else { 20.0 };
     let plate_h = if compact_plate { 20.0 } else { 23.0 };
     let gap = 4.0;
 
-    if is_focused {
-        if safe_h >= focus_h + gap + plate_h {
-            let focus = HudSlot {
-                x_override: None,
-                y: top_y,
-                h: focus_h,
-                compact: compact_focus,
-            };
-            let plate = HudSlot {
-                x_override: None,
-                y: bot_y - plate_h,
-                h: plate_h,
-                compact: compact_plate,
-            };
-            let mid_gap = plate.y - (focus.y + focus.h);
-            let pointer_center = (glass.w >= 96.0 && mid_gap >= 26.0).then_some((
-                glass.x + glass.w * 0.52,
-                (focus.y + focus.h + plate.y) * 0.5,
-            ));
-            return ScreenHudLayout {
-                focus: Some(focus),
-                plate: Some(plate),
-                pointer_center,
-            };
-        }
-        // Tight vertical budget: prioritize focus badge and omit secondary plate.
-        if safe_h >= 16.0 && glass.w >= 20.0 {
-            let h = safe_h.min(20.0);
-            return ScreenHudLayout {
-                focus: Some(HudSlot {
-                    x_override: None,
-                    y: top_y + (safe_h - h) * 0.5,
-                    h,
-                    compact: true,
-                }),
-                plate: None,
-                pointer_center: None,
-            };
-        }
-        // When both top & bottom seam buttons pinch vertical space below 16px, shift the compact
-        // focus badge into the clear left wing beside the 28px centered seam button if room allows.
-        let side_w = (glass.w - 32.0) * 0.5;
-        if side_w >= 16.0 && glass.h >= 20.0 {
-            let h = 16.0_f32.min(glass.h - 4.0);
-            return ScreenHudLayout {
-                focus: Some(HudSlot {
-                    x_override: Some(glass.x + ((side_w - h) * 0.5).max(2.0)),
-                    y: glass.y + (glass.h - h) * 0.5,
-                    h,
-                    compact: true,
-                }),
-                plate: None,
-                pointer_center: None,
-            };
-        }
-        return ScreenHudLayout {
-            focus: None,
-            plate: None,
-            pointer_center: None,
-        };
-    }
-
     if safe_h >= plate_h {
+        let badge = (has_badge && safe_h >= badge_h + gap + plate_h).then_some(HudSlot {
+            x_override: None,
+            y: top_y,
+            h: badge_h,
+            compact: compact_badge,
+        });
         ScreenHudLayout {
             focus: None,
+            badge,
             plate: Some(HudSlot {
                 x_override: None,
                 y: bot_y - plate_h,
@@ -2117,6 +2413,7 @@ fn compute_screen_hud_layout(
         let h = safe_h.min(20.0);
         ScreenHudLayout {
             focus: None,
+            badge: None,
             plate: Some(HudSlot {
                 x_override: None,
                 y: top_y + (safe_h - h) * 0.5,
@@ -2128,6 +2425,7 @@ fn compute_screen_hud_layout(
     } else {
         ScreenHudLayout {
             focus: None,
+            badge: None,
             plate: None,
             pointer_center: None,
         }
@@ -2142,15 +2440,94 @@ fn paint_screen_hud(
     top_touching: bool,
     bottom_touching: bool,
 ) {
-    let layout = compute_screen_hud_layout(glass, screen.is_focused && screen.panel_number <= 1, top_touching, bottom_touching);
+    let badge_kind = screen_badge_kind(screen);
+    let layout = compute_screen_hud_layout(
+        glass,
+        screen.is_focused && screen.panel_number <= 1,
+        badge_kind,
+        top_touching,
+        bottom_touching,
+    );
     if let Some(slot) = layout.focus {
         paint_embedded_focus(p, glass, slot);
+    }
+    if let Some(slot) = layout.badge {
+        paint_embedded_badge(p, glass, slot, badge_kind);
     }
     if let Some((cx, cy)) = layout.pointer_center {
         paint_focus_pointer(p, cx, cy);
     }
     if let Some(slot) = layout.plate {
         paint_embedded_plate(p, screen, glass, slot, warn);
+    }
+}
+
+fn paint_embedded_badge(
+    p: &mut Painter<'_>,
+    glass: Rect,
+    slot: HudSlot,
+    kind: ScreenBadgeKind,
+) {
+    let (label, icon, bg, border, fg) = match kind {
+        ScreenBadgeKind::Viewing => (
+            "画面中",
+            IconName::Monitor,
+            Color::hex(0x284EF5).alpha(0.96),
+            Color::hex(0x9BB8FF).alpha(0.75),
+            Color::hex(0xFFFFFF),
+        ),
+        ScreenBadgeKind::Slide => (
+            "滑屏",
+            IconName::Layers,
+            Color::hex(0x13276E).alpha(0.80),
+            Color::hex(0x8BB2FF).alpha(0.55),
+            Color::hex(0xE9EEFF),
+        ),
+        ScreenBadgeKind::None => return,
+    };
+
+    if slot.compact {
+        let w = (slot.h + 2.0).min(glass.w - 4.0).max(16.0);
+        let px = glass.x + (glass.w - w) * 0.5;
+        let pill = Rect::new(px, slot.y, w, slot.h);
+        let r = (slot.h * 0.45).min(8.0);
+        p.rounded(pill, r, border);
+        p.rounded(
+            Rect::new(pill.x + 1., pill.y + 1., pill.w - 2., pill.h - 2.),
+            (r - 1.0).max(2.0),
+            bg,
+        );
+        let icon_s = (slot.h - 6.0).clamp(10.0, 12.0);
+        p.icon(
+            icon,
+            Rect::new(
+                pill.x + (pill.w - icon_s) * 0.5,
+                pill.y + (pill.h - icon_s) * 0.5,
+                icon_s,
+                icon_s,
+            ),
+            fg,
+        );
+    } else {
+        let font = Font::ui(10.5).bold();
+        let max_w = (glass.w - 8.0).max(24.0);
+        let pw = (p.measure(font, label) + 27.0).min(max_w);
+        let ph = slot.h;
+        let px = glass.x + (glass.w - pw) * 0.5;
+        let py = slot.y;
+        let r = ph * 0.5;
+        p.rounded(Rect::new(px, py, pw, ph), r, border);
+        p.rounded(
+            Rect::new(px + 1., py + 1., pw - 2., ph - 2.),
+            (r - 1.0).max(2.0),
+            bg,
+        );
+        p.icon(
+            icon,
+            Rect::new(px + 7.0, py + (ph - 12.0) * 0.5, 12.0, 12.0),
+            fg,
+        );
+        p.text(font, (px + 22.0, py + 3.5), label, fg);
     }
 }
 
@@ -2467,21 +2844,122 @@ fn compute_reachable_screens(boxes: &[ScreenBox]) -> Vec<bool> {
     visited
 }
 
-fn draw_touching_seam(
-    p: &mut Painter<'_>,
-    ba: &ScreenBox,
-    bb: &ScreenBox,
-    a: Rect,
-    b: Rect,
-    preview: bool,
-    dragging: bool,
-) -> Option<SeamMidpoint> {
-    let (canvas_w, canvas_h) = p.size();
-    let glow = Color::hex(0x284EF5);
-    let halo = Color::hex(0x5B8CFF).alpha(if preview { 0.54 } else { 0.34 });
-    let mut result = None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlideChevronDir {
+    Right,
+    Left,
+    Down,
+    Up,
+}
 
-    let mut seam = |from: Point, to: Point| {
+fn slide_seam_direction(ba: &ScreenBox, bb: &ScreenBox) -> Option<SlideChevronDir> {
+    let (local, slide) = if ba.is_local && bb.is_slide_screen {
+        (ba, bb)
+    } else if bb.is_local && ba.is_slide_screen {
+        (bb, ba)
+    } else {
+        return None;
+    };
+    let (lx0, ly0) = local.origin_mm;
+    let (lx1, ly1) = (lx0 + local.size_mm.0, ly0 + local.size_mm.1);
+    let (sx0, sy0) = slide.origin_mm;
+    let (sx1, sy1) = (sx0 + slide.size_mm.0, sy0 + slide.size_mm.1);
+    if (sx0 - lx1).abs() <= SEAM_EPSILON_MM {
+        Some(SlideChevronDir::Right)
+    } else if (sx1 - lx0).abs() <= SEAM_EPSILON_MM {
+        Some(SlideChevronDir::Left)
+    } else if (sy0 - ly1).abs() <= SEAM_EPSILON_MM {
+        Some(SlideChevronDir::Down)
+    } else if (sy1 - ly0).abs() <= SEAM_EPSILON_MM {
+        Some(SlideChevronDir::Up)
+    } else {
+        None
+    }
+}
+
+fn paint_slide_chevron(p: &mut Painter<'_>, (cx, cy): Point, dir: SlideChevronDir) {
+    let mut chevron = Path::new();
+    match dir {
+        SlideChevronDir::Right => {
+            chevron
+                .move_to(cx - 2.2, cy - 4.0)
+                .line_to(cx + 2.4, cy)
+                .line_to(cx - 2.2, cy + 4.0);
+        }
+        SlideChevronDir::Left => {
+            chevron
+                .move_to(cx + 2.2, cy - 4.0)
+                .line_to(cx - 2.4, cy)
+                .line_to(cx + 2.2, cy + 4.0);
+        }
+        SlideChevronDir::Down => {
+            chevron
+                .move_to(cx - 4.0, cy - 2.2)
+                .line_to(cx, cy + 2.4)
+                .line_to(cx + 4.0, cy - 2.2);
+        }
+        SlideChevronDir::Up => {
+            chevron
+                .move_to(cx - 4.0, cy + 2.2)
+                .line_to(cx, cy - 2.4)
+                .line_to(cx + 4.0, cy + 2.2);
+        }
+    }
+    p.stroke_path(
+        &chevron,
+        StrokeStyle::new(3.6).cap(LineCap::Round),
+        Color::hex(0x1631B8).alpha(0.75),
+    );
+    p.stroke_path(
+        &chevron,
+        StrokeStyle::new(1.8).cap(LineCap::Round),
+        Color::hex(0xFFFFFF).alpha(0.95),
+    );
+}
+
+fn paint_seam_track(
+    p: &mut Painter<'_>,
+    from: Point,
+    to: Point,
+    slide_dir: Option<SlideChevronDir>,
+    preview: bool,
+    show_mid_btn: bool,
+) {
+    let glow = Color::hex(0x284EF5);
+    let vertical = (from.0 - to.0).abs() < 1.0;
+    if let Some(dir) = slide_dir {
+        let (mx, my) = (from.0.midpoint(to.0), from.1.midpoint(to.1));
+        let seam_len = (to.0 - from.0).hypot(to.1 - from.1);
+        // Distinct dual-track cobalt slide seam communicating "push past edge to slide screen in".
+        p.line(
+            from,
+            to,
+            if preview { 17. } else { 12. },
+            Color::hex(0x4E7CFF).alpha(if preview { 0.52 } else { 0.34 }),
+        );
+        if vertical {
+            p.line((from.0 - 2.5, from.1), (to.0 - 2.5, to.1), 2.2, glow);
+            p.line((from.0 + 2.5, from.1), (to.0 + 2.5, to.1), 2.2, glow);
+        } else {
+            p.line((from.0, from.1 - 2.5), (to.0, to.1 - 2.5), 2.2, glow);
+            p.line((from.0, from.1 + 2.5), (to.0, to.1 + 2.5), 2.2, glow);
+        }
+        p.line(from, to, 1.5, Color::hex(0xDCE8FF).alpha(0.88));
+        if show_mid_btn {
+            if seam_len >= 76.0 {
+                for frac in [0.20_f32, 0.80_f32] {
+                    let pt = (
+                        from.0 + (to.0 - from.0) * frac,
+                        from.1 + (to.1 - from.1) * frac,
+                    );
+                    paint_slide_chevron(p, pt, dir);
+                }
+            }
+        } else if seam_len >= 24.0 {
+            paint_slide_chevron(p, (mx, my), dir);
+        }
+    } else {
+        let halo = Color::hex(0x5B8CFF).alpha(if preview { 0.54 } else { 0.34 });
         p.line(from, to, if preview { 13. } else { 8. }, halo);
         p.line(from, to, 3.0, glow);
         // Subtle luminous center highlight inside the blue bridge
@@ -2494,27 +2972,47 @@ fn draw_touching_seam(
             from.1 + (to.1 - from.1) * 0.75,
         );
         p.line(mid_a, mid_b, 1.4, Color::hex(0xFFFFFF).alpha(0.62));
+    }
+}
 
+fn draw_touching_seam(
+    p: &mut Painter<'_>,
+    ba: &ScreenBox,
+    bb: &ScreenBox,
+    a: Rect,
+    b: Rect,
+    preview: bool,
+    dragging: bool,
+) -> Option<SeamMidpoint> {
+    let (canvas_w, canvas_h) = p.size();
+    let slide_dir = slide_seam_direction(ba, bb);
+    let mut result = None;
+
+    let mut seam = |from: Point, to: Point| {
         let (mx, my) = (from.0.midpoint(to.0), from.1.midpoint(to.1));
         let vertical = (from.0 - to.0).abs() < 1.0;
-        if !dragging
+        let show_mid_btn = !dragging
             && (from.0 - to.0).abs() + (from.1 - to.1).abs() > 42.0
             && seam_button_allowed(a, b, vertical)
             && mx >= 18.0
             && mx <= canvas_w - 18.0
             && my >= 48.0
-            && my <= canvas_h - 52.0
-        {
+            && my <= canvas_h - 52.0;
+
+        paint_seam_track(p, from, to, slide_dir, preview, show_mid_btn);
+
+        if show_mid_btn {
             // Subtle outer glow ring behind the real focusable CPUI seam switch button
             p.rounded(
                 Rect::new(mx - 16.5, my - 16.5, 33.0, 33.0),
                 16.5,
-                Color::hex(0x4E7CFF).alpha(0.20),
+                Color::hex(0x4E7CFF).alpha(if slide_dir.is_some() { 0.30 } else { 0.20 }),
             );
             let target = if ba.is_focused { bb } else { ba };
             result = Some(SeamMidpoint {
                 center: (mx, my),
                 vertical,
+                is_slide: slide_dir.is_some(),
                 target_id: target.id.clone(),
                 target_is_local: target.is_local,
                 target_gen: target.generation,
@@ -2590,6 +3088,8 @@ mod tests {
             is_focused: false,
             is_selected: false,
             is_receiving: false,
+            is_slide_screen: false,
+            is_viewing: false,
             accepts_crossing,
             screen_off: false,
             origin_mm: origin,
@@ -2813,7 +3313,8 @@ mod tests {
     fn compact_hud_layout_never_overlaps_and_honors_bottom_seam_clearance() {
         // 920x620 @ 70% zoom, vertically stacked identical displays (~48px glass height each)
         let compact = Rect::new(0.0, 0.0, 96.0, 48.0);
-        let lower_focused = compute_screen_hud_layout(compact, true, true, false);
+        let lower_focused =
+            compute_screen_hud_layout(compact, true, ScreenBadgeKind::None, true, false);
         let focus = lower_focused.focus.expect("focus badge must stay visible");
         assert!(
             lower_focused.plate.is_none(),
@@ -2821,7 +3322,8 @@ mod tests {
         );
         assert!(focus.y >= 14.0, "focus badge must clear top seam: {focus:?}");
 
-        let upper_unfocused = compute_screen_hud_layout(compact, false, false, true);
+        let upper_unfocused =
+            compute_screen_hud_layout(compact, false, ScreenBadgeKind::None, false, true);
         let plate = upper_unfocused.plate.expect("plate should stay visible");
         assert!(
             plate.y + plate.h <= compact.h - 14.0 + 0.01,
@@ -2854,7 +3356,13 @@ mod tests {
                 (r_mid.w - bezel * 2.).max(8.),
                 (r_mid.h - bezel * 2.).max(8.),
             );
-            let hud = compute_screen_hud_layout(glass, true, has_top_btn, has_bot_btn);
+            let hud = compute_screen_hud_layout(
+                glass,
+                true,
+                ScreenBadgeKind::None,
+                has_top_btn,
+                has_bot_btn,
+            );
             let f = hud.focus.expect("focused middle screen keeps a focus cue");
             if has_top_btn {
                 let top_btn_bottom = r_mid.y + 14.0;
@@ -2874,11 +3382,189 @@ mod tests {
 
         // Full-size focused display fits focus, center pointer, and plate without overlap
         let full = Rect::new(0.0, 0.0, 180.0, 120.0);
-        let full_layout = compute_screen_hud_layout(full, true, false, false);
+        let full_layout =
+            compute_screen_hud_layout(full, true, ScreenBadgeKind::None, false, false);
         let f = full_layout.focus.unwrap();
         let pl = full_layout.plate.unwrap();
         let (_, ptr_y) = full_layout.pointer_center.unwrap();
         assert!(f.y + f.h + 4.0 <= pl.y);
         assert!(ptr_y > f.y + f.h + 8.0 && ptr_y < pl.y - 8.0);
+    }
+
+    #[test]
+    fn slide_seam_direction_and_crossing_hint_distinguish_slide_peers() {
+        let mut local = mk_box("local", (0.0, 0.0), (310.0, 195.0), true);
+        local.is_focused = true;
+
+        let physical_right = mk_box("studio", (310.0, 0.0), (310.0, 195.0), true);
+        assert_eq!(slide_seam_direction(&local, &physical_right), None);
+        assert_eq!(
+            crossing_hint(&[local.clone(), physical_right]).1,
+            "向右滑过蓝线即可跨屏"
+        );
+
+        for (origin, expected_dir, expected_hint) in [
+            ((310.0, 0.0), SlideChevronDir::Right, "向右滑过双轨蓝线即可滑入画面"),
+            ((-310.0, 0.0), SlideChevronDir::Left, "向左滑过双轨蓝线即可滑入画面"),
+            ((0.0, 195.0), SlideChevronDir::Down, "向下滑过双轨蓝线即可滑入画面"),
+            ((0.0, -195.0), SlideChevronDir::Up, "向上滑过双轨蓝线即可滑入画面"),
+        ] {
+            let mut slide_peer = mk_box("remote", origin, (310.0, 195.0), true);
+            slide_peer.is_slide_screen = true;
+            assert_eq!(slide_seam_direction(&local, &slide_peer), Some(expected_dir));
+            assert_eq!(slide_seam_direction(&slide_peer, &local), Some(expected_dir));
+            assert_eq!(crossing_hint(&[local.clone(), slide_peer]).1, expected_hint);
+        }
+
+        // Peer-to-peer seam does not render a local slide seam.
+        let mut peer_a = mk_box("a", (310.0, 0.0), (310.0, 195.0), true);
+        peer_a.is_slide_screen = true;
+        let mut peer_b = mk_box("b", (620.0, 0.0), (310.0, 195.0), true);
+        peer_b.is_slide_screen = true;
+        assert_eq!(slide_seam_direction(&peer_a, &peer_b), None);
+    }
+
+    #[test]
+    fn screen_badge_kind_and_hud_layout_avoid_overlap() {
+        let local = mk_box("local", (0.0, 0.0), (310.0, 195.0), true);
+        assert_eq!(screen_badge_kind(&local), ScreenBadgeKind::None);
+
+        let mut peer = mk_box("studio", (310.0, 0.0), (310.0, 195.0), true);
+        assert_eq!(screen_badge_kind(&peer), ScreenBadgeKind::None);
+
+        peer.is_slide_screen = true;
+        assert_eq!(screen_badge_kind(&peer), ScreenBadgeKind::Slide);
+
+        peer.screen_off = true;
+        assert_eq!(screen_badge_kind(&peer), ScreenBadgeKind::None);
+
+        peer.is_viewing = true;
+        assert_eq!(screen_badge_kind(&peer), ScreenBadgeKind::Viewing);
+
+        peer.panel_number = 2;
+        assert_eq!(screen_badge_kind(&peer), ScreenBadgeKind::None);
+
+        // Full focused glass stacks focus -> badge -> pointer -> plate with clean separation.
+        let glass = Rect::new(0.0, 0.0, 200.0, 140.0);
+        let focused = compute_screen_hud_layout(glass, true, ScreenBadgeKind::Viewing, false, false);
+        let f = focused.focus.expect("focus slot");
+        let b = focused.badge.expect("badge slot");
+        let pl = focused.plate.expect("plate slot");
+        assert!(f.y + f.h + 4.0 <= b.y + 0.01);
+        assert!(b.y + b.h + 4.0 <= pl.y + 0.01);
+        if let Some((_, py)) = focused.pointer_center {
+            assert!(py > b.y + b.h && py < pl.y);
+        }
+
+        // Unfocused glass places badge cleanly at top honoring top seam clearance.
+        let unfocused = compute_screen_hud_layout(
+            Rect::new(0.0, 0.0, 140.0, 88.0),
+            false,
+            ScreenBadgeKind::Slide,
+            true,
+            false,
+        );
+        let b = unfocused.badge.expect("unfocused badge slot");
+        let pl = unfocused.plate.expect("unfocused plate slot");
+        assert!(b.y >= 14.0, "badge must clear top seam button: {b:?}");
+        assert!(b.y + b.h + 4.0 <= pl.y + 0.01);
+    }
+
+    #[test]
+    fn quick_dock_mode_toggle_and_tea_table_edge_conflict_hint() {
+        use crate::config::DrawerMode;
+        use crate::state::CircleInfo;
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+
+        // Mode toggle emits SetPeerSlideMode only when switching to the opposite mode.
+        assert!(quick_dock_mode_toggle_command("Studio", false, false).is_none());
+        assert!(quick_dock_mode_toggle_command("Studio", true, true).is_none());
+        assert!(matches!(
+            quick_dock_mode_toggle_command("Studio", false, true),
+            Some(UiCommand::SetPeerSlideMode { device_id, enabled: true }) if device_id == "Studio"
+        ));
+        assert!(matches!(
+            quick_dock_mode_toggle_command("Studio", true, false),
+            Some(UiCommand::SetPeerSlideMode { device_id, enabled: false }) if device_id == "Studio"
+        ));
+
+        let local_dev = DeviceInfo::new(
+            DeviceId::new("Mac"),
+            "Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1920, 1080, 15.6, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let mut snap = AppSnapshot {
+            local_device: Some(local_dev),
+            circles: vec![CircleInfo {
+                circle_id: "tea:home".into(),
+                name: "我家".into(),
+                ..Default::default()
+            }],
+            table_drawer_edge: "right".into(),
+            table_drawer_mode: DrawerMode::Smart,
+            ..Default::default()
+        };
+
+        let mut right_peer = mk_box("Studio", (310.0, 0.0), (310.0, 195.0), true);
+        // Physical peer does not conflict with Tea Table drawer edge.
+        assert!(!slide_tea_table_edge_conflict(&snap, &right_peer, true, RelativeSide::Right));
+
+        // SlideScreen peer on the same edge as enabled Tea Table drawer triggers conflict hint.
+        right_peer.is_slide_screen = true;
+        assert!(slide_tea_table_edge_conflict(&snap, &right_peer, true, RelativeSide::Right));
+        // Not directly touching local -> no conflict.
+        assert!(!slide_tea_table_edge_conflict(&snap, &right_peer, false, RelativeSide::Right));
+        // Different edge -> no conflict.
+        assert!(!slide_tea_table_edge_conflict(&snap, &right_peer, true, RelativeSide::Left));
+
+        // Drawer disabled or no circles -> no conflict.
+        snap.table_drawer_mode = DrawerMode::Off;
+        assert!(!slide_tea_table_edge_conflict(&snap, &right_peer, true, RelativeSide::Right));
+        snap.table_drawer_mode = DrawerMode::Smart;
+        snap.circles.clear();
+        assert!(!slide_tea_table_edge_conflict(&snap, &right_peer, true, RelativeSide::Right));
+    }
+
+    #[test]
+    fn paint_stage_renders_slide_seam_midpoint_with_is_slide_flag() {
+        struct StageCanvasProbe {
+            boxes: Vec<ScreenBox>,
+            reach: Vec<bool>,
+            midpoints: Vec<SeamMidpoint>,
+        }
+        impl cpui::App for StageCanvasProbe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let boxes = &self.boxes;
+                let reach = &self.reach;
+                let midpoints = &mut self.midpoints;
+                ui.canvas(Sizing::FILL, 320.0).paint(|p| {
+                    let view = Transform::fit(boxes, p.size(), 100);
+                    *midpoints = paint_stage(p, boxes, reach, view, None, false, &[], &[]);
+                });
+            }
+        }
+
+        let mut local = mk_box("local", (0.0, 0.0), (310.0, 195.0), true);
+        local.is_focused = true;
+        let mut slide_peer = mk_box("Studio", (310.0, 0.0), (310.0, 195.0), true);
+        slide_peer.is_slide_screen = true;
+        slide_peer.is_viewing = true;
+        let boxes = vec![local, slide_peer];
+        let reach = compute_reachable_screens(&boxes);
+
+        let mut ctx = cpui::Context::new(crate::unbezel_theme());
+        let mut surface = cpui::Offscreen::new(860.0, 320.0, 1.0).unwrap();
+        let mut probe = StageCanvasProbe {
+            boxes,
+            reach,
+            midpoints: Vec::new(),
+        };
+        ctx.frame(&mut surface, &mut probe);
+        assert_eq!(probe.midpoints.len(), 1);
+        assert!(probe.midpoints[0].is_slide);
+        assert_eq!(probe.midpoints[0].target_id, "Studio");
     }
 }
