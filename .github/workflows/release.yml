@@ -192,11 +192,11 @@ jobs:
     needs: [build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        修复 Windows 远程查看/控制 MacBook Pro（及非 16 对齐分辨率）画面卡顿与「从上到下刷新到一半」问题：
+        全新桌面「手机小窗」体验 + Android 内置增强模式 60fps 硬件 USP 实时串流与底层键鼠触控注入：
 
-        • 修复 Windows Media Foundation 硬解显示裁剪（Aperture）与 Compositor 同步：解析 `MF_MT_MINIMUM_DISPLAY_APERTURE` / `MF_MT_GEOMETRIC_APERTURE`，为 D3D11 VideoProcessor 配置 1:1 `SourceRect` / `DestRect` / `OutputTargetRect` 硬件裁剪（同时兼容 CPU 回退路径与接收端对齐裁剪），解决 `3342×2160` 等非 16 对齐分辨率解码输出尺寸不匹配导致整帧视频被丢弃、静态精修从上到下覆盖黑屏/旧画面的问题。
-        • 消除 Windows 端每帧 28.8 MB Staging 纹理分配卡顿与异步尾帧滞留：为 `WinMfVideoDecoder` 接入复用 `StagingTextureCache`；放宽异步硬解首帧/流变更与稳态等待窗口并新增非阻塞 `poll_output()` 轮询，确保尾帧及时落入 Compositor，首帧丢失或多块视频残缺时立即请求关键帧恢复。
-        • 优化 Mac 采图色域一致性、GPU 快路径与静止关键帧补发：macOS `ScreenCaptureKit` BGRA 采图统一输出 `sRGB` 色域消除精修色差跳变；`AutoHybrid` 超大帧回退视频后自动切入零拷贝 GPU 快路径；精修速率提升至 96 tiles/帧并在静止窗口支持即时响应远端 `REQUEST_KEYFRAME`。
+        • 桌面端「手机小窗（边缘滑出抽屉 / 独立置顶小窗）」：2D 画布支持将 Android/iOS 手机配置为「滑出小窗」，鼠标推过接缝不再铺满整屏，而是从对应停靠边平滑滑出紧凑悬浮抽屉（保留约 75% 桌面可见，未固定时移出 380 ms 自动收起，支持固定与零断流「切为窗口」至 404×820 置顶独立手机小窗）；共用 42 px 底部快捷导航栏（返回 / 主页 / 最近任务 / 通知栏 / 亮屏 / 锁屏 / 文本输入）与画布右键直连返回。
+        • Android 内置「增强模式」零弹窗 60fps 硬件 USP 串流：无需安装第三方工具或每次点击 MediaProjection 录屏弹窗，本机无线调试通知栏配对一次（或 Root 一键拉起）即可运行内置 `UnbezelShellDaemon`；支持 `MediaCodec` H.264/HEVC 硬件低延迟编码经抽象 Unix Socket 零 JNI 拷贝直入加密 USP 通道，横竖屏旋转自动无缝重连并适配窗口比例。
+        • Android 持久化底层 `InputManager` 注入与语义自动化：增强模式就绪时通过持久输入通道实时注入连续触控拖拽、双轴滚轮、完整物理键盘/修饰键、Unicode 文本与息屏唤醒/锁屏；同步补充 Android 无障碍/增强双模式控件树与节点操作及 CLI / MCP 能力。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
