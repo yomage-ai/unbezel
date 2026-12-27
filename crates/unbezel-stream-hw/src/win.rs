@@ -248,6 +248,8 @@ mod ffi {
         Ok((device, context, adapter_luid))
     }
 
+    type StagingTextureCache = Arc<Mutex<Option<(u32, u32, PixelFormat, ID3D11Texture2D)>>>;
+
     pub(super) struct D3d11SurfaceInner {
         texture: ID3D11Texture2D,
         context: Arc<Mutex<ID3D11DeviceContext>>,
@@ -257,8 +259,11 @@ mod ffi {
         pixel_format: PixelFormat,
         adapter_luid: u64,
         shared_handle: usize,
-        /// Optional pool lifetime token so `GpuNv12ToBgra` knows when downstream has released this
-        /// GPU texture (`Arc::strong_count == 1`).
+        /// Optional shared reusable `D3D11_USAGE_STAGING` texture cache so CPU readbacks do not
+        /// allocate and destroy a 19.8 MB staging texture on every frame.
+        staging_cache: Option<StagingTextureCache>,
+        /// Optional pool lifetime token so `DxgiCaptureInner` / `GpuNv12ToBgra` knows when
+        /// downstream has released this GPU texture (`Arc::strong_count == 1`).
         _pool_token: Option<Arc<()>>,
     }
 
@@ -279,6 +284,7 @@ mod ffi {
             pixel_format: PixelFormat,
             adapter_luid: u64,
             shared_handle: usize,
+            staging_cache: Option<StagingTextureCache>,
             pool_token: Option<Arc<()>>,
         ) -> Self {
             Self {
@@ -290,6 +296,7 @@ mod ffi {
                 pixel_format,
                 adapter_luid,
                 shared_handle,
+                staging_cache,
                 _pool_token: pool_token,
             }
         }
@@ -418,15 +425,7 @@ mod ffi {
             }
         }
 
-        fn read_pixels_into(&self, dst: &mut [u8], swap_rb: bool) -> HwResult<()> {
-            let needed = PixelFormat::bgra_byte_len(self.width, self.height)?;
-            if dst.len() < needed {
-                return Err(HwError::InvalidInput(format!(
-                    "destination buffer too small: need {needed}, got {}",
-                    dst.len()
-                )));
-            }
-
+        fn create_staging_texture(&self) -> HwResult<ID3D11Texture2D> {
             let dxgi_format = match self.pixel_format {
                 PixelFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
                 PixelFormat::Nv12 => DXGI_FORMAT_NV12,
@@ -456,25 +455,65 @@ mod ffi {
                     .CreateTexture2D(&raw const staging_desc, None, Some(&raw mut staging))
             }
             .map_err(|e| map_win_err("CreateTexture2D staging failed", &e))?;
-            let staging = staging
-                .ok_or_else(|| HwError::Surface("staging texture creation returned null".into()))?;
+            staging.ok_or_else(|| HwError::Surface("staging texture creation returned null".into()))
+        }
 
+        fn copy_and_read_via_staging(
+            &self,
+            staging: &ID3D11Texture2D,
+            dst: &mut [u8],
+            swap_rb: bool,
+        ) -> HwResult<()> {
             let ctx = self
                 .context
                 .lock()
                 .map_err(|_| HwError::Surface("D3D11 context mutex poisoned".to_owned()))?;
             // SAFETY: Both textures are created on `self.device` with matching dimensions/format.
-            unsafe { ctx.CopyResource(&staging, &self.texture) };
+            unsafe { ctx.CopyResource(staging, &self.texture) };
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             // SAFETY: `staging` has `D3D11_USAGE_STAGING` + `D3D11_CPU_ACCESS_READ`.
-            unsafe { ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped)) }
+            unsafe { ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped)) }
                 .map_err(|e| map_win_err("ID3D11DeviceContext::Map failed", &e))?;
 
-            let copy_res = self.convert_mapped_surface(&mapped, &mut dst[..needed], swap_rb);
+            let copy_res = self.convert_mapped_surface(&mapped, dst, swap_rb);
             // SAFETY: Always unmap paired with `Map`.
-            unsafe { ctx.Unmap(&staging, 0) };
+            unsafe { ctx.Unmap(staging, 0) };
             copy_res
+        }
+
+        fn read_pixels_into(&self, dst: &mut [u8], swap_rb: bool) -> HwResult<()> {
+            let needed = PixelFormat::bgra_byte_len(self.width, self.height)?;
+            if dst.len() < needed {
+                return Err(HwError::InvalidInput(format!(
+                    "destination buffer too small: need {needed}, got {}",
+                    dst.len()
+                )));
+            }
+
+            if let Some(cache) = self.staging_cache.as_ref() {
+                // Lock order: `staging_cache` BEFORE `self.context` (never inverted).
+                let mut guard = cache
+                    .lock()
+                    .map_err(|_| HwError::Surface("D3D11 staging cache mutex poisoned".into()))?;
+                let needs_create = match guard.as_ref() {
+                    Some((w, h, fmt, _)) => {
+                        *w != self.width || *h != self.height || *fmt != self.pixel_format
+                    }
+                    None => true,
+                };
+                if needs_create {
+                    let fresh = self.create_staging_texture()?;
+                    *guard = Some((self.width, self.height, self.pixel_format, fresh));
+                }
+                let (_, _, _, staging) = guard
+                    .as_ref()
+                    .expect("staging cache populated immediately above");
+                return self.copy_and_read_via_staging(staging, &mut dst[..needed], swap_rb);
+            }
+
+            let staging = self.create_staging_texture()?;
+            self.copy_and_read_via_staging(&staging, &mut dst[..needed], swap_rb)
         }
     }
 
@@ -563,9 +602,20 @@ mod ffi {
         }
     }
 
+    struct DxgiDesktopSlot {
+        texture: ID3D11Texture2D,
+        shared_handle: usize,
+        width: u32,
+        height: u32,
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        token: Arc<()>,
+    }
+
     pub(super) struct DxgiCaptureInner {
-        // Drop order: duplication -> context -> device (children before parent device).
+        // Drop order: duplication -> pool/staging -> context -> device (children before parent device).
         duplication: IDXGIOutputDuplication,
+        desktop_pool: Vec<DxgiDesktopSlot>,
+        staging_cache: StagingTextureCache,
         context: Arc<Mutex<ID3D11DeviceContext>>,
         device: ID3D11Device,
         adapter_luid: u64,
@@ -606,6 +656,8 @@ mod ffi {
 
             Ok(Self {
                 duplication,
+                desktop_pool: Vec::with_capacity(3),
+                staging_cache: Arc::new(Mutex::new(None)),
                 context: Arc::new(Mutex::new(context)),
                 device,
                 adapter_luid,
@@ -699,9 +751,8 @@ mod ffi {
             (dirty_rects, move_rects)
         }
 
-        fn copy_desktop_texture(
-            &self,
-            desktop_tex: &ID3D11Texture2D,
+        fn create_shared_desktop_texture(
+            device: &ID3D11Device,
             src_desc: &D3D11_TEXTURE2D_DESC,
         ) -> HwResult<(ID3D11Texture2D, usize)> {
             // Copy desktop frame into an owned GPU texture so `ReleaseFrame()` can run immediately.
@@ -723,21 +774,16 @@ mod ffi {
                 MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
             };
             let mut owned_tex: Option<ID3D11Texture2D> = None;
-            // SAFETY: Valid texture descriptor on `self.device`.
+            // SAFETY: Valid texture descriptor on `device`.
             let created_shared = unsafe {
-                self.device
-                    .CreateTexture2D(&raw const copy_desc, None, Some(&raw mut owned_tex))
+                device.CreateTexture2D(&raw const copy_desc, None, Some(&raw mut owned_tex))
             }
             .is_ok();
             if !created_shared {
                 copy_desc.MiscFlags = 0;
                 // SAFETY: Fallback without cross-device shared flag on virtual adapters.
                 unsafe {
-                    self.device.CreateTexture2D(
-                        &raw const copy_desc,
-                        None,
-                        Some(&raw mut owned_tex),
-                    )
+                    device.CreateTexture2D(&raw const copy_desc, None, Some(&raw mut owned_tex))
                 }
                 .map_err(|e| map_win_err("CreateTexture2D GPU copy failed", &e))?;
             }
@@ -753,12 +799,61 @@ mod ffi {
             } else {
                 0
             };
+            Ok((owned_tex, shared_handle))
+        }
+
+        fn copy_desktop_texture(
+            device: &ID3D11Device,
+            context: &Arc<Mutex<ID3D11DeviceContext>>,
+            desktop_pool: &mut Vec<DxgiDesktopSlot>,
+            desktop_tex: &ID3D11Texture2D,
+            src_desc: &D3D11_TEXTURE2D_DESC,
+        ) -> HwResult<(ID3D11Texture2D, usize, Option<Arc<()>>)> {
+            const MAX_POOL_SLOTS: usize = 3;
+
+            // Drop stale pool entries if monitor resolution or format changed.
+            if desktop_pool.first().is_some_and(|s| {
+                s.width != src_desc.Width
+                    || s.height != src_desc.Height
+                    || s.format != src_desc.Format
+            }) {
+                desktop_pool.clear();
+            }
+
+            // Reuse an idle pooled shared GPU texture (`Arc::strong_count == 1`) so 60 fps
+            // desktop capture performs zero 19.8 MB VRAM allocations per frame.
+            let (owned_tex, shared_handle, pool_token) = if let Some(slot) = desktop_pool
+                .iter()
+                .find(|s| Arc::strong_count(&s.token) == 1)
             {
-                let ctx = self
-                    .context
+                (
+                    slot.texture.clone(),
+                    slot.shared_handle,
+                    Some(Arc::clone(&slot.token)),
+                )
+            } else {
+                let (owned_tex, shared_handle) =
+                    Self::create_shared_desktop_texture(device, src_desc)?;
+                if desktop_pool.len() < MAX_POOL_SLOTS {
+                    let token = Arc::new(());
+                    desktop_pool.push(DxgiDesktopSlot {
+                        texture: owned_tex.clone(),
+                        shared_handle,
+                        width: src_desc.Width,
+                        height: src_desc.Height,
+                        format: src_desc.Format,
+                        token: Arc::clone(&token),
+                    });
+                    (owned_tex, shared_handle, Some(token))
+                } else {
+                    (owned_tex, shared_handle, None)
+                }
+            };
+            {
+                let ctx = context
                     .lock()
                     .map_err(|_| HwError::Surface("D3D11 context mutex poisoned".to_owned()))?;
-                // SAFETY: Both textures live on `self.device` with identical dimensions/format;
+                // SAFETY: Both textures live on `device` with identical dimensions/format;
                 // immediate context access is serialized with all `D3d11SurfaceInner` readbacks.
                 unsafe {
                     ctx.CopyResource(&owned_tex, desktop_tex);
@@ -768,7 +863,7 @@ mod ffi {
                     }
                 }
             }
-            Ok((owned_tex, shared_handle))
+            Ok((owned_tex, shared_handle, pool_token))
         }
 
         pub(super) fn next_frame(&mut self, timeout_ms: u32) -> HwResult<DxgiCapturedRaw> {
@@ -810,7 +905,13 @@ mod ffi {
                 &mut self.move_buf,
                 info.TotalMetadataBufferSize as usize,
             );
-            let (owned_tex, shared_handle) = self.copy_desktop_texture(&desktop_tex, &src_desc)?;
+            let (owned_tex, shared_handle, pool_token) = Self::copy_desktop_texture(
+                &self.device,
+                &self.context,
+                &mut self.desktop_pool,
+                &desktop_tex,
+                &src_desc,
+            )?;
 
             let is_idle =
                 info.AccumulatedFrames == 0 && dirty_rects.is_empty() && move_rects.is_empty();
@@ -825,7 +926,8 @@ mod ffi {
                     PixelFormat::Bgra8,
                     self.adapter_luid,
                     shared_handle,
-                    None,
+                    Some(Arc::clone(&self.staging_cache)),
+                    pool_token,
                 ),
                 dirty_rects,
                 move_rects,
@@ -2421,6 +2523,7 @@ mod ffi {
                 PixelFormat::Bgra8,
                 adapter_luid,
                 slot.shared_handle,
+                None,
                 slot_idx.map(|_| Arc::clone(&slot.token)),
             ))
         }
@@ -2826,6 +2929,7 @@ mod ffi {
                     PixelFormat::Bgra8,
                     self.adapter_luid,
                     0,
+                    None,
                     None,
                 )),
                 width: self.width,

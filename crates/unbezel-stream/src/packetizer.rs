@@ -20,7 +20,7 @@ use unbezel_stream_transport::{MediaDatagramTransport, PacketBuf, TransportError
 use crate::error::{StreamError, StreamResult};
 
 /// Maximum time we will wait on transient local TX queue/pool pressure before failing.
-const TX_BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(50);
+const TX_BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Aligns a symbol stride up to 64 bytes for cache-line and SIMD efficiency.
 #[inline]

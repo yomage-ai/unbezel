@@ -407,7 +407,7 @@ impl SenderConfig {
                 poll_timeout: Duration::from_millis(5),
             },
             enable_pacer: false,
-            pool_capacity: 512,
+            pool_capacity: 2048,
             preferred_slices_per_frame: DEFAULT_PREFERRED_SLICES_PER_FRAME,
             chroma_format: ChromaFormat::Yuv420,
             bit_depth: BitDepth::Bit8,
@@ -504,7 +504,7 @@ impl ReceiverConfig {
             fps,
             compositor_pixel_format: HybridPixelFormat::Bgra8,
             stream_id: 0,
-            reassembler_slots: 16,
+            reassembler_slots: 64,
             max_symbol_bytes: 8_952,
             max_fec_data_k: MAX_DATA_K,
             max_fec_parity_m: MAX_PARITY_M,
@@ -514,7 +514,7 @@ impl ReceiverConfig {
             poll_mode: PollMode::Blocking {
                 poll_timeout: Duration::from_millis(5),
             },
-            pool_capacity: 512,
+            pool_capacity: 2048,
         }
     }
 

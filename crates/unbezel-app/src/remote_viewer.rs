@@ -1897,7 +1897,9 @@ fn render_interactive_frame_surface(
     max_h: f32,
     commands: &mut Vec<UiCommand>,
 ) {
-    if let Some(ref err) = viewer.last_error {
+    if let Some(err) = viewer.last_error.clone() {
+        let can_retry = !viewer.is_usp_active() && viewer.target.is_some();
+        let mut retry_clicked = false;
         ui.row()
             .w_fill()
             .px(12)
@@ -1911,14 +1913,21 @@ fn render_interactive_frame_surface(
                 ui.icon(IconName::Warning)
                     .size(16)
                     .text_color(Color::hex(0xFCA5A5));
-                ui.text(err)
+                ui.text(&err)
                     .text_sm()
                     .text_color(Color::hex(0xFEE2E2))
                     .aria_role(cpui::accesskit::Role::Alert)
-                    .aria_label(err)
+                    .aria_label(&err)
+                    .tooltip(&err)
                     .w(Sizing::FILL)
                     .truncate();
+                if can_retry && ui.button("重试串流").primary().small().clicked() {
+                    retry_clicked = true;
+                }
             });
+        if retry_clicked && let Some(cmd) = viewer.start_stream() {
+            commands.push(cmd);
+        }
     }
 
     if viewer.target.is_none() || viewer.last_frame.is_none() {

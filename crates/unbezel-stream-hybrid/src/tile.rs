@@ -558,11 +558,7 @@ impl TileGrid {
         self.dirty_tiles.clear();
     }
 
-    /// Hashes `frame` sequentially row-by-row, diffs against the previous frame,
-    /// and updates the internal dirty tile set with zero heap allocations.
-    ///
-    /// Returns the number of dirty tiles (`0` means static/idle frame).
-    pub fn diff_frame(&mut self, frame: FrameView<'_>) -> Result<usize, TileError> {
+    fn hash_frame_into_curr(&mut self, frame: FrameView<'_>) -> Result<(), TileError> {
         if frame.width != self.width || frame.height != self.height {
             return Err(TileError::DimensionMismatch {
                 expected_w: self.width,
@@ -603,7 +599,28 @@ impl TileGrid {
                     finalize_lanes(self.lane_accum[tx as usize], meta);
             }
         }
+        Ok(())
+    }
 
+    /// Synchronizes stored tile hashes to `frame` and clears all dirty markers without emitting a
+    /// diff (e.g. after a hardware video fast-path frame replaced the screen). Zero heap allocations.
+    pub fn sync_hashes(&mut self, frame: FrameView<'_>) -> Result<(), TileError> {
+        self.hash_frame_into_curr(frame)?;
+        std::mem::swap(&mut self.prev_hashes, &mut self.curr_hashes);
+        self.has_prev = true;
+        self.dirty_flags.fill(false);
+        self.dirty_tiles.clear();
+        Ok(())
+    }
+
+    /// Hashes `frame` sequentially row-by-row, diffs against the previous frame,
+    /// and updates the internal dirty tile set with zero heap allocations.
+    ///
+    /// Returns the number of dirty tiles (`0` means static/idle frame).
+    pub fn diff_frame(&mut self, frame: FrameView<'_>) -> Result<usize, TileError> {
+        self.hash_frame_into_curr(frame)?;
+
+        let cols = self.cols as usize;
         self.dirty_tiles.clear();
         if self.has_prev {
             for ty in 0..self.rows {
@@ -871,5 +888,25 @@ mod tests {
         let (h2, uniform2) = hash_row_strip(&row);
         assert!(!uniform2);
         assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn sync_hashes_clears_dirty_and_prevents_false_diff_on_next_identical_frame() {
+        let w = 128u32;
+        let h = 128u32;
+        let mut grid = TileGrid::new(w, h, 64).unwrap();
+        let frame_a = vec![10u8; (w * h * 4) as usize];
+        let frame_b = vec![99u8; (w * h * 4) as usize];
+
+        let view_a = FrameView::new(&frame_a, w, h, PixelFormat::Bgra8).unwrap();
+        assert_eq!(grid.diff_frame(view_a).unwrap(), 4);
+
+        let view_b = FrameView::new(&frame_b, w, h, PixelFormat::Bgra8).unwrap();
+        grid.sync_hashes(view_b).unwrap();
+        assert!(grid.has_previous());
+        assert!(grid.dirty_tiles().is_empty());
+
+        // Subsequent diff against the synced frame must report 0 dirty tiles.
+        assert_eq!(grid.diff_frame(view_b).unwrap(), 0);
     }
 }

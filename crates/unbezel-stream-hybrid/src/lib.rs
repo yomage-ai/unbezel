@@ -472,12 +472,13 @@ impl HybridEncoder {
         true
     }
 
-    /// Updates the encoder's retained previous frame copy to `curr` without running lossless tile
-    /// encoding (e.g. after CPU overload bypass routed a motion frame to hardware video).
-    /// Zero heap allocations.
+    /// Updates the encoder's retained previous frame copy AND tile hashes to `curr` without
+    /// running lossless tile encoding (e.g. after CPU overload or GPU fast-path bypass routed a
+    /// motion frame to hardware video). Zero heap allocations.
     pub fn sync_prev_frame(&mut self, curr: FrameView<'_>) {
         if curr.width == self.width && curr.height == self.height && curr.format == self.format {
             copy_frame_into_tight(&mut self.prev_frame, curr);
+            let _ = self.grid.sync_hashes(curr);
             self.has_prev_frame = true;
         }
     }
@@ -487,6 +488,20 @@ impl HybridEncoder {
     #[inline]
     pub const fn has_pending_settle(&self) -> bool {
         self.config.enable_video_routing && self.classifier.has_active_video()
+    }
+
+    /// Returns the configured stationary settle debounce delay in frames (`>= 1`).
+    #[inline]
+    pub fn settle_delay_frames(&self) -> u16 {
+        self.config.classifier.settle_delay_frames.max(1)
+    }
+
+    /// Marks all pending `was_video` tiles ready to begin budgeted `SettleRefine` immediately on
+    /// the next stationary `encode_frame` call (after an external zero-readback debounce wait).
+    pub fn mark_settle_ready_now(&mut self) {
+        if self.config.enable_video_routing {
+            self.classifier.mark_settle_ready_now();
+        }
     }
 
     /// Marks the entire framebuffer as containing lossy video fallback pixels (e.g. after

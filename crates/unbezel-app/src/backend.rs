@@ -4784,10 +4784,11 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             } => {
                 let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
                 let label = ui_target.display_label(st.local_device.id.as_str()).to_owned();
-                st.push_log(
+                st.push_diag_log(
                     "ok",
+                    "usp",
                     &format!(
-                        "USP 极速串流已建立：{label} · {width}×{height} · {}",
+                        "USP 极速串流已建立：{label} · {width}×{height} · {} (session={session_id})",
                         stream_mode_label(mode)
                     ),
                 );
@@ -4881,12 +4882,22 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 is_error,
             } => {
                 let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let label = ui_target.display_label(st.local_device.id.as_str()).to_owned();
                 let display_reason = if is_error {
                     let formatted = format_usp_stream_error(&reason);
-                    let label = ui_target.display_label(st.local_device.id.as_str()).to_owned();
-                    st.push_log("error", &format!("USP 串流中断（{label}）：{formatted}"));
+                    let diag_msg = if formatted == reason {
+                        format!("USP 串流中断（{label}, session={session_id}）：{formatted}")
+                    } else {
+                        format!("USP 串流中断（{label}, session={session_id}）：{formatted} [{reason}]")
+                    };
+                    st.push_diag_log("error", "usp", &diag_msg);
                     Some(formatted)
                 } else {
+                    st.push_diag_log(
+                        "info",
+                        "usp",
+                        &format!("USP 串流已停止（{label}, session={session_id}）：{reason}"),
+                    );
                     None
                 };
                 let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
@@ -5206,7 +5217,7 @@ fn handle_start_usp_stream(
     let resolved = match resolve_ui_target(&st.connected_peers, &target) {
         Ok(r) => r,
         Err(e) => {
-            st.push_log("error", &format!("启动 {target_label} USP 串流失败: {e}"));
+            st.push_diag_log("error", "usp", &format!("启动 {target_label} USP 串流失败: {e}"));
             let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
                 request_id,
                 session_id: None,
@@ -5219,7 +5230,7 @@ fn handle_start_usp_stream(
     };
     let Some(hub) = st.hub_client.clone() else {
         let err = "桌面引擎尚未就绪，请先在「设置 → 系统权限」授予权限".to_owned();
-        st.push_log("error", &format!("启动 {target_label} USP 串流失败: {err}"));
+        st.push_diag_log("error", "usp", &format!("启动 {target_label} USP 串流失败: {err}"));
         let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
             request_id,
             session_id: None,
@@ -5230,8 +5241,9 @@ fn handle_start_usp_stream(
         return;
     };
     let proxy = st.proxy.clone();
-    st.push_log(
+    st.push_diag_log(
         "info",
+        "usp",
         &format!(
             "正在启动 USP 极速串流：{target_label}（{} · ≤{clamped_width}px）",
             stream_mode_label(mode)

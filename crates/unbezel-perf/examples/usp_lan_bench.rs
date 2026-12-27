@@ -1491,6 +1491,11 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             s_cfg.hdr = args.hdr;
             s_cfg.cc.initial_bitrate_bps = u64::from(args.bitrate_mbps) * 1_000_000;
             s_cfg.pool_capacity = 4096;
+            if mode == StreamMode::HybridAdaptive {
+                s_cfg.hybrid.classifier.settle_delay_frames = 10;
+                s_cfg.hybrid.classifier.max_settle_tiles_per_frame = 24;
+                s_cfg.hybrid.classifier.defer_settle_during_motion = true;
+            }
 
             let mut sender = UspSender::bind_udp(s_cfg, &creds, args.bind, args.peer, hw_enc)
                 .expect("bind host");
@@ -1540,27 +1545,45 @@ fn run_live_dxgi_hybrid_mode(args: &CliArgs) {
             let mut blits = 0_usize;
             let mut enc_us = Vec::with_capacity(args.frames);
             let mut audio_enc_us = Vec::new();
+            let mut last_settle_frame = sender.has_pending_settle().then_some(first);
 
             for tick in 0..args.frames {
                 let _ = sender.poll_feedback();
                 match cap.next_frame(Duration::from_millis(16)) {
                     Ok(f) => {
-                        if f.is_idle {
+                        let rep = sender.send_captured_frame(&f).expect("send live");
+                        if rep.is_idle {
                             idle_ticks += 1;
                         } else {
-                            let rep = sender.send_captured_frame(&f).expect("send live");
-                            if rep.is_idle {
-                                idle_ticks += 1;
-                            } else {
-                                active_frames += 1;
-                                blits += rep.blit_count;
-                                enc_us.push(rep.encode_us);
-                            }
+                            active_frames += 1;
+                            blits += rep.blit_count;
+                            enc_us.push(rep.encode_us);
+                        }
+                        if sender.has_pending_settle() {
+                            last_settle_frame = Some(f);
+                        } else {
+                            last_settle_frame = None;
                         }
                     }
                     Err(_) => {
-                        // DXGI reported 0 screen updates during 16ms -> true 0 B/s idle!
-                        idle_ticks += 1;
+                        // DXGI reported 0 screen updates during 16ms: drive progressive settle
+                        // while unrefined video tiles remain, otherwise true 0 B/s idle!
+                        if sender.has_pending_settle()
+                            && let Some(ref settled) = last_settle_frame
+                        {
+                            if let Ok(Some(rep)) = sender.tick_pending_settle(settled) {
+                                active_frames += 1;
+                                enc_us.push(rep.encode_us);
+                            } else {
+                                idle_ticks += 1;
+                            }
+                            if !sender.has_pending_settle() {
+                                last_settle_frame = None;
+                            }
+                        } else {
+                            last_settle_frame = None;
+                            idle_ticks += 1;
+                        }
                     }
                 }
                 if let Some(ref shape) = cursor_shape {

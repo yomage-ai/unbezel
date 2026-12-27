@@ -74,6 +74,10 @@ pub struct UspSender {
     next_frame_id: u32,
     next_packet_seq: u16,
     pending_hybrid_keyframe: bool,
+    hybrid_prev_stale: bool,
+    settled_bgra_valid: bool,
+    settle_idle_ticks: u16,
+    small_dirty_while_stale: u16,
     last_sack_high: Option<u16>,
     last_encoder_bitrate_bps: u64,
     last_fec_parity_m: u8,
@@ -227,6 +231,10 @@ impl UspSender {
             next_frame_id: 0,
             next_packet_seq: 0,
             pending_hybrid_keyframe: true,
+            hybrid_prev_stale: false,
+            settled_bgra_valid: false,
+            settle_idle_ticks: 0,
+            small_dirty_while_stale: 0,
             last_sack_high: None,
             last_encoder_bitrate_bps: initial_bitrate,
             last_fec_parity_m: config.min_fec_parity_m,
@@ -638,6 +646,99 @@ impl UspSender {
             hybrid.reset();
         }
         self.pending_hybrid_keyframe = true;
+        self.hybrid_prev_stale = false;
+        self.settled_bgra_valid = false;
+        self.settle_idle_ticks = 0;
+        self.small_dirty_while_stale = 0;
+    }
+
+    /// Returns `true` when `HybridAdaptive` has video-fallback tiles waiting to converge back to
+    /// exact 4:4:4 lossless `SettleRefine` patches once the display becomes stationary.
+    #[inline]
+    pub fn has_pending_settle(&self) -> bool {
+        self.config.mode == StreamMode::HybridAdaptive
+            && self
+                .hybrid
+                .as_ref()
+                .is_some_and(HybridEncoder::has_pending_settle)
+    }
+
+    /// Advances stationary `HybridAdaptive` post-video settle refinement during OS capture idle
+    /// timeouts (e.g. Windows DXGI `WAIT_TIMEOUT` when the desktop stops changing).
+    ///
+    /// - During the `settle_delay_frames` debounce window: performs **zero GPU readbacks** and
+    ///   emits **zero wire bytes** (`Ok(None)`).
+    /// - Once the stationary debounce expires: performs **one** GPU readback of `last_frame`,
+    ///   syncs `HybridEncoder` hashes, and emits budgeted lossless 4:4:4 `SettleRefine` chunks
+    ///   across subsequent ticks reusing the cached BGRA buffer until converged.
+    pub fn tick_pending_settle(
+        &mut self,
+        last_frame: &CapturedFrame,
+    ) -> StreamResult<Option<SendFrameReport>> {
+        if self.shutdown_called {
+            return Err(StreamError::Shutdown);
+        }
+        if !self.has_pending_settle() {
+            return Ok(None);
+        }
+        let _ = self.poll_feedback();
+
+        let settle_delay = self
+            .hybrid
+            .as_ref()
+            .map_or(1, HybridEncoder::settle_delay_frames);
+
+        if self.hybrid_prev_stale {
+            self.settle_idle_ticks = self.settle_idle_ticks.saturating_add(1);
+            if self.settle_idle_ticks < settle_delay {
+                return Ok(None);
+            }
+            let needed = (last_frame.width as usize) * (last_frame.height as usize) * 4;
+            if self.bgra_scratch.len() != needed {
+                self.bgra_scratch.resize(needed, 0);
+            }
+            last_frame.surface.read_bgra_into(&mut self.bgra_scratch)?;
+            let bgra_copy = std::mem::take(&mut self.bgra_scratch);
+            let view = HybridFrameView::new(
+                &bgra_copy,
+                last_frame.width,
+                last_frame.height,
+                HybridPixelFormat::Bgra8,
+            )
+            .map_err(unbezel_stream_hybrid::HybridError::Tile)?;
+            if let Some(hybrid) = self.hybrid.as_mut() {
+                hybrid.sync_prev_frame(view);
+                hybrid.mark_settle_ready_now();
+            }
+            self.hybrid_prev_stale = false;
+            self.settled_bgra_valid = true;
+            self.small_dirty_while_stale = 0;
+            let res = self.send_desktop_frame_inner(view, &[], monotonic_now_us() as u32, None);
+            self.bgra_scratch = bgra_copy;
+            let rep = res?;
+            return Ok((!rep.is_idle).then_some(rep));
+        }
+
+        let needed = (last_frame.width as usize) * (last_frame.height as usize) * 4;
+        if !self.settled_bgra_valid || self.bgra_scratch.len() != needed {
+            if self.bgra_scratch.len() != needed {
+                self.bgra_scratch.resize(needed, 0);
+            }
+            last_frame.surface.read_bgra_into(&mut self.bgra_scratch)?;
+            self.settled_bgra_valid = true;
+        }
+        let bgra_copy = std::mem::take(&mut self.bgra_scratch);
+        let view = HybridFrameView::new(
+            &bgra_copy,
+            last_frame.width,
+            last_frame.height,
+            HybridPixelFormat::Bgra8,
+        )
+        .map_err(unbezel_stream_hybrid::HybridError::Tile)?;
+        let res = self.send_desktop_frame_inner(view, &[], monotonic_now_us() as u32, None);
+        self.bgra_scratch = bgra_copy;
+        let rep = res?;
+        Ok((!rep.is_idle).then_some(rep))
     }
 
     /// Drains all inbound `FeedbackAck` and `ControlSync` packets from the receiver, updating
@@ -946,6 +1047,85 @@ impl UspSender {
         self.send_video_captured_frame(&captured)
     }
 
+    fn try_send_captured_gpu_fast_path(
+        &mut self,
+        frame: &CapturedFrame,
+        needs_initial_frame: bool,
+    ) -> StreamResult<Option<SendFrameReport>> {
+        if self.config.mode != StreamMode::HybridAdaptive
+            || self.video_encoder.is_none()
+            || !frame.surface.is_zero_copy_gpu()
+        {
+            return Ok(None);
+        }
+
+        let total_pixels = u64::from(frame.width) * u64::from(frame.height);
+        let dirty_area = clamped_dirty_area(frame);
+        let large_dirty =
+            !frame.dirty_rects.is_empty() && dirty_area.saturating_mul(5) >= total_pixels;
+        let now_ms = monotonic_now_us() / 1_000;
+        let cpu_tripped = self
+            .hybrid
+            .as_ref()
+            .is_some_and(|h| h.is_cpu_overloaded(now_ms));
+        let initial_gpu_keyframe =
+            (needs_initial_frame || self.pending_hybrid_keyframe) && total_pixels >= 1280 * 720;
+
+        if !(initial_gpu_keyframe || large_dirty || cpu_tripped || self.hybrid_prev_stale) {
+            return Ok(None);
+        }
+
+        let video_rep = self.send_video_captured_frame(frame)?;
+        self.pending_hybrid_keyframe = false;
+        self.settle_idle_ticks = 0;
+
+        // If only tiny regions have changed for >= 12 consecutive frames while staying on GPU
+        // video (e.g. continuous typing right after switching windows), sync `HybridEncoder` once
+        // so subsequent tiny edits return to crisp 4:4:4 `DamageTile`s cleanly.
+        let is_small_dirty = !frame.dirty_rects.is_empty() && !large_dirty;
+        let should_resync = self.hybrid_prev_stale
+            && !cpu_tripped
+            && !initial_gpu_keyframe
+            && is_small_dirty
+            && {
+                self.small_dirty_while_stale = self.small_dirty_while_stale.saturating_add(1);
+                self.small_dirty_while_stale >= 12
+            };
+        if !is_small_dirty {
+            self.small_dirty_while_stale = 0;
+        }
+
+        if should_resync {
+            let needed = (frame.width as usize) * (frame.height as usize) * 4;
+            if self.bgra_scratch.len() != needed {
+                self.bgra_scratch.resize(needed, 0);
+            }
+            if frame.surface.read_bgra_into(&mut self.bgra_scratch).is_ok()
+                && let Ok(view) = HybridFrameView::new(
+                    &self.bgra_scratch,
+                    frame.width,
+                    frame.height,
+                    HybridPixelFormat::Bgra8,
+                )
+                && let Some(hybrid) = self.hybrid.as_mut()
+            {
+                hybrid.sync_prev_frame(view);
+                hybrid.mark_video_fallback_for_settle();
+                self.hybrid_prev_stale = false;
+                self.settled_bgra_valid = true;
+                self.small_dirty_while_stale = 0;
+                return Ok(Some(video_rep));
+            }
+        }
+
+        self.hybrid_prev_stale = true;
+        self.settled_bgra_valid = false;
+        if let Some(hybrid) = self.hybrid.as_mut() {
+            hybrid.mark_video_fallback_for_settle();
+        }
+        Ok(Some(video_rep))
+    }
+
     /// Encodes and transmits a zero-copy GPU/CPU [`CapturedFrame`] (e.g. macOS `IOSurface` NV12
     /// into `MacVideoToolboxEncoder` or DXGI surface into `WinMfVideoEncoder`).
     pub fn send_captured_frame(&mut self, frame: &CapturedFrame) -> StreamResult<SendFrameReport> {
@@ -956,9 +1136,16 @@ impl UspSender {
         self.frames_submitted += 1;
 
         // Never skip the initial keyframe even if OS desktop duplication reports `is_idle` on the
-        // first static grab; once synced, idle frames emit zero wire bytes.
+        // first static grab; while post-video settle refinement is pending, advance budgeted settle
+        // chunks cleanly instead of stalling forever on pointer-only idle ticks.
         let needs_initial_frame = self.hybrid_frames_sent == 0 && self.video_frames_sent == 0;
         if frame.is_idle && !self.pending_hybrid_keyframe && !needs_initial_frame {
+            if self.has_pending_settle()
+                && let Some(rep) = self.tick_pending_settle(frame)?
+            {
+                self.frames_submitted = self.frames_submitted.saturating_sub(1);
+                return Ok(rep);
+            }
             self.idle_frames += 1;
             return Ok(SendFrameReport {
                 is_idle: true,
@@ -969,11 +1156,20 @@ impl UspSender {
         match self.config.mode {
             StreamMode::UltraLowLatencyVideo => self.send_video_captured_frame(frame),
             StreamMode::SharpDesktop | StreamMode::HybridAdaptive => {
+                if let Some(video_rep) =
+                    self.try_send_captured_gpu_fast_path(frame, needs_initial_frame)?
+                {
+                    return Ok(video_rep);
+                }
+
                 let needed = (frame.width as usize) * (frame.height as usize) * 4;
                 if self.bgra_scratch.len() != needed {
                     self.bgra_scratch.resize(needed, 0);
                 }
                 frame.surface.read_bgra_into(&mut self.bgra_scratch)?;
+                self.settled_bgra_valid = true;
+                self.settle_idle_ticks = 0;
+                self.small_dirty_while_stale = 0;
                 let mut hints = Vec::with_capacity(frame.move_rects.len());
                 for m in &frame.move_rects {
                     hints.push(HybridMoveRect::new(
@@ -988,6 +1184,13 @@ impl UspSender {
                     HybridPixelFormat::Bgra8,
                 )
                 .map_err(unbezel_stream_hybrid::HybridError::Tile)?;
+                if self.hybrid_prev_stale {
+                    // Non-GPU surface path after a prior video bypass: sync prev before diffing.
+                    if let Some(hybrid) = self.hybrid.as_mut() {
+                        hybrid.sync_prev_frame(view);
+                    }
+                    self.hybrid_prev_stale = false;
+                }
                 let res = self.send_desktop_frame_inner(
                     view,
                     &hints,
@@ -1581,6 +1784,24 @@ fn validate_audio_frame_args(
         ));
     }
     Ok((khz, frame_samples as u16))
+}
+
+fn clamped_dirty_area(frame: &CapturedFrame) -> u64 {
+    let total = u64::from(frame.width).saturating_mul(u64::from(frame.height));
+    let mut area = 0u64;
+    for r in &frame.dirty_rects {
+        let x0 = r.x.min(frame.width);
+        let y0 = r.y.min(frame.height);
+        let x1 = r.x.saturating_add(r.width).min(frame.width);
+        let y1 = r.y.saturating_add(r.height).min(frame.height);
+        let w = u64::from(x1.saturating_sub(x0));
+        let h = u64::from(y1.saturating_sub(y0));
+        area = area.saturating_add(w.saturating_mul(h)).min(total);
+        if area >= total {
+            break;
+        }
+    }
+    area
 }
 
 fn copy_view_to_bgra(frame: HybridFrameView<'_>, dst: &mut [u8]) {

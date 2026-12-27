@@ -2650,3 +2650,323 @@ fn cpu_overload_breaker_still_settles_to_lossless_and_emits_zero_byte_idle() {
     sender.shutdown();
     receiver.shutdown();
 }
+
+#[derive(Debug)]
+struct CountingMockGpuSurface {
+    width: u32,
+    height: u32,
+    bgra: Arc<Vec<u8>>,
+    readbacks: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl unbezel_stream_hw::FrameSurface for CountingMockGpuSurface {
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn pixel_format(&self) -> unbezel_stream_hw::PixelFormat {
+        unbezel_stream_hw::PixelFormat::Bgra8
+    }
+
+    fn native_handle(&self) -> unbezel_stream_hw::NativeSurfaceHandle {
+        unbezel_stream_hw::NativeSurfaceHandle::WindowsDxgi {
+            adapter_luid: 1,
+            shared_handle: 1,
+        }
+    }
+
+    fn read_bgra_into(&self, dst: &mut [u8]) -> unbezel_stream_hw::HwResult<()> {
+        self.readbacks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        dst[..self.bgra.len()].copy_from_slice(&self.bgra);
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[derive(Debug)]
+struct FastGpuMockVideoEncoder {
+    cfg: EncodeConfig,
+    frame_idx: u64,
+    force_key: bool,
+}
+
+impl HardwareVideoEncoder for FastGpuMockVideoEncoder {
+    fn config(&self) -> &EncodeConfig {
+        &self.cfg
+    }
+
+    fn encode_frame(
+        &mut self,
+        frame: &unbezel_stream_hw::CapturedFrame,
+    ) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+        let is_keyframe = self.force_key || self.frame_idx == 0;
+        self.force_key = false;
+        self.frame_idx += 1;
+        // Compact synthetic Annex-B payload embedding frame_idx (~4 KB like real NVENC P-frame).
+        let mut payload = vec![0u8; 4096];
+        payload[0..4].copy_from_slice(&[0, 0, 0, 1]);
+        payload[4..12].copy_from_slice(&self.frame_idx.to_le_bytes());
+        Ok(vec![unbezel_stream_hw::EncodedSlice {
+            frame_id: frame.frame_id,
+            slice_id: 0,
+            slice_count: 1,
+            codec: self.cfg.codec,
+            format: unbezel_stream_hw::BitstreamFormat::AnnexB,
+            is_keyframe,
+            is_ltr: is_keyframe,
+            capture_ts_us: frame.capture_ts_us,
+            encode_done_ts_us: monotonic_now_us(),
+            encode_latency_us: 1_500,
+            payload,
+            parameter_sets: None,
+        }])
+    }
+
+    fn force_keyframe(&mut self) {
+        self.force_key = true;
+    }
+
+    fn set_bitrate(&mut self, bitrate_bps: u32) -> unbezel_stream_hw::HwResult<()> {
+        self.cfg.bitrate_bps = bitrate_bps;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+        Ok(Vec::new())
+    }
+
+    fn is_hardware_accelerated(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug)]
+struct FastGpuMockVideoDecoder {
+    cfg: DecodeConfig,
+    readbacks: Arc<std::sync::atomic::AtomicUsize>,
+    lossy_fill: Arc<Vec<u8>>,
+}
+
+impl HardwareVideoDecoder for FastGpuMockVideoDecoder {
+    fn config(&self) -> &DecodeConfig {
+        &self.cfg
+    }
+
+    fn decode_slice(
+        &mut self,
+        slice: &unbezel_stream_hw::EncodedSlice,
+    ) -> unbezel_stream_hw::HwResult<Option<unbezel_stream_hw::DecodedFrame>> {
+        let surface = Arc::new(CountingMockGpuSurface {
+            width: self.cfg.width,
+            height: self.cfg.height,
+            bgra: Arc::clone(&self.lossy_fill),
+            readbacks: Arc::clone(&self.readbacks),
+        });
+        Ok(Some(unbezel_stream_hw::DecodedFrame {
+            frame_id: slice.frame_id,
+            capture_ts_us: slice.capture_ts_us,
+            decode_done_ts_us: monotonic_now_us(),
+            decode_latency_us: 800,
+            width: self.cfg.width,
+            height: self.cfg.height,
+            pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
+            surface,
+        }))
+    }
+
+    fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::DecodedFrame>> {
+        Ok(Vec::new())
+    }
+
+    fn is_hardware_accelerated(&self) -> bool {
+        true
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn ultrawide_3440x1440_hybrid_drag_and_progressive_settle_never_exhausts_pool() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let width = 3440u32;
+    let height = 1440u32;
+    let fps = 60u32;
+    let creds = test_credentials(109);
+
+    let sender_readbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let receiver_readbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lossy_fill = Arc::new(vec![0x2Au8; (width as usize) * (height as usize) * 4]);
+
+    let enc = Box::new(FastGpuMockVideoEncoder {
+        cfg: EncodeConfig::low_latency(width, height, fps, VideoCodec::Hevc),
+        frame_idx: 0,
+        force_key: true,
+    });
+    let dec = Box::new(FastGpuMockVideoDecoder {
+        cfg: DecodeConfig::low_latency(width, height, VideoCodec::Hevc),
+        readbacks: Arc::clone(&receiver_readbacks),
+        lossy_fill,
+    });
+
+    // Production-representative config (default pool_capacity=2048, reassembler_slots=64,
+    // 1452B Ethernet MTU, progressive budgeted settle).
+    let mut sender_cfg = SenderConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    sender_cfg.initial_mtu = 1452;
+    sender_cfg.hybrid.classifier.settle_delay_frames = 4;
+    sender_cfg.hybrid.classifier.max_settle_tiles_per_frame = 24;
+    sender_cfg.hybrid.classifier.defer_settle_during_motion = true;
+
+    let mut recv_cfg = ReceiverConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    recv_cfg.max_symbol_bytes = 1500;
+
+    let (mut sender, mut receiver) =
+        bind_loopback_pair(&sender_cfg, &recv_cfg, &creds, Some(enc), Some(dec));
+
+    // Synthesize a realistic 3440x1440 desktop frame with crisp text/window regions.
+    let mut desktop_bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+    for y in 0..height {
+        let row_off = (y as usize) * (width as usize) * 4;
+        for x in 0..width {
+            let off = row_off + (x as usize) * 4;
+            let in_window = (400..2200).contains(&x) && (160..1260).contains(&y);
+            let px = if in_window {
+                if (x % 13 == 0) && (y % 18 < 10) {
+                    [235, 225, 215, 255]
+                } else {
+                    [34, 38, 48, 255]
+                }
+            } else {
+                [245, 240, 232, 255]
+            };
+            desktop_bgra[off..off + 4].copy_from_slice(&px);
+        }
+    }
+    let desktop_arc = Arc::new(desktop_bgra);
+
+    let make_gpu_frame =
+        |fid: u64, dirty_rects: Vec<unbezel_stream_hw::DirtyRect>| unbezel_stream_hw::CapturedFrame {
+        frame_id: fid,
+        capture_ts_us: monotonic_now_us(),
+        width,
+        height,
+        pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
+        dirty_rects,
+        move_rects: Vec::new(),
+        surface: Arc::new(CountingMockGpuSurface {
+            width,
+            height,
+            bgra: Arc::clone(&desktop_arc),
+            readbacks: Arc::clone(&sender_readbacks),
+        }),
+        is_idle: false,
+    };
+
+    // Frame 0 (initial 3440x1440 frame): must take zero-copy GPU fast path (0 readbacks!).
+    let f0 = make_gpu_frame(0, Vec::new());
+    let rep0 = sender
+        .send_captured_frame(&f0)
+        .expect("initial 3440x1440 frame must succeed");
+    assert!(rep0.is_keyframe);
+    assert_eq!(sender_readbacks.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let rx0 = receiver
+        .poll_frame(Duration::from_secs(2))
+        .expect("poll initial video frame")
+        .expect("initial video frame must arrive");
+    assert!(matches!(rx0, ReceivedFrame::Video { .. }));
+    // Lazy compositor sync: 0 receiver GPU->CPU readbacks during pure video motion!
+    assert_eq!(
+        receiver_readbacks.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    // Frames 1..=12 (window drag covering 35% of screen): 0 readbacks, 0 errors, 0 settle storm!
+    let drag_rect = vec![unbezel_stream_hw::DirtyRect::new(400, 160, 1800, 1000)];
+    let mut last_frame = f0;
+    for fid in 1u64..=12 {
+        let f = make_gpu_frame(fid, drag_rect.clone());
+        let rep = sender
+            .send_captured_frame(&f)
+            .expect("window drag frame must never exhaust pool or fail");
+        assert!(!rep.is_idle);
+        assert_eq!(rep.damage_tile_count, 0, "drag frame must route via GPU video");
+        let rx = receiver
+            .poll_frame(Duration::from_secs(2))
+            .expect("poll drag video frame")
+            .expect("drag video frame must arrive");
+        assert!(matches!(rx, ReceivedFrame::Video { .. }));
+        last_frame = f;
+    }
+    assert_eq!(
+        sender_readbacks.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "window dragging must perform ZERO GPU->CPU readbacks"
+    );
+    assert_eq!(
+        receiver_readbacks.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "receiver must perform ZERO eager compositor sync readbacks during video drag"
+    );
+    assert!(sender.has_pending_settle());
+
+    // Drag stops: first 3 idle ticks (< settle_delay_frames=4) emit 0 bytes & 0 readbacks!
+    for step in 1..=3 {
+        let opt = sender
+            .tick_pending_settle(&last_frame)
+            .expect("debounce tick");
+        assert!(opt.is_none(), "debounce tick {step} must emit 0 bytes");
+        assert_eq!(sender_readbacks.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    // Subsequent stationary ticks perform ONE single sender GPU readback, then progressively emit
+    // small <= 24-tile chunks (1 FEC block each!) until all 54x23=1242 tiles settle losslessly!
+    let mut settle_batches = 0usize;
+    let mut max_blocks_per_tick = 0usize;
+    while sender.has_pending_settle() {
+        let rep = sender
+            .tick_pending_settle(&last_frame)
+            .expect("progressive settle tick must succeed")
+            .expect("settle tick must emit budgeted chunk");
+        assert!(rep.damage_tile_count > 0);
+        max_blocks_per_tick = max_blocks_per_tick.max(rep.blocks_sent);
+        settle_batches += 1;
+
+        let rx = receiver
+            .poll_frame(Duration::from_secs(2))
+            .expect("poll progressive settle chunk")
+            .expect("settle chunk must arrive");
+        assert!(matches!(rx, ReceivedFrame::Desktop { .. }));
+        assert!(settle_batches <= 80, "progressive settle failed to finish");
+    }
+
+    assert_eq!(
+        sender_readbacks.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "progressive settle over 1242 tiles must perform ONLY 1 GPU->CPU readback total"
+    );
+    assert_eq!(
+        receiver_readbacks.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "receiver lazy compositor sync must materialize deferred video surface ONLY ONCE"
+    );
+    assert_eq!(
+        max_blocks_per_tick, 1,
+        "every progressive desktop settle chunk must fit in 1 single FEC block"
+    );
+    assert_eq!(
+        count_pixel_errors(&desktop_arc, receiver.compositor().unwrap().framebuffer()),
+        0,
+        "3440x1440 progressive SettleRefine must converge to exact 0 pixel errors"
+    );
+
+    sender.shutdown();
+    receiver.shutdown();
+}

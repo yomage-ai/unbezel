@@ -33,9 +33,9 @@ use unbezel_proto::{
 use unbezel_stream::{
     AudioConfig, BitDepth, ChromaFormat, CodecMode, CursorShape, MediaDatagramTransport, PollMode,
     ReceivedFrame, ReceiverConfig, SenderConfig, SessionCredentials, StreamAccept,
-    StreamCapabilities, StreamMode, StreamOffer, TransportMode, UspReceiver, UspSender, VideoCodec,
-    build_stream_offer, negotiate_stream_accept, video_codec_to_wire, wire_to_bit_depth,
-    wire_to_chroma, wire_to_video_codec,
+    StreamCapabilities, StreamError, StreamMode, StreamOffer, TransportMode, UspReceiver,
+    UspSender, VideoCodec, build_stream_offer, negotiate_stream_accept, video_codec_to_wire,
+    wire_to_bit_depth, wire_to_chroma, wire_to_video_codec,
 };
 use unbezel_stream_hw::{
     AudioCaptureSource, AudioRenderSink, CaptureConfig, CapturedFrame, CpuFrameSurface,
@@ -48,8 +48,8 @@ use unbezel_stream_hw::{
 };
 use unbezel_stream_transport::{
     LAN_JUMBO_MTU_BYTES, MicrosecondPacer, MtuConfig, NoopPacer, PacerHook, RelayMediaTransport,
-    RelayTransportConfig, SAFE_ETHERNET_MTU, SessionRole, TransportKind, UdpMediaTransport,
-    UdpTransportConfig, derive_relay_session_id,
+    RelayTransportConfig, SAFE_ETHERNET_MTU, SessionRole, TransportError, TransportKind,
+    UdpMediaTransport, UdpTransportConfig, derive_relay_session_id,
 };
 use unbezel_transport::PeerFingerprint;
 
@@ -67,6 +67,16 @@ const OFFER_NEGOTIATION_TTL: Duration = Duration::from_secs(10);
 const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum consecutive non-timeout capture errors before terminating the sender cleanly.
 const MAX_CONSECUTIVE_CAPTURE_ERRORS: u32 = 10;
+/// Maximum consecutive transient send/receive errors before terminating an active USP session.
+const MAX_CONSECUTIVE_STREAM_ERRORS: u32 = 20;
+/// Production UDP packet pool & ring capacity sized for 3440×1440 / 4K burst headroom.
+const PRODUCTION_UDP_POOL_CAPACITY: usize = 4096;
+/// Production receiver reassembler ring slot capacity (power of two).
+const PRODUCTION_REASSEMBLER_SLOTS: usize = 64;
+/// Progressive `SettleRefine` debounce delay in stationary frames (~167 ms @ 60 Hz).
+const PRODUCTION_SETTLE_DELAY_FRAMES: u16 = 10;
+/// Progressive `SettleRefine` per-frame tile cap so each settle burst stays within one FEC block.
+const PRODUCTION_MAX_SETTLE_TILES_PER_FRAME: usize = 24;
 /// Default upper width cap for USP live streams (native 1080p, 2K, 3440×1440 ultrawide, and 4K).
 pub const DEFAULT_USP_MAX_WIDTH: u32 = 3840;
 /// Maximum negotiated stream width in pixels.
@@ -679,6 +689,7 @@ impl UspStreamManager {
         sender_cfg.poll_mode = PollMode::Blocking {
             poll_timeout: Duration::from_millis(5),
         };
+        configure_production_sender(&mut sender_cfg);
         if let Some(codec) = wire_to_video_codec(selected_codec) {
             sender_cfg.video_codec = codec;
         }
@@ -704,6 +715,8 @@ impl UspStreamManager {
         rx_cfg.poll_mode = PollMode::Blocking {
             poll_timeout: Duration::from_millis(5),
         };
+        rx_cfg.pool_capacity = PRODUCTION_UDP_POOL_CAPACITY;
+        rx_cfg.reassembler_slots = PRODUCTION_REASSEMBLER_SLOTS;
         let receiver = UspReceiver::with_transport(
             rx_cfg,
             Arc::clone(&rx_udp) as Arc<dyn MediaDatagramTransport>,
@@ -1313,6 +1326,8 @@ impl UspStreamManager {
         rx_cfg.poll_mode = PollMode::Blocking {
             poll_timeout: Duration::from_millis(5),
         };
+        rx_cfg.pool_capacity = PRODUCTION_UDP_POOL_CAPACITY;
+        rx_cfg.reassembler_slots = PRODUCTION_REASSEMBLER_SLOTS;
         let receiver =
             match UspReceiver::with_transport(rx_cfg, Arc::clone(&rx_transport), video_decoder) {
                 Ok(r) => r,
@@ -1748,7 +1763,7 @@ fn bind_usp_udp_transport(
     cfg.poll_mode = PollMode::Blocking {
         poll_timeout: Duration::from_millis(5),
     };
-    cfg.pool_capacity = 512;
+    cfg.pool_capacity = PRODUCTION_UDP_POOL_CAPACITY;
     cfg.tx_queue_capacity = cfg.tx_queue_capacity.max(cfg.pool_capacity);
     cfg.rx_queue_capacity = cfg.rx_queue_capacity.max(cfg.pool_capacity);
     cfg.pool_buf_size = LAN_JUMBO_MTU_BYTES;
@@ -2112,7 +2127,21 @@ fn build_receiver_decoder(
         return Ok(None);
     };
     let mut cfg = DecodeConfig::low_latency(width, height, codec);
-    cfg.output_format = PixelFormat::Bgra8;
+    #[cfg(target_os = "macos")]
+    {
+        // Output native planar NV12/P010 `IOSurface` directly into `MacMetalSurfacePresenter`
+        // (half memory bandwidth vs BGRA8; VideoToolbox also auto-selects 444 bi-planar when
+        // `chroma == Yuv444`).
+        cfg.output_format = if bit_depth == BitDepth::Bit10 || hdr {
+            PixelFormat::P010
+        } else {
+            PixelFormat::Nv12
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cfg.output_format = PixelFormat::Bgra8;
+    }
     cfg.chroma_format = wire_to_chroma(chroma);
     cfg.bit_depth = wire_to_bit_depth(bit_depth);
     cfg.hdr = hdr;
@@ -2650,6 +2679,7 @@ fn run_remote_sender_lifecycle<F>(
     sender_cfg.poll_mode = PollMode::Blocking {
         poll_timeout: Duration::from_millis(5),
     };
+    configure_production_sender(&mut sender_cfg);
     if let Some(codec) = wire_to_video_codec(accept.selected_video_codec) {
         sender_cfg.video_codec = codec;
     }
@@ -2935,6 +2965,27 @@ fn drain_and_send_audio(
     }
 }
 
+fn configure_production_sender(cfg: &mut SenderConfig) {
+    cfg.pool_capacity = PRODUCTION_UDP_POOL_CAPACITY;
+    if cfg.mode == StreamMode::HybridAdaptive {
+        cfg.hybrid.classifier.settle_delay_frames = PRODUCTION_SETTLE_DELAY_FRAMES;
+        cfg.hybrid.classifier.max_settle_tiles_per_frame = PRODUCTION_MAX_SETTLE_TILES_PER_FRAME;
+        cfg.hybrid.classifier.defer_settle_during_motion = true;
+    }
+}
+
+fn is_fatal_stream_error(err: &StreamError) -> bool {
+    matches!(
+        err,
+        StreamError::Shutdown
+            | StreamError::MissingVideoEncoder
+            | StreamError::MissingVideoDecoder
+            | StreamError::InvalidConfig(_)
+            | StreamError::Transport(TransportError::Closed)
+            | StreamError::Hw(HwError::PermissionDenied(_))
+    )
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_sender_loop(
     target_width: u32,
@@ -2950,6 +3001,8 @@ fn run_sender_loop(
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
     let capture_timeout = Duration::from_millis(8);
     let mut consecutive_errors = 0u32;
+    let mut consecutive_send_errors = 0u32;
+    let mut last_settle_frame: Option<CapturedFrame> = None;
     let mut last_cursor: Option<(i32, i32, bool, u64)> = None;
     let mut last_cursor_source_shape_id = 0u64;
     let mut last_cursor_wire_shape_id = 0u64;
@@ -2979,17 +3032,39 @@ fn run_sender_loop(
                     break;
                 }
                 match normalize_captured_frame(raw_frame, target_width, target_height) {
-                    Ok(frame) => {
-                        if let Err(e) = sender.send_captured_frame(&frame) {
+                    Ok(frame) => match sender.send_captured_frame(&frame) {
+                        Ok(_) => {
+                            consecutive_send_errors = 0;
+                            if sender.has_pending_settle() {
+                                last_settle_frame = Some(frame);
+                            } else {
+                                last_settle_frame = None;
+                            }
+                        }
+                        Err(e) => {
                             if stop.load(Ordering::Acquire) {
                                 break;
                             }
-                            if let Some(cb) = on_fatal_error {
-                                cb(format!("stream_send_error: {e}"));
+                            if is_fatal_stream_error(&e) {
+                                if let Some(cb) = on_fatal_error {
+                                    cb(format!("stream_send_error: {e}"));
+                                }
+                                break;
                             }
-                            break;
+                            consecutive_send_errors = consecutive_send_errors.saturating_add(1);
+                            if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                                if let Some(cb) = on_fatal_error {
+                                    cb(format!("stream_send_error: {e}"));
+                                }
+                                break;
+                            }
+                            // Transient TX backpressure or codec hiccup: let rings drain and
+                            // recover cleanly on the next frame instead of killing the session.
+                            sender.request_keyframe();
+                            last_settle_frame = None;
+                            std::thread::sleep(Duration::from_millis(5));
                         }
-                    }
+                    },
                     Err(e) => {
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
@@ -3002,8 +3077,43 @@ fn run_sender_loop(
                 }
             }
             Err(HwError::Timeout(_)) => {
-                // Static screen / no new OS compositor frame: 0 video wire bytes sent.
+                // Static screen / no new OS compositor frame: drive progressive budgeted
+                // `SettleRefine` chunks only while post-video tiles remain unrefined; otherwise
+                // emit 0 wire bytes and hold 0 pinned GPU textures.
                 consecutive_errors = 0;
+                if sender.has_pending_settle()
+                    && let Some(ref settled_frame) = last_settle_frame
+                {
+                    match sender.tick_pending_settle(settled_frame) {
+                        Ok(_) => {
+                            consecutive_send_errors = 0;
+                            if !sender.has_pending_settle() {
+                                last_settle_frame = None;
+                            }
+                        }
+                        Err(e) => {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if is_fatal_stream_error(&e) {
+                                if let Some(cb) = on_fatal_error {
+                                    cb(format!("stream_send_error: {e}"));
+                                }
+                                break;
+                            }
+                            consecutive_send_errors = consecutive_send_errors.saturating_add(1);
+                            if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                                if let Some(cb) = on_fatal_error {
+                                    cb(format!("stream_send_error: {e}"));
+                                }
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                } else {
+                    last_settle_frame = None;
+                }
             }
             Err(HwError::PermissionDenied(msg)) => {
                 if let Some(cb) = on_fatal_error {
@@ -3278,6 +3388,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             let mut audio_frames_rx = 0u64;
             let mut audio_plc_frames = 0u64;
             let mut last_muted = false;
+            let mut consecutive_recv_errors = 0u32;
 
             let build_telemetry = |rx: &UspReceiver,
                                    fps: f32,
@@ -3319,6 +3430,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             while !args.stop.load(Ordering::Acquire) {
                 match receiver.poll_frame(Duration::from_millis(15)) {
                     Ok(Some(received)) => {
+                        consecutive_recv_errors = 0;
                         if args.stop.load(Ordering::Acquire) {
                             break;
                         }
@@ -3551,7 +3663,10 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        if !args.stop.load(Ordering::Acquire) {
+                        if args.stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if is_fatal_stream_error(&e) {
                             let _ = args.notify_tx.send(HubNotification::UspStreamStopped {
                                 request_id: args.request_id,
                                 session_id,
@@ -3559,8 +3674,20 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                 reason: format!("USP receiver error: {e}"),
                                 is_error: true,
                             });
+                            break;
                         }
-                        break;
+                        consecutive_recv_errors = consecutive_recv_errors.saturating_add(1);
+                        if consecutive_recv_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                            let _ = args.notify_tx.send(HubNotification::UspStreamStopped {
+                                request_id: args.request_id,
+                                session_id,
+                                target: args.target.clone(),
+                                reason: format!("USP receiver error: {e}"),
+                                is_error: true,
+                            });
+                            break;
+                        }
+                        let _ = receiver.send_feedback_ack();
                     }
                 }
 
@@ -4362,5 +4489,45 @@ mod tests {
         viewer_mgr.shutdown_all();
         let _ = sender_thread.join();
         relay_server.shutdown();
+    }
+
+    #[test]
+    fn production_sender_config_and_transient_error_classification() {
+        let mut cfg = SenderConfig::new(3440, 1440, 60, StreamMode::HybridAdaptive);
+        configure_production_sender(&mut cfg);
+        assert_eq!(cfg.pool_capacity, PRODUCTION_UDP_POOL_CAPACITY);
+        assert_eq!(
+            cfg.hybrid.classifier.settle_delay_frames,
+            PRODUCTION_SETTLE_DELAY_FRAMES
+        );
+        assert_eq!(
+            cfg.hybrid.classifier.max_settle_tiles_per_frame,
+            PRODUCTION_MAX_SETTLE_TILES_PER_FRAME
+        );
+        assert!(cfg.hybrid.classifier.defer_settle_during_motion);
+
+        // Transient backpressure / codec hiccups must NOT immediately kill an active session.
+        assert!(!is_fatal_stream_error(&StreamError::Transport(
+            TransportError::PoolExhausted
+        )));
+        assert!(!is_fatal_stream_error(&StreamError::Transport(
+            TransportError::QueueFull
+        )));
+        assert!(!is_fatal_stream_error(&StreamError::FrameTooLarge {
+            bytes: 200_000,
+            max_bytes: 180_000,
+        }));
+        assert!(!is_fatal_stream_error(&StreamError::Hw(HwError::Codec(
+            "awaiting parameter sets".into()
+        ))));
+
+        // Terminal lifecycle / permission / closed transport errors remain fatal.
+        assert!(is_fatal_stream_error(&StreamError::Shutdown));
+        assert!(is_fatal_stream_error(&StreamError::Transport(
+            TransportError::Closed
+        )));
+        assert!(is_fatal_stream_error(&StreamError::Hw(
+            HwError::PermissionDenied("screen recording revoked".into())
+        )));
     }
 }

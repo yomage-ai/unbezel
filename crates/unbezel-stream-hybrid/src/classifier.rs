@@ -66,6 +66,15 @@ pub struct ClassifierConfig {
     /// emitting lossless 4:4:4 `SettleRefine` `DamageTile`s (clamped to `>= 1`, default `1`;
     /// set to `8..=10` for ~133–167 ms debounce on 60 Hz streams with 24/30 fps video).
     pub settle_delay_frames: u16,
+    /// Maximum number of `SettleRefine` tiles emitted in a single frame (`0` = unlimited).
+    /// Setting a bounded per-frame budget (e.g. `24`) refines full-screen 2K/4K video fallbacks
+    /// progressively across stationary frames so every settle burst stays within one FEC block
+    /// without causing Wi-Fi bufferbloat or UDP pool exhaustion.
+    pub max_settle_tiles_per_frame: usize,
+    /// When `true`, defer `SettleRefine` emission on frames that also have active dirty tiles
+    /// (e.g. ongoing window dragging or scrolling) so motion stays ultra-low-latency and lossless
+    /// sharpening resumes automatically once the screen stops moving.
+    pub defer_settle_during_motion: bool,
 }
 
 impl Default for ClassifierConfig {
@@ -78,6 +87,8 @@ impl Default for ClassifierConfig {
             max_flat_ratio_for_video: 0.78,
             enable_settle_refinement: true,
             settle_delay_frames: 1,
+            max_settle_tiles_per_frame: 0,
+            defer_settle_during_motion: false,
         }
     }
 }
@@ -140,6 +151,21 @@ impl TileClassifier {
         self.active_video_count = self.was_video.len();
     }
 
+    /// Advances all pending `was_video` tiles to the threshold of `settle_delay_frames` so the
+    /// next stationary `classify_frame` call begins emitting budgeted `SettleRefine` tiles
+    /// immediately (used after an external zero-readback stationary countdown).
+    pub fn mark_settle_ready_now(&mut self) {
+        if !self.config.enable_settle_refinement {
+            return;
+        }
+        let ready = self.config.settle_delay_frames.max(1).saturating_sub(1);
+        for (was_v, still) in self.was_video.iter().zip(self.still_streak.iter_mut()) {
+            if *was_v {
+                *still = (*still).max(ready);
+            }
+        }
+    }
+
     /// Marks all tiles intersecting `rect` as having received lossy video pixels so they
     /// emit lossless 4:4:4 `SettleRefine` tiles after `settle_delay_frames` stationary frames.
     ///
@@ -179,6 +205,56 @@ impl TileClassifier {
         &self.classified
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_clean_video_tile(
+        &mut self,
+        idx: usize,
+        tx: u32,
+        ty: u32,
+        grid: &TileGrid,
+        settle_delay: u16,
+        settle_cap: usize,
+        defer_settle: bool,
+        settle_emitted: &mut usize,
+    ) -> bool {
+        if !self.config.enable_settle_refinement {
+            self.was_video[idx] = false;
+            self.still_streak[idx] = 0;
+            return false;
+        }
+        if defer_settle {
+            self.still_streak[idx] = 0;
+            return true;
+        }
+        let still = self.still_streak[idx].saturating_add(1);
+        if still < settle_delay {
+            self.still_streak[idx] = still;
+            return true;
+        }
+        if settle_cap != 0 && *settle_emitted >= settle_cap {
+            // Budget reached for this frame; keep ready for the next stationary frame.
+            self.still_streak[idx] = settle_delay;
+            return true;
+        }
+        self.was_video[idx] = false;
+        self.still_streak[idx] = 0;
+        *settle_emitted += 1;
+        let rect = grid.tile_rect(tx, ty);
+        self.classified.push(ClassifiedTile {
+            coord: TileCoord::new(tx, ty),
+            rect,
+            class: TileClass::SettleRefine,
+            features: TileFeatures {
+                unique_colors: 0,
+                flat_ratio: 0.0,
+                sharp_edge_ratio: 0.0,
+                gradient_ratio: 0.0,
+                motion_streak: 0,
+            },
+        });
+        false
+    }
+
     /// Classifies all dirty tiles in `grid` (plus any previously `MotionVideo` tiles that
     /// became stationary and require 1-frame `SettleRefine`).
     ///
@@ -197,6 +273,9 @@ impl TileClassifier {
         let dirty_flags = grid.dirty_flags();
         let ts = grid.tile_size();
         let settle_delay = self.config.settle_delay_frames.max(1);
+        let settle_cap = self.config.max_settle_tiles_per_frame;
+        let defer_settle = self.config.defer_settle_during_motion && !grid.dirty_tiles().is_empty();
+        let mut settle_emitted = 0usize;
         let mut next_video_count = 0usize;
 
         for ty in 0..grid.rows() {
@@ -207,33 +286,19 @@ impl TileClassifier {
 
                 if !is_dirty {
                     self.motion_streak[idx] = 0;
-                    if self.was_video[idx] {
-                        if self.config.enable_settle_refinement {
-                            let still = self.still_streak[idx].saturating_add(1);
-                            if still >= settle_delay {
-                                self.was_video[idx] = false;
-                                self.still_streak[idx] = 0;
-                                let rect = grid.tile_rect(tx, ty);
-                                self.classified.push(ClassifiedTile {
-                                    coord: TileCoord::new(tx, ty),
-                                    rect,
-                                    class: TileClass::SettleRefine,
-                                    features: TileFeatures {
-                                        unique_colors: 0,
-                                        flat_ratio: 0.0,
-                                        sharp_edge_ratio: 0.0,
-                                        gradient_ratio: 0.0,
-                                        motion_streak: 0,
-                                    },
-                                });
-                            } else {
-                                self.still_streak[idx] = still;
-                                next_video_count += 1;
-                            }
-                        } else {
-                            self.was_video[idx] = false;
-                            self.still_streak[idx] = 0;
-                        }
+                    if self.was_video[idx]
+                        && self.handle_clean_video_tile(
+                            idx,
+                            tx,
+                            ty,
+                            grid,
+                            settle_delay,
+                            settle_cap,
+                            defer_settle,
+                            &mut settle_emitted,
+                        )
+                    {
+                        next_video_count += 1;
                     }
                     continue;
                 }
@@ -570,5 +635,67 @@ mod tests {
         assert_eq!(settled.len(), 4);
         assert!(settled.iter().all(|t| t.class == TileClass::SettleRefine));
         assert!(!classifier.has_active_video());
+    }
+
+    #[test]
+    fn budgeted_settle_defers_during_motion_and_converges_progressively() {
+        let width = 512u32;
+        let height = 256u32;
+        let mut grid = TileGrid::new(width, height, 64).unwrap(); // 8x4 = 32 tiles
+        let cfg = ClassifierConfig {
+            settle_delay_frames: 2,
+            max_settle_tiles_per_frame: 6,
+            defer_settle_during_motion: true,
+            ..ClassifierConfig::default()
+        };
+        let mut classifier = TileClassifier::new(grid.cols(), grid.rows(), cfg);
+        let mut buf = vec![32u8; (width * height * 4) as usize];
+        let view = FrameView::new(&buf, width, height, PixelFormat::Bgra8).unwrap();
+        let _ = grid.diff_frame(view).unwrap();
+        classifier.mark_all_as_video_for_settle();
+        assert!(classifier.has_active_video());
+
+        // Active motion in tile (0,0) across 5 frames: background settle MUST stay deferred!
+        for step in 1u8..=5 {
+            buf[0] = step.wrapping_mul(37);
+            let mv = FrameView::new(&buf, width, height, PixelFormat::Bgra8).unwrap();
+            assert_eq!(grid.diff_frame(mv).unwrap(), 1);
+            let classified = classifier.classify_frame(mv, &grid, &[]);
+            assert!(
+                classified.iter().all(|t| t.class != TileClass::SettleRefine),
+                "step {step}: SettleRefine must be deferred while motion is active"
+            );
+            assert!(classifier.has_active_video());
+        }
+
+        // Motion stops: frame 1 waits for settle_delay_frames=2 (0 tiles emitted).
+        let still = FrameView::new(&buf, width, height, PixelFormat::Bgra8).unwrap();
+        assert_eq!(grid.diff_frame(still).unwrap(), 0);
+        assert!(classifier.classify_frame(still, &grid, &[]).is_empty());
+        assert!(classifier.has_active_video());
+
+        // Remaining 31 background tiles refine progressively at <= 6 tiles per frame (6 frames).
+        let mut settled_total = 0usize;
+        let mut rounds = 0usize;
+        while classifier.has_active_video() {
+            assert_eq!(grid.diff_frame(still).unwrap(), 0);
+            let batch = classifier.classify_frame(still, &grid, &[]);
+            assert!(!batch.is_empty());
+            assert!(
+                batch.len() <= 6,
+                "progressive settle emitted {} tiles, exceeding budget 6",
+                batch.len()
+            );
+            assert!(batch.iter().all(|t| t.class == TileClass::SettleRefine));
+            settled_total += batch.len();
+            rounds += 1;
+            assert!(rounds <= 10, "progressive settle failed to converge");
+        }
+        assert_eq!(settled_total, 31);
+        assert_eq!(rounds, 6);
+
+        // Fully converged -> subsequent stationary frame is 100% idle.
+        assert_eq!(grid.diff_frame(still).unwrap(), 0);
+        assert!(classifier.classify_frame(still, &grid, &[]).is_empty());
     }
 }
