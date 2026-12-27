@@ -24,8 +24,8 @@ use tokio::{
     time::{self, MissedTickBehavior},
 };
 use unbezel_core::{
-    Alignment, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice, SpaceLayout,
-    default_alignment_for_edge,
+    Alignment, CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice,
+    SpaceLayout, default_alignment_for_edge,
 };
 use unbezel_platform::{
     ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, PlatformEvent, ScreenCapture,
@@ -321,6 +321,10 @@ pub enum HubCommand {
     SetEdgeDwellMs {
         dwell_ms: u64,
     },
+    SetPeerCrossingMode {
+        device_id: DeviceId,
+        mode: CrossingMode,
+    },
     SetTableDrawerEdge {
         edge: Option<Edge>,
     },
@@ -553,6 +557,25 @@ pub enum HubNotification {
     },
     LayoutChanged(Vec<HubPeerSnapshot>),
     FocusChanged(FocusState),
+    /// Emitted while pushing against a `SlideScreen` seam (`0.0..=1.0`), and with `0.0` when
+    /// retreating or cleared.
+    EdgeApproach {
+        device_id: DeviceId,
+        edge: Edge,
+        progress: f32,
+        monitor_index: usize,
+    },
+    /// Emitted alongside [`Self::FocusChanged`] when focus enters a `SlideScreen` peer.
+    SlideFocusEntered {
+        device_id: DeviceId,
+        edge: Edge,
+        monitor_index: usize,
+    },
+    /// Emitted alongside [`Self::FocusChanged`] when focus exits a `SlideScreen` peer.
+    SlideFocusExited {
+        device_id: DeviceId,
+        edge: Edge,
+    },
     ClipboardOfferReceived(PayloadOffer),
     ClipboardMaterialized {
         offer_id: PayloadId,
@@ -865,6 +888,14 @@ impl DeskHubClient {
             target,
             keyboard_capture,
         })
+    }
+
+    pub fn set_peer_crossing_mode(
+        &self,
+        device_id: DeviceId,
+        mode: CrossingMode,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SetPeerCrossingMode { device_id, mode })
     }
 
     pub fn set_remote_window_relative_lock(
@@ -1569,6 +1600,9 @@ pub struct DeskHubRuntime {
     log_store: Arc<UnbezelLogStore>,
     perf_state: PerfLogState,
     usp_streams: UspStreamManager,
+    last_local_cursor_px: Option<(f32, f32)>,
+    active_usp_viewer: Option<(DeviceId, u64)>,
+    usp_prewarm_session: Option<(DeviceId, u64)>,
     last_host_control_status: Option<HostControlStatus>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
@@ -1771,6 +1805,9 @@ impl DeskHubRuntime {
                 mgr.set_wan_config(wan_stun_server, wan_relay_server);
                 mgr
             },
+            last_local_cursor_px: None,
+            active_usp_viewer: None,
+            usp_prewarm_session: None,
             last_host_control_status: None,
             notify_tx,
         };
@@ -2235,6 +2272,7 @@ impl DeskHubRuntime {
             self.fail_pending_inline_acks_for_peer(peer_id);
             self.fail_pending_rpcs_for_peer(peer_id, reason);
             self.usp_streams.stop_all_for_peer(peer_id, reason);
+            self.clear_usp_viewer_for_peer(peer_id);
             self.sync_host_control_status();
             if release_inputs && self.engine.focus().active_device == *peer_id {
                 self.dispatch_engine(EngineInput::PeerDisconnected {
@@ -2441,6 +2479,7 @@ impl DeskHubRuntime {
 
         self.fail_pending_rpcs_for_peer(peer_id, reason);
         self.usp_streams.stop_all_for_peer(peer_id, reason);
+        self.clear_usp_viewer_for_peer(peer_id);
         self.sync_host_control_status();
 
         let now_ms = self.now_ms();
@@ -2766,9 +2805,14 @@ impl DeskHubRuntime {
                 if self.peers.is_empty() {
                     return;
                 }
+                let union_x = x_px + self.primary_offset.0;
+                let union_y = y_px + self.primary_offset.1;
+                if !self.engine.focus().is_remote() {
+                    self.last_local_cursor_px = Some((union_x, union_y));
+                }
                 self.dispatch_engine(EngineInput::LocalPointerMove {
-                    x_px: x_px + self.primary_offset.0,
-                    y_px: y_px + self.primary_offset.1,
+                    x_px: union_x,
+                    y_px: union_y,
                     dx_px,
                     dy_px,
                     now_ms,
@@ -3283,6 +3327,12 @@ impl DeskHubRuntime {
             HubCommand::SetEdgeDwellMs { dwell_ms } => {
                 self.config.engine_config.resistance.dwell_ms = dwell_ms;
                 self.engine.set_edge_dwell_ms(dwell_ms);
+            }
+            HubCommand::SetPeerCrossingMode { device_id, mode } => {
+                self.dispatch_engine(EngineInput::SetPeerCrossingMode {
+                    device: device_id,
+                    mode,
+                });
             }
             HubCommand::SetTableDrawerEdge { edge } => {
                 self.set_drawer_inside(false);
@@ -3873,6 +3923,7 @@ impl DeskHubRuntime {
             }
             HubCommand::StopUspStream { session_id, reason } => {
                 let msg = reason.unwrap_or_else(|| "viewer stopped stream".to_owned());
+                self.clear_usp_viewer_matching(None, session_id);
                 if let Some((peer_id, sid)) = self.usp_streams.stop_viewer_stream(session_id, &msg)
                 {
                     let _ = self.enqueue_control(
@@ -4395,6 +4446,7 @@ impl DeskHubRuntime {
                         );
                     }
                     Err(reason) => {
+                        self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
                         let _ = self.enqueue_control(
                             peer_id,
                             ControlMessage::StreamStop {
@@ -4406,11 +4458,13 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::StreamStop { session_id, reason } => {
+                self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
                 self.usp_streams
                     .handle_incoming_stop(peer_id, session_id, reason);
                 self.sync_host_control_status();
             }
             ControlMessage::StreamRejected { session_id, reason } => {
+                self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
                 self.usp_streams
                     .handle_incoming_rejected(peer_id, session_id, reason);
             }
@@ -5013,6 +5067,8 @@ impl DeskHubRuntime {
         reply: oneshot::Sender<Result<u64, String>>,
     ) {
         let Some(peer_id) = target else {
+            self.active_usp_viewer = None;
+            self.usp_prewarm_session = None;
             let local_monitors = self
                 .engine
                 .layout()
@@ -5127,8 +5183,13 @@ impl DeskHubRuntime {
                         offer_bytes,
                     },
                 ) {
+                    self.active_usp_viewer = None;
+                    self.usp_prewarm_session = None;
                     self.usp_streams
                         .abort_pending_offer(session_id, format!("send stream offer failed: {e}"));
+                } else {
+                    self.active_usp_viewer = Some((peer_id, session_id));
+                    self.usp_prewarm_session = None;
                 }
             }
             Err(err) => {
@@ -5371,6 +5432,7 @@ impl DeskHubRuntime {
         }
         self.sweep_expired_pending_rpcs(now);
         for (peer_id, session_id) in self.usp_streams.sweep_expired_offers(now) {
+            self.clear_usp_viewer_matching(Some(&peer_id), Some(session_id));
             let _ = self.enqueue_control(
                 &peer_id,
                 ControlMessage::StreamStop {
@@ -7062,6 +7124,64 @@ impl DeskHubRuntime {
                 );
                 let _ = self.notify_tx.send(HubNotification::FocusChanged(state));
             }
+            EngineEffect::EdgeApproach {
+                target,
+                edge,
+                progress,
+            } => {
+                if progress >= 0.25 {
+                    self.maybe_prewarm_usp_stream(&target, true);
+                } else if progress == 0.0
+                    && self.engine.focus().active_device != target
+                    && let Some((ref prewarm_peer, prewarm_sid)) = self.usp_prewarm_session
+                    && *prewarm_peer == target
+                {
+                    let sid = prewarm_sid;
+                    self.usp_prewarm_session = None;
+                    self.clear_usp_viewer_matching(Some(&target), Some(sid));
+                    if let Some((peer_id, stopped_sid)) = self
+                        .usp_streams
+                        .stop_viewer_stream(Some(sid), "edge approach retreated")
+                    {
+                        let _ = self.enqueue_control(
+                            &peer_id,
+                            ControlMessage::StreamStop {
+                                session_id: stopped_sid,
+                                reason: Some("edge approach retreated".to_owned()),
+                            },
+                        );
+                    }
+                }
+                let monitor_index = self.local_monitor_index();
+                let _ = self.notify_tx.send(HubNotification::EdgeApproach {
+                    device_id: target,
+                    edge,
+                    progress,
+                    monitor_index,
+                });
+            }
+            EngineEffect::SlideFocusEntered { target, edge } => {
+                if self
+                    .usp_prewarm_session
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &target)
+                {
+                    self.usp_prewarm_session = None;
+                }
+                self.maybe_prewarm_usp_stream(&target, false);
+                let monitor_index = self.local_monitor_index();
+                let _ = self.notify_tx.send(HubNotification::SlideFocusEntered {
+                    device_id: target,
+                    edge,
+                    monitor_index,
+                });
+            }
+            EngineEffect::SlideFocusExited { target, edge } => {
+                let _ = self.notify_tx.send(HubNotification::SlideFocusExited {
+                    device_id: target,
+                    edge,
+                });
+            }
             EngineEffect::FetchClipboardPayload {
                 from,
                 offer_id,
@@ -7097,7 +7217,90 @@ impl DeskHubRuntime {
         }
     }
 
+    fn local_monitor_index(&self) -> usize {
+        let Some(placed) = self.engine.layout().get(&self.local_device.id) else {
+            return 0;
+        };
+        let monitors = placed.monitors();
+        if monitors.is_empty() {
+            return 0;
+        }
+        let (x, y) = self
+            .last_local_cursor_px
+            .unwrap_or_else(|| self.engine.cursor_px());
+        if let Some(idx) = monitors.iter().position(|m| m.contains(x, y)) {
+            return idx;
+        }
+        monitors
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let dist = |m: &unbezel_proto::MonitorRect| {
+                    let cx = x.clamp(m.x as f32, (m.x + m.width.saturating_sub(1)) as f32);
+                    let cy = y.clamp(m.y as f32, (m.y + m.height.saturating_sub(1)) as f32);
+                    (x - cx).hypot(y - cy)
+                };
+                dist(a).total_cmp(&dist(b))
+            })
+            .map_or(0, |(idx, _)| idx)
+    }
+
+    fn clear_usp_viewer_for_peer(&mut self, peer_id: &DeviceId) {
+        if self
+            .active_usp_viewer
+            .as_ref()
+            .is_some_and(|(id, _)| id == peer_id)
+        {
+            self.active_usp_viewer = None;
+        }
+        if self
+            .usp_prewarm_session
+            .as_ref()
+            .is_some_and(|(id, _)| id == peer_id)
+        {
+            self.usp_prewarm_session = None;
+        }
+    }
+
+    fn clear_usp_viewer_matching(&mut self, peer_id: Option<&DeviceId>, session_id: Option<u64>) {
+        if self.active_usp_viewer.as_ref().is_some_and(|(id, sid)| {
+            peer_id.is_none_or(|p| p == id) && session_id.is_none_or(|s| s == *sid)
+        }) {
+            self.active_usp_viewer = None;
+        }
+        if self.usp_prewarm_session.as_ref().is_some_and(|(id, sid)| {
+            peer_id.is_none_or(|p| p == id) && session_id.is_none_or(|s| s == *sid)
+        }) {
+            self.usp_prewarm_session = None;
+        }
+    }
+
+    fn maybe_prewarm_usp_stream(&mut self, target: &DeviceId, is_prewarm: bool) {
+        if self
+            .active_usp_viewer
+            .as_ref()
+            .is_some_and(|(id, _)| id == target)
+        {
+            return;
+        }
+        let Some(peer) = self.peers.get(target) else {
+            return;
+        };
+        if !peer.supports_usp_stream {
+            return;
+        }
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        self.handle_start_usp_stream(Some(target.clone()), UspStreamRequest::default(), reply_tx);
+        if is_prewarm && let Some((ref active_id, sid)) = self.active_usp_viewer
+            && active_id == target
+        {
+            self.usp_prewarm_session = Some((target.clone(), sid));
+        }
+    }
+
     fn shutdown_all_peers(&mut self) {
+        self.active_usp_viewer = None;
+        self.usp_prewarm_session = None;
         self.usp_streams.shutdown_all();
         for (_, entry) in self.pending_captures.drain() {
             let _ = entry.reply.send(Err("hub shut down".to_owned()));
@@ -9875,6 +10078,182 @@ mod tests {
             mock_b.held_keys().is_empty(),
             "Windows SAS interception must leave zero held modifiers"
         );
+
+        node_a.close("done");
+        node_b.close("done");
+        let _ = hub_a.shutdown().await;
+        let _ = hub_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn slide_screen_edge_approach_prewarms_usp_without_duplicates_and_reports_monitor_index() {
+        let dev_a = make_device("slide-mac", Platform::MacOs, 3840, 1080, 34.0);
+        let dev_b = make_device("slide-win", Platform::Windows, 1920, 1080, 24.0);
+
+        let node_a = bind_test_node(&dev_a);
+        let node_b = bind_test_node(&dev_b);
+        let addr_b = node_b.local_addr().unwrap();
+
+        let (sb_res, sa_res) = tokio::join!(node_b.accept(), node_a.connect(addr_b));
+        let sa = sa_res.unwrap();
+        let sb = sb_res.unwrap().unwrap();
+
+        let (mock_a, bundle_a) = MockPlatform::create();
+        let (_mock_b, bundle_b) = MockPlatform::create();
+        let (services_a, rx_a) = split_platform_bundle(bundle_a).unwrap();
+        let (services_b, rx_b) = split_platform_bundle(bundle_b).unwrap();
+
+        let mut cfg_a = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_a.poll_local_clipboard = false;
+        cfg_a.usp_capture_mode = UspCaptureMode::Synthetic;
+        let mut cfg_b = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_b.poll_local_clipboard = false;
+        cfg_b.usp_capture_mode = UspCaptureMode::Synthetic;
+
+        let mut hub_a = DeskHubRuntime::spawn(dev_a.clone(), services_a, rx_a, cfg_a).unwrap();
+        let hub_b = DeskHubRuntime::spawn(dev_b.clone(), services_b, rx_b, cfg_b).unwrap();
+
+        // Configure two side-by-side monitors on hub_a so monitor_index == 1 on right edge.
+        hub_a
+            .send(HubCommand::UpdateDesktop(unbezel_platform::DesktopGeometry {
+                display: dev_a.display,
+                monitors: vec![
+                    unbezel_proto::MonitorRect {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                    unbezel_proto::MonitorRect {
+                        x: 1920,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                ],
+            }))
+            .unwrap();
+
+        hub_a
+            .send(HubCommand::AddPeer {
+                session: sa,
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_b
+            .send(HubCommand::AddPeer {
+                session: sb,
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .unwrap();
+
+        // Wait for capability probes (USP_STREAM_CAP_PROBE) to exchange.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let client_a = hub_a.client();
+        client_a
+            .set_peer_crossing_mode(dev_b.id.clone(), CrossingMode::SlideScreen)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Drain initial connection notifications.
+        while hub_a.notifications.try_recv().is_ok() {}
+
+        // 1. Push gently on right edge of monitor 1 -> EdgeApproach progress grows past 0.25 and pre-warms USP.
+        mock_a.emit_event(PlatformEvent::PointerMove {
+            x_px: 3839.0,
+            y_px: 540.0,
+            dx_px: 4.0,
+            dy_px: 0.0,
+            now_ms: 1000,
+        });
+        mock_a.emit_event(PlatformEvent::PointerMove {
+            x_px: 3839.0,
+            y_px: 540.0,
+            dx_px: 4.0,
+            dy_px: 0.0,
+            now_ms: 1040,
+        });
+        mock_a.emit_event(PlatformEvent::PointerMove {
+            x_px: 3839.0,
+            y_px: 540.0,
+            dx_px: 4.0,
+            dy_px: 0.0,
+            now_ms: 1070,
+        });
+        // 2. Break through at >= 110ms dwell -> SlideFocusEntered on monitor_index == 1.
+        mock_a.emit_event(PlatformEvent::PointerMove {
+            x_px: 3839.0,
+            y_px: 540.0,
+            dx_px: 4.0,
+            dy_px: 0.0,
+            now_ms: 1120,
+        });
+
+        let mut saw_prewarm_approach = false;
+        let mut saw_slide_enter = false;
+        let mut usp_started_count = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if saw_prewarm_approach && saw_slide_enter && usp_started_count >= 1 {
+                break;
+            }
+            match tokio::time::timeout(Duration::from_millis(200), hub_a.notifications.recv()).await
+            {
+                Ok(Some(HubNotification::EdgeApproach {
+                    device_id,
+                    edge,
+                    progress,
+                    monitor_index,
+                })) if device_id == dev_b.id
+                    && edge == Edge::Right
+                    && progress >= 0.25
+                    && monitor_index == 1 =>
+                {
+                    saw_prewarm_approach = true;
+                }
+                Ok(Some(HubNotification::SlideFocusEntered {
+                    device_id,
+                    edge,
+                    monitor_index,
+                })) => {
+                    assert_eq!(device_id, dev_b.id);
+                    assert_eq!(edge, Edge::Right);
+                    assert_eq!(monitor_index, 1);
+                    saw_slide_enter = true;
+                }
+                Ok(Some(HubNotification::UspStreamStarted { target, .. }))
+                    if target.as_ref() == Some(&dev_b.id) =>
+                {
+                    usp_started_count += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_prewarm_approach, "expected EdgeApproach >= 0.25 on monitor 1");
+        assert!(saw_slide_enter, "expected SlideFocusEntered on monitor 1");
+        assert_eq!(
+            usp_started_count, 1,
+            "USP pre-warm + SlideFocusEntered must start stream exactly once without duplicates"
+        );
+
+        // 3. FocusLocal emits SlideFocusExited { edge: Right }.
+        client_a.send(HubCommand::FocusLocal).unwrap();
+        let mut saw_slide_exit = false;
+        let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < exit_deadline && !saw_slide_exit {
+            if let Ok(Some(HubNotification::SlideFocusExited { device_id, edge })) =
+                tokio::time::timeout(Duration::from_millis(200), hub_a.notifications.recv()).await
+            {
+                assert_eq!(device_id, dev_b.id);
+                assert_eq!(edge, Edge::Right);
+                saw_slide_exit = true;
+            }
+        }
+        assert!(saw_slide_exit, "expected SlideFocusExited on FocusLocal");
 
         node_a.close("done");
         node_b.close("done");

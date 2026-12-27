@@ -1,4 +1,7 @@
-use unbezel_core::{Alignment, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice, SpaceLayout};
+use unbezel_core::{
+    Alignment, CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice,
+    SpaceLayout,
+};
 use unbezel_proto::{
     ButtonState, ChannelClass, ControlMessage, DatagramFrame, DeviceCapabilities, DeviceId,
     DeviceInfo, DeviceRole, DisplaySpec, Edge, FileEntry, FocusReason, KeyCode, KeyState,
@@ -406,4 +409,182 @@ fn idle_timeout_is_per_peer_and_focus_rearms_the_fast_watchdog_once() {
     engine.handle(EngineInput::Tick { now_ms: 14_302 });
     assert_eq!(engine.focus().reason, FocusReason::HeartbeatTimeout);
     assert!(!engine.focus().is_remote());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
+    let mut cfg = EngineConfig::default();
+    // Simulate live desktop 0ms physical dwell; SlideScreen must still enforce firmer resistance.
+    cfg.resistance.dwell_ms = 0;
+    let win = DeviceInfo::new(
+        DeviceId::new("win"),
+        "Windows 27 4K",
+        Platform::Windows,
+        DeviceRole::Control,
+        DisplaySpec::from_diagonal_inches(3840, 2160, 27.0, 1.5),
+        DeviceCapabilities::desktop_full(),
+    );
+    let mac = DeviceInfo::new(
+        DeviceId::new("mac"),
+        "MacBook Pro 14",
+        Platform::MacOs,
+        DeviceRole::Control,
+        DisplaySpec::from_diagonal_inches(3024, 1964, 14.2, 2.0),
+        DeviceCapabilities::desktop_full(),
+    );
+    let mut layout = SpaceLayout::new();
+    layout.add_device(PlacedDevice::new(win, 0.0, 0.0)).unwrap();
+    layout
+        .place_relative(mac, &DeviceId::new("win"), Edge::Right, Alignment::End)
+        .unwrap();
+
+    let mut engine = DeskEngine::new(DeviceId::new("win"), layout, cfg).unwrap();
+    engine.handle(EngineInput::PeerConnected {
+        device: DeviceId::new("mac"),
+        now_ms: 0,
+    });
+    engine.handle(EngineInput::SetPeerCrossingMode {
+        device: DeviceId::new("mac"),
+        mode: CrossingMode::SlideScreen,
+    });
+    assert_eq!(
+        engine.peer_crossing_mode(&DeviceId::new("mac")),
+        CrossingMode::SlideScreen
+    );
+
+    // 1. Gentle scrollbar hit against Right edge holds and emits EdgeApproach > 0.
+    let eff1 = engine.handle(EngineInput::LocalPointerMove {
+        x_px: 3839.0,
+        y_px: 1800.0,
+        dx_px: 8.0,
+        dy_px: 0.0,
+        now_ms: 100,
+    });
+    assert_eq!(engine.focus().active_device, DeviceId::new("win"));
+    assert!(eff1.iter().any(|e| matches!(
+        e,
+        EngineEffect::EdgeApproach { target, edge: Edge::Right, progress }
+            if target == &DeviceId::new("mac") && *progress > 0.0 && *progress < 1.0
+    )));
+
+    // 2. Retreating from edge emits EdgeApproach { progress: 0.0 }.
+    let eff_retreat = engine.handle(EngineInput::LocalPointerMove {
+        x_px: 3700.0,
+        y_px: 1800.0,
+        dx_px: -139.0,
+        dy_px: 0.0,
+        now_ms: 130,
+    });
+    assert!(eff_retreat.contains(&EngineEffect::EdgeApproach {
+        target: DeviceId::new("mac"),
+        edge: Edge::Right,
+        progress: 0.0,
+    }));
+
+    // 3. Sustained push reaches >= 0.25 approach and crosses at >= 110ms dwell -> SlideFocusEntered.
+    let _ = engine.handle(EngineInput::LocalPointerMove {
+        x_px: 3839.0,
+        y_px: 1800.0,
+        dx_px: 4.0,
+        dy_px: 0.0,
+        now_ms: 200,
+    });
+    let eff_mid = engine.handle(EngineInput::LocalPointerMove {
+        x_px: 3839.0,
+        y_px: 1800.0,
+        dx_px: 4.0,
+        dy_px: 0.0,
+        now_ms: 245,
+    });
+    assert!(eff_mid.iter().any(|e| matches!(
+        e,
+        EngineEffect::EdgeApproach { target, edge: Edge::Right, progress }
+            if target == &DeviceId::new("mac") && *progress >= 0.25 && *progress < 1.0
+    )));
+    let eff_enter = engine.handle(EngineInput::LocalPointerMove {
+        x_px: 3839.0,
+        y_px: 1800.0,
+        dx_px: 2.0,
+        dy_px: 0.0,
+        now_ms: 315,
+    });
+    assert_eq!(engine.focus().active_device, DeviceId::new("mac"));
+    assert!(eff_enter.contains(&EngineEffect::EdgeApproach {
+        target: DeviceId::new("mac"),
+        edge: Edge::Right,
+        progress: 0.0,
+    }));
+    assert!(eff_enter.contains(&EngineEffect::SlideFocusEntered {
+        target: DeviceId::new("mac"),
+        edge: Edge::Right,
+    }));
+
+    // 4. Hold a key and push return edge hard -> releases key + emits SlideFocusExited { edge: Right }.
+    engine.handle(EngineInput::LocalKey {
+        code: KeyCode::ShiftLeft,
+        state: KeyState::Down,
+        now_ms: 330,
+    });
+    let eff_return = engine.handle(EngineInput::RemotePointerDelta {
+        dx_px: -500.0,
+        dy_px: 0.0,
+        now_ms: 600,
+    });
+    assert_eq!(engine.focus().active_device, DeviceId::new("win"));
+    assert!(engine.remote_held_keys().is_empty());
+    assert!(eff_return.contains(&EngineEffect::SlideFocusExited {
+        target: DeviceId::new("mac"),
+        edge: Edge::Right,
+    }));
+
+    // 5. Explicit FocusDevice while touching seam emits SlideFocusEntered; EmergencyEscape emits SlideFocusExited.
+    let eff_explicit = engine.handle(EngineInput::FocusDevice {
+        target: DeviceId::new("mac"),
+        now_ms: 650,
+    });
+    assert!(eff_explicit.contains(&EngineEffect::SlideFocusEntered {
+        target: DeviceId::new("mac"),
+        edge: Edge::Right,
+    }));
+    let eff_esc = engine.handle(EngineInput::EmergencyEscape { now_ms: 660 });
+    assert!(eff_esc.contains(&EngineEffect::SlideFocusExited {
+        target: DeviceId::new("mac"),
+        edge: Edge::Right,
+    }));
+
+    // 6. Heartbeat timeout while in SlideScreen emits SlideFocusExited.
+    engine.handle(EngineInput::HeartbeatReceived {
+        device: DeviceId::new("mac"),
+        now_ms: 700,
+    });
+    engine.handle(EngineInput::FocusDevice {
+        target: DeviceId::new("mac"),
+        now_ms: 710,
+    });
+    let eff_timeout = engine.handle(EngineInput::Tick { now_ms: 1100 });
+    assert_eq!(engine.focus().active_device, DeviceId::new("win"));
+    assert!(eff_timeout.contains(&EngineEffect::SlideFocusExited {
+        target: DeviceId::new("mac"),
+        edge: Edge::Right,
+    }));
+
+    // 7. Detached peer (not touching a seam) does NOT emit SlideFocusEntered on explicit FocusDevice.
+    engine.handle(EngineInput::PeerConnected {
+        device: DeviceId::new("mac"),
+        now_ms: 1200,
+    });
+    engine
+        .update_device_position(&DeviceId::new("mac"), 2000.0, 2000.0)
+        .unwrap();
+    let eff_detached = engine.handle(EngineInput::FocusDevice {
+        target: DeviceId::new("mac"),
+        now_ms: 1210,
+    });
+    assert_eq!(engine.focus().active_device, DeviceId::new("mac"));
+    assert!(
+        !eff_detached
+            .iter()
+            .any(|e| matches!(e, EngineEffect::SlideFocusEntered { .. }))
+    );
 }

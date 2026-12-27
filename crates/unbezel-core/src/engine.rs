@@ -10,9 +10,20 @@ use crate::{
     clipboard::{ClipboardCoordinator, SpatialShelf},
     error::CoreError,
     keymap::{KeyTranslator, KeymapConfig},
-    layout::{Alignment, PlacedDevice, SpaceLayout},
+    layout::{Alignment, PlacedDevice, SEAM_EPSILON_MM, SpaceLayout},
     resistance::{EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker},
 };
+
+/// How crossing a seam into a peer behaves on the local display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CrossingMode {
+    /// Physical adjacent screen: pointer crosses seamlessly onto the neighboring device.
+    #[default]
+    Physical,
+    /// Virtual slide-in neighbor: pushing past the seam smoothly slides the remote screen onto
+    /// the local display with firmer anti-accidental-crossing resistance and edge approach feedback.
+    SlideScreen,
+}
 
 /// Preallocated small sorted set keeping zero heap allocations on steady-state input paths.
 #[derive(Debug, Clone)]
@@ -147,6 +158,10 @@ pub enum EngineInput {
         target: DeviceId,
         now_ms: u64,
     },
+    SetPeerCrossingMode {
+        device: DeviceId,
+        mode: CrossingMode,
+    },
     EmergencyEscape {
         now_ms: u64,
     },
@@ -238,6 +253,23 @@ pub enum EngineEffect {
         message: ControlMessage,
     },
     FocusChanged(FocusState),
+    /// Emitted while pushing against a `SlideScreen` seam (`0.0..=1.0`), and with `0.0` when
+    /// retreating or cleared.
+    EdgeApproach {
+        target: DeviceId,
+        edge: Edge,
+        progress: f32,
+    },
+    /// Emitted alongside [`Self::FocusChanged`] when focus enters a `SlideScreen` peer across a seam.
+    SlideFocusEntered {
+        target: DeviceId,
+        edge: Edge,
+    },
+    /// Emitted alongside [`Self::FocusChanged`] when focus exits an active `SlideScreen` peer.
+    SlideFocusExited {
+        target: DeviceId,
+        edge: Edge,
+    },
     FetchClipboardPayload {
         from: DeviceId,
         to: DeviceId,
@@ -257,6 +289,9 @@ pub struct DeskEngine {
     config: EngineConfig,
     layout: SpaceLayout,
     peers: BTreeMap<DeviceId, PeerState>,
+    crossing_modes: BTreeMap<DeviceId, CrossingMode>,
+    active_approach: Option<(DeviceId, Edge)>,
+    active_slide: Option<(DeviceId, Edge)>,
     focus: FocusState,
     cursor_x_px: f32,
     cursor_y_px: f32,
@@ -313,6 +348,9 @@ impl DeskEngine {
             config,
             layout,
             peers,
+            crossing_modes: BTreeMap::new(),
+            active_approach: None,
+            active_slide: None,
             cursor_x_px: center_x,
             cursor_y_px: center_y,
             datagram_seq: 0,
@@ -359,6 +397,20 @@ impl DeskEngine {
 
     pub fn peer_state(&self, id: &DeviceId) -> Option<&PeerState> {
         self.peers.get(id)
+    }
+
+    pub fn peer_crossing_mode(&self, id: &DeviceId) -> CrossingMode {
+        if *id == self.local_device {
+            return CrossingMode::Physical;
+        }
+        self.crossing_modes
+            .get(id)
+            .copied()
+            .unwrap_or(CrossingMode::Physical)
+    }
+
+    pub fn active_slide(&self) -> Option<(&DeviceId, Edge)> {
+        self.active_slide.as_ref().map(|(id, edge)| (id, *edge))
     }
 
     pub fn set_idle_timeout(&mut self, id: &DeviceId, timeout_ms: Option<u64>) {
@@ -583,6 +635,9 @@ impl DeskEngine {
             EngineInput::FocusDevice { target, now_ms } => {
                 self.handle_explicit_focus(&target, now_ms, effects);
             }
+            EngineInput::SetPeerCrossingMode { device, mode } => {
+                self.handle_set_peer_crossing_mode(device, mode, effects);
+            }
             EngineInput::EmergencyEscape { now_ms } => {
                 self.release_remote_window_control(effects);
                 self.reclaim_local_focus(FocusReason::EmergencyEscape, now_ms, effects);
@@ -742,6 +797,9 @@ impl DeskEngine {
         if self.remote_window_target.as_ref() == Some(device) {
             self.release_remote_window_control(effects);
         }
+        if self.active_approach.as_ref().is_some_and(|(id, _)| id == device) {
+            self.clear_edge_approach(effects);
+        }
         if self.focus.active_device == *device {
             effects.push(EngineEffect::DiagnosticWarning(format!(
                 "peer `{device}` lost ({reason:?}); reclaiming local focus and releasing {} held key(s)",
@@ -803,6 +861,7 @@ impl DeskEngine {
 
         let Some((edge, push_mm)) = edge_push else {
             self.resistance.reset_push();
+            self.clear_edge_approach(effects);
             return;
         };
 
@@ -813,11 +872,13 @@ impl DeskEngine {
             self.cursor_y_px,
         ) else {
             self.resistance.reset_push();
+            self.clear_edge_approach(effects);
             return;
         };
 
         if !self.is_peer_connected(&crossing.target_device) {
             self.resistance.reset_push();
+            self.clear_edge_approach(effects);
             return;
         }
 
@@ -825,22 +886,15 @@ impl DeskEngine {
             .peers
             .get(&self.local_device)
             .is_some_and(|p| p.fullscreen_active);
-        let bypass_held = self.is_bypass_modifier_held();
-
-        if self
-            .resistance
-            .evaluate(edge, push_mm, now_ms, fullscreen, bypass_held)
-            == EdgeDecision::Cross
-        {
-            self.transition_focus(
-                crossing.target_device,
-                crossing.entry_x_px,
-                crossing.entry_y_px,
-                FocusReason::EdgeCross(edge),
-                now_ms,
-                effects,
-            );
-        }
+        let _ = self.evaluate_crossing_attempt(
+            crossing,
+            edge,
+            push_mm,
+            now_ms,
+            fullscreen,
+            false,
+            effects,
+        );
     }
 
     fn handle_remote_pointer_delta(
@@ -913,25 +967,21 @@ impl DeskEngine {
                 .peers
                 .get(&active_id)
                 .is_some_and(|p| p.fullscreen_active);
-            let bypass_held = self.is_bypass_modifier_held();
-
-            if self
-                .resistance
-                .evaluate(edge, push_mm, now_ms, fullscreen, bypass_held)
-                == EdgeDecision::Cross
-            {
-                self.transition_focus(
-                    crossing.target_device,
-                    crossing.entry_x_px,
-                    crossing.entry_y_px,
-                    FocusReason::EdgeCross(edge),
-                    now_ms,
-                    effects,
-                );
+            let leaving_slide = self.active_slide.is_some();
+            if self.evaluate_crossing_attempt(
+                crossing,
+                edge,
+                push_mm,
+                now_ms,
+                fullscreen,
+                leaving_slide,
+                effects,
+            ) {
                 return;
             }
         } else {
             self.resistance.reset_push();
+            self.clear_edge_approach(effects);
         }
 
         self.datagram_seq = self.datagram_seq.wrapping_add(1);
@@ -943,6 +993,73 @@ impl DeskEngine {
                 dy: dy_px,
             },
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_crossing_attempt(
+        &mut self,
+        crossing: crate::layout::CrossingMatch,
+        edge: Edge,
+        push_mm: f32,
+        now_ms: u64,
+        fullscreen: bool,
+        leaving_slide: bool,
+        effects: &mut Vec<EngineEffect>,
+    ) -> bool {
+        let bypass_held = self.is_bypass_modifier_held();
+        let target_is_slide =
+            self.peer_crossing_mode(&crossing.target_device) == CrossingMode::SlideScreen;
+
+        if target_is_slide {
+            let (decision, progress) =
+                self.resistance
+                    .evaluate_slide(edge, push_mm, now_ms, fullscreen, bypass_held);
+            match decision {
+                EdgeDecision::Cross => {
+                    self.clear_edge_approach(effects);
+                    self.transition_focus(
+                        crossing.target_device,
+                        crossing.entry_x_px,
+                        crossing.entry_y_px,
+                        FocusReason::EdgeCross(edge),
+                        now_ms,
+                        effects,
+                    );
+                    true
+                }
+                EdgeDecision::Holding { .. } => {
+                    self.update_edge_approach(crossing.target_device, edge, progress, effects);
+                    false
+                }
+                EdgeDecision::Cooldown | EdgeDecision::LockedByFullscreen => {
+                    self.clear_edge_approach(effects);
+                    false
+                }
+            }
+        } else {
+            self.clear_edge_approach(effects);
+            let decision = if leaving_slide {
+                self.resistance
+                    .evaluate_slide(edge, push_mm, now_ms, fullscreen, bypass_held)
+                    .0
+            } else {
+                self.resistance
+                    .evaluate(edge, push_mm, now_ms, fullscreen, bypass_held)
+            };
+            if decision == EdgeDecision::Cross {
+                self.transition_focus(
+                    crossing.target_device,
+                    crossing.entry_x_px,
+                    crossing.entry_y_px,
+                    FocusReason::EdgeCross(edge),
+                    now_ms,
+                    effects,
+                );
+                true
+            } else {
+                false
+            }
+        }
     }
 
     fn handle_local_key(
@@ -1162,6 +1279,8 @@ impl DeskEngine {
             return;
         }
 
+        self.clear_edge_approach(effects);
+
         // Cross-screen focus transitions always supersede remote viewer window control cleanly.
         if self.remote_window_target.is_some() || self.remote_window_kb_capture {
             self.release_remote_window_control(effects);
@@ -1218,7 +1337,7 @@ impl DeskEngine {
             // and `FocusLeave` so receivers can deduplicate and reject delayed post-leave warps
             // deterministically without time-window heuristics.
             effects.push(EngineEffect::SendDatagram {
-                target: next_target,
+                target: next_target.clone(),
                 frame: DatagramFrame::PointerWarp {
                     seq: self.focus.generation as u32,
                     x_px: entry_x_px,
@@ -1233,6 +1352,145 @@ impl DeskEngine {
         }
 
         effects.push(EngineEffect::FocusChanged(self.focus.clone()));
+
+        if let Some((slide_target, slide_edge)) = self.active_slide.take() {
+            effects.push(EngineEffect::SlideFocusExited {
+                target: slide_target,
+                edge: slide_edge,
+            });
+        }
+
+        if entering_remote && self.peer_crossing_mode(&next_target) == CrossingMode::SlideScreen {
+            let slide_edge = match reason {
+                FocusReason::EdgeCross(edge) if !leaving_remote => Some(edge),
+                FocusReason::EdgeCross(edge) => {
+                    self.seam_edge_between_local(&next_target).or(Some(edge))
+                }
+                FocusReason::ExplicitCommand => self.seam_edge_between_local(&next_target),
+                _ => None,
+            };
+            if let Some(edge) = slide_edge {
+                self.active_slide = Some((next_target.clone(), edge));
+                effects.push(EngineEffect::SlideFocusEntered {
+                    target: next_target,
+                    edge,
+                });
+            }
+        }
+    }
+
+    fn handle_set_peer_crossing_mode(
+        &mut self,
+        device: DeviceId,
+        mode: CrossingMode,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if device == self.local_device {
+            return;
+        }
+        match mode {
+            CrossingMode::Physical => {
+                self.crossing_modes.remove(&device);
+                if self
+                    .active_approach
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == device)
+                {
+                    self.clear_edge_approach(effects);
+                }
+                if self
+                    .active_slide
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == device)
+                    && let Some((target, edge)) = self.active_slide.take()
+                {
+                    effects.push(EngineEffect::SlideFocusExited { target, edge });
+                }
+            }
+            CrossingMode::SlideScreen => {
+                self.crossing_modes.insert(device, mode);
+            }
+        }
+    }
+
+    fn update_edge_approach(
+        &mut self,
+        target: DeviceId,
+        edge: Edge,
+        progress: f32,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if let Some((ref prev_target, prev_edge)) = self.active_approach
+            && (prev_target != &target || prev_edge != edge)
+        {
+            let prev_target = prev_target.clone();
+            effects.push(EngineEffect::EdgeApproach {
+                target: prev_target,
+                edge: prev_edge,
+                progress: 0.0,
+            });
+        }
+        self.active_approach = Some((target.clone(), edge));
+        effects.push(EngineEffect::EdgeApproach {
+            target,
+            edge,
+            progress: progress.clamp(0.0, 1.0),
+        });
+    }
+
+    fn clear_edge_approach(&mut self, effects: &mut Vec<EngineEffect>) {
+        if let Some((target, edge)) = self.active_approach.take() {
+            effects.push(EngineEffect::EdgeApproach {
+                target,
+                edge,
+                progress: 0.0,
+            });
+        }
+    }
+
+    /// Returns the local display edge along which `target` shares a crossable physical seam.
+    fn seam_edge_between_local(&self, target: &DeviceId) -> Option<Edge> {
+        let local = self.layout.get(&self.local_device)?;
+        let peer = self.layout.get(target)?;
+        if !peer.info.role.accepts_edge_crossing()
+            || self.layout.is_blocked(&self.local_device)
+            || self.layout.is_blocked(target)
+        {
+            return None;
+        }
+        let vert_overlap =
+            local.bottom_mm().min(peer.bottom_mm()) - local.top_mm().max(peer.top_mm());
+        let horiz_overlap =
+            local.right_mm().min(peer.right_mm()) - local.left_mm().max(peer.left_mm());
+
+        let candidates = [
+            (
+                Edge::Right,
+                (peer.left_mm() - local.right_mm()).abs(),
+                vert_overlap >= -SEAM_EPSILON_MM,
+            ),
+            (
+                Edge::Left,
+                (local.left_mm() - peer.right_mm()).abs(),
+                vert_overlap >= -SEAM_EPSILON_MM,
+            ),
+            (
+                Edge::Bottom,
+                (peer.top_mm() - local.bottom_mm()).abs(),
+                horiz_overlap >= -SEAM_EPSILON_MM,
+            ),
+            (
+                Edge::Top,
+                (local.top_mm() - peer.bottom_mm()).abs(),
+                horiz_overlap >= -SEAM_EPSILON_MM,
+            ),
+        ];
+
+        candidates
+            .into_iter()
+            .filter(|&(_, gap, span_ok)| span_ok && gap <= SEAM_EPSILON_MM)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(edge, _, _)| edge)
     }
 
     fn release_remote_inputs(&mut self, target: &DeviceId, effects: &mut Vec<EngineEffect>) {

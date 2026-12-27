@@ -312,6 +312,7 @@ pub(crate) struct AppSnapshot {
     pub(crate) pending_removals: usize,
     pub(crate) connected_peers: Vec<HubPeerSnapshot>,
     pub(crate) peer_fingerprints: HashMap<String, String>,
+    pub(crate) slide_screen_peers: Vec<String>,
     pub(crate) require_trusted_pairing: bool,
     pub(crate) temp_pairing_remaining_secs: u64,
     pub(crate) permission_policy: PermissionPolicy,
@@ -416,6 +417,7 @@ impl Default for AppSnapshot {
             pending_removals: 0,
             connected_peers: Vec::new(),
             peer_fingerprints: HashMap::new(),
+            slide_screen_peers: Vec::new(),
             require_trusted_pairing: false,
             temp_pairing_remaining_secs: 0,
             permission_policy: PermissionPolicy::default(),
@@ -557,6 +559,32 @@ impl AppSnapshot {
             .iter()
             .find(|d| !d.paused && d.fingerprint.eq_ignore_ascii_case(&peer.fingerprint))
             .map(|d| d.fingerprint.as_str())
+    }
+
+    /// Returns whether the peer identified by `device_id` is configured for virtual edge slide-in.
+    pub(crate) fn is_slide_screen(&self, device_id: &str) -> bool {
+        let dev = device_id.trim();
+        if dev.is_empty() || self.slide_screen_peers.is_empty() {
+            return false;
+        }
+        let fp = self
+            .peer_fingerprints
+            .get(dev)
+            .map(String::as_str)
+            .or_else(|| {
+                self.connected_peers
+                    .iter()
+                    .find(|p| p.device.id.as_str() == dev)
+                    .map(|p| p.fingerprint.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.slide_screen_peers.iter().any(|entry| {
+            let trimmed = entry.trim();
+            !trimmed.is_empty()
+                && (trimmed.eq_ignore_ascii_case(dev)
+                    || fp.is_some_and(|f| trimmed.eq_ignore_ascii_case(f)))
+        })
     }
 
     pub(crate) fn any_update_installing(&self) -> bool {
@@ -927,5 +955,17 @@ mod tests {
 
         snap.listen_addr = Some("192.168.1.42:54466".to_owned());
         assert!(snap.has_usable_listen_addr());
+    }
+
+    #[test]
+    fn is_slide_screen_matches_by_fingerprint_or_device_id() {
+        let mut snap = AppSnapshot::default();
+        snap.peer_fingerprints
+            .insert("mac-pro".to_owned(), "AA11-BB22-CC33".to_owned());
+        snap.slide_screen_peers = vec!["aa11-bb22-cc33".to_owned(), "fallback-pc".to_owned()];
+
+        assert!(snap.is_slide_screen("mac-pro"));
+        assert!(snap.is_slide_screen("fallback-pc"));
+        assert!(!snap.is_slide_screen("other-device"));
     }
 }

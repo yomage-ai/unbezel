@@ -39,15 +39,15 @@ use unbezel_proto::{
     CallerKind, CirclePreset, CommandOutcome, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole,
     DeviceUpdateStatus, Edge, FocusReason, ImageFormat, KeyCode, MouseButton, PROTOCOL_VERSION,
     PayloadId, PayloadKind, PeerAccessPolicy, PeerRelation, PermissionPolicy, Platform,
-    RemoteCommandRequest, ScreenCaptureRequest, UpdateStage, UpdateTriggerRequest,
+    RemoteCommandRequest, ScreenCaptureRequest, ScreenRegion, UpdateStage, UpdateTriggerRequest,
 };
 use unbezel_runtime::{
-    AppIpcRequest, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState, DeskHubClient,
-    DeskHubRuntime, DiagnosticsSnapshot, HubCommand, HubConfig, HubNotification, HubPeerSnapshot,
-    IpcCommand, IpcServerGuard, StreamTelemetrySnapshot, UnbezelLogStore, UspStreamMode,
-    UspStreamRequest, default_alignment_for_edge, default_control_path, default_log_file_path,
-    execute_agent_action, list_ssh_hosts, run_ssh_command, split_platform_bundle, start_ipc_server,
-    stream_mode_label, strip_ssh_prefix,
+    AppIpcRequest, CrossingMode, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState,
+    DeskHubClient, DeskHubRuntime, DiagnosticsSnapshot, HubCommand, HubConfig, HubNotification,
+    HubPeerSnapshot, IpcCommand, IpcServerGuard, StreamTelemetrySnapshot, UnbezelLogStore,
+    UspStreamMode, UspStreamRequest, default_alignment_for_edge, default_control_path,
+    default_log_file_path, execute_agent_action, list_ssh_hosts, run_ssh_command,
+    split_platform_bundle, start_ipc_server, stream_mode_label, strip_ssh_prefix,
 };
 use unbezel_transport::{
     DiscoveredPeer, DiscoveryEvent, DiscoveryProfile, DiscoveryService, NodeIdentity, PeerSession,
@@ -269,6 +269,27 @@ pub(crate) enum UiPushEvent {
     OpenUpdateDialog,
     QuitForUpdate,
     OtpHud(OtpHudEvent),
+    EdgeApproach {
+        device_id: String,
+        edge: Edge,
+        progress: f32,
+    },
+    SlideFocusEntered {
+        device_id: String,
+        edge: Edge,
+        monitor_index: usize,
+    },
+    SlideFocusExited {
+        device_id: String,
+        edge: Edge,
+    },
+    LocalMonitorSnapshot {
+        request_id: u64,
+        monitor_index: usize,
+        width: u32,
+        height: u32,
+        rgba: Arc<[u8]>,
+    },
 }
 
 /// Commands posted from the CPUI interface or native tray to the Tokio backend.
@@ -444,6 +465,14 @@ pub(crate) enum UiCommand {
     FocusPeer,
     FocusDevice {
         device_id: String,
+    },
+    SetPeerSlideMode {
+        device_id: String,
+        enabled: bool,
+    },
+    GrabLocalMonitorSnapshot {
+        monitor_index: usize,
+        request_id: u64,
     },
     EmergencyEscape,
     CaptureScreen {
@@ -1154,6 +1183,7 @@ impl BackendState {
                             self.hub_task = Some(forward);
                             self.platform_ready = true;
                             self.platform_error = None;
+                            self.sync_all_peer_slide_modes();
                             self.push_diag_log(
                                 "ok",
                                 "platform",
@@ -1534,6 +1564,32 @@ impl BackendState {
         self.personal.allows(&peer.fingerprint.to_ascii_lowercase())
     }
 
+    fn sync_peer_slide_mode(&self, device_id: &str, fingerprint: Option<&str>) {
+        let Some(ref hub) = self.hub_client else {
+            return;
+        };
+        let resolved_fp = fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| self.peer_fingerprint_for_device(device_id));
+        let mode = if self
+            .config
+            .is_slide_screen_peer(device_id, resolved_fp.as_deref())
+        {
+            CrossingMode::SlideScreen
+        } else {
+            CrossingMode::Physical
+        };
+        let _ = hub.set_peer_crossing_mode(DeviceId::new(device_id), mode);
+    }
+
+    fn sync_all_peer_slide_modes(&self) {
+        for peer in &self.connected_peers {
+            self.sync_peer_slide_mode(peer.device.id.as_str(), Some(peer.fingerprint.as_str()));
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn state_snapshot_json(&self) -> Value {
         let p = check_os_permissions();
@@ -1592,6 +1648,7 @@ impl BackendState {
             "personal_blocked": self.personal.is_blocked(),
             "pending_removals": self.personal.pending_receipts().len(),
             "peer_fingerprints": self.peer_fingerprints,
+            "slide_screen_peers": self.config.slide_screen_peers,
             "require_trusted_pairing": self.config.require_trusted_pairing,
             "temp_pairing_remaining_secs": self.temp_pairing_remaining_secs(now_epoch_ms()),
             "permission_policy": self.config.permission_policy,
@@ -1821,6 +1878,12 @@ impl BackendState {
             // Apply per-peer isolation/role policy BEFORE AddPeer so Pocket role and
             // clipboard isolation are active from the very first frame.
             let _ = hub.set_peer_policy(DeviceId::new(peer_id.as_str()), policy);
+            let mode = if self.config.is_slide_screen_peer(&peer_id, Some(&fp)) {
+                CrossingMode::SlideScreen
+            } else {
+                CrossingMode::Physical
+            };
+            let _ = hub.set_peer_crossing_mode(DeviceId::new(peer_id.as_str()), mode);
             let _ = hub.send(HubCommand::AddPeer {
                 session,
                 preferred_edge: Some(self.peer_side),
@@ -1834,6 +1897,7 @@ impl BackendState {
 async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
     match cmd {
         UiCommand::Init => {
+            st.sync_all_peer_slide_modes();
             st.push_state();
         }
         UiCommand::RefreshPermissions => {
@@ -2878,6 +2942,31 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     });
                 }
             }
+        }
+        UiCommand::SetPeerSlideMode { device_id, enabled } => {
+            let fp = st.peer_fingerprint_for_device(&device_id);
+            let changed = st
+                .config
+                .set_slide_screen_peer(&device_id, fp.as_deref(), enabled);
+            if changed {
+                let _ = st.persist_config();
+            }
+            st.sync_peer_slide_mode(&device_id, fp.as_deref());
+            st.push_log(
+                "info",
+                &format!(
+                    "已将 {} 切换为{}",
+                    device_id,
+                    if enabled { "滑入本屏" } else { "实体邻屏" }
+                ),
+            );
+            st.push_state();
+        }
+        UiCommand::GrabLocalMonitorSnapshot {
+            monitor_index,
+            request_id,
+        } => {
+            spawn_local_monitor_snapshot(st, monitor_index, request_id).await;
         }
         UiCommand::EmergencyEscape => {
             if let Some(ref hub) = st.hub_client {
@@ -4365,6 +4454,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         snap.fingerprint.trim().to_ascii_uppercase(),
                     );
                 }
+                st.sync_peer_slide_mode(snap.device.id.as_str(), Some(snap.fingerprint.as_str()));
                 st.push_log(
                     "ok",
                     &format!(
@@ -4420,6 +4510,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 }
                 st.peer_fingerprints = active_fps;
                 st.connected_peers = peers;
+                st.sync_all_peer_slide_modes();
                 st.peer_listener_gen.retain(|id, _| {
                     st.connected_peers
                         .iter()
@@ -4443,6 +4534,35 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     &format!("焦点切换 -> {}（{}）", st.active_focus, st.focus_reason),
                 );
                 st.push_state();
+            }
+            HubNotification::EdgeApproach {
+                device_id,
+                edge,
+                progress,
+                ..
+            } => {
+                let _ = st.proxy.send_event(UiPushEvent::EdgeApproach {
+                    device_id: device_id.as_str().to_owned(),
+                    edge,
+                    progress,
+                });
+            }
+            HubNotification::SlideFocusEntered {
+                device_id,
+                edge,
+                monitor_index,
+            } => {
+                let _ = st.proxy.send_event(UiPushEvent::SlideFocusEntered {
+                    device_id: device_id.as_str().to_owned(),
+                    edge,
+                    monitor_index,
+                });
+            }
+            HubNotification::SlideFocusExited { device_id, edge } => {
+                let _ = st.proxy.send_event(UiPushEvent::SlideFocusExited {
+                    device_id: device_id.as_str().to_owned(),
+                    edge,
+                });
             }
             HubNotification::ClipboardOfferReceived(offer) => {
                 let mime_types = match offer.kind {
@@ -5098,6 +5218,51 @@ fn resolve_ui_target(
     }
 }
 
+async fn spawn_local_monitor_snapshot(
+    st: &BackendState,
+    monitor_index: usize,
+    request_id: u64,
+) {
+    let Some(services) = st.daemon_state.services.read().await.clone() else {
+        return;
+    };
+    let region = if st.local_monitors.len() > 1 {
+        st.local_monitors.get(monitor_index).map(|m| ScreenRegion {
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+        })
+    } else {
+        None
+    };
+    let req = ScreenCaptureRequest {
+        request_id,
+        region,
+        max_width: Some(1280),
+        format: ImageFormat::Png,
+    };
+    let cap = Arc::clone(&services.screen_capture);
+    let proxy = st.proxy.clone();
+    tokio::spawn(async move {
+        let Ok(Some((width, height, rgba))) = tokio::task::spawn_blocking(move || {
+            let captured = cap.capture_screen(&req).ok()?;
+            decode_png_to_rgba(&captured.bytes)
+        })
+        .await
+        else {
+            return;
+        };
+        let _ = proxy.send_event(UiPushEvent::LocalMonitorSnapshot {
+            request_id,
+            monitor_index,
+            width,
+            height,
+            rgba: Arc::from(rgba),
+        });
+    });
+}
+
 async fn handle_capture_screen(
     st: &mut BackendState,
     target: &UiTarget,
@@ -5697,5 +5862,13 @@ mod tests {
         let label = format_remote_type_action_label(text);
         assert!(!label.contains(text));
         assert!(label.contains(&text.chars().count().to_string()));
+    }
+
+    #[test]
+    fn decode_png_to_rgba_decodes_synthetic_snapshot() {
+        let png = unbezel_platform::capture::generate_synthetic_png(16, 12).expect("synthetic png");
+        let (w, h, rgba) = decode_png_to_rgba(&png).expect("decode rgba");
+        assert_eq!((w, h), (16, 12));
+        assert_eq!(rgba.len(), 16 * 12 * 4);
     }
 }

@@ -63,6 +63,9 @@ pub(crate) struct AppConfig {
     /// Windows-only: automatically connect the High-IL on-demand input helper so remote peers can
     /// control Task Manager and elevated Administrator windows while keeping the GUI at Medium IL.
     pub(crate) win_elevated_input: bool,
+    /// Peer keys (normalized peer fingerprint, falling back to device ID) configured for Stage 2
+    /// virtual edge slide-in (`CrossingMode::SlideScreen`).
+    pub(crate) slide_screen_peers: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -96,6 +99,7 @@ impl Default for AppConfig {
             update_manifest_url: String::new(),
             skipped_update_version: None,
             win_elevated_input: false,
+            slide_screen_peers: Vec::new(),
         }
     }
 }
@@ -197,6 +201,63 @@ impl AppConfig {
             self.permission_policy.command_exec = false;
         }
         self.sync_allow_agent_from_policy();
+    }
+
+    /// Returns whether the peer identified by `device_id` / optional `fingerprint` is configured
+    /// for virtual edge slide-in (`SlideScreen`).
+    pub(crate) fn is_slide_screen_peer(
+        &self,
+        device_id: &str,
+        fingerprint: Option<&str>,
+    ) -> bool {
+        let fp = fingerprint.map(str::trim).filter(|s| !s.is_empty());
+        let dev = device_id.trim();
+        self.slide_screen_peers.iter().any(|entry| {
+            let trimmed = entry.trim();
+            !trimmed.is_empty()
+                && (fp.is_some_and(|f| trimmed.eq_ignore_ascii_case(f))
+                    || (!dev.is_empty() && trimmed.eq_ignore_ascii_case(dev)))
+        })
+    }
+
+    /// Enables or disables virtual edge slide-in for a peer, preferring its normalized fingerprint
+    /// as the persistent key and falling back to `device_id` when no fingerprint is known yet.
+    /// Returns `true` if `slide_screen_peers` changed.
+    pub(crate) fn set_slide_screen_peer(
+        &mut self,
+        device_id: &str,
+        fingerprint: Option<&str>,
+        enabled: bool,
+    ) -> bool {
+        let before = self.slide_screen_peers.clone();
+        let fp = fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        let dev = device_id.trim();
+
+        // Remove any prior entry matching either fingerprint or device_id to avoid duplicates.
+        self.slide_screen_peers.retain(|entry| {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let matches_fp = fp
+                .as_deref()
+                .is_some_and(|f| trimmed.eq_ignore_ascii_case(f));
+            let matches_dev = !dev.is_empty() && trimmed.eq_ignore_ascii_case(dev);
+            !(matches_fp || matches_dev)
+        });
+
+        if enabled {
+            let key = fp.unwrap_or_else(|| dev.to_owned());
+            if !key.is_empty() {
+                self.slide_screen_peers.push(key);
+                self.slide_screen_peers.sort();
+                self.slide_screen_peers.dedup();
+            }
+        }
+        self.slide_screen_peers != before
     }
 
     pub(crate) fn save(&self) -> Result<(), String> {
@@ -392,5 +453,36 @@ mod tests {
         fs::write(&path, b"{").unwrap();
         assert!(AppConfig::load_from(&path, &dir.path().join("space.json")).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{");
+    }
+
+    #[test]
+    fn slide_screen_peers_persist_atomically_with_fingerprint_and_device_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-config.json");
+        let space = dir.path().join("space.json");
+
+        let mut cfg = AppConfig::default();
+        // Enable using device_id fallback before fingerprint is known.
+        assert!(cfg.set_slide_screen_peer("mac-mini", None, true));
+        assert!(cfg.is_slide_screen_peer("mac-mini", None));
+        assert_eq!(cfg.slide_screen_peers, vec!["mac-mini".to_owned()]);
+
+        // Enabling again once fingerprint is known replaces device_id with uppercase fingerprint.
+        assert!(cfg.set_slide_screen_peer("mac-mini", Some("aa11-bb22-cc33"), true));
+        assert_eq!(cfg.slide_screen_peers, vec!["AA11-BB22-CC33".to_owned()]);
+        assert!(cfg.is_slide_screen_peer("mac-mini", Some("aa11-bb22-cc33")));
+        assert!(cfg.is_slide_screen_peer("renamed-mac", Some("AA11-BB22-CC33")));
+        assert!(!cfg.is_slide_screen_peer("other", Some("9999-8888-7777")));
+
+        // Save via write_atomic and reload cleanly.
+        cfg.save_to(&path).unwrap();
+        let mut reloaded = AppConfig::load_from(&path, &space).unwrap();
+        assert_eq!(reloaded.slide_screen_peers, vec!["AA11-BB22-CC33".to_owned()]);
+        assert!(reloaded.is_slide_screen_peer("mac-mini", Some("aa11-bb22-cc33")));
+
+        // Disabling clears it cleanly.
+        assert!(reloaded.set_slide_screen_peer("mac-mini", Some("aa11-bb22-cc33"), false));
+        assert!(reloaded.slide_screen_peers.is_empty());
+        assert!(!reloaded.is_slide_screen_peer("mac-mini", Some("aa11-bb22-cc33")));
     }
 }

@@ -1990,6 +1990,9 @@ impl LivePeerRuntime {
                     .notify_tx
                     .send(RuntimeNotification::FocusChanged(state));
             }
+            EngineEffect::EdgeApproach { .. }
+            | EngineEffect::SlideFocusEntered { .. }
+            | EngineEffect::SlideFocusExited { .. } => {}
             EngineEffect::FetchClipboardPayload {
                 offer_id,
                 mime_type,

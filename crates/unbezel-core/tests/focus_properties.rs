@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use unbezel_core::{
-    Alignment, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice, SpaceLayout,
+    Alignment, CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice,
+    SpaceLayout,
 };
 use unbezel_proto::{
     ButtonState, ControlMessage, DatagramFrame, DeviceCapabilities, DeviceId, DeviceInfo,
@@ -46,6 +47,7 @@ enum Step {
     Button(usize, bool),
     Foreground(usize, bool),
     IdleTimeout(usize, bool),
+    CrossingMode(usize, bool),
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -70,7 +72,8 @@ fn step() -> impl Strategy<Value = Step> {
         8 => (0..KEYS.len(), any::<bool>()).prop_map(|(k, down)| Step::Key(k, down)),
         3 => (0..BUTTONS.len(), any::<bool>()).prop_map(|(b, down)| Step::Button(b, down)),
         1 => (peer.clone(), any::<bool>()).prop_map(|(p, term)| Step::Foreground(p, term)),
-        1 => (peer, any::<bool>()).prop_map(|(p, slow)| Step::IdleTimeout(p, slow)),
+        1 => (peer.clone(), any::<bool>()).prop_map(|(p, slow)| Step::IdleTimeout(p, slow)),
+        2 => (peer, any::<bool>()).prop_map(|(p, slide)| Step::CrossingMode(p, slide)),
     ]
 }
 
@@ -105,6 +108,8 @@ struct World {
     receivers: BTreeMap<String, Receiver>,
     captured: bool,
     generation: u64,
+    active_slide: Option<(String, Edge)>,
+    approach_active: Option<(String, Edge)>,
 }
 
 impl World {
@@ -131,6 +136,42 @@ impl World {
                 EngineEffect::FocusChanged(focus) => {
                     assert!(focus.generation > self.generation, "focus generation went back");
                     self.generation = focus.generation;
+                }
+                EngineEffect::EdgeApproach {
+                    target,
+                    edge,
+                    progress,
+                } => {
+                    assert!(
+                        (0.0..=1.0).contains(progress),
+                        "EdgeApproach progress out of bounds: {progress}"
+                    );
+                    if *progress == 0.0 {
+                        assert_eq!(
+                            self.approach_active,
+                            Some((target.to_string(), *edge)),
+                            "cleared EdgeApproach that was not active"
+                        );
+                        self.approach_active = None;
+                    } else {
+                        self.approach_active = Some((target.to_string(), *edge));
+                    }
+                }
+                EngineEffect::SlideFocusEntered { target, edge } => {
+                    assert!(
+                        self.active_slide.is_none(),
+                        "SlideFocusEntered({target}, {edge:?}) while {:?} still active",
+                        self.active_slide
+                    );
+                    self.active_slide = Some((target.to_string(), *edge));
+                }
+                EngineEffect::SlideFocusExited { target, edge } => {
+                    assert_eq!(
+                        self.active_slide,
+                        Some((target.to_string(), *edge)),
+                        "SlideFocusExited mismatched active slide"
+                    );
+                    self.active_slide = None;
                 }
                 _ => {}
             }
@@ -191,6 +232,11 @@ impl World {
         let (x, y) = engine.cursor_px();
         assert!((0.0..display.pixel_width as f32).contains(&x), "cursor x {x} is off screen");
         assert!((0.0..display.pixel_height as f32).contains(&y), "cursor y {y} is off screen");
+        let engine_slide = engine.active_slide().map(|(id, e)| (id.to_string(), e));
+        assert_eq!(self.active_slide, engine_slide, "active slide mismatch");
+        if let Some((ref slide_id, _)) = self.active_slide {
+            assert_eq!(slide_id.as_str(), active, "slide active for unfocused peer {slide_id}");
+        }
     }
 }
 
@@ -278,6 +324,14 @@ impl Sim {
                     .set_idle_timeout(&id(peer), slow.then_some(35_000));
                 return;
             }
+            Step::CrossingMode(peer, slide) => EngineInput::SetPeerCrossingMode {
+                device: id(peer),
+                mode: if *slide {
+                    CrossingMode::SlideScreen
+                } else {
+                    CrossingMode::Physical
+                },
+            },
         };
         let effects = self.engine.handle(input);
         self.settle(&effects);
@@ -312,6 +366,7 @@ proptest! {
         // Silence from every peer must always hand the keyboard and mouse back.
         sim.run(&Step::Wait(EngineConfig::default().heartbeat_timeout_ms + 1));
         prop_assert_eq!(sim.engine.focus().active_device.as_str(), LOCAL);
+        prop_assert!(sim.world.active_slide.is_none());
     }
 }
 

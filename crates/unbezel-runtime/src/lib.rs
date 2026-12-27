@@ -63,6 +63,6 @@ pub use unbezel_stream_transport::{
     punch_udp_hole,
 };
 pub use unbezel_core::{
-    Alignment, ExtractedOtp, SEAM_EPSILON_MM, default_alignment_for_edge, extract_sms_otp,
-    screens_can_cross,
+    Alignment, CrossingMode, ExtractedOtp, SEAM_EPSILON_MM, default_alignment_for_edge,
+    extract_sms_otp, screens_can_cross,
 };

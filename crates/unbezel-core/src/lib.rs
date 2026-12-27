@@ -15,7 +15,7 @@ pub mod otp;
 pub mod resistance;
 
 pub use clipboard::{ClipboardCoordinator, SpatialShelf};
-pub use engine::{DeskEngine, EngineConfig, EngineEffect, EngineInput, PeerState};
+pub use engine::{CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, PeerState};
 pub use error::CoreError;
 pub use keymap::{KeyTranslator, KeymapConfig};
 pub use layout::{
@@ -23,4 +23,7 @@ pub use layout::{
     default_alignment_for_edge, screens_can_cross,
 };
 pub use otp::{ExtractedOtp, extract_sms_otp};
-pub use resistance::{EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker};
+pub use resistance::{
+    EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker, SLIDE_SCREEN_MIN_DWELL_MS,
+    SLIDE_SCREEN_MIN_PUSH_THROUGH_MM,
+};

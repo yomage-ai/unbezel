@@ -1,5 +1,11 @@
 use unbezel_proto::{Edge, KeyCode};
 
+/// Minimum dwell time (ms) applied when pushing into or out of a `SlideScreen` peer,
+/// preventing incidental scrollbar hits from triggering a full-screen slide transition.
+pub const SLIDE_SCREEN_MIN_DWELL_MS: u64 = 110;
+/// Minimum deliberate push-through distance (mm) applied for `SlideScreen` edge crossings.
+pub const SLIDE_SCREEN_MIN_PUSH_THROUGH_MM: f32 = 28.0;
+
 /// Configuration controlling screen-edge resistance to avoid accidental crossing
 /// (e.g., Windows Aero Snap, fullscreen games, video timeline scrubbing).
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +92,76 @@ impl EdgeResistanceTracker {
         fullscreen_active: bool,
         bypass_held: bool,
     ) -> EdgeDecision {
+        self.evaluate_with_thresholds(
+            edge,
+            push_mm,
+            now_ms,
+            fullscreen_active,
+            bypass_held,
+            self.config.dwell_ms,
+            self.config.push_through_mm,
+        )
+    }
+
+    /// Evaluates edge resistance using the firmer `SlideScreen` profile (at least
+    /// [`SLIDE_SCREEN_MIN_DWELL_MS`] dwell and [`SLIDE_SCREEN_MIN_PUSH_THROUGH_MM`] push-through)
+    /// and returns `(decision, approach_progress)` where `approach_progress` is in `0.0..=1.0`.
+    pub fn evaluate_slide(
+        &mut self,
+        edge: Edge,
+        push_mm: f32,
+        now_ms: u64,
+        fullscreen_active: bool,
+        bypass_held: bool,
+    ) -> (EdgeDecision, f32) {
+        let dwell_ms = self.config.dwell_ms.max(SLIDE_SCREEN_MIN_DWELL_MS);
+        let push_through_mm = self
+            .config
+            .push_through_mm
+            .max(SLIDE_SCREEN_MIN_PUSH_THROUGH_MM);
+        let decision = self.evaluate_with_thresholds(
+            edge,
+            push_mm,
+            now_ms,
+            fullscreen_active,
+            bypass_held,
+            dwell_ms,
+            push_through_mm,
+        );
+        let progress = match decision {
+            EdgeDecision::Holding {
+                elapsed_ms,
+                accumulated_mm,
+            } => {
+                let time_p = if dwell_ms > 0 {
+                    (elapsed_ms as f32) / (dwell_ms as f32)
+                } else {
+                    0.0
+                };
+                let push_p = if push_through_mm > 0.0 {
+                    accumulated_mm / push_through_mm
+                } else {
+                    0.0
+                };
+                time_p.max(push_p).clamp(0.0, 1.0)
+            }
+            EdgeDecision::Cross => 1.0,
+            EdgeDecision::Cooldown | EdgeDecision::LockedByFullscreen => 0.0,
+        };
+        (decision, progress)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_with_thresholds(
+        &mut self,
+        edge: Edge,
+        push_mm: f32,
+        now_ms: u64,
+        fullscreen_active: bool,
+        bypass_held: bool,
+        dwell_ms: u64,
+        push_through_mm: f32,
+    ) -> EdgeDecision {
         if let Some(last) = self.last_cross_at_ms
             && now_ms.saturating_sub(last) < self.config.reentry_cooldown_ms
             && !bypass_held
@@ -99,7 +175,7 @@ impl EdgeResistanceTracker {
             return EdgeDecision::LockedByFullscreen;
         }
 
-        if bypass_held || self.config.dwell_ms == 0 {
+        if bypass_held || dwell_ms == 0 {
             self.pushing = None;
             self.last_cross_at_ms = Some(now_ms);
             return EdgeDecision::Cross;
@@ -119,9 +195,7 @@ impl EdgeResistanceTracker {
         };
 
         let elapsed_ms = now_ms.saturating_sub(state.started_at_ms);
-        if elapsed_ms >= self.config.dwell_ms
-            || state.accumulated_mm >= self.config.push_through_mm
-        {
+        if elapsed_ms >= dwell_ms || state.accumulated_mm >= push_through_mm {
             self.pushing = None;
             self.last_cross_at_ms = Some(now_ms);
             EdgeDecision::Cross
@@ -181,5 +255,29 @@ mod tests {
             tracker.evaluate(Edge::Right, 1.0, 2010, true, true),
             EdgeDecision::Cross
         );
+    }
+
+    #[test]
+    fn slide_profile_enforces_firmer_dwell_even_when_physical_dwell_is_zero() {
+        let cfg = EdgeResistanceConfig {
+            dwell_ms: 0,
+            ..EdgeResistanceConfig::default()
+        };
+        let mut tracker = EdgeResistanceTracker::new(cfg);
+
+        // Even with global 0ms dwell, slide mode holds on gentle edge touch and reports progress.
+        let (dec, p1) = tracker.evaluate_slide(Edge::Right, 3.0, 1000, false, false);
+        assert!(matches!(dec, EdgeDecision::Holding { elapsed_ms: 0, .. }));
+        assert!(p1 > 0.0 && p1 < 0.25, "p1={p1}");
+
+        // Continued push reaches >= 0.25 pre-warm threshold while still holding.
+        let (dec, p2) = tracker.evaluate_slide(Edge::Right, 5.0, 1040, false, false);
+        assert!(matches!(dec, EdgeDecision::Holding { elapsed_ms: 40, .. }));
+        assert!((0.25..1.0).contains(&p2), "p2={p2}");
+
+        // Reaching SLIDE_SCREEN_MIN_DWELL_MS (110ms) breaks through cleanly.
+        let (dec, p3) = tracker.evaluate_slide(Edge::Right, 1.0, 1110, false, false);
+        assert_eq!(dec, EdgeDecision::Cross);
+        assert!((p3 - 1.0).abs() < f32::EPSILON);
     }
 }
