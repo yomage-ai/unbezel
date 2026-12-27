@@ -14,7 +14,7 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::runtime::{Handle, Runtime};
-use unbezel_proto::{DeviceInfo, DisplaySpec};
+use unbezel_proto::{DeviceInfo, DisplaySpec, RemoteCommandResult, UiTreeResponse};
 use unbezel_runtime::{
     mobile_space::{MobileSpace, OtpDeliveryReport},
     personal::PersonalSpace,
@@ -42,6 +42,17 @@ pub struct MobileEngineConfig {
     pub bridge: MobileBridgeConfig,
     pub ui: MobileUiConfig,
     pub startup_log: String,
+}
+
+/// Fine-grained mobile remote access settings synchronized from Android/iOS host UI.
+#[derive(Debug, Clone, Default)]
+pub struct MobileRemotePermissions {
+    pub allow_agent: bool,
+    pub file_read: bool,
+    pub file_write: bool,
+    pub command_exec: bool,
+    pub enhanced_ready: bool,
+    pub allowed_file_roots: Vec<String>,
 }
 
 /// Summary returned to Android/iOS immediately after starting [`MobileEngine`].
@@ -367,6 +378,36 @@ impl MobileEngine {
         );
     }
 
+    /// Updates fine-grained mobile remote permissions and built-in Enhanced Mode readiness.
+    pub fn set_remote_permissions(&self, perms: &MobileRemotePermissions, log_msg: Option<&str>) {
+        self.bridge.set_enhanced_mode_ready(perms.enhanced_ready);
+        let _ = self.personal.request(
+            &json!({
+                "action": "permission",
+                "allow": perms.allow_agent,
+                "file_read": perms.file_read,
+                "file_write": perms.file_write,
+                "command_exec": perms.command_exec,
+                "allowed_file_roots": perms.allowed_file_roots,
+            })
+            .to_string(),
+        );
+        if let Some(msg) = log_msg {
+            self.events.enqueue_log(
+                if perms.allow_agent || perms.command_exec || perms.file_write {
+                    "warn"
+                } else {
+                    "info"
+                },
+                msg,
+            );
+        }
+    }
+
+    pub fn set_enhanced_mode_ready(&self, ready: bool) {
+        self.bridge.set_enhanced_mode_ready(ready);
+    }
+
     /// Reports the screen as it is now, after the device was turned, folded, or its
     /// screen went on or off.
     pub fn set_screen(&self, display: DisplaySpec, active: bool) -> Result<(), String> {
@@ -379,6 +420,22 @@ impl MobileEngine {
         result: Result<(u32, u32, Vec<u8>), String>,
     ) {
         self.bridge.complete_screenshot(request_id, result);
+    }
+
+    pub fn complete_ui_tree(&self, request_id: u64, result: Result<UiTreeResponse, String>) {
+        self.bridge.complete_ui_tree(request_id, result);
+    }
+
+    pub fn complete_ui_action(&self, request_id: u64, result: Result<(), String>) {
+        self.bridge.complete_ui_action(request_id, result);
+    }
+
+    pub fn complete_command_exec(
+        &self,
+        request_id: u64,
+        result: Result<RemoteCommandResult, String>,
+    ) {
+        self.bridge.complete_command_exec(request_id, result);
     }
 
     pub fn push_otp(&self, code: String, sender: Option<String>) -> Result<usize, String> {

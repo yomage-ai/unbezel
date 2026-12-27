@@ -14,26 +14,41 @@ use std::{
 };
 
 use unbezel_platform::{
-    ClipboardBackend, EdgeCatcher, HookLatencySnapshot, InputCapture, InputInjector,
-    LocalClipboardMeta, PlatformBundle, PlatformError, PlatformEvent, ScreenCapture,
+    ClipboardBackend, CustomCommandSupport, EdgeCatcher, EncodedVideoStreamConfig,
+    EncodedVideoStreamHandle, HookLatencySnapshot, InputCapture, InputInjector, LocalClipboardMeta,
+    PlatformBundle, PlatformError, PlatformEvent, ScreenCapture,
 };
 use unbezel_proto::{
-    ButtonState, CapturedScreen, DeviceId, DisplaySpec, Edge, KeyCode, KeyState, MouseButton,
-    PayloadId, PayloadOffer, ScreenCaptureRequest,
+    AgentUiAction, ButtonState, CapturedScreen, DeviceId, DisplaySpec, Edge, KeyCode, KeyState,
+    MouseButton, PayloadId, PayloadOffer, RemoteCommandRequest, RemoteCommandResult,
+    ScreenCaptureRequest, UiTreeRequest, UiTreeResponse,
 };
 
 type ShotReplyTx = mpsc::SyncSender<Result<(u32, u32, Vec<u8>), String>>;
+type UiTreeReplyTx = mpsc::SyncSender<Result<UiTreeResponse, String>>;
+type UiActionReplyTx = mpsc::SyncSender<Result<(), String>>;
+type CommandReplyTx = mpsc::SyncSender<Result<RemoteCommandResult, String>>;
 type ClipboardWriteHook = Arc<dyn Fn(&str, bool, bool) + Send + Sync>;
 
-/// Process-wide monotonically increasing screenshot request ID so late completions from
+/// Process-wide monotonically increasing async request ID so late completions from
 /// an earlier engine generation can never collide with a replacement bridge.
 static NEXT_SHOT_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Default)]
-struct PendingShots {
+struct PendingMap<T> {
     closed: bool,
-    map: HashMap<u64, ShotReplyTx>,
+    map: HashMap<u64, mpsc::SyncSender<T>>,
 }
+
+impl<T> Default for PendingMap<T> {
+    fn default() -> Self {
+        Self {
+            closed: false,
+            map: HashMap::new(),
+        }
+    }
+}
+
+type PendingShots = PendingMap<Result<(u32, u32, Vec<u8>), String>>;
 
 /// Static platform options differentiating Android and iOS bridge capabilities.
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +82,45 @@ pub trait MobileHostSink: Send + Sync + std::fmt::Debug {
         ))
     }
     fn on_focus_lost(&self) {}
+
+    /// Returns true on platforms that support an optional built-in enhanced shell mode (Android).
+    fn supports_enhanced_shell(&self) -> bool {
+        false
+    }
+
+    /// Dispatches an asynchronous UI accessibility tree capture request to the host.
+    /// Returns `true` if accepted and the host will invoke `complete_ui_tree`.
+    fn on_ui_tree_request(&self, _request_id: u64, _max_depth: u16, _include_invisible: bool) -> bool {
+        false
+    }
+
+    /// Dispatches an asynchronous semantic UI action JSON payload to the host.
+    /// Returns `true` if accepted and the host will invoke `complete_ui_action`.
+    fn on_ui_action_request(&self, _request_id: u64, _action_json: &str) -> bool {
+        false
+    }
+
+    /// Dispatches an asynchronous enhanced-mode shell command request JSON payload to the host.
+    /// Returns `true` if accepted and the host will invoke `complete_command_exec`.
+    fn on_command_exec_request(&self, _request_id: u64, _request_json: &str) -> bool {
+        false
+    }
+
+    /// Returns `true` when this host can serve a zero-popup hardware pre-encoded video stream
+    /// (e.g. Android Enhanced Mode `UnbezelShellDaemon` `MediaCodec` H.264/HEVC stream).
+    fn supports_encoded_video_stream(&self) -> bool {
+        false
+    }
+
+    /// Starts a continuous external hardware-encoded video stream from the host daemon.
+    fn start_encoded_video_stream(
+        &self,
+        _config: EncodedVideoStreamConfig,
+    ) -> Result<Box<dyn EncodedVideoStreamHandle>, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "host does not provide an external encoded video stream".to_owned(),
+        ))
+    }
 }
 
 /// Shared mobile bridge implementing all `unbezel-platform` traits.
@@ -75,11 +129,15 @@ pub struct MobilePlatformBridge {
     config: MobileBridgeConfig,
     display: Mutex<DisplaySpec>,
     locked: AtomicBool,
+    enhanced_mode_ready: AtomicBool,
     cursor: Mutex<(f32, f32)>,
     held_keys: Mutex<Vec<KeyCode>>,
     held_buttons: Mutex<Vec<MouseButton>>,
     clipboard: Mutex<(u64, String)>,
     pending_shots: Mutex<PendingShots>,
+    pending_ui_trees: Mutex<PendingMap<Result<UiTreeResponse, String>>>,
+    pending_ui_actions: Mutex<PendingMap<Result<(), String>>>,
+    pending_commands: Mutex<PendingMap<Result<RemoteCommandResult, String>>>,
     clipboard_hook: Mutex<Option<ClipboardWriteHook>>,
 }
 
@@ -106,11 +164,15 @@ impl MobilePlatformBridge {
             config,
             display: Mutex::new(display),
             locked: AtomicBool::new(false),
+            enhanced_mode_ready: AtomicBool::new(false),
             cursor: Mutex::new((cx, cy)),
             held_keys: Mutex::new(Vec::with_capacity(8)),
             held_buttons: Mutex::new(Vec::with_capacity(4)),
             clipboard: Mutex::new((0, String::new())),
             pending_shots: Mutex::new(PendingShots::default()),
+            pending_ui_trees: Mutex::new(PendingMap::default()),
+            pending_ui_actions: Mutex::new(PendingMap::default()),
+            pending_commands: Mutex::new(PendingMap::default()),
             clipboard_hook: Mutex::new(None),
         });
         let bundle = PlatformBundle {
@@ -140,13 +202,41 @@ impl MobilePlatformBridge {
         *self.clipboard_hook.lock().expect("clipboard hook lock") = None;
     }
 
+    pub fn set_enhanced_mode_ready(&self, ready: bool) {
+        self.enhanced_mode_ready.store(ready, Ordering::Release);
+    }
+
     pub fn cancel_pending_screenshots(&self) {
-        let pending: Vec<ShotReplyTx> = {
+        let pending_shots: Vec<ShotReplyTx> = {
             let mut guard = self.pending_shots.lock().expect("shots lock");
             guard.closed = true;
             guard.map.drain().map(|(_, tx)| tx).collect()
         };
-        for tx in pending {
+        for tx in pending_shots {
+            let _ = tx.send(Err("engine stopped".to_owned()));
+        }
+        let pending_trees: Vec<UiTreeReplyTx> = {
+            let mut guard = self.pending_ui_trees.lock().expect("ui trees lock");
+            guard.closed = true;
+            guard.map.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in pending_trees {
+            let _ = tx.send(Err("engine stopped".to_owned()));
+        }
+        let pending_actions: Vec<UiActionReplyTx> = {
+            let mut guard = self.pending_ui_actions.lock().expect("ui actions lock");
+            guard.closed = true;
+            guard.map.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in pending_actions {
+            let _ = tx.send(Err("engine stopped".to_owned()));
+        }
+        let pending_cmds: Vec<CommandReplyTx> = {
+            let mut guard = self.pending_commands.lock().expect("commands lock");
+            guard.closed = true;
+            guard.map.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in pending_cmds {
             let _ = tx.send(Err("engine stopped".to_owned()));
         }
     }
@@ -175,6 +265,46 @@ impl MobilePlatformBridge {
             .pending_shots
             .lock()
             .expect("shots lock")
+            .map
+            .remove(&request_id)
+        {
+            let _ = tx.send(result);
+        }
+    }
+
+    pub fn complete_ui_tree(&self, request_id: u64, result: Result<UiTreeResponse, String>) {
+        if let Some(tx) = self
+            .pending_ui_trees
+            .lock()
+            .expect("ui trees lock")
+            .map
+            .remove(&request_id)
+        {
+            let _ = tx.send(result);
+        }
+    }
+
+    pub fn complete_ui_action(&self, request_id: u64, result: Result<(), String>) {
+        if let Some(tx) = self
+            .pending_ui_actions
+            .lock()
+            .expect("ui actions lock")
+            .map
+            .remove(&request_id)
+        {
+            let _ = tx.send(result);
+        }
+    }
+
+    pub fn complete_command_exec(
+        &self,
+        request_id: u64,
+        result: Result<RemoteCommandResult, String>,
+    ) {
+        if let Some(tx) = self
+            .pending_commands
+            .lock()
+            .expect("commands lock")
             .map
             .remove(&request_id)
         {
@@ -302,6 +432,157 @@ impl InputInjector for MobilePlatformBridge {
 
     fn held_buttons(&self) -> Vec<MouseButton> {
         self.held_buttons.lock().expect("buttons lock").clone()
+    }
+
+    fn perform_ui_action(&self, action: &AgentUiAction) -> Result<(), PlatformError> {
+        let action_json = serialize_ui_action_for_host(action);
+        let internal_id = NEXT_SHOT_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut guard = self.pending_ui_actions.lock().expect("ui actions lock");
+            if guard.closed {
+                return Err(PlatformError::Os("engine stopped".to_owned()));
+            }
+            guard.map.insert(internal_id, tx);
+        }
+        if !self.sink.on_ui_action_request(internal_id, &action_json) {
+            self.pending_ui_actions
+                .lock()
+                .expect("ui actions lock")
+                .map
+                .remove(&internal_id);
+            return Err(PlatformError::Unsupported(format!(
+                "{} host does not implement semantic UI actions",
+                self.config.platform_label
+            )));
+        }
+        let recv = rx.recv_timeout(Duration::from_secs(10));
+        self.pending_ui_actions
+            .lock()
+            .expect("ui actions lock")
+            .map
+            .remove(&internal_id);
+        match recv {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(PlatformError::Os(err)),
+            Err(_) => Err(PlatformError::Os(format!(
+                "{} UI action timed out after 10s",
+                self.config.platform_label
+            ))),
+        }
+    }
+
+    fn dump_ui_tree(&self, req: &UiTreeRequest) -> Result<UiTreeResponse, PlatformError> {
+        let internal_id = NEXT_SHOT_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut guard = self.pending_ui_trees.lock().expect("ui trees lock");
+            if guard.closed {
+                return Err(PlatformError::Os("engine stopped".to_owned()));
+            }
+            guard.map.insert(internal_id, tx);
+        }
+        let max_depth = req.max_depth.unwrap_or(12).clamp(1, 32);
+        if !self
+            .sink
+            .on_ui_tree_request(internal_id, max_depth, req.include_invisible)
+        {
+            self.pending_ui_trees
+                .lock()
+                .expect("ui trees lock")
+                .map
+                .remove(&internal_id);
+            return Err(PlatformError::Unsupported(format!(
+                "{} host does not implement UI accessibility tree inspection",
+                self.config.platform_label
+            )));
+        }
+        let recv = rx.recv_timeout(Duration::from_secs(10));
+        self.pending_ui_trees
+            .lock()
+            .expect("ui trees lock")
+            .map
+            .remove(&internal_id);
+        match recv {
+            Ok(Ok(mut resp)) => {
+                resp.request_id = req.request_id;
+                Ok(resp)
+            }
+            Ok(Err(err)) => Err(PlatformError::Os(err)),
+            Err(_) => Err(PlatformError::Os(format!(
+                "{} UI tree capture timed out after 10s",
+                self.config.platform_label
+            ))),
+        }
+    }
+
+    fn custom_command_support(&self) -> CustomCommandSupport {
+        if !self.sink.supports_enhanced_shell() {
+            return CustomCommandSupport::Default;
+        }
+        if self.enhanced_mode_ready.load(Ordering::Acquire) {
+            CustomCommandSupport::Available
+        } else {
+            CustomCommandSupport::Unavailable(
+                "Android Enhanced Mode is not active; enable and start Enhanced Mode in Unbezel Settings"
+                    .to_owned(),
+            )
+        }
+    }
+
+    fn exec_custom_command(
+        &self,
+        req: &RemoteCommandRequest,
+    ) -> Result<RemoteCommandResult, PlatformError> {
+        if !self.enhanced_mode_ready.load(Ordering::Acquire) {
+            return Err(PlatformError::Os(
+                "Android Enhanced Mode daemon is not ready".to_owned(),
+            ));
+        }
+        let req_json = serde_json::to_string(req)
+            .map_err(|e| PlatformError::Os(format!("serialize command request failed: {e}")))?;
+        let internal_id = NEXT_SHOT_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut guard = self.pending_commands.lock().expect("commands lock");
+            if guard.closed {
+                return Err(PlatformError::Os("engine stopped".to_owned()));
+            }
+            guard.map.insert(internal_id, tx);
+        }
+        if !self.sink.on_command_exec_request(internal_id, &req_json) {
+            self.pending_commands
+                .lock()
+                .expect("commands lock")
+                .map
+                .remove(&internal_id);
+            return Err(PlatformError::Unsupported(format!(
+                "{} host does not implement enhanced shell execution",
+                self.config.platform_label
+            )));
+        }
+        let wait_ms = if req.timeout_ms == 0 {
+            35_000
+        } else {
+            req.timeout_ms.saturating_add(10_000).clamp(15_000, 315_000)
+        };
+        let recv = rx.recv_timeout(Duration::from_millis(wait_ms));
+        self.pending_commands
+            .lock()
+            .expect("commands lock")
+            .map
+            .remove(&internal_id);
+        match recv {
+            Ok(Ok(mut resp)) => {
+                resp.request_id = req.request_id;
+                Ok(resp)
+            }
+            Ok(Err(err)) => Err(PlatformError::Os(err)),
+            Err(_) => Err(PlatformError::Os(format!(
+                "{} enhanced shell command timed out",
+                self.config.platform_label
+            ))),
+        }
     }
 }
 
@@ -437,6 +718,101 @@ impl ScreenCapture for MobilePlatformBridge {
             )),
         }
     }
+
+    fn supports_encoded_video_stream(&self) -> bool {
+        self.enhanced_mode_ready.load(Ordering::Acquire)
+            && self.sink.supports_encoded_video_stream()
+    }
+
+    fn start_encoded_video_stream(
+        &self,
+        config: EncodedVideoStreamConfig,
+    ) -> Result<Box<dyn EncodedVideoStreamHandle>, PlatformError> {
+        if !self.enhanced_mode_ready.load(Ordering::Acquire) {
+            return Err(PlatformError::Os(
+                "Android Enhanced Mode daemon is not ready".to_owned(),
+            ));
+        }
+        self.sink.start_encoded_video_stream(config)
+    }
+}
+
+fn serialize_ui_action_for_host(action: &AgentUiAction) -> String {
+    match action {
+        AgentUiAction::ClickNode {
+            view_id,
+            text,
+            content_desc,
+            index,
+        } => serde_json::json!({
+            "kind": "click_node",
+            "view_id": view_id,
+            "text": text,
+            "content_desc": content_desc,
+            "index": index,
+        })
+        .to_string(),
+        AgentUiAction::SetText {
+            view_id,
+            text,
+            content_desc,
+            value,
+            index,
+        } => serde_json::json!({
+            "kind": "set_text",
+            "view_id": view_id,
+            "text": text,
+            "content_desc": content_desc,
+            "value": value,
+            "index": index,
+        })
+        .to_string(),
+        AgentUiAction::ScrollNode {
+            view_id,
+            text,
+            content_desc,
+            direction,
+            index,
+        } => serde_json::json!({
+            "kind": "scroll_node",
+            "view_id": view_id,
+            "text": text,
+            "content_desc": content_desc,
+            "direction": direction,
+            "index": index,
+        })
+        .to_string(),
+        AgentUiAction::GlobalAction { action } => serde_json::json!({
+            "kind": "global_action",
+            "action": action,
+        })
+        .to_string(),
+        AgentUiAction::OpenApp { package } => serde_json::json!({
+            "kind": "open_app",
+            "package": package,
+        })
+        .to_string(),
+        AgentUiAction::OpenUrl { url } => serde_json::json!({
+            "kind": "open_url",
+            "url": url,
+        })
+        .to_string(),
+        AgentUiAction::Pinch {
+            center_x_px,
+            center_y_px,
+            start_distance_px,
+            end_distance_px,
+            duration_ms,
+        } => serde_json::json!({
+            "kind": "pinch",
+            "center_x_px": center_x_px,
+            "center_y_px": center_y_px,
+            "start_distance_px": start_distance_px,
+            "end_distance_px": end_distance_px,
+            "duration_ms": duration_ms,
+        })
+        .to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -557,5 +933,173 @@ mod tests {
         b2.complete_screenshot(id1, Ok((10, 10, vec![1, 2, 3])));
         b2.cancel_pending_screenshots();
         t2.join().unwrap();
+    }
+
+    #[derive(Debug, Default)]
+    struct EnhancedSink {
+        ui_trees: Mutex<Vec<u64>>,
+        ui_actions: Mutex<Vec<(u64, String)>>,
+        commands: Mutex<Vec<(u64, String)>>,
+    }
+
+    impl MobileHostSink for EnhancedSink {
+        fn on_ui_event(&self, _payload: &serde_json::Value) {}
+        fn on_log(&self, _level: &str, _message: &str) {}
+        fn on_clipboard_write(
+            &self,
+            _source: Option<&str>,
+            _offer_id: Option<u64>,
+            _text: &str,
+            _sensitive: bool,
+            _auto_sync: bool,
+        ) {
+        }
+        fn on_screenshot_request(&self, _request_id: u64, _max_width: u32) {}
+        fn supports_enhanced_shell(&self) -> bool {
+            true
+        }
+        fn on_ui_tree_request(&self, request_id: u64, _max_depth: u16, _include_invisible: bool) -> bool {
+            self.ui_trees.lock().unwrap().push(request_id);
+            true
+        }
+        fn on_ui_action_request(&self, request_id: u64, action_json: &str) -> bool {
+            self.ui_actions
+                .lock()
+                .unwrap()
+                .push((request_id, action_json.to_owned()));
+            true
+        }
+        fn on_command_exec_request(&self, request_id: u64, request_json: &str) -> bool {
+            self.commands
+                .lock()
+                .unwrap()
+                .push((request_id, request_json.to_owned()));
+            true
+        }
+    }
+
+    fn android_test_bridge(sink: Arc<EnhancedSink>) -> Arc<MobilePlatformBridge> {
+        let (bridge, _bundle) = MobilePlatformBridge::new(
+            sink,
+            MobileBridgeConfig {
+                platform_label: "Android",
+                log_lazy_clipboard_offer: false,
+                screenshot_timeout_message: "timeout",
+            },
+            DisplaySpec::from_diagonal_inches(1080, 2400, 6.5, 3.0),
+        );
+        bridge
+    }
+
+    #[test]
+    fn android_bridge_ui_tree_and_action_roundtrips() {
+        let sink = Arc::new(EnhancedSink::default());
+        let bridge = android_test_bridge(Arc::clone(&sink));
+
+        let b_tree = Arc::clone(&bridge);
+        let t_tree = std::thread::spawn(move || {
+            b_tree.dump_ui_tree(&UiTreeRequest {
+                request_id: 42,
+                max_depth: Some(10),
+                include_invisible: false,
+            })
+        });
+        while sink.ui_trees.lock().unwrap().is_empty() {
+            std::thread::yield_now();
+        }
+        let tree_id = sink.ui_trees.lock().unwrap()[0];
+        bridge.complete_ui_tree(
+            tree_id,
+            Ok(UiTreeResponse {
+                request_id: 0,
+                ok: true,
+                foreground_package: Some("com.android.settings".to_owned()),
+                display_width: 1080,
+                display_height: 2400,
+                nodes: Vec::new(),
+                error: None,
+            }),
+        );
+        let tree_resp = t_tree.join().unwrap().unwrap();
+        assert_eq!(tree_resp.request_id, 42);
+        assert_eq!(
+            tree_resp.foreground_package.as_deref(),
+            Some("com.android.settings")
+        );
+
+        let b_act = Arc::clone(&bridge);
+        let t_act = std::thread::spawn(move || {
+            b_act.perform_ui_action(&AgentUiAction::OpenApp {
+                package: "com.android.settings".to_owned(),
+            })
+        });
+        while sink.ui_actions.lock().unwrap().is_empty() {
+            std::thread::yield_now();
+        }
+        let (act_id, act_json) = sink.ui_actions.lock().unwrap()[0].clone();
+        assert!(act_json.contains("open_app"));
+        bridge.complete_ui_action(act_id, Ok(()));
+        t_act.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn android_bridge_enhanced_shell_mode_toggle_and_roundtrip() {
+        let sink = Arc::new(EnhancedSink::default());
+        let bridge = android_test_bridge(Arc::clone(&sink));
+
+        assert!(matches!(
+            bridge.custom_command_support(),
+            CustomCommandSupport::Unavailable(_)
+        ));
+        let denied = bridge.exec_custom_command(&RemoteCommandRequest {
+            request_id: 1,
+            command: "id".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            timeout_ms: 5000,
+            use_shell: true,
+        });
+        assert!(denied.is_err());
+
+        bridge.set_enhanced_mode_ready(true);
+        assert_eq!(
+            bridge.custom_command_support(),
+            CustomCommandSupport::Available
+        );
+        let b_cmd = Arc::clone(&bridge);
+        let t_cmd = std::thread::spawn(move || {
+            b_cmd.exec_custom_command(&RemoteCommandRequest {
+                request_id: 99,
+                command: "id".to_owned(),
+                args: Vec::new(),
+                cwd: None,
+                timeout_ms: 5000,
+                use_shell: true,
+            })
+        });
+        while sink.commands.lock().unwrap().is_empty() {
+            std::thread::yield_now();
+        }
+        let (cmd_id, _) = sink.commands.lock().unwrap()[0].clone();
+        bridge.complete_command_exec(
+            cmd_id,
+            Ok(RemoteCommandResult {
+                request_id: 0,
+                target_device: "android-test".to_owned(),
+                transport: "native_quic_enhanced".to_owned(),
+                execution_account: "shell".to_owned(),
+                outcome: unbezel_proto::CommandOutcome::Completed,
+                exit_code: Some(0),
+                stdout: "uid=2000(shell)\n".to_owned(),
+                stderr: String::new(),
+                duration_ms: 12,
+                denial_reason: None,
+                error: None,
+            }),
+        );
+        let cmd_resp = t_cmd.join().unwrap().unwrap();
+        assert_eq!(cmd_resp.request_id, 99);
+        assert_eq!(cmd_resp.execution_account, "shell");
+        assert!(cmd_resp.stdout.contains("uid=2000"));
     }
 }

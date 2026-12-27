@@ -59,6 +59,13 @@ async fn run_action(
                 .map_err(|e| e.to_string())?;
             Ok(None)
         }
+        AgentAction::UiAction(ui_action) => {
+            tokio::task::spawn_blocking(move || injector.perform_ui_action(&ui_action))
+                .await
+                .map_err(|e| format!("ui action task panicked: {e}"))?
+                .map_err(|e| e.to_string())?;
+            Ok(None)
+        }
     }
 }
 

@@ -16,7 +16,9 @@ use cpui::{
     Align, Bitmap, Color, CursorIcon, IconName, Key, Options, Rect, Side, Sizing, Style, Theme,
     Ui, Window,
 };
-use unbezel_proto::{ButtonState, KeyCode, MonitorRect, MouseButton, Platform};
+use unbezel_proto::{
+    AgentUiAction, ButtonState, DeviceGlobalAction, KeyCode, MonitorRect, MouseButton, Platform,
+};
 use unbezel_runtime::{StreamTelemetrySnapshot, UspStreamMode};
 
 use crate::a_card_shadow;
@@ -34,22 +36,80 @@ const POINTER_WARP_MIN_DELTA_PX: f32 = 0.5;
 const SCROLL_PIXELS_PER_UNIT: f32 = 36.0;
 /// Single-row standalone viewer header height (logical px).
 pub(crate) const VIEWER_HEADER_HEIGHT: f32 = 46.0;
+/// Bottom Android/Phone navigation bar height (logical px) in phone drawers & phone windows.
+pub(crate) const PHONE_NAV_BAR_HEIGHT: f32 = 42.0;
+/// Default standalone compact phone window width/height (logical px).
+pub(crate) const PHONE_WINDOW_DEFAULT_W: f32 = 404.0;
+pub(crate) const PHONE_WINDOW_DEFAULT_H: f32 = 820.0;
 /// Dark neutral backdrop for full-bleed remote displays.
 pub(crate) const STAGE_BACKDROP_HEX: u32 = 0x0F131C;
+
+/// Returns `true` for mobile/phone peer platforms that use the compact Phone Drawer / Phone Window
+/// presentation rather than a full-monitor desktop slide-in viewport.
+pub(crate) const fn is_phone_platform(platform: Platform) -> bool {
+    matches!(platform, Platform::Android | Platform::Ios)
+}
+
+/// Returns `true` when `target` resolves to a connected phone peer (`Android` / `iOS`).
+pub(crate) fn is_phone_target(snap: &AppSnapshot, target: Option<&UiTarget>) -> bool {
+    matches!(target, Some(UiTarget::Peer(_)))
+        && is_phone_platform(target_platform_for(snap, target))
+}
+
+/// Estimates the live display aspect ratio (`width / height`) of a phone peer from its most recent
+/// decoded frame or negotiated `DisplaySpec`, clamped to a sane range (`0.42..=2.2`).
+pub(crate) fn phone_target_aspect(
+    snap: &AppSnapshot,
+    target: Option<&UiTarget>,
+    last_frame: Option<&DecodedRemoteFrame>,
+) -> f32 {
+    if let Some(frame) = last_frame
+        && frame.width > 0
+        && frame.height > 0
+    {
+        return ((frame.width as f32) / (frame.height as f32)).clamp(0.42, 2.2);
+    }
+    if let Some(UiTarget::Peer(id)) = target
+        && let Some(peer) = snap
+            .connected_peers
+            .iter()
+            .find(|p| p.device.id.as_str() == id)
+    {
+        let d = peer.device.display;
+        if d.pixel_width > 0 && d.pixel_height > 0 {
+            return ((d.pixel_width as f32) / (d.pixel_height as f32)).clamp(0.42, 2.2);
+        }
+    }
+    0.46
+}
 
 pub(crate) fn viewer_window() -> Window {
     Window::named("unbezel_remote_screen")
 }
 
-pub(crate) fn viewer_window_options(target: Option<&UiTarget>, local_id: &str) -> Options {
-    let title = match target {
-        None => "Unbezel — 远程画面".to_owned(),
-        Some(t) => format!("Unbezel 远程画面 — {}", t.display_label(local_id)),
+pub(crate) fn viewer_window_options(
+    target: Option<&UiTarget>,
+    local_id: &str,
+    is_phone: bool,
+) -> Options {
+    let title = match (target, is_phone) {
+        (None, true) => "Unbezel — 手机小窗".to_owned(),
+        (Some(t), true) => format!("Unbezel 手机小窗 — {}", t.display_label(local_id)),
+        (None, false) => "Unbezel — 远程画面".to_owned(),
+        (Some(t), false) => format!("Unbezel 远程画面 — {}", t.display_label(local_id)),
     };
-    crate::desktop_window(title)
-        .size(1120, 720)
-        .min_size(640, 420)
-        .centered()
+    if is_phone {
+        crate::desktop_window(title)
+            .size(PHONE_WINDOW_DEFAULT_W, PHONE_WINDOW_DEFAULT_H)
+            .min_size(300, 520)
+            .always_on_top(true)
+            .centered()
+    } else {
+        crate::desktop_window(title)
+            .size(1120, 720)
+            .min_size(640, 420)
+            .centered()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,6 +489,7 @@ pub(crate) struct RemoteViewerState {
     pub(crate) auto_refresh_after_action: bool,
     pub(crate) always_on_top: bool,
     pub(crate) fullscreen: bool,
+    pub(crate) last_window_is_phone: Option<bool>,
     pub(crate) type_input: String,
     pub(crate) in_flight: bool,
     pub(crate) next_request_id: u64,
@@ -479,6 +540,7 @@ impl Default for RemoteViewerState {
             auto_refresh_after_action: true,
             always_on_top: false,
             fullscreen: false,
+            last_window_is_phone: None,
             type_input: String::new(),
             in_flight: false,
             next_request_id: 1,
@@ -928,12 +990,17 @@ impl RemoteViewerState {
         {
             return;
         }
-        self.auto_stream_pending = false;
+        let orientation_changed = reason
+            .as_deref()
+            .is_some_and(|r| r.contains("orientation_changed"));
+        self.auto_stream_pending = orientation_changed;
         self.stream_status = UspStreamStatus::Idle;
         self.active_stream_session_id = None;
         self.stream_telemetry = None;
         self.remote_cursor = None;
-        if is_error && let Some(err) = reason {
+        if orientation_changed {
+            self.last_error = None;
+        } else if is_error && let Some(err) = reason {
             self.last_error = Some(err);
         }
     }
@@ -1269,6 +1336,66 @@ pub(crate) fn render_ime_toggle_button(ui: &mut Ui<'_>, viewer: &mut RemoteViewe
     if btn.clicked() {
         viewer.toggle_ime();
     }
+}
+
+/// Shared compact Android/Phone bottom navigation bar (`返回 / 主页 / 最近任务 / 通知栏 / 亮屏 /
+/// 锁屏 / 文本输入`) wired to `UiCommand::RemoteUiAction` (`AgentUiAction::GlobalAction`) and
+/// reused by both the edge-docked Phone Drawer (`slide_viewport.rs`) and standalone Phone Window.
+pub(crate) fn render_phone_nav_bar(
+    ui: &mut Ui<'_>,
+    viewer: &mut RemoteViewerState,
+    commands: &mut Vec<UiCommand>,
+) {
+    let theme = ui.theme();
+    let pill_theme = Theme {
+        radius: 9.0,
+        ..theme
+    };
+    let live = viewer.is_live_control_active();
+    let actions: [(IconName, &str, &str, DeviceGlobalAction); 6] = [
+        (IconName::ChevronLeft, "返回", "返回上一页（也可在画面右键）", DeviceGlobalAction::Back),
+        (IconName::Smartphone, "主页", "回到手机桌面", DeviceGlobalAction::Home),
+        (IconName::Layers, "最近任务", "打开最近任务切换器", DeviceGlobalAction::Recents),
+        (IconName::Inbox, "通知栏", "展开手机通知栏", DeviceGlobalAction::Notifications),
+        (IconName::Sparkle, "亮屏", "唤醒手机屏幕（增强模式）", DeviceGlobalAction::WakeScreen),
+        (IconName::Lock, "锁屏", "锁定手机屏幕（增强模式）", DeviceGlobalAction::LockScreen),
+    ];
+
+    ui.row()
+        .w_fill()
+        .h(PHONE_NAV_BAR_HEIGHT)
+        .px(10)
+        .gap(4)
+        .bg(theme.surface)
+        .items_center()
+        .justify_between()
+        .children(|ui| {
+            ui.with_theme(pill_theme, |ui| {
+                for (icon, label, tip, global_action) in actions {
+                    if ui
+                        .button(label)
+                        .icon(icon)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .disabled(!live)
+                        .tooltip(tip)
+                        .clicked()
+                        && let Some(target) = viewer.target.clone()
+                    {
+                        commands.push(UiCommand::RemoteUiAction {
+                            target,
+                            action: AgentUiAction::GlobalAction {
+                                action: global_action,
+                            },
+                            label: label.to_owned(),
+                        });
+                        viewer.schedule_post_action_refresh();
+                    }
+                }
+                render_ime_toggle_button(ui, viewer);
+            });
+        });
 }
 
 /// Shared platform-adaptive hotkeys dropdown menu (includes relative pointer lock,
@@ -1668,8 +1795,8 @@ pub(crate) fn render_floating_ime_pill(
     }
 
     let (win_w, _) = ui.window_size();
-    let pill_w = (win_w - 32.0).clamp(280.0, 520.0);
-    let left = ((win_w - pill_w) * 0.5).max(16.0);
+    let pill_w = (win_w - 24.0).clamp(240.0, 520.0);
+    let left = ((win_w - pill_w) * 0.5).max(12.0);
     let theme = ui.theme();
     let pill_theme = Theme {
         radius: 10.0,
@@ -1764,10 +1891,28 @@ pub(crate) fn render_viewer_window(
 
     let now = Instant::now();
     let file_hover_remote = handle_remote_file_drop(ui, snap, viewer, now, commands);
+    let is_phone = is_phone_target(snap, viewer.target.as_ref());
 
-    let title = match &viewer.target {
-        None => "Unbezel — 远程画面".to_owned(),
-        Some(t) => format!("Unbezel 远程画面 — {}", t.display_label(snap.local_id())),
+    if viewer.last_window_is_phone != Some(is_phone) {
+        if let Some(prev_phone) = viewer.last_window_is_phone {
+            if is_phone && !prev_phone {
+                ui.set_window_size(PHONE_WINDOW_DEFAULT_W, PHONE_WINDOW_DEFAULT_H);
+            } else if !is_phone && prev_phone {
+                ui.set_window_size(1120.0, 720.0);
+            }
+        }
+        if is_phone && !viewer.always_on_top {
+            viewer.always_on_top = true;
+            ui.set_always_on_top(true);
+        }
+        viewer.last_window_is_phone = Some(is_phone);
+    }
+
+    let title = match (&viewer.target, is_phone) {
+        (None, true) => "Unbezel — 手机小窗".to_owned(),
+        (Some(t), true) => format!("Unbezel 手机小窗 — {}", t.display_label(snap.local_id())),
+        (None, false) => "Unbezel — 远程画面".to_owned(),
+        (Some(t), false) => format!("Unbezel 远程画面 — {}", t.display_label(snap.local_id())),
     };
     ui.set_title(&title);
 
@@ -1778,6 +1923,7 @@ pub(crate) fn render_viewer_window(
     };
     let (win_w, win_h) = ui.window_size();
     let compact = win_w < 820.0;
+    let narrow_phone = is_phone && win_w < 540.0;
     let targets = build_viewer_target_options(snap, viewer.target.as_ref());
     let monitors = target_monitors_for(snap, viewer.target.as_ref());
     let display_options = build_display_options(monitors);
@@ -1791,7 +1937,13 @@ pub(crate) fn render_viewer_window(
             ui.row()
                 .w_fill()
                 .h(VIEWER_HEADER_HEIGHT)
-                .px(if compact { 10 } else { 14 })
+                .px(if narrow_phone {
+                    8
+                } else if compact {
+                    10
+                } else {
+                    14
+                })
                 .gap(if compact { 4 } else { 8 })
                 .bg(theme.surface)
                 .items_center()
@@ -1801,7 +1953,13 @@ pub(crate) fn render_viewer_window(
                         if ui
                             .select(&mut viewer.target, &targets)
                             .small()
-                            .w(if compact { 104 } else { 164 })
+                            .w(if narrow_phone {
+                                98
+                            } else if compact {
+                                104
+                            } else {
+                                164
+                            })
                             .changed()
                             && viewer.target != prev_target
                         {
@@ -1837,14 +1995,18 @@ pub(crate) fn render_viewer_window(
                             commands.push(cmd);
                         }
 
-                        render_control_mode_segmented(ui, viewer, commands);
+                        if !narrow_phone {
+                            render_control_mode_segmented(ui, viewer, commands);
+                        }
 
                         ui.spacer();
 
                         render_telemetry_quality_popover(ui, viewer, commands);
                         render_audio_toggle_button(ui, viewer, commands);
-                        render_ime_toggle_button(ui, viewer);
-                        render_hotkeys_menu_button(ui, snap, viewer, compact, commands);
+                        if !is_phone {
+                            render_ime_toggle_button(ui, viewer);
+                            render_hotkeys_menu_button(ui, snap, viewer, compact, commands);
+                        }
 
                         let pin_label = if viewer.always_on_top {
                             "取消置顶"
@@ -1867,22 +2029,24 @@ pub(crate) fn render_viewer_window(
                             ui.set_always_on_top(viewer.always_on_top);
                         }
 
-                        let (icon, label) = if viewer.fullscreen {
-                            (IconName::Shrink, "退出全屏")
-                        } else {
-                            (IconName::Expand, "全屏")
-                        };
-                        if ui
-                            .button(label)
-                            .icon(icon)
-                            .icon_only()
-                            .ghost()
-                            .small()
-                            .tooltip(label)
-                            .clicked()
-                        {
-                            viewer.fullscreen = !viewer.fullscreen;
-                            ui.set_fullscreen(viewer.fullscreen);
+                        if !narrow_phone {
+                            let (icon, label) = if viewer.fullscreen {
+                                (IconName::Shrink, "退出全屏")
+                            } else {
+                                (IconName::Expand, "全屏")
+                            };
+                            if ui
+                                .button(label)
+                                .icon(icon)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip(label)
+                                .clicked()
+                            {
+                                viewer.fullscreen = !viewer.fullscreen;
+                                ui.set_fullscreen(viewer.fullscreen);
+                            }
                         }
                     });
                 });
@@ -1890,8 +2054,13 @@ pub(crate) fn render_viewer_window(
             ui.separator();
 
             // Full-height dark showcase viewport with floating status/drop banners & on-demand IME pill
+            let nav_reserved = if is_phone {
+                PHONE_NAV_BAR_HEIGHT + 1.0
+            } else {
+                0.0
+            };
             let stage_w = win_w.max(240.0);
-            let stage_h = (win_h - VIEWER_HEADER_HEIGHT - 1.0).max(120.0);
+            let stage_h = (win_h - VIEWER_HEADER_HEIGHT - 1.0 - nav_reserved).max(120.0);
             let mut overlay_rects: Vec<Rect> = Vec::new();
             let overlays_open = viewer.popover_open || viewer.hotkeys_open;
 
@@ -1902,14 +2071,22 @@ pub(crate) fn render_viewer_window(
                 .children(|ui| {
                     let pointer_blocked = overlays_open
                         || (viewer.ime_open
-                            && ui.pointer().is_some_and(|(_, py)| py >= win_h - 86.0));
+                            && ui
+                                .pointer()
+                                .is_some_and(|(_, py)| py >= win_h - nav_reserved - 86.0));
                     render_remote_frame_stage(
                         ui,
                         snap,
                         viewer,
                         stage_w,
                         stage_h,
-                        if compact { 8.0 } else { 12.0 },
+                        if narrow_phone {
+                            4.0
+                        } else if compact {
+                            8.0
+                        } else {
+                            12.0
+                        },
                         false,
                         pointer_blocked,
                         commands,
@@ -1930,6 +2107,11 @@ pub(crate) fn render_viewer_window(
                         overlay_rects.push(ime_rect);
                     }
                 });
+
+            if is_phone {
+                ui.separator();
+                render_phone_nav_bar(ui, viewer, commands);
+            }
         });
 
     sync_remote_window_keyboard_passthrough(ui, viewer, commands);
@@ -2080,18 +2262,26 @@ pub(crate) fn render_stage_top_banners(
 }
 
 /// Clean centered status/retry card shown when no frame is yet available.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn render_remote_status_card(
     ui: &mut Ui<'_>,
     viewer: &mut RemoteViewerState,
+    is_phone: bool,
     commands: &mut Vec<UiCommand>,
 ) {
     let stage_fg = Color::hex(0xF1F5F9);
     let stage_muted = Color::hex(0x94A3B8);
     let mut retry_stream = false;
     let mut single_frame = false;
+    let device_icon = if is_phone {
+        IconName::Smartphone
+    } else {
+        IconName::Monitor
+    };
 
     ui.column()
-        .p(24)
+        .p(20)
+        .max_w(332)
         .gap(10)
         .rounded(16)
         .bg(Color::hex(0x171D2B))
@@ -2102,14 +2292,23 @@ pub(crate) fn render_remote_status_card(
                 ui.icon(IconName::Warning)
                     .size(30)
                     .text_color(Color::hex(0xFCA5A5));
-                ui.text("无法显示远程画面")
-                    .font_semibold()
-                    .text_color(stage_fg);
+                ui.text(if is_phone {
+                    "无法连接手机小窗"
+                } else {
+                    "无法显示远程画面"
+                })
+                .font_semibold()
+                .text_color(stage_fg);
                 ui.text(err)
                     .text_sm()
                     .text_color(Color::hex(0xFECACA))
                     .aria_role(cpui::accesskit::Role::Alert)
                     .aria_label(err);
+                if is_phone {
+                    ui.text("提示：手机小窗实时推流需在手机端 Unbezel 设置中启用「增强模式」。")
+                        .text_sm()
+                        .text_color(stage_muted);
+                }
                 if viewer.target.is_some() {
                     ui.row().pt(4).gap(8).children(|ui| {
                         if ui.button("重新连接").primary().small().clicked() {
@@ -2127,7 +2326,7 @@ pub(crate) fn render_remote_status_card(
                     });
                 }
             } else if viewer.target.is_none() {
-                ui.icon(IconName::Monitor)
+                ui.icon(device_icon)
                     .size(32)
                     .text_color(Color::hex(0x6C8CFF));
                 ui.text("选择要查看的设备")
@@ -2137,25 +2336,41 @@ pub(crate) fn render_remote_status_card(
                     .text_sm()
                     .text_color(stage_muted);
             } else if viewer.stream_status == UspStreamStatus::Starting {
-                ui.icon(IconName::Monitor)
+                ui.icon(device_icon)
                     .size(32)
                     .text_color(Color::hex(0x6C8CFF));
-                ui.text("正在连接实时画面…")
-                    .font_semibold()
-                    .text_color(stage_fg);
-                ui.text("正在通过加密通道同步远端屏幕与声音")
-                    .text_sm()
-                    .text_color(stage_muted);
+                ui.text(if is_phone {
+                    "正在连接手机小窗…"
+                } else {
+                    "正在连接实时画面…"
+                })
+                .font_semibold()
+                .text_color(stage_fg);
+                ui.text(if is_phone {
+                    "正在通过手机「增强模式」加密通道同步画面"
+                } else {
+                    "正在通过加密通道同步远端屏幕与声音"
+                })
+                .text_sm()
+                .text_color(stage_muted);
             } else {
-                ui.icon(IconName::Monitor)
+                ui.icon(device_icon)
                     .size(32)
                     .text_color(Color::hex(0x6C8CFF));
-                ui.text("远程画面未连接")
-                    .font_semibold()
-                    .text_color(stage_fg);
-                ui.text("点击下方按钮立即建立低延迟加密实时串流。")
-                    .text_sm()
-                    .text_color(stage_muted);
+                ui.text(if is_phone {
+                    "手机小窗未连接"
+                } else {
+                    "远程画面未连接"
+                })
+                .font_semibold()
+                .text_color(stage_fg);
+                ui.text(if is_phone {
+                    "确认手机已开启 Unbezel「增强模式」后，点击下方即可建立低延迟手机小窗。"
+                } else {
+                    "点击下方按钮立即建立低延迟加密实时串流。"
+                })
+                .text_sm()
+                .text_color(stage_muted);
                 ui.row().pt(4).gap(8).children(|ui| {
                     if ui.button("重新连接").primary().small().clicked() {
                         retry_stream = true;
@@ -2283,6 +2498,7 @@ struct PointerActionCtx {
     snap: SurfacePointerSnapshot,
     hovered: bool,
     secondary_clicked: bool,
+    is_phone: bool,
     mapped: Option<(f32, f32, f32, f32)>,
     rx: f32,
     ry: f32,
@@ -2299,6 +2515,7 @@ fn emit_mouse_buttons_and_scroll(
         snap,
         hovered,
         secondary_clicked,
+        is_phone,
         mapped,
         rx,
         ry,
@@ -2353,11 +2570,23 @@ fn emit_mouse_buttons_and_scroll(
     }
 
     // Secondary (right) click & mouse side buttons (Back / Forward).
+    // On mobile phone targets, right-click maps directly to Android/Phone global Back (`返回`)
+    // just like scrcpy for effortless one-hand desktop navigation.
     if hovered && (snap.secondary || secondary_clicked) {
         if let Some((_, _, lx, ly)) = mapped {
             viewer.last_click_feedback = Some((lx, ly, now));
         }
-        push_button_click(commands, &frame.target, rx, ry, MouseButton::Right);
+        if is_phone {
+            commands.push(UiCommand::RemoteUiAction {
+                target: frame.target.clone(),
+                action: AgentUiAction::GlobalAction {
+                    action: DeviceGlobalAction::Back,
+                },
+                label: "返回".to_owned(),
+            });
+        } else {
+            push_button_click(commands, &frame.target, rx, ry, MouseButton::Right);
+        }
         viewer.schedule_post_action_refresh();
     }
     if hovered && snap.back {
@@ -2391,6 +2620,7 @@ fn handle_frame_surface_pointer(
     frame: &DecodedRemoteFrame,
     subtree_scale: f32,
     has_remote_hw_cursor: bool,
+    is_phone: bool,
     pointer_blocked: bool,
     now: Instant,
     commands: &mut Vec<UiCommand>,
@@ -2458,6 +2688,7 @@ fn handle_frame_surface_pointer(
             snap,
             hovered,
             secondary_clicked: hovered && resp.secondary_clicked(),
+            is_phone,
             mapped,
             rx,
             ry,
@@ -2529,6 +2760,7 @@ pub(crate) fn render_remote_frame_stack(
         overlay_resp = Some(resp);
     });
 
+    let is_phone = is_phone_target(snap, Some(&frame.target));
     if let Some(resp) = overlay_resp {
         handle_frame_surface_pointer(
             ui,
@@ -2537,6 +2769,7 @@ pub(crate) fn render_remote_frame_stack(
             frame,
             subtree_scale,
             has_remote_hw_cursor,
+            is_phone,
             pointer_blocked,
             now,
             commands,
@@ -2560,6 +2793,7 @@ pub(crate) fn render_remote_frame_stage(
     pointer_blocked: bool,
     commands: &mut Vec<UiCommand>,
 ) {
+    let is_phone = is_phone_target(snap, viewer.target.as_ref());
     let Some(frame) = viewer.last_frame.clone() else {
         ui.column()
             .w_fill()
@@ -2569,7 +2803,7 @@ pub(crate) fn render_remote_frame_stage(
             .justify_center()
             .bg(Color::hex(STAGE_BACKDROP_HEX))
             .children(|ui| {
-                render_remote_status_card(ui, viewer, commands);
+                render_remote_status_card(ui, viewer, is_phone, commands);
             });
         return;
     };
@@ -3911,5 +4145,169 @@ mod tests {
         assert!(dst.last_frame.is_some());
         assert_eq!(app.viewer.stream_status, UspStreamStatus::Idle);
         assert!(!app.viewer.relative_pointer_lock);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn standalone_phone_window_renders_nav_bar_and_right_click_emits_back() {
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+        use unbezel_runtime::HubPeerSnapshot;
+
+        struct PhoneViewerApp {
+            snap: AppSnapshot,
+            viewer: RemoteViewerState,
+            commands: Vec<UiCommand>,
+        }
+        impl cpui::App for PhoneViewerApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                render_viewer_window(ui, &self.snap, &mut self.viewer, &mut self.commands);
+            }
+        }
+
+        let mut snap = AppSnapshot::default();
+        let phone_dev = DeviceInfo::new(
+            DeviceId::new("android-1"),
+            "OnePlus 13",
+            Platform::Android,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1080, 2400, 6.7, 3.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        snap.connected_peers.push(HubPeerSnapshot {
+            device: phone_dev,
+            fingerprint: "22".repeat(32),
+            origin_x_mm: 350.0,
+            origin_y_mm: 40.0,
+            rtt_ms: 1.4,
+            remote_addr: String::new(),
+            connected: true,
+            generation: 1,
+            layout_conflict: false,
+            screen_off: false,
+            monitors: Vec::new(),
+        });
+
+        let peer = UiTarget::Peer("android-1".into());
+        let mut app = PhoneViewerApp {
+            snap,
+            viewer: RemoteViewerState::default(),
+            commands: Vec::new(),
+        };
+        let _ = app.viewer.select_target(peer.clone());
+        let start = app.viewer.start_stream().unwrap();
+        let request_id = match start {
+            UiCommand::StartUspStream { request_id, .. } => request_id,
+            other => panic!("expected StartUspStream, got {other:?}"),
+        };
+        app.viewer
+            .on_usp_started(request_id, 91, &peer, UspStreamMode::HybridAdaptive);
+        app.viewer.on_usp_frame(UspUiFrame {
+            request_id,
+            session_id: 91,
+            target: peer,
+            width: 180,
+            height: 400,
+            logical_width: 1080,
+            logical_height: 2400,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::<[u8]>::from(vec![0x55; 180 * 400 * 4]),
+            telemetry: StreamTelemetrySnapshot {
+                session_id: 91,
+                fps: 60.0,
+                bitrate_kbps: 2_800,
+                rtt_us: 1_200,
+                loss_pct: 0.0,
+                fec_recovered: 0,
+                idle_ratio: 0.1,
+                mode_label: "混合自适应".into(),
+                frame_prep_us: 90,
+                quic_fallback: false,
+                audio_active: false,
+                audio_frames_rx: 0,
+                audio_plc_frames: 0,
+                relay_active: false,
+                gpu_zero_copy: true,
+                gpu_cas_active: false,
+            },
+        });
+
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface =
+            cpui::Offscreen::new(PHONE_WINDOW_DEFAULT_W, PHONE_WINDOW_DEFAULT_H, 1.0).unwrap();
+        for _ in 0..2 {
+            ctx.frame(&mut surface, &mut app);
+        }
+
+        // Compact phone window auto-enables always_on_top and renders full bottom nav bar in bounds.
+        assert!(app.viewer.always_on_top);
+        let nodes = ctx.accessibility().nodes;
+        for label in ["返回", "主页", "最近任务", "通知栏", "亮屏", "锁屏", "文本输入"] {
+            let rect = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing phone window nav button {label:?}"));
+            assert!(
+                rect.x0 >= 0.0
+                    && rect.x1 <= f64::from(PHONE_WINDOW_DEFAULT_W)
+                    && rect.y0 >= f64::from(PHONE_WINDOW_DEFAULT_H - PHONE_NAV_BAR_HEIGHT - 2.0)
+                    && rect.y1 <= f64::from(PHONE_WINDOW_DEFAULT_H),
+                "nav button {label:?} out of bottom bar bounds: {rect:?}"
+            );
+        }
+
+        // Clicking 锁屏 emits RemoteUiAction(LockScreen).
+        app.commands.clear();
+        click_label(&mut ctx, &mut surface, &mut app, "锁屏");
+        assert!(app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::RemoteUiAction {
+                target: UiTarget::Peer(id),
+                action: AgentUiAction::GlobalAction { action: DeviceGlobalAction::LockScreen },
+                ..
+            } if id == "android-1"
+        )));
+
+        // Right-clicking on the phone screen surface emits Android GlobalAction::Back (scrcpy-style).
+        let img_rect = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("android-1 远端实时画面"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("missing phone remote screen image");
+        let cx = img_rect.x0.midpoint(img_rect.x1) as f32;
+        let cy = img_rect.y0.midpoint(img_rect.y1) as f32;
+        app.commands.clear();
+        ctx.input.pointer = Some((cx, cy));
+        ctx.input.secondary = true;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.secondary = false;
+        assert!(
+            app.commands.iter().any(|c| matches!(
+                c,
+                UiCommand::RemoteUiAction {
+                    target: UiTarget::Peer(id),
+                    action: AgentUiAction::GlobalAction { action: DeviceGlobalAction::Back },
+                    ..
+                } if id == "android-1"
+            )),
+            "right-click on phone surface must emit GlobalAction::Back, got: {:?}",
+            app.commands
+        );
+        assert!(
+            !app.commands.iter().any(|c| matches!(
+                c,
+                UiCommand::RemoteMouseButton {
+                    button: MouseButton::Right,
+                    ..
+                }
+            )),
+            "right-click on phone surface should not send desktop right-click"
+        );
     }
 }

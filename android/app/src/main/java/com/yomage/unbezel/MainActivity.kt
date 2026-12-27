@@ -30,6 +30,9 @@ class MainActivity : AppCompatActivity() {
         const val PREFS_NAME = "unbezel_prefs"
         const val KEY_CONTROL_ROLE = "control_role"
         const val KEY_ALLOW_AGENT = "allow_agent"
+        const val KEY_ALLOW_FILE_ACCESS = "allow_file_access"
+        const val KEY_ENHANCED_MODE = "enhanced_mode"
+        const val KEY_ALLOW_COMMAND_EXEC = "allow_command_exec"
     }
 
     private var initialLaunchTab by mutableIntStateOf(TAB_DEVICES)

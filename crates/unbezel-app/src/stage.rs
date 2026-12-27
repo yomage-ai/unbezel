@@ -614,12 +614,17 @@ impl UnbezelApp {
             } else {
                 CursorIcon::Grab
             });
+            let is_phone = screen.form == DeviceForm::Phone;
             let mode_suffix = if screen.is_local {
                 ""
             } else if screen.is_viewing {
                 " · 画面中"
             } else if screen.is_slide_screen {
-                " · 滑入本屏"
+                if is_phone {
+                    " · 滑出小窗"
+                } else {
+                    " · 滑入本屏"
+                }
             } else {
                 " · 实体邻屏"
             };
@@ -635,7 +640,11 @@ impl UnbezelApp {
                     if screen.screen_off {
                         "已息屏，亮屏后可切换键鼠"
                     } else if screen.is_slide_screen {
-                        "双击滑入画面"
+                        if is_phone {
+                            "双击滑出手机小窗"
+                        } else {
+                            "双击滑入画面"
+                        }
                     } else {
                         "双击切换键鼠"
                     }
@@ -1092,37 +1101,57 @@ impl UnbezelApp {
 
                     ui.text("·").text_sm().muted();
 
+                    let is_phone = sel.form == DeviceForm::Phone;
                     if dock_choice_button(
                         ui,
                         "实体邻屏",
                         None,
                         !is_slide,
-                        "实体邻屏：鼠标越过蓝线直接进入对方显示器",
+                        if is_phone {
+                            "实体邻屏：鼠标越过蓝线直接控制桌上的实体手机"
+                        } else {
+                            "实体邻屏：鼠标越过蓝线直接进入对方显示器"
+                        },
                     ) {
                         slide_mode_request = Some(false);
                     }
                     if dock_choice_button(
                         ui,
-                        "滑入本屏",
+                        if is_phone { "滑出小窗" } else { "滑入本屏" },
                         None,
                         is_slide,
-                        "滑入本屏：鼠标推过蓝线将对方画面滑入当前屏幕",
+                        if is_phone {
+                            "滑出小窗：鼠标推过蓝线从屏边滑出紧凑手机小窗"
+                        } else {
+                            "滑入本屏：鼠标推过蓝线将对方画面滑入当前屏幕"
+                        },
                     ) {
                         slide_mode_request = Some(true);
                     }
 
                     ui.text("·").text_sm().muted();
 
-                    let remote_label = if is_viewing { "回到画面" } else { "远程画面" };
-                    let remote_tip = if is_viewing {
-                        "回到当前正在查看的远程画面"
+                    let remote_label = match (is_phone, is_viewing) {
+                        (true, true) => "回到小窗",
+                        (true, false) => "手机小窗",
+                        (false, true) => "回到画面",
+                        (false, false) => "远程画面",
+                    };
+                    let remote_icon = if is_phone {
+                        IconName::Smartphone
                     } else {
-                        "打开该设备的远程画面"
+                        IconName::Monitor
+                    };
+                    let remote_tip = match (is_phone, is_viewing) {
+                        (true, true) => "回到当前正在查看的手机小窗",
+                        (true, false) => "打开可置顶的独立手机小窗",
+                        (false, true) => "回到当前正在查看的远程画面",
+                        (false, false) => "打开该设备的远程画面",
                     };
                     if dock_choice_button(
                         ui,
                         remote_label,
-                        Some(IconName::Monitor),
+                        Some(remote_icon),
                         is_viewing,
                         remote_tip,
                     ) {
@@ -2256,6 +2285,7 @@ struct HudSlot {
 enum ScreenBadgeKind {
     None,
     Slide,
+    PhoneDrawer,
     Viewing,
 }
 
@@ -2266,7 +2296,11 @@ fn screen_badge_kind(screen: &ScreenBox) -> ScreenBadgeKind {
     if screen.is_viewing {
         ScreenBadgeKind::Viewing
     } else if screen.is_slide_screen && !screen.screen_off {
-        ScreenBadgeKind::Slide
+        if screen.form == DeviceForm::Phone {
+            ScreenBadgeKind::PhoneDrawer
+        } else {
+            ScreenBadgeKind::Slide
+        }
     } else {
         ScreenBadgeKind::None
     }
@@ -2481,6 +2515,13 @@ fn paint_embedded_badge(
             IconName::Layers,
             Color::hex(0x13276E).alpha(0.80),
             Color::hex(0x8BB2FF).alpha(0.55),
+            Color::hex(0xE9EEFF),
+        ),
+        ScreenBadgeKind::PhoneDrawer => (
+            "小窗",
+            IconName::Smartphone,
+            Color::hex(0x13276E).alpha(0.84),
+            Color::hex(0x8BB2FF).alpha(0.60),
             Color::hex(0xE9EEFF),
         ),
         ScreenBadgeKind::None => return,
@@ -3434,6 +3475,13 @@ mod tests {
 
         peer.is_slide_screen = true;
         assert_eq!(screen_badge_kind(&peer), ScreenBadgeKind::Slide);
+
+        let mut phone = mk_box("pixel", (310.0, 40.0), (72.0, 154.0), true);
+        phone.form = DeviceForm::Phone;
+        phone.is_slide_screen = true;
+        assert_eq!(screen_badge_kind(&phone), ScreenBadgeKind::PhoneDrawer);
+        phone.is_viewing = true;
+        assert_eq!(screen_badge_kind(&phone), ScreenBadgeKind::Viewing);
 
         peer.screen_off = true;
         assert_eq!(screen_badge_kind(&peer), ScreenBadgeKind::None);

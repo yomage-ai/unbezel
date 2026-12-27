@@ -44,7 +44,8 @@ pub use session::{
     RuntimeConfig, RuntimeNotification, split_platform_bundle,
 };
 pub use shell::{
-    build_local_capability_report, commit_staged_file, current_execution_account,
+    build_local_capability_report, build_local_capability_report_with_shell, commit_staged_file,
+    current_execution_account,
     execute_local_command, validate_authorized_path,
 };
 pub use ssh::{

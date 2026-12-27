@@ -542,6 +542,11 @@ pub(crate) enum UiCommand {
         target: UiTarget,
         text: String,
     },
+    RemoteUiAction {
+        target: UiTarget,
+        action: unbezel_proto::AgentUiAction,
+        label: String,
+    },
     ClipboardRead {
         target: UiTarget,
     },
@@ -3126,6 +3131,13 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             let action = AgentAction::Keyboard(AgentKeyboardAction::TypeText { text });
             // Privacy boundary: NEVER embed typed characters/passwords into UI or diagnostic logs.
             exec_ui_agent_action(st, &target, action, &label).await;
+        }
+        UiCommand::RemoteUiAction {
+            target,
+            action,
+            label,
+        } => {
+            exec_ui_agent_action(st, &target, AgentAction::UiAction(action), &label).await;
         }
         UiCommand::ClipboardRead { target } => {
             let target_label = target.display_label(st.local_device.id.as_str()).to_owned();

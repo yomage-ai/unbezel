@@ -26,8 +26,9 @@ pub use latency::{
 };
 pub use mock::MockPlatform;
 pub use traits::{
-    ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, LocalClipboardMeta,
-    PlatformBundle, PlatformEvent, ScreenCapture,
+    ClipboardBackend, CustomCommandSupport, EdgeCatcher, EncodedVideoCodec, EncodedVideoFrame,
+    EncodedVideoStreamConfig, EncodedVideoStreamHandle, InputCapture, InputInjector,
+    LocalClipboardMeta, PlatformBundle, PlatformEvent, ScreenCapture,
 };
 pub use win_elevated::WindowsElevatedInputStatus;
 

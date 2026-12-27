@@ -48,6 +48,7 @@ class UnbezelService : Service(), UnbezelCallback {
         const val ACTION_RESUME = "com.yomage.unbezel.RESUME"
         const val ACTION_REFRESH_OTP = "com.yomage.unbezel.REFRESH_OTP"
         const val ACTION_SET_ALLOW_AGENT = "com.yomage.unbezel.SET_ALLOW_AGENT"
+        const val ACTION_SYNC_PERMISSIONS = "com.yomage.unbezel.SYNC_PERMISSIONS"
         const val ACTION_PUSH_CLIPBOARD = "com.yomage.unbezel.PUSH_CLIPBOARD"
         const val ACTION_SEND_FILE = "com.yomage.unbezel.SEND_FILE"
         const val ACTION_TAKE_SHELF = "com.yomage.unbezel.TAKE_SHELF"
@@ -123,6 +124,7 @@ class UnbezelService : Service(), UnbezelCallback {
     @Volatile private var currentEngineId: Long = 0L
     @Volatile private var engineGeneration = 0L
     @Volatile private var lastAccessibilityWarnAtMs: Long = 0L
+    @Volatile private var enhancedTouchDown = false
     private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
     private var personalPort = 0
     private var personalProtocol = 0
@@ -256,12 +258,20 @@ class UnbezelService : Service(), UnbezelCallback {
         when (intent?.action) {
             null, ACTION_RESUME -> {
                 refreshSmsInboxObserver()
+                if (prefs.getBoolean(MainActivity.KEY_ENHANCED_MODE, false)) {
+                    EnhancedShellManager.refreshStatusAsync(applicationContext)
+                }
                 MobileActions.refresh()
             }
             ACTION_REFRESH_OTP -> refreshSmsInboxObserver()
             ACTION_SET_ALLOW_AGENT -> {
                 ensureNativeInit(role)
-                UnbezelNative.nativeSetAllowAgent(allowAgent)
+                prefs.edit { putBoolean(MainActivity.KEY_ALLOW_AGENT, allowAgent) }
+                syncRemotePermissionsToNative()
+            }
+            ACTION_SYNC_PERMISSIONS -> {
+                ensureNativeInit(role)
+                syncRemotePermissionsToNative()
             }
             ACTION_PUSH_CLIPBOARD -> {
                 if (!UnbezelState.isConnected) {
@@ -316,6 +326,7 @@ class UnbezelService : Service(), UnbezelCallback {
         wifiLock = null
         UnbezelState.removeListener(discoveryObserver)
         nsdManager?.stopAll()
+        EnhancedShellManager.shutdown()
         shutdownEngine()
         decodeExecutor.shutdownNow()
         super.onDestroy()
@@ -330,6 +341,8 @@ class UnbezelService : Service(), UnbezelCallback {
         personalPort = 0
         AppUpdater.removeListener(updateReporter)
         lastUpdateReport = null
+        enhancedTouchDown = false
+        UnbezelNative.nativeSetEnhancedDaemonEndpoint("", "")
         UnbezelNative.nativeShutdown()
         ++engineGeneration
         UnbezelAccessibilityService.instance?.hideCursor()
@@ -405,7 +418,7 @@ class UnbezelService : Service(), UnbezelCallback {
             }
             AppUpdater.addListener(updateReporter)
             nearby = null
-            UnbezelNative.nativeSetAllowAgent(prefs.getBoolean("allow_agent", false))
+            syncRemotePermissionsToNative()
             advertisePersonal()
             val peers = UnbezelState.snapshotPeers()
             if (peers.isNotEmpty()) {
@@ -659,12 +672,16 @@ class UnbezelService : Service(), UnbezelCallback {
 
     override fun onPointerMove(xPx: Float, yPx: Float, visible: Boolean) {
         if (initializedRole != "control") return
+        val enhancedReady = EnhancedShellManager.isReady()
+        if (enhancedReady && enhancedTouchDown) {
+            EnhancedShellManager.injectTouchAsync("move", xPx, yPx)
+        }
         val acc = UnbezelAccessibilityService.instance
         if (acc != null) {
             acc.movePointer(xPx, yPx, visible)
             return
         }
-        if (visible) {
+        if (visible && !enhancedReady) {
             val now = SystemClock.elapsedRealtime()
             if (now - lastAccessibilityWarnAtMs >= 15_000L) {
                 lastAccessibilityWarnAtMs = now
@@ -674,23 +691,128 @@ class UnbezelService : Service(), UnbezelCallback {
         }
     }
 
+    private fun syncEnhancedDaemonEndpointToNative(ready: Boolean) {
+        val endpoint = if (ready) EnhancedShellManager.currentEndpoint() else null
+        if (endpoint != null) {
+            UnbezelNative.nativeSetEnhancedDaemonEndpoint(endpoint.first, endpoint.second)
+        } else {
+            UnbezelNative.nativeSetEnhancedDaemonEndpoint("", "")
+        }
+    }
+
+    private fun syncRemotePermissionsToNative() {
+        val allowAgent = prefs.getBoolean(MainActivity.KEY_ALLOW_AGENT, false)
+        val allowFileAccess = prefs.getBoolean(MainActivity.KEY_ALLOW_FILE_ACCESS, false)
+        val enhancedEnabled = prefs.getBoolean(MainActivity.KEY_ENHANCED_MODE, false)
+        val allowCommandExec = enhancedEnabled && prefs.getBoolean(MainActivity.KEY_ALLOW_COMMAND_EXEC, false)
+
+        EnhancedShellManager.configure(applicationContext, enabled = enhancedEnabled) { ready ->
+            if (initializedRole != null) {
+                syncEnhancedDaemonEndpointToNative(ready)
+                UnbezelNative.nativeSetEnhancedModeReady(ready)
+                pushRemotePermissionPolicy(
+                    allowAgent = prefs.getBoolean(MainActivity.KEY_ALLOW_AGENT, false),
+                    allowFileAccess = prefs.getBoolean(MainActivity.KEY_ALLOW_FILE_ACCESS, false),
+                    allowCommandExec = prefs.getBoolean(MainActivity.KEY_ENHANCED_MODE, false) &&
+                        prefs.getBoolean(MainActivity.KEY_ALLOW_COMMAND_EXEC, false),
+                    enhancedReady = ready,
+                )
+            }
+        }
+        val readyNow = EnhancedShellManager.isReady()
+        syncEnhancedDaemonEndpointToNative(readyNow)
+        pushRemotePermissionPolicy(
+            allowAgent = allowAgent,
+            allowFileAccess = allowFileAccess,
+            allowCommandExec = allowCommandExec,
+            enhancedReady = readyNow,
+        )
+    }
+
+    private fun pushRemotePermissionPolicy(
+        allowAgent: Boolean,
+        allowFileAccess: Boolean,
+        allowCommandExec: Boolean,
+        enhancedReady: Boolean,
+    ) {
+        if (initializedRole == null) return
+        val roots = org.json.JSONArray()
+        val inboxDir = File(
+            getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir,
+            "Unbezel"
+        ).apply { mkdirs() }
+        roots.put(inboxDir.absolutePath)
+        if (allowFileAccess) {
+            val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (publicDownloads != null && publicDownloads.exists()) {
+                roots.put(publicDownloads.absolutePath)
+            }
+        }
+        UnbezelNative.nativeSetRemotePermissions(
+            allowAgent = allowAgent,
+            fileRead = allowFileAccess,
+            fileWrite = allowFileAccess,
+            commandExec = allowCommandExec,
+            enhancedReady = enhancedReady,
+            allowedRootsJson = roots.toString(),
+        )
+    }
+
     override fun onMouseButton(xPx: Float, yPx: Float, button: Int, down: Boolean) {
         if (initializedRole != "control") return
+        if (EnhancedShellManager.isReady()) {
+            when (button) {
+                0 -> {
+                    enhancedTouchDown = down
+                    EnhancedShellManager.injectTouchAsync(if (down) "down" else "up", xPx, yPx)
+                }
+                1, 3 -> if (down) {
+                    EnhancedShellManager.injectGlobalActionAsync("back")
+                }
+                2 -> if (down) {
+                    EnhancedShellManager.injectGlobalActionAsync("home")
+                }
+            }
+            return
+        }
         UnbezelAccessibilityService.instance?.handleMouseButton(xPx, yPx, button, down)
     }
 
     override fun onScroll(xPx: Float, yPx: Float, dx: Float, dy: Float) {
         if (initializedRole != "control") return
+        if (EnhancedShellManager.isReady()) {
+            EnhancedShellManager.injectScrollAsync(xPx, yPx, dx, dy)
+            return
+        }
         UnbezelAccessibilityService.instance?.handleScroll(xPx, yPx, dx, dy)
     }
 
     override fun onKey(keyName: String, down: Boolean) {
         if (initializedRole != "control") return
+        if (EnhancedShellManager.isReady()) {
+            EnhancedShellManager.injectKeyAsync(keyName, down)
+            return
+        }
         UnbezelAccessibilityService.instance?.handleKey(keyName, down)
     }
 
     override fun onTypeText(text: String) {
         if (initializedRole != "control") return
+        if (EnhancedShellManager.isReady()) {
+            val isPureAscii = text.all { it.code in 0x20..0x7E }
+            if (!isPureAscii) {
+                // Populate local clipboard tagged as own-origin (no echo back to desktop) as backup
+                // before the daemon injects KEYCODE_PASTE.
+                mainHandler.post {
+                    runCatching {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(buildOwnClip("Unbezel", text, sensitive = false))
+                    }
+                }
+            }
+            EnhancedShellManager.injectTextAsync(text)
+            return
+        }
         UnbezelAccessibilityService.instance?.handleTypeText(text)
     }
 
@@ -707,22 +829,198 @@ class UnbezelService : Service(), UnbezelCallback {
     }
 
     override fun onFocusLost() {
+        if (enhancedTouchDown) {
+            enhancedTouchDown = false
+        }
+        if (EnhancedShellManager.isReady()) {
+            EnhancedShellManager.cancelAllInputAsync()
+        }
         UnbezelAccessibilityService.instance?.hideCursor()
     }
 
     override fun onScreenshotRequest(requestId: Long, maxWidth: Int) {
         val acc = UnbezelAccessibilityService.instance
-        if (acc == null) {
-            UnbezelNative.nativeCompleteScreenshot(
+        if (acc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            acc.captureScreenAsync(requestId, maxWidth) { accErr ->
+                if (EnhancedShellManager.isReady()) {
+                    captureScreenWithDaemonAsync(requestId, maxWidth, accErr)
+                } else {
+                    UnbezelNative.nativeCompleteScreenshot(requestId, null, 0, 0, accErr)
+                }
+            }
+            return
+        }
+        if (EnhancedShellManager.isReady()) {
+            captureScreenWithDaemonAsync(
                 requestId,
-                null,
-                0,
-                0,
-                "请先在 Android 系统设置中开启 Unbezel 无障碍服务"
+                maxWidth,
+                "请先在 Android 系统设置中开启 Unbezel 无障碍服务或启用内置增强模式",
             )
             return
         }
-        acc.captureScreenAsync(requestId, maxWidth)
+        UnbezelNative.nativeCompleteScreenshot(
+            requestId,
+            null,
+            0,
+            0,
+            "请先在 Android 系统设置中开启 Unbezel 无障碍服务（Android 11+），或开启内置增强模式"
+        )
+    }
+
+    private fun captureScreenWithDaemonAsync(requestId: Long, maxWidth: Int, fallbackErr: String) {
+        decodeExecutor.execute {
+            val captured = EnhancedShellManager.captureScreenPng(maxWidth)
+            if (captured != null) {
+                val (w, h, bytes) = captured
+                UnbezelNative.nativeCompleteScreenshot(requestId, bytes, w, h, "")
+            } else {
+                UnbezelNative.nativeCompleteScreenshot(
+                    requestId,
+                    null,
+                    0,
+                    0,
+                    "$fallbackErr（增强模式 screencap 回退亦失败）",
+                )
+            }
+        }
+    }
+
+    override fun onUiTreeRequest(requestId: Long, maxDepth: Int, includeInvisible: Boolean) {
+        val acc = UnbezelAccessibilityService.instance
+        if (acc != null) {
+            acc.dumpUiTreeAsync(requestId, maxDepth, includeInvisible)
+            return
+        }
+        if (EnhancedShellManager.isReady()) {
+            val screen = currentScreen()
+            decodeExecutor.execute {
+                val res = EnhancedShellManager.dumpUiTreeViaUiautomator(
+                    displayWidth = screen.widthPx,
+                    displayHeight = screen.heightPx,
+                    maxDepth = maxDepth,
+                )
+                res.onSuccess { json ->
+                    UnbezelNative.nativeCompleteUiTree(requestId, json, "")
+                }.onFailure { err ->
+                    UnbezelNative.nativeCompleteUiTree(
+                        requestId,
+                        null,
+                        err.message ?: "Enhanced UI tree dump failed",
+                    )
+                }
+            }
+            return
+        }
+        UnbezelNative.nativeCompleteUiTree(
+            requestId,
+            null,
+            "请先在 Android 系统设置中开启 Unbezel 无障碍服务（或启用内置增强模式）",
+        )
+    }
+
+    override fun onUiActionRequest(requestId: Long, actionJson: String) {
+        val parsedKind = runCatching { JSONObject(actionJson).optString("kind") }.getOrDefault("")
+        val parsedGlobal = runCatching { JSONObject(actionJson).optString("action") }.getOrDefault("")
+
+        // When Enhanced Mode is active, global hardware keys execute sub-millisecond via InputManager
+        // (working even on lock screens and without requiring AccessibilityService).
+        if (parsedKind == "global_action" &&
+            parsedGlobal in setOf("back", "home", "recents", "wake_screen", "lock_screen", "power_dialog")
+        ) {
+            if (EnhancedShellManager.isReady()) {
+                decodeExecutor.execute {
+                    val (ok, err) = EnhancedShellManager.executeUiActionViaDaemon(actionJson)
+                    UnbezelNative.nativeCompleteUiAction(requestId, ok, err)
+                }
+                return
+            } else if (parsedGlobal == "wake_screen") {
+                UnbezelNative.nativeCompleteUiAction(
+                    requestId,
+                    false,
+                    "唤醒息屏需要启用 Android 内置增强模式",
+                )
+                return
+            }
+        }
+
+        val acc = UnbezelAccessibilityService.instance
+        if (acc != null) {
+            if (parsedKind == "open_app" || parsedKind == "open_url") {
+                decodeExecutor.execute {
+                    val obj = runCatching { JSONObject(actionJson) }.getOrNull()
+                    val directErr = when (parsedKind) {
+                        "open_app" -> AndroidUiAutomation.launchAppByPackage(
+                            this,
+                            obj?.optString("package").orEmpty().trim(),
+                        )
+                        "open_url" -> AndroidUiAutomation.openUrlIntent(
+                            this,
+                            obj?.optString("url").orEmpty().trim(),
+                        )
+                        else -> "unsupported"
+                    }
+                    if (directErr == null) {
+                        UnbezelNative.nativeCompleteUiAction(requestId, true, "")
+                    } else if (EnhancedShellManager.isReady()) {
+                        val (ok, err) = EnhancedShellManager.executeUiActionViaDaemon(actionJson)
+                        UnbezelNative.nativeCompleteUiAction(requestId, ok, err)
+                    } else {
+                        UnbezelNative.nativeCompleteUiAction(requestId, false, directErr)
+                    }
+                }
+                return
+            }
+            acc.performUiActionAsync(requestId, actionJson)
+            return
+        }
+
+        if (EnhancedShellManager.isReady()) {
+            decodeExecutor.execute {
+                val (ok, err) = EnhancedShellManager.executeUiActionViaDaemon(actionJson)
+                UnbezelNative.nativeCompleteUiAction(requestId, ok, err)
+            }
+            return
+        }
+
+        UnbezelNative.nativeCompleteUiAction(
+            requestId,
+            false,
+            "请先在 Android 系统设置中开启 Unbezel 无障碍服务（或启用内置增强模式）",
+        )
+    }
+
+    override fun onCommandExecRequest(requestId: Long, requestJson: String) {
+        val enhancedEnabled = prefs.getBoolean(MainActivity.KEY_ENHANCED_MODE, false)
+        val allowCmd = prefs.getBoolean(MainActivity.KEY_ALLOW_COMMAND_EXEC, false)
+        if (!enhancedEnabled || !allowCmd) {
+            UnbezelNative.nativeCompleteCommandExec(
+                requestId,
+                null,
+                "user_denied: 手机端未开启增强模式远程命令执行（Shell）",
+            )
+            return
+        }
+        if (!EnhancedShellManager.isReady()) {
+            UnbezelNative.nativeCompleteCommandExec(
+                requestId,
+                null,
+                "os_permission_missing: 内置增强守护进程未启动",
+            )
+            return
+        }
+        decodeExecutor.execute {
+            EnhancedShellManager.execCommandJson(requestJson)
+                .onSuccess { resJson ->
+                    UnbezelNative.nativeCompleteCommandExec(requestId, resJson, "")
+                }
+                .onFailure { err ->
+                    UnbezelNative.nativeCompleteCommandExec(
+                        requestId,
+                        null,
+                        err.message ?: "Enhanced daemon command exec failed",
+                    )
+                }
+        }
     }
 }
 

@@ -41,8 +41,8 @@ use unbezel_proto::{
     MODIFIER_META_RIGHT, MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT, MouseButton, OverwritePolicy,
     PayloadId, PayloadKind, PayloadOffer, PeerAccessPolicy, PermissionPolicy, Platform,
     RemoteCommandRequest, RemoteCommandResult, RemoteDiagnosticsResponse, ScreenCaptureRequest,
-    SharedTableItem, SharedTableKind, ShelfItem, SpaceSyncMessage, UnbezelLogEntry,
-    UpdateTriggerRequest, is_modifier_in_mask,
+    SharedTableItem, SharedTableKind, ShelfItem, SpaceSyncMessage, UiTreeRequest, UiTreeResponse,
+    UnbezelLogEntry, UpdateTriggerRequest, is_modifier_in_mask,
 };
 use unbezel_transport::{PeerSession, ReceivedBulkPayload};
 
@@ -56,7 +56,7 @@ use crate::{
     log_store::UnbezelLogStore,
     session::PlatformServices,
     shell::{
-        build_local_capability_report, commit_staged_file, evaluate_file_write_prepare,
+        build_local_capability_report_with_shell, commit_staged_file, evaluate_file_write_prepare,
         spawn_commit_incoming_file_push, spawn_serve_file_read, spawn_serve_remote_command,
     },
     table_drop::{DropReply, TableDrops},
@@ -413,6 +413,15 @@ pub enum HubCommand {
         target: DeviceId,
         action: AgentAction,
         reply: oneshot::Sender<Result<AgentActionResponse, String>>,
+    },
+    DumpLocalUiTree {
+        request: UiTreeRequest,
+        reply: oneshot::Sender<Result<UiTreeResponse, String>>,
+    },
+    DumpRemoteUiTree {
+        target: DeviceId,
+        request: UiTreeRequest,
+        reply: oneshot::Sender<Result<UiTreeResponse, String>>,
     },
     GetLocalCapabilities {
         reply: oneshot::Sender<DeviceCapabilityReport>,
@@ -977,6 +986,41 @@ impl DeskHubClient {
             .await
             .map_err(|_| "local agent action timed out after 15s".to_owned())?
             .map_err(|_| "hub closed before action reply".to_owned())
+    }
+
+    pub async fn dump_local_ui_tree(
+        &self,
+        mut request: UiTreeRequest,
+    ) -> Result<UiTreeResponse, String> {
+        if request.request_id == 0 {
+            request.request_id = self.alloc_req_id();
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::DumpLocalUiTree { request, reply: tx })?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| "local ui tree request timed out after 15s".to_owned())?
+            .map_err(|_| "hub closed before local ui tree reply".to_owned())?
+    }
+
+    pub async fn dump_remote_ui_tree(
+        &self,
+        target: DeviceId,
+        mut request: UiTreeRequest,
+    ) -> Result<UiTreeResponse, String> {
+        if request.request_id == 0 {
+            request.request_id = self.alloc_req_id();
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::DumpRemoteUiTree {
+            target,
+            request,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| "remote ui tree request timed out after 15s".to_owned())?
+            .map_err(|_| "hub closed before remote ui tree reply".to_owned())?
     }
 
     pub async fn exec_remote_action(
@@ -1592,6 +1636,7 @@ pub struct DeskHubRuntime {
     next_remote_req_id: u64,
     pending_captures: HashMap<u64, PendingPeerRpc<CapturedScreen>>,
     pending_actions: HashMap<u64, PendingPeerRpc<AgentActionResponse>>,
+    pending_ui_trees: HashMap<u64, PendingPeerRpc<UiTreeResponse>>,
     pending_states: HashMap<u64, PendingPeerRpc<AgentStateSnapshot>>,
     pending_caps: HashMap<u64, PendingPeerRpc<DeviceCapabilityReport>>,
     pending_cmds: HashMap<u64, PendingPeerRpc<RemoteCommandResult>>,
@@ -1792,6 +1837,7 @@ impl DeskHubRuntime {
             next_remote_req_id: 0,
             pending_captures: HashMap::new(),
             pending_actions: HashMap::new(),
+            pending_ui_trees: HashMap::new(),
             pending_states: HashMap::new(),
             pending_caps: HashMap::new(),
             pending_cmds: HashMap::new(),
@@ -2322,6 +2368,7 @@ impl DeskHubRuntime {
         let err_msg = format!("peer `{peer_id}` disconnected: {reason}");
         fail_peer_rpc_map(&mut self.pending_captures, peer_id, &err_msg);
         fail_peer_rpc_map(&mut self.pending_actions, peer_id, &err_msg);
+        fail_peer_rpc_map(&mut self.pending_ui_trees, peer_id, &err_msg);
         fail_peer_rpc_map(&mut self.pending_states, peer_id, &err_msg);
         fail_peer_rpc_map(&mut self.pending_caps, peer_id, &err_msg);
 
@@ -2378,6 +2425,7 @@ impl DeskHubRuntime {
     fn sweep_expired_pending_rpcs(&mut self, now: Instant) {
         sweep_expired_rpc_map(&mut self.pending_captures, now, "remote capture");
         sweep_expired_rpc_map(&mut self.pending_actions, now, "remote action");
+        sweep_expired_rpc_map(&mut self.pending_ui_trees, now, "remote ui tree");
         sweep_expired_rpc_map(&mut self.pending_states, now, "remote state");
         sweep_expired_rpc_map(&mut self.pending_caps, now, "remote capabilities");
         sweep_expired_rpc_map(&mut self.pending_cmds, now, "remote command");
@@ -3576,11 +3624,53 @@ impl DeskHubRuntime {
                         .send(Err(format!("send action request failed: {e}")));
                 }
             }
+            HubCommand::DumpLocalUiTree { request, reply } => {
+                let injector = Arc::clone(&self.injector);
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || injector.dump_ui_tree(&request))
+                        .await
+                        .map_err(|e| format!("ui tree task panicked: {e}"))
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    let _ = reply.send(res);
+                });
+            }
+            HubCommand::DumpRemoteUiTree {
+                target,
+                mut request,
+                reply,
+            } => {
+                if !self.peers.contains_key(&target) {
+                    let _ = reply.send(Err(format!("peer `{target}` is not connected")));
+                    return false;
+                }
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                request.request_id = request_id;
+                let deadline = Instant::now() + PENDING_RPC_TTL;
+                self.pending_ui_trees.insert(
+                    request_id,
+                    PendingPeerRpc {
+                        peer_id: target.clone(),
+                        deadline,
+                        reply,
+                    },
+                );
+                if let Err(e) =
+                    self.enqueue_control(&target, ControlMessage::UiTreeRequest(Box::new(request)))
+                    && let Some(entry) = self.pending_ui_trees.remove(&request_id)
+                {
+                    let _ = entry
+                        .reply
+                        .send(Err(format!("send ui tree request failed: {e}")));
+                }
+            }
             HubCommand::GetLocalCapabilities { reply } => {
-                let report = build_local_capability_report(
+                let shell_support = self.injector.custom_command_support();
+                let report = build_local_capability_report_with_shell(
                     &self.local_device,
                     &self.config.local_fingerprint,
                     &self.config.permission_policy,
+                    &shell_support,
                 );
                 let _ = reply.send(report);
             }
@@ -4321,10 +4411,12 @@ impl DeskHubRuntime {
             }
             ControlMessage::CapabilitiesRequest { request_id } => {
                 let effective_policy = self.effective_agent_policy_for(peer_id);
-                let report = build_local_capability_report(
+                let shell_support = self.injector.custom_command_support();
+                let report = build_local_capability_report_with_shell(
                     &self.local_device,
                     &self.config.local_fingerprint,
                     &effective_policy,
+                    &shell_support,
                 );
                 let _ = self.enqueue_control(
                     peer_id,
@@ -4339,6 +4431,14 @@ impl DeskHubRuntime {
                     let _ = entry.reply.send(Ok(*report));
                 }
             }
+            ControlMessage::UiTreeRequest(req) => {
+                self.serve_ui_tree(peer_id, *req);
+            }
+            ControlMessage::UiTreeResponse(resp) => {
+                if let Some(entry) = self.pending_ui_trees.remove(&resp.request_id) {
+                    let _ = entry.reply.send(Ok(*resp));
+                }
+            }
             ControlMessage::RemoteCommandExec(req) => {
                 let effective_policy = self.effective_agent_policy_for(peer_id);
                 if let Some(peer) = self.peers.get(peer_id) {
@@ -4348,6 +4448,7 @@ impl DeskHubRuntime {
                         &effective_policy,
                         *req,
                         Arc::clone(&self.active_cmd_cancels),
+                        Some(Arc::clone(&self.injector)),
                     );
                 }
             }
@@ -5373,9 +5474,9 @@ impl DeskHubRuntime {
         let control = peer.control.clone();
         let effective_policy = self.effective_agent_policy_for(peer_id);
         let action_allowed = match &action {
-            AgentAction::Pointer(_) | AgentAction::Keyboard(_) => {
-                self.config.allow_agent && effective_policy.input
-            }
+            AgentAction::Pointer(_)
+            | AgentAction::Keyboard(_)
+            | AgentAction::UiAction(_) => self.config.allow_agent && effective_policy.input,
             AgentAction::ClipboardRead { .. } | AgentAction::ClipboardWrite { .. } => {
                 self.config.allow_agent && effective_policy.clipboard
             }
@@ -5401,6 +5502,62 @@ impl DeskHubRuntime {
         tokio::spawn(async move {
             let resp = execute_agent_action(request_id, action, injector, clipboard).await;
             let _ = control.try_send(ControlMessage::AgentActionResponse(Box::new(resp)));
+        });
+    }
+
+    fn serve_ui_tree(&self, peer_id: &DeviceId, req: UiTreeRequest) {
+        let Some(peer) = self.peers.get(peer_id) else {
+            return;
+        };
+        let request_id = req.request_id;
+        let control = peer.control.clone();
+        let effective_policy = self.effective_agent_policy_for(peer_id);
+        if !self.config.allow_agent || !(effective_policy.screenshot || effective_policy.input) {
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::UiTreeResponse(Box::new(UiTreeResponse {
+                    request_id,
+                    ok: false,
+                    foreground_package: None,
+                    display_width: self.local_device.display.pixel_width,
+                    display_height: self.local_device.display.pixel_height,
+                    nodes: Vec::new(),
+                    error: Some(
+                        "user_denied: remote UI inspection is disabled on this peer".to_owned(),
+                    ),
+                })),
+            );
+            return;
+        }
+        let injector = Arc::clone(&self.injector);
+        let disp = self.local_device.display;
+        tokio::spawn(async move {
+            let resp = match tokio::task::spawn_blocking(move || injector.dump_ui_tree(&req)).await
+            {
+                Ok(Ok(mut r)) => {
+                    r.request_id = request_id;
+                    r
+                }
+                Ok(Err(e)) => UiTreeResponse {
+                    request_id,
+                    ok: false,
+                    foreground_package: None,
+                    display_width: disp.pixel_width,
+                    display_height: disp.pixel_height,
+                    nodes: Vec::new(),
+                    error: Some(e.to_string()),
+                },
+                Err(e) => UiTreeResponse {
+                    request_id,
+                    ok: false,
+                    foreground_package: None,
+                    display_width: disp.pixel_width,
+                    display_height: disp.pixel_height,
+                    nodes: Vec::new(),
+                    error: Some(format!("ui tree task panicked: {e}")),
+                },
+            };
+            let _ = control.try_send(ControlMessage::UiTreeResponse(Box::new(resp)));
         });
     }
 
@@ -7334,6 +7491,9 @@ impl DeskHubRuntime {
             let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
         for (_, entry) in self.pending_actions.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
+        }
+        for (_, entry) in self.pending_ui_trees.drain() {
             let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
         for (_, entry) in self.pending_states.drain() {

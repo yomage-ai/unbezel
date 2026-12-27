@@ -3,7 +3,9 @@
 
 #![allow(unsafe_code)]
 
+mod adb_wireless;
 mod bridge;
+mod daemon_stream;
 
 use std::{
     path::PathBuf,
@@ -16,8 +18,13 @@ use jni::{
     sys::{jboolean, jfloat, jint, jlong, jstring},
 };
 use serde_json::json;
-use unbezel_mobile::{MobileBridgeConfig, MobileEngine, MobileEngineConfig, MobileUiConfig};
-use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
+use unbezel_mobile::{
+    MobileBridgeConfig, MobileEngine, MobileEngineConfig, MobileRemotePermissions, MobileUiConfig,
+};
+use unbezel_proto::{
+    DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
+    RemoteCommandResult, UiTreeResponse,
+};
 use unbezel_runtime::{extract_sms_otp, mobile_link};
 
 use crate::bridge::AndroidHostSink;
@@ -305,6 +312,170 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetAllowAgent
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetRemotePermissions(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    allow_agent: jboolean,
+    file_read: jboolean,
+    file_write: jboolean,
+    command_exec: jboolean,
+    enhanced_ready: jboolean,
+    allowed_roots_json: JString<'_>,
+) {
+    let roots_raw: String = if allowed_roots_json.is_null() {
+        String::new()
+    } else {
+        env.get_string(&allowed_roots_json).map_or_default(Into::into)
+    };
+    let roots: Vec<String> = serde_json::from_str(&roots_raw).unwrap_or_default();
+    if let Ok(eng) = current_engine() {
+        let allow = allow_agent != 0;
+        let fr = file_read != 0;
+        let fw = file_write != 0;
+        let cmd = command_exec != 0;
+        let enh = enhanced_ready != 0;
+        let summary = format!(
+            "远端权限已更新（截屏与操控={}, 文件读写={}, Shell命令={}, 增强模式={}）",
+            if allow { "开" } else { "关" },
+            if fr || fw { "开" } else { "关" },
+            if cmd { "开" } else { "关" },
+            if enh { "就绪" } else { "未激活" },
+        );
+        let perms = MobileRemotePermissions {
+            allow_agent: allow,
+            file_read: fr,
+            file_write: fw,
+            command_exec: cmd,
+            enhanced_ready: enh,
+            allowed_file_roots: roots,
+        };
+        eng.set_remote_permissions(&perms, Some(&summary));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetEnhancedModeReady(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    ready: jboolean,
+) {
+    if ready == 0 {
+        bridge::set_enhanced_daemon_endpoint(None, None);
+    }
+    if let Ok(eng) = current_engine() {
+        eng.set_enhanced_mode_ready(ready != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetEnhancedDaemonEndpoint(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    socket_name: JString<'_>,
+    token: JString<'_>,
+) {
+    let sock = if socket_name.is_null() {
+        None
+    } else {
+        env.get_string(&socket_name)
+            .ok()
+            .map(Into::into)
+            .filter(|s: &String| !s.trim().is_empty())
+    };
+    let tok = if token.is_null() {
+        None
+    } else {
+        env.get_string(&token)
+            .ok()
+            .map(Into::into)
+            .filter(|s: &String| !s.trim().is_empty())
+    };
+    bridge::set_enhanced_daemon_endpoint(sock, tok);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCompleteUiTree(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    request_id: jlong,
+    tree_json: JString<'_>,
+    error: JString<'_>,
+) {
+    let err_str: String = if error.is_null() {
+        String::new()
+    } else {
+        env.get_string(&error).map_or_default(Into::into)
+    };
+    let result = if !err_str.is_empty() {
+        Err(err_str)
+    } else if tree_json.is_null() {
+        Err("empty ui tree json".to_owned())
+    } else {
+        let raw: String = env.get_string(&tree_json).map_or_default(Into::into);
+        serde_json::from_str::<UiTreeResponse>(&raw)
+            .map_err(|e| format!("parse ui tree json failed: {e}"))
+    };
+    if let Ok(eng) = current_engine() {
+        eng.complete_ui_tree(request_id as u64, result);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCompleteUiAction(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    request_id: jlong,
+    ok: jboolean,
+    error: JString<'_>,
+) {
+    let err_str: String = if error.is_null() {
+        String::new()
+    } else {
+        env.get_string(&error).map_or_default(Into::into)
+    };
+    let result = if ok != 0 && err_str.is_empty() {
+        Ok(())
+    } else {
+        Err(if err_str.is_empty() {
+            "UI action failed".to_owned()
+        } else {
+            err_str
+        })
+    };
+    if let Ok(eng) = current_engine() {
+        eng.complete_ui_action(request_id as u64, result);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCompleteCommandExec(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    request_id: jlong,
+    result_json: JString<'_>,
+    error: JString<'_>,
+) {
+    let err_str: String = if error.is_null() {
+        String::new()
+    } else {
+        env.get_string(&error).map_or_default(Into::into)
+    };
+    let result = if !err_str.is_empty() {
+        Err(err_str)
+    } else if result_json.is_null() {
+        Err("empty command exec json".to_owned())
+    } else {
+        let raw: String = env.get_string(&result_json).map_or_default(Into::into);
+        serde_json::from_str::<RemoteCommandResult>(&raw)
+            .map_err(|e| format!("parse command result json failed: {e}"))
+    };
+    if let Ok(eng) = current_engine() {
+        eng.complete_command_exec(request_id as u64, result);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCompleteScreenshot(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
@@ -363,6 +534,88 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePersonal(
 ) -> jstring {
     let raw: String = env.get_string(&request).map_or_default(Into::into);
     let res = current_engine().and_then(|eng| eng.personal_request(&raw));
+    jni_json_result(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeAdbGenerateCert(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    pkcs8_der: JByteArray<'_>,
+) -> jni::sys::jbyteArray {
+    if pkcs8_der.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(key_bytes) = env.convert_byte_array(pkcs8_der) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(cert_der) = adb_wireless::generate_self_signed_rsa_cert_der(&key_bytes) else {
+        return std::ptr::null_mut();
+    };
+    env.byte_array_from_slice(&cert_der)
+        .map_or(std::ptr::null_mut(), jni::objects::JByteArray::into_raw)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeAdbWirelessPair(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    host: JString<'_>,
+    port: jint,
+    pairing_code: JString<'_>,
+    pkcs8_der: JByteArray<'_>,
+    cert_der: JByteArray<'_>,
+    adb_pubkey: JString<'_>,
+) -> jstring {
+    let host_s: String = env.get_string(&host).map_or_default(Into::into);
+    let code_s: String = env.get_string(&pairing_code).map_or_default(Into::into);
+    let pub_s: String = env.get_string(&adb_pubkey).map_or_default(Into::into);
+    let res = (|| -> Result<serde_json::Value, String> {
+        let port_u16 = u16::try_from(port).map_err(|_| format!("无效端口号: {port}"))?;
+        let key_bytes = env
+            .convert_byte_array(pkcs8_der)
+            .map_err(|e| format!("读取私钥失败: {e}"))?;
+        let cert_bytes = env
+            .convert_byte_array(cert_der)
+            .map_err(|e| format!("读取证书失败: {e}"))?;
+        let guid = adb_wireless::wireless_pair(
+            &host_s,
+            port_u16,
+            &code_s,
+            &key_bytes,
+            &cert_bytes,
+            &pub_s,
+        )?;
+        Ok(json!({ "ok": true, "guid": guid }))
+    })();
+    jni_json_result(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeAdbWirelessExec(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    host: JString<'_>,
+    port: jint,
+    pkcs8_der: JByteArray<'_>,
+    cert_der: JByteArray<'_>,
+    command: JString<'_>,
+) -> jstring {
+    let host_s: String = env.get_string(&host).map_or_default(Into::into);
+    let cmd_s: String = env.get_string(&command).map_or_default(Into::into);
+    let res = (|| -> Result<serde_json::Value, String> {
+        let port_u16 = u16::try_from(port).map_err(|_| format!("无效端口号: {port}"))?;
+        let key_bytes = env
+            .convert_byte_array(pkcs8_der)
+            .map_err(|e| format!("读取私钥失败: {e}"))?;
+        let cert_bytes = env
+            .convert_byte_array(cert_der)
+            .map_err(|e| format!("读取证书失败: {e}"))?;
+        let output =
+            adb_wireless::wireless_exec(&host_s, port_u16, &key_bytes, &cert_bytes, &cmd_s)?;
+        Ok(json!({ "ok": true, "output": output }))
+    })();
     jni_json_result(&mut env, res)
 }
 

@@ -86,6 +86,14 @@ enum Request {
     Retry,
     Permission {
         allow: bool,
+        #[serde(default)]
+        file_read: bool,
+        #[serde(default)]
+        file_write: bool,
+        #[serde(default)]
+        command_exec: bool,
+        #[serde(default)]
+        allowed_file_roots: Vec<String>,
     },
     Publish {
         #[serde(default)]
@@ -1306,12 +1314,21 @@ impl Actor {
                 self.prune_peer_addrs();
             }
             Request::Retry => self.space.retry_save()?,
-            Request::Permission { allow } => {
+            Request::Permission {
+                allow,
+                file_read,
+                file_write,
+                command_exec,
+                allowed_file_roots,
+            } => {
                 let policy = PermissionPolicy {
                     screenshot: allow,
                     input: allow && self.local.capabilities.input_inject,
                     clipboard: false,
-                    ..PermissionPolicy::default()
+                    file_read,
+                    file_write,
+                    command_exec,
+                    allowed_file_roots,
                 };
                 self.hub.send(HubCommand::SetPermissionPolicy { policy })?;
             }

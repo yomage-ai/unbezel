@@ -378,6 +378,10 @@ pub struct SenderConfig {
     pub bit_depth: BitDepth,
     /// Whether to advertise HDR10 / Rec.2020 PQ signaling in `StreamOffer`.
     pub hdr: bool,
+    /// Set to `true` when video frames arrive already encoded as Annex-B H.264/HEVC from an
+    /// external hardware pipeline (e.g. Android Enhanced Mode `MediaCodec` daemon) and are sent
+    /// via [`crate::UspSender::send_preencoded_video_frame`] instead of an in-process encoder.
+    pub external_video_encoder: bool,
 }
 
 impl SenderConfig {
@@ -412,6 +416,7 @@ impl SenderConfig {
             chroma_format: ChromaFormat::Yuv420,
             bit_depth: BitDepth::Bit8,
             hdr: false,
+            external_video_encoder: false,
         }
     }
 

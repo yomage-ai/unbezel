@@ -11,13 +11,15 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Value, json};
 use unbezel_proto::{
-    AgentAction, AgentKeyboardAction, AgentPointerAction, CallerIdentity, CallerKind, MouseButton,
-    OverwritePolicy, ScreenRegion,
+    AgentAction, AgentKeyboardAction, AgentPointerAction, AgentUiAction, CallerIdentity,
+    CallerKind, MouseButton, OverwritePolicy, ScreenRegion, UiScrollDirection,
 };
 
 use unbezel_runtime::{IpcCommand, call_daemon_as};
 
-use crate::ctl::{parse_key_code, parse_mouse_button};
+use crate::ctl::{
+    parse_global_action, parse_key_code, parse_mouse_button, parse_ui_scroll_direction,
+};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -193,6 +195,8 @@ async fn call_tool(name: &str, args: &Value, caller: &CallerIdentity) -> Result<
             Ok(vec![text_content(&pretty(&val))])
         }
         "unbezel_screenshot" => call_screenshot_tool(args, caller).await,
+        "unbezel_ui_tree" => call_ui_tree_tool(args, caller).await,
+        "unbezel_ui_action" => call_ui_action_tool(args, caller).await,
         "unbezel_pointer" => call_pointer_tool(args, caller).await,
         "unbezel_keyboard" => call_keyboard_tool(args, caller).await,
         "unbezel_clipboard" => call_clipboard_tool(args, caller).await,
@@ -369,6 +373,109 @@ async fn call_screenshot_tool(
             "mimeType": mime,
         }),
     ])
+}
+
+async fn call_ui_tree_tool(args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
+    let target = str_arg(args, "target").unwrap_or("peer").to_owned();
+    let max_depth = args
+        .get("max_depth")
+        .and_then(Value::as_u64)
+        .map(|v| v.min(u64::from(u16::MAX)) as u16);
+    let include_invisible = args
+        .get("include_invisible")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let val = call_daemon_as(
+        IpcCommand::UiTree {
+            target,
+            max_depth,
+            include_invisible,
+        },
+        caller.clone(),
+        None,
+    )
+    .await?;
+    Ok(vec![text_content(&pretty(&val))])
+}
+
+async fn call_ui_action_tool(args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
+    let target = str_arg(args, "target").unwrap_or("peer").to_owned();
+    let action = str_arg(args, "action").ok_or_else(|| "missing `action`".to_owned())?;
+    let index = args
+        .get("index")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(u64::from(u32::MAX)) as u32;
+
+    let ui_action = match action.to_ascii_lowercase().as_str() {
+        "click_node" => AgentUiAction::ClickNode {
+            view_id: str_arg(args, "view_id").map(ToOwned::to_owned),
+            text: str_arg(args, "text").map(ToOwned::to_owned),
+            content_desc: str_arg(args, "content_desc").map(ToOwned::to_owned),
+            index,
+        },
+        "set_text" => AgentUiAction::SetText {
+            view_id: str_arg(args, "view_id").map(ToOwned::to_owned),
+            text: str_arg(args, "text").map(ToOwned::to_owned),
+            content_desc: str_arg(args, "content_desc").map(ToOwned::to_owned),
+            value: str_arg(args, "value")
+                .ok_or_else(|| "missing `value` for action='set_text'".to_owned())?
+                .to_owned(),
+            index,
+        },
+        "scroll_node" => {
+            let dir = str_arg(args, "direction")
+                .map(parse_ui_scroll_direction)
+                .transpose()?
+                .unwrap_or(UiScrollDirection::Forward);
+            AgentUiAction::ScrollNode {
+                view_id: str_arg(args, "view_id").map(ToOwned::to_owned),
+                text: str_arg(args, "text").map(ToOwned::to_owned),
+                content_desc: str_arg(args, "content_desc").map(ToOwned::to_owned),
+                direction: dir,
+                index,
+            }
+        }
+        "global_action" => {
+            let g = str_arg(args, "global_action")
+                .ok_or_else(|| "missing `global_action`".to_owned())?;
+            AgentUiAction::GlobalAction {
+                action: parse_global_action(g)?,
+            }
+        }
+        "open_app" => AgentUiAction::OpenApp {
+            package: str_arg(args, "package")
+                .ok_or_else(|| "missing `package` for action='open_app'".to_owned())?
+                .to_owned(),
+        },
+        "open_url" => AgentUiAction::OpenUrl {
+            url: str_arg(args, "url")
+                .ok_or_else(|| "missing `url` for action='open_url'".to_owned())?
+                .to_owned(),
+        },
+        "pinch" => AgentUiAction::Pinch {
+            center_x_px: req_num(args, "x")?,
+            center_y_px: req_num(args, "y")?,
+            start_distance_px: req_num(args, "start_distance")?,
+            end_distance_px: req_num(args, "end_distance")?,
+            duration_ms: args
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .map_or(300, |v| v.clamp(50, 5_000) as u32),
+        },
+        other => return Err(format!("unknown ui action `{other}`")),
+    };
+
+    let val = call_daemon_as(
+        IpcCommand::Action {
+            target,
+            action: AgentAction::UiAction(ui_action),
+        },
+        caller.clone(),
+        None,
+    )
+    .await?;
+    Ok(vec![text_content(&pretty(&val))])
 }
 
 async fn call_pointer_tool(args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
@@ -601,6 +708,44 @@ fn tool_definitions() -> Vec<Value> {
                         "required": ["x", "y", "width", "height"]
                     }
                 }
+            }
+        }),
+        json!({
+            "name": "unbezel_ui_tree",
+            "description": "Inspect the active semantic UI accessibility hierarchy (view IDs, text, content descriptions, bounds, clickable/editable flags, and foreground package) on a supported peer such as Android (Default Accessibility Mode or built-in Enhanced Mode fallback).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Device target: 'local', 'peer', or device ID (default: 'peer')." },
+                    "max_depth": { "type": "integer", "description": "Optional max tree depth to traverse (default: 12)." },
+                    "include_invisible": { "type": "boolean", "description": "Include nodes marked not visible to user (default: false)." }
+                }
+            }
+        }),
+        json!({
+            "name": "unbezel_ui_action",
+            "description": "Perform semantic UI and device actions on a supported peer (such as Android): click/type/scroll by accessibility node selector (view_id/text/content_desc), trigger global device actions (back/home/recents/notifications/quick_settings/lock_screen/power_dialog/wake_screen), launch an app or URL, or perform a two-finger pinch gesture.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Device target: 'local', 'peer', or device ID (default: 'peer')." },
+                    "action": { "type": "string", "enum": ["click_node", "set_text", "scroll_node", "global_action", "open_app", "open_url", "pinch"] },
+                    "view_id": { "type": "string", "description": "Android resource-id selector (exact or suffix match, e.g. 'com.app:id/login' or 'login')." },
+                    "text": { "type": "string", "description": "Visible text selector (exact or substring match)." },
+                    "content_desc": { "type": "string", "description": "Accessibility contentDescription selector." },
+                    "value": { "type": "string", "description": "Text value to set for action='set_text'." },
+                    "index": { "type": "integer", "description": "Zero-based match index when multiple nodes match (default: 0)." },
+                    "direction": { "type": "string", "enum": ["forward", "backward"], "description": "Scroll direction for action='scroll_node'." },
+                    "global_action": { "type": "string", "enum": ["back", "home", "recents", "notifications", "quick_settings", "lock_screen", "power_dialog", "wake_screen"] },
+                    "package": { "type": "string", "description": "Target Android package name for action='open_app'." },
+                    "url": { "type": "string", "description": "Target URL or deep link for action='open_url'." },
+                    "x": { "type": "number", "description": "Pinch center X coordinate in pixels." },
+                    "y": { "type": "number", "description": "Pinch center Y coordinate in pixels." },
+                    "start_distance": { "type": "number", "description": "Initial two-finger separation in pixels for action='pinch'." },
+                    "end_distance": { "type": "number", "description": "Final two-finger separation in pixels for action='pinch'." },
+                    "duration_ms": { "type": "integer", "description": "Gesture duration in milliseconds for action='pinch' (default: 300)." }
+                },
+                "required": ["action"]
             }
         }),
         json!({
@@ -841,7 +986,9 @@ mod tests {
         .await
         .expect("tools list");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 16);
         assert!(tools.iter().any(|t| t["name"] == "unbezel_logs"));
+        assert!(tools.iter().any(|t| t["name"] == "unbezel_ui_tree"));
+        assert!(tools.iter().any(|t| t["name"] == "unbezel_ui_action"));
     }
 }

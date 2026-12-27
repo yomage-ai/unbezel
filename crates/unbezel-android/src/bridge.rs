@@ -1,12 +1,39 @@
 //! Thin Android JNI callback sink implementing [`unbezel_mobile::MobileHostSink`].
 
+use std::sync::{Mutex, OnceLock};
+
 use jni::{
     JavaVM,
     objects::{GlobalRef, JValue},
 };
 use unbezel_mobile::MobileHostSink;
-use unbezel_platform::PlatformError;
+use unbezel_platform::{EncodedVideoStreamConfig, EncodedVideoStreamHandle, PlatformError};
 use unbezel_proto::{KeyCode, MouseButton};
+
+static ENHANCED_DAEMON_ENDPOINT: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+
+fn daemon_endpoint_cell() -> &'static Mutex<Option<(String, String)>> {
+    ENHANCED_DAEMON_ENDPOINT.get_or_init(|| Mutex::new(None))
+}
+
+/// Updates (or clears when empty) the authenticated local abstract Unix socket endpoint for
+/// Android's built-in `UnbezelShellDaemon` so Rust USP streaming connects directly with zero JNI
+/// per frame.
+pub(crate) fn set_enhanced_daemon_endpoint(socket_name: Option<String>, token: Option<String>) {
+    if let Ok(mut guard) = daemon_endpoint_cell().lock() {
+        *guard = match (socket_name, token) {
+            (Some(s), Some(t)) if !s.trim().is_empty() && t.len() >= 16 => Some((s, t)),
+            _ => None,
+        };
+    }
+}
+
+fn current_daemon_endpoint() -> Option<(String, String)> {
+    daemon_endpoint_cell()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
 
 /// JNI host sink forwarding shared mobile engine events to Kotlin (`UnbezelCallback`).
 pub(crate) struct AndroidHostSink {
@@ -190,6 +217,96 @@ impl MobileHostSink for AndroidHostSink {
             let _ = env.call_method(self.callback.as_obj(), "onFocusLost", "()V", &[]);
             clear_exc(&mut env);
         }
+    }
+
+    fn supports_enhanced_shell(&self) -> bool {
+        true
+    }
+
+    fn on_ui_tree_request(&self, request_id: u64, max_depth: u16, include_invisible: bool) -> bool {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
+            let ok = env
+                .call_method(
+                    self.callback.as_obj(),
+                    "onUiTreeRequest",
+                    "(JIZ)V",
+                    &[
+                        JValue::Long(request_id.cast_signed()),
+                        JValue::Int(i32::from(max_depth)),
+                        JValue::Bool(u8::from(include_invisible)),
+                    ],
+                )
+                .is_ok();
+            clear_exc(&mut env);
+            return ok;
+        }
+        false
+    }
+
+    fn on_ui_action_request(&self, request_id: u64, action_json: &str) -> bool {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
+            let ok = env
+                .with_local_frame(8, |env| -> jni::errors::Result<bool> {
+                    let j_json = env.new_string(action_json)?;
+                    let called = env
+                        .call_method(
+                            self.callback.as_obj(),
+                            "onUiActionRequest",
+                            "(JLjava/lang/String;)V",
+                            &[
+                                JValue::Long(request_id.cast_signed()),
+                                JValue::Object(&j_json),
+                            ],
+                        )
+                        .is_ok();
+                    clear_exc(env);
+                    Ok(called)
+                })
+                .unwrap_or(false);
+            return ok;
+        }
+        false
+    }
+
+    fn on_command_exec_request(&self, request_id: u64, request_json: &str) -> bool {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
+            let ok = env
+                .with_local_frame(8, |env| -> jni::errors::Result<bool> {
+                    let j_json = env.new_string(request_json)?;
+                    let called = env
+                        .call_method(
+                            self.callback.as_obj(),
+                            "onCommandExecRequest",
+                            "(JLjava/lang/String;)V",
+                            &[
+                                JValue::Long(request_id.cast_signed()),
+                                JValue::Object(&j_json),
+                            ],
+                        )
+                        .is_ok();
+                    clear_exc(env);
+                    Ok(called)
+                })
+                .unwrap_or(false);
+            return ok;
+        }
+        false
+    }
+
+    fn supports_encoded_video_stream(&self) -> bool {
+        current_daemon_endpoint().is_some()
+    }
+
+    fn start_encoded_video_stream(
+        &self,
+        config: EncodedVideoStreamConfig,
+    ) -> Result<Box<dyn EncodedVideoStreamHandle>, PlatformError> {
+        let Some((socket_name, token)) = current_daemon_endpoint() else {
+            return Err(PlatformError::Os(
+                "Android Enhanced Mode daemon endpoint is not configured".to_owned(),
+            ));
+        };
+        crate::daemon_stream::connect_abstract_daemon_stream(&socket_name, &token, config)
     }
 }
 

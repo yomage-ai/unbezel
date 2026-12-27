@@ -22,18 +22,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpui::{
-    Bitmap, Color, ColorStop, GradientShape, IconName, Key, Options, Painter, Rect, Style, Theme,
-    Ui, Window,
+    Bitmap, Color, ColorStop, GradientShape, IconName, Key, Options, Painter, Rect, Sizing, Style,
+    Theme, Ui, Window,
 };
 use unbezel_proto::Edge;
 
 use crate::a_card_shadow;
 use crate::backend::{UiCommand, UiTarget, UspUiCursor, UspUiFrame};
 use crate::remote_viewer::{
-    RemoteViewerState, UspStreamStatus, build_display_options, handle_remote_file_drop,
+    PHONE_NAV_BAR_HEIGHT, RemoteViewerState, STAGE_BACKDROP_HEX, UspStreamStatus,
+    build_display_options, handle_remote_file_drop, phone_target_aspect,
     render_audio_toggle_button, render_control_mode_segmented, render_floating_ime_pill,
-    render_hotkeys_menu_button, render_ime_toggle_button, render_remote_frame_stage,
-    render_stage_top_banners, render_telemetry_quality_popover,
+    render_hotkeys_menu_button, render_ime_toggle_button, render_phone_nav_bar,
+    render_remote_frame_stage, render_stage_top_banners, render_telemetry_quality_popover,
     sync_remote_window_keyboard_passthrough, target_monitors_for,
 };
 use crate::state::AppSnapshot;
@@ -62,6 +63,34 @@ const RETURN_EDGE_BAND_PX: f32 = 3.0;
 const RETURN_EDGE_ARM_INWARD_PX: f32 = 24.0;
 /// Dwell duration at `edge.opposite()` required to smoothly slide back to local (matches core 110 ms).
 const RETURN_EDGE_DWELL: Duration = Duration::from_millis(110);
+/// Compact Phone Drawer light top bar height (logical px).
+pub(crate) const PHONE_DRAWER_HEADER_H: f32 = 42.0;
+/// Soft shadow breathing inset around the floating Phone Drawer card inside its transparent window.
+const PHONE_DRAWER_SHADOW_PAD: f32 = 6.0;
+/// Minimum Phone Drawer window width so top bar + 7-button Android nav bar never clip.
+const PHONE_DRAWER_MIN_W: f32 = 368.0;
+/// Top safe margin for side-docked Phone Drawers (clears macOS menu bar cleanly).
+const PHONE_DRAWER_TOP_INSET: f32 = 32.0;
+/// Edge margin for non-docked Phone Drawer sides.
+const PHONE_DRAWER_EDGE_INSET: f32 = 12.0;
+/// Forgiving halo around the Phone Drawer window when checking OS global pointer containment.
+#[cfg(not(test))]
+const PHONE_DRAWER_POINTER_HALO: f32 = 14.0;
+/// Grace window after sliding out before auto-collapsing if the cursor hasn't entered the drawer yet.
+pub(crate) const PHONE_DRAWER_ENTER_GRACE: Duration = Duration::from_millis(650);
+/// Dwell delay after pointer leaves an unpinned Phone Drawer before smoothly sliding back closed.
+pub(crate) const PHONE_DRAWER_LEAVE_GRACE: Duration = Duration::from_millis(380);
+
+/// Visual presentation of the borderless slide-in viewport:
+/// - `FullDisplay`: full-monitor macOS-Spaces-style slide for desktop peers (`macOS` / `Windows`).
+/// - `PhoneDrawer`: compact, edge-docked floating sheet for mobile peers (`Android` / `iOS`),
+///   leaving ~75% of the host monitor free and auto-collapsing when unpinned and hovered away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SlidePresentation {
+    #[default]
+    FullDisplay,
+    PhoneDrawer,
+}
 
 pub(crate) fn slide_viewport_window() -> Window {
     Window::named("unbezel_slide_viewport")
@@ -71,19 +100,127 @@ pub(crate) fn edge_glow_window() -> Window {
     Window::named("unbezel_slide_edge_glow")
 }
 
-/// Window creation options for the borderless full-display slide-in viewport.
-pub(crate) fn slide_viewport_window_options(monitor_bounds: Rect) -> Options {
-    let w = monitor_bounds.w.max(640.0);
-    let h = monitor_bounds.h.max(400.0);
-    crate::desktop_window("Unbezel 虚拟滑屏")
+/// Window creation options for the borderless slide-in viewport (`FullDisplay` or `PhoneDrawer`).
+pub(crate) fn slide_viewport_window_options(
+    bounds: Rect,
+    presentation: SlidePresentation,
+) -> Options {
+    let (title, min_w, min_h) = match presentation {
+        SlidePresentation::FullDisplay => ("Unbezel 虚拟滑屏", 640.0, 400.0),
+        SlidePresentation::PhoneDrawer => ("Unbezel 手机小窗", 320.0, 420.0),
+    };
+    let w = bounds.w.max(min_w);
+    let h = bounds.h.max(min_h);
+    crate::desktop_window(title)
         .size(w, h)
-        .position(monitor_bounds.x, monitor_bounds.y)
+        .position(bounds.x, bounds.y)
         .decorations(false)
         .always_on_top(true)
         .transparent(true)
         .resizable(false)
         .focused(true)
         .skip_taskbar(true)
+}
+
+/// Computes the exact edge-docked window rect for a compact Phone Drawer on `monitor_bounds`,
+/// preserving the phone's live aspect ratio (both portrait and rotated landscape) and anchoring
+/// smoothly along `edge` at `anchor_frac` (`0.0..=1.0`).
+///
+/// The docked side stays flush with `monitor_bounds`'s `edge` so a cursor nudged ~20 px inward by
+/// `DeskEngine` always lands directly inside the drawer.
+pub(crate) fn compute_phone_drawer_window_bounds(
+    edge: Edge,
+    monitor_bounds: Rect,
+    phone_aspect: f32,
+    anchor_frac: f32,
+) -> Rect {
+    let mon_w = monitor_bounds.w.max(640.0);
+    let mon_h = monitor_bounds.h.max(480.0);
+    let aspect = if phone_aspect.is_finite() {
+        phone_aspect.clamp(0.42, 2.2)
+    } else {
+        0.46
+    };
+    let anchor = if anchor_frac.is_finite() {
+        anchor_frac.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let chrome_h = PHONE_DRAWER_HEADER_H + PHONE_NAV_BAR_HEIGHT + 2.0;
+    let pad2 = PHONE_DRAWER_SHADOW_PAD * 2.0;
+
+    let (win_w, win_h) = if aspect < 1.0 {
+        let max_h = (mon_h - PHONE_DRAWER_TOP_INSET - PHONE_DRAWER_EDGE_INSET).clamp(460.0, 820.0);
+        let avail_stage_h = (max_h - chrome_h - pad2).max(280.0);
+        let target_stage_w = (avail_stage_h * aspect).clamp(PHONE_DRAWER_MIN_W - pad2, 420.0);
+        let stage_h = (target_stage_w / aspect).min(avail_stage_h).max(280.0);
+        let w = (target_stage_w + pad2)
+            .min((mon_w - 24.0).max(320.0))
+            .max(PHONE_DRAWER_MIN_W.min(mon_w - 24.0));
+        let h = (stage_h + chrome_h + pad2)
+            .min((mon_h - PHONE_DRAWER_TOP_INSET - PHONE_DRAWER_EDGE_INSET).max(420.0))
+            .max(460.0_f32.min(mon_h - 44.0));
+        (w.round(), h.round())
+    } else {
+        let max_w = (mon_w * 0.56).clamp(520.0, 760.0).min((mon_w - 24.0).max(440.0));
+        let max_stage_h = (mon_h - chrome_h - pad2 - PHONE_DRAWER_TOP_INSET - PHONE_DRAWER_EDGE_INSET)
+            .max(220.0);
+        let avail_stage_w = (max_w - pad2).max(360.0);
+        let stage_h = (avail_stage_w / aspect).clamp(220.0, max_stage_h);
+        let stage_w = (stage_h * aspect).min(avail_stage_w).max(360.0);
+        let w = (stage_w + pad2).min((mon_w - 24.0).max(360.0));
+        let h = (stage_h + chrome_h + pad2).min((mon_h - 44.0).max(320.0));
+        (w.round(), h.round())
+    };
+
+    match edge {
+        Edge::Right => {
+            let x = monitor_bounds.x + mon_w - win_w;
+            let min_y = monitor_bounds.y + PHONE_DRAWER_TOP_INSET;
+            let max_y = (monitor_bounds.y + mon_h - win_h - PHONE_DRAWER_EDGE_INSET).max(min_y);
+            let y = (monitor_bounds.y + mon_h * anchor - win_h * 0.5).clamp(min_y, max_y);
+            Rect::new(x.round(), y.round(), win_w, win_h)
+        }
+        Edge::Left => {
+            let x = monitor_bounds.x;
+            let min_y = monitor_bounds.y + PHONE_DRAWER_TOP_INSET;
+            let max_y = (monitor_bounds.y + mon_h - win_h - PHONE_DRAWER_EDGE_INSET).max(min_y);
+            let y = (monitor_bounds.y + mon_h * anchor - win_h * 0.5).clamp(min_y, max_y);
+            Rect::new(x.round(), y.round(), win_w, win_h)
+        }
+        Edge::Top => {
+            let min_x = monitor_bounds.x + PHONE_DRAWER_EDGE_INSET;
+            let max_x = (monitor_bounds.x + mon_w - win_w - PHONE_DRAWER_EDGE_INSET).max(min_x);
+            let x = (monitor_bounds.x + mon_w * anchor - win_w * 0.5).clamp(min_x, max_x);
+            let y = monitor_bounds.y;
+            Rect::new(x.round(), y.round(), win_w, win_h)
+        }
+        Edge::Bottom => {
+            let min_x = monitor_bounds.x + PHONE_DRAWER_EDGE_INSET;
+            let max_x = (monitor_bounds.x + mon_w - win_w - PHONE_DRAWER_EDGE_INSET).max(min_x);
+            let x = (monitor_bounds.x + mon_w * anchor - win_w * 0.5).clamp(min_x, max_x);
+            let y = monitor_bounds.y + mon_h - win_h;
+            Rect::new(x.round(), y.round(), win_w, win_h)
+        }
+    }
+}
+
+/// Computes the 220 ms slide-in / 190 ms slide-out translation offset `(dx, dy)` for a floating
+/// Phone Drawer card inside its transparent `win_w × win_h` window.
+pub(crate) fn compute_phone_drawer_slide_offset(
+    edge: Edge,
+    win_w: f32,
+    win_h: f32,
+    anim_t: f32,
+) -> (f32, f32) {
+    let eased = ease_out_cubic(anim_t.clamp(0.0, 1.0));
+    let hidden = 1.0 - eased;
+    match edge {
+        Edge::Right => (hidden * win_w, 0.0),
+        Edge::Left => (-hidden * win_w, 0.0),
+        Edge::Top => (0.0, -hidden * win_h),
+        Edge::Bottom => (0.0, hidden * win_h),
+    }
 }
 
 /// Computes the exact thin screen-edge strip rect for the edge-preheat glow window.
@@ -239,14 +376,22 @@ pub(crate) struct SlideViewportActions {
     pub(crate) return_to_local: bool,
 }
 
-/// State for the borderless Edge Slide-In Full-Display Viewport.
+/// State for the borderless Edge Slide-In Viewport (`FullDisplay` or `PhoneDrawer`).
 #[derive(Debug)]
 pub(crate) struct SlideViewportState {
     pub(crate) phase: SlidePhase,
+    pub(crate) presentation: SlidePresentation,
     pub(crate) target: Option<UiTarget>,
     pub(crate) edge: Edge,
     pub(crate) monitor_bounds: Rect,
     pub(crate) monitor_index: usize,
+    pub(crate) phone_pinned: bool,
+    pub(crate) drawer_anchor_frac: f32,
+    pub(crate) drawer_aspect: f32,
+    pub(crate) drawer_window_bounds: Rect,
+    pub(crate) drawer_opened_at: Option<Instant>,
+    pub(crate) drawer_pointer_seen: bool,
+    pub(crate) drawer_leave_since: Option<Instant>,
     pub(crate) anim_t: f32,
     pub(crate) last_frame_at: Instant,
     pub(crate) local_snapshot: Option<Bitmap>,
@@ -265,12 +410,26 @@ pub(crate) struct SlideViewportState {
 
 impl Default for SlideViewportState {
     fn default() -> Self {
+        let monitor_bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
         Self {
             phase: SlidePhase::Hidden,
+            presentation: SlidePresentation::FullDisplay,
             target: None,
             edge: Edge::Right,
-            monitor_bounds: Rect::new(0.0, 0.0, 1440.0, 900.0),
+            monitor_bounds,
             monitor_index: 0,
+            phone_pinned: false,
+            drawer_anchor_frac: 0.5,
+            drawer_aspect: 0.46,
+            drawer_window_bounds: compute_phone_drawer_window_bounds(
+                Edge::Right,
+                monitor_bounds,
+                0.46,
+                0.5,
+            ),
+            drawer_opened_at: None,
+            drawer_pointer_seen: false,
+            drawer_leave_since: None,
             anim_t: 0.0,
             last_frame_at: Instant::now(),
             local_snapshot: None,
@@ -292,6 +451,54 @@ impl Default for SlideViewportState {
 impl SlideViewportState {
     pub(crate) fn is_visible(&self) -> bool {
         self.phase != SlidePhase::Hidden
+    }
+
+    /// Active OS window bounds for the current presentation (`drawer_window_bounds` for
+    /// `PhoneDrawer`, full `monitor_bounds` for `FullDisplay`).
+    pub(crate) fn window_bounds(&self) -> Rect {
+        match self.presentation {
+            SlidePresentation::FullDisplay => self.monitor_bounds,
+            SlidePresentation::PhoneDrawer => self.drawer_window_bounds,
+        }
+    }
+
+    /// Configures whether the upcoming slide-in renders as a full-monitor viewport or a compact
+    /// edge-docked Phone Drawer, recalculating drawer bounds immediately.
+    pub(crate) fn configure_presentation(
+        &mut self,
+        presentation: SlidePresentation,
+        phone_aspect: f32,
+        anchor_frac: f32,
+        now: Instant,
+    ) {
+        if self.presentation != presentation {
+            self.placed = false;
+        }
+        self.presentation = presentation;
+        self.phone_pinned = false;
+        self.drawer_opened_at = Some(now);
+        self.drawer_pointer_seen = false;
+        self.drawer_leave_since = None;
+        if presentation == SlidePresentation::PhoneDrawer {
+            self.drawer_aspect = if phone_aspect.is_finite() {
+                phone_aspect.clamp(0.42, 2.2)
+            } else {
+                0.46
+            };
+            self.drawer_anchor_frac = if anchor_frac.is_finite() {
+                anchor_frac.clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            self.drawer_window_bounds = compute_phone_drawer_window_bounds(
+                self.edge,
+                self.monitor_bounds,
+                self.drawer_aspect,
+                self.drawer_anchor_frac,
+            );
+            self.local_snapshot = None;
+            self.placed = false;
+        }
     }
 
     pub(crate) fn active_peer_id(&self) -> Option<&str> {
@@ -394,6 +601,18 @@ impl SlideViewportState {
         self.esc_last_pressed_at = None;
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
+        self.drawer_opened_at = Some(now);
+        self.drawer_pointer_seen = false;
+        self.drawer_leave_since = None;
+        if self.presentation == SlidePresentation::PhoneDrawer {
+            self.drawer_window_bounds = compute_phone_drawer_window_bounds(
+                edge,
+                monitor_bounds,
+                self.drawer_aspect,
+                self.drawer_anchor_frac,
+            );
+            self.local_snapshot = None;
+        }
         cmds
     }
 
@@ -440,6 +659,18 @@ impl SlideViewportState {
         self.esc_last_pressed_at = None;
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
+        self.drawer_opened_at = Some(now);
+        self.drawer_pointer_seen = false;
+        self.drawer_leave_since = None;
+        if self.presentation == SlidePresentation::PhoneDrawer {
+            self.drawer_window_bounds = compute_phone_drawer_window_bounds(
+                edge,
+                monitor_bounds,
+                self.drawer_aspect,
+                self.drawer_anchor_frac,
+            );
+            self.local_snapshot = None;
+        }
         cmds
     }
 
@@ -476,6 +707,7 @@ impl SlideViewportState {
         self.esc_last_pressed_at = None;
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
+        self.drawer_leave_since = None;
         if self.phase != SlidePhase::Hidden {
             self.phase = SlidePhase::SlidingOut;
             self.last_frame_at = now;
@@ -486,9 +718,19 @@ impl SlideViewportState {
     /// Seamlessly hands off the live USP stream session, decoded frame, and hardware cursor cache
     /// to a standalone `RemoteViewerState` window without stopping or reconnecting the stream.
     pub(crate) fn handoff_to_viewer(&mut self, dst: &mut RemoteViewerState) -> Vec<UiCommand> {
+        let was_phone_drawer = self.presentation == SlidePresentation::PhoneDrawer;
         let cmds = self.viewer.handoff_stream_to(dst);
+        if was_phone_drawer {
+            dst.always_on_top = true;
+            dst.last_window_is_phone = Some(true);
+        }
         self.phase = SlidePhase::Hidden;
+        self.presentation = SlidePresentation::FullDisplay;
         self.target = None;
+        self.phone_pinned = false;
+        self.drawer_opened_at = None;
+        self.drawer_pointer_seen = false;
+        self.drawer_leave_since = None;
         self.anim_t = 0.0;
         self.local_snapshot = None;
         self.hud_revealed = false;
@@ -513,7 +755,12 @@ impl SlideViewportState {
         self.viewer.target = None;
         self.viewer.clear_frame_state();
         self.phase = SlidePhase::Hidden;
+        self.presentation = SlidePresentation::FullDisplay;
         self.target = None;
+        self.phone_pinned = false;
+        self.drawer_opened_at = None;
+        self.drawer_pointer_seen = false;
+        self.drawer_leave_since = None;
         self.anim_t = 0.0;
         self.local_snapshot = None;
         self.hud_revealed = false;
@@ -716,6 +963,60 @@ impl SlideViewportState {
         }
         self.return_edge_dwell_since = None;
         (false, None)
+    }
+
+    /// Pure auto-collapse timer for an unpinned `PhoneDrawer` when the pointer moves back out onto
+    /// the local desktop.
+    ///
+    /// - Pinned drawers, active drags, open popovers/menus, and open IME input never auto-collapse.
+    /// - Before the pointer first enters the drawer, waits `PHONE_DRAWER_ENTER_GRACE` (650 ms).
+    /// - Once outside past enter grace, starts `PHONE_DRAWER_LEAVE_GRACE` (380 ms) and triggers
+    ///   `(true, None)` to slide smoothly back closed.
+    pub(crate) fn update_phone_drawer_auto_collapse(
+        &mut self,
+        now: Instant,
+        pointer_inside: Option<bool>,
+    ) -> (bool, Option<Duration>) {
+        if self.presentation != SlidePresentation::PhoneDrawer
+            || self.phase != SlidePhase::Active
+            || self.phone_pinned
+            || self.popover_open
+            || self.hotkeys_open
+            || self.ime_open
+            || self.viewer.ime_open
+            || self.viewer.drag_left_down
+            || self.viewer.drag_middle_down
+            || self.viewer.relative_pointer_lock
+        {
+            self.drawer_leave_since = None;
+            return (false, None);
+        }
+        match pointer_inside {
+            Some(true) => {
+                self.drawer_pointer_seen = true;
+                self.drawer_leave_since = None;
+                (false, None)
+            }
+            None => (false, None),
+            Some(false) => {
+                if !self.drawer_pointer_seen {
+                    let opened = self.drawer_opened_at.unwrap_or(now);
+                    let elapsed = now.saturating_duration_since(opened);
+                    if elapsed < PHONE_DRAWER_ENTER_GRACE {
+                        self.drawer_leave_since = None;
+                        return (false, Some(PHONE_DRAWER_ENTER_GRACE.saturating_sub(elapsed)));
+                    }
+                }
+                let since = *self.drawer_leave_since.get_or_insert(now);
+                let elapsed = now.saturating_duration_since(since);
+                if elapsed >= PHONE_DRAWER_LEAVE_GRACE {
+                    self.drawer_leave_since = None;
+                    (true, None)
+                } else {
+                    (false, Some(PHONE_DRAWER_LEAVE_GRACE.saturating_sub(elapsed)))
+                }
+            }
+        }
     }
 }
 
@@ -973,7 +1274,412 @@ fn render_slide_hud_capsule(
     capsule_rect
 }
 
-/// Renders the borderless Slide-In Full-Display Viewport window.
+#[cfg(not(test))]
+fn phone_drawer_global_pointer(ui: &Ui<'_>) -> Option<(f32, f32)> {
+    #[cfg(windows)]
+    {
+        let (index, x, y) = unbezel_platform::win::pointer_on_monitor()?;
+        let monitor = ui.monitors().get(index)?;
+        Some((
+            monitor.bounds.x + x / monitor.scale,
+            monitor.bounds.y + y / monitor.scale,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ui;
+        #[cfg(target_os = "macos")]
+        return unbezel_platform::mac::global_pointer_position();
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+}
+
+fn phone_drawer_pointer_inside(
+    ui: &Ui<'_>,
+    state: &SlideViewportState,
+    win_w: f32,
+    win_h: f32,
+) -> Option<bool> {
+    if let Some((px, py)) = ui.pointer() {
+        return Some((0.0..=win_w).contains(&px) && (0.0..=win_h).contains(&py));
+    }
+    #[cfg(not(test))]
+    {
+        let rect = ui
+            .window_position()
+            .map_or(state.drawer_window_bounds, |(x, y)| {
+                Rect::new(x, y, win_w, win_h)
+            });
+        let halo = PHONE_DRAWER_POINTER_HALO;
+        phone_drawer_global_pointer(ui).map(|(gx, gy)| {
+            gx >= rect.x - halo
+                && gx <= rect.x + rect.w + halo
+                && gy >= rect.y - halo
+                && gy <= rect.y + rect.h + halo
+        })
+    }
+    #[cfg(test)]
+    {
+        let _ = (win_w, win_h);
+        if state.drawer_pointer_seen {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+fn slide_device_display_name(snap: &AppSnapshot, target: Option<&UiTarget>) -> String {
+    target.map_or_else(
+        || "远程设备".to_owned(),
+        |t| {
+            if let UiTarget::Peer(id) = t
+                && let Some(peer) = snap
+                    .connected_peers
+                    .iter()
+                    .find(|p| p.device.id.as_str() == id)
+                && !peer.device.name.trim().is_empty()
+            {
+                return peer.device.name.clone();
+            }
+            t.display_label(snap.local_id()).to_owned()
+        },
+    )
+}
+
+/// Renders the compact edge-docked Phone Drawer presentation (`SlidePresentation::PhoneDrawer`).
+#[allow(clippy::too_many_lines)]
+fn render_phone_drawer_viewport(
+    ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
+    state: &mut SlideViewportState,
+    now: Instant,
+    commands: &mut Vec<UiCommand>,
+    actions: &mut SlideViewportActions,
+) {
+    let os_monitors: Vec<Rect> = ui.monitors().iter().map(|m| m.bounds).collect();
+    let resolved_monitor =
+        resolve_logical_monitor_bounds(&os_monitors, state.monitor_index, state.monitor_bounds);
+    let live_aspect = phone_target_aspect(snap, state.target.as_ref(), state.viewer.last_frame.as_ref());
+    let aspect_changed = (live_aspect - state.drawer_aspect).abs() > 0.08;
+    let monitor_changed = !os_monitors.is_empty() && resolved_monitor != state.monitor_bounds;
+    if !state.placed || monitor_changed || aspect_changed {
+        state.monitor_bounds = resolved_monitor;
+        if aspect_changed {
+            state.drawer_aspect = live_aspect;
+        }
+        let drawer_bounds = compute_phone_drawer_window_bounds(
+            state.edge,
+            resolved_monitor,
+            state.drawer_aspect,
+            state.drawer_anchor_frac,
+        );
+        state.drawer_window_bounds = drawer_bounds;
+        if drawer_bounds.w >= 260.0 && drawer_bounds.h >= 320.0 {
+            ui.set_window_size(drawer_bounds.w, drawer_bounds.h);
+            ui.set_window_position(drawer_bounds.x, drawer_bounds.y);
+        }
+        state.placed = true;
+    }
+
+    // Local double-Esc quick collapse when IME pill isn't consuming Esc.
+    if state.phase == SlidePhase::Active && !state.viewer.ime_open && ui.key_pressed(Key::Escape) {
+        let is_double = state
+            .esc_last_pressed_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= DOUBLE_ESC_WINDOW);
+        if is_double {
+            commands.extend(state.begin_slide_out(now));
+            commands.push(UiCommand::EmergencyEscape);
+            actions.return_to_local = true;
+        } else {
+            state.esc_last_pressed_at = Some(now);
+        }
+    }
+
+    let (win_w, win_h) = ui.window_size();
+    let file_hover_remote = handle_remote_file_drop(ui, snap, &mut state.viewer, now, commands);
+    let pointer_inside = if file_hover_remote {
+        Some(true)
+    } else {
+        phone_drawer_pointer_inside(ui, state, win_w, win_h)
+    };
+    let (collapse_now, collapse_delay) =
+        state.update_phone_drawer_auto_collapse(now, pointer_inside);
+    if collapse_now {
+        commands.extend(state.begin_slide_out(now));
+        actions.return_to_local = true;
+    } else if let Some(delay) = collapse_delay {
+        ui.request_repaint_after(delay);
+    } else {
+        #[cfg(not(test))]
+        if state.phase == SlidePhase::Active && !state.phone_pinned {
+            ui.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    if state.advance_animation(now) {
+        ui.request_repaint();
+    }
+    if state.phase == SlidePhase::Hidden {
+        actions.close_viewport = true;
+        return;
+    }
+
+    let (dx, dy) = compute_phone_drawer_slide_offset(state.edge, win_w, win_h, state.anim_t);
+    let is_animating = state.anim_t < 0.998;
+    let theme = ui.theme();
+    let pill_theme = Theme {
+        radius: 10.0,
+        ..theme
+    };
+    let device_name = slide_device_display_name(snap, state.target.as_ref());
+    let dot_color = if state.viewer.last_error.is_some() {
+        Color::hex(0xEF4444)
+    } else if state.viewer.stream_status == UspStreamStatus::Starting {
+        Color::hex(0xF59E0B)
+    } else if state.viewer.is_live_control_active() {
+        Color::hex(0x10B981)
+    } else {
+        theme.accent
+    };
+
+    let pad = PHONE_DRAWER_SHADOW_PAD;
+    let card_w = (win_w - pad * 2.0).max(240.0);
+    let card_h = (win_h - pad * 2.0).max(300.0);
+    let stage_w = card_w;
+    let stage_h = (card_h - PHONE_DRAWER_HEADER_H - PHONE_NAV_BAR_HEIGHT - 2.0).max(140.0);
+    let mut collapse_clicked = false;
+    let mut handoff_clicked = false;
+    let mut overlay_rects: Vec<Rect> = Vec::new();
+    let pointer_blocked = is_animating
+        || state.popover_open
+        || state.hotkeys_open
+        || (state.viewer.ime_open
+            && ui
+                .pointer()
+                .is_some_and(|(_, py)| py >= win_h - pad - PHONE_NAV_BAR_HEIGHT - 88.0));
+
+    ui.container(Style::stack().w(win_w).h(win_h).overflow_hidden())
+        .children(|ui| {
+            ui.container(
+                Style::stack()
+                    .absolute()
+                    .left(dx)
+                    .top(dy)
+                    .w(win_w)
+                    .h(win_h),
+            )
+            .children(|ui| {
+                // Subtle cobalt seam handle flush against the docked screen edge
+                let seam_accent = Color::hex(0x284EF5).alpha(0.72);
+                match state.edge {
+                    Edge::Right => {
+                        let bar_h = 54.0_f32.min(card_h * 0.4);
+                        ui.row()
+                            .absolute()
+                            .left((win_w - 3.0).max(0.0))
+                            .top((win_h - bar_h) * 0.5)
+                            .w(3)
+                            .h(bar_h)
+                            .rounded(2)
+                            .bg(seam_accent)
+                            .children(|_| {});
+                    }
+                    Edge::Left => {
+                        let bar_h = 54.0_f32.min(card_h * 0.4);
+                        ui.row()
+                            .absolute()
+                            .left(0)
+                            .top((win_h - bar_h) * 0.5)
+                            .w(3)
+                            .h(bar_h)
+                            .rounded(2)
+                            .bg(seam_accent)
+                            .children(|_| {});
+                    }
+                    Edge::Top => {
+                        let bar_w = 54.0_f32.min(card_w * 0.4);
+                        ui.row()
+                            .absolute()
+                            .left((win_w - bar_w) * 0.5)
+                            .top(0)
+                            .w(bar_w)
+                            .h(3)
+                            .rounded(2)
+                            .bg(seam_accent)
+                            .children(|_| {});
+                    }
+                    Edge::Bottom => {
+                        let bar_w = 54.0_f32.min(card_w * 0.4);
+                        ui.row()
+                            .absolute()
+                            .left((win_w - bar_w) * 0.5)
+                            .top((win_h - 3.0).max(0.0))
+                            .w(bar_w)
+                            .h(3)
+                            .rounded(2)
+                            .bg(seam_accent)
+                            .children(|_| {});
+                    }
+                }
+
+                // Floating rounded Phone Drawer sheet
+                ui.container(
+                    Style::column()
+                        .absolute()
+                        .left(pad)
+                        .top(pad)
+                        .w(card_w)
+                        .h(card_h)
+                        .rounded(18)
+                        .bg(theme.surface)
+                        .border(1, theme.border_strong)
+                        .shadow(18, 6, a_card_shadow())
+                        .overflow_hidden(),
+                )
+                .children(|ui| {
+                    // Compact 42px light header bar
+                    ui.row()
+                        .w_fill()
+                        .h(PHONE_DRAWER_HEADER_H)
+                        .px(8)
+                        .gap(4)
+                        .bg(theme.surface)
+                        .items_center()
+                        .children(|ui| {
+                            ui.with_theme(pill_theme, |ui| {
+                                ui.row()
+                                    .w(8)
+                                    .h(8)
+                                    .rounded(4)
+                                    .bg(dot_color)
+                                    .children(|_| {});
+                                ui.row().max_w(86).children(|ui| {
+                                    ui.text(&device_name)
+                                        .text_sm()
+                                        .font_semibold()
+                                        .truncate()
+                                        .tooltip(&device_name);
+                                });
+
+                                ui.spacer();
+
+                                state.popover_open = render_telemetry_quality_popover(
+                                    ui,
+                                    &mut state.viewer,
+                                    commands,
+                                );
+                                render_audio_toggle_button(ui, &mut state.viewer, commands);
+
+                                let (pin_label, pin_tip) = if state.phone_pinned {
+                                    ("取消固定", "取消固定（移出鼠标自动收起）")
+                                } else {
+                                    ("固定", "固定在屏边（移出鼠标不自动收起）")
+                                };
+                                let pin_btn = ui
+                                    .button(pin_label)
+                                    .icon(IconName::Pin)
+                                    .icon_only()
+                                    .small()
+                                    .tooltip(pin_tip);
+                                let pin_btn = if state.phone_pinned {
+                                    pin_btn.primary()
+                                } else {
+                                    pin_btn.ghost()
+                                };
+                                if pin_btn.clicked() {
+                                    state.phone_pinned = !state.phone_pinned;
+                                    state.drawer_leave_since = None;
+                                }
+
+                                if ui
+                                    .button("切为窗口")
+                                    .icon(IconName::FloatingWindow)
+                                    .icon_only()
+                                    .ghost()
+                                    .small()
+                                    .tooltip("切为可自由拖动的独立手机小窗（不断流）")
+                                    .clicked()
+                                {
+                                    handoff_clicked = true;
+                                }
+
+                                if ui
+                                    .button("收起")
+                                    .icon(IconName::Close)
+                                    .icon_only()
+                                    .ghost()
+                                    .small()
+                                    .tooltip("收起手机小窗（也可双击 Esc）")
+                                    .clicked()
+                                {
+                                    collapse_clicked = true;
+                                }
+                            });
+                        });
+
+                    ui.separator();
+
+                    // Live phone screen stage + top drop/error banner + on-demand floating IME pill
+                    ui.stack()
+                        .w_fill()
+                        .h(Sizing::FILL)
+                        .bg(Color::hex(STAGE_BACKDROP_HEX))
+                        .children(|ui| {
+                            render_remote_frame_stage(
+                                ui,
+                                snap,
+                                &mut state.viewer,
+                                stage_w,
+                                stage_h,
+                                2.0,
+                                false,
+                                pointer_blocked,
+                                commands,
+                            );
+
+                            if !is_animating {
+                                render_stage_top_banners(
+                                    ui,
+                                    snap,
+                                    &mut state.viewer,
+                                    file_hover_remote,
+                                    &mut overlay_rects,
+                                    commands,
+                                );
+
+                                if let Some(ime_rect) =
+                                    render_floating_ime_pill(ui, &mut state.viewer, commands)
+                                {
+                                    overlay_rects.push(ime_rect);
+                                }
+                            }
+                        });
+
+                    ui.separator();
+
+                    // Shared compact Android/Phone bottom navigation bar
+                    render_phone_nav_bar(ui, &mut state.viewer, commands);
+                    state.ime_open = state.viewer.ime_open;
+                });
+            });
+        });
+
+    if handoff_clicked {
+        actions.handoff_to_window = true;
+    } else if collapse_clicked {
+        commands.extend(state.begin_slide_out(now));
+        commands.push(UiCommand::EmergencyEscape);
+        actions.return_to_local = true;
+    }
+
+    if state.phase == SlidePhase::Active {
+        sync_remote_window_keyboard_passthrough(ui, &mut state.viewer, commands);
+    }
+}
+
+/// Renders the borderless Slide-In Viewport window (`FullDisplay` or `PhoneDrawer`).
 #[allow(clippy::too_many_lines)]
 pub(crate) fn render_slide_viewport_window(
     ui: &mut Ui<'_>,
@@ -1002,6 +1708,20 @@ pub(crate) fn render_slide_viewport_window(
 
     if let Some(cmd) = state.viewer.poll_scheduled_capture(ui) {
         commands.push(cmd);
+    }
+    if state.viewer.auto_stream_pending
+        && state.phase == SlidePhase::Active
+        && state.viewer.is_remote_target()
+        && !state.viewer.is_usp_active()
+        && state.viewer.last_error.is_none()
+        && let Some(cmd) = state.viewer.start_stream()
+    {
+        commands.push(cmd);
+    }
+
+    if state.presentation == SlidePresentation::PhoneDrawer {
+        render_phone_drawer_viewport(ui, snap, state, now, commands, &mut actions);
+        return actions;
     }
 
     // Place window cleanly onto the true signed logical OS monitor bounds on first frame or
@@ -1819,5 +2539,213 @@ mod tests {
             resolve_logical_monitor_bounds(&[], 0, fallback),
             fallback
         );
+    }
+
+    #[test]
+    fn phone_drawer_bounds_all_edges_and_orientation_fit() {
+        let monitor = Rect::new(-1920.0, 0.0, 1920.0, 1080.0);
+
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let portrait = compute_phone_drawer_window_bounds(edge, monitor, 0.45, 0.75);
+            assert!(
+                portrait.w >= 360.0 && portrait.w <= 460.0,
+                "portrait drawer width should stay compact on {edge:?}: {portrait:?}"
+            );
+            assert!(
+                portrait.h >= 560.0 && portrait.h <= 860.0,
+                "portrait drawer height should stay ergonomic on {edge:?}: {portrait:?}"
+            );
+            // Strictly inside monitor bounds and flush with docked edge so nudged cursor lands inside.
+            assert!(portrait.x >= monitor.x && portrait.x + portrait.w <= monitor.x + monitor.w);
+            assert!(portrait.y >= monitor.y && portrait.y + portrait.h <= monitor.y + monitor.h);
+            match edge {
+                Edge::Left => assert_eq!(portrait.x, monitor.x),
+                Edge::Right => assert_eq!(portrait.x + portrait.w, monitor.x + monitor.w),
+                Edge::Top => assert_eq!(portrait.y, monitor.y),
+                Edge::Bottom => assert_eq!(portrait.y + portrait.h, monitor.y + monitor.h),
+            }
+
+            // Slide offset starts flush outside `edge` and finishes at `(0, 0)`.
+            let (ox0, oy0) = compute_phone_drawer_slide_offset(edge, portrait.w, portrait.h, 0.0);
+            match edge {
+                Edge::Right => assert!((ox0 - portrait.w).abs() < 0.01 && oy0 == 0.0),
+                Edge::Left => assert!((ox0 + portrait.w).abs() < 0.01 && oy0 == 0.0),
+                Edge::Top => assert!(ox0 == 0.0 && (oy0 + portrait.h).abs() < 0.01),
+                Edge::Bottom => assert!(ox0 == 0.0 && (oy0 - portrait.h).abs() < 0.01),
+            }
+            assert_eq!(
+                compute_phone_drawer_slide_offset(edge, portrait.w, portrait.h, 1.0),
+                (0.0, 0.0)
+            );
+        }
+
+        // Rotated landscape phone (16:9 / 20:9) morphs wider than tall cleanly.
+        let landscape = compute_phone_drawer_window_bounds(Edge::Right, monitor, 1.9, 0.5);
+        assert!(
+            landscape.w > landscape.h,
+            "rotated landscape phone drawer should be wider than tall: {landscape:?}"
+        );
+        assert_eq!(landscape.x + landscape.w, monitor.x + monitor.w);
+    }
+
+    #[test]
+    fn phone_drawer_auto_collapse_respects_enter_grace_leave_grace_pin_and_overlays() {
+        let mut st = SlideViewportState::default();
+        let t0 = Instant::now();
+        let bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let _ = st.begin_slide_in(UiTarget::Peer("pixel".into()), Edge::Right, bounds, 0, t0);
+        st.configure_presentation(SlidePresentation::PhoneDrawer, 0.45, 0.5, t0);
+        st.phase = SlidePhase::Active;
+        st.anim_t = 1.0;
+
+        // 1. Before cursor enters drawer, waits PHONE_DRAWER_ENTER_GRACE (650 ms).
+        let (col, rem) =
+            st.update_phone_drawer_auto_collapse(t0 + Duration::from_millis(200), Some(false));
+        assert!(!col);
+        assert!(rem.is_some());
+
+        // 2. Cursor enters drawer -> resets leave timer and marks pointer seen.
+        assert_eq!(
+            st.update_phone_drawer_auto_collapse(t0 + Duration::from_millis(250), Some(true)),
+            (false, None)
+        );
+        assert!(st.drawer_pointer_seen);
+
+        // 3. Cursor leaves drawer -> starts 380 ms leave grace, collapses after >= 380 ms.
+        let t_leave = t0 + Duration::from_millis(300);
+        let (col1, rem1) = st.update_phone_drawer_auto_collapse(t_leave, Some(false));
+        assert!(!col1);
+        assert!(rem1.is_some());
+
+        // Pinning suppresses auto-collapse completely.
+        st.phone_pinned = true;
+        assert_eq!(
+            st.update_phone_drawer_auto_collapse(t_leave + Duration::from_millis(500), Some(false)),
+            (false, None)
+        );
+        st.phone_pinned = false;
+
+        // Open IME or active drag suppresses auto-collapse cleanly.
+        st.viewer.ime_open = true;
+        assert_eq!(
+            st.update_phone_drawer_auto_collapse(t_leave + Duration::from_millis(500), Some(false)),
+            (false, None)
+        );
+        st.viewer.ime_open = false;
+
+        // Unpinned & clean: fresh 380 ms leave collapses smoothly.
+        let t_leave2 = t0 + Duration::from_secs(1);
+        let (c_start, _) = st.update_phone_drawer_auto_collapse(t_leave2, Some(false));
+        assert!(!c_start);
+        let (c_done, rem_done) = st.update_phone_drawer_auto_collapse(
+            t_leave2 + PHONE_DRAWER_LEAVE_GRACE + Duration::from_millis(10),
+            Some(false),
+        );
+        assert!(c_done, "unpinned PhoneDrawer must collapse after leave grace");
+        assert!(rem_done.is_none());
+    }
+
+    #[test]
+    fn phone_drawer_offscreen_render_nav_bar_pin_and_handoff() {
+        use unbezel_proto::{AgentUiAction, DeviceGlobalAction};
+
+        let snap = make_peer_snap("pixel-9", "Pixel 9", Platform::Android, Vec::new());
+        let peer = UiTarget::Peer("pixel-9".into());
+        let monitor = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let t0 = Instant::now();
+
+        let mut app = SlideTestApp {
+            snap,
+            state: SlideViewportState::default(),
+            commands: Vec::new(),
+            last_actions: SlideViewportActions::default(),
+            saw_handoff: false,
+            saw_return: false,
+        };
+        let cmds = app
+            .state
+            .begin_slide_in(peer.clone(), Edge::Right, monitor, 0, t0);
+        app.state
+            .configure_presentation(SlidePresentation::PhoneDrawer, 0.45, 0.5, t0);
+        let req_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                UiCommand::StartUspStream { request_id, .. } => Some(*request_id),
+                _ => None,
+            })
+            .unwrap();
+        app.state
+            .on_usp_started(req_id, 55, &peer, UspStreamMode::HybridAdaptive);
+        app.state
+            .on_usp_frame(make_frame(peer.clone(), req_id, 55, 180, 400));
+        app.state.phase = SlidePhase::Active;
+        app.state.anim_t = 1.0;
+
+        let drawer = app.state.window_bounds();
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(drawer.w, drawer.h, 1.0).unwrap();
+        for _ in 0..2 {
+            ctx.frame(&mut surface, &mut app);
+        }
+
+        let nodes = ctx.accessibility().nodes;
+        for label in [
+            "固定",
+            "切为窗口",
+            "收起",
+            "返回",
+            "主页",
+            "最近任务",
+            "通知栏",
+            "亮屏",
+            "锁屏",
+            "文本输入",
+        ] {
+            let rect = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing PhoneDrawer control {label:?}"));
+            assert!(
+                rect.x0 >= 0.0
+                    && rect.x1 <= f64::from(drawer.w) + 0.5
+                    && rect.y0 >= 0.0
+                    && rect.y1 <= f64::from(drawer.h) + 0.5,
+                "PhoneDrawer control {label:?} out of bounds {drawer:?}: {rect:?}"
+            );
+        }
+
+        // Click bottom Android Home button -> emits UiCommand::RemoteUiAction(Home).
+        app.commands.clear();
+        click_label(&mut ctx, &mut surface, &mut app, "主页");
+        assert!(app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::RemoteUiAction {
+                target: UiTarget::Peer(id),
+                action: AgentUiAction::GlobalAction { action: DeviceGlobalAction::Home },
+                ..
+            } if id == "pixel-9"
+        )));
+
+        // Click Pin button -> pins drawer.
+        assert!(!app.state.phone_pinned);
+        click_label(&mut ctx, &mut surface, &mut app, "固定");
+        assert!(app.state.phone_pinned);
+
+        // Click 「切为窗口」 -> hands off cleanly to standalone always-on-top phone window!
+        click_label(&mut ctx, &mut surface, &mut app, "切为窗口");
+        assert!(app.saw_handoff);
+        let mut standalone = RemoteViewerState::default();
+        let handoff_cmds = app.state.handoff_to_viewer(&mut standalone);
+        assert!(
+            !handoff_cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::StopUspStream { .. }))
+        );
+        assert!(standalone.always_on_top);
+        assert_eq!(standalone.active_stream_session_id, Some(55));
+        assert_eq!(app.state.presentation, SlidePresentation::FullDisplay);
     }
 }

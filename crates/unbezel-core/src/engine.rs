@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use unbezel_proto::{
     ButtonState, ControlMessage, DatagramFrame, DeviceId, DeviceInfo, DisplaySpec, Edge, FileEntry,
-    FocusReason, FocusState, KeyCode, KeyState, MouseButton, PayloadId, PayloadOffer, StreamRoute,
-    modifier_mask_from_keys,
+    FocusReason, FocusState, KeyCode, KeyState, MouseButton, PayloadId, PayloadOffer, Platform,
+    StreamRoute, modifier_mask_from_keys,
 };
 
 use crate::{
@@ -1382,10 +1382,14 @@ impl DeskEngine {
         self.exit_active_slide(effects);
     }
 
-    /// Computes a smooth entry cursor coordinate just inside `edge.opposite()` on the local
-    /// monitor currently containing `(self.cursor_x_px, self.cursor_y_px)` so the pointer enters
-    /// the slid-in remote viewport cleanly without bouncing back across the return edge.
-    fn compute_slide_entry_cursor(&self, edge: Edge) -> Option<(f32, f32)> {
+    /// Computes a smooth entry cursor coordinate on the local monitor currently containing
+    /// `(self.cursor_x_px, self.cursor_y_px)`:
+    /// - For desktop full-screen slide-in peers (`MacOs` / `Windows`), enters just inside
+    ///   `edge.opposite()` so the pointer glides seamlessly into the slid-in remote desktop.
+    /// - For mobile drawer peers (`Android` / `Ios`), stays near `edge` (nudged ~20 px inward)
+    ///   so the pointer lands directly inside the edge-docked phone drawer without jumping across
+    ///   the monitor.
+    fn compute_slide_entry_cursor(&self, target: &DeviceId, edge: Edge) -> Option<(f32, f32)> {
         let local = self.layout.get(&self.local_device)?;
         let display = local.info.display;
         let (mx, my, mw, mh) = if let Some(m) = local
@@ -1406,9 +1410,25 @@ impl DeskEngine {
         if mw <= 1.0 || mh <= 1.0 {
             return None;
         }
-        let inset = 8.0_f32.min(mw * 0.25).min(mh * 0.25);
+        let is_phone_drawer = self
+            .layout
+            .get(target)
+            .is_some_and(|n| matches!(n.info.platform, Platform::Android | Platform::Ios));
         let max_x = (mx + mw - 1.0).max(mx);
         let max_y = (my + mh - 1.0).max(my);
+        if is_phone_drawer {
+            let inset = 20.0_f32.min(mw * 0.25).min(mh * 0.25);
+            let clamped_x = self.cursor_x_px.clamp(mx + inset, (max_x - inset).max(mx));
+            let clamped_y = self.cursor_y_px.clamp(my + inset, (max_y - inset).max(my));
+            let pos = match edge {
+                Edge::Right => ((max_x - inset).max(mx), clamped_y),
+                Edge::Left => ((mx + inset).min(max_x), clamped_y),
+                Edge::Bottom => (clamped_x, (max_y - inset).max(my)),
+                Edge::Top => (clamped_x, (my + inset).min(max_y)),
+            };
+            return Some(pos);
+        }
+        let inset = 8.0_f32.min(mw * 0.25).min(mh * 0.25);
         let clamped_x = self.cursor_x_px.clamp(mx + inset, (max_x - inset).max(mx));
         let clamped_y = self.cursor_y_px.clamp(my + inset, (max_y - inset).max(my));
         let pos = match edge {
@@ -1467,7 +1487,7 @@ impl DeskEngine {
             peer.last_heartbeat_ms = now_ms;
         }
 
-        if let Some((wx, wy)) = self.compute_slide_entry_cursor(edge) {
+        if let Some((wx, wy)) = self.compute_slide_entry_cursor(&target, edge) {
             self.cursor_x_px = wx;
             self.cursor_y_px = wy;
         }
@@ -2261,5 +2281,100 @@ mod clamped_edge_tests {
         assert_eq!(engine.focus().active_device, DeviceId::new("mac"));
         let (cx, cy) = engine.cursor_px();
         assert!(cx <= 1279.0 && cy <= 719.0, "cursor ({cx}, {cy}) must clamp to new display");
+    }
+
+    #[test]
+    fn phone_slide_screen_keeps_cursor_near_drawer_edge_while_desktop_warps_to_opposite() {
+        let mac = DeviceInfo::new(
+            DeviceId::new("mac"),
+            "Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1728, 1117, 16.2, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let android = DeviceInfo::new(
+            DeviceId::new("pixel"),
+            "Pixel",
+            Platform::Android,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1080, 2400, 6.4, 3.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let win = DeviceInfo::new(
+            DeviceId::new("win"),
+            "Win",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.5),
+            DeviceCapabilities::desktop_full(),
+        );
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(mac, 0.0, 0.0)).unwrap();
+        layout
+            .place_relative(android, &DeviceId::new("mac"), Edge::Right, Alignment::End)
+            .unwrap();
+        layout
+            .place_relative(win, &DeviceId::new("mac"), Edge::Left, Alignment::Center)
+            .unwrap();
+
+        let mut engine = DeskEngine::new(DeviceId::new("mac"), layout, EngineConfig::default()).unwrap();
+        engine.handle(EngineInput::PeerConnected {
+            device: DeviceId::new("pixel"),
+            now_ms: 0,
+        });
+        engine.handle(EngineInput::PeerConnected {
+            device: DeviceId::new("win"),
+            now_ms: 0,
+        });
+        engine.handle(EngineInput::SetPeerCrossingMode {
+            device: DeviceId::new("pixel"),
+            mode: CrossingMode::SlideScreen,
+        });
+        engine.handle(EngineInput::SetPeerCrossingMode {
+            device: DeviceId::new("win"),
+            mode: CrossingMode::SlideScreen,
+        });
+
+        // Entering Android Phone Drawer on the Right edge keeps cursor near Right edge (~1707),
+        // NOT teleported all the way to the Left edge (~8).
+        engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1727.0,
+            y_px: 800.0,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            now_ms: 10,
+        });
+        let eff = engine.handle(EngineInput::FocusDevice {
+            target: DeviceId::new("pixel"),
+            now_ms: 20,
+        });
+        assert!(eff.contains(&EngineEffect::SlideFocusEntered {
+            target: DeviceId::new("pixel"),
+            edge: Edge::Right,
+        }));
+        let (px, py) = engine.cursor_px();
+        assert!(px > 1650.0 && px < 1727.0, "phone drawer entry cursor must stay near right edge: {px}");
+        assert!((py - 800.0).abs() <= 1.0);
+
+        // Entering Desktop full-screen SlideScreen on the Left edge warps to Right (edge.opposite()).
+        engine.handle(EngineInput::EmergencyEscape { now_ms: 30 });
+        engine.handle(EngineInput::LocalPointerMove {
+            x_px: 0.0,
+            y_px: 500.0,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            now_ms: 40,
+        });
+        let eff_win = engine.handle(EngineInput::FocusDevice {
+            target: DeviceId::new("win"),
+            now_ms: 50,
+        });
+        assert!(eff_win.contains(&EngineEffect::SlideFocusEntered {
+            target: DeviceId::new("win"),
+            edge: Edge::Left,
+        }));
+        let (wx, _) = engine.cursor_px();
+        assert!(wx > 1700.0, "desktop full-screen slide entry must still enter from opposite edge: {wx}");
     }
 }

@@ -25,7 +25,9 @@ use std::{
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
-use unbezel_platform::ScreenCapture;
+use unbezel_platform::{
+    EncodedVideoCodec, EncodedVideoStreamConfig, EncodedVideoStreamHandle, ScreenCapture,
+};
 use unbezel_proto::{
     ControlMessage, DeviceId, DisplaySpec, ImageFormat, MonitorRect, ScreenCaptureRequest,
     decode_frame, encode_frame,
@@ -2003,6 +2005,72 @@ fn compute_stream_dimensions(display: DisplaySpec, max_width: u32) -> (u32, u32,
     (even_w, even_h, logical_w, logical_h)
 }
 
+/// Computes 16-aligned hardware-encoder-friendly `(stream_w, stream_h, logical_w, logical_h)` for
+/// external pre-encoded mobile video streams (e.g. Android `MediaCodec` where `DisplaySpec`
+/// already reports physical pixels and `scale_factor` is display density, NOT a multiplier).
+fn compute_external_encoded_dimensions(
+    display: DisplaySpec,
+    offer_max_dim: u32,
+) -> (u32, u32, u32, u32) {
+    let logical_w = display.pixel_width.max(1);
+    let logical_h = display.pixel_height.max(1);
+    let cap_long = offer_max_dim.clamp(640, 1920);
+    let max_side = logical_w.max(logical_h).max(1);
+    let scale = if max_side > cap_long {
+        f64::from(cap_long) / f64::from(max_side)
+    } else {
+        1.0
+    };
+    let align16 = |v: f64, limit: u32| -> u32 {
+        let rounded = (v.round() as u32).clamp(MIN_STREAM_DIM, limit);
+        (rounded & !15).clamp(MIN_STREAM_DIM, limit)
+    };
+    let stream_w = align16(f64::from(logical_w) * scale, MAX_STREAM_WIDTH);
+    let stream_h = align16(f64::from(logical_h) * scale, MAX_STREAM_HEIGHT);
+    (stream_w, stream_h, logical_w, logical_h)
+}
+
+fn external_encoded_usp_capabilities(offer: &StreamOffer) -> StreamCapabilities {
+    let mut caps = StreamCapabilities::desktop_default();
+    caps.max_mtu = SAFE_ETHERNET_MTU as u16;
+    caps.supports_jumbo_mtu = false;
+    caps.supports_audio_opus = false;
+    caps.supports_hardware_cursor = false;
+    caps.supports_ltr = false;
+    caps.supports_ltr_recovery = false;
+    caps.supports_hdr = false;
+    caps.max_slices_per_frame = 1;
+    caps.supported_chroma_formats = vec![ChromaFormat::Yuv420];
+    caps.supported_bit_depths = vec![BitDepth::Bit8];
+    caps.supported_modes = vec![
+        StreamMode::UltraLowLatencyVideo,
+        StreamMode::HybridAdaptive,
+        StreamMode::SharpDesktop,
+    ];
+    // Prefer universal low-latency H.264 (native HW decode on every macOS & Windows machine)
+    // whenever the viewer offers H.264, falling back to HEVC only if H.264 was not offered.
+    caps.supported_codecs = if offer.capabilities.supported_codecs.contains(&CodecMode::H264) {
+        vec![CodecMode::H264]
+    } else {
+        vec![CodecMode::Hevc, CodecMode::H264]
+    };
+    caps
+}
+
+const fn encoded_codec_to_wire(codec: EncodedVideoCodec) -> CodecMode {
+    match codec {
+        EncodedVideoCodec::H264 => CodecMode::H264,
+        EncodedVideoCodec::Hevc => CodecMode::Hevc,
+    }
+}
+
+const fn encoded_codec_to_hw(codec: EncodedVideoCodec) -> VideoCodec {
+    match codec {
+        EncodedVideoCodec::H264 => VideoCodec::H264,
+        EncodedVideoCodec::Hevc => VideoCodec::Hevc,
+    }
+}
+
 fn local_usp_capabilities() -> StreamCapabilities {
     let mut caps = StreamCapabilities::desktop_default();
     caps.max_mtu = SAFE_ETHERNET_MTU as u16;
@@ -2561,6 +2629,22 @@ fn run_remote_sender_lifecycle<F>(
             &params.local_monitors,
             u32::from(payload.offer.stream_id),
         );
+
+    if params.capture_mode == UspCaptureMode::Native
+        && params.screen_capture.supports_encoded_video_stream()
+    {
+        run_external_encoded_sender_lifecycle(
+            &params,
+            selected_display,
+            payload,
+            stop,
+            bind_policy,
+            quic_fallback,
+            send_control,
+        );
+        return;
+    }
+
     let (local_w, local_h, logical_width, logical_height) =
         compute_stream_dimensions(selected_display, u32::from(payload.offer.width));
     let mut local_caps = local_usp_capabilities();
@@ -3211,6 +3295,351 @@ fn run_sender_loop(
         let _ = src.stop();
     }
     let _ = capture.stop();
+    sender.shutdown();
+}
+
+/// Lifecycle for external hardware-encoded Annex-B video streams (such as Android Enhanced Mode
+/// `MediaCodec` daemon), bypassing CPU pixel readbacks and in-process software/hybrid tiling.
+#[allow(clippy::too_many_lines)]
+fn run_external_encoded_sender_lifecycle(
+    params: &SenderLifecycleParams,
+    selected_display: DisplaySpec,
+    payload: &WireStreamOfferPayload,
+    stop: &AtomicBool,
+    bind_policy: UdpBindPolicy,
+    quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+    send_control: Arc<dyn Fn(ControlMessage) -> Result<(), String> + Send + Sync>,
+) {
+    let session_id = params.session_id;
+    let reject = |reason: String| {
+        let _ = send_control(ControlMessage::StreamRejected { session_id, reason });
+    };
+
+    let offer_max_dim = u32::from(payload.offer.width).max(u32::from(payload.offer.height));
+    let (req_w, req_h, logical_width, logical_height) =
+        compute_external_encoded_dimensions(selected_display, offer_max_dim);
+    let mut local_caps = external_encoded_usp_capabilities(&payload.offer);
+    local_caps.max_width = req_w.min(u32::from(u16::MAX)) as u16;
+    local_caps.max_height = req_h.min(u32::from(u16::MAX)) as u16;
+
+    let provisional_port = u16::from(
+        payload.offer.preferred_transport == TransportMode::RawUdp
+            && params.viewer_udp_port != 0
+            && bind_policy == UdpBindPolicy::PreferRawUdp,
+    );
+    let mut accept = negotiate_stream_accept(&payload.offer, &local_caps, provisional_port);
+    if !accept.accepted {
+        if let Some(q) = quic_fallback {
+            q.shutdown();
+        }
+        reject(format!("negotiation_rejected: {:?}", accept.reject_reason));
+        return;
+    }
+
+    let fps = u32::from(accept.negotiated_fps).clamp(15, 60);
+    let requested_codec = match accept.selected_video_codec {
+        CodecMode::Hevc => EncodedVideoCodec::Hevc,
+        _ => EncodedVideoCodec::H264,
+    };
+    let initial_bitrate_bps = payload
+        .offer
+        .initial_bitrate_kbps
+        .clamp(2_000, 12_000)
+        .saturating_mul(1_000);
+
+    let mut stream_handle = match params.screen_capture.start_encoded_video_stream(
+        EncodedVideoStreamConfig {
+            codec: requested_codec,
+            width: req_w,
+            height: req_h,
+            fps,
+            bitrate_bps: initial_bitrate_bps,
+        },
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            if let Some(q) = quic_fallback {
+                q.shutdown();
+            }
+            reject(format!("external_video_start_failed: {err}"));
+            return;
+        }
+    };
+
+    let (actual_w, actual_h) = stream_handle.negotiated_dimensions();
+    let width = (actual_w & !1).clamp(MIN_STREAM_DIM, MAX_STREAM_WIDTH);
+    let height = (actual_h & !1).clamp(MIN_STREAM_DIM, MAX_STREAM_HEIGHT);
+    let negotiated_codec = stream_handle.negotiated_codec();
+
+    accept.selected_mode = StreamMode::UltraLowLatencyVideo;
+    accept.selected_video_codec = encoded_codec_to_wire(negotiated_codec);
+    accept.negotiated_width = width as u16;
+    accept.negotiated_height = height as u16;
+    accept.negotiated_fps = fps as u16;
+    accept.negotiated_slices_per_frame = 1;
+    accept.audio = None;
+    accept.cursor_channel_enabled = false;
+    accept.ltr_enabled = false;
+    accept.hdr_enabled = false;
+    accept.selected_chroma = ChromaFormat::Yuv420;
+    accept.selected_bit_depth = BitDepth::Bit8;
+
+    let exporter_secret = derive_usp_exporter_secret(
+        params.viewer_peer.as_str(),
+        params.local_device_id.as_str(),
+        &payload.sender_cert_fp,
+        session_id,
+        &payload.offer.session_id,
+        &payload.session_nonce,
+    );
+    let creds = match SessionCredentials::new(
+        exporter_secret,
+        payload.offer.session_id,
+        payload.offer.stream_id,
+    ) {
+        Ok(c) => c.with_cipher_suite(accept.selected_cipher),
+        Err(e) => {
+            stream_handle.stop();
+            if let Some(q) = quic_fallback {
+                q.shutdown();
+            }
+            reject(format!("invalid_credentials: {e}"));
+            return;
+        }
+    };
+
+    let mut sender_cfg = SenderConfig::new(width, height, fps, StreamMode::UltraLowLatencyVideo);
+    sender_cfg.stream_id = payload.offer.stream_id;
+    sender_cfg.initial_mtu = usize::from(accept.negotiated_mtu).clamp(512, SAFE_ETHERNET_MTU);
+    sender_cfg.poll_mode = PollMode::Blocking {
+        poll_timeout: Duration::from_millis(5),
+    };
+    sender_cfg.video_codec = encoded_codec_to_hw(negotiated_codec);
+    sender_cfg.external_video_encoder = true;
+    sender_cfg.cc.initial_bitrate_bps = u64::from(initial_bitrate_bps);
+    sender_cfg.cc.min_bitrate_bps = 800_000;
+    sender_cfg.cc.max_bitrate_bps = 16_000_000;
+    configure_production_sender(&mut sender_cfg);
+
+    let bind_addr = bind_addr_for_peer_ip(params.viewer_ip);
+    let viewer_udp_addr = SocketAddr::new(params.viewer_ip, params.viewer_udp_port);
+    let need_relay_now = bind_policy == UdpBindPolicy::EncryptedRelayOnly
+        || (accept.selected_transport == TransportMode::QuicDatagramFallback
+            && quic_fallback.is_none()
+            && params.wan_relay_server.is_some());
+    let effective_fallback = if need_relay_now {
+        if let Some(unused_quic) = quic_fallback {
+            shutdown_transport_in_background(unused_quic);
+        }
+        let Some(relay_addr) = params.wan_relay_server else {
+            stream_handle.stop();
+            reject("wan_relay_unavailable: EncryptedRelayOnly requested without wan_relay_server".to_owned());
+            return;
+        };
+        match connect_usp_relay_transport(&creds, SessionRole::Initiator, relay_addr) {
+            Ok(relay) => Some(relay),
+            Err(reason) => {
+                stream_handle.stop();
+                reject(reason);
+                return;
+            }
+        }
+    } else {
+        quic_fallback
+    };
+
+    let resolved_tx = match resolve_sender_transport(
+        &accept,
+        bind_policy,
+        || {
+            let cipher = creds
+                .derive_cipher(SessionRole::Initiator)
+                .map_err(|e| format!("failed to derive 0-RTT USP media cipher: {e}"))?;
+            let (pacer_opt, pacer_hook): (Option<Arc<MicrosecondPacer>>, Arc<dyn PacerHook>) =
+                if sender_cfg.enable_pacer {
+                    let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 115) / 100;
+                    let p = Arc::new(MicrosecondPacer::new(initial_pace, 250));
+                    let hook: Arc<dyn PacerHook> = Arc::clone(&p) as Arc<dyn PacerHook>;
+                    (Some(p), hook)
+                } else {
+                    (None, Arc::new(NoopPacer))
+                };
+            let mut udp_cfg = UdpTransportConfig::new(bind_addr, viewer_udp_addr);
+            udp_cfg.poll_mode = sender_cfg.poll_mode;
+            udp_cfg.pool_capacity = sender_cfg.pool_capacity;
+            udp_cfg.tx_queue_capacity = udp_cfg.tx_queue_capacity.max(sender_cfg.pool_capacity);
+            udp_cfg.rx_queue_capacity = udp_cfg.rx_queue_capacity.max(sender_cfg.pool_capacity);
+            udp_cfg.pool_buf_size = sender_cfg.initial_mtu.max(LAN_JUMBO_MTU_BYTES);
+            udp_cfg.pacer = pacer_hook;
+            udp_cfg.mtu = MtuConfig {
+                initial_mtu: sender_cfg.initial_mtu,
+                ..MtuConfig::default()
+            };
+            let udp = UdpMediaTransport::bind(udp_cfg, cipher)
+                .map(Arc::new)
+                .map_err(|e| format!("failed to bind USP UDP media socket: {e}"))?;
+            Ok((udp, pacer_opt))
+        },
+        effective_fallback,
+    ) {
+        Ok(tx) => tx,
+        Err(reason) => {
+            stream_handle.stop();
+            reject(reason);
+            return;
+        }
+    };
+
+    accept.selected_transport = resolved_tx.selected_transport;
+    accept.receiver_udp_port = resolved_tx.sender_udp_port;
+    accept.negotiated_mtu = resolved_tx.effective_mtu as u16;
+    let sender_udp_port = resolved_tx.sender_udp_port;
+    sender_cfg.initial_mtu = resolved_tx.effective_mtu;
+
+    let tx_for_err = Arc::clone(&resolved_tx.transport);
+    let mut sender =
+        match UspSender::with_transport(sender_cfg, resolved_tx.transport, resolved_tx.pacer, None)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                stream_handle.stop();
+                tx_for_err.shutdown();
+                reject(format!("sender_init_failed: {e}"));
+                return;
+            }
+        };
+
+    let accept_bytes = match encode_frame(&WireStreamAcceptPayload {
+        accept,
+        logical_width,
+        logical_height,
+        hardware_accelerated: true,
+    }) {
+        Ok(b) => b,
+        Err(e) => {
+            stream_handle.stop();
+            sender.shutdown();
+            reject(format!("encode_accept_failed: {e}"));
+            return;
+        }
+    };
+
+    if stop.load(Ordering::Acquire) {
+        stream_handle.stop();
+        sender.shutdown();
+        return;
+    }
+
+    if send_control(ControlMessage::StreamAccept {
+        session_id,
+        udp_port: sender_udp_port,
+        accept_bytes,
+    })
+    .is_err()
+    {
+        stream_handle.stop();
+        sender.shutdown();
+        return;
+    }
+
+    run_external_encoded_sender_loop(
+        width,
+        height,
+        stream_handle,
+        sender,
+        stop,
+        &move |reason: String| {
+            let _ = send_control(ControlMessage::StreamStop {
+                session_id,
+                reason: Some(reason),
+            });
+        },
+    );
+}
+
+fn run_external_encoded_sender_loop(
+    stream_w: u32,
+    stream_h: u32,
+    mut handle: Box<dyn EncodedVideoStreamHandle>,
+    mut sender: UspSender,
+    stop: &AtomicBool,
+    on_stop_reason: &(dyn Fn(String) + Send),
+) {
+    let poll_timeout = Duration::from_millis(20);
+    let mut consecutive_send_errors = 0u32;
+    let mut last_keyframe_req: Option<Instant> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        let _ = sender.poll_feedback();
+        if sender.take_keyframe_request()
+            && last_keyframe_req
+                .is_none_or(|t| t.elapsed() >= STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN)
+        {
+            handle.request_keyframe();
+            last_keyframe_req = Some(Instant::now());
+        }
+        if let Some(bitrate_bps) = sender.take_bitrate_update() {
+            handle.set_bitrate(bitrate_bps);
+        }
+
+        match handle.next_frame(poll_timeout) {
+            Ok(Some(frame)) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if frame.width != stream_w || frame.height != stream_h {
+                    on_stop_reason("orientation_changed".to_owned());
+                    break;
+                }
+                let hw_codec = encoded_codec_to_hw(frame.codec);
+                let ts_us = if frame.pts_us > 0 {
+                    frame.pts_us as u32
+                } else {
+                    monotonic_now_us() as u32
+                };
+                match sender.send_preencoded_video_frame(
+                    hw_codec,
+                    &frame.annex_b,
+                    frame.is_keyframe,
+                    ts_us,
+                ) {
+                    Ok(_) => {
+                        consecutive_send_errors = 0;
+                    }
+                    Err(e) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if is_fatal_stream_error(&e) {
+                            on_stop_reason(format!("stream_send_error: {e}"));
+                            break;
+                        }
+                        consecutive_send_errors = consecutive_send_errors.saturating_add(1);
+                        if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                            on_stop_reason(format!("stream_send_error: {e}"));
+                            break;
+                        }
+                        handle.request_keyframe();
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if !stop.load(Ordering::Acquire) {
+                    let msg = err.to_string();
+                    if msg.contains("orientation_changed") {
+                        on_stop_reason("orientation_changed".to_owned());
+                    } else {
+                        on_stop_reason(format!("external_video_error: {msg}"));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    handle.stop();
     sender.shutdown();
 }
 
@@ -4568,5 +4997,256 @@ mod tests {
         assert!(is_fatal_stream_error(&StreamError::Hw(
             HwError::PermissionDenied("screen recording revoked".into())
         )));
+    }
+
+    #[test]
+    fn compute_external_encoded_dimensions_preserves_android_aspect_and_16_alignment() {
+        let portrait = DisplaySpec {
+            pixel_width: 1080,
+            pixel_height: 2400,
+            physical_width_mm: 70.0,
+            physical_height_mm: 155.0,
+            scale_factor: 3.0,
+        };
+        let (w, h, lw, lh) = compute_external_encoded_dimensions(portrait, 3840);
+        assert_eq!((w, h, lw, lh), (864, 1920, 1080, 2400));
+        assert_eq!(w % 16, 0);
+        assert_eq!(h % 16, 0);
+
+        let (w_small, h_small, _, _) = compute_external_encoded_dimensions(portrait, 1600);
+        assert_eq!((w_small, h_small), (720, 1600));
+
+        let landscape = DisplaySpec {
+            pixel_width: 2400,
+            pixel_height: 1080,
+            physical_width_mm: 155.0,
+            physical_height_mm: 70.0,
+            scale_factor: 3.0,
+        };
+        let (rw, rh, rlw, rlh) = compute_external_encoded_dimensions(landscape, 3840);
+        assert_eq!((rw, rh, rlw, rlh), (1920, 864, 2400, 1080));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn external_encoded_h264_stream_delivers_live_usp_frames_end_to_end() {
+        use unbezel_platform::{EncodedVideoFrame, PlatformError};
+
+        #[derive(Debug)]
+        struct MockExternalHandle {
+            idr: Vec<u8>,
+            sent: usize,
+            keyframe_reqs: Arc<AtomicUsize>,
+        }
+        impl EncodedVideoStreamHandle for MockExternalHandle {
+            fn negotiated_codec(&self) -> EncodedVideoCodec {
+                EncodedVideoCodec::H264
+            }
+            fn negotiated_dimensions(&self) -> (u32, u32) {
+                (256, 512)
+            }
+            fn next_frame(
+                &mut self,
+                timeout: Duration,
+            ) -> Result<Option<EncodedVideoFrame>, PlatformError> {
+                if self.sent >= 6 {
+                    std::thread::sleep(timeout.min(Duration::from_millis(5)));
+                    return Ok(None);
+                }
+                self.sent += 1;
+                std::thread::sleep(Duration::from_millis(5));
+                Ok(Some(EncodedVideoFrame {
+                    codec: EncodedVideoCodec::H264,
+                    width: 256,
+                    height: 512,
+                    pts_us: (self.sent as u64) * 16_666,
+                    is_keyframe: true,
+                    annex_b: self.idr.clone(),
+                }))
+            }
+            fn request_keyframe(&self) {
+                self.keyframe_reqs.fetch_add(1, Ordering::Relaxed);
+            }
+            fn set_bitrate(&self, _bitrate_bps: u32) {}
+            fn stop(&mut self) {}
+        }
+
+        #[derive(Debug)]
+        struct MockExternalCapture {
+            idr: Vec<u8>,
+            keyframe_reqs: Arc<AtomicUsize>,
+        }
+        impl ScreenCapture for MockExternalCapture {
+            fn capture_screen(
+                &self,
+                _req: &ScreenCaptureRequest,
+            ) -> Result<unbezel_proto::CapturedScreen, PlatformError> {
+                Err(PlatformError::Unsupported("unused".into()))
+            }
+            fn supports_encoded_video_stream(&self) -> bool {
+                true
+            }
+            fn start_encoded_video_stream(
+                &self,
+                _config: EncodedVideoStreamConfig,
+            ) -> Result<Box<dyn EncodedVideoStreamHandle>, PlatformError> {
+                Ok(Box::new(MockExternalHandle {
+                    idr: self.idr.clone(),
+                    sent: 0,
+                    keyframe_reqs: Arc::clone(&self.keyframe_reqs),
+                }))
+            }
+        }
+
+        // Generate real valid Annex-B H.264 IDR payloads via host HW encoder when both encoder
+        // and decoder are available (skips gracefully on headless VMs without HW/MF codecs).
+        let enc_cfg = EncodeConfig::low_latency(256, 512, 60, VideoCodec::H264);
+        let Ok(mut hw_enc) = create_hardware_encoder(enc_cfg) else {
+            return;
+        };
+        let dec_probe_cfg = DecodeConfig::low_latency(256, 512, VideoCodec::H264);
+        if create_hardware_decoder(dec_probe_cfg).is_err() {
+            return;
+        }
+        let mut bgra = vec![0u8; 256 * 512 * 4];
+        for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i / 256) % 251) as u8;
+            px[2] = 0x90;
+            px[3] = 0xFF;
+        }
+        let surface: Arc<dyn unbezel_stream_hw::FrameSurface> =
+            Arc::new(CpuFrameSurface::from_bgra(256, 512, bgra).unwrap());
+        let mut idr_bytes = Vec::new();
+        for frame_id in 1..=4u64 {
+            let cap = CapturedFrame {
+                frame_id,
+                capture_ts_us: frame_id * 16_666,
+                width: 256,
+                height: 512,
+                pixel_format: PixelFormat::Bgra8,
+                dirty_rects: Vec::new(),
+                move_rects: Vec::new(),
+                surface: Arc::clone(&surface),
+                is_idle: false,
+            };
+            hw_enc.force_keyframe();
+            let Ok(slices) = hw_enc.encode_frame(&cap) else {
+                return;
+            };
+            let bytes: Vec<u8> = slices.into_iter().flat_map(|s| s.payload).collect();
+            if !bytes.is_empty() {
+                idr_bytes = bytes;
+                break;
+            }
+        }
+        if idr_bytes.is_empty() {
+            return;
+        }
+
+        let (viewer_tx, mut viewer_rx) = mpsc::unbounded_channel();
+        let mut viewer_mgr = UspStreamManager::new(viewer_tx);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let android_display = DisplaySpec {
+            pixel_width: 1080,
+            pixel_height: 2400,
+            physical_width_mm: 70.0,
+            physical_height_mm: 155.0,
+            scale_factor: 3.0,
+        };
+        let sender_fp = PeerFingerprint([0x7Au8; 32]);
+        let prepared = viewer_mgr
+            .start_remote_offer(RemoteOfferParams {
+                viewer_id: DeviceId::new("mac-host"),
+                target_peer: DeviceId::new("android-phone"),
+                target_display: android_display,
+                target_monitors: Vec::new(),
+                remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 50000)),
+                remote_cert_fp: sender_fp,
+                initial_rtt_us: 1_200,
+                request: UspStreamRequest {
+                    request_id: 42,
+                    mode: StreamMode::HybridAdaptive,
+                    max_width: 1920,
+                    target_fps: 60,
+                    display_index: 0,
+                    enable_audio: false,
+                },
+                reply: reply_tx,
+            })
+            .unwrap();
+
+        let payload: WireStreamOfferPayload = decode_frame(&prepared.offer_bytes).unwrap();
+        let stop_sender = Arc::new(AtomicBool::new(false));
+        let stop_sender_clone = Arc::clone(&stop_sender);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let capture: Arc<dyn ScreenCapture> = Arc::new(MockExternalCapture {
+            idr: idr_bytes,
+            keyframe_reqs: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let sender_thread = std::thread::spawn(move || {
+            run_remote_sender_lifecycle(
+                SenderLifecycleParams {
+                    viewer_peer: DeviceId::new("mac-host"),
+                    viewer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    viewer_udp_port: prepared.udp_port,
+                    session_id: prepared.session_id,
+                    local_device_id: DeviceId::new("android-phone"),
+                    local_display: android_display,
+                    local_monitors: Vec::new(),
+                    capture_mode: UspCaptureMode::Native,
+                    screen_capture: capture,
+                    wan_relay_server: None,
+                },
+                &payload,
+                &stop_sender_clone,
+                UdpBindPolicy::PreferRawUdp,
+                None,
+                move |msg| ctrl_tx.send(msg).map_err(|e| e.to_string()),
+            );
+        });
+
+        let accept_msg = ctrl_rx
+            .blocking_recv()
+            .expect("sender must emit StreamAccept");
+        let (sid, sender_udp_port, accept_bytes) = match accept_msg {
+            ControlMessage::StreamAccept {
+                session_id,
+                udp_port,
+                accept_bytes,
+            } => (session_id, udp_port, accept_bytes),
+            other => panic!("expected StreamAccept, got {other:?}"),
+        };
+        assert!(
+            viewer_mgr
+                .handle_incoming_accept(
+                    &DeviceId::new("android-phone"),
+                    sid,
+                    sender_udp_port,
+                    &accept_bytes,
+                )
+                .unwrap()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut decoded_frame = None;
+        while Instant::now() < deadline {
+            if let Ok(HubNotification::UspStreamFrame(frame)) = viewer_rx.try_recv() {
+                decoded_frame = Some(frame);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let frame = decoded_frame.expect("viewer must receive real decoded H.264 USP frame");
+        assert_eq!(frame.width, 256);
+        assert_eq!(frame.height, 512);
+        assert_eq!(frame.logical_width, 1080);
+        assert_eq!(frame.logical_height, 2400);
+
+        stop_sender.store(true, Ordering::Release);
+        viewer_mgr.shutdown_all();
+        let _ = sender_thread.join();
     }
 }

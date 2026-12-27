@@ -28,7 +28,7 @@ use unbezel_proto::{
     AgentAction, AgentStateSnapshot, CallerIdentity, CapabilityKind, CapabilityStatus,
     CommandOutcome, DenialReason, DeviceCapabilityReport, DeviceId, DeviceInfo, FocusState,
     ImageFormat, OverwritePolicy, PermissionPolicy, Platform, RemoteCommandRequest,
-    ScreenCaptureRequest, ScreenRegion,
+    ScreenCaptureRequest, ScreenRegion, UiTreeRequest,
 };
 use unbezel_transport::storage::{data_dir, write_atomic};
 
@@ -119,6 +119,12 @@ pub enum IpcCommand {
     Action {
         target: String,
         action: AgentAction,
+    },
+    UiTree {
+        target: String,
+        max_depth: Option<u16>,
+        #[serde(default)]
+        include_invisible: bool,
     },
     Focus {
         target: String,
@@ -420,6 +426,7 @@ fn command_op_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::State { .. } => "state",
         IpcCommand::Screenshot { .. } => "screenshot",
         IpcCommand::Action { .. } => "action",
+        IpcCommand::UiTree { .. } => "ui_tree",
         IpcCommand::Focus { .. } => "focus",
         IpcCommand::Escape => "escape",
         IpcCommand::PasteClipboard { .. } => "paste_clipboard",
@@ -718,6 +725,7 @@ async fn dispatch_ipc(
                 AgentAction::Keyboard(_) => "keyboard",
                 AgentAction::ClipboardRead { .. } => "clipboard_read",
                 AgentAction::ClipboardWrite { .. } => "clipboard_write",
+                AgentAction::UiAction(_) => "ui_action",
             };
             let (transport, target_label, resp) = match which {
                 ResolvedTarget::Local => {
@@ -779,6 +787,73 @@ async fn dispatch_ipc(
                 "clipboard_text": text,
                 "clipboard_base64": b64,
             }))
+        }
+        IpcCommand::UiTree {
+            target,
+            max_depth,
+            include_invisible,
+        } => {
+            let (which, hub_opt, _peer_opt) = resolve_target(state, &target, false).await?;
+            let req = UiTreeRequest {
+                request_id: 0,
+                max_depth,
+                include_invisible,
+            };
+            let (transport, target_label, resp) = match which {
+                ResolvedTarget::Local => {
+                    let r = if let Some(hub) = hub_opt {
+                        hub.dump_local_ui_tree(req).await?
+                    } else {
+                        let services = state
+                            .services
+                            .read()
+                            .await
+                            .clone()
+                            .ok_or_else(|| {
+                                "local platform services not initialized yet".to_owned()
+                            })?;
+                        let injector = Arc::clone(&services.injector);
+                        tokio::task::spawn_blocking(move || injector.dump_ui_tree(&req))
+                            .await
+                            .map_err(|e| format!("ui tree task panicked: {e}"))?
+                            .map_err(|e| e.to_string())?
+                    };
+                    ("local", "local".to_owned(), r)
+                }
+                ResolvedTarget::HubRemote(hub, id) => {
+                    let lbl = id.to_string();
+                    ("quic", lbl, hub.dump_remote_ui_tree(id, req).await?)
+                }
+                ResolvedTarget::LegacyRemote(_) => {
+                    return Err(format!(
+                        "{}: legacy single-peer session does not support UI tree inspection",
+                        DenialReason::PlatformUnsupported.as_code()
+                    ));
+                }
+                ResolvedTarget::Ssh(host) => {
+                    return Err(format!(
+                        "{}: SSH-only host `{host}` does not support UI tree inspection",
+                        DenialReason::PlatformUnsupported.as_code()
+                    ));
+                }
+            };
+            state.audit.record_activity(
+                caller,
+                target_label,
+                "ui_tree",
+                None,
+                transport,
+                resp.ok,
+                None,
+                if resp.ok {
+                    format!("nodes={}", resp.nodes.len())
+                } else {
+                    resp.error
+                        .clone()
+                        .unwrap_or_else(|| "ui_tree failed".to_owned())
+                },
+            );
+            serde_json::to_value(resp).map_err(|e| e.to_string())
         }
         IpcCommand::Focus { target } => {
             let (which, hub_opt, peer_opt) = resolve_target(state, &target, false).await?;

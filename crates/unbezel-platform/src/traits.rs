@@ -1,11 +1,13 @@
 use std::{
     path::PathBuf,
     sync::{Arc, mpsc::Receiver},
+    time::Duration,
 };
 
 use unbezel_proto::{
-    ButtonState, CapturedScreen, DeviceId, Edge, KeyCode, KeyState, MouseButton, PayloadId,
-    PayloadOffer, ScreenCaptureRequest,
+    AgentUiAction, ButtonState, CapturedScreen, DeviceId, Edge, KeyCode, KeyState, MouseButton,
+    PayloadId, PayloadOffer, RemoteCommandRequest, RemoteCommandResult, ScreenCaptureRequest,
+    UiTreeRequest, UiTreeResponse,
 };
 
 use crate::{
@@ -116,6 +118,19 @@ pub trait InputCapture: Send + Sync + std::fmt::Debug {
     fn update_display_bounds(&self, _display: unbezel_proto::DisplaySpec) {}
 }
 
+/// Describes whether the platform delegates remote command execution to a custom host bridge
+/// (such as Android built-in Enhanced Mode) instead of desktop `/bin/sh` / PowerShell.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CustomCommandSupport {
+    /// Use the default platform behavior (desktop native shell; unsupported on mobile).
+    #[default]
+    Default,
+    /// Host bridge supports executing remote commands right now (e.g., Android Enhanced daemon ready).
+    Available,
+    /// Host supports an optional enhanced shell mode, but it is currently inactive/ungranted.
+    Unavailable(String),
+}
+
 /// Synthetic input injection on the receiving OS.
 pub trait InputInjector: Send + Sync + std::fmt::Debug {
     fn move_delta(&self, dx: f32, dy: f32) -> Result<(), PlatformError>;
@@ -164,6 +179,79 @@ pub trait InputInjector: Send + Sync + std::fmt::Debug {
             "SendSAS (Ctrl+Alt+Del) is only supported on Windows".to_owned(),
         ))
     }
+
+    /// Executes a semantic UI / device action (node click/text/scroll, global action, app launch, pinch).
+    fn perform_ui_action(&self, _action: &AgentUiAction) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "semantic UI actions are not implemented on this platform".to_owned(),
+        ))
+    }
+
+    /// Captures the active UI accessibility node hierarchy (e.g., Android `AccessibilityService`).
+    fn dump_ui_tree(&self, _req: &UiTreeRequest) -> Result<UiTreeResponse, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "UI accessibility tree inspection is not implemented on this platform".to_owned(),
+        ))
+    }
+
+    /// Reports whether this platform provides a custom remote shell executor (e.g., Android Enhanced Mode).
+    fn custom_command_support(&self) -> CustomCommandSupport {
+        CustomCommandSupport::Default
+    }
+
+    /// Executes a remote command via the custom host shell executor (e.g., Android Enhanced daemon UID 2000).
+    fn exec_custom_command(
+        &self,
+        _req: &RemoteCommandRequest,
+    ) -> Result<RemoteCommandResult, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "custom remote command executor is not implemented on this platform".to_owned(),
+        ))
+    }
+}
+
+/// Hardware video codec produced by an external pre-encoded screen stream (e.g. Android `MediaCodec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EncodedVideoCodec {
+    H264,
+    Hevc,
+}
+
+/// Requested stream parameters for [`ScreenCapture::start_encoded_video_stream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodedVideoStreamConfig {
+    pub codec: EncodedVideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_bps: u32,
+}
+
+/// One pre-encoded Annex-B H.264/HEVC access unit delivered by an external hardware capture stream.
+#[derive(Debug, Clone)]
+pub struct EncodedVideoFrame {
+    pub codec: EncodedVideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub pts_us: u64,
+    pub is_keyframe: bool,
+    pub annex_b: Vec<u8>,
+}
+
+/// Active handle to a continuous external pre-encoded hardware video stream.
+pub trait EncodedVideoStreamHandle: Send + std::fmt::Debug {
+    /// Actual codec negotiated by the platform hardware encoder.
+    fn negotiated_codec(&self) -> EncodedVideoCodec;
+    /// Actual `(width, height)` encoded by the platform hardware encoder.
+    fn negotiated_dimensions(&self) -> (u32, u32);
+    /// Blocks up to `timeout` for the next Annex-B access unit. Returns `Ok(None)` on timeout.
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<EncodedVideoFrame>, PlatformError>;
+    /// Requests an immediate IDR keyframe (with SPS/PPS parameter sets prepended).
+    fn request_keyframe(&self);
+    /// Dynamically updates target average encoder bitrate in bits per second.
+    fn set_bitrate(&self, bitrate_bps: u32);
+    /// Stops capture and releases OS `VirtualDisplay` / hardware encoder resources.
+    fn stop(&mut self);
 }
 
 /// Captures the local primary display (or a logical pixel region) for AI observation and verification.
@@ -172,6 +260,22 @@ pub trait ScreenCapture: Send + Sync + std::fmt::Debug {
         &self,
         req: &ScreenCaptureRequest,
     ) -> Result<CapturedScreen, PlatformError>;
+
+    /// Returns `true` when this host currently provides a zero-popup hardware pre-encoded video
+    /// stream (e.g. Android built-in Enhanced Mode `MediaCodec` daemon).
+    fn supports_encoded_video_stream(&self) -> bool {
+        false
+    }
+
+    /// Starts a zero-copy external hardware video stream delivering Annex-B H.264/HEVC access units.
+    fn start_encoded_video_stream(
+        &self,
+        _config: EncodedVideoStreamConfig,
+    ) -> Result<Box<dyn EncodedVideoStreamHandle>, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "platform does not provide an external encoded video stream".to_owned(),
+        ))
+    }
 }
 
 /// Lazy universal clipboard backend (metadata inspection + on-demand byte read/write).

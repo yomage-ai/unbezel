@@ -55,6 +55,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import com.yomage.unbezel.AppUpdateState
 import com.yomage.unbezel.AppUpdater
+import com.yomage.unbezel.EnhancedShellManager
+import com.yomage.unbezel.EnhancedShellStage
 import com.yomage.unbezel.MainActivity
 import com.yomage.unbezel.MobileActions
 import com.yomage.unbezel.OtpSyncManager
@@ -90,6 +92,7 @@ fun UnbezelApp(
     val logs by UnbezelState.logs.collectAsState()
     val accessibilityConnected by UnbezelState.accessibilityConnectedFlow.collectAsState()
     val notificationListenerConnected by UnbezelState.notificationListenerConnectedFlow.collectAsState()
+    val enhancedStatus by EnhancedShellManager.status.collectAsState()
     val otpClipboardOverride by UnbezelState.otpClipboardOverride.collectAsState()
 
     var activeTabIndex by rememberSaveable { mutableIntStateOf(initialTab) }
@@ -97,6 +100,9 @@ fun UnbezelApp(
     var screen by rememberSaveable { mutableStateOf(AppScreen.MAIN) }
     var controlRole by remember { mutableStateOf(prefs.getBoolean(MainActivity.KEY_CONTROL_ROLE, true)) }
     var allowAgent by remember { mutableStateOf(prefs.getBoolean(MainActivity.KEY_ALLOW_AGENT, false)) }
+    var allowFileAccess by remember { mutableStateOf(prefs.getBoolean(MainActivity.KEY_ALLOW_FILE_ACCESS, false)) }
+    var enhancedMode by remember { mutableStateOf(prefs.getBoolean(MainActivity.KEY_ENHANCED_MODE, false)) }
+    var allowCommandExec by remember { mutableStateOf(prefs.getBoolean(MainActivity.KEY_ALLOW_COMMAND_EXEC, false)) }
     var updateState by remember { mutableStateOf(AppUpdater.state) }
     var copiedLogs by remember { mutableStateOf(false) }
     var lastPendingToken by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -419,9 +425,13 @@ fun UnbezelApp(
                     deviceInfo = deviceInfo,
                     accessibilityConnected = accessibilityConnected,
                     notificationListenerConnected = notificationListenerConnected,
+                    enhancedStatus = enhancedStatus,
                     updateState = updateState,
                     controlRole = controlRole,
                     allowAgent = allowAgent,
+                    allowFileAccess = allowFileAccess,
+                    enhancedMode = enhancedMode,
+                    allowCommandExec = allowCommandExec,
                     onControlRoleChange = { checked ->
                         controlRole = checked
                         prefs.edit().putBoolean(MainActivity.KEY_CONTROL_ROLE, checked).apply()
@@ -442,8 +452,70 @@ fun UnbezelApp(
                     onAllowAgentChange = { checked ->
                         allowAgent = checked
                         prefs.edit().putBoolean(MainActivity.KEY_ALLOW_AGENT, checked).apply()
-                        onSendServiceAction(UnbezelService.ACTION_SET_ALLOW_AGENT, null)
+                        onSendServiceAction(UnbezelService.ACTION_SYNC_PERMISSIONS, null)
                         showMessage(if (checked) "已开启远端截屏与操控" else "已关闭远端截屏与操控")
+                    },
+                    onAllowFileAccessChange = { checked ->
+                        allowFileAccess = checked
+                        prefs.edit().putBoolean(MainActivity.KEY_ALLOW_FILE_ACCESS, checked).apply()
+                        onSendServiceAction(UnbezelService.ACTION_SYNC_PERMISSIONS, null)
+                        showMessage(if (checked) "已允许远端读写授权目录文件" else "已关闭远端文件读写")
+                    },
+                    onEnhancedModeChange = { checked ->
+                        enhancedMode = checked
+                        prefs.edit().putBoolean(MainActivity.KEY_ENHANCED_MODE, checked).apply()
+                        if (!checked && allowCommandExec) {
+                            allowCommandExec = false
+                            prefs.edit().putBoolean(MainActivity.KEY_ALLOW_COMMAND_EXEC, false).apply()
+                        }
+                        onSendServiceAction(UnbezelService.ACTION_SYNC_PERMISSIONS, null)
+                        showMessage(
+                            if (checked) "已启用内置增强模式" else "已切回默认模式（无障碍）",
+                        )
+                    },
+                    onAllowCommandExecChange = { checked ->
+                        allowCommandExec = checked
+                        prefs.edit().putBoolean(MainActivity.KEY_ALLOW_COMMAND_EXEC, checked).apply()
+                        onSendServiceAction(UnbezelService.ACTION_SYNC_PERMISSIONS, null)
+                        showMessage(
+                            if (checked) "已允许远端执行 Shell 命令" else "已关闭远程命令执行",
+                        )
+                    },
+                    onEnhancedPrimaryAction = {
+                        when (enhancedStatus.stage) {
+                            EnhancedShellStage.NEEDS_PAIRING -> {
+                                EnhancedShellManager.beginGuidedPairing(context)
+                                showMessage("已发送通知栏输入框并跳转无线调试，请在通知栏直接填入 6 位配对码")
+                            }
+                            EnhancedShellStage.WAITING_WIRELESS_DEBUG -> {
+                                EnhancedShellManager.startViaWirelessAdbAsync(context) { _, msg ->
+                                    UnbezelState.emitNotice("info", msg)
+                                }
+                            }
+                            EnhancedShellStage.READY -> {
+                                EnhancedShellManager.refreshStatusAsync(context)
+                                showMessage("正在刷新增强守护进程状态")
+                            }
+                            else -> {
+                                EnhancedShellManager.refreshStatusAsync(context)
+                                showMessage("正在检查本机无线调试状态")
+                            }
+                        }
+                    },
+                    onManualPairSubmit = { port, code ->
+                        EnhancedShellManager.pairAndStartAsync(context, port, code) { ok, msg ->
+                            UnbezelState.emitNotice(if (ok) "ok" else "error", msg)
+                        }
+                    },
+                    onEnhancedRootStart = {
+                        EnhancedShellManager.startViaRootAsync(context) { ok, msg ->
+                            UnbezelState.emitNotice(if (ok) "ok" else "warn", msg)
+                        }
+                    },
+                    onEnhancedStopDaemon = {
+                        EnhancedShellManager.stopDaemonAsync(context) {
+                            UnbezelState.emitNotice("info", "已停止增强守护进程")
+                        }
                     },
                     onOtpAutoSyncChange = { checked ->
                         OtpSyncManager.setEnabled(context, checked)

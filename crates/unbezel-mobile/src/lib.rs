@@ -7,7 +7,9 @@ mod ledger;
 pub mod projection;
 
 pub use bridge::{MobileBridgeConfig, MobileHostSink, MobilePlatformBridge};
-pub use engine::{MobileEngine, MobileEngineConfig, MobileInitSummary};
+pub use engine::{
+    MobileEngine, MobileEngineConfig, MobileInitSummary, MobileRemotePermissions,
+};
 pub use projection::{
     MobileAction, MobileSidebandEvent, MobileUiConfig, MobileUiSnapshot, MobileUiStore,
     format_byte_size, is_valid_nearby_peer, peer_title, platform_display_name, platform_kind,

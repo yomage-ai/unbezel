@@ -37,7 +37,7 @@ use crate::{
         coalesce_platform_event, spawn_peer_control_writer,
     },
     shell::{
-        build_local_capability_report, commit_staged_file, evaluate_file_write_prepare,
+        build_local_capability_report_with_shell, commit_staged_file, evaluate_file_write_prepare,
         spawn_commit_incoming_file_push, spawn_serve_file_read, spawn_serve_remote_command,
     },
 };
@@ -1019,10 +1019,12 @@ impl LivePeerRuntime {
                     policy.input = true;
                     policy.file_read = true;
                 }
-                let report = build_local_capability_report(
+                let shell_support = self.injector.custom_command_support();
+                let report = build_local_capability_report_with_shell(
                     &self.local_device,
                     &self.config.local_fingerprint,
                     &policy,
+                    &shell_support,
                 );
                 let _ = reply.send(report);
             }
@@ -1352,10 +1354,12 @@ impl LivePeerRuntime {
                     policy.input = true;
                     policy.file_read = true;
                 }
-                let report = build_local_capability_report(
+                let shell_support = self.injector.custom_command_support();
+                let report = build_local_capability_report_with_shell(
                     &self.local_device,
                     &self.config.local_fingerprint,
                     &policy,
+                    &shell_support,
                 );
                 let _ = self.enqueue_control(ControlMessage::CapabilitiesResponse {
                     request_id,
@@ -1374,6 +1378,7 @@ impl LivePeerRuntime {
                     &self.config.permission_policy,
                     *req,
                     Arc::clone(&self.active_cmd_cancels),
+                    Some(Arc::clone(&self.injector)),
                 );
             }
             ControlMessage::RemoteCommandCancel { request_id } => {
@@ -1468,7 +1473,9 @@ impl LivePeerRuntime {
             | ControlMessage::DiagnosticsResponse(_)
             | ControlMessage::SpaceSync(_)
             | ControlMessage::DeskLayoutSync(_)
-            | ControlMessage::ClipboardInline(_) => {}
+            | ControlMessage::ClipboardInline(_)
+            | ControlMessage::UiTreeRequest(_)
+            | ControlMessage::UiTreeResponse(_) => {}
         }
     }
 

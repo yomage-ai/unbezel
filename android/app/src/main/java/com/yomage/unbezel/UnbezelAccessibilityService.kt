@@ -575,7 +575,14 @@ class UnbezelAccessibilityService : AccessibilityService() {
         }
     }
 
+    // Main-thread Shift tracking for Default Mode text entry.
+    private var shiftDown = false
+
     fun handleKey(keyName: String, down: Boolean) {
+        if (keyName == "ShiftLeft" || keyName == "ShiftRight") {
+            mainHandler.post { shiftDown = down }
+            return
+        }
         if (!down) return
         val isNavKey = keyName == "Escape" || keyName == "Home" || keyName == "MetaLeft" || keyName == "MetaRight"
         if (isNavKey) {
@@ -600,22 +607,44 @@ class UnbezelAccessibilityService : AccessibilityService() {
                     )
                     performGlobalAction(GLOBAL_ACTION_HOME)
                 }
-                "Backspace" -> mutateFocusedText { existing ->
-                    if (existing.isNotEmpty()) existing.dropLast(1) else existing
+                "Backspace" -> {
+                    if (!mutateFocusedText { existing ->
+                            if (existing.isNotEmpty()) existing.dropLast(1) else existing
+                        }
+                    ) {
+                        EnhancedShellManager.tryInjectKeyNameAsync(keyName)
+                    }
                 }
-                "Space" -> appendText(" ")
+                "Space" -> {
+                    if (!appendText(" ")) {
+                        EnhancedShellManager.tryInjectKeyNameAsync(keyName)
+                    }
+                }
                 "Enter" -> {
                     val focused = findFocusedEditable()
+                    var handled = false
                     if (focused != null) {
                         if (Build.VERSION.SDK_INT >= 30) {
-                            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                            handled = focused.performAction(
+                                AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
+                            )
                         }
                         focused.recycle()
                     }
+                    if (!handled) {
+                        EnhancedShellManager.tryInjectKeyNameAsync(keyName)
+                    }
                 }
                 else -> {
-                    val ch = keyNameToChar(keyName)
-                    if (ch != null) appendText(ch.toString())
+                    val ch = keyNameToChar(keyName, shiftDown)
+                    if (ch != null) {
+                        if (!appendText(ch.toString())) {
+                            EnhancedShellManager.tryInjectKeyNameAsync(keyName)
+                        }
+                    } else {
+                        // Delegate arrows, Tab, Delete, PageUp/Down, volume, etc. to Enhanced Mode when active.
+                        EnhancedShellManager.tryInjectKeyNameAsync(keyName)
+                    }
                 }
             }
         }
@@ -623,19 +652,77 @@ class UnbezelAccessibilityService : AccessibilityService() {
 
     fun handleTypeText(text: String) {
         mainHandler.post {
-            appendText(text)
+            if (!appendText(text)) {
+                EnhancedShellManager.tryInputTextAsync(text)
+            }
         }
     }
 
-    fun captureScreenAsync(requestId: Long, maxWidth: Int) {
+    fun dumpUiTreeAsync(requestId: Long, maxDepth: Int, includeInvisible: Boolean) {
+        mainHandler.post {
+            try {
+                val (w, h) = resolveRealDisplaySizePx()
+                val json = AndroidUiAutomation.dumpAccessibilityTreeJson(
+                    service = this,
+                    displayWidth = w,
+                    displayHeight = h,
+                    maxDepth = maxDepth,
+                    includeInvisible = includeInvisible,
+                )
+                UnbezelNative.nativeCompleteUiTree(requestId, json, "")
+            } catch (t: Throwable) {
+                UnbezelNative.nativeCompleteUiTree(
+                    requestId,
+                    null,
+                    "Accessibility UI tree capture failed: ${t.message}",
+                )
+            }
+        }
+    }
+
+    fun performUiActionAsync(requestId: Long, actionJson: String) {
+        mainHandler.post {
+            try {
+                val (w, h) = resolveRealDisplaySizePx()
+                AndroidUiAutomation.executeActionWithAccessibility(
+                    service = this,
+                    actionJson = actionJson,
+                    displayWidth = w,
+                    displayHeight = h,
+                    onTapFallback = { x, y ->
+                        val (sx, sy) = clampTouchPoint(x, y)
+                        val path = Path().apply { moveTo(sx, sy) }
+                        val stroke = GestureDescription.StrokeDescription(path, 0L, 40L)
+                        dispatchTrackedGesture(stroke, willContinue = false, kind = ActiveGestureKind.TOUCH)
+                    },
+                    onComplete = { ok, err ->
+                        UnbezelNative.nativeCompleteUiAction(requestId, ok, err)
+                    },
+                )
+            } catch (t: Throwable) {
+                UnbezelNative.nativeCompleteUiAction(
+                    requestId,
+                    false,
+                    "UI action exception: ${t.message}",
+                )
+            }
+        }
+    }
+
+    fun captureScreenAsync(
+        requestId: Long,
+        maxWidth: Int,
+        onFallbackFailure: ((String) -> Unit)? = null,
+    ) {
+        val fail: (String) -> Unit = { msg ->
+            if (onFallbackFailure != null) {
+                onFallbackFailure(msg)
+            } else {
+                UnbezelNative.nativeCompleteScreenshot(requestId, null, 0, 0, msg)
+            }
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            UnbezelNative.nativeCompleteScreenshot(
-                requestId,
-                null,
-                0,
-                0,
-                "Android 11+ (API 30) required for Accessibility takeScreenshot"
-            )
+            fail("Android 11+ (API 30) required for Accessibility takeScreenshot")
             return
         }
         try {
@@ -651,13 +738,7 @@ class UnbezelAccessibilityService : AccessibilityService() {
                                 val hwBmp = Bitmap.wrapHardwareBuffer(hwBuf, cs)
                                 hwBuf.close()
                                 if (hwBmp == null) {
-                                    UnbezelNative.nativeCompleteScreenshot(
-                                        requestId,
-                                        null,
-                                        0,
-                                        0,
-                                        "wrapHardwareBuffer returned null"
-                                    )
+                                    fail("wrapHardwareBuffer returned null")
                                     return@Thread
                                 }
                                 val softBmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
@@ -689,36 +770,18 @@ class UnbezelAccessibilityService : AccessibilityService() {
                                     ""
                                 )
                             } catch (t: Throwable) {
-                                UnbezelNative.nativeCompleteScreenshot(
-                                    requestId,
-                                    null,
-                                    0,
-                                    0,
-                                    "screenshot encode error: ${t.message}"
-                                )
+                                fail("screenshot encode error: ${t.message}")
                             }
                         }.start()
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        UnbezelNative.nativeCompleteScreenshot(
-                            requestId,
-                            null,
-                            0,
-                            0,
-                            "Android takeScreenshot failed (code=$errorCode)"
-                        )
+                        fail("Android takeScreenshot failed (code=$errorCode)")
                     }
                 }
             )
         } catch (t: Throwable) {
-            UnbezelNative.nativeCompleteScreenshot(
-                requestId,
-                null,
-                0,
-                0,
-                "takeScreenshot exception: ${t.message}"
-            )
+            fail("takeScreenshot exception: ${t.message}")
         }
     }
 
@@ -1281,13 +1344,12 @@ class UnbezelAccessibilityService : AccessibilityService() {
         return root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
     }
 
-    private fun appendText(text: String) {
+    private fun appendText(text: String): Boolean =
         mutateFocusedText { existing -> existing + text }
-    }
 
-    private fun mutateFocusedText(transform: (String) -> String) {
-        val node = findFocusedEditable() ?: return
-        try {
+    private fun mutateFocusedText(transform: (String) -> String): Boolean {
+        val node = findFocusedEditable() ?: return false
+        return try {
             val current = node.text?.toString() ?: ""
             val updated = transform(current)
             val args = Bundle().apply {
@@ -1299,13 +1361,41 @@ class UnbezelAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun keyNameToChar(name: String): Char? {
+    private fun keyNameToChar(name: String, shifted: Boolean): Char? {
         if (name.startsWith("Key") && name.length == 4) {
-            return name[3].lowercaseChar()
+            val ch = name[3]
+            return if (shifted) ch.uppercaseChar() else ch.lowercaseChar()
         }
         if (name.startsWith("Digit") && name.length == 6) {
-            return name[5]
+            val d = name[5]
+            if (!shifted) return d
+            return when (d) {
+                '1' -> '!'
+                '2' -> '@'
+                '3' -> '#'
+                '4' -> '$'
+                '5' -> '%'
+                '6' -> '^'
+                '7' -> '&'
+                '8' -> '*'
+                '9' -> '('
+                '0' -> ')'
+                else -> d
+            }
         }
-        return null
+        return when (name) {
+            "Minus" -> if (shifted) '_' else '-'
+            "Equal" -> if (shifted) '+' else '='
+            "BracketLeft" -> if (shifted) '{' else '['
+            "BracketRight" -> if (shifted) '}' else ']'
+            "Backslash" -> if (shifted) '|' else '\\'
+            "Semicolon" -> if (shifted) ':' else ';'
+            "Quote" -> if (shifted) '"' else '\''
+            "Comma" -> if (shifted) '<' else ','
+            "Period" -> if (shifted) '>' else '.'
+            "Slash" -> if (shifted) '?' else '/'
+            "Backquote" -> if (shifted) '~' else '`'
+            else -> null
+        }
     }
 }

@@ -43,13 +43,13 @@ use crate::otp_hud::{
     render_otp_hud,
 };
 use crate::remote_viewer::{
-    LiveRefreshRate, RemoteViewerState, build_target_options, render_viewer_window, viewer_window,
-    viewer_window_options,
+    LiveRefreshRate, RemoteViewerState, build_target_options, is_phone_platform, is_phone_target,
+    phone_target_aspect, render_viewer_window, viewer_window, viewer_window_options,
 };
 use crate::slide_viewport::{
-    EdgeGlowState, SlidePhase, SlideViewportState, edge_glow_window, edge_glow_window_options,
-    render_edge_glow_window, render_slide_viewport_window, slide_viewport_window,
-    slide_viewport_window_options,
+    EdgeGlowState, SlidePhase, SlidePresentation, SlideViewportState, edge_glow_window,
+    edge_glow_window_options, render_edge_glow_window, render_slide_viewport_window,
+    slide_viewport_window, slide_viewport_window_options,
 };
 use crate::stage::StageDragState;
 use crate::state::{
@@ -191,6 +191,7 @@ struct UnbezelApp {
     viewer_window_open: bool,
     close_viewer_requested: bool,
     slide_viewport: SlideViewportState,
+    slide_viewport_open_presentation: Option<SlidePresentation>,
     edge_glow: EdgeGlowState,
     edge_glow_open_key: Option<(Edge, usize, Rect)>,
     local_os_monitors: Vec<Rect>,
@@ -296,6 +297,7 @@ impl UnbezelApp {
             viewer_window_open: false,
             close_viewer_requested: false,
             slide_viewport: SlideViewportState::default(),
+            slide_viewport_open_presentation: None,
             edge_glow: EdgeGlowState::default(),
             edge_glow_open_key: None,
             local_os_monitors: Vec::new(),
@@ -374,6 +376,31 @@ impl UnbezelApp {
             monitor_index,
             cfg!(target_os = "macos"),
         )
+    }
+
+    /// Computes where a phone peer is positioned along the local monitor's `edge` (`0.0..=1.0`,
+    /// defaulting to `0.5`) from the 2D physical layout so the Phone Drawer slides out right from
+    /// the peer's spatial anchor on the desk.
+    fn phone_anchor_fraction_for_peer(&self, device_id: &str, edge: Edge) -> f32 {
+        let Some(local) = self.snap.local_device.as_ref() else {
+            return 0.5;
+        };
+        let Some(peer) = self
+            .snap
+            .connected_peers
+            .iter()
+            .find(|p| p.device.id.as_str() == device_id)
+        else {
+            return 0.5;
+        };
+        let lw = local.display.physical_width_mm.max(30.0);
+        let lh = local.display.physical_height_mm.max(30.0);
+        let pw = peer.device.display.physical_width_mm.max(30.0);
+        let ph = peer.device.display.physical_height_mm.max(30.0);
+        match edge {
+            Edge::Left | Edge::Right => ((peer.origin_y_mm + ph * 0.5) / lh).clamp(0.0, 1.0),
+            Edge::Top | Edge::Bottom => ((peer.origin_x_mm + pw * 0.5) / lw).clamp(0.0, 1.0),
+        }
     }
 
     fn handoff_slide_to_viewer(&mut self) {
@@ -525,12 +552,15 @@ impl UnbezelApp {
                 } => {
                     self.edge_glow.progress = 0.0;
                     let bounds = self.local_monitor_bounds(monitor_index);
-                    self.local_snapshot_req_id = self.local_snapshot_req_id.saturating_add(1);
-                    self.send(UiCommand::GrabLocalMonitorSnapshot {
-                        monitor_index,
-                        request_id: self.local_snapshot_req_id,
-                    });
-                    let target = UiTarget::Peer(device_id);
+                    let target = UiTarget::Peer(device_id.clone());
+                    let is_phone = is_phone_target(&self.snap, Some(&target));
+                    if !is_phone {
+                        self.local_snapshot_req_id = self.local_snapshot_req_id.saturating_add(1);
+                        self.send(UiCommand::GrabLocalMonitorSnapshot {
+                            monitor_index,
+                            request_id: self.local_snapshot_req_id,
+                        });
+                    }
                     if self.viewer.target.as_ref() == Some(&target) && self.viewer.is_usp_active() {
                         for cmd in self
                             .viewer
@@ -543,15 +573,33 @@ impl UnbezelApp {
                             self.close_viewer_requested = true;
                         }
                     }
+                    let now = Instant::now();
                     for cmd in self.slide_viewport.begin_slide_in_with_hub_stream(
-                        target,
+                        target.clone(),
                         edge,
                         bounds,
                         monitor_index,
-                        Instant::now(),
+                        now,
                     ) {
                         self.send(cmd);
                     }
+                    let presentation = if is_phone {
+                        SlidePresentation::PhoneDrawer
+                    } else {
+                        SlidePresentation::FullDisplay
+                    };
+                    let phone_aspect = phone_target_aspect(
+                        &self.snap,
+                        Some(&target),
+                        self.slide_viewport.viewer.last_frame.as_ref(),
+                    );
+                    let anchor_frac = self.phone_anchor_fraction_for_peer(&device_id, edge);
+                    self.slide_viewport.configure_presentation(
+                        presentation,
+                        phone_aspect,
+                        anchor_frac,
+                        now,
+                    );
                     self.sync_tray_menu();
                 }
                 UiPushEvent::SlideFocusExited { device_id, edge } => {
@@ -1799,8 +1847,20 @@ impl UnbezelApp {
             .response();
         let is_screen_peer = self.snap.screen_peers().any(|p| p.device.id.as_str() == id);
         let is_slide_peer = self.snap.is_slide_screen(id);
+        let is_phone_peer = self
+            .snap
+            .connected_peers
+            .iter()
+            .find(|p| p.device.id.as_str() == id)
+            .is_some_and(|p| is_phone_platform(p.device.platform));
         let remote_label = if self.active_remote_screen_id() == Some(id) {
-            "回到画面"
+            if is_phone_peer {
+                "回到小窗"
+            } else {
+                "回到画面"
+            }
+        } else if is_phone_peer {
+            "手机小窗"
         } else {
             "远程画面"
         };
@@ -1824,6 +1884,8 @@ impl UnbezelApp {
                     }
                     let slide_toggle_label = if is_slide_peer {
                         "切换为实体邻屏"
+                    } else if is_phone_peer {
+                        "滑出小窗"
                     } else {
                         "滑入本屏"
                     };
@@ -5202,14 +5264,26 @@ impl UnbezelApp {
         let slide_win = slide_viewport_window();
         let slide_open = app.windows().contains(&slide_win);
         if self.slide_viewport.is_visible() {
-            if !slide_open {
+            let presentation = self.slide_viewport.presentation;
+            if !slide_open || self.slide_viewport_open_presentation != Some(presentation) {
+                if slide_open {
+                    app.close_window(slide_win);
+                }
+                self.slide_viewport.placed = false;
                 app.open_window(
                     slide_win,
-                    slide_viewport_window_options(self.slide_viewport.monitor_bounds),
+                    slide_viewport_window_options(
+                        self.slide_viewport.window_bounds(),
+                        presentation,
+                    ),
                 );
+                self.slide_viewport_open_presentation = Some(presentation);
             }
-        } else if slide_open {
-            app.close_window(slide_win);
+        } else {
+            if slide_open {
+                app.close_window(slide_win);
+            }
+            self.slide_viewport_open_presentation = None;
         }
     }
 
@@ -5223,9 +5297,14 @@ impl UnbezelApp {
             if app.windows().contains(&win) {
                 app.focus_window(win);
             } else {
+                let is_phone = is_phone_target(&self.snap, self.viewer.target.as_ref());
                 app.open_window(
                     win,
-                    viewer_window_options(self.viewer.target.as_ref(), self.snap.local_id()),
+                    viewer_window_options(
+                        self.viewer.target.as_ref(),
+                        self.snap.local_id(),
+                        is_phone,
+                    ),
                 );
             }
         }
@@ -6193,9 +6272,11 @@ mod tests {
         let slide_bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
         for window in [
             main_window_options(),
-            viewer_window_options(None, "Mac"),
+            viewer_window_options(None, "Mac", false),
+            viewer_window_options(None, "Mac", true),
             drawer_window_options(Edge::Top, None, &mut drawer, config::DrawerMode::Smart),
-            slide_viewport_window_options(slide_bounds),
+            slide_viewport_window_options(slide_bounds, SlidePresentation::FullDisplay),
+            slide_viewport_window_options(slide_bounds, SlidePresentation::PhoneDrawer),
             edge_glow_window_options(Edge::Right, slide_bounds),
         ] {
             assert_eq!(window.appearance, Appearance::Light);
@@ -7625,5 +7706,130 @@ mod tests {
             resolve_fallback_monitor_bounds(&[neg_left, primary], Some(win_4k_150), 1, false),
             primary
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn phone_slide_focus_opens_phone_drawer_without_snapshot_grab_and_shows_phone_copy() {
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+        use unbezel_runtime::{HubPeerSnapshot, USP_PREWARM_REQUEST_ID, UspStreamMode};
+
+        let (sink, rx) = UiEventSink::new();
+        let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink.clone());
+        while cmds.try_recv().is_ok() {}
+        let local_display = DisplaySpec::from_diagonal_inches(1440, 900, 14.2, 2.0);
+        let local_h_mm = local_display.physical_height_mm;
+        let phone_display = DisplaySpec::from_diagonal_inches(1080, 2400, 6.7, 3.0);
+        let phone_h_mm = phone_display.physical_height_mm;
+
+        app.snap.local_device = Some(DeviceInfo::new(
+            DeviceId::new("mac-local"),
+            "MacBook",
+            Platform::MacOs,
+            DeviceRole::Control,
+            local_display,
+            DeviceCapabilities::desktop_full(),
+        ));
+        app.local_os_monitors = vec![Rect::new(0.0, 0.0, 1440.0, 900.0)];
+        app.snap.connected_peers.push(HubPeerSnapshot {
+            device: DeviceInfo::new(
+                DeviceId::new("pixel-9"),
+                "Pixel 9",
+                Platform::Android,
+                DeviceRole::Control,
+                phone_display,
+                DeviceCapabilities::desktop_full(),
+            ),
+            fingerprint: "bb".repeat(32),
+            origin_x_mm: local_display.physical_width_mm,
+            origin_y_mm: (local_h_mm - phone_h_mm).max(0.0),
+            rtt_ms: 1.1,
+            remote_addr: String::new(),
+            connected: true,
+            generation: 1,
+            layout_conflict: false,
+            screen_off: false,
+            monitors: Vec::new(),
+        });
+        app.snap.personal_joined = true;
+        app.snap
+            .personal_devices
+            .push(unbezel_runtime::personal::PersonalDevice {
+                fingerprint: "bb".repeat(32),
+                name: "Pixel 9".to_owned(),
+                platform: Platform::Android,
+                paused: false,
+            });
+        app.snap.slide_screen_peers.push("pixel-9".to_owned());
+        app.selected_peer_id = Some("pixel-9".to_owned());
+        while cmds.try_recv().is_ok() {}
+
+        // 1. Desk quick position dock & device row use phone-specific 「滑出小窗」/「手机小窗」 wording.
+        let mut theme = unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(1120.0, 740.0, 1.0).unwrap();
+        for _ in 0..2 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        let labels: Vec<String> = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().map(str::to_owned))
+            .collect();
+        assert!(
+            labels.iter().any(|l| l == "滑出小窗"),
+            "phone peer quick dock must show 「滑出小窗」, labels={labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l == "手机小窗"),
+            "phone peer controls must show 「手机小窗」, labels={labels:?}"
+        );
+
+        // 2. SlideFocusEntered for Android peer opens compact PhoneDrawer anchored near bottom-right,
+        //    skipping unnecessary GrabLocalMonitorSnapshot.
+        sink.send_event(UiPushEvent::UspStreamStarted {
+            request_id: USP_PREWARM_REQUEST_ID,
+            session_id: 99,
+            target: UiTarget::Peer("pixel-9".into()),
+            mode: UspStreamMode::HybridAdaptive,
+        })
+        .unwrap();
+        sink.send_event(UiPushEvent::SlideFocusEntered {
+            device_id: "pixel-9".into(),
+            edge: Edge::Right,
+            monitor_index: 0,
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+
+        assert_eq!(app.slide_viewport.phase, SlidePhase::SlidingIn);
+        assert_eq!(app.slide_viewport.presentation, SlidePresentation::PhoneDrawer);
+        assert!(
+            app.slide_viewport.drawer_anchor_frac > 0.55,
+            "bottom-right docked phone should anchor in lower half: {}",
+            app.slide_viewport.drawer_anchor_frac
+        );
+        let drawer_rect = app.slide_viewport.window_bounds();
+        assert!(
+            drawer_rect.w < 460.0,
+            "PhoneDrawer must stay compact instead of full 1440px monitor: {drawer_rect:?}"
+        );
+        assert_eq!(drawer_rect.x + drawer_rect.w, 1440.0);
+
+        while let Ok(cmd) = cmds.try_recv() {
+            assert!(
+                !matches!(cmd, UiCommand::GrabLocalMonitorSnapshot { .. }),
+                "PhoneDrawer must skip GrabLocalMonitorSnapshot: {cmd:?}"
+            );
+        }
+
+        // 3. Handoff from PhoneDrawer to standalone Phone Window preserves always_on_top.
+        app.handoff_slide_to_viewer();
+        assert!(app.viewer.always_on_top);
+        assert!(app.open_viewer_requested);
+        assert_eq!(app.viewer.target, Some(UiTarget::Peer("pixel-9".into())));
     }
 }

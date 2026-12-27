@@ -191,7 +191,10 @@ impl UspSender {
         video_encoder: Option<Box<dyn HardwareVideoEncoder>>,
     ) -> StreamResult<Self> {
         config.validate()?;
-        if config.mode == StreamMode::UltraLowLatencyVideo && video_encoder.is_none() {
+        if config.mode == StreamMode::UltraLowLatencyVideo
+            && video_encoder.is_none()
+            && !config.external_video_encoder
+        {
             return Err(StreamError::MissingVideoEncoder);
         }
 
@@ -668,6 +671,130 @@ impl UspSender {
     #[inline]
     pub const fn has_pending_keyframe(&self) -> bool {
         self.pending_hybrid_keyframe
+    }
+
+    /// Consumes and returns any pending receiver-requested keyframe flag for external hardware
+    /// encoders (such as Android Enhanced Mode `MediaCodec`).
+    #[inline]
+    pub fn take_keyframe_request(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_hybrid_keyframe, false)
+    }
+
+    /// Returns a new target bitrate (bps) for external hardware encoders whenever `UspCc` shifts by
+    /// more than 5% from the last applied bitrate.
+    pub fn take_bitrate_update(&mut self) -> Option<u32> {
+        let target_bps = self.cc.target_bitrate_bps().clamp(200_000, 150_000_000);
+        let diff = target_bps.abs_diff(self.last_encoder_bitrate_bps);
+        if diff * 20 >= self.last_encoder_bitrate_bps.max(1) {
+            self.last_encoder_bitrate_bps = target_bps;
+            Some(u32::try_from(target_bps).unwrap_or(u32::MAX))
+        } else {
+            None
+        }
+    }
+
+    /// Transmits a pre-encoded Annex-B H.264/HEVC access unit from an external hardware encoder
+    /// directly over USP's encrypted Cauchy-RS FEC video track with zero pixel copies or re-encode.
+    pub fn send_preencoded_video_frame(
+        &mut self,
+        codec: unbezel_stream_hw::VideoCodec,
+        annex_b: &[u8],
+        is_keyframe: bool,
+        capture_ts_us: u32,
+    ) -> StreamResult<SendFrameReport> {
+        if self.shutdown_called {
+            return Err(StreamError::Shutdown);
+        }
+        let _ = self.poll_feedback();
+        self.frames_submitted += 1;
+
+        if annex_b.is_empty() {
+            return Ok(SendFrameReport {
+                is_idle: true,
+                ..SendFrameReport::default()
+            });
+        }
+
+        let now_us = monotonic_now_us();
+        let fid = self.alloc_frame_id();
+        let directive = self.ltr.on_encode_frame(fid, now_us, false);
+        let mut base_flags = match directive {
+            EncodeDirective::NormalPFrame { .. } => PacketFlags::EMPTY,
+            EncodeDirective::ForceIdr { .. } | EncodeDirective::RecoverFromLtr { .. } => {
+                if !is_keyframe {
+                    self.pending_hybrid_keyframe = true;
+                }
+                PacketFlags::RETRANSMIT_HINT
+            }
+        };
+        if is_keyframe {
+            base_flags |= PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE;
+            self.pending_hybrid_keyframe = false;
+        } else {
+            // External single-stream encoders only guarantee IDR anchor points, not P-frame LTR slots.
+            base_flags =
+                PacketFlags::from_bits(base_flags.bits() & !PacketFlags::LTR_CANDIDATE.bits());
+        }
+
+        let codec_mode = video_codec_to_wire(codec);
+        let max_chunk = self
+            .packetizer
+            .max_symbol_chunk_bytes(self.transport.as_ref())
+            .max(1);
+        let max_block_bytes = self
+            .packetizer
+            .max_frame_payload_bytes(self.transport.as_ref());
+        let single_block_syms = annex_b.len().div_ceil(max_chunk);
+
+        let mut report = SendFrameReport {
+            is_keyframe,
+            ..SendFrameReport::default()
+        };
+
+        if single_block_syms <= self.config.max_fec_data_k {
+            let parity_m = self.select_parity_m(annex_b.len());
+            let summary = self.packetizer.packetize_and_send(
+                self.transport.as_ref(),
+                self.config.stream_id,
+                PacketType::VideoSlice,
+                codec_mode,
+                base_flags | PacketFlags::END_OF_FRAME,
+                fid,
+                capture_ts_us,
+                &mut self.next_packet_seq,
+                &[annex_b],
+                parity_m,
+            )?;
+            self.record_tx_summary(&mut report, fid, summary);
+            report.blocks_sent = 1;
+        } else {
+            let slice = unbezel_stream_hw::EncodedSlice {
+                frame_id: u64::from(fid),
+                slice_id: 0,
+                slice_count: 1,
+                codec,
+                format: unbezel_stream_hw::BitstreamFormat::AnnexB,
+                is_keyframe,
+                is_ltr: is_keyframe,
+                capture_ts_us: u64::from(capture_ts_us),
+                encode_done_ts_us: now_us,
+                encode_latency_us: 0,
+                payload: annex_b.to_vec(),
+                parameter_sets: None,
+            };
+            self.send_video_multi_block(
+                &[slice],
+                codec_mode,
+                base_flags,
+                fid,
+                capture_ts_us,
+                max_block_bytes,
+                &mut report,
+            )?;
+        }
+
+        self.video_frames_sent += 1;
+        Ok(report)
     }
 
     /// Advances stationary `HybridAdaptive` post-video settle refinement during OS capture idle

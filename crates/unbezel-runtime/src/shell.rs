@@ -13,6 +13,7 @@ use tokio::{
     process::Command,
     sync::watch,
 };
+use unbezel_platform::{CustomCommandSupport, InputInjector};
 use unbezel_proto::{
     CapabilityKind, CapabilityStatus, CommandOutcome, ControlMessage, DenialReason,
     DeviceCapabilityReport, DeviceInfo, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
@@ -39,6 +40,22 @@ pub fn build_local_capability_report(
     fingerprint: &str,
     policy: &PermissionPolicy,
 ) -> DeviceCapabilityReport {
+    build_local_capability_report_with_shell(
+        device,
+        fingerprint,
+        policy,
+        &CustomCommandSupport::Default,
+    )
+}
+
+/// Evaluates effective local capabilities including optional custom remote shell support
+/// (such as Android built-in Enhanced Mode).
+pub fn build_local_capability_report_with_shell(
+    device: &DeviceInfo,
+    fingerprint: &str,
+    policy: &PermissionPolicy,
+    shell_support: &CustomCommandSupport,
+) -> DeviceCapabilityReport {
     let os_perms = unbezel_platform::check_os_permissions();
     let is_mobile = matches!(device.platform, Platform::Ios | Platform::Android);
     let is_ios = device.platform == Platform::Ios;
@@ -49,7 +66,7 @@ pub fn build_local_capability_report(
         eval_clipboard(policy),
         eval_file_read(policy),
         eval_file_write(policy),
-        eval_command_exec(policy, is_mobile),
+        eval_command_exec(policy, is_mobile, shell_support),
     ];
 
     DeviceCapabilityReport {
@@ -172,14 +189,31 @@ fn eval_file_write(policy: &PermissionPolicy) -> CapabilityStatus {
     }
 }
 
-fn eval_command_exec(policy: &PermissionPolicy, is_mobile: bool) -> CapabilityStatus {
-    if is_mobile {
-        return CapabilityStatus {
-            capability: CapabilityKind::CommandExec,
-            available: false,
-            reason: Some(DenialReason::PlatformUnsupported),
-            detail: Some("native shell execution is not supported on mobile platforms".to_owned()),
-        };
+fn eval_command_exec(
+    policy: &PermissionPolicy,
+    is_mobile: bool,
+    shell_support: &CustomCommandSupport,
+) -> CapabilityStatus {
+    match shell_support {
+        CustomCommandSupport::Unavailable(detail) => {
+            return CapabilityStatus {
+                capability: CapabilityKind::CommandExec,
+                available: false,
+                reason: Some(DenialReason::OsPermissionMissing),
+                detail: Some(detail.clone()),
+            };
+        }
+        CustomCommandSupport::Default if is_mobile => {
+            return CapabilityStatus {
+                capability: CapabilityKind::CommandExec,
+                available: false,
+                reason: Some(DenialReason::PlatformUnsupported),
+                detail: Some(
+                    "native shell execution is not supported on mobile platforms".to_owned(),
+                ),
+            };
+        }
+        CustomCommandSupport::Default | CustomCommandSupport::Available => {}
     }
     if !policy.command_exec {
         return CapabilityStatus {
@@ -511,56 +545,136 @@ where
     text
 }
 
+fn spawn_denied_command_reply(
+    session: PeerSession,
+    request_id: u64,
+    target_device: String,
+    denial_reason: DenialReason,
+    error: String,
+) {
+    tokio::spawn(async move {
+        let res = RemoteCommandResult {
+            request_id,
+            target_device,
+            transport: "native_quic".to_owned(),
+            execution_account: current_execution_account(),
+            outcome: CommandOutcome::Denied,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 0,
+            denial_reason: Some(denial_reason),
+            error: Some(error),
+        };
+        let _ = session
+            .send_control(&ControlMessage::RemoteCommandDone(Box::new(res)))
+            .await;
+    });
+}
+
 /// Handles an incoming `ControlMessage::RemoteCommandExec` on a [`PeerSession`],
 /// enforcing local [`PermissionPolicy::command_exec`] and streaming stdout/stderr + final result.
+///
+/// When `custom_executor` advertises [`CustomCommandSupport::Available`] (for example, Android
+/// built-in Enhanced Mode), execution is delegated to `exec_custom_command`.
+#[allow(clippy::too_many_lines)]
 pub fn spawn_serve_remote_command<S: std::hash::BuildHasher + Send + 'static>(
     session: PeerSession,
     local_device: DeviceInfo,
     policy: &PermissionPolicy,
     req: RemoteCommandRequest,
     active_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>, S>>>,
+    custom_executor: Option<Arc<dyn InputInjector>>,
 ) {
     let request_id = req.request_id;
     let is_mobile = matches!(local_device.platform, Platform::Ios | Platform::Android);
-    if is_mobile {
-        tokio::spawn(async move {
-            let res = RemoteCommandResult {
-                request_id,
-                target_device: local_device.id.to_string(),
-                transport: "native_quic".to_owned(),
-                execution_account: current_execution_account(),
-                outcome: CommandOutcome::Denied,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                duration_ms: 0,
-                denial_reason: Some(DenialReason::PlatformUnsupported),
-                error: Some("native shell execution is not supported on mobile platforms".to_owned()),
-            };
-            let _ = session
-                .send_control(&ControlMessage::RemoteCommandDone(Box::new(res)))
-                .await;
+    let shell_support = custom_executor
+        .as_ref()
+        .map_or(CustomCommandSupport::Default, |exec| {
+            exec.custom_command_support()
         });
-        return;
+
+    match &shell_support {
+        CustomCommandSupport::Unavailable(detail) => {
+            spawn_denied_command_reply(
+                session,
+                request_id,
+                local_device.id.to_string(),
+                DenialReason::OsPermissionMissing,
+                detail.clone(),
+            );
+            return;
+        }
+        CustomCommandSupport::Default if is_mobile => {
+            spawn_denied_command_reply(
+                session,
+                request_id,
+                local_device.id.to_string(),
+                DenialReason::PlatformUnsupported,
+                "native shell execution is not supported on mobile platforms".to_owned(),
+            );
+            return;
+        }
+        CustomCommandSupport::Default | CustomCommandSupport::Available => {}
     }
 
     if !policy.command_exec {
+        spawn_denied_command_reply(
+            session,
+            request_id,
+            local_device.id.to_string(),
+            DenialReason::UserDenied,
+            "remote command execution is disabled on this device (enable command_exec explicitly)"
+                .to_owned(),
+        );
+        return;
+    }
+
+    if shell_support == CustomCommandSupport::Available
+        && let Some(executor) = custom_executor
+    {
         tokio::spawn(async move {
-            let res = RemoteCommandResult {
-                request_id,
-                target_device: local_device.id.to_string(),
-                transport: "native_quic".to_owned(),
-                execution_account: current_execution_account(),
-                outcome: CommandOutcome::Denied,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                duration_ms: 0,
-                denial_reason: Some(DenialReason::UserDenied),
-                error: Some(
-                    "remote command execution is disabled on this device (enable command_exec explicitly)"
-                        .to_owned(),
-                ),
+            let started = Instant::now();
+            let req_clone = req;
+            let local_id = local_device.id.to_string();
+            let res = match tokio::task::spawn_blocking(move || {
+                executor.exec_custom_command(&req_clone)
+            })
+            .await
+            {
+                Ok(Ok(mut r)) => {
+                    r.request_id = request_id;
+                    if r.target_device.is_empty() {
+                        r.target_device = local_id;
+                    }
+                    r
+                }
+                Ok(Err(e)) => RemoteCommandResult {
+                    request_id,
+                    target_device: local_id,
+                    transport: "native_quic_android_daemon".to_owned(),
+                    execution_account: "shell".to_owned(),
+                    outcome: CommandOutcome::FailedToStart,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    denial_reason: None,
+                    error: Some(e.to_string()),
+                },
+                Err(e) => RemoteCommandResult {
+                    request_id,
+                    target_device: local_id,
+                    transport: "native_quic_android_daemon".to_owned(),
+                    execution_account: "shell".to_owned(),
+                    outcome: CommandOutcome::FailedToStart,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    denial_reason: None,
+                    error: Some(format!("custom command task panicked: {e}")),
+                },
             };
             let _ = session
                 .send_control(&ControlMessage::RemoteCommandDone(Box::new(res)))
@@ -969,5 +1083,89 @@ mod tests {
         assert_eq!(err_abs.0, DenialReason::PathOutOfBounds);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_enhanced_mode_controls_command_exec_capability() {
+        let android = DeviceInfo::new(
+            unbezel_proto::DeviceId::new("android-pixel"),
+            "Pixel",
+            Platform::Android,
+            unbezel_proto::DeviceRole::Control,
+            unbezel_proto::DisplaySpec::from_diagonal_inches(1080, 2400, 6.4, 3.0),
+            unbezel_proto::DeviceCapabilities::desktop_full(),
+        );
+        let ios = DeviceInfo::new(
+            unbezel_proto::DeviceId::new("ios-iphone"),
+            "iPhone",
+            Platform::Ios,
+            unbezel_proto::DeviceRole::Pocket,
+            unbezel_proto::DisplaySpec::from_diagonal_inches(1179, 2556, 6.1, 3.0),
+            unbezel_proto::DeviceCapabilities::mobile_pocket(),
+        );
+        let enabled_policy = PermissionPolicy {
+            command_exec: true,
+            ..PermissionPolicy::default()
+        };
+
+        // Android Default Mode (Enhanced daemon inactive): OsPermissionMissing even if command_exec toggled.
+        let default_report = build_local_capability_report_with_shell(
+            &android,
+            "fp",
+            &enabled_policy,
+            &CustomCommandSupport::Unavailable("enhanced daemon inactive".to_owned()),
+        );
+        let default_cmd = default_report
+            .capabilities
+            .iter()
+            .find(|c| c.capability == CapabilityKind::CommandExec)
+            .unwrap();
+        assert!(!default_cmd.available);
+        assert_eq!(default_cmd.reason, Some(DenialReason::OsPermissionMissing));
+
+        // Android Enhanced Mode ready, but command_exec opt-in switch is OFF -> UserDenied.
+        let denied_report = build_local_capability_report_with_shell(
+            &android,
+            "fp",
+            &PermissionPolicy::default(),
+            &CustomCommandSupport::Available,
+        );
+        let denied_cmd = denied_report
+            .capabilities
+            .iter()
+            .find(|c| c.capability == CapabilityKind::CommandExec)
+            .unwrap();
+        assert!(!denied_cmd.available);
+        assert_eq!(denied_cmd.reason, Some(DenialReason::UserDenied));
+
+        // Android Enhanced Mode ready + command_exec opt-in switch ON -> Available.
+        let enhanced_report = build_local_capability_report_with_shell(
+            &android,
+            "fp",
+            &enabled_policy,
+            &CustomCommandSupport::Available,
+        );
+        let enhanced_cmd = enhanced_report
+            .capabilities
+            .iter()
+            .find(|c| c.capability == CapabilityKind::CommandExec)
+            .unwrap();
+        assert!(enhanced_cmd.available);
+        assert_eq!(enhanced_cmd.reason, None);
+
+        // iOS stays PlatformUnsupported.
+        let ios_report = build_local_capability_report_with_shell(
+            &ios,
+            "fp",
+            &enabled_policy,
+            &CustomCommandSupport::Default,
+        );
+        let ios_cmd = ios_report
+            .capabilities
+            .iter()
+            .find(|c| c.capability == CapabilityKind::CommandExec)
+            .unwrap();
+        assert!(!ios_cmd.available);
+        assert_eq!(ios_cmd.reason, Some(DenialReason::PlatformUnsupported));
     }
 }

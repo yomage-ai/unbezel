@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use unbezel_proto::{
-    AgentAction, AgentKeyboardAction, AgentPointerAction, CallerIdentity, CallerKind, KeyCode,
-    MouseButton, OverwritePolicy, PermissionPolicy, ScreenRegion,
+    AgentAction, AgentKeyboardAction, AgentPointerAction, AgentUiAction, CallerIdentity,
+    CallerKind, DeviceGlobalAction, KeyCode, MouseButton, OverwritePolicy, PermissionPolicy,
+    ScreenRegion, UiScrollDirection,
 };
 
 use unbezel_runtime::{IpcCommand, call_daemon, call_daemon_as};
@@ -47,6 +48,8 @@ pub(crate) fn run_ctl_command(args: &[String]) {
         "pull-file" => rt.block_on(cmd_pull_file(&args[1..])),
         "state" => rt.block_on(cmd_state(&args[1..])),
         "screenshot" => rt.block_on(cmd_screenshot(&args[1..])),
+        "ui-tree" => rt.block_on(cmd_ui_tree(&args[1..])),
+        "ui-action" => rt.block_on(cmd_ui_action(&args[1..])),
         "pointer" => rt.block_on(cmd_pointer(&args[1..])),
         "keyboard" => rt.block_on(cmd_keyboard(&args[1..])),
         "clipboard" => rt.block_on(cmd_clipboard(&args[1..])),
@@ -89,6 +92,11 @@ fn print_ctl_help() {
          \x20 layout --target <id> [--edge left|right|top|bottom] [--x-mm <f> --y-mm <f>]\n\
          \x20 state [--target local|peer|<id>]                Query live state snapshot (JSON)\n\
          \x20 screenshot [--target local|peer|<id>] [--out <file.png>] [--max-width <px>] [--region x,y,w,h]\n\
+         \x20 ui-tree [--target local|peer|<id>] [--max-depth <n>] [--include-invisible]\n\
+         \x20 ui-action --action <click-node|set-text|scroll-node|global|open-app|open-url|pinch> [--target <t>]\n\
+         \x20           [--view-id <id>] [--text <s>] [--desc <s>] [--value <s>] [--index <n>]\n\
+         \x20           [--direction forward|backward] [--global back|home|recents|notifications|quick_settings|lock_screen|power_dialog|wake_screen]\n\
+         \x20           [--package <pkg>] [--url <url>] [--x <px> --y <px> --start-dist <px> --end-dist <px> --duration-ms <ms>]\n\
          \x20 pointer --action <move|click|double-click|right-click|middle-click|drag|scroll> [--target <t>]\n\
          \x20         [--x <px> --y <px>] [--to-x <px> --to-y <px>] [--dx <f> --dy <f>] [--steps <n>]\n\
          \x20 keyboard --action <type|press|hotkey|release-all> [--target <t>] [--text <s>] [--key <k>] [--mods Ctrl,Shift]\n\
@@ -245,6 +253,107 @@ async fn cmd_screenshot(args: &[String]) -> Result<(), String> {
         }
     }
 
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_ui_tree(args: &[String]) -> Result<(), String> {
+    let target = parse_flag(args, "--target").unwrap_or_else(|| "peer".to_owned());
+    let max_depth = parse_flag(args, "--max-depth")
+        .map(|s| s.parse::<u16>().map_err(|e| format!("invalid --max-depth: {e}")))
+        .transpose()?;
+    let include_invisible = args.iter().any(|a| a == "--include-invisible");
+    let val = call_daemon_as(
+        IpcCommand::UiTree {
+            target,
+            max_depth,
+            include_invisible,
+        },
+        cli_caller(args),
+        None,
+    )
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_ui_action(args: &[String]) -> Result<(), String> {
+    let target = parse_flag(args, "--target").unwrap_or_else(|| "peer".to_owned());
+    let action_name =
+        parse_flag(args, "--action").ok_or_else(|| "missing --action for ui-action".to_owned())?;
+    let index = parse_flag(args, "--index")
+        .map(|s| s.parse::<u32>().map_err(|e| format!("invalid --index: {e}")))
+        .transpose()?
+        .unwrap_or(0);
+
+    let ui_action = match action_name.to_ascii_lowercase().as_str() {
+        "click-node" | "click_node" => AgentUiAction::ClickNode {
+            view_id: parse_flag(args, "--view-id"),
+            text: parse_flag(args, "--text"),
+            content_desc: parse_flag(args, "--desc"),
+            index,
+        },
+        "set-text" | "set_text" => AgentUiAction::SetText {
+            view_id: parse_flag(args, "--view-id"),
+            text: parse_flag(args, "--text"),
+            content_desc: parse_flag(args, "--desc"),
+            value: parse_flag(args, "--value")
+                .ok_or_else(|| "missing --value for set-text".to_owned())?,
+            index,
+        },
+        "scroll-node" | "scroll_node" => {
+            let dir = parse_flag(args, "--direction")
+                .map(|d| parse_ui_scroll_direction(&d))
+                .transpose()?
+                .unwrap_or(UiScrollDirection::Forward);
+            AgentUiAction::ScrollNode {
+                view_id: parse_flag(args, "--view-id"),
+                text: parse_flag(args, "--text"),
+                content_desc: parse_flag(args, "--desc"),
+                direction: dir,
+                index,
+            }
+        }
+        "global" | "global-action" | "global_action" => {
+            let raw = parse_flag(args, "--global")
+                .ok_or_else(|| "missing --global for global action".to_owned())?;
+            AgentUiAction::GlobalAction {
+                action: parse_global_action(&raw)?,
+            }
+        }
+        "open-app" | "open_app" => AgentUiAction::OpenApp {
+            package: parse_flag(args, "--package")
+                .ok_or_else(|| "missing --package for open-app".to_owned())?,
+        },
+        "open-url" | "open_url" => AgentUiAction::OpenUrl {
+            url: parse_flag(args, "--url")
+                .ok_or_else(|| "missing --url for open-url".to_owned())?,
+        },
+        "pinch" => AgentUiAction::Pinch {
+            center_x_px: req_f32(args, "--x")?,
+            center_y_px: req_f32(args, "--y")?,
+            start_distance_px: req_f32(args, "--start-dist")?,
+            end_distance_px: req_f32(args, "--end-dist")?,
+            duration_ms: parse_flag(args, "--duration-ms")
+                .map(|s| {
+                    s.parse::<u32>()
+                        .map_err(|e| format!("invalid --duration-ms: {e}"))
+                })
+                .transpose()?
+                .unwrap_or(300),
+        },
+        other => return Err(format!("unknown ui-action `{other}`")),
+    };
+
+    let val = call_daemon_as(
+        IpcCommand::Action {
+            target,
+            action: AgentAction::UiAction(ui_action),
+        },
+        cli_caller(args),
+        None,
+    )
+    .await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
 }
@@ -620,6 +729,30 @@ pub(crate) fn parse_mouse_button(raw: &str) -> Result<MouseButton, String> {
         "back" => Ok(MouseButton::Back),
         "forward" => Ok(MouseButton::Forward),
         other => Err(format!("unknown mouse button `{other}`")),
+    }
+}
+
+pub(crate) fn parse_ui_scroll_direction(raw: &str) -> Result<UiScrollDirection, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "forward" | "down" | "next" => Ok(UiScrollDirection::Forward),
+        "backward" | "up" | "prev" | "previous" => Ok(UiScrollDirection::Backward),
+        other => Err(format!("unknown scroll direction `{other}`")),
+    }
+}
+
+pub(crate) fn parse_global_action(raw: &str) -> Result<DeviceGlobalAction, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "back" => Ok(DeviceGlobalAction::Back),
+        "home" => Ok(DeviceGlobalAction::Home),
+        "recents" | "overview" => Ok(DeviceGlobalAction::Recents),
+        "notifications" | "notification" => Ok(DeviceGlobalAction::Notifications),
+        "quick_settings" | "quick-settings" | "quicksettings" => {
+            Ok(DeviceGlobalAction::QuickSettings)
+        }
+        "lock_screen" | "lock-screen" | "lock" => Ok(DeviceGlobalAction::LockScreen),
+        "power_dialog" | "power-dialog" | "power" => Ok(DeviceGlobalAction::PowerDialog),
+        "wake_screen" | "wake-screen" | "wake" | "wakeup" => Ok(DeviceGlobalAction::WakeScreen),
+        other => Err(format!("unknown global action `{other}`")),
     }
 }
 

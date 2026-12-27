@@ -417,4 +417,8 @@ pub enum ControlMessage {
         session_id: u64,
         reason: String,
     },
+    /// Query peer's semantic UI accessibility tree (e.g., Android Default / Enhanced mode).
+    UiTreeRequest(Box<crate::UiTreeRequest>),
+    /// Reply carrying peer's semantic UI accessibility tree snapshot or structured error.
+    UiTreeResponse(Box<crate::UiTreeResponse>),
 }

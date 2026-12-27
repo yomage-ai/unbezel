@@ -37,6 +37,7 @@ pub(super) fn focus_ink(theme: &Theme) -> Color {
 }
 
 impl DeskRow<'_> {
+    #[allow(clippy::too_many_lines)]
     fn label(&self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         let id = self.device.id.as_str();
@@ -81,6 +82,7 @@ impl DeskRow<'_> {
                         });
                 }
                 if self.viewing {
+                    let is_phone = crate::remote_viewer::is_phone_platform(self.device.platform);
                     ui.row()
                         .px(8)
                         .py(2)
@@ -89,10 +91,14 @@ impl DeskRow<'_> {
                         .bg(brand_wash(&theme))
                         .items_center()
                         .children(|ui| {
-                            ui.icon(IconName::Monitor)
-                                .size(13)
-                                .text_color(ink);
-                            ui.text("画面中")
+                            ui.icon(if is_phone {
+                                IconName::Smartphone
+                            } else {
+                                IconName::Monitor
+                            })
+                            .size(13)
+                            .text_color(ink);
+                            ui.text(if is_phone { "小窗中" } else { "画面中" })
                                 .text_sm()
                                 .font_semibold()
                                 .text_color(ink);
@@ -113,11 +119,13 @@ impl DeskRow<'_> {
                         });
                 }
             });
+            let is_phone = crate::remote_viewer::is_phone_platform(self.device.platform);
             let detail = if self.slide_screen {
                 format!(
-                    "{}  ·  {}  ·  滑入本屏",
+                    "{}  ·  {}  ·  {}",
                     platform_enum_label(Some(self.device.platform)),
-                    self.detail
+                    self.detail,
+                    if is_phone { "滑出小窗" } else { "滑入本屏" }
                 )
             } else {
                 format!(
@@ -543,9 +551,10 @@ impl UnbezelApp {
                 })
                 .items_center()
                 .children_with_response(|ui| {
+                    let is_phone = crate::remote_viewer::is_phone_platform(row.device.platform);
                     row.label(ui);
                     if remote {
-                        if remote_screen_action_button(ui, viewing) {
+                        if remote_screen_action_button(ui, viewing, is_phone) {
                             self.open_remote_viewer(id);
                         }
                         if let Some(target) = &recipient
@@ -578,8 +587,14 @@ impl UnbezelApp {
     }
 }
 
-fn remote_screen_action_button(ui: &mut Ui<'_>, viewing: bool) -> bool {
+fn remote_screen_action_button(ui: &mut Ui<'_>, viewing: bool, is_phone: bool) -> bool {
+    let icon = if is_phone {
+        IconName::Smartphone
+    } else {
+        IconName::Monitor
+    };
     if viewing {
+        let label = if is_phone { "回到小窗" } else { "回到画面" };
         let theme = ui.theme();
         let mut clicked = false;
         ui.with_theme(
@@ -590,20 +605,13 @@ fn remote_screen_action_button(ui: &mut Ui<'_>, viewing: bool) -> bool {
                 ..theme
             },
             |ui| {
-                clicked = ui
-                    .button("回到画面")
-                    .icon(IconName::Monitor)
-                    .small()
-                    .clicked();
+                clicked = ui.button(label).icon(icon).small().clicked();
             },
         );
         clicked
     } else {
-        ui.button("远程画面")
-            .icon(IconName::Monitor)
-            .ghost()
-            .small()
-            .clicked()
+        let label = if is_phone { "手机小窗" } else { "远程画面" };
+        ui.button(label).icon(icon).ghost().small().clicked()
     }
 }
 

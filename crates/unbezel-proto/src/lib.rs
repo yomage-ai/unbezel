@@ -25,8 +25,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 pub use agent::{
-    AgentAction, AgentActionResponse, AgentKeyboardAction, AgentPointerAction,
-    AgentStateSnapshot, CapturedScreen, ImageFormat, ScreenCaptureRequest, ScreenRegion,
+    AgentAction, AgentActionResponse, AgentKeyboardAction, AgentPointerAction, AgentStateSnapshot,
+    AgentUiAction, CapturedScreen, DeviceGlobalAction, ImageFormat, ScreenCaptureRequest,
+    ScreenRegion, UiNode, UiScrollDirection, UiTreeRequest, UiTreeResponse,
 };
 pub use circle::{
     AuthorizedSpace, CircleInviteOffer, CircleInviteReply, CirclePreset, CircleSyncEntry,
@@ -355,5 +356,71 @@ mod tests {
             let decoded: ControlMessage = decode_frame(&bytes).expect("decode USP control message");
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn ui_tree_and_ui_action_variants_append_only_and_roundtrip() {
+        // Appended UI tree variants must occupy tags 57 and 58 without shifting earlier tags.
+        let ui_req = ControlMessage::UiTreeRequest(Box::new(UiTreeRequest {
+            request_id: 7,
+            max_depth: Some(12),
+            include_invisible: false,
+        }));
+        let ui_req_bytes = encode_frame(&ui_req).expect("encode UiTreeRequest");
+        assert_eq!(ui_req_bytes[0], 57);
+        assert_eq!(
+            decode_frame::<ControlMessage>(&ui_req_bytes).expect("decode UiTreeRequest"),
+            ui_req
+        );
+
+        let ui_resp = ControlMessage::UiTreeResponse(Box::new(UiTreeResponse {
+            request_id: 7,
+            ok: true,
+            foreground_package: Some("com.example.app".to_owned()),
+            display_width: 1080,
+            display_height: 2400,
+            nodes: vec![UiNode {
+                id: 1,
+                class_name: "android.widget.Button".to_owned(),
+                package_name: Some("com.example.app".to_owned()),
+                view_id: Some("com.example.app:id/submit".to_owned()),
+                text: Some("Submit".to_owned()),
+                content_desc: None,
+                bounds: [100, 200, 400, 300],
+                clickable: true,
+                editable: false,
+                scrollable: false,
+                checkable: false,
+                checked: false,
+                enabled: true,
+                focused: false,
+                selected: false,
+                visible: true,
+                children: Vec::new(),
+            }],
+            error: None,
+        }));
+        let ui_resp_bytes = encode_frame(&ui_resp).expect("encode UiTreeResponse");
+        assert_eq!(ui_resp_bytes[0], 58);
+        assert_eq!(
+            decode_frame::<ControlMessage>(&ui_resp_bytes).expect("decode UiTreeResponse"),
+            ui_resp
+        );
+
+        let ui_action = AgentAction::UiAction(AgentUiAction::ClickNode {
+            view_id: Some("com.example.app:id/submit".to_owned()),
+            text: Some("Submit".to_owned()),
+            content_desc: None,
+            index: 0,
+        });
+        let action_bytes = encode_frame(&ui_action).expect("encode AgentAction::UiAction");
+        assert_eq!(
+            action_bytes[0], 4,
+            "AgentAction::UiAction must stay appended at tag 4"
+        );
+        assert_eq!(
+            decode_frame::<AgentAction>(&action_bytes).expect("decode AgentAction::UiAction"),
+            ui_action
+        );
     }
 }

@@ -10,8 +10,13 @@ name = "unbezel_android"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc"] }
 jni.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 unbezel-mobile.workspace = true
 unbezel-platform.workspace = true
 unbezel-proto.workspace = true

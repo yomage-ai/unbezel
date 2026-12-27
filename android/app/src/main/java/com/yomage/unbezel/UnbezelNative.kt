@@ -11,6 +11,9 @@ interface UnbezelCallback {
     fun onClipboardWrite(text: String, sensitive: Boolean, autoSync: Boolean)
     fun onFocusLost()
     fun onScreenshotRequest(requestId: Long, maxWidth: Int)
+    fun onUiTreeRequest(requestId: Long, maxDepth: Int, includeInvisible: Boolean)
+    fun onUiActionRequest(requestId: Long, actionJson: String)
+    fun onCommandExecRequest(requestId: Long, requestJson: String)
 }
 
 object UnbezelNative {
@@ -45,6 +48,16 @@ object UnbezelNative {
     external fun nativePersonal(request: String): String
     external fun nativeShutdown()
     external fun nativeSetAllowAgent(allowAgent: Boolean)
+    external fun nativeSetRemotePermissions(
+        allowAgent: Boolean,
+        fileRead: Boolean,
+        fileWrite: Boolean,
+        commandExec: Boolean,
+        enhancedReady: Boolean,
+        allowedRootsJson: String
+    )
+    external fun nativeSetEnhancedModeReady(ready: Boolean)
+    external fun nativeSetEnhancedDaemonEndpoint(socketName: String, token: String)
     external fun nativePushClipboard(text: String)
     external fun nativeExtractOtp(rawText: String): String
     external fun nativePushOtp(code: String, sender: String): String
@@ -55,5 +68,36 @@ object UnbezelNative {
         height: Int,
         error: String
     )
+    external fun nativeCompleteUiTree(
+        requestId: Long,
+        treeJson: String?,
+        error: String
+    )
+    external fun nativeCompleteUiAction(
+        requestId: Long,
+        ok: Boolean,
+        error: String
+    )
+    external fun nativeCompleteCommandExec(
+        requestId: Long,
+        resultJson: String?,
+        error: String
+    )
+    external fun nativeAdbGenerateCert(pkcs8Der: ByteArray): ByteArray?
+    external fun nativeAdbWirelessPair(
+        host: String,
+        port: Int,
+        pairingCode: String,
+        pkcs8Der: ByteArray,
+        certDer: ByteArray,
+        adbPubKey: String
+    ): String
+    external fun nativeAdbWirelessExec(
+        host: String,
+        port: Int,
+        pkcs8Der: ByteArray,
+        certDer: ByteArray,
+        command: String
+    ): String
     external fun nativeDetectLanIp(): String
 }
