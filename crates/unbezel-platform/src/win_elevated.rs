@@ -232,6 +232,22 @@ pub fn is_admin_protected_install_path(raw_path: &str, system_drive: &str) -> bo
     prefixes.iter().any(|p| norm.starts_with(p))
 }
 
+/// Progressive Win32 `OpenInputDesktop` access masks matching proven Windows service hosts:
+/// try full access first, then fall back to minimal bind/input masks when `Winlogon` ACLs
+/// restrict `GENERIC_ALL`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn win_input_desktop_access_masks(write_access: bool) -> &'static [u32] {
+    if write_access {
+        // GENERIC_ALL (0x1000_0000), ALL_ACCESS (0x01FF),
+        // DESKTOP_READOBJECTS|WRITEOBJECTS|HOOKCONTROL (0x0089),
+        // DESKTOP_READOBJECTS|WRITEOBJECTS (0x0081).
+        &[0x1000_0000, 0x01FF, 0x0089, 0x0081]
+    } else {
+        // Querying desktop name only needs DESKTOP_READOBJECTS (0x0001) before wider fallbacks.
+        &[0x0001, 0x01FF, 0x1000_0000]
+    }
+}
+
 /// Builds the SDDL string allowing ONLY `user_sid` read/write access to the Named Pipe while
 /// lowering its Mandatory Integrity Label to Medium (`ME`, No-Write-Up) so the non-elevated
 /// `unbezel-app.exe` (same SID, Medium IL) can open the High-IL server pipe without MIC
@@ -496,6 +512,7 @@ mod imp {
         sync::{
             Arc, Condvar, Mutex,
             atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+            mpsc,
         },
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
@@ -518,10 +535,10 @@ mod imp {
             GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
             GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
             OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-            PSID, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SecurityIdentification,
-            SetTokenInformation, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_ELEVATION,
-            TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenPrimary,
-            TokenSessionId, TokenUser,
+            PSID, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SecurityImpersonation,
+            SetTokenInformation, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
+            TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+            TokenPrimary, TokenSessionId, TokenUIAccess, TokenUser,
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -556,15 +573,18 @@ mod imp {
             },
             SystemInformation::GetSystemDirectoryW,
             Threading::{
-                CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessAsUserW, GetCurrentProcess,
-                GetCurrentProcessId, GetExitCodeProcess, OpenEventW, OpenProcess, OpenProcessToken,
-                PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-                QueryFullProcessImageNameW, ResetEvent, STARTUPINFOW, SetEvent, TerminateProcess,
-                WaitForMultipleObjects, WaitForSingleObject,
+                CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
+                GetCurrentThreadId, GetExitCodeProcess, OpenEventW, OpenProcess, OpenProcessToken,
+                PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, ResetEvent, STARTUPINFOW,
+                SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
             },
         },
         UI::{
-            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+                SetThreadDpiAwarenessContext,
+            },
             Input::KeyboardAndMouse::{
                 INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
                 KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -587,6 +607,7 @@ mod imp {
         pipe_sddl_for_sid, read_command, release_held_with_retries, service_agent_process_sddl,
         service_agent_stop_event_name, service_pipe_name_for_session, service_pipe_sddl,
         service_stop_event_sddl, task_name_for_sid, task_sddl_for_sid,
+        win_input_desktop_access_masks,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -732,27 +753,45 @@ mod imp {
         raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
     }
 
-    fn enable_token_privilege(name: &str) -> bool {
-        let wide = to_wide_nul(name);
-        // SAFETY: Standard Win32 privilege enable on the current process token (`SeRestorePrivilege`
-        // / `SeTakeOwnershipPrivilege`) so `SetSecurityInfo` can assign `BUILTIN\Administrators`
-        // as owner/group without `ERROR_INVALID_OWNER (1307)`.
-        unsafe {
-            let mut token: HANDLE = ptr::null_mut();
-            if OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-                &raw mut token,
-            ) == 0
-            {
-                return false;
+    fn service_diag_log_path() -> PathBuf {
+        protected_helper_dir().join("service-diag.log")
+    }
+
+    fn append_service_diag_log(tag: &str, msg: &str) {
+        let dir = protected_helper_dir();
+        if !dir.is_dir() {
+            let _ = ensure_secure_admin_dir(&program_data_dir().join("Unbezel"));
+            let _ = ensure_secure_admin_dir(&dir);
+        }
+        let path = service_diag_log_path();
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > 128 * 1024
+        {
+            let prev = dir.join("service-diag.log.prev");
+            let src_w = to_wide_nul(&path.to_string_lossy());
+            let dst_w = to_wide_nul(&prev.to_string_lossy());
+            // SAFETY: Best-effort Win32 atomic log rotation with replace-existing.
+            unsafe {
+                let _ = MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING);
             }
+        }
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            let ts = now_epoch_ms();
+            let pid = std::process::id();
+            let compact = msg.trim().replace(['\r', '\n'], " ");
+            let _ = writeln!(f, "[{ts}] [pid={pid}] [{tag}] {compact}");
+        }
+    }
+
+    fn enable_token_privilege_on(token: HANDLE, name: &str) -> bool {
+        let wide = to_wide_nul(name);
+        // SAFETY: Standard Win32 privilege enable on a valid open process/primary token handle.
+        unsafe {
             let mut luid = LUID {
                 LowPart: 0,
                 HighPart: 0,
             };
             if LookupPrivilegeValueW(ptr::null(), wide.as_ptr(), &raw mut luid) == 0 {
-                CloseHandle(token);
                 return false;
             }
             let tp = TOKEN_PRIVILEGES {
@@ -771,8 +810,38 @@ mod imp {
                 ptr::null_mut(),
             );
             let err = io::Error::last_os_error().raw_os_error();
-            CloseHandle(token);
             ok != 0 && err == Some(0)
+        }
+    }
+
+    fn enable_service_privileges_on(token: HANDLE) {
+        for priv_name in [
+            "SeDebugPrivilege",
+            "SeTcbPrivilege",
+            "SeAssignPrimaryTokenPrivilege",
+            "SeIncreaseQuotaPrivilege",
+        ] {
+            let _ = enable_token_privilege_on(token, priv_name);
+        }
+    }
+
+    fn enable_token_privilege(name: &str) -> bool {
+        // SAFETY: Standard Win32 privilege enable on the current process token (`SeRestorePrivilege`
+        // / `SeTakeOwnershipPrivilege`) so `SetSecurityInfo` can assign `BUILTIN\Administrators`
+        // as owner/group without `ERROR_INVALID_OWNER (1307)`.
+        unsafe {
+            let mut token: HANDLE = ptr::null_mut();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &raw mut token,
+            ) == 0
+            {
+                return false;
+            }
+            let enabled = enable_token_privilege_on(token, name);
+            CloseHandle(token);
+            enabled
         }
     }
 
@@ -2245,6 +2314,46 @@ mod imp {
                 )));
             }
 
+            // Connect-time zero-delta SendInput self-test: proves the LocalSystem Session-N agent
+            // can actually inject into the live interactive desktop before we route input through
+            // it (preventing a broken service context from black-holing normal mouse/keyboard input).
+            let mut probe_wire = Vec::with_capacity(16);
+            let mut probe_buf = Vec::with_capacity(16);
+            if encode_command(&ElevatedCommand::MoveDelta { dx: 0, dy: 0 }, &mut probe_buf).is_ok()
+            {
+                probe_wire.extend_from_slice(&probe_buf);
+            }
+            if encode_command(&ElevatedCommand::Ping, &mut probe_buf).is_ok() {
+                probe_wire.extend_from_slice(&probe_buf);
+            }
+            if let Err(e) = pipe.write_all_timeout(&probe_wire, HANDSHAKE_IO_TIMEOUT_MS) {
+                return Err(ConnectElevatedError::Other(format!(
+                    "系统输入服务自检发送失败（已回退普通模式）：{e}"
+                )));
+            }
+            let mut pong = [0u8; 9];
+            if let Err(e) = pipe.read_exact_timeout(&mut pong, HANDSHAKE_IO_TIMEOUT_MS) {
+                return Err(ConnectElevatedError::Other(format!(
+                    "系统输入服务自检响应超时（已回退普通模式）：{e}"
+                )));
+            }
+            if pong[0] != PING_ACK_BYTE {
+                return Err(ConnectElevatedError::Other(
+                    "系统输入服务自检响应异常（已回退普通模式）".to_owned(),
+                ));
+            }
+            let probe_failed = u64::from_le_bytes([
+                pong[1], pong[2], pong[3], pong[4], pong[5], pong[6], pong[7], pong[8],
+            ]);
+            if probe_failed > 0 {
+                if encode_command(&ElevatedCommand::Shutdown, &mut probe_buf).is_ok() {
+                    let _ = pipe.write_all_timeout(&probe_buf, 200);
+                }
+                return Err(ConnectElevatedError::Other(format!(
+                    "系统输入服务 SendInput 自检失败（failed={probe_failed}），已自动回退普通模式"
+                )));
+            }
+
             Self::spawn_worker_client(pipe, server_pid, false)
         }
 
@@ -2584,6 +2693,9 @@ mod imp {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 loop {
+                    if !guard.shutdown && last_ping_at.elapsed() >= Duration::from_secs(3) {
+                        break Some(ElevatedCommand::Ping);
+                    }
                     if let Some(cmd) = guard.pop_next() {
                         break Some(cmd);
                     }
@@ -2950,10 +3062,8 @@ mod imp {
                 .ok()
         };
 
-        let mut held_keys: Vec<(u16, bool)> = Vec::with_capacity(16);
-        let mut held_buttons: Vec<u8> = Vec::with_capacity(8);
         let mut failed_inputs: u64 = 0;
-        let mut desktop_sync = InputDesktopSync::new();
+        let mut dispatcher = DesktopInputDispatcher::new();
 
         loop {
             if shutdown_requested.load(Ordering::Acquire) {
@@ -2969,81 +3079,7 @@ mod imp {
                     Err(_) => break,
                 }
             };
-            // Keep the elevated thread attached to the live active input desktop (including
-            // Windows Lock Screen / UAC `Winlogon` Secure Desktop when running as LocalSystem).
-            if !matches!(cmd, ElevatedCommand::Ping | ElevatedCommand::Shutdown) {
-                desktop_sync.sync_to_active_input_desktop();
-            }
             match cmd {
-                ElevatedCommand::MoveDelta { dx, dy } => {
-                    failed_inputs =
-                        failed_inputs.saturating_add(send_mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE));
-                }
-                ElevatedCommand::WarpAbsolute { norm_x, norm_y } => {
-                    failed_inputs = failed_inputs.saturating_add(send_mouse_input(
-                        norm_x,
-                        norm_y,
-                        0,
-                        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    ));
-                }
-                ElevatedCommand::Scroll { dx_wheel, dy_wheel } => {
-                    if dy_wheel != 0 {
-                        failed_inputs = failed_inputs.saturating_add(send_mouse_input(
-                            0,
-                            0,
-                            dy_wheel as u32,
-                            MOUSEEVENTF_WHEEL,
-                        ));
-                    }
-                    if dx_wheel != 0 {
-                        failed_inputs = failed_inputs.saturating_add(send_mouse_input(
-                            0,
-                            0,
-                            dx_wheel as u32,
-                            MOUSEEVENTF_HWHEEL,
-                        ));
-                    }
-                }
-                ElevatedCommand::Key {
-                    vk,
-                    extended,
-                    key_up,
-                } => {
-                    let failed = send_key_vk(vk, extended, key_up);
-                    failed_inputs = failed_inputs.saturating_add(failed);
-                    // Only mutate held tracking after confirmed SendInput success so failed
-                    // releases stay tracked and get retried by ReleaseAll / watchdog cleanup.
-                    if failed == 0 {
-                        if key_up {
-                            held_keys.retain(|&(k, ext)| !(k == vk && ext == extended));
-                        } else if !held_keys.contains(&(vk, extended)) {
-                            held_keys.push((vk, extended));
-                        }
-                    }
-                }
-                ElevatedCommand::MouseButton {
-                    button_code,
-                    button_up,
-                } => {
-                    let failed = send_button_code(button_code, button_up);
-                    failed_inputs = failed_inputs.saturating_add(failed);
-                    if failed == 0 {
-                        if button_up {
-                            held_buttons.retain(|&b| b != button_code);
-                        } else if !held_buttons.contains(&button_code) {
-                            held_buttons.push(button_code);
-                        }
-                    }
-                }
-                ElevatedCommand::TypeUnicode { utf16_units } => {
-                    failed_inputs =
-                        failed_inputs.saturating_add(send_unicode_units(&utf16_units));
-                }
-                ElevatedCommand::ReleaseAll => {
-                    failed_inputs = failed_inputs
-                        .saturating_add(release_all_held(&mut held_keys, &mut held_buttons));
-                }
                 ElevatedCommand::Ping => {
                     let mut reply = [0u8; 9];
                     reply[0] = PING_ACK_BYTE;
@@ -3058,14 +3094,9 @@ mod imp {
                 ElevatedCommand::Shutdown => {
                     break;
                 }
-                ElevatedCommand::SendSas => {
-                    // Release any held modifiers before invoking SAS so no key sticks across
-                    // the desktop transition into the Windows Security / Lock screen.
-                    failed_inputs = failed_inputs
-                        .saturating_add(release_all_held(&mut held_keys, &mut held_buttons));
-                    if !invoke_send_sas_local() {
-                        failed_inputs = failed_inputs.saturating_add(1);
-                    }
+                input_cmd => {
+                    let failed = dispatcher.dispatch(input_cmd);
+                    failed_inputs = failed_inputs.saturating_add(failed);
                 }
             }
         }
@@ -3091,7 +3122,7 @@ mod imp {
                 CloseHandle(conn_done_event);
             }
         }
-        let _ = release_all_held(&mut held_keys, &mut held_buttons);
+        dispatcher.shutdown();
     }
 
     fn is_stop_event_signaled(stop_event: Option<HANDLE>) -> bool {
@@ -3167,21 +3198,32 @@ mod imp {
     /// Persistent `LocalSystem` Session-N input agent spawned by Session-0 `UnbezelInputService`
     /// (`unbezel-app.exe --elevated-input-agent`). Serves `\\.\pipe\unbezel-input-service-s{sid}`
     /// across GUI reconnects until `Global\UnbezelInputAgentStop-s{sid}` is signaled.
+    ///
+    /// Note: intentionally avoids calling `SetProcessDpiAwarenessContext` on the pipe-serving main
+    /// thread before desktop binding; each dedicated input worker thread binds its active desktop
+    /// via `SetThreadDesktop` FIRST and then calls `SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2)`.
     #[allow(clippy::too_many_lines)]
     pub fn run_elevated_input_agent() -> i32 {
-        // SAFETY: Align DPI coordinate space with the GUI process before any mouse injection.
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
         if !is_process_elevated() {
+            append_service_diag_log("agent", "refusing to start: process is not elevated");
             return 2;
         }
         let Some(session_id) = current_process_session_id() else {
+            append_service_diag_log("agent", "failed to query current session id");
             return 3;
         };
         let Ok(self_exe) = std::env::current_exe() else {
+            append_service_diag_log("agent", "failed to resolve current_exe");
             return 4;
         };
+        let init_desk = query_active_input_desktop_name().unwrap_or_else(|| "<unavailable>".into());
+        append_service_diag_log(
+            "agent",
+            &format!(
+                "started session={session_id} initial_desktop={init_desk} exe={}",
+                self_exe.display()
+            ),
+        );
 
         // Open the named stop event created by Session-0 `UnbezelInputService` (if present).
         let stop_event_name_w = to_wide_nul(&service_agent_stop_event_name(session_id));
@@ -3424,69 +3466,171 @@ mod imp {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn obtain_session_system_token(session_id: u32) -> Option<ScopedHandle> {
-        // Primary path: duplicate our own Session-0 LocalSystem primary token and retarget its
-        // TokenSessionId to `session_id` (works across Default + Winlogon desktops).
-        // SAFETY: Standard Win32 token duplication + `TokenSessionId` assignment under LocalSystem.
+        // SAFETY: Standard Win32 token duplication + `TokenUIAccess = 1` + privilege enablement
+        // under LocalSystem. Matches KuKu Remote's battle-tested order:
+        // 1. Prefer cloning the interactive console session's `winlogon.exe` primary token so the
+        //    spawned agent inherits Session-N's exact WindowStation (`WinSta0`) & Desktop security
+        //    context.
+        // 2. Fall back to duplicating the service's own `LocalSystem` token with
+        //    `SecurityImpersonation` and assigning `TokenSessionId = session_id`.
+        // 3. Always set `TokenUIAccess = 1` and enable required privileges on the primary token.
         unsafe {
-            let mut cur_tok: HANDLE = ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &raw mut cur_tok) != 0
-                && !cur_tok.is_null()
+            let mut self_tok: HANDLE = ptr::null_mut();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &raw mut self_tok,
+            ) != 0
+                && !self_tok.is_null()
             {
-                let cur_guard = ScopedHandle(cur_tok);
-                let mut dup_tok: HANDLE = ptr::null_mut();
-                if DuplicateTokenEx(
-                    cur_guard.0,
-                    TOKEN_ALL_ACCESS,
-                    ptr::null(),
-                    SecurityIdentification,
-                    TokenPrimary,
-                    &raw mut dup_tok,
-                ) != 0
-                    && !dup_tok.is_null()
-                {
-                    let dup_guard = ScopedHandle(dup_tok);
-                    let sid_val = session_id;
-                    if SetTokenInformation(
-                        dup_guard.0,
-                        TokenSessionId,
-                        (&raw const sid_val).cast(),
-                        size_of::<u32>() as u32,
+                enable_service_privileges_on(self_tok);
+                CloseHandle(self_tok);
+            }
+
+            let mut primary_tok: HANDLE = ptr::null_mut();
+            let mut token_source = "none";
+
+            if let Some(winlogon_pid) = find_session_winlogon_pid(session_id) {
+                let mut proc = OpenProcess(PROCESS_QUERY_INFORMATION, 0, winlogon_pid);
+                if proc.is_null() {
+                    proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, winlogon_pid);
+                }
+                if proc.is_null() {
+                    append_service_diag_log(
+                        "service",
+                        &format!(
+                            "OpenProcess(winlogon pid={winlogon_pid}) failed: {}",
+                            io::Error::last_os_error()
+                        ),
+                    );
+                } else {
+                    let proc_guard = ScopedHandle(proc);
+                    let mut wl_tok: HANDLE = ptr::null_mut();
+                    if OpenProcessToken(
+                        proc_guard.0,
+                        TOKEN_DUPLICATE | TOKEN_QUERY,
+                        &raw mut wl_tok,
                     ) != 0
+                        && !wl_tok.is_null()
                     {
-                        return Some(dup_guard);
+                        let wl_guard = ScopedHandle(wl_tok);
+                        let mut cand: HANDLE = ptr::null_mut();
+                        if DuplicateTokenEx(
+                            wl_guard.0,
+                            TOKEN_ALL_ACCESS,
+                            ptr::null(),
+                            SecurityImpersonation,
+                            TokenPrimary,
+                            &raw mut cand,
+                        ) != 0
+                            && !cand.is_null()
+                        {
+                            primary_tok = cand;
+                            token_source = "winlogon";
+                        } else {
+                            append_service_diag_log(
+                                "service",
+                                &format!(
+                                    "DuplicateTokenEx(winlogon pid={winlogon_pid}) failed: {}",
+                                    io::Error::last_os_error()
+                                ),
+                            );
+                        }
+                    } else {
+                        append_service_diag_log(
+                            "service",
+                            &format!(
+                                "OpenProcessToken(winlogon pid={winlogon_pid}) failed: {}",
+                                io::Error::last_os_error()
+                            ),
+                        );
                     }
                 }
             }
 
-            // Fallback path: clone `winlogon.exe`'s LocalSystem token in `session_id`.
-            let winlogon_pid = find_session_winlogon_pid(session_id)?;
-            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, winlogon_pid);
-            if proc.is_null() {
-                return None;
+            if primary_tok.is_null() {
+                let mut cur_tok: HANDLE = ptr::null_mut();
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &raw mut cur_tok) == 0
+                    || cur_tok.is_null()
+                {
+                    append_service_diag_log(
+                        "service",
+                        &format!(
+                            "OpenProcessToken(self) failed for session {session_id}: {}",
+                            io::Error::last_os_error()
+                        ),
+                    );
+                    return None;
+                }
+                let cur_guard = ScopedHandle(cur_tok);
+                let mut cand: HANDLE = ptr::null_mut();
+                if DuplicateTokenEx(
+                    cur_guard.0,
+                    TOKEN_ALL_ACCESS,
+                    ptr::null(),
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    &raw mut cand,
+                ) == 0
+                    || cand.is_null()
+                {
+                    append_service_diag_log(
+                        "service",
+                        &format!(
+                            "DuplicateTokenEx(self) failed for session {session_id}: {}",
+                            io::Error::last_os_error()
+                        ),
+                    );
+                    return None;
+                }
+                let sid_val = session_id;
+                if SetTokenInformation(
+                    cand,
+                    TokenSessionId,
+                    (&raw const sid_val).cast(),
+                    size_of::<u32>() as u32,
+                ) == 0
+                {
+                    append_service_diag_log(
+                        "service",
+                        &format!(
+                            "SetTokenInformation(TokenSessionId={session_id}) failed: {}",
+                            io::Error::last_os_error()
+                        ),
+                    );
+                    CloseHandle(cand);
+                    return None;
+                }
+                primary_tok = cand;
+                token_source = "self_fallback";
             }
-            let proc_guard = ScopedHandle(proc);
-            let mut wl_tok: HANDLE = ptr::null_mut();
-            if OpenProcessToken(proc_guard.0, TOKEN_ALL_ACCESS, &raw mut wl_tok) == 0
-                || wl_tok.is_null()
-            {
-                return None;
+
+            let ui_access: u32 = 1;
+            let ui_access_ok = SetTokenInformation(
+                primary_tok,
+                TokenUIAccess,
+                (&raw const ui_access).cast(),
+                size_of::<u32>() as u32,
+            ) != 0;
+            if !ui_access_ok {
+                append_service_diag_log(
+                    "service",
+                    &format!(
+                        "SetTokenInformation(TokenUIAccess=1) failed (source={token_source} session={session_id}): {}",
+                        io::Error::last_os_error()
+                    ),
+                );
             }
-            let wl_guard = ScopedHandle(wl_tok);
-            let mut dup_tok: HANDLE = ptr::null_mut();
-            if DuplicateTokenEx(
-                wl_guard.0,
-                TOKEN_ALL_ACCESS,
-                ptr::null(),
-                SecurityIdentification,
-                TokenPrimary,
-                &raw mut dup_tok,
-            ) == 0
-                || dup_tok.is_null()
-            {
-                return None;
-            }
-            Some(ScopedHandle(dup_tok))
+            enable_service_privileges_on(primary_tok);
+            append_service_diag_log(
+                "service",
+                &format!(
+                    "prepared session token: session={session_id} source={token_source} ui_access={ui_access_ok}"
+                ),
+            );
+            Some(ScopedHandle(primary_tok))
         }
     }
 
@@ -3523,17 +3667,21 @@ mod imp {
     fn spawn_session_input_agent(exe: &Path, session_id: u32) -> Option<RunningSessionAgent> {
         let stop_event = create_service_stop_event(session_id);
         let token = obtain_session_system_token(session_id)?;
-        let exe_w = to_wide_nul(&exe.to_string_lossy());
+        let exe_canon = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let exe_clean = exe_canon
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&exe_canon.to_string_lossy())
+            .to_owned();
         let mut cmdline_w = to_wide_nul(&format!(
-            "\"{}\" --elevated-input-agent --session-id {session_id}",
-            exe.display()
+            "\"{exe_clean}\" --elevated-input-agent --session-id {session_id}"
         ));
         let mut desktop_w = to_wide_nul(r"winsta0\default");
         let proc_sddl_w = to_wide_nul(service_agent_process_sddl());
 
-        // SAFETY: Spawns our own verified executable as `LocalSystem` inside `session_id` with a
-        // process DACL that keeps full access for SYSTEM/Administrators while allowing Medium-IL
-        // `PROCESS_QUERY_LIMITED_INFORMATION` for client-side binary verification.
+        // SAFETY: Spawns our own verified executable as `LocalSystem` (`TokenUIAccess = 1`) inside
+        // `session_id` on `winsta0\default`, with a process DACL that keeps full access for
+        // SYSTEM/Administrators while allowing Medium-IL `PROCESS_QUERY_LIMITED_INFORMATION`.
         unsafe {
             let mut proc_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
             let proc_sa = if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -3562,26 +3710,45 @@ mod imp {
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let ok = CreateProcessAsUserW(
                 token.0,
-                exe_w.as_ptr(),
+                ptr::null(),
                 cmdline_w.as_mut_ptr(),
                 proc_sa_ptr,
                 ptr::null(),
                 0,
-                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                CREATE_NO_WINDOW,
                 ptr::null(),
                 ptr::null(),
                 &raw const si,
                 &raw mut pi,
             );
+            let create_err = if ok == 0 {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
             if !proc_sd.is_null() {
                 LocalFree(proc_sd);
             }
             if ok == 0 || pi.hProcess.is_null() {
+                append_service_diag_log(
+                    "service",
+                    &format!(
+                        "CreateProcessAsUserW failed session={session_id} exe={exe_clean}: {}",
+                        create_err.map_or_else(|| "unknown".to_owned(), |e| e.to_string())
+                    ),
+                );
                 return None;
             }
             if !pi.hThread.is_null() {
                 CloseHandle(pi.hThread);
             }
+            append_service_diag_log(
+                "service",
+                &format!(
+                    "spawned session input agent pid={} session={session_id}",
+                    pi.dwProcessId
+                ),
+            );
             Some(RunningSessionAgent {
                 session_id,
                 process: ScopedHandle(pi.hProcess),
@@ -3829,91 +3996,436 @@ mod imp {
         )
     }
 
-    /// Tracks and switches the calling thread onto the active Windows input desktop (`Default`
-    /// vs `Winlogon` UAC / Lock Screen Secure Desktop) with leak-free `HDESK` cleanup.
-    struct InputDesktopSync {
-        attached_hdesk: Option<windows::Win32::System::StationsAndDesktops::HDESK>,
-        last_name: Vec<u16>,
+    fn query_desktop_name_win32(hdesk: windows::Win32::System::StationsAndDesktops::HDESK) -> Option<String> {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::StationsAndDesktops::{GetUserObjectInformationW, UOI_NAME};
+
+        if hdesk.0.is_null() {
+            return None;
+        }
+        let mut name_buf = [0u16; 128];
+        let mut needed = 0u32;
+        // SAFETY: Read-only Win32 `GetUserObjectInformationW(UOI_NAME)` on valid desktop handle.
+        let ok = unsafe {
+            GetUserObjectInformationW(
+                HANDLE(hdesk.0),
+                UOI_NAME,
+                Some(name_buf.as_mut_ptr().cast()),
+                (name_buf.len() * size_of::<u16>()) as u32,
+                Some(&raw mut needed),
+            )
+        };
+        if ok.is_err() || needed == 0 {
+            return None;
+        }
+        let units = (needed as usize / size_of::<u16>()).min(name_buf.len());
+        let trimmed = &name_buf[..units];
+        let end = trimmed
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(trimmed.len());
+        let name = String::from_utf16_lossy(&trimmed[..end]);
+        (!name.is_empty()).then_some(name)
     }
 
-    impl InputDesktopSync {
-        fn new() -> Self {
-            Self {
-                attached_hdesk: None,
-                last_name: Vec::new(),
-            }
-        }
+    fn ensure_winsta0_attached() -> bool {
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseWindowStation, OpenWindowStationW, SetProcessWindowStation,
+        };
+        use windows::core::PCWSTR;
 
-        fn sync_to_active_input_desktop(&mut self) {
-            use windows::Win32::Foundation::HANDLE;
-            use windows::Win32::System::StationsAndDesktops::{
-                CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
-                GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        let name_w = to_wide_nul("WinSta0");
+        // SAFETY: Attaches the process to interactive `WinSta0` if not already bound.
+        unsafe {
+            let Ok(hwinsta) = OpenWindowStationW(PCWSTR(name_w.as_ptr()), false, MAXIMUM_ALLOWED)
+            else {
+                return false;
             };
+            let ok = SetProcessWindowStation(hwinsta).is_ok();
+            let _ = CloseWindowStation(hwinsta);
+            ok
+        }
+    }
 
-            // DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_HOOKCONTROL |
-            // DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP
-            const DESKTOP_RW_SWITCH: u32 = 0x0001 | 0x0002 | 0x0008 | 0x0080 | 0x0100;
+    fn open_active_input_desktop_with_fallback(
+        write_access: bool,
+    ) -> Option<windows::Win32::System::StationsAndDesktops::HDESK> {
+        use windows::Win32::System::StationsAndDesktops::{
+            DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop,
+        };
 
-            // SAFETY: Win32 `OpenInputDesktop` returns an owned `HDESK` or error if denied.
-            let Ok(hdesk) = (unsafe {
+        for &mask in win_input_desktop_access_masks(write_access) {
+            // SAFETY: Win32 `OpenInputDesktop` returns an owned `HDESK` on success.
+            if let Ok(h) = unsafe {
                 OpenInputDesktop(
                     DESKTOP_CONTROL_FLAGS(0),
                     false,
-                    DESKTOP_ACCESS_FLAGS(DESKTOP_RW_SWITCH),
+                    DESKTOP_ACCESS_FLAGS(mask),
                 )
-            }) else {
-                return;
-            };
-
-            let mut name_buf = [0u16; 128];
-            let mut needed = 0u32;
-            let name_slice = {
-                // SAFETY: `hdesk` is a valid desktop handle and `name_buf` is valid writable memory.
-                let ok = unsafe {
-                    GetUserObjectInformationW(
-                        HANDLE(hdesk.0),
-                        UOI_NAME,
-                        Some(name_buf.as_mut_ptr().cast()),
-                        (name_buf.len() * size_of::<u16>()) as u32,
-                        Some(&raw mut needed),
-                    )
-                };
-                if ok.is_ok() {
-                    let units = (needed as usize / size_of::<u16>()).min(name_buf.len());
-                    &name_buf[..units]
-                } else {
-                    &[][..]
-                }
-            };
-
-            if !name_slice.is_empty() && name_slice == self.last_name.as_slice() {
-                // Already attached to this desktop; close the transient probe handle.
-                // SAFETY: `hdesk` was opened above and is not attached to this thread.
-                let _ = unsafe { CloseDesktop(hdesk) };
-                return;
+            } {
+                return Some(h);
             }
-
-            // SAFETY: Attaches the elevated helper thread to the newly active input desktop.
-            if unsafe { SetThreadDesktop(hdesk) }.is_ok() {
-                if let Some(prev) = self.attached_hdesk.replace(hdesk) {
-                    // SAFETY: `prev` is no longer the thread's active desktop after SetThreadDesktop.
-                    let _ = unsafe { CloseDesktop(prev) };
+        }
+        if ensure_winsta0_attached() {
+            for &mask in win_input_desktop_access_masks(write_access) {
+                // SAFETY: Retry `OpenInputDesktop` after attaching to `WinSta0`.
+                if let Ok(h) = unsafe {
+                    OpenInputDesktop(
+                        DESKTOP_CONTROL_FLAGS(0),
+                        false,
+                        DESKTOP_ACCESS_FLAGS(mask),
+                    )
+                } {
+                    return Some(h);
                 }
-                self.last_name.clear();
-                self.last_name.extend_from_slice(name_slice);
+            }
+        }
+        None
+    }
+
+    fn query_active_input_desktop_name() -> Option<String> {
+        use windows::Win32::System::StationsAndDesktops::CloseDesktop;
+
+        let h = open_active_input_desktop_with_fallback(false)?;
+        let name = query_desktop_name_win32(h);
+        // SAFETY: Closes transient desktop probe handle.
+        let _ = unsafe { CloseDesktop(h) };
+        name
+    }
+
+    /// Binds the current thread to the active Windows input desktop (`WinSta0\Default` or
+    /// `WinSta0\Winlogon`) and aligns per-thread Per-Monitor DPI V2 AFTER `SetThreadDesktop`.
+    /// Returns `Ok(desktop_name)` if already bound or successfully switched, `Err(last_err)` if
+    /// `SetThreadDesktop` failed (e.g. `ERROR_BUSY 170`, signaling the caller to respawn a fresh
+    /// clean OS thread).
+    fn bind_thread_to_active_input_desktop() -> Result<String, io::Error> {
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, GetThreadDesktop, SetThreadDesktop,
+        };
+
+        let Some(h_input) = open_active_input_desktop_with_fallback(true) else {
+            return Err(io::Error::last_os_error());
+        };
+        let input_name = query_desktop_name_win32(h_input).unwrap_or_default();
+        // SAFETY: Queries current thread's attached desktop name and switches only when needed.
+        let switch_res = unsafe {
+            let cur_desk = GetThreadDesktop(GetCurrentThreadId());
+            let cur_name = cur_desk
+                .ok()
+                .and_then(query_desktop_name_win32)
+                .unwrap_or_default();
+            let res = if !input_name.is_empty() && input_name.eq_ignore_ascii_case(&cur_name) {
+                Ok(())
             } else {
-                // SAFETY: `hdesk` was not attached; close immediately.
-                let _ = unsafe { CloseDesktop(hdesk) };
+                SetThreadDesktop(h_input).map_err(|_| io::Error::last_os_error())
+            };
+            let _ = CloseDesktop(h_input);
+            res
+        };
+        switch_res?;
+        // Align per-thread DPI coordinate space AFTER `SetThreadDesktop` so USER32 never blocks
+        // desktop attachment with `ERROR_BUSY (170)`.
+        // SAFETY: Standard per-thread Win32 DPI awareness context setting.
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        Ok(if input_name.is_empty() {
+            "Active".to_owned()
+        } else {
+            input_name
+        })
+    }
+
+    fn execute_input_cmd_on_thread(
+        cmd: &ElevatedCommand,
+        held_keys: &mut Vec<(u16, bool)>,
+        held_buttons: &mut Vec<u8>,
+    ) -> u64 {
+        match cmd {
+            ElevatedCommand::MoveDelta { dx, dy } => {
+                send_mouse_input(*dx, *dy, 0, MOUSEEVENTF_MOVE)
+            }
+            ElevatedCommand::WarpAbsolute { norm_x, norm_y } => send_mouse_input(
+                *norm_x,
+                *norm_y,
+                0,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            ),
+            ElevatedCommand::Scroll { dx_wheel, dy_wheel } => {
+                let mut failed = 0u64;
+                if *dy_wheel != 0 {
+                    failed = failed.saturating_add(send_mouse_input(
+                        0,
+                        0,
+                        *dy_wheel as u32,
+                        MOUSEEVENTF_WHEEL,
+                    ));
+                }
+                if *dx_wheel != 0 {
+                    failed = failed.saturating_add(send_mouse_input(
+                        0,
+                        0,
+                        *dx_wheel as u32,
+                        MOUSEEVENTF_HWHEEL,
+                    ));
+                }
+                failed
+            }
+            ElevatedCommand::Key {
+                vk,
+                extended,
+                key_up,
+            } => {
+                let failed = send_key_vk(*vk, *extended, *key_up);
+                // Only mutate held tracking after confirmed SendInput success so failed
+                // releases stay tracked and get retried by ReleaseAll / shutdown cleanup.
+                if failed == 0 {
+                    if *key_up {
+                        held_keys.retain(|&(k, ext)| !(k == *vk && ext == *extended));
+                    } else if !held_keys.contains(&(*vk, *extended)) {
+                        held_keys.push((*vk, *extended));
+                    }
+                }
+                failed
+            }
+            ElevatedCommand::MouseButton {
+                button_code,
+                button_up,
+            } => {
+                let failed = send_button_code(*button_code, *button_up);
+                if failed == 0 {
+                    if *button_up {
+                        held_buttons.retain(|&b| b != *button_code);
+                    } else if !held_buttons.contains(button_code) {
+                        held_buttons.push(*button_code);
+                    }
+                }
+                failed
+            }
+            ElevatedCommand::TypeUnicode { utf16_units } => send_unicode_units(utf16_units),
+            ElevatedCommand::ReleaseAll => release_all_held(held_keys, held_buttons),
+            ElevatedCommand::SendSas => {
+                let mut failed = release_all_held(held_keys, held_buttons);
+                if !invoke_send_sas_local() {
+                    failed = failed.saturating_add(1);
+                }
+                failed
+            }
+            ElevatedCommand::Ping | ElevatedCommand::Shutdown => 0,
+        }
+    }
+
+    enum InputDispatchOutcome {
+        Done(u64),
+        NeedRespawn,
+    }
+
+    struct InputDispatchReq {
+        cmd: ElevatedCommand,
+        reply: mpsc::SyncSender<InputDispatchOutcome>,
+    }
+
+    struct DesktopInputWorker {
+        bound_desktop: String,
+        tx: Option<mpsc::SyncSender<InputDispatchReq>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl DesktopInputWorker {
+        fn spawn() -> Option<Self> {
+            let (req_tx, req_rx) = mpsc::sync_channel::<InputDispatchReq>(32);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<String, String>>(1);
+            let handle = std::thread::Builder::new()
+                .name("unbezel-desktop-input".to_owned())
+                .spawn(move || {
+                    let initial_bind = match bind_thread_to_active_input_desktop() {
+                        Ok(name) => {
+                            let _ = ready_tx.send(Ok(name.clone()));
+                            name
+                        }
+                        Err(err) => {
+                            let msg = format!("initial desktop bind failed: {err}");
+                            append_service_diag_log("input", &msg);
+                            let _ = ready_tx.send(Err(msg));
+                            // Continue anyway so commands still attempt SendInput on inherited desktop.
+                            String::new()
+                        }
+                    };
+
+                    let mut bound_desktop = initial_bind;
+                    let mut held_keys: Vec<(u16, bool)> = Vec::with_capacity(16);
+                    let mut held_buttons: Vec<u8> = Vec::with_capacity(8);
+                    let mut last_err_log_at: Option<Instant> = None;
+
+                    while let Ok(req) = req_rx.recv() {
+                        let failed =
+                            execute_input_cmd_on_thread(&req.cmd, &mut held_keys, &mut held_buttons);
+                        if failed == 0 {
+                            let _ = req.reply.send(InputDispatchOutcome::Done(0));
+                            continue;
+                        }
+
+                        let first_err = io::Error::last_os_error();
+                        // On SendInput failure, immediately re-sync active desktop and retry once.
+                        // If `SetThreadDesktop` fails (e.g. `ERROR_BUSY 170` after Default<->Winlogon
+                        // transition), release held keys here and ask dispatcher for a fresh clean thread.
+                        match bind_thread_to_active_input_desktop() {
+                            Ok(new_desk) => {
+                                if !new_desk.eq_ignore_ascii_case(&bound_desktop) {
+                                    append_service_diag_log(
+                                        "input",
+                                        &format!(
+                                            "rebound desktop inline: {bound_desktop} -> {new_desk}"
+                                        ),
+                                    );
+                                    bound_desktop = new_desk;
+                                }
+                                let retry_failed = execute_input_cmd_on_thread(
+                                    &req.cmd,
+                                    &mut held_keys,
+                                    &mut held_buttons,
+                                );
+                                if retry_failed > 0
+                                    && last_err_log_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                {
+                                    last_err_log_at = Some(Instant::now());
+                                    let retry_err = io::Error::last_os_error();
+                                    append_service_diag_log(
+                                        "input",
+                                        &format!(
+                                            "SendInput failed after desktop sync (desktop={bound_desktop} first_err={first_err} retry_err={retry_err})"
+                                        ),
+                                    );
+                                }
+                                let _ = req.reply.send(InputDispatchOutcome::Done(retry_failed));
+                            }
+                            Err(bind_err) => {
+                                append_service_diag_log(
+                                    "input",
+                                    &format!(
+                                        "desktop rebind requires fresh thread (desktop={bound_desktop} send_err={first_err} bind_err={bind_err})"
+                                    ),
+                                );
+                                let _ = release_all_held(&mut held_keys, &mut held_buttons);
+                                let _ = req.reply.send(InputDispatchOutcome::NeedRespawn);
+                                return;
+                            }
+                        }
+                    }
+
+                    let _ = release_all_held(&mut held_keys, &mut held_buttons);
+                })
+                .ok()?;
+
+            let bound_desktop = match ready_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(name)) => name,
+                _ => String::new(),
+            };
+            Some(Self {
+                bound_desktop,
+                tx: Some(req_tx),
+                handle: Some(handle),
+            })
+        }
+
+        fn send_cmd(&self, cmd: ElevatedCommand) -> Option<InputDispatchOutcome> {
+            let tx = self.tx.as_ref()?;
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            tx.send(InputDispatchReq {
+                cmd,
+                reply: reply_tx,
+            })
+            .ok()?;
+            reply_rx.recv_timeout(Duration::from_secs(2)).ok()
+        }
+
+        fn stop(mut self) {
+            self.tx.take();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
             }
         }
     }
 
-    impl Drop for InputDesktopSync {
+    impl Drop for DesktopInputWorker {
         fn drop(&mut self) {
-            if let Some(hdesk) = self.attached_hdesk.take() {
-                // SAFETY: Best-effort cleanup of the last opened desktop handle on thread exit.
-                let _ = unsafe { windows::Win32::System::StationsAndDesktops::CloseDesktop(hdesk) };
+            self.tx.take();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// Supervises a clean dedicated OS input thread bound to the live active input desktop
+    /// (`Default` or `Winlogon`). Automatically respawns onto a fresh thread whenever Windows
+    /// switches desktops or `SetThreadDesktop` reports `ERROR_BUSY (170)`.
+    struct DesktopInputDispatcher {
+        worker: Option<DesktopInputWorker>,
+        last_desktop_check: Instant,
+    }
+
+    impl DesktopInputDispatcher {
+        fn new() -> Self {
+            Self {
+                worker: DesktopInputWorker::spawn(),
+                last_desktop_check: Instant::now(),
+            }
+        }
+
+        fn respawn_worker(&mut self) {
+            if let Some(old) = self.worker.take() {
+                old.stop();
+            }
+            self.worker = DesktopInputWorker::spawn();
+            self.last_desktop_check = Instant::now();
+        }
+
+        fn maybe_refresh_desktop(&mut self) {
+            if self.last_desktop_check.elapsed() < Duration::from_millis(150) {
+                return;
+            }
+            self.last_desktop_check = Instant::now();
+            if let Some(active_name) = query_active_input_desktop_name()
+                && let Some(ref w) = self.worker
+                && !w.bound_desktop.is_empty()
+                && !w.bound_desktop.eq_ignore_ascii_case(&active_name)
+            {
+                append_service_diag_log(
+                    "input",
+                    &format!(
+                        "active input desktop switched ({} -> {active_name}); respawning clean input thread",
+                        w.bound_desktop
+                    ),
+                );
+                self.respawn_worker();
+            }
+        }
+
+        fn dispatch(&mut self, cmd: ElevatedCommand) -> u64 {
+            self.maybe_refresh_desktop();
+            if self.worker.is_none() {
+                self.respawn_worker();
+            }
+            if let Some(ref w) = self.worker {
+                match w.send_cmd(cmd.clone()) {
+                    Some(InputDispatchOutcome::Done(failed)) => return failed,
+                    Some(InputDispatchOutcome::NeedRespawn) | None => {}
+                }
+            }
+            self.respawn_worker();
+            if let Some(ref w) = self.worker
+                && let Some(InputDispatchOutcome::Done(failed)) = w.send_cmd(cmd)
+            {
+                return failed;
+            }
+            1
+        }
+
+        fn shutdown(&mut self) {
+            if let Some(old) = self.worker.take() {
+                old.stop();
             }
         }
     }
@@ -4613,6 +5125,14 @@ mod tests {
             "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x1000;;;AU)"
         );
         assert_eq!(service_stop_event_sddl(), "D:(A;;GA;;;SY)(A;;GA;;;BA)");
+        assert_eq!(
+            win_input_desktop_access_masks(true),
+            &[0x1000_0000, 0x01FF, 0x0089, 0x0081]
+        );
+        assert_eq!(
+            win_input_desktop_access_masks(false),
+            &[0x0001, 0x01FF, 0x1000_0000]
+        );
 
         assert!(is_admin_protected_install_path(
             r"C:\Program Files\Unbezel\unbezel-app.exe",
