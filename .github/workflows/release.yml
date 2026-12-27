@@ -27,9 +27,18 @@ permissions:
 jobs:
   checks-windows:
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
-    uses: ./.github/workflows/ci.yml
-    with:
-      os_matrix: '["windows-latest"]'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Windows clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run Windows tests
+        run: cargo test --locked --workspace
 
   # Consolidate all macOS work (CI checks, darwin-aarch64, darwin-x86_64, and iOS TestFlight)
   # onto a single macOS runner so a release only acquires one macOS runner instead of four.

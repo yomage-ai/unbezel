@@ -20,4 +20,4 @@
 | 本机数据的路径从 `storage::data_dir` 取，隔离实例才不会碰到用户的数据 | `instance.py doctor` 检查控制文件和收件目录，其余靠审查 |
 | 任何事件顺序下，失去焦点的设备都不残留按键 | [focus_properties.rs](crates/unbezel-core/tests/focus_properties.rs) |
 | 只有系统拖放能唤出茶几，按住鼠标选文字不能 | [hub.rs](crates/unbezel-runtime/src/hub.rs) 的手势测试，[drag.rs](crates/unbezel-platform/src/win/drag.rs) 用真实的 `DoDragDrop` 核对系统窗口类名 |
-| clippy 和测试在 Windows、macOS 上通过后才能发版 | [ci.yml](.github/workflows/ci.yml)，[release.yml](.github/workflows/release.yml) 依赖它 |
+| clippy 和测试在 Windows、macOS 上通过后才能发版 | [release.yml](.github/workflows/release.yml) 的 Windows 与 macOS 检查门禁 |
