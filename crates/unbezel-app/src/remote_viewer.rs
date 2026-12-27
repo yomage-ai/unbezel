@@ -1,21 +1,25 @@
-//! Dedicated independent Remote Screen Viewer window (Option 2 architecture).
+//! Dedicated independent Remote Screen Viewer window and shared remote-display surface widgets.
 //!
-//! Decouples live remote screen viewing & interactive control from the main CPUI control center:
-//! - Runs in its own top-level desktop window (`REMOTE_VIEWER_WINDOW`) so it can be resized,
-//!   moved to another display, pinned always-on-top, or toggled fullscreen independently.
+//! Architecture:
+//! - Runs in its own top-level desktop window (`viewer_window()`) and shares all surface fitting,
+//!   hardware cursor rendering, pointer/scroll mapping, quality/telemetry popover, hotkeys menu,
+//!   and on-demand floating IME input pill with `slide_viewport.rs`.
 //! - Supports 0-RTT encrypted USP (`unbezel-stream`) live streaming delivering pre-converted
 //!   opaque RGBA8 `Arc<[u8]>` frames zero-copy straight into `cpui::Bitmap::from_rgba` (zero PNG
-//!   roundtrip, zero UI-thread pixel copy, zero `WebView`), alongside native high-res / `HiDPI`
-//!   presets (`1600`, `2560`, `3840`/原生), live telemetry (`模式 · FPS · 码率 · RTT · FEC · 静默`),
-//!   and pixel-accurate cursor coordinate overlay.
-//! - Preserves legacy manual/polling PNG `CaptureScreen` fallback seamlessly.
+//!   roundtrip, zero UI-thread pixel copy), alongside seamless stream handoff between full-screen
+//!   slide viewport and standalone floating window.
+//! - Preserves legacy manual/polling PNG `CaptureScreen` fallback inside the quality popover.
 
 use std::time::{Duration, Instant};
 
-use cpui::{Bitmap, Color, CursorIcon, IconName, Options, Rect, Sizing, Style, Theme, Ui, Window};
+use cpui::{
+    Align, Bitmap, Color, CursorIcon, IconName, Key, Options, Rect, Side, Sizing, Style, Theme,
+    Ui, Window,
+};
 use unbezel_proto::{ButtonState, KeyCode, MonitorRect, MouseButton, Platform};
 use unbezel_runtime::{StreamTelemetrySnapshot, UspStreamMode};
 
+use crate::a_card_shadow;
 use crate::backend::{ScreenshotFrame, UiCommand, UiTarget, UspUiCursor, UspUiFrame};
 use crate::state::{
     AppSnapshot, format_bitrate_kbps, format_bytes, format_prep_us, format_rtt_us,
@@ -28,6 +32,10 @@ const POINTER_WARP_MIN_INTERVAL: Duration = Duration::from_millis(8);
 const POINTER_WARP_MIN_DELTA_PX: f32 = 0.5;
 /// Canonical logical pixels per 1.0 scroll line unit when translating `cpui` scroll deltas.
 const SCROLL_PIXELS_PER_UNIT: f32 = 36.0;
+/// Single-row standalone viewer header height (logical px).
+pub(crate) const VIEWER_HEADER_HEIGHT: f32 = 46.0;
+/// Dark neutral backdrop for full-bleed remote displays.
+pub(crate) const STAGE_BACKDROP_HEX: u32 = 0x0F131C;
 
 pub(crate) fn viewer_window() -> Window {
     Window::named("unbezel_remote_screen")
@@ -35,8 +43,8 @@ pub(crate) fn viewer_window() -> Window {
 
 pub(crate) fn viewer_window_options(target: Option<&UiTarget>, local_id: &str) -> Options {
     let title = match target {
-        None => "Unbezel — 远程控制".to_owned(),
-        Some(t) => format!("Unbezel 远程控制 — {}", t.display_label(local_id)),
+        None => "Unbezel — 远程画面".to_owned(),
+        Some(t) => format!("Unbezel 远程画面 — {}", t.display_label(local_id)),
     };
     crate::desktop_window(title)
         .size(1120, 720)
@@ -84,9 +92,17 @@ impl StreamResolutionPreset {
             Self::Native4K => 3840,
         }
     }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Standard1600 => "轻量 1600",
+            Self::Qhd2560 => "2K 2560",
+            Self::Native4K => "原生 4K",
+        }
+    }
 }
 
-/// Lifecycle state of an active USP live stream inside the viewer window.
+/// Lifecycle state of an active USP live stream inside a remote viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum UspStreamStatus {
     #[default]
@@ -95,7 +111,7 @@ pub(crate) enum UspStreamStatus {
     Streaming,
 }
 
-/// Decoded remote frame held by the viewer window.
+/// Decoded remote frame held by the viewer or slide viewport.
 #[derive(Debug, Clone)]
 pub(crate) struct DecodedRemoteFrame {
     pub(crate) target: UiTarget,
@@ -131,7 +147,13 @@ pub(crate) struct RemoteCursorState {
     pub(crate) shape_id: u64,
 }
 
-/// Formats the compact USP live telemetry pill (`FPS · 码率 · RTT`).
+/// Formats the compact single-row telemetry pill (`FPS · RTT`, e.g. `60 fps · 1.2 ms`).
+pub(crate) fn format_usp_telemetry_compact(tel: &StreamTelemetrySnapshot) -> String {
+    format!("{:.0} fps · {}", tel.fps.max(0.0), format_rtt_us(tel.rtt_us))
+}
+
+/// Formats the standard USP live telemetry badge (`FPS · 码率 · RTT`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn format_usp_telemetry_badge(tel: &StreamTelemetrySnapshot) -> String {
     format!(
         "{:.0} fps · {} · {}",
@@ -141,8 +163,8 @@ pub(crate) fn format_usp_telemetry_badge(tel: &StreamTelemetrySnapshot) -> Strin
     )
 }
 
-/// Formats secondary live telemetry shown inline on wider viewer windows (FEC, idle ratio, loss,
-/// transport fallback, and receiver frame-prep latency).
+/// Formats secondary live telemetry shown inside the diagnostics popover (transport, loss, FEC,
+/// idle ratio, and receiver frame-prep latency).
 pub(crate) fn format_usp_telemetry_secondary(
     tel: &StreamTelemetrySnapshot,
     include_prep: bool,
@@ -163,8 +185,7 @@ pub(crate) fn format_usp_telemetry_secondary(
     parts.join(" · ")
 }
 
-/// Formats full USP telemetry details for badge hover tooltip so every metric stays inspectable
-/// even in compact 640×420 windows.
+/// Formats full USP telemetry details for hover tooltips & diagnostics summary.
 pub(crate) fn format_usp_telemetry_detail(tel: &StreamTelemetrySnapshot) -> String {
     let idle_pct = (tel.idle_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
     let transport = tel.transport_label();
@@ -221,6 +242,74 @@ pub(crate) fn compute_fitted_surface_size(
     };
     let snap = |v: f32| ((v * scale).floor() / scale).max(1.0);
     (snap(draw_w).min(bound_w), snap(draw_h).min(bound_h))
+}
+
+/// Returns `true` when a portrait/mobile remote display (`h > w`, aspect `< 0.85`) is shown inside a
+/// landscape host viewport, so we can frame it in a sleek rounded phone card instead of black bars.
+pub(crate) fn is_portrait_frame_on_landscape_host(
+    frame_w: u32,
+    frame_h: u32,
+    host_w: f32,
+    host_h: f32,
+) -> bool {
+    if frame_w == 0 || frame_h == 0 || host_w <= 1.0 || host_h <= 1.0 {
+        return false;
+    }
+    let frame_ar = (frame_w as f32) / (frame_h as f32);
+    let host_ar = host_w / host_h;
+    frame_ar < 0.85 && host_ar > 1.15
+}
+
+/// Computes the fitted inner screen size for a centered rounded portrait phone card.
+pub(crate) fn compute_portrait_card_size(
+    frame_w: u32,
+    frame_h: u32,
+    host_w: f32,
+    host_h: f32,
+    scale_factor: f32,
+) -> (f32, f32) {
+    let margin_y = (host_h * 0.075).clamp(24.0, 64.0);
+    let max_h = (host_h - margin_y * 2.0 - 24.0).max(160.0);
+    let max_w = (host_w * 0.48).clamp(160.0, 560.0);
+    compute_fitted_surface_size(frame_w, frame_h, max_w, max_h, scale_factor)
+}
+
+/// Returns whether the synthetic cobalt dot & click ripple should be drawn over the remote surface.
+///
+/// When a remote hardware cursor bitmap is actively rendered and live control is enabled, we
+/// suppress the synthetic dot/crosshair overlay to eliminate triple-cursor clutter. On touch
+/// targets or fallback captures without a remote hardware cursor, the synthetic feedback stays on.
+pub(crate) const fn should_draw_synthetic_cursor(
+    has_remote_hw_cursor: bool,
+    live_control: bool,
+) -> bool {
+    !(has_remote_hw_cursor && live_control)
+}
+
+/// Computes the scaled bitmap & top-left draw rect of the remote hardware cursor (if visible & cached).
+pub(crate) fn compute_remote_cursor_draw(
+    viewer: &RemoteViewerState,
+    frame: &DecodedRemoteFrame,
+    draw_w: f32,
+    draw_h: f32,
+) -> Option<(Bitmap, f32, f32, f32, f32)> {
+    let cur = viewer.remote_cursor?;
+    if !cur.visible {
+        return None;
+    }
+    let shape = viewer.cached_cursor_shape(cur.shape_id)?;
+    let fw = frame.width.max(1) as f32;
+    let fh = frame.height.max(1) as f32;
+    let sx = draw_w / fw;
+    let sy = draw_h / fh;
+    let cursor_scale = sx.min(sy).clamp(0.45, 2.0);
+    let cw = (f32::from(shape.width) * cursor_scale).max(8.0);
+    let ch = (f32::from(shape.height) * cursor_scale).max(8.0);
+    let hx = f32::from(shape.hotspot_x) * cursor_scale;
+    let hy = f32::from(shape.hotspot_y) * cursor_scale;
+    let cx = ((cur.x as f32) * sx - hx).clamp(-cw * 0.5, draw_w - 4.0);
+    let cy = ((cur.y as f32) * sy - hy).clamp(-ch * 0.5, draw_h - 4.0);
+    Some((shape.bitmap.clone(), cx, cy, cw, ch))
 }
 
 /// Maps a CPUI window-logical pointer position over the interactive remote frame `rect` into
@@ -304,7 +393,7 @@ pub(crate) fn convert_cpui_scroll_to_remote(
     }
 }
 
-/// State for the dedicated Remote Control & Screen Viewer window.
+/// State for the dedicated Remote Control & Screen Viewer window (also embedded by `SlideViewportState`).
 #[derive(Debug)]
 pub(crate) struct RemoteViewerState {
     pub(crate) target: Option<UiTarget>,
@@ -319,6 +408,11 @@ pub(crate) struct RemoteViewerState {
     pub(crate) last_pointer_warp_at: Option<Instant>,
     pub(crate) last_pointer_warp_pos: Option<(f32, f32)>,
     pub(crate) bottom_input_focused: bool,
+    pub(crate) ime_open: bool,
+    pub(crate) ime_just_opened: bool,
+    pub(crate) popover_open: bool,
+    pub(crate) hotkeys_open: bool,
+    pub(crate) auto_stream_pending: bool,
     pub(crate) drop_feedback: Option<(String, Instant)>,
     pub(crate) refresh_rate: LiveRefreshRate,
     pub(crate) stream_mode: UspStreamMode,
@@ -364,6 +458,11 @@ impl Default for RemoteViewerState {
             last_pointer_warp_at: None,
             last_pointer_warp_pos: None,
             bottom_input_focused: false,
+            ime_open: false,
+            ime_just_opened: false,
+            popover_open: false,
+            hotkeys_open: false,
+            auto_stream_pending: false,
             drop_feedback: None,
             refresh_rate: LiveRefreshRate::Manual,
             stream_mode: UspStreamMode::HybridAdaptive,
@@ -409,8 +508,77 @@ impl RemoteViewerState {
         self.control_enabled && self.is_remote_target()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn has_active_remote_hw_cursor(&self) -> bool {
+        self.remote_cursor
+            .is_some_and(|cur| cur.visible && self.cached_cursor_shape(cur.shape_id).is_some())
+    }
+
+    pub(crate) fn toggle_ime(&mut self) {
+        self.ime_open = !self.ime_open;
+        if self.ime_open {
+            self.ime_just_opened = true;
+        } else {
+            self.bottom_input_focused = false;
+            self.ime_just_opened = false;
+        }
+    }
+
     pub(crate) fn take_pending_control_release(&mut self) -> Vec<UiCommand> {
         std::mem::take(&mut self.pending_control_release)
+    }
+
+    /// Seamlessly transfers an active USP stream session, decoded frame, hardware cursor cache,
+    /// and playback settings to `dst` without stopping or reconnecting the underlying stream.
+    ///
+    /// Releases transient input holds on `self` and stops any previous unrelated stream on `dst`.
+    #[allow(dead_code)]
+    pub(crate) fn handoff_stream_to(&mut self, dst: &mut Self) -> Vec<UiCommand> {
+        let mut cmds = self.release_all_control_now();
+        cmds.extend(dst.release_all_control_now());
+        // Stop any stale unrelated session on `dst` before adopting `self`'s live stream.
+        let same_session = dst.active_stream_session_id.is_some()
+            && dst.active_stream_session_id == self.active_stream_session_id;
+        if !same_session && let Some(stop_cmd) = dst.stop_stream() {
+            cmds.push(stop_cmd);
+        }
+
+        dst.target = self.target.take();
+        dst.display_index = self.display_index;
+        dst.control_enabled = self.control_enabled;
+        dst.stream_mode = self.stream_mode;
+        dst.resolution_preset = self.resolution_preset;
+        dst.stream_status = self.stream_status;
+        dst.next_stream_request_id = dst.next_stream_request_id.max(self.next_stream_request_id);
+        dst.active_stream_request_id = self.active_stream_request_id;
+        dst.active_stream_session_id = self.active_stream_session_id.take();
+        dst.stream_telemetry = self.stream_telemetry.take();
+        dst.audio_enabled = self.audio_enabled;
+        dst.audio_muted = self.audio_muted;
+        dst.remote_cursor = self.remote_cursor.take();
+        dst.cursor_cache = std::mem::take(&mut self.cursor_cache);
+        dst.last_frame = self.last_frame.take();
+        dst.last_error = self.last_error.take();
+        dst.measured_fps = self.measured_fps;
+        dst.auto_stream_pending = false;
+        dst.ime_open = false;
+        dst.ime_just_opened = false;
+        dst.bottom_input_focused = false;
+        dst.popover_open = false;
+        dst.hotkeys_open = false;
+
+        // Clear source state cleanly without emitting `StopUspStream`.
+        self.stream_status = UspStreamStatus::Idle;
+        self.active_stream_request_id = self.next_stream_request_id;
+        self.next_stream_request_id = self.next_stream_request_id.saturating_add(1);
+        self.auto_stream_pending = false;
+        self.ime_open = false;
+        self.ime_just_opened = false;
+        self.bottom_input_focused = false;
+        self.popover_open = false;
+        self.hotkeys_open = false;
+        self.clear_frame_state();
+        cmds
     }
 
     /// Releases any active OS keyboard passthrough and held mouse buttons immediately, returning
@@ -495,6 +663,7 @@ impl RemoteViewerState {
         let req_id = self.next_stream_request_id;
         self.next_stream_request_id = self.next_stream_request_id.saturating_add(1);
         self.active_stream_request_id = req_id;
+        self.auto_stream_pending = false;
         self.refresh_rate = LiveRefreshRate::Manual;
         self.pending_action_refresh_at = None;
         self.in_flight = false;
@@ -523,6 +692,7 @@ impl RemoteViewerState {
         // can never mutate state or interfere with a subsequent Start attempt.
         self.active_stream_request_id = self.next_stream_request_id;
         self.next_stream_request_id = self.next_stream_request_id.saturating_add(1);
+        self.auto_stream_pending = false;
         self.stream_status = UspStreamStatus::Idle;
         self.stream_telemetry = None;
         self.remote_cursor = None;
@@ -536,6 +706,10 @@ impl RemoteViewerState {
             let stop_cmd = self.stop_stream();
             self.display_index = 0;
             self.control_enabled = matches!(target, UiTarget::Peer(_));
+            self.auto_stream_pending = matches!(target, UiTarget::Peer(_));
+            self.ime_open = false;
+            self.ime_just_opened = false;
+            self.bottom_input_focused = false;
             self.target = Some(target);
             self.type_input.clear();
             self.clear_frame_state();
@@ -559,6 +733,9 @@ impl RemoteViewerState {
             self.target = None;
             let stop_cmd = self.stop_stream();
             self.display_index = 0;
+            self.ime_open = false;
+            self.ime_just_opened = false;
+            self.bottom_input_focused = false;
             self.clear_frame_state();
             self.type_input.clear();
             self.refresh_rate = LiveRefreshRate::Manual;
@@ -747,6 +924,7 @@ impl RemoteViewerState {
         {
             return;
         }
+        self.auto_stream_pending = false;
         self.stream_status = UspStreamStatus::Idle;
         self.active_stream_session_id = None;
         self.stream_telemetry = None;
@@ -801,6 +979,7 @@ impl RemoteViewerState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn on_capture_error(
         &mut self,
         target: Option<&UiTarget>,
@@ -868,7 +1047,10 @@ impl RemoteViewerState {
     }
 }
 
-fn target_monitors_for<'a>(snap: &'a AppSnapshot, target: Option<&UiTarget>) -> &'a [MonitorRect] {
+pub(crate) fn target_monitors_for<'a>(
+    snap: &'a AppSnapshot,
+    target: Option<&UiTarget>,
+) -> &'a [MonitorRect] {
     match target {
         Some(UiTarget::Local) => &snap.local_monitors,
         Some(UiTarget::Peer(id)) => snap
@@ -880,7 +1062,7 @@ fn target_monitors_for<'a>(snap: &'a AppSnapshot, target: Option<&UiTarget>) -> 
     }
 }
 
-fn target_platform_for(snap: &AppSnapshot, target: Option<&UiTarget>) -> Platform {
+pub(crate) fn target_platform_for(snap: &AppSnapshot, target: Option<&UiTarget>) -> Platform {
     match target {
         Some(UiTarget::Peer(id)) => snap
             .connected_peers
@@ -891,24 +1073,67 @@ fn target_platform_for(snap: &AppSnapshot, target: Option<&UiTarget>) -> Platfor
     }
 }
 
-/// Renders the dedicated independent Remote Control & Screen Viewer window UI.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn render_viewer_window(
+pub(crate) fn build_display_options(monitors: &[MonitorRect]) -> Vec<(u32, String)> {
+    monitors
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let tag = if idx == 0 {
+                format!("主屏 {}×{}", m.width, m.height)
+            } else {
+                format!("屏{} {}×{}", idx + 1, m.width, m.height)
+            };
+            (idx as u32, tag)
+        })
+        .collect()
+}
+
+/// Device selector options for the remote viewer header: lists only connected remote peers
+/// without exposing local debug entries to normal users.
+pub(crate) fn build_viewer_target_options(
+    snap: &AppSnapshot,
+    current: Option<&UiTarget>,
+) -> Vec<(Option<UiTarget>, String)> {
+    let mut out = Vec::with_capacity(snap.connected_peers.len() + 2);
+    for peer in snap.connected_peers.iter().filter(|p| p.connected) {
+        let id = peer.device.id.as_str().to_owned();
+        let label = if peer.device.name.trim().is_empty() {
+            id.clone()
+        } else {
+            peer.device.name.clone()
+        };
+        out.push((Some(UiTarget::Peer(id)), label));
+    }
+    if current == Some(&UiTarget::Local) {
+        out.push((Some(UiTarget::Local), snap.local_id().to_owned()));
+    }
+    if current.is_none() || out.is_empty() {
+        out.insert(0, (None, "选择设备".into()));
+    }
+    out
+}
+
+/// Shared target options used by clipboard device switcher in `main.rs`.
+pub(crate) fn build_target_options(snap: &AppSnapshot) -> Vec<(Option<UiTarget>, String)> {
+    let mut out = Vec::with_capacity(1 + snap.connected_peers.len());
+    for peer in snap.connected_peers.iter().filter(|p| p.connected) {
+        let id = peer.device.id.as_str().to_owned();
+        out.push((Some(UiTarget::Peer(id.clone())), format!("{id}（已连接）")));
+    }
+    let local = snap.local_id().to_owned();
+    out.push((Some(UiTarget::Local), format!("{local}（本机）")));
+    out
+}
+
+/// Handles files dragged and dropped onto a remote screen window or slide viewport.
+/// Returns `true` when external files are actively hovering over the viewport for a valid peer.
+pub(crate) fn handle_remote_file_drop(
     ui: &mut Ui<'_>,
     snap: &AppSnapshot,
     viewer: &mut RemoteViewerState,
+    now: Instant,
     commands: &mut Vec<UiCommand>,
-) {
-    if let Some(cmd) = viewer.sync_target_from_snapshot(snap) {
-        commands.push(cmd);
-    }
-    commands.extend(viewer.take_pending_control_release());
-    if let Some(cmd) = viewer.poll_scheduled_capture(ui) {
-        commands.push(cmd);
-    }
-
-    let now = Instant::now();
-    // Handle files dragged & dropped directly into the remote control window.
+) -> bool {
     let dropped_paths: Vec<String> = ui
         .dropped_files()
         .iter()
@@ -931,7 +1156,6 @@ pub(crate) fn render_viewer_window(
         });
         viewer.drop_feedback = Some((format!("已发送 {count} 个文件到 {label}"), now));
     }
-    let file_hover_remote = ui.input().file_hover && drop_recipient.is_some();
     if let Some((_, at)) = viewer.drop_feedback {
         if now.saturating_duration_since(at) > Duration::from_millis(2500) {
             viewer.drop_feedback = None;
@@ -939,595 +1163,776 @@ pub(crate) fn render_viewer_window(
             ui.request_repaint_after(Duration::from_millis(250));
         }
     }
+    ui.input().file_hover && drop_recipient.is_some()
+}
+
+/// Shared segmented `控制 / 仅看` mode toggle capsule matching Unbezel's light design baseline.
+pub(crate) fn render_control_mode_segmented(
+    ui: &mut Ui<'_>,
+    viewer: &mut RemoteViewerState,
+    commands: &mut Vec<UiCommand>,
+) {
+    let theme = ui.theme();
+    let live = viewer.is_live_control_active();
+    let remote = viewer.is_remote_target();
+    let seg_theme = Theme {
+        radius: 8.0,
+        ..theme
+    };
+    ui.row()
+        .p(2)
+        .gap(2)
+        .rounded(10)
+        .bg(theme.muted)
+        .border(1, theme.border)
+        .items_center()
+        .children(|ui| {
+            ui.with_theme(seg_theme, |ui| {
+                let ctrl = ui
+                    .button("控制")
+                    .small()
+                    .disabled(!remote)
+                    .tooltip("开启实时鼠标与键盘控制");
+                let ctrl = if live { ctrl.primary() } else { ctrl.ghost() };
+                if ctrl.clicked() && !viewer.control_enabled {
+                    viewer.control_enabled = true;
+                }
+
+                let view = ui
+                    .button("仅看")
+                    .small()
+                    .tooltip("仅观看远端画面，不发送键鼠事件");
+                let view = if live { view.ghost() } else { view.primary() };
+                if view.clicked() && viewer.control_enabled {
+                    viewer.control_enabled = false;
+                    commands.extend(viewer.release_all_control_now());
+                }
+            });
+        });
+}
+
+/// Shared zero-restart 5ms remote audio mute/unmute icon button.
+pub(crate) fn render_audio_toggle_button(
+    ui: &mut Ui<'_>,
+    viewer: &mut RemoteViewerState,
+    commands: &mut Vec<UiCommand>,
+) {
+    if !viewer.is_remote_target() {
+        return;
+    }
+    let muted = viewer.audio_muted;
+    let label = if muted { "静音" } else { "声音" };
+    let icon = if muted {
+        IconName::VolumeOff
+    } else {
+        IconName::VolumeHigh
+    };
+    let btn = ui
+        .button(label)
+        .icon(icon)
+        .icon_only()
+        .small()
+        .tooltip(if muted {
+            "远端声音已静音（点击即时开启）"
+        } else {
+            "远端声音已开启（点击即时静音）"
+        });
+    let btn = if muted { btn.ghost() } else { btn.outline() };
+    if btn.clicked() {
+        viewer.audio_muted = !viewer.audio_muted;
+        commands.push(UiCommand::SetUspAudioMuted {
+            session_id: viewer.active_stream_session_id,
+            muted: viewer.audio_muted,
+        });
+    }
+}
+
+/// Shared on-demand floating IME text input icon toggle button.
+pub(crate) fn render_ime_toggle_button(ui: &mut Ui<'_>, viewer: &mut RemoteViewerState) {
+    let active = viewer.ime_open;
+    let btn = ui
+        .button("文本输入")
+        .icon(IconName::Font)
+        .icon_only()
+        .small()
+        .disabled(viewer.target.is_none())
+        .tooltip(if active {
+            "关闭底部中文/文本输入框 (Esc)"
+        } else {
+            "打开本地输入法文本输入框"
+        });
+    let btn = if active { btn.primary() } else { btn.ghost() };
+    if btn.clicked() {
+        viewer.toggle_ime();
+    }
+}
+
+/// Shared platform-adaptive hotkeys dropdown menu (includes relative pointer lock,
+/// Windows `Ctrl+Alt+Del` SAS injection, and emergency key release).
+/// Returns `true` while the dropdown menu is open.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_hotkeys_menu_button(
+    ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
+    viewer: &mut RemoteViewerState,
+    compact: bool,
+    commands: &mut Vec<UiCommand>,
+) -> bool {
+    let target_platform = target_platform_for(snap, viewer.target.as_ref());
+    let live = viewer.is_live_control_active();
+    let locked = viewer.relative_pointer_lock;
+    let tip = if locked {
+        "相对指针已锁定（点击打开快捷键或解除锁定，双击 Esc 也可退出）"
+    } else {
+        "快捷键与相对指针锁定"
+    };
+    let btn = ui
+        .button("快捷键")
+        .icon(IconName::Keyboard)
+        .small()
+        .disabled(!live)
+        .tooltip(tip);
+    let btn = if compact { btn.icon_only() } else { btn };
+    let btn = if locked { btn.primary() } else { btn.ghost() };
+    let trigger = btn.response();
+
+    let open = ui
+        .dropdown_menu(&trigger)
+        .children(|ui| {
+            if let Some(target) = viewer.target.clone() {
+                let is_mac = target_platform == Platform::MacOs;
+                let switch_label = if is_mac {
+                    "切换应用 (Cmd+Tab)"
+                } else {
+                    "切换窗口 (Alt+Tab)"
+                };
+                if ui.menu_item(switch_label).clicked() {
+                    commands.push(UiCommand::RemoteHotkey {
+                        target: target.clone(),
+                        modifiers: vec![if is_mac {
+                            KeyCode::MetaLeft
+                        } else {
+                            KeyCode::AltLeft
+                        }],
+                        key: KeyCode::Tab,
+                    });
+                }
+                let launcher_label = if is_mac {
+                    "聚焦搜索 (Cmd+Space)"
+                } else {
+                    "开始菜单 (Win)"
+                };
+                if ui.menu_item(launcher_label).clicked() {
+                    if is_mac {
+                        commands.push(UiCommand::RemoteHotkey {
+                            target: target.clone(),
+                            modifiers: vec![KeyCode::MetaLeft],
+                            key: KeyCode::Space,
+                        });
+                    } else {
+                        commands.push(UiCommand::RemoteHotkey {
+                            target: target.clone(),
+                            modifiers: Vec::new(),
+                            key: KeyCode::MetaLeft,
+                        });
+                    }
+                }
+                let taskmgr_label = if is_mac {
+                    "强制退出 (Cmd+Opt+Esc)"
+                } else {
+                    "任务管理器 (Ctrl+Shift+Esc)"
+                };
+                if ui.menu_item(taskmgr_label).clicked() {
+                    commands.push(UiCommand::RemoteHotkey {
+                        target: target.clone(),
+                        modifiers: if is_mac {
+                            vec![KeyCode::MetaLeft, KeyCode::AltLeft]
+                        } else {
+                            vec![KeyCode::ControlLeft, KeyCode::ShiftLeft]
+                        },
+                        key: KeyCode::Escape,
+                    });
+                }
+                let lock_label = if is_mac {
+                    "锁定屏幕 (Ctrl+Cmd+Q)"
+                } else {
+                    "锁定屏幕 (Win+L)"
+                };
+                if ui.menu_item(lock_label).clicked() {
+                    commands.push(UiCommand::RemoteHotkey {
+                        target: target.clone(),
+                        modifiers: if is_mac {
+                            vec![KeyCode::ControlLeft, KeyCode::MetaLeft]
+                        } else {
+                            vec![KeyCode::MetaLeft]
+                        },
+                        key: if is_mac { KeyCode::KeyQ } else { KeyCode::KeyL },
+                    });
+                }
+                if !is_mac && ui.menu_item("安全选项 (Ctrl+Alt+Del)").clicked() {
+                    commands.push(UiCommand::RemoteHotkey {
+                        target: target.clone(),
+                        modifiers: vec![KeyCode::ControlLeft, KeyCode::AltLeft],
+                        key: KeyCode::Delete,
+                    });
+                }
+
+                ui.separator();
+
+                let rel_label = if viewer.relative_pointer_lock {
+                    "退出相对指针锁定"
+                } else {
+                    "相对指针锁定（3D / 游戏）"
+                };
+                if ui
+                    .menu_item(rel_label)
+                    .icon(if viewer.relative_pointer_lock {
+                        IconName::Unlock
+                    } else {
+                        IconName::Lock
+                    })
+                    .clicked()
+                {
+                    let next = !viewer.relative_pointer_lock;
+                    viewer.relative_pointer_lock = next;
+                    commands.push(UiCommand::SetRemoteWindowRelativeLock {
+                        target: if next { viewer.target.clone() } else { None },
+                        locked: next,
+                    });
+                }
+
+                if ui.menu_item("释放全部按键 (Esc × 2)").clicked() {
+                    commands.extend(viewer.release_all_control_now());
+                    commands.push(UiCommand::EmergencyEscape);
+                }
+            }
+        })
+        .is_some();
+    viewer.hotkeys_open = open;
+    open
+}
+
+/// Shared compact telemetry pill button + rich quality/mode/resolution/diagnostics popover.
+/// Returns `true` while the popover is open.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_telemetry_quality_popover(
+    ui: &mut Ui<'_>,
+    viewer: &mut RemoteViewerState,
+    commands: &mut Vec<UiCommand>,
+) -> bool {
+    let (pill_label, pill_tip, icon) = match viewer.stream_status {
+        UspStreamStatus::Starting => (
+            "连接中…".to_owned(),
+            "正在建立 0-RTT USP 加密实时串流，点击调整画质与模式".to_owned(),
+            IconName::Wifi,
+        ),
+        UspStreamStatus::Streaming => {
+            if let Some(ref tel) = viewer.stream_telemetry {
+                (
+                    format_usp_telemetry_compact(tel),
+                    format_usp_telemetry_detail(tel),
+                    IconName::Wifi,
+                )
+            } else {
+                (
+                    "实时串流".to_owned(),
+                    "点击调整串流模式、分辨率上限或查看诊断信息".to_owned(),
+                    IconName::Wifi,
+                )
+            }
+        }
+        UspStreamStatus::Idle => (
+            "画质".to_owned(),
+            "调整串流模式、分辨率上限或刷新单帧画面".to_owned(),
+            IconName::Settings,
+        ),
+    };
+
+    let trigger = ui
+        .button(&pill_label)
+        .icon(icon)
+        .outline()
+        .small()
+        .tooltip(&pill_tip)
+        .response();
+
+    let open = ui
+        .popover(&trigger)
+        .side(Side::Bottom)
+        .align(Align::End)
+        .w(300)
+        .children(|ui| {
+            let theme = ui.theme();
+            let chip_theme = Theme {
+                radius: 8.0,
+                ..theme
+            };
+            ui.column().w_fill().gap(10).children(|ui| {
+                // Stream mode selector
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text("画面模式").text_sm().font_semibold();
+                    ui.with_theme(chip_theme, |ui| {
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            for (mode, label) in [
+                                (UspStreamMode::HybridAdaptive, "混合自适应"),
+                                (UspStreamMode::UltraLowLatencyVideo, "极速视频"),
+                                (UspStreamMode::SharpDesktop, "锐利办公"),
+                            ] {
+                                let selected = viewer.stream_mode == mode;
+                                let btn = ui.button(label).small().w(Sizing::FILL);
+                                let btn = if selected {
+                                    btn.primary()
+                                } else {
+                                    btn.outline()
+                                };
+                                if btn.clicked() && viewer.stream_mode != mode {
+                                    viewer.stream_mode = mode;
+                                    if viewer.is_usp_active()
+                                        && let Some(cmd) = viewer.start_stream()
+                                    {
+                                        commands.push(cmd);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+
+                // Resolution cap selector
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text("分辨率上限").text_sm().font_semibold();
+                    ui.with_theme(chip_theme, |ui| {
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            for preset in [
+                                StreamResolutionPreset::Native4K,
+                                StreamResolutionPreset::Qhd2560,
+                                StreamResolutionPreset::Standard1600,
+                            ] {
+                                let selected = viewer.resolution_preset == preset;
+                                let btn = ui.button(preset.label()).small().w(Sizing::FILL);
+                                let btn = if selected {
+                                    btn.primary()
+                                } else {
+                                    btn.outline()
+                                };
+                                if btn.clicked() && viewer.resolution_preset != preset {
+                                    viewer.resolution_preset = preset;
+                                    if viewer.is_usp_active()
+                                        && let Some(cmd) = viewer.start_stream()
+                                    {
+                                        commands.push(cmd);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+
+                // Live diagnostics block (FEC, transport, bitrate, GPU CAS, audio, frame meta)
+                ui.separator();
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.row().w_fill().items_center().justify_between().children(|ui| {
+                        ui.text("实时诊断").text_sm().font_semibold();
+                        if viewer.kb_passthrough_active {
+                            ui.badge("键盘直通").primary();
+                        }
+                    });
+                    if let Some(ref tel) = viewer.stream_telemetry {
+                        let primary_line = format!(
+                            "{} ({}) · {:.1} fps · {} · RTT {}",
+                            tel.mode_label,
+                            tel.transport_label(),
+                            tel.fps.max(0.0),
+                            format_bitrate_kbps(tel.bitrate_kbps),
+                            format_rtt_us(tel.rtt_us),
+                        );
+                        ui.text(primary_line).text_sm().mono().truncate();
+
+                        let secondary_line = format_usp_telemetry_secondary(tel, true);
+                        ui.text(secondary_line).text_sm().mono().muted().truncate();
+
+                        let mut hw_parts = Vec::new();
+                        if tel.gpu_zero_copy && tel.gpu_cas_active {
+                            hw_parts.push("Metal GPU CAS".to_owned());
+                        } else if tel.gpu_zero_copy {
+                            hw_parts.push("GPU 零拷贝".to_owned());
+                        }
+                        if tel.audio_active {
+                            hw_parts.push(format!(
+                                "音频 {} 帧 (PLC {})",
+                                tel.audio_frames_rx, tel.audio_plc_frames
+                            ));
+                        }
+                        if !hw_parts.is_empty() {
+                            ui.text(hw_parts.join(" · "))
+                                .text_sm()
+                                .mono()
+                                .muted()
+                                .truncate();
+                        }
+                    } else {
+                        ui.text("尚未收到实时串流遥测").text_sm().muted();
+                    }
+
+                    if let Some(ref frame) = viewer.last_frame {
+                        let hidpi = (frame.width as f32) / (frame.logical_width.max(1) as f32);
+                        let prefix = if frame.display_index > 0 {
+                            format!("屏{} · ", frame.display_index + 1)
+                        } else {
+                            String::new()
+                        };
+                        let meta = if viewer.is_usp_active() {
+                            if hidpi >= 1.45 {
+                                format!("{prefix}{}×{} · {:.1}×", frame.width, frame.height, hidpi)
+                            } else {
+                                format!("{prefix}{}×{}", frame.width, frame.height)
+                            }
+                        } else {
+                            format!(
+                                "{}×{} · {}",
+                                frame.width,
+                                frame.height,
+                                format_bytes(frame.bytes_len as u64)
+                            )
+                        };
+                        ui.text(meta).text_sm().mono().muted().truncate();
+                    }
+                });
+
+                // Legacy single-frame capture & manual reconnect
+                ui.separator();
+                ui.with_theme(chip_theme, |ui| {
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        if ui
+                            .button(if viewer.in_flight {
+                                "获取中…"
+                            } else {
+                                "刷新单帧"
+                            })
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .small()
+                            .w(Sizing::FILL)
+                            .disabled(viewer.in_flight || viewer.target.is_none())
+                            .tooltip("使用单帧截图方式拉取当前画面")
+                            .clicked()
+                            && let Some(cmd) = viewer.request_capture(None)
+                        {
+                            commands.push(cmd);
+                        }
+                        if ui
+                            .button("重新连接")
+                            .outline()
+                            .small()
+                            .w(Sizing::FILL)
+                            .disabled(viewer.target.is_none())
+                            .tooltip("重新协商 0-RTT USP 实时串流")
+                            .clicked()
+                            && let Some(cmd) = viewer.start_stream()
+                        {
+                            commands.push(cmd);
+                        }
+                    });
+                });
+            });
+        })
+        .is_some();
+
+    viewer.popover_open = open;
+    open
+}
+
+/// Renders the on-demand bottom-center floating IME input capsule when `viewer.ime_open` is true.
+/// Enter submits `UiCommand::RemoteType`, Esc closes the capsule. Returns its screen rect so
+/// canvas pointer handling beneath it is cleanly blocked.
+pub(crate) fn render_floating_ime_pill(
+    ui: &mut Ui<'_>,
+    viewer: &mut RemoteViewerState,
+    commands: &mut Vec<UiCommand>,
+) -> Option<Rect> {
+    if !viewer.ime_open {
+        viewer.bottom_input_focused = false;
+        viewer.ime_just_opened = false;
+        return None;
+    }
+
+    if ui.key_pressed(Key::Escape) {
+        viewer.ime_open = false;
+        viewer.ime_just_opened = false;
+        viewer.bottom_input_focused = false;
+        return None;
+    }
+
+    let (win_w, _) = ui.window_size();
+    let pill_w = (win_w - 32.0).clamp(280.0, 520.0);
+    let left = ((win_w - pill_w) * 0.5).max(16.0);
+    let theme = ui.theme();
+    let pill_theme = Theme {
+        radius: 10.0,
+        ..theme
+    };
+
+    let ((), resp) = ui
+        .row()
+        .absolute()
+        .left(left)
+        .bottom(16)
+        .w(pill_w)
+        .px(10)
+        .py(8)
+        .gap(6)
+        .rounded(14)
+        .bg(theme.surface.alpha(0.98))
+        .border(1, theme.border_strong)
+        .shadow(16, 4, a_card_shadow())
+        .items_center()
+        .children_with_response(|ui| {
+            ui.with_theme(pill_theme, |ui| {
+                let input_resp = ui
+                    .text_input(&mut viewer.type_input)
+                    .placeholder("输入文本或中文，Enter 发送，Esc 关闭")
+                    .w(Sizing::FILL)
+                    .small()
+                    .response();
+                if viewer.ime_just_opened {
+                    ui.focus(&input_resp);
+                    viewer.ime_just_opened = false;
+                }
+                viewer.bottom_input_focused = input_resp.focused();
+
+                let send_clicked = ui
+                    .button("发送文本")
+                    .icon(IconName::Send)
+                    .primary()
+                    .small()
+                    .disabled(viewer.target.is_none() || viewer.type_input.is_empty())
+                    .clicked();
+                if (input_resp.submitted() || send_clicked)
+                    && !viewer.type_input.is_empty()
+                    && let Some(target) = viewer.target.clone()
+                {
+                    let text = std::mem::take(&mut viewer.type_input);
+                    commands.push(UiCommand::RemoteType { target, text });
+                    viewer.schedule_post_action_refresh();
+                }
+
+                if ui
+                    .button("关闭输入框")
+                    .icon(IconName::Close)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .tooltip("关闭输入框 (Esc)")
+                    .clicked()
+                {
+                    viewer.ime_open = false;
+                    viewer.bottom_input_focused = false;
+                }
+            });
+        });
+
+    Some(resp.rect())
+}
+
+/// Renders the dedicated independent Remote Control & Screen Viewer window UI.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_viewer_window(
+    ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
+    viewer: &mut RemoteViewerState,
+    commands: &mut Vec<UiCommand>,
+) {
+    if let Some(cmd) = viewer.sync_target_from_snapshot(snap) {
+        commands.push(cmd);
+    }
+    commands.extend(viewer.take_pending_control_release());
+    if viewer.auto_stream_pending
+        && viewer.is_remote_target()
+        && !viewer.is_usp_active()
+        && viewer.last_error.is_none()
+        && let Some(cmd) = viewer.start_stream()
+    {
+        commands.push(cmd);
+    }
+    if let Some(cmd) = viewer.poll_scheduled_capture(ui) {
+        commands.push(cmd);
+    }
+
+    let now = Instant::now();
+    let file_hover_remote = handle_remote_file_drop(ui, snap, viewer, now, commands);
 
     let title = match &viewer.target {
-        None => "Unbezel — 远程控制".to_owned(),
-        Some(t) => format!("Unbezel 远程控制 — {}", t.display_label(snap.local_id())),
+        None => "Unbezel — 远程画面".to_owned(),
+        Some(t) => format!("Unbezel 远程画面 — {}", t.display_label(snap.local_id())),
     };
     ui.set_title(&title);
 
     let theme = ui.theme();
     let pill_theme = Theme {
-        radius: 14.0,
+        radius: 10.0,
         ..theme
     };
     let (win_w, win_h) = ui.window_size();
     let compact = win_w < 820.0;
-    let mut targets = build_target_options(snap);
-    if viewer.target.is_none() {
-        targets.insert(0, (None, "请选择设备".into()));
-    }
+    let targets = build_viewer_target_options(snap, viewer.target.as_ref());
     let monitors = target_monitors_for(snap, viewer.target.as_ref());
-    let display_options: Vec<(u32, String)> = monitors
-        .iter()
-        .enumerate()
-        .map(|(idx, m)| {
-            let tag = if idx == 0 {
-                format!("主屏 {}×{}", m.width, m.height)
-            } else {
-                format!("屏{} {}×{}", idx + 1, m.width, m.height)
-            };
-            (idx as u32, tag)
-        })
-        .collect();
-    let target_platform = target_platform_for(snap, viewer.target.as_ref());
-    let stream_mode_options = [
-        (UspStreamMode::HybridAdaptive, "混合自适应"),
-        (UspStreamMode::UltraLowLatencyVideo, "极速视频"),
-        (UspStreamMode::SharpDesktop, "锐利办公"),
-    ];
-    let resolution_options = [
-        (StreamResolutionPreset::Native4K, "原生 4K"),
-        (StreamResolutionPreset::Qhd2560, "2K 2560"),
-        (StreamResolutionPreset::Standard1600, "轻量 1600"),
-    ];
+    let display_options = build_display_options(monitors);
 
     ui.column()
         .w_fill()
         .h_fill()
-        .bg(Color::hex(0x131722))
+        .bg(Color::hex(STAGE_BACKDROP_HEX))
         .children(|ui| {
-            // Light capsule header (two clean compact rows so 640x420 never overflows)
-            ui.column()
+            // Single clean 46px light header row
+            ui.row()
                 .w_fill()
-                .px(if compact { 12 } else { 14 })
-                .py(if compact { 6 } else { 8 })
-                .gap(6)
+                .h(VIEWER_HEADER_HEIGHT)
+                .px(if compact { 10 } else { 14 })
+                .gap(if compact { 4 } else { 8 })
                 .bg(theme.surface)
+                .items_center()
                 .children(|ui| {
                     ui.with_theme(pill_theme, |ui| {
-                        // Row 1: Target, multi-display picker, live control toggle, hotkeys, manual capture, pin & fullscreen
-                        ui.row()
-                            .w_fill()
-                            .gap(if compact { 6 } else { 8 })
-                            .items_center()
-                            .children(|ui| {
-                                if !compact {
-                                    ui.text("设备").text_sm().muted();
-                                }
-                                let prev_target = viewer.target.clone();
-                                if ui
-                                    .select(&mut viewer.target, &targets)
-                                    .small()
-                                    .w(if compact { 140 } else { 180 })
-                                    .changed()
-                                    && viewer.target != prev_target
-                                {
-                                    commands.extend(viewer.release_all_control_now());
-                                    if let Some(stop_cmd) = viewer.stop_stream() {
-                                        commands.push(stop_cmd);
-                                    }
-                                    viewer.display_index = 0;
-                                    viewer.control_enabled = viewer.is_remote_target();
-                                    viewer.type_input.clear();
-                                    viewer.clear_frame_state();
-                                    if viewer.is_remote_target() {
-                                        if let Some(cmd) = viewer.start_stream() {
-                                            commands.push(cmd);
-                                        }
-                                    } else if let Some(cmd) = viewer.request_capture(None) {
-                                        commands.push(cmd);
-                                    }
-                                }
-
-                                if display_options.len() >= 2
-                                    && ui
-                                        .select(&mut viewer.display_index, &display_options)
-                                        .small()
-                                        .w(if compact { 96 } else { 122 })
-                                        .changed()
-                                    && viewer.is_usp_active()
-                                    && let Some(cmd) = viewer.start_stream()
-                                {
+                        let prev_target = viewer.target.clone();
+                        if ui
+                            .select(&mut viewer.target, &targets)
+                            .small()
+                            .w(if compact { 104 } else { 164 })
+                            .changed()
+                            && viewer.target != prev_target
+                        {
+                            commands.extend(viewer.release_all_control_now());
+                            if let Some(stop_cmd) = viewer.stop_stream() {
+                                commands.push(stop_cmd);
+                            }
+                            viewer.display_index = 0;
+                            viewer.control_enabled = viewer.is_remote_target();
+                            viewer.ime_open = false;
+                            viewer.ime_just_opened = false;
+                            viewer.bottom_input_focused = false;
+                            viewer.type_input.clear();
+                            viewer.clear_frame_state();
+                            if viewer.is_remote_target() {
+                                if let Some(cmd) = viewer.start_stream() {
                                     commands.push(cmd);
                                 }
+                            } else if let Some(cmd) = viewer.request_capture(None) {
+                                commands.push(cmd);
+                            }
+                        }
 
-                                let control_btn = ui
-                                    .button(if viewer.is_live_control_active() {
-                                        "可控制"
-                                    } else {
-                                        "仅查看"
-                                    })
-                                    .small()
-                                    .disabled(!viewer.is_remote_target())
-                                    .tooltip(if viewer.is_live_control_active() {
-                                        "实时键鼠控制已开启（点击切换为只读查看）"
-                                    } else {
-                                        "仅查看画面，不发送鼠标和键盘事件"
-                                    });
-                                let control_btn = if viewer.is_live_control_active() {
-                                    control_btn.primary()
-                                } else {
-                                    control_btn.outline()
-                                };
-                                if control_btn.clicked() {
-                                    viewer.control_enabled = !viewer.control_enabled;
-                                    if !viewer.control_enabled {
-                                        commands.extend(viewer.release_all_control_now());
-                                    }
-                                }
+                        if display_options.len() >= 2
+                            && ui
+                                .select(&mut viewer.display_index, &display_options)
+                                .small()
+                                .w(if compact { 84 } else { 116 })
+                                .changed()
+                            && viewer.is_usp_active()
+                            && let Some(cmd) = viewer.start_stream()
+                        {
+                            commands.push(cmd);
+                        }
 
-                                if viewer.is_remote_target() {
-                                    let lock_label = if viewer.relative_pointer_lock {
-                                        if compact { "锁定" } else { "锁定中" }
-                                    } else if compact {
-                                        "相对"
-                                    } else {
-                                        "相对指针"
-                                    };
-                                    let lock_btn = ui
-                                        .button(lock_label)
-                                        .small()
-                                        .disabled(!viewer.is_live_control_active())
-                                        .tooltip(if viewer.relative_pointer_lock {
-                                            "相对指针已锁定（原生鼠标增量，双击 Esc 或点击退出）"
-                                        } else {
-                                            "相对指针锁定模式（适用于 3D/全屏游戏，双击 Esc 退出）"
-                                        });
-                                    let lock_btn = if viewer.relative_pointer_lock {
-                                        lock_btn.primary()
-                                    } else {
-                                        lock_btn.outline()
-                                    };
-                                    if lock_btn.clicked() {
-                                        let next = !viewer.relative_pointer_lock;
-                                        viewer.relative_pointer_lock = next;
-                                        commands.push(UiCommand::SetRemoteWindowRelativeLock {
-                                            target: if next { viewer.target.clone() } else { None },
-                                            locked: next,
-                                        });
-                                    }
-                                }
+                        render_control_mode_segmented(ui, viewer, commands);
 
-                                let hotkey_trigger = ui
-                                    .button("快捷键")
-                                    .outline()
-                                    .small()
-                                    .disabled(!viewer.is_live_control_active())
-                                    .tooltip("向远端发送系统组合键")
-                                    .response();
-                                ui.dropdown_menu(&hotkey_trigger).children(|ui| {
-                                    if let Some(target) = viewer.target.clone() {
-                                        let is_mac = target_platform == Platform::MacOs;
-                                        let switch_label = if is_mac {
-                                            "切换应用 (Cmd+Tab)"
-                                        } else {
-                                            "切换窗口 (Alt+Tab)"
-                                        };
-                                        if ui.menu_item(switch_label).clicked() {
-                                            commands.push(UiCommand::RemoteHotkey {
-                                                target: target.clone(),
-                                                modifiers: vec![if is_mac {
-                                                    KeyCode::MetaLeft
-                                                } else {
-                                                    KeyCode::AltLeft
-                                                }],
-                                                key: KeyCode::Tab,
-                                            });
-                                        }
-                                        let launcher_label = if is_mac {
-                                            "聚焦搜索 (Cmd+Space)"
-                                        } else {
-                                            "开始菜单 (Win)"
-                                        };
-                                        if ui.menu_item(launcher_label).clicked() {
-                                            if is_mac {
-                                                commands.push(UiCommand::RemoteHotkey {
-                                                    target: target.clone(),
-                                                    modifiers: vec![KeyCode::MetaLeft],
-                                                    key: KeyCode::Space,
-                                                });
-                                            } else {
-                                                commands.push(UiCommand::RemoteHotkey {
-                                                    target: target.clone(),
-                                                    modifiers: Vec::new(),
-                                                    key: KeyCode::MetaLeft,
-                                                });
-                                            }
-                                        }
-                                        let taskmgr_label = if is_mac {
-                                            "强制退出 (Cmd+Opt+Esc)"
-                                        } else {
-                                            "任务管理器 (Ctrl+Shift+Esc)"
-                                        };
-                                        if ui.menu_item(taskmgr_label).clicked() {
-                                            commands.push(UiCommand::RemoteHotkey {
-                                                target: target.clone(),
-                                                modifiers: if is_mac {
-                                                    vec![KeyCode::MetaLeft, KeyCode::AltLeft]
-                                                } else {
-                                                    vec![KeyCode::ControlLeft, KeyCode::ShiftLeft]
-                                                },
-                                                key: KeyCode::Escape,
-                                            });
-                                        }
-                                        let lock_label = if is_mac {
-                                            "锁定屏幕 (Ctrl+Cmd+Q)"
-                                        } else {
-                                            "锁定屏幕 (Win+L)"
-                                        };
-                                        if ui.menu_item(lock_label).clicked() {
-                                            commands.push(UiCommand::RemoteHotkey {
-                                                target: target.clone(),
-                                                modifiers: if is_mac {
-                                                    vec![KeyCode::ControlLeft, KeyCode::MetaLeft]
-                                                } else {
-                                                    vec![KeyCode::MetaLeft]
-                                                },
-                                                key: if is_mac { KeyCode::KeyQ } else { KeyCode::KeyL },
-                                            });
-                                        }
-                                        if !is_mac && ui.menu_item("安全选项 (Ctrl+Alt+Del)").clicked() {
-                                            commands.push(UiCommand::RemoteHotkey {
-                                                target: target.clone(),
-                                                modifiers: vec![
-                                                    KeyCode::ControlLeft,
-                                                    KeyCode::AltLeft,
-                                                ],
-                                                key: KeyCode::Delete,
-                                            });
-                                        }
-                                        if ui.menu_item("释放全部按键").clicked() {
-                                            commands.extend(viewer.release_all_control_now());
-                                            commands.push(UiCommand::EmergencyEscape);
-                                        }
-                                    }
-                                });
+                        ui.spacer();
 
-                                if ui
-                                    .button(if viewer.in_flight {
-                                        "获取中…"
-                                    } else {
-                                        "刷新画面"
-                                    })
-                                    .outline()
-                                    .small()
-                                    .disabled(viewer.in_flight || viewer.target.is_none())
-                                    .clicked()
-                                    && let Some(cmd) = viewer.request_capture(None)
-                                {
-                                    commands.push(cmd);
-                                }
+                        render_telemetry_quality_popover(ui, viewer, commands);
+                        render_audio_toggle_button(ui, viewer, commands);
+                        render_ime_toggle_button(ui, viewer);
+                        render_hotkeys_menu_button(ui, snap, viewer, compact, commands);
 
-                                ui.spacer();
+                        let pin_label = if viewer.always_on_top {
+                            "取消置顶"
+                        } else {
+                            "置顶"
+                        };
+                        let pin = ui
+                            .button(pin_label)
+                            .icon(IconName::Pin)
+                            .icon_only()
+                            .small()
+                            .tooltip(pin_label);
+                        let pin = if viewer.always_on_top {
+                            pin.primary()
+                        } else {
+                            pin.ghost()
+                        };
+                        if pin.clicked() {
+                            viewer.always_on_top = !viewer.always_on_top;
+                            ui.set_always_on_top(viewer.always_on_top);
+                        }
 
-                                let pin_label = if viewer.always_on_top {
-                                    "取消置顶"
-                                } else {
-                                    "置顶"
-                                };
-                                let pin = ui
-                                    .button(pin_label)
-                                    .icon(IconName::Pin)
-                                    .icon_only()
-                                    .small()
-                                    .tooltip(pin_label);
-                                let pin = if viewer.always_on_top {
-                                    pin.primary()
-                                } else {
-                                    pin.ghost()
-                                };
-                                if pin.clicked() {
-                                    viewer.always_on_top = !viewer.always_on_top;
-                                    ui.set_always_on_top(viewer.always_on_top);
-                                }
-
-                                let (icon, label) = if viewer.fullscreen {
-                                    (IconName::Shrink, "退出全屏")
-                                } else {
-                                    (IconName::Expand, "全屏")
-                                };
-                                if ui
-                                    .button(label)
-                                    .icon(icon)
-                                    .icon_only()
-                                    .ghost()
-                                    .small()
-                                    .tooltip(label)
-                                    .clicked()
-                                {
-                                    viewer.fullscreen = !viewer.fullscreen;
-                                    ui.set_fullscreen(viewer.fullscreen);
-                                }
-                            });
-
-                        // Row 2: USP live stream toggle, mode & resolution cap selectors, live telemetry & meta
-                        ui.row()
-                            .w_fill()
-                            .gap(if compact { 6 } else { 8 })
-                            .items_center()
-                            .children(|ui| {
-                                if viewer.is_usp_active() {
-                                    if ui.button("停止串流").danger().small().clicked()
-                                        && let Some(cmd) = viewer.stop_stream()
-                                    {
-                                        commands.push(cmd);
-                                    }
-                                } else if ui
-                                    .button("开启极速串流")
-                                    .primary()
-                                    .small()
-                                    .disabled(viewer.target.is_none())
-                                    .clicked()
-                                    && let Some(cmd) = viewer.start_stream()
-                                {
-                                    commands.push(cmd);
-                                }
-
-                                if ui
-                                    .select(&mut viewer.stream_mode, &stream_mode_options)
-                                    .small()
-                                    .w(if compact { 96 } else { 112 })
-                                    .changed()
-                                    && viewer.is_usp_active()
-                                    && let Some(cmd) = viewer.start_stream()
-                                {
-                                    commands.push(cmd);
-                                }
-
-                                if ui
-                                    .select(&mut viewer.resolution_preset, &resolution_options)
-                                    .small()
-                                    .w(if compact { 84 } else { 94 })
-                                    .changed()
-                                    && viewer.is_usp_active()
-                                    && let Some(cmd) = viewer.start_stream()
-                                {
-                                    commands.push(cmd);
-                                }
-
-                                if viewer.is_remote_target() {
-                                    let muted = viewer.audio_muted;
-                                    let audio_label = if muted { "静音" } else { "声音" };
-                                    let audio_btn = ui
-                                        .button(audio_label)
-                                        .small()
-                                        .tooltip(if muted {
-                                            "远端系统音频已静音（点击开启 5ms 低延迟声音）"
-                                        } else {
-                                            "远端 5ms 系统音频已开启（点击即时静音）"
-                                        });
-                                    let audio_btn = if muted {
-                                        audio_btn.outline()
-                                    } else {
-                                        audio_btn.primary()
-                                    };
-                                    if audio_btn.clicked() {
-                                        viewer.audio_muted = !viewer.audio_muted;
-                                        commands.push(UiCommand::SetUspAudioMuted {
-                                            session_id: viewer.active_stream_session_id,
-                                            muted: viewer.audio_muted,
-                                        });
-                                    }
-                                }
-
-                                if viewer.kb_passthrough_active && win_w >= 820.0 {
-                                    ui.badge("键盘直通")
-                                        .primary()
-                                        .tooltip("物理按键与快捷键直达远端，双击 Esc 立即释放");
-                                }
-
-                                match viewer.stream_status {
-                                    UspStreamStatus::Starting => {
-                                        ui.badge("连接串流中…").primary();
-                                    }
-                                    UspStreamStatus::Streaming => {
-                                        if let Some(ref tel) = viewer.stream_telemetry {
-                                            ui.badge(format_usp_telemetry_badge(tel))
-                                                .success()
-                                                .tooltip(format_usp_telemetry_detail(tel));
-                                            if win_w >= 900.0 {
-                                                ui.text(format_usp_telemetry_secondary(
-                                                    tel,
-                                                    win_w >= 1080.0,
-                                                ))
-                                                .text_sm()
-                                                .mono()
-                                                .muted()
-                                                .truncate();
-                                            }
-                                        } else {
-                                            ui.badge("极速串流中").success();
-                                        }
-                                    }
-                                    UspStreamStatus::Idle => {
-                                        if win_w >= 840.0 {
-                                            ui.text("USP 0-RTT 低延迟远控 · 支持拖入文件")
-                                                .text_sm()
-                                                .muted()
-                                                .truncate();
-                                        }
-                                    }
-                                }
-
-                                ui.spacer();
-
-                                if win_w >= 980.0
-                                    && let Some((hx, hy)) = viewer.hover_coords
-                                {
-                                    ui.badge(format!("({hx:.0}, {hy:.0})")).primary();
-                                }
-
-                                if win_w >= 800.0
-                                    && let Some(ref frame) = viewer.last_frame
-                                {
-                                    let meta = if viewer.is_usp_active() {
-                                        let hidpi = (frame.width as f32)
-                                            / (frame.logical_width.max(1) as f32);
-                                        let prefix = if frame.display_index > 0 {
-                                            format!("屏{} · ", frame.display_index + 1)
-                                        } else {
-                                            String::new()
-                                        };
-                                        if hidpi >= 1.45 {
-                                            format!(
-                                                "{prefix}{}×{} · {:.1}×",
-                                                frame.width, frame.height, hidpi
-                                            )
-                                        } else {
-                                            format!("{prefix}{}×{}", frame.width, frame.height)
-                                        }
-                                    } else if viewer.measured_fps >= 0.8
-                                        && viewer.refresh_rate != LiveRefreshRate::Manual
-                                    {
-                                        format!(
-                                            "{}×{} · {:.1} fps · {}",
-                                            frame.width,
-                                            frame.height,
-                                            viewer.measured_fps,
-                                            format_bytes(frame.bytes_len as u64)
-                                        )
-                                    } else {
-                                        format!(
-                                            "{}×{} · {}",
-                                            frame.width,
-                                            frame.height,
-                                            format_bytes(frame.bytes_len as u64)
-                                        )
-                                    };
-                                    ui.text(meta).text_sm().mono().muted().truncate();
-                                }
-                            });
+                        let (icon, label) = if viewer.fullscreen {
+                            (IconName::Shrink, "退出全屏")
+                        } else {
+                            (IconName::Expand, "全屏")
+                        };
+                        if ui
+                            .button(label)
+                            .icon(icon)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip(label)
+                            .clicked()
+                        {
+                            viewer.fullscreen = !viewer.fullscreen;
+                            ui.set_fullscreen(viewer.fullscreen);
+                        }
                     });
                 });
 
             ui.separator();
 
-            // Interactive dark neutral showcase viewport so light remote displays stand out sharply
-            let err_h = if viewer.last_error.is_some() || viewer.drop_feedback.is_some() {
-                44.0
-            } else {
-                0.0
-            };
-            let header_and_footer_h = if compact { 154.0 } else { 164.0 };
-            let viewport_w = (win_w - 28.0).max(240.0);
-            let viewport_h = (win_h - header_and_footer_h - err_h).max(110.0);
+            // Full-height dark showcase viewport with floating status/drop banners & on-demand IME pill
+            let stage_w = win_w.max(240.0);
+            let stage_h = (win_h - VIEWER_HEADER_HEIGHT - 1.0).max(120.0);
+            let mut overlay_rects: Vec<Rect> = Vec::new();
+            let overlays_open = viewer.popover_open || viewer.hotkeys_open;
 
-            ui.container(
-                Style::column()
-                    .w_fill()
-                    .h(Sizing::FILL)
-                    .p(if compact { 10 } else { 14 })
-                    .items_center()
-                    .justify_center(),
-            )
-            .children(|ui| {
-                if let Some((ref msg, _)) = viewer.drop_feedback {
-                    ui.row()
-                        .w_fill()
-                        .px(12)
-                        .py(8)
-                        .gap(8)
-                        .rounded(10)
-                        .bg(Color::hex(0x172554))
-                        .border(1, theme.accent)
-                        .items_center()
-                        .children(|ui| {
-                            ui.icon(IconName::Check)
-                                .size(16)
-                                .text_color(Color::hex(0x93C5FD));
-                            ui.text(msg)
-                                .text_sm()
-                                .text_color(Color::hex(0xDBEAFE))
-                                .w(Sizing::FILL)
-                                .truncate();
-                        });
-                } else if file_hover_remote
-                    && let Some(ref target) = viewer.target
-                {
-                    let tip = format!("松手发送文件到 {}", target.display_label(snap.local_id()));
-                    ui.row()
-                        .w_fill()
-                        .px(12)
-                        .py(8)
-                        .gap(8)
-                        .rounded(10)
-                        .bg(Color::hex(0x1E3A8A))
-                        .border(1, theme.accent)
-                        .items_center()
-                        .children(|ui| {
-                            ui.icon(IconName::Upload)
-                                .size(16)
-                                .text_color(Color::hex(0xBFDBFE));
-                            ui.text(&tip)
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(Color::hex(0xEFF6FF))
-                                .w(Sizing::FILL)
-                                .truncate();
-                        });
-                }
-
-                render_interactive_frame_surface(
-                    ui, snap, viewer, viewport_w, viewport_h, commands,
-                );
-            });
-
-            ui.separator();
-
-            // Bottom quick IME text input & focus release capsule bar
-            ui.row()
+            ui.stack()
                 .w_fill()
-                .px(if compact { 12 } else { 14 })
-                .py(if compact { 8 } else { 10 })
-                .gap(8)
-                .bg(theme.surface)
-                .items_center()
+                .h(Sizing::FILL)
+                .bg(Color::hex(STAGE_BACKDROP_HEX))
                 .children(|ui| {
-                    ui.with_theme(pill_theme, |ui| {
-                        let input_resp = ui
-                            .text_input(&mut viewer.type_input)
-                            .placeholder("本地输入法发送文本，按 Enter 提交（直通模式直接打字即可）")
-                            .w(Sizing::FILL)
-                            .small()
-                            .response();
-                        viewer.bottom_input_focused = input_resp.focused();
-                        let send_clicked = ui
-                            .button("发送文本")
-                            .primary()
-                            .small()
-                            .disabled(viewer.target.is_none())
-                            .clicked();
-                        if (input_resp.submitted() || send_clicked)
-                            && !viewer.type_input.is_empty()
-                            && let Some(target) = viewer.target.clone()
-                        {
-                            let text = std::mem::take(&mut viewer.type_input);
-                            commands.push(UiCommand::RemoteType { target, text });
-                            viewer.schedule_post_action_refresh();
-                        }
-                        if ui.button("收回焦点").outline().small().clicked() {
-                            commands.extend(viewer.release_all_control_now());
-                            commands.push(UiCommand::EmergencyEscape);
-                        }
-                    });
+                    let pointer_blocked = overlays_open
+                        || (viewer.ime_open
+                            && ui.pointer().is_some_and(|(_, py)| py >= win_h - 86.0));
+                    render_remote_frame_stage(
+                        ui,
+                        snap,
+                        viewer,
+                        stage_w,
+                        stage_h,
+                        if compact { 8.0 } else { 12.0 },
+                        false,
+                        pointer_blocked,
+                        commands,
+                    );
+
+                    // Top floating file-drop or stale-frame error toast inside the stage
+                    render_stage_top_banners(
+                        ui,
+                        snap,
+                        viewer,
+                        file_hover_remote,
+                        &mut overlay_rects,
+                        commands,
+                    );
+
+                    // On-demand bottom floating IME input capsule
+                    if let Some(ime_rect) = render_floating_ime_pill(ui, viewer, commands) {
+                        overlay_rects.push(ime_rect);
+                    }
                 });
         });
 
     sync_remote_window_keyboard_passthrough(ui, viewer, commands);
 }
 
-fn sync_remote_window_keyboard_passthrough(
+/// Synchronizes OS-level physical keyboard passthrough & safety releases for an active remote window.
+pub(crate) fn sync_remote_window_keyboard_passthrough(
     ui: &Ui<'_>,
     viewer: &mut RemoteViewerState,
     commands: &mut Vec<UiCommand>,
@@ -1544,8 +1949,10 @@ fn sync_remote_window_keyboard_passthrough(
             locked: false,
         });
     }
-    let want_kb =
-        focused && viewer.is_live_control_active() && !viewer.bottom_input_focused;
+    let want_kb = focused
+        && viewer.is_live_control_active()
+        && !viewer.bottom_input_focused
+        && !viewer.ime_open;
     let desired_target = if want_kb { viewer.target.clone() } else { None };
     if want_kb != viewer.kb_passthrough_active
         || (want_kb && viewer.kb_passthrough_target != desired_target)
@@ -1559,53 +1966,216 @@ fn sync_remote_window_keyboard_passthrough(
     }
 }
 
-fn render_viewer_empty_stage(
+/// Renders non-blocking floating drop or stale-frame error notices at the top of the stage.
+pub(crate) fn render_stage_top_banners(
+    ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
+    viewer: &mut RemoteViewerState,
+    file_hover_remote: bool,
+    overlay_rects: &mut Vec<Rect>,
+    commands: &mut Vec<UiCommand>,
+) {
+    let theme = ui.theme();
+    let (win_w, _) = ui.window_size();
+    let banner_w = (win_w - 32.0).clamp(240.0, 560.0);
+    let left = ((win_w - banner_w) * 0.5).max(16.0);
+
+    if let Some((ref msg, _)) = viewer.drop_feedback {
+        let ((), resp) = ui
+            .row()
+            .absolute()
+            .top(12)
+            .left(left)
+            .w(banner_w)
+            .px(12)
+            .py(8)
+            .gap(8)
+            .rounded(12)
+            .bg(Color::hex(0x172554).alpha(0.95))
+            .border(1, theme.accent)
+            .items_center()
+            .children_with_response(|ui| {
+                ui.icon(IconName::Check)
+                    .size(16)
+                    .text_color(Color::hex(0x93C5FD));
+                ui.text(msg)
+                    .text_sm()
+                    .text_color(Color::hex(0xDBEAFE))
+                    .w(Sizing::FILL)
+                    .truncate();
+            });
+        overlay_rects.push(resp.rect());
+    } else if file_hover_remote
+        && let Some(ref target) = viewer.target
+    {
+        let tip = format!("松手发送文件到 {}", target.display_label(snap.local_id()));
+        let ((), resp) = ui
+            .row()
+            .absolute()
+            .top(12)
+            .left(left)
+            .w(banner_w)
+            .px(12)
+            .py(8)
+            .gap(8)
+            .rounded(12)
+            .bg(Color::hex(0x1E3A8A).alpha(0.95))
+            .border(1, theme.accent)
+            .items_center()
+            .children_with_response(|ui| {
+                ui.icon(IconName::Upload)
+                    .size(16)
+                    .text_color(Color::hex(0xBFDBFE));
+                ui.text(&tip)
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(Color::hex(0xEFF6FF))
+                    .w(Sizing::FILL)
+                    .truncate();
+            });
+        overlay_rects.push(resp.rect());
+    } else if viewer.last_frame.is_some()
+        && let Some(err) = viewer.last_error.clone()
+    {
+        let can_retry = !viewer.is_usp_active() && viewer.target.is_some();
+        let mut retry_clicked = false;
+        let ((), resp) = ui
+            .row()
+            .absolute()
+            .top(12)
+            .left(left)
+            .w(banner_w)
+            .px(12)
+            .py(8)
+            .gap(8)
+            .rounded(12)
+            .bg(Color::hex(0x3B151D).alpha(0.96))
+            .border(1, Color::hex(0x7F1D1D))
+            .items_center()
+            .children_with_response(|ui| {
+                ui.icon(IconName::Warning)
+                    .size(16)
+                    .text_color(Color::hex(0xFCA5A5));
+                ui.text(&err)
+                    .text_sm()
+                    .text_color(Color::hex(0xFEE2E2))
+                    .aria_role(cpui::accesskit::Role::Alert)
+                    .aria_label(&err)
+                    .tooltip(&err)
+                    .w(Sizing::FILL)
+                    .truncate();
+                if can_retry && ui.button("重新连接").primary().small().clicked() {
+                    retry_clicked = true;
+                }
+            });
+        overlay_rects.push(resp.rect());
+        if retry_clicked && let Some(cmd) = viewer.start_stream() {
+            commands.push(cmd);
+        }
+    }
+}
+
+/// Clean centered status/retry card shown when no frame is yet available.
+pub(crate) fn render_remote_status_card(
     ui: &mut Ui<'_>,
     viewer: &mut RemoteViewerState,
     commands: &mut Vec<UiCommand>,
 ) {
     let stage_fg = Color::hex(0xF1F5F9);
     let stage_muted = Color::hex(0x94A3B8);
+    let mut retry_stream = false;
+    let mut single_frame = false;
+
     ui.column()
         .p(24)
         .gap(10)
         .rounded(16)
-        .bg(Color::hex(0x1C2232))
-        .border(1, Color::hex(0x2D364D))
+        .bg(Color::hex(0x171D2B))
+        .border(1, Color::hex(0x2A3347))
         .items_center()
         .children(|ui| {
-            ui.icon(IconName::Monitor)
-                .size(32)
-                .text_color(Color::hex(0x6C8CFF));
-            if viewer.target.is_none() {
+            if let Some(ref err) = viewer.last_error {
+                ui.icon(IconName::Warning)
+                    .size(30)
+                    .text_color(Color::hex(0xFCA5A5));
+                ui.text("无法显示远程画面")
+                    .font_semibold()
+                    .text_color(stage_fg);
+                ui.text(err)
+                    .text_sm()
+                    .text_color(Color::hex(0xFECACA))
+                    .aria_role(cpui::accesskit::Role::Alert)
+                    .aria_label(err);
+                if viewer.target.is_some() {
+                    ui.row().pt(4).gap(8).children(|ui| {
+                        if ui.button("重新连接").primary().small().clicked() {
+                            retry_stream = true;
+                        }
+                        if ui
+                            .button("刷新单帧")
+                            .outline()
+                            .small()
+                            .disabled(viewer.in_flight)
+                            .clicked()
+                        {
+                            single_frame = true;
+                        }
+                    });
+                }
+            } else if viewer.target.is_none() {
+                ui.icon(IconName::Monitor)
+                    .size(32)
+                    .text_color(Color::hex(0x6C8CFF));
                 ui.text("选择要查看的设备")
                     .font_semibold()
                     .text_color(stage_fg);
-                ui.text("在上方选择设备。尚未连接时，请先到「设备」添加电脑或手机。")
+                ui.text("在上方选择已连接设备即可自动开始实时画面，或先到「设备」添加电脑与手机。")
                     .text_sm()
                     .text_color(stage_muted);
-                if ui.button("预览本机画面").primary().small().clicked() {
-                    if let Some(stop_cmd) = viewer.select_target(UiTarget::Local) {
-                        commands.push(stop_cmd);
-                    }
-                    if let Some(cmd) = viewer.request_capture(None) {
-                        commands.push(cmd);
-                    }
-                }
             } else if viewer.stream_status == UspStreamStatus::Starting {
-                ui.text("正在建立极速串流")
+                ui.icon(IconName::Monitor)
+                    .size(32)
+                    .text_color(Color::hex(0x6C8CFF));
+                ui.text("正在连接实时画面…")
                     .font_semibold()
                     .text_color(stage_fg);
-                ui.text("正在通过加密控制通道协商 USP 媒体端口与密钥…")
+                ui.text("正在通过加密通道同步远端屏幕与声音")
                     .text_sm()
                     .text_color(stage_muted);
             } else {
-                ui.text("查看实时画面").font_semibold().text_color(stage_fg);
-                ui.text("点击「开启极速串流」体验低延迟加密画面，或点「刷新画面」获取单帧。")
+                ui.icon(IconName::Monitor)
+                    .size(32)
+                    .text_color(Color::hex(0x6C8CFF));
+                ui.text("远程画面未连接")
+                    .font_semibold()
+                    .text_color(stage_fg);
+                ui.text("点击下方按钮立即建立低延迟加密实时串流。")
                     .text_sm()
                     .text_color(stage_muted);
+                ui.row().pt(4).gap(8).children(|ui| {
+                    if ui.button("重新连接").primary().small().clicked() {
+                        retry_stream = true;
+                    }
+                    if ui
+                        .button("刷新单帧")
+                        .outline()
+                        .small()
+                        .disabled(viewer.in_flight)
+                        .clicked()
+                    {
+                        single_frame = true;
+                    }
+                });
             }
         });
+
+    if retry_stream && let Some(cmd) = viewer.start_stream() {
+        commands.push(cmd);
+    }
+    if single_frame && let Some(cmd) = viewer.request_capture(None) {
+        commands.push(cmd);
+    }
+
     viewer.hover_coords = None;
     viewer.hover_local_pos = None;
 }
@@ -1809,18 +2379,21 @@ fn emit_mouse_buttons_and_scroll(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_frame_surface_pointer(
     ui: &mut Ui<'_>,
     resp: &cpui::Response,
     viewer: &mut RemoteViewerState,
     frame: &DecodedRemoteFrame,
     subtree_scale: f32,
+    has_remote_hw_cursor: bool,
+    pointer_blocked: bool,
     now: Instant,
     commands: &mut Vec<UiCommand>,
 ) {
     let snap = SurfacePointerSnapshot::from_ui(ui);
     let active_drag = viewer.drag_left_down || viewer.drag_middle_down;
-    let hovered = resp.hovered();
+    let hovered = !pointer_blocked && resp.hovered();
 
     if !hovered && !active_drag {
         viewer.hover_coords = None;
@@ -1847,7 +2420,8 @@ fn handle_frame_surface_pointer(
         return;
     }
 
-    if hovered {
+    // Only show a local crosshair cursor when no remote hardware cursor bitmap is active.
+    if hovered && !has_remote_hw_cursor {
         ui.set_cursor(CursorIcon::Crosshair);
     }
 
@@ -1879,7 +2453,7 @@ fn handle_frame_surface_pointer(
         PointerActionCtx {
             snap,
             hovered,
-            secondary_clicked: resp.secondary_clicked(),
+            secondary_clicked: hovered && resp.secondary_clicked(),
             mapped,
             rx,
             ry,
@@ -1889,58 +2463,19 @@ fn handle_frame_surface_pointer(
     );
 }
 
-fn render_interactive_frame_surface(
+/// Shared interactive remote frame stack: draws the decoded remote frame, optional hardware cursor
+/// overlay (suppressing synthetic cursor clutter when active), and routes pointer/scroll events.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_remote_frame_stack(
     ui: &mut Ui<'_>,
     snap: &AppSnapshot,
     viewer: &mut RemoteViewerState,
-    max_w: f32,
-    max_h: f32,
+    frame: &DecodedRemoteFrame,
+    draw_w: f32,
+    draw_h: f32,
+    pointer_blocked: bool,
     commands: &mut Vec<UiCommand>,
 ) {
-    if let Some(err) = viewer.last_error.clone() {
-        let can_retry = !viewer.is_usp_active() && viewer.target.is_some();
-        let mut retry_clicked = false;
-        ui.row()
-            .w_fill()
-            .px(12)
-            .py(8)
-            .gap(8)
-            .rounded(10)
-            .bg(Color::hex(0x3B151D))
-            .border(1, Color::hex(0x7F1D1D))
-            .items_center()
-            .children(|ui| {
-                ui.icon(IconName::Warning)
-                    .size(16)
-                    .text_color(Color::hex(0xFCA5A5));
-                ui.text(&err)
-                    .text_sm()
-                    .text_color(Color::hex(0xFEE2E2))
-                    .aria_role(cpui::accesskit::Role::Alert)
-                    .aria_label(&err)
-                    .tooltip(&err)
-                    .w(Sizing::FILL)
-                    .truncate();
-                if can_retry && ui.button("重试串流").primary().small().clicked() {
-                    retry_clicked = true;
-                }
-            });
-        if retry_clicked && let Some(cmd) = viewer.start_stream() {
-            commands.push(cmd);
-        }
-    }
-
-    if viewer.target.is_none() || viewer.last_frame.is_none() {
-        render_viewer_empty_stage(ui, viewer, commands);
-        return;
-    }
-    let Some(frame) = viewer.last_frame.clone() else {
-        return;
-    };
-
-    let (bw, bh) = frame.bitmap.size();
-    let (draw_w, draw_h) = compute_fitted_surface_size(bw, bh, max_w, max_h, ui.scale_factor());
-
     // Keep click feedback visible for ~180 ms (aligned with DESIGN.md 150-190 ms motion baseline).
     let now = Instant::now();
     let click_ripple = viewer.last_click_feedback.and_then(|(cx, cy, at)| {
@@ -1956,7 +2491,6 @@ fn render_interactive_frame_surface(
         viewer.last_click_feedback = None;
     }
 
-    let hover_local = viewer.hover_local_pos;
     let accent = ui.theme().accent;
     let accent_fg = ui.theme().accent_foreground;
     let subtree_scale = ui.subtree_scale();
@@ -1965,24 +2499,16 @@ fn render_interactive_frame_surface(
         frame.target.display_label(snap.local_id())
     );
 
-    let remote_cursor_draw = viewer.remote_cursor.and_then(|cur| {
-        if !cur.visible {
-            return None;
-        }
-        let shape = viewer.cached_cursor_shape(cur.shape_id)?;
-        let fw = frame.width.max(1) as f32;
-        let fh = frame.height.max(1) as f32;
-        let sx = draw_w / fw;
-        let sy = draw_h / fh;
-        let cursor_scale = sx.min(sy).clamp(0.45, 2.0);
-        let cw = (f32::from(shape.width) * cursor_scale).max(8.0);
-        let ch = (f32::from(shape.height) * cursor_scale).max(8.0);
-        let hx = f32::from(shape.hotspot_x) * cursor_scale;
-        let hy = f32::from(shape.hotspot_y) * cursor_scale;
-        let cx = ((cur.x as f32) * sx - hx).clamp(-cw * 0.5, draw_w - 4.0);
-        let cy = ((cur.y as f32) * sy - hy).clamp(-ch * 0.5, draw_h - 4.0);
-        Some((shape.bitmap.clone(), cx, cy, cw, ch))
-    });
+    let remote_cursor_draw = compute_remote_cursor_draw(viewer, frame, draw_w, draw_h);
+    let has_remote_hw_cursor = remote_cursor_draw.is_some();
+    let draw_synthetic =
+        should_draw_synthetic_cursor(has_remote_hw_cursor, viewer.is_live_control_active());
+    let hover_for_paint = if draw_synthetic && !pointer_blocked {
+        viewer.hover_local_pos
+    } else {
+        None
+    };
+    let ripple_for_paint = if draw_synthetic { click_ripple } else { None };
 
     let mut overlay_resp = None;
     ui.stack().w(draw_w).h(draw_h).children(|ui| {
@@ -1994,25 +2520,139 @@ fn render_interactive_frame_surface(
                 });
         }
         let resp = ui.canvas(draw_w, draw_h).track_pointer().paint(move |p| {
-            paint_cursor_overlay(p, hover_local, click_ripple, accent, accent_fg);
+            paint_cursor_overlay(p, hover_for_paint, ripple_for_paint, accent, accent_fg);
         });
         overlay_resp = Some(resp);
     });
 
     if let Some(resp) = overlay_resp {
-        handle_frame_surface_pointer(ui, &resp, viewer, &frame, subtree_scale, now, commands);
+        handle_frame_surface_pointer(
+            ui,
+            &resp,
+            viewer,
+            frame,
+            subtree_scale,
+            has_remote_hw_cursor,
+            pointer_blocked,
+            now,
+            commands,
+        );
     }
 }
 
-pub(crate) fn build_target_options(snap: &AppSnapshot) -> Vec<(Option<UiTarget>, String)> {
-    let mut out = Vec::with_capacity(1 + snap.connected_peers.len());
-    for peer in snap.connected_peers.iter().filter(|p| p.connected) {
-        let id = peer.device.id.as_str().to_owned();
-        out.push((Some(UiTarget::Peer(id.clone())), format!("{id}（已连接）")));
+/// Shared centered remote stage used by both `remote_viewer.rs` and `slide_viewport.rs`.
+///
+/// Automatically frames portrait/mobile streams on landscape displays inside a sleek rounded
+/// phone card over a subtly dimmed backdrop instead of awkward black letterbox bars.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_remote_frame_stage(
+    ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
+    viewer: &mut RemoteViewerState,
+    stage_w: f32,
+    stage_h: f32,
+    pad: f32,
+    translucent_portrait_backdrop: bool,
+    pointer_blocked: bool,
+    commands: &mut Vec<UiCommand>,
+) {
+    let Some(frame) = viewer.last_frame.clone() else {
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(pad)
+            .items_center()
+            .justify_center()
+            .bg(Color::hex(STAGE_BACKDROP_HEX))
+            .children(|ui| {
+                render_remote_status_card(ui, viewer, commands);
+            });
+        return;
+    };
+
+    let (bw, bh) = frame.bitmap.size();
+    let portrait_card = is_portrait_frame_on_landscape_host(bw, bh, stage_w, stage_h);
+
+    if portrait_card {
+        let (draw_w, draw_h) =
+            compute_portrait_card_size(bw, bh, stage_w, stage_h, ui.scale_factor());
+        let backdrop = if translucent_portrait_backdrop {
+            Color::hex(0x0B0F1A).alpha(0.76)
+        } else {
+            Color::hex(STAGE_BACKDROP_HEX)
+        };
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .bg(backdrop)
+            .items_center()
+            .justify_center()
+            .children(|ui| {
+                // Sleek rounded phone-frame card with subtle hardware bezel & ambient shadow
+                ui.column()
+                    .px(10)
+                    .pt(14)
+                    .pb(12)
+                    .gap(8)
+                    .rounded(28)
+                    .bg(Color::hex(0x161B26))
+                    .border(1, Color::hex(0x334155).alpha(0.75))
+                    .shadow(28, 10, Color::hex(0x020617).alpha(0.55))
+                    .items_center()
+                    .children(|ui| {
+                        // Subtle top speaker micro-capsule
+                        ui.row()
+                            .w(42)
+                            .h(4)
+                            .rounded(2)
+                            .bg(Color::hex(0x334155).alpha(0.7))
+                            .children(|_| {});
+                        ui.container(
+                            Style::column()
+                                .w(draw_w)
+                                .h(draw_h)
+                                .rounded(18)
+                                .overflow_hidden()
+                                .bg(Color::hex(0x090C12)),
+                        )
+                        .children(|ui| {
+                            render_remote_frame_stack(
+                                ui,
+                                snap,
+                                viewer,
+                                &frame,
+                                draw_w,
+                                draw_h,
+                                pointer_blocked,
+                                commands,
+                            );
+                        });
+                    });
+            });
+    } else {
+        let max_w = (stage_w - pad * 2.0).max(120.0);
+        let max_h = (stage_h - pad * 2.0).max(80.0);
+        let (draw_w, draw_h) = compute_fitted_surface_size(bw, bh, max_w, max_h, ui.scale_factor());
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(pad)
+            .bg(Color::hex(STAGE_BACKDROP_HEX))
+            .items_center()
+            .justify_center()
+            .children(|ui| {
+                render_remote_frame_stack(
+                    ui,
+                    snap,
+                    viewer,
+                    &frame,
+                    draw_w,
+                    draw_h,
+                    pointer_blocked,
+                    commands,
+                );
+            });
     }
-    let local = snap.local_id().to_owned();
-    out.push((Some(UiTarget::Local), format!("{local}（本机调试）")));
-    out
 }
 
 #[cfg(test)]
@@ -2021,8 +2661,32 @@ mod tests {
 
     use super::*;
 
+    fn click_label(
+        ctx: &mut cpui::Context,
+        surface: &mut cpui::Offscreen,
+        app: &mut impl cpui::App,
+        label: &str,
+    ) {
+        let rect = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("missing button {label:?}"));
+        let cx = rect.x0.midpoint(rect.x1) as f32;
+        let cy = rect.y0.midpoint(rect.y1) as f32;
+        for down in [false, true, false, false] {
+            ctx.input.pointer = Some((cx, cy));
+            ctx.input.pressed = down && !ctx.input.down;
+            ctx.input.released = !down && ctx.input.down;
+            ctx.input.down = down;
+            ctx.frame(surface, app);
+        }
+    }
+
     #[test]
-    fn small_viewer_keeps_controls_in_reach() {
+    fn small_viewer_keeps_single_row_controls_in_reach_without_debug_clutter() {
         #[derive(Default)]
         struct ViewerTest(RemoteViewerState);
         impl cpui::App for ViewerTest {
@@ -2037,13 +2701,7 @@ mod tests {
             ctx.frame(&mut surface, &mut app);
         }
         let nodes = ctx.accessibility().nodes;
-        for label in [
-            "预览本机画面",
-            "刷新画面",
-            "开启极速串流",
-            "收回焦点",
-            "全屏",
-        ] {
+        for label in ["控制", "仅看", "画质", "文本输入", "快捷键", "置顶", "全屏"] {
             let rect = nodes
                 .iter()
                 .find(|(_, n)| n.label() == Some(label))
@@ -2053,7 +2711,25 @@ mod tests {
                 rect.x0 >= 0. && rect.x1 <= 640. && rect.y0 >= 0. && rect.y1 <= 420.,
                 "{label} at {rect:?}"
             );
+            // Every header control sits neatly inside the single 46px header row.
+            assert!(
+                rect.y1 <= VIEWER_HEADER_HEIGHT as f64 + 1.0,
+                "{label} fell out of single 46px header row: {rect:?}"
+            );
         }
+        // Removed debug / engineering-dashboard buttons must no longer appear to normal users.
+        for removed in ["预览本机画面", "开启极速串流", "停止串流", "发送文本"] {
+            assert!(
+                !nodes.iter().any(|(_, n)| n.label() == Some(removed)),
+                "deprecated button {removed:?} should not appear in default view"
+            );
+        }
+        // Device picker must not expose "（本机调试）".
+        let options = build_viewer_target_options(&AppSnapshot::default(), None);
+        assert!(
+            options.iter().all(|(_, lbl)| !lbl.contains("本机调试")),
+            "viewer target picker must not expose local debug entry: {options:?}"
+        );
     }
 
     #[test]
@@ -2136,10 +2812,10 @@ mod tests {
         let nodes = ctx.accessibility().nodes;
         for label in [
             "刷新失败：连接已超时，请重试",
-            "刷新画面",
-            "开启极速串流",
-            "发送文本",
-            "收回焦点",
+            "重新连接",
+            "画质",
+            "文本输入",
+            "快捷键",
         ] {
             let rect = nodes
                 .iter()
@@ -2186,12 +2862,12 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn usp_streaming_toolbar_telemetry_and_zero_copy_rgba_frame_stay_in_bounds() {
+    fn usp_streaming_single_header_telemetry_popover_and_zero_copy_rgba_frame_stay_in_bounds() {
         #[derive(Default)]
-        struct ViewerTest(RemoteViewerState);
+        struct ViewerTest(RemoteViewerState, Vec<UiCommand>);
         impl cpui::App for ViewerTest {
             fn ui(&mut self, ui: &mut Ui<'_>) {
-                render_viewer_window(ui, &AppSnapshot::default(), &mut self.0, &mut Vec::new());
+                render_viewer_window(ui, &AppSnapshot::default(), &mut self.0, &mut self.1);
             }
         }
 
@@ -2212,7 +2888,10 @@ mod tests {
         };
         assert_eq!(max_width, 3840);
         assert_eq!(display_index, 0);
-        assert!(!enable_audio, "local self-preview must not request loopback audio");
+        assert!(
+            !enable_audio,
+            "local self-preview must not request loopback audio"
+        );
         app.0
             .on_usp_started(req_id, 42, &UiTarget::Local, UspStreamMode::HybridAdaptive);
 
@@ -2259,32 +2938,43 @@ mod tests {
         });
         assert_eq!(app.0.stream_status, UspStreamStatus::Streaming);
         assert_eq!(
-            app.0.last_frame.as_ref().expect("stored").bitmap.rgba().as_ptr(),
+            app.0
+                .last_frame
+                .as_ref()
+                .expect("stored")
+                .bitmap
+                .rgba()
+                .as_ptr(),
             src_ptr,
             "Bitmap::from_rgba must share Arc<[u8]> with zero extra copy"
         );
 
+        let expected_compact = format_usp_telemetry_compact(&telemetry);
         let expected_badge = format_usp_telemetry_badge(&telemetry);
         let secondary = format_usp_telemetry_secondary(&telemetry, true);
         let detail = format_usp_telemetry_detail(&telemetry);
+        assert_eq!(expected_compact, "60 fps · 1.2 ms");
         assert_eq!(expected_badge, "60 fps · 4.2 Mbps · 1.2 ms");
         assert_eq!(secondary, "FEC 3 · 静默 25% · 准备 240 µs");
-        assert!(detail.contains("混合自适应 (UDP)") && detail.contains("FEC 恢复 3") && detail.contains("240 µs"));
+        assert!(
+            detail.contains("混合自适应 (UDP)")
+                && detail.contains("FEC 恢复 3")
+                && detail.contains("240 µs")
+        );
 
-        // 1. Compact 640x420 and standard 1120x720@2x bounds checks.
+        // 1. Compact 640x420 and standard 1120x720@2x single-row header bounds checks.
         assert_labels_in_bounds(
             &mut app,
             640.,
             420.,
             1.,
             &[
-                "停止串流",
-                "混合自适应",
-                "原生 4K",
-                expected_badge.as_str(),
-                "刷新画面",
-                "发送文本",
-                "收回焦点",
+                "控制",
+                "仅看",
+                expected_compact.as_str(),
+                "文本输入",
+                "快捷键",
+                "置顶",
                 "全屏",
             ],
         );
@@ -2294,20 +2984,50 @@ mod tests {
             720.,
             2.,
             &[
-                "停止串流",
-                "混合自适应",
-                "原生 4K",
-                expected_badge.as_str(),
-                secondary.as_str(),
-                "发送文本",
-                "收回焦点",
+                "控制",
+                "仅看",
+                expected_compact.as_str(),
+                "文本输入",
+                "快捷键",
+                "置顶",
+                "全屏",
             ],
         );
+
+        // 2. Clicking telemetry pill opens the quality/mode/resolution/diagnostics popover.
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(960., 600., 1.).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        click_label(&mut ctx, &mut surface, &mut app, expected_compact.as_str());
+        assert!(app.0.popover_open, "telemetry popover must open on click");
+
+        let nodes = ctx.accessibility().nodes;
+        for label in [
+            "混合自适应",
+            "极速视频",
+            "锐利办公",
+            "原生 4K",
+            "2K 2560",
+            "轻量 1600",
+            "刷新单帧",
+            "重新连接",
+        ] {
+            let rect = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing popover item {label:?}"));
+            assert!(
+                rect.x0 >= 0.0 && rect.x1 <= 960.0 && rect.y0 >= 0.0 && rect.y1 <= 600.0,
+                "popover item {label:?} out of bounds: {rect:?}"
+            );
+        }
     }
 
     #[test]
     fn hidpi_surface_fitting_pointer_mapping_and_resolution_presets() {
-        // Verify all three resolution presets map cleanly.
         assert_eq!(StreamResolutionPreset::Standard1600.max_width(), 1600);
         assert_eq!(StreamResolutionPreset::Qhd2560.max_width(), 2560);
         assert_eq!(StreamResolutionPreset::Native4K.max_width(), 3840);
@@ -2339,6 +3059,16 @@ mod tests {
             assert!((src_ar - dst_ar).abs() < 0.02, "{bw}x{bh} -> {dw}x{dh}");
         }
 
+        // Verify portrait mobile framing detection & sizing.
+        assert!(is_portrait_frame_on_landscape_host(
+            1179, 2556, 1440.0, 900.0
+        ));
+        assert!(!is_portrait_frame_on_landscape_host(
+            1920, 1080, 1440.0, 900.0
+        ));
+        let (pw, ph) = compute_portrait_card_size(1179, 2556, 1440.0, 900.0, 2.0);
+        assert!(pw < ph && ph < 900.0 && pw < 1440.0);
+
         // Verify pointer mapping across HiDPI Retina logical coordinates (1512x982) & 4K (3840x2160).
         let rect = Rect::new(40.0, 100.0, 1000.0, 650.0);
         let (lx0, ly0, _, _) =
@@ -2352,7 +3082,6 @@ mod tests {
         assert!((local_x - 500.0).abs() < 0.1);
         assert!((local_y - 325.0).abs() < 0.1);
 
-        // Right/bottom edge must clamp to `logical_width - 1` x `logical_height - 1` (never OOB).
         let (lx_max, ly_max, _, _) =
             map_pointer_to_remote_logical((1040.0, 750.0), rect, 1.0, 3840, 2160).unwrap();
         assert_eq!((lx_max, ly_max), (3839.0, 2159.0));
@@ -2375,7 +3104,6 @@ mod tests {
             UspStreamMode::SharpDesktop,
         );
 
-        // Stale frame from another session ID or another target must be ignored.
         viewer.on_usp_frame(UspUiFrame {
             request_id: req1,
             session_id: 999,
@@ -2409,7 +3137,6 @@ mod tests {
         });
         assert!(viewer.last_frame.is_none());
 
-        // Switching target automatically emits StopUspStream for session 7.
         let stop_on_switch = viewer.select_target(UiTarget::Peer("win-b".to_owned()));
         assert!(matches!(
             stop_on_switch,
@@ -2419,7 +3146,6 @@ mod tests {
         ));
         assert_eq!(viewer.stream_status, UspStreamStatus::Idle);
 
-        // Starting stream on win-b and then disconnecting (empty snapshot) auto-stops session 8.
         let UiCommand::StartUspStream {
             request_id: req2, ..
         } = viewer.start_stream().expect("start win-b")
@@ -2450,7 +3176,6 @@ mod tests {
         let peer = UiTarget::Peer("mac-remote".to_owned());
         viewer.select_target(peer.clone());
 
-        // 1. Start attempt 1 (session 10).
         let UiCommand::StartUspStream {
             request_id: req1, ..
         } = viewer.start_stream().unwrap()
@@ -2461,8 +3186,6 @@ mod tests {
         assert_eq!(viewer.stream_status, UspStreamStatus::Streaming);
         assert_eq!(viewer.active_stream_session_id, Some(10));
 
-        // 2. Rapid Stop -> Start (attempt 2): delayed UspStreamStopped(req1, 10) must NOT kill
-        //    the newly Starting attempt 2!
         assert!(matches!(
             viewer.stop_stream(),
             Some(UiCommand::StopUspStream {
@@ -2486,8 +3209,6 @@ mod tests {
         );
         assert!(viewer.last_error.is_none());
 
-        // 3. Mode switch while Starting/Streaming: stale Frame/Telemetry from attempt 1 must NOT
-        //    re-bind `active_stream_session_id = Some(10)` while attempt 2 is waiting to start!
         let stale_tel = StreamTelemetrySnapshot {
             session_id: 10,
             fps: 60.0,
@@ -2525,7 +3246,6 @@ mod tests {
         assert!(viewer.last_frame.is_none());
         assert!(viewer.stream_telemetry.is_none());
 
-        // 4. Now attempt 2 starts (session 11) and delivers its frame cleanly!
         viewer.on_usp_started(req2, 11, &peer, UspStreamMode::SharpDesktop);
         assert_eq!(viewer.stream_status, UspStreamStatus::Streaming);
         assert_eq!(viewer.active_stream_session_id, Some(11));
@@ -2618,7 +3338,6 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn remote_control_multi_display_offset_scroll_and_read_only_guard() {
-        // 1. Secondary monitor offset mapping: display 1 sits at logical origin (2560, 180).
         let frame = DecodedRemoteFrame {
             target: UiTarget::Peer("win-studio".into()),
             bitmap: Bitmap::from_rgba(160, 90, Arc::<[u8]>::from(vec![0xFF; 160 * 90 * 4]))
@@ -2645,14 +3364,12 @@ mod tests {
         assert!((dy - (180.0 + 539.5)).abs() < 1.0, "got dy={dy}");
         assert!((lx - 480.0).abs() < 0.5 && (ly - 270.0).abs() < 0.5);
 
-        // 2. Scroll conversion flips Y sign (cpui down positive -> Unbezel up positive) and promotes notches.
         let (sx, sy) = convert_cpui_scroll_to_remote(36.0, 72.0, false).unwrap();
         assert!((sx - 1.0).abs() < 0.01 && (sy + 2.0).abs() < 0.01);
         let (_, sy_notch) = convert_cpui_scroll_to_remote(0.0, -10.0, true).unwrap();
         assert!((sy_notch - 1.0).abs() < 0.01);
         assert!(convert_cpui_scroll_to_remote(0.0, 0.0, false).is_none());
 
-        // 3. Multi-display selector + live control toolbar fit cleanly at 640x420 and 1120x720.
         let monitors = vec![
             MonitorRect {
                 x: 0,
@@ -2674,7 +3391,8 @@ mod tests {
             viewer: RemoteViewerState::default(),
             commands: Vec::new(),
         };
-        app.viewer.select_target(UiTarget::Peer("win-studio".into()));
+        app.viewer
+            .select_target(UiTarget::Peer("win-studio".into()));
         app.viewer.display_index = 1;
         let UiCommand::StartUspStream {
             request_id,
@@ -2728,14 +3446,14 @@ mod tests {
             640.,
             420.,
             1.,
-            &["屏2 1920×1080", "可控制", "快捷键", "停止串流", "收回焦点"],
+            &["屏2 1920×1080", "控制", "仅看", "声音", "文本输入", "快捷键"],
         );
         assert_labels_in_bounds(
             &mut app,
             1120.,
             720.,
             2.,
-            &["屏2 1920×1080", "可控制", "快捷键", "键盘直通", "屏2 · 160×90"],
+            &["屏2 1920×1080", "控制", "仅看", "声音", "文本输入", "快捷键"],
         );
 
         // Focused remote window automatically engaged SetRemoteWindowControl(kb=true).
@@ -2747,7 +3465,7 @@ mod tests {
             } if id == "win-studio"
         )));
 
-        // Switching to read-only ("仅查看") immediately releases keyboard capture & active drags.
+        // Switching to read-only ("仅看") immediately releases keyboard capture & active drags.
         app.commands.clear();
         app.viewer.drag_left_down = true;
         app.viewer.control_enabled = false;
@@ -2863,10 +3581,11 @@ mod tests {
         ctx.input.pressed = false;
         ctx.input.down = true;
         ctx.frame(&mut surface, &mut app);
-        assert!(app.commands.iter().any(|c| matches!(
-            c,
-            UiCommand::RemotePointerMove { .. }
-        )));
+        assert!(
+            app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::RemotePointerMove { .. }))
+        );
 
         app.commands.clear();
         ctx.input.pointer = Some((640., 420.));
@@ -2910,8 +3629,12 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn hardware_cursor_lru_overlay_and_instant_audio_mute_toggle() {
+    fn hardware_cursor_suppresses_synthetic_overlay_and_audio_mute_is_instant() {
         use crate::backend::UspUiCursorShape;
+
+        assert!(!should_draw_synthetic_cursor(true, true));
+        assert!(should_draw_synthetic_cursor(false, true));
+        assert!(should_draw_synthetic_cursor(false, false));
 
         let snap = make_remote_peer_snapshot("win-av", Platform::Windows, Vec::new());
         let mut app = RemoteControlTestApp {
@@ -2929,7 +3652,10 @@ mod tests {
         else {
             panic!("expected StartUspStream");
         };
-        assert!(enable_audio, "remote stream must request 5ms audio by default");
+        assert!(
+            enable_audio,
+            "remote stream must request 5ms audio by default"
+        );
         app.viewer
             .on_usp_started(request_id, 91, &peer, UspStreamMode::HybridAdaptive);
         let tel = StreamTelemetrySnapshot {
@@ -2967,6 +3693,7 @@ mod tests {
             rgba: Arc::<[u8]>::from(vec![0x44; 320 * 180 * 4]),
             telemetry: tel,
         });
+        assert!(!app.viewer.has_active_remote_hw_cursor());
 
         // 1. Shape-miss cursor update caches zero-copy RGBA8 Bitmap by shape_id.
         let cursor_rgba = Arc::<[u8]>::from(vec![0xFF; 16 * 16 * 4]);
@@ -2992,6 +3719,7 @@ mod tests {
             .cached_cursor_shape(0xABCD_1234)
             .expect("cached shape");
         assert_eq!(cached.bitmap.rgba().as_ptr(), cursor_ptr);
+        assert!(app.viewer.has_active_remote_hw_cursor());
 
         // 2. Subsequent 16B move-only update (shape: None) moves cursor while reusing cached Bitmap.
         app.viewer.on_usp_cursor(UspUiCursor {
@@ -3027,20 +3755,20 @@ mod tests {
         });
         assert_eq!(app.viewer.remote_cursor.unwrap().x, 200);
 
-        // 4. Compact 640x420 & 1120x720 bounds check with live cursor overlay + audio mute button.
+        // 4. Compact 640x420 & 1120x720 bounds check with live cursor overlay + audio mute icon.
         assert_labels_in_bounds(
             &mut app,
             640.,
             420.,
             1.,
-            &["停止串流", "混合自适应", "原生 4K", "声音", "可控制", "快捷键"],
+            &["控制", "仅看", "声音", "文本输入", "快捷键"],
         );
         assert_labels_in_bounds(
             &mut app,
             1120.,
             720.,
             2.,
-            &["停止串流", "声音", "键盘直通", "可控制", "快捷键"],
+            &["控制", "仅看", "声音", "文本输入", "快捷键"],
         );
 
         // 5. Clicking "声音" immediately emits SetUspAudioMuted(muted: true) without restarting stream.
@@ -3050,22 +3778,7 @@ mod tests {
         let mut surface = cpui::Offscreen::new(1120., 720., 1.).unwrap();
         ctx.frame(&mut surface, &mut app);
         app.commands.clear();
-        let rect = ctx
-            .accessibility()
-            .nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some("声音"))
-            .and_then(|(_, n)| n.bounds())
-            .expect("missing 声音 button");
-        let cx = rect.x0.midpoint(rect.x1) as f32;
-        let cy = rect.y0.midpoint(rect.y1) as f32;
-        for down in [false, true, false, false] {
-            ctx.input.pointer = Some((cx, cy));
-            ctx.input.pressed = down && !ctx.input.down;
-            ctx.input.released = !down && ctx.input.down;
-            ctx.input.down = down;
-            ctx.frame(&mut surface, &mut app);
-        }
+        click_label(&mut ctx, &mut surface, &mut app, "声音");
         assert!(app.viewer.audio_muted);
         assert!(app.commands.iter().any(|c| matches!(
             c,
@@ -3084,7 +3797,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn relative_pointer_lock_toggle_relay_telemetry_and_compact_bounds() {
+    fn floating_ime_pill_hotkeys_relative_lock_and_stream_handoff() {
         let snap = make_remote_peer_snapshot("win-p3", Platform::Windows, Vec::new());
         let mut app = RemoteControlTestApp {
             snap,
@@ -3137,45 +3850,39 @@ mod tests {
             telemetry: relay_tel,
         });
 
-        // Verify compact 640x420 and standard 1120x720@2x bounds with relative pointer toggle!
-        assert_labels_in_bounds(
-            &mut app,
-            640.,
-            420.,
-            1.,
-            &["可控制", "相对", "快捷键", "停止串流", "收回焦点"],
-        );
-        assert_labels_in_bounds(
-            &mut app,
-            1120.,
-            720.,
-            2.,
-            &["可控制", "相对指针", "快捷键", "停止串流", "收回焦点"],
-        );
-
-        // Clicking "相对指针" toggles relative lock ON and emits SetRemoteWindowRelativeLock(true).
         let mut theme = crate::unbezel_theme();
         theme.motion = 0.0;
         let mut ctx = cpui::Context::new(theme);
         let mut surface = cpui::Offscreen::new(1120., 720., 1.).unwrap();
         ctx.frame(&mut surface, &mut app);
+
+        // 1. IME pill starts closed, toggles open via "文本输入", pauses kb passthrough, submits, and closes on Esc.
+        assert!(!app.viewer.ime_open);
+        assert!(app.viewer.kb_passthrough_active);
+        click_label(&mut ctx, &mut surface, &mut app, "文本输入");
+        assert!(app.viewer.ime_open);
+        assert!(!app.viewer.kb_passthrough_active);
+
+        app.viewer.type_input = "你好 Unbezel".to_owned();
+        ctx.frame(&mut surface, &mut app);
         app.commands.clear();
-        let rect = ctx
-            .accessibility()
-            .nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some("相对指针"))
-            .and_then(|(_, n)| n.bounds())
-            .expect("missing 相对指针 button");
-        let cx = rect.x0.midpoint(rect.x1) as f32;
-        let cy = rect.y0.midpoint(rect.y1) as f32;
-        for down in [false, true, false, false] {
-            ctx.input.pointer = Some((cx, cy));
-            ctx.input.pressed = down && !ctx.input.down;
-            ctx.input.released = !down && ctx.input.down;
-            ctx.input.down = down;
-            ctx.frame(&mut surface, &mut app);
-        }
+        click_label(&mut ctx, &mut surface, &mut app, "发送文本");
+        assert!(app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::RemoteType { target: UiTarget::Peer(id), text }
+                if id == "win-p3" && text == "你好 Unbezel"
+        )));
+
+        ctx.input.keys.push(Key::Escape);
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.keys.clear();
+        assert!(!app.viewer.ime_open);
+
+        // 2. Hotkeys dropdown includes Windows Ctrl+Alt+Del and relative pointer lock.
+        app.commands.clear();
+        click_label(&mut ctx, &mut surface, &mut app, "快捷键");
+        assert!(app.viewer.hotkeys_open);
+        click_label(&mut ctx, &mut surface, &mut app, "相对指针锁定（3D / 游戏）");
         assert!(app.viewer.relative_pointer_lock);
         assert!(app.commands.iter().any(|c| matches!(
             c,
@@ -3185,15 +3892,20 @@ mod tests {
             } if id == "win-p3"
         )));
 
-        // Releasing all control unlocks relative pointer lock immediately.
-        let released = app.viewer.release_all_control_now();
+        // 3. Seamless stream handoff preserves live session without emitting StopUspStream.
+        let mut dst = RemoteViewerState::default();
+        let handoff_cmds = app.viewer.handoff_stream_to(&mut dst);
+        assert!(
+            !handoff_cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::StopUspStream { .. })),
+            "seamless handoff must not stop the live USP stream"
+        );
+        assert_eq!(dst.target, Some(peer));
+        assert_eq!(dst.active_stream_session_id, Some(108));
+        assert_eq!(dst.stream_status, UspStreamStatus::Streaming);
+        assert!(dst.last_frame.is_some());
+        assert_eq!(app.viewer.stream_status, UspStreamStatus::Idle);
         assert!(!app.viewer.relative_pointer_lock);
-        assert!(released.iter().any(|c| matches!(
-            c,
-            UiCommand::SetRemoteWindowRelativeLock {
-                target: None,
-                locked: false,
-            }
-        )));
     }
 }

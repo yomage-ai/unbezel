@@ -1,0 +1,1549 @@
+//! Borderless Slide-In Full-Display Viewport & Edge-Preheat Glow Bar for Stage 2 ("虚拟滑屏").
+//!
+//! Design highlights (aligned with `DESIGN.md` & `table_drawer.rs` / `control_banner.rs`):
+//! - Borderless always-on-top transparent full-monitor window (`unbezel_slide_viewport`) that
+//!   slides a remote peer's live 0-RTT USP stream smoothly onto the local display in 220 ms
+//!   (`ease_out_cubic`) and slides back in 190 ms (`ease_out_cubic`).
+//! - True dual-pane `[Local Snapshot | Remote Stream]` macOS-Spaces-style synchronized translation
+//!   when a fast local monitor snapshot bitmap is provided, gracefully falling back to a crisp
+//!   single-pane remote slide-in with soft edge drop shadow and `#284EF5` cobalt seam sheen.
+//! - Pure full-screen `#0F131C` stage with `HiDPI` aspect-preserving fit, automatically framing
+//!   portrait mobile screens inside a sleek rounded phone card over a subtly dimmed translucent
+//!   backdrop instead of black letterbox bars.
+//! - Auto-hiding top-center floating light `rounded(14)` capsule HUD revealed on top-center
+//!   hotzone approach, reusing shared controls (`控制 / 仅看`, audio mute, compact telemetry +
+//!   quality/diagnostics popover, floating IME input pill, platform hotkeys + relative lock) from
+//!   `remote_viewer.rs` alongside one-click **「切为窗口」** seamless stream handoff and
+//!   **「返回本机」** (`Esc × 2`).
+//! - Separate click-through `unbezel_slide_edge_glow` window rendering a subtle 4 px cobalt
+//!   edge-preheat glow bar (`progress: 0.0..=1.0`) while pushing against a `SlideScreen` edge.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cpui::{
+    Bitmap, Color, ColorStop, GradientShape, IconName, Key, Options, Painter, Rect, Style, Theme,
+    Ui, Window,
+};
+use unbezel_proto::Edge;
+
+use crate::a_card_shadow;
+use crate::backend::{UiCommand, UiTarget, UspUiCursor, UspUiFrame};
+use crate::remote_viewer::{
+    RemoteViewerState, UspStreamStatus, build_display_options, handle_remote_file_drop,
+    render_audio_toggle_button, render_control_mode_segmented, render_floating_ime_pill,
+    render_hotkeys_menu_button, render_ime_toggle_button, render_remote_frame_stage,
+    render_stage_top_banners, render_telemetry_quality_popover,
+    sync_remote_window_keyboard_passthrough, target_monitors_for,
+};
+use crate::state::AppSnapshot;
+
+/// Slide-in motion duration (DESIGN.md: 220 ms expand baseline).
+pub(crate) const SLIDE_IN_SECS: f32 = 0.22;
+/// Slide-out motion duration (DESIGN.md: 190 ms collapse baseline).
+pub(crate) const SLIDE_OUT_SECS: f32 = 0.19;
+/// Smooth HUD capsule reveal/hide duration (DESIGN.md: 150 ms interaction baseline).
+const HUD_REVEAL_SECS: f32 = 0.15;
+/// Grace delay before auto-hiding the top-center HUD capsule once pointer leaves its zone.
+const HUD_AUTO_HIDE_GRACE: Duration = Duration::from_millis(550);
+/// Double-Esc window inside the viewport for local quick return.
+const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(450);
+/// Thickness of the transparent edge-preheat glow strip window (4 px core + 8 px soft aura).
+const EDGE_GLOW_STRIP_THICKNESS: f32 = 12.0;
+/// Core width/height of the glowing cobalt edge bar (logical px).
+const EDGE_GLOW_CORE_PX: f32 = 4.0;
+/// Height of the top-center floating HUD capsule.
+const HUD_CAPSULE_H: f32 = 46.0;
+/// Top inset of the revealed floating HUD capsule.
+const HUD_CAPSULE_TOP: f32 = 12.0;
+
+pub(crate) fn slide_viewport_window() -> Window {
+    Window::named("unbezel_slide_viewport")
+}
+
+pub(crate) fn edge_glow_window() -> Window {
+    Window::named("unbezel_slide_edge_glow")
+}
+
+/// Window creation options for the borderless full-display slide-in viewport.
+pub(crate) fn slide_viewport_window_options(monitor_bounds: Rect) -> Options {
+    let w = monitor_bounds.w.max(640.0);
+    let h = monitor_bounds.h.max(400.0);
+    crate::desktop_window("Unbezel 虚拟滑屏")
+        .size(w, h)
+        .position(monitor_bounds.x, monitor_bounds.y)
+        .decorations(false)
+        .always_on_top(true)
+        .transparent(true)
+        .resizable(false)
+        .focused(true)
+        .skip_taskbar(true)
+}
+
+/// Computes the exact thin screen-edge strip rect for the edge-preheat glow window.
+pub(crate) fn compute_edge_glow_window_bounds(edge: Edge, monitor_bounds: Rect) -> Rect {
+    let w = monitor_bounds.w.max(640.0);
+    let h = monitor_bounds.h.max(400.0);
+    let t = EDGE_GLOW_STRIP_THICKNESS;
+    match edge {
+        Edge::Left => Rect::new(monitor_bounds.x, monitor_bounds.y, t, h),
+        Edge::Right => Rect::new(monitor_bounds.x + w - t, monitor_bounds.y, t, h),
+        Edge::Top => Rect::new(monitor_bounds.x, monitor_bounds.y, w, t),
+        Edge::Bottom => Rect::new(monitor_bounds.x, monitor_bounds.y + h - t, w, t),
+    }
+}
+
+/// Window creation options for the click-through edge-preheat glow bar.
+pub(crate) fn edge_glow_window_options(edge: Edge, monitor_bounds: Rect) -> Options {
+    let r = compute_edge_glow_window_bounds(edge, monitor_bounds);
+    crate::desktop_window("Unbezel 边缘预热")
+        .size(r.w, r.h)
+        .position(r.x, r.y)
+        .decorations(false)
+        .always_on_top(true)
+        .transparent(true)
+        .click_through(true)
+        .resizable(false)
+        .focused(false)
+        .skip_taskbar(true)
+}
+
+pub(crate) fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// Lifecycle phase of the slide-in full-display viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SlidePhase {
+    #[default]
+    Hidden,
+    SlidingIn,
+    Active,
+    SlidingOut,
+}
+
+/// Synchronized dual-pane translation geometry for a given `Edge`, viewport size, and progress `anim_t`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SlidePaneLayout {
+    pub(crate) eased: f32,
+    pub(crate) local_rect: Rect,
+    pub(crate) remote_rect: Rect,
+    pub(crate) seam_rect: Rect,
+    pub(crate) seam_alpha: f32,
+}
+
+/// Computes macOS-Spaces-style synchronized translation rects for `[Local Snapshot | Remote Stream]`
+/// across all four edges (`Left`, `Right`, `Top`, `Bottom`).
+///
+/// - `anim_t = 0.0`: local screen covers `(0, 0, w, h)` and remote screen waits just outside `edge`.
+/// - `anim_t = 1.0`: remote screen covers `(0, 0, w, h)` and local snapshot has slid off the opposite edge.
+pub(crate) fn compute_slide_pane_layout(
+    edge: Edge,
+    win_w: f32,
+    win_h: f32,
+    anim_t: f32,
+) -> SlidePaneLayout {
+    let eased = ease_out_cubic(anim_t.clamp(0.0, 1.0));
+    let w = win_w.max(1.0);
+    let h = win_h.max(1.0);
+    let seam_thick = 18.0;
+    let seam_alpha = (4.0 * eased * (1.0 - eased)).clamp(0.0, 1.0);
+
+    match edge {
+        Edge::Right => {
+            let remote_x = (1.0 - eased) * w;
+            let local_x = -eased * w;
+            SlidePaneLayout {
+                eased,
+                local_rect: Rect::new(local_x, 0.0, w, h),
+                remote_rect: Rect::new(remote_x, 0.0, w, h),
+                seam_rect: Rect::new(remote_x - seam_thick * 0.5, 0.0, seam_thick, h),
+                seam_alpha,
+            }
+        }
+        Edge::Left => {
+            let remote_x = -(1.0 - eased) * w;
+            let local_x = eased * w;
+            SlidePaneLayout {
+                eased,
+                local_rect: Rect::new(local_x, 0.0, w, h),
+                remote_rect: Rect::new(remote_x, 0.0, w, h),
+                seam_rect: Rect::new(remote_x + w - seam_thick * 0.5, 0.0, seam_thick, h),
+                seam_alpha,
+            }
+        }
+        Edge::Top => {
+            let remote_y = -(1.0 - eased) * h;
+            let local_y = eased * h;
+            SlidePaneLayout {
+                eased,
+                local_rect: Rect::new(0.0, local_y, w, h),
+                remote_rect: Rect::new(0.0, remote_y, w, h),
+                seam_rect: Rect::new(0.0, remote_y + h - seam_thick * 0.5, w, seam_thick),
+                seam_alpha,
+            }
+        }
+        Edge::Bottom => {
+            let remote_y = (1.0 - eased) * h;
+            let local_y = -eased * h;
+            SlidePaneLayout {
+                eased,
+                local_rect: Rect::new(0.0, local_y, w, h),
+                remote_rect: Rect::new(0.0, remote_y, w, h),
+                seam_rect: Rect::new(0.0, remote_y - seam_thick * 0.5, w, seam_thick),
+                seam_alpha,
+            }
+        }
+    }
+}
+
+/// Returns whether the pointer is inside the top-center HUD reveal / keep-alive hotzone.
+pub(crate) fn pointer_in_hud_hotzone(
+    pointer: Option<(f32, f32)>,
+    win_w: f32,
+    hud_revealed: bool,
+) -> bool {
+    let Some((px, py)) = pointer else {
+        return false;
+    };
+    let center_x = win_w * 0.5;
+    let half_w = if hud_revealed {
+        (win_w * 0.45).clamp(260.0, 480.0)
+    } else {
+        (win_w * 0.35).clamp(180.0, 380.0)
+    };
+    let max_y = if hud_revealed {
+        HUD_CAPSULE_TOP + HUD_CAPSULE_H + 22.0
+    } else {
+        18.0
+    };
+    py >= 0.0 && py <= max_y && (px - center_x).abs() <= half_w
+}
+
+/// Actions emitted by `render_slide_viewport_window` for `main.rs` window lifecycle orchestration.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlideViewportActions {
+    /// Slide-out finished (or target disconnected while hidden); `main.rs` should close the window.
+    pub(crate) close_viewport: bool,
+    /// User clicked **「切为窗口」**; `main.rs` should call `slide.handoff_to_viewer(&mut self.viewer)`
+    /// and open/focus `viewer_window()` without reconnecting the live USP stream.
+    pub(crate) handoff_to_window: bool,
+    /// User explicitly requested **「返回本机」** (`Esc × 2` or HUD button).
+    pub(crate) return_to_local: bool,
+}
+
+/// State for the borderless Edge Slide-In Full-Display Viewport.
+#[derive(Debug)]
+pub(crate) struct SlideViewportState {
+    pub(crate) phase: SlidePhase,
+    pub(crate) target: Option<UiTarget>,
+    pub(crate) edge: Edge,
+    pub(crate) monitor_bounds: Rect,
+    pub(crate) monitor_index: usize,
+    pub(crate) anim_t: f32,
+    pub(crate) last_frame_at: Instant,
+    pub(crate) local_snapshot: Option<Bitmap>,
+    pub(crate) hud_revealed: bool,
+    pub(crate) hud_reveal_t: f32,
+    pub(crate) hud_hide_at: Option<Instant>,
+    pub(crate) popover_open: bool,
+    pub(crate) ime_open: bool,
+    pub(crate) hotkeys_open: bool,
+    pub(crate) esc_last_pressed_at: Option<Instant>,
+    pub(crate) placed: bool,
+    pub(crate) viewer: RemoteViewerState,
+}
+
+impl Default for SlideViewportState {
+    fn default() -> Self {
+        Self {
+            phase: SlidePhase::Hidden,
+            target: None,
+            edge: Edge::Right,
+            monitor_bounds: Rect::new(0.0, 0.0, 1440.0, 900.0),
+            monitor_index: 0,
+            anim_t: 0.0,
+            last_frame_at: Instant::now(),
+            local_snapshot: None,
+            hud_revealed: false,
+            hud_reveal_t: 0.0,
+            hud_hide_at: None,
+            popover_open: false,
+            ime_open: false,
+            hotkeys_open: false,
+            esc_last_pressed_at: None,
+            placed: false,
+            viewer: RemoteViewerState::default(),
+        }
+    }
+}
+
+impl SlideViewportState {
+    pub(crate) fn is_visible(&self) -> bool {
+        self.phase != SlidePhase::Hidden
+    }
+
+    pub(crate) fn active_peer_id(&self) -> Option<&str> {
+        if !self.is_visible() {
+            return None;
+        }
+        match &self.target {
+            Some(UiTarget::Peer(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Pre-warms the 0-RTT USP stream while the user pushes against a `SlideScreen` edge
+    /// (`EdgeApproach` `progress >= 0.25`) so the first frame is already ready when sliding in.
+    pub(crate) fn prewarm_target(
+        &mut self,
+        target: UiTarget,
+        edge: Edge,
+        monitor_bounds: Rect,
+        monitor_index: usize,
+    ) -> Vec<UiCommand> {
+        if self.phase != SlidePhase::Hidden {
+            return Vec::new();
+        }
+        self.edge = edge;
+        self.monitor_bounds = monitor_bounds;
+        self.monitor_index = monitor_index;
+        let mut cmds = Vec::new();
+        if self.target.as_ref() != Some(&target) {
+            if let Some(stop_cmd) = self.viewer.select_target(target.clone()) {
+                cmds.push(stop_cmd);
+            }
+            cmds.extend(self.viewer.take_pending_control_release());
+            self.target = Some(target);
+        }
+        if !self.viewer.is_usp_active() && let Some(start_cmd) = self.viewer.start_stream() {
+            cmds.push(start_cmd);
+        }
+        cmds
+    }
+
+    /// Starts the 220 ms slide-in animation onto `monitor_bounds` from `edge` for `target`.
+    /// Reuses an already pre-warmed USP stream for the same target without reconnecting.
+    pub(crate) fn begin_slide_in(
+        &mut self,
+        target: UiTarget,
+        edge: Edge,
+        monitor_bounds: Rect,
+        monitor_index: usize,
+        now: Instant,
+    ) -> Vec<UiCommand> {
+        let mut cmds = Vec::new();
+        let same_target = self.target.as_ref() == Some(&target);
+        if !same_target {
+            if let Some(stop_cmd) = self.viewer.select_target(target.clone()) {
+                cmds.push(stop_cmd);
+            }
+            cmds.extend(self.viewer.take_pending_control_release());
+            self.target = Some(target);
+        }
+        if !self.viewer.is_usp_active() && let Some(start_cmd) = self.viewer.start_stream() {
+            cmds.push(start_cmd);
+        }
+        self.edge = edge;
+        self.monitor_bounds = monitor_bounds;
+        self.monitor_index = monitor_index;
+        self.last_frame_at = now;
+        if self.phase == SlidePhase::Hidden {
+            self.anim_t = 0.0;
+            self.placed = false;
+        }
+        self.phase = SlidePhase::SlidingIn;
+        self.hud_revealed = false;
+        self.hud_reveal_t = 0.0;
+        self.hud_hide_at = None;
+        self.popover_open = false;
+        self.hotkeys_open = false;
+        self.ime_open = false;
+        self.viewer.ime_open = false;
+        self.viewer.bottom_input_focused = false;
+        self.esc_last_pressed_at = None;
+        cmds
+    }
+
+    /// Attaches a zero-copy RGBA8 local desktop snapshot for dual-pane synchronized translation.
+    pub(crate) fn set_local_snapshot(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: Arc<[u8]>,
+    ) -> bool {
+        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return false;
+        }
+        if let Some(bmp) = Bitmap::from_rgba(width, height, rgba) {
+            self.local_snapshot = Some(bmp);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts the 190 ms slide-out animation back to the local desktop and immediately releases all
+    /// held remote mouse/keyboard inputs.
+    pub(crate) fn begin_slide_out(&mut self, now: Instant) -> Vec<UiCommand> {
+        let cmds = self.viewer.release_all_control_now();
+        self.hud_revealed = false;
+        self.hud_hide_at = None;
+        self.popover_open = false;
+        self.hotkeys_open = false;
+        self.ime_open = false;
+        self.viewer.ime_open = false;
+        self.viewer.bottom_input_focused = false;
+        self.esc_last_pressed_at = None;
+        if self.phase != SlidePhase::Hidden {
+            self.phase = SlidePhase::SlidingOut;
+            self.last_frame_at = now;
+        }
+        cmds
+    }
+
+    /// Seamlessly hands off the live USP stream session, decoded frame, and hardware cursor cache
+    /// to a standalone `RemoteViewerState` window without stopping or reconnecting the stream.
+    pub(crate) fn handoff_to_viewer(&mut self, dst: &mut RemoteViewerState) -> Vec<UiCommand> {
+        let cmds = self.viewer.handoff_stream_to(dst);
+        self.phase = SlidePhase::Hidden;
+        self.target = None;
+        self.anim_t = 0.0;
+        self.local_snapshot = None;
+        self.hud_revealed = false;
+        self.hud_reveal_t = 0.0;
+        self.hud_hide_at = None;
+        self.popover_open = false;
+        self.ime_open = false;
+        self.hotkeys_open = false;
+        self.esc_last_pressed_at = None;
+        self.placed = false;
+        cmds
+    }
+
+    /// Fully resets the slide viewport, releasing inputs and stopping any active USP stream.
+    pub(crate) fn reset(&mut self) -> Vec<UiCommand> {
+        let mut cmds = self.viewer.release_all_control_now();
+        if let Some(stop_cmd) = self.viewer.stop_stream() {
+            cmds.push(stop_cmd);
+        }
+        self.viewer.target = None;
+        self.viewer.clear_frame_state();
+        self.phase = SlidePhase::Hidden;
+        self.target = None;
+        self.anim_t = 0.0;
+        self.local_snapshot = None;
+        self.hud_revealed = false;
+        self.hud_reveal_t = 0.0;
+        self.hud_hide_at = None;
+        self.popover_open = false;
+        self.ime_open = false;
+        self.hotkeys_open = false;
+        self.esc_last_pressed_at = None;
+        self.placed = false;
+        cmds
+    }
+
+    // Forwarding helpers so `main.rs` can route USP push events identically to `RemoteViewerState`.
+
+    pub(crate) fn matches_active_usp_frame(&self, frame: &UspUiFrame) -> bool {
+        self.viewer.matches_active_usp_frame(frame)
+    }
+
+    pub(crate) fn on_usp_started(
+        &mut self,
+        request_id: u64,
+        session_id: u64,
+        target: &UiTarget,
+        mode: unbezel_runtime::UspStreamMode,
+    ) {
+        self.viewer.on_usp_started(request_id, session_id, target, mode);
+    }
+
+    pub(crate) fn on_usp_frame(&mut self, frame: UspUiFrame) {
+        self.viewer.on_usp_frame(frame);
+    }
+
+    pub(crate) fn on_usp_cursor(&mut self, cur: UspUiCursor) {
+        self.viewer.on_usp_cursor(cur);
+    }
+
+    pub(crate) fn on_usp_telemetry(
+        &mut self,
+        request_id: u64,
+        target: &UiTarget,
+        telemetry: unbezel_runtime::StreamTelemetrySnapshot,
+    ) {
+        self.viewer.on_usp_telemetry(request_id, target, telemetry);
+    }
+
+    pub(crate) fn on_usp_stopped(
+        &mut self,
+        request_id: u64,
+        session_id: Option<u64>,
+        target: &UiTarget,
+        reason: Option<String>,
+        is_error: bool,
+    ) {
+        self.viewer
+            .on_usp_stopped(request_id, session_id, target, reason, is_error);
+    }
+
+    /// Advances slide-in / slide-out and HUD reveal animations. Returns `true` if another frame
+    /// should be scheduled immediately.
+    pub(crate) fn advance_animation(&mut self, now: Instant) -> bool {
+        let dt = now
+            .saturating_duration_since(self.last_frame_at)
+            .as_secs_f32()
+            .clamp(0.0, 0.05);
+        self.last_frame_at = now;
+        let mut animating = false;
+
+        match self.phase {
+            SlidePhase::Hidden => {
+                self.anim_t = 0.0;
+            }
+            SlidePhase::SlidingIn => {
+                self.anim_t = (self.anim_t + dt / SLIDE_IN_SECS).min(1.0);
+                if self.anim_t >= 0.998 {
+                    self.anim_t = 1.0;
+                    self.phase = SlidePhase::Active;
+                } else {
+                    animating = true;
+                }
+            }
+            SlidePhase::Active => {
+                self.anim_t = 1.0;
+            }
+            SlidePhase::SlidingOut => {
+                self.anim_t = (self.anim_t - dt / SLIDE_OUT_SECS).max(0.0);
+                if self.anim_t <= 0.002 {
+                    self.anim_t = 0.0;
+                    self.phase = SlidePhase::Hidden;
+                    self.local_snapshot = None;
+                } else {
+                    animating = true;
+                }
+            }
+        }
+
+        let hud_target = if self.hud_revealed && self.phase == SlidePhase::Active {
+            1.0
+        } else {
+            0.0
+        };
+        if (self.hud_reveal_t - hud_target).abs() <= 0.005 {
+            self.hud_reveal_t = hud_target;
+        } else {
+            if hud_target > self.hud_reveal_t {
+                self.hud_reveal_t = (self.hud_reveal_t + dt / HUD_REVEAL_SECS).min(1.0);
+            } else {
+                self.hud_reveal_t = (self.hud_reveal_t - dt / HUD_REVEAL_SECS).max(0.0);
+            }
+            animating = true;
+        }
+
+        animating
+    }
+
+    /// Evaluates auto-hiding top-center HUD visibility based on pointer position and active popups.
+    /// Returns an optional repaint delay if a hide grace timer is pending.
+    pub(crate) fn update_hud_reveal(
+        &mut self,
+        now: Instant,
+        pointer: Option<(f32, f32)>,
+        win_w: f32,
+    ) -> Option<Duration> {
+        if self.phase != SlidePhase::Active {
+            self.hud_revealed = false;
+            self.hud_hide_at = None;
+            return None;
+        }
+        let pinned_by_overlay = self.popover_open || self.hotkeys_open || self.ime_open;
+        let in_zone = pointer_in_hud_hotzone(pointer, win_w, self.hud_revealed);
+        if in_zone || pinned_by_overlay {
+            self.hud_revealed = true;
+            self.hud_hide_at = None;
+            return None;
+        }
+        if self.hud_revealed {
+            let hide_at = *self.hud_hide_at.get_or_insert(now + HUD_AUTO_HIDE_GRACE);
+            if now >= hide_at {
+                self.hud_revealed = false;
+                self.hud_hide_at = None;
+            } else {
+                return Some(hide_at.saturating_duration_since(now));
+            }
+        }
+        None
+    }
+}
+
+/// Paints the subtle directional drop shadow and `#284EF5` cobalt seam sheen between panes during slide.
+fn paint_slide_seam(p: &mut Painter<'_>, edge: Edge, alpha: f32) {
+    if alpha <= 0.01 {
+        return;
+    }
+    let (w, h) = p.size();
+    let cobalt = Color::hex(0x284EF5);
+    let shadow = Color::hex(0x020617);
+    match edge {
+        Edge::Right | Edge::Left => {
+            let angle = if edge == Edge::Right { 90.0 } else { 270.0 };
+            p.fill_gradient(
+                Rect::new(0.0, 0.0, w, h),
+                0.0,
+                GradientShape::Linear(angle),
+                &[
+                    ColorStop::new(shadow.alpha(0.0), 0.0),
+                    ColorStop::new(shadow.alpha(0.32 * alpha), 0.42),
+                    ColorStop::new(cobalt.alpha(0.88 * alpha), 0.5),
+                    ColorStop::new(cobalt.alpha(0.22 * alpha), 0.58),
+                    ColorStop::new(cobalt.alpha(0.0), 1.0),
+                ],
+            );
+            // Crisp 2px cobalt seam core
+            let cx = (w * 0.5 - 1.0).max(0.0);
+            p.rect(Rect::new(cx, 0.0, 2.0, h), cobalt.alpha(0.95 * alpha));
+        }
+        Edge::Top | Edge::Bottom => {
+            let angle = if edge == Edge::Bottom { 180.0 } else { 0.0 };
+            p.fill_gradient(
+                Rect::new(0.0, 0.0, w, h),
+                0.0,
+                GradientShape::Linear(angle),
+                &[
+                    ColorStop::new(shadow.alpha(0.0), 0.0),
+                    ColorStop::new(shadow.alpha(0.32 * alpha), 0.42),
+                    ColorStop::new(cobalt.alpha(0.88 * alpha), 0.5),
+                    ColorStop::new(cobalt.alpha(0.22 * alpha), 0.58),
+                    ColorStop::new(cobalt.alpha(0.0), 1.0),
+                ],
+            );
+            let cy = (h * 0.5 - 1.0).max(0.0);
+            p.rect(Rect::new(0.0, cy, w, 2.0), cobalt.alpha(0.95 * alpha));
+        }
+    }
+}
+
+/// Renders the auto-hiding top-center floating capsule HUD (matching `control_banner.rs` visual language).
+#[allow(clippy::too_many_lines)]
+fn render_slide_hud_capsule(
+    ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
+    state: &mut SlideViewportState,
+    win_w: f32,
+    commands: &mut Vec<UiCommand>,
+    actions: &mut SlideViewportActions,
+) -> Option<Rect> {
+    let theme = ui.theme();
+    let reveal_t = ease_out_cubic(state.hud_reveal_t);
+    if reveal_t <= 0.01 && !state.hud_revealed {
+        // Quiet 44×4 whisper handle at top-center so users always know where to reveal the HUD.
+        if state.phase == SlidePhase::Active {
+            let handle_w = 48.0;
+            let left = (win_w - handle_w) * 0.5;
+            ui.row()
+                .absolute()
+                .top(6)
+                .left(left)
+                .w(handle_w)
+                .h(4)
+                .rounded(2)
+                .bg(Color::hex(0xE2E8F0).alpha(0.34))
+                .children(|_| {});
+        }
+        return None;
+    }
+
+    let compact = win_w < 900.0;
+    let device_name = state
+        .target
+        .as_ref()
+        .map_or_else(|| "远程设备".to_owned(), |t| {
+            if let UiTarget::Peer(id) = t
+                && let Some(peer) = snap
+                    .connected_peers
+                    .iter()
+                    .find(|p| p.device.id.as_str() == id)
+                && !peer.device.name.trim().is_empty()
+            {
+                return peer.device.name.clone();
+            }
+            t.display_label(snap.local_id()).to_owned()
+        });
+    let dot_color = if state.viewer.last_error.is_some() {
+        Color::hex(0xEF4444)
+    } else if state.viewer.stream_status == UspStreamStatus::Starting {
+        Color::hex(0xF59E0B)
+    } else if state.viewer.is_live_control_active() {
+        Color::hex(0x10B981)
+    } else {
+        theme.accent
+    };
+    let monitors = target_monitors_for(snap, state.target.as_ref());
+    let display_options = build_display_options(monitors);
+
+    let max_capsule_w = (win_w - 24.0).max(320.0);
+    let y_offset = -HUD_CAPSULE_H * (1.0 - reveal_t) + HUD_CAPSULE_TOP * reveal_t;
+    let pill_theme = Theme {
+        radius: 10.0,
+        ..theme
+    };
+
+    let mut return_clicked = false;
+    let mut handoff_clicked = false;
+    let mut capsule_rect = None;
+
+    ui.row()
+        .absolute()
+        .top(y_offset)
+        .left(0)
+        .w(win_w)
+        .justify_center()
+        .children(|ui| {
+            let ((), resp) = ui
+                .row()
+                .h(HUD_CAPSULE_H)
+                .max_w(max_capsule_w)
+                .px(if compact { 10 } else { 12 })
+                .gap(if compact { 5 } else { 8 })
+                .rounded(14)
+                .bg(theme.surface.alpha(0.97 * reveal_t.max(0.25)))
+                .border(1, theme.border_strong.alpha(reveal_t.max(0.25)))
+                .shadow(18, 4, a_card_shadow())
+                .items_center()
+                .children_with_response(|ui| {
+                    ui.with_theme(pill_theme, |ui| {
+                        // Online/mode dot + device name
+                        ui.row().gap(6).items_center().children(|ui| {
+                            ui.row()
+                                .w(8)
+                                .h(8)
+                                .rounded(4)
+                                .bg(dot_color)
+                                .children(|_| {});
+                            ui.row()
+                                .max_w(if compact { 92 } else { 148 })
+                                .children(|ui| {
+                                    ui.text(&device_name)
+                                        .text_sm()
+                                        .font_semibold()
+                                        .truncate()
+                                        .tooltip(&device_name);
+                                });
+                        });
+
+                        // Multi-monitor picker (only if >= 2 monitors)
+                        if display_options.len() >= 2
+                            && ui
+                                .select(&mut state.viewer.display_index, &display_options)
+                                .small()
+                                .w(if compact { 84 } else { 112 })
+                                .changed()
+                            && state.viewer.is_usp_active()
+                            && let Some(cmd) = state.viewer.start_stream()
+                        {
+                            commands.push(cmd);
+                        }
+
+                        // 控制 / 仅看 segmented toggle
+                        render_control_mode_segmented(ui, &mut state.viewer, commands);
+
+                        // Audio mute toggle
+                        render_audio_toggle_button(ui, &mut state.viewer, commands);
+
+                        // Compact telemetry pill -> quality/mode/resolution/FEC popover
+                        state.popover_open =
+                            render_telemetry_quality_popover(ui, &mut state.viewer, commands);
+
+                        // On-demand IME input toggle
+                        render_ime_toggle_button(ui, &mut state.viewer);
+                        state.ime_open = state.viewer.ime_open;
+
+                        // Platform hotkeys dropdown (including relative lock & Ctrl+Alt+Del)
+                        state.hotkeys_open = render_hotkeys_menu_button(
+                            ui,
+                            snap,
+                            &mut state.viewer,
+                            compact,
+                            commands,
+                        );
+
+                        // Subtle divider separating viewport actions
+                        ui.row()
+                            .w(1)
+                            .h(20)
+                            .bg(theme.border)
+                            .children(|_| {});
+
+                        // 切为窗口 (seamless stream handoff to standalone remote_viewer)
+                        if ui
+                            .button("切为窗口")
+                            .icon(IconName::FloatingWindow)
+                            .outline()
+                            .small()
+                            .tooltip("将当前实时串流无缝切换为独立窗口（不断流）")
+                            .clicked()
+                        {
+                            handoff_clicked = true;
+                        }
+
+                        // 返回本机 (Esc × 2)
+                        if ui
+                            .button("返回本机")
+                            .primary()
+                            .small()
+                            .tooltip("滑回本机桌面（也可双击 Esc）")
+                            .clicked()
+                        {
+                            return_clicked = true;
+                        }
+                    });
+                });
+            capsule_rect = Some(resp.rect());
+        });
+
+    if handoff_clicked {
+        actions.handoff_to_window = true;
+    } else if return_clicked {
+        let now = Instant::now();
+        commands.extend(state.begin_slide_out(now));
+        commands.push(UiCommand::EmergencyEscape);
+        actions.return_to_local = true;
+    }
+
+    capsule_rect
+}
+
+/// Renders the borderless Slide-In Full-Display Viewport window.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_slide_viewport_window(
+    ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
+    state: &mut SlideViewportState,
+    commands: &mut Vec<UiCommand>,
+) -> SlideViewportActions {
+    let mut actions = SlideViewportActions::default();
+    let now = Instant::now();
+
+    if state.phase == SlidePhase::Hidden {
+        actions.close_viewport = true;
+        return actions;
+    }
+
+    // Sync target validity (auto slide-out if peer disconnects while active).
+    if let Some(stop_cmd) = state.viewer.sync_target_from_snapshot(snap) {
+        commands.push(stop_cmd);
+    }
+    commands.extend(state.viewer.take_pending_control_release());
+    if state.viewer.target.is_none() && state.phase != SlidePhase::SlidingOut {
+        commands.extend(state.begin_slide_out(now));
+        actions.return_to_local = true;
+    }
+    state.target = state.viewer.target.clone();
+
+    if let Some(cmd) = state.viewer.poll_scheduled_capture(ui) {
+        commands.push(cmd);
+    }
+
+    // Place window cleanly onto the target monitor bounds on first frame.
+    if !state.placed {
+        let b = state.monitor_bounds;
+        if b.w >= 320.0 && b.h >= 240.0 {
+            ui.set_window_size(b.w, b.h);
+            ui.set_window_position(b.x, b.y);
+        }
+        state.placed = true;
+    }
+
+    // Local double-Esc quick return when IME pill isn't consuming Esc.
+    if state.phase == SlidePhase::Active && !state.viewer.ime_open && ui.key_pressed(Key::Escape) {
+        let is_double = state
+            .esc_last_pressed_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= DOUBLE_ESC_WINDOW);
+        if is_double {
+            commands.extend(state.begin_slide_out(now));
+            commands.push(UiCommand::EmergencyEscape);
+            actions.return_to_local = true;
+        } else {
+            state.esc_last_pressed_at = Some(now);
+        }
+    }
+
+    let (win_w, win_h) = ui.window_size();
+    let pointer = ui.pointer();
+    if let Some(delay) = state.update_hud_reveal(now, pointer, win_w) {
+        ui.request_repaint_after(delay);
+    }
+    if state.advance_animation(now) {
+        ui.request_repaint();
+    }
+    if state.phase == SlidePhase::Hidden {
+        actions.close_viewport = true;
+        return actions;
+    }
+
+    let file_hover_remote = handle_remote_file_drop(ui, snap, &mut state.viewer, now, commands);
+    let layout = compute_slide_pane_layout(state.edge, win_w, win_h, state.anim_t);
+    let is_animating = layout.eased < 0.999;
+
+    let overlays_blocking = state.popover_open
+        || state.hotkeys_open
+        || (state.hud_revealed && pointer_in_hud_hotzone(pointer, win_w, true))
+        || (state.viewer.ime_open && pointer.is_some_and(|(_, py)| py >= win_h - 86.0));
+    let pointer_blocked = is_animating || overlays_blocking;
+
+    ui.container(Style::stack().w(win_w).h(win_h).overflow_hidden())
+        .children(|ui| {
+            // Pane 1 (optional): synchronized local monitor snapshot sliding out to the opposite edge
+            if is_animating
+                && let Some(ref snapshot) = state.local_snapshot
+            {
+                let lr = layout.local_rect;
+                ui.container(
+                    Style::column()
+                        .absolute()
+                        .left(lr.x)
+                        .top(lr.y)
+                        .w(lr.w)
+                        .h(lr.h)
+                        .overflow_hidden(),
+                )
+                .children(|ui| {
+                    ui.image(snapshot).size(lr.w, lr.h);
+                });
+            }
+
+            // Pane 2: Remote full-display viewport sliding cleanly into place
+            let rr = layout.remote_rect;
+            let mut overlay_rects: Vec<Rect> = Vec::new();
+            ui.container(
+                Style::stack()
+                    .absolute()
+                    .left(rr.x)
+                    .top(rr.y)
+                    .w(rr.w)
+                    .h(rr.h)
+                    .overflow_hidden(),
+            )
+            .children(|ui| {
+                render_remote_frame_stage(
+                    ui,
+                    snap,
+                    &mut state.viewer,
+                    rr.w,
+                    rr.h,
+                    0.0,
+                    true,
+                    pointer_blocked,
+                    commands,
+                );
+
+                if !is_animating {
+                    render_stage_top_banners(
+                        ui,
+                        snap,
+                        &mut state.viewer,
+                        file_hover_remote,
+                        &mut overlay_rects,
+                        commands,
+                    );
+
+                    if let Some(hud_rect) = render_slide_hud_capsule(
+                        ui,
+                        snap,
+                        state,
+                        rr.w,
+                        commands,
+                        &mut actions,
+                    ) {
+                        overlay_rects.push(hud_rect);
+                    }
+
+                    if let Some(ime_rect) =
+                        render_floating_ime_pill(ui, &mut state.viewer, commands)
+                    {
+                        overlay_rects.push(ime_rect);
+                    }
+                    state.ime_open = state.viewer.ime_open;
+                }
+            });
+
+            // Soft edge drop shadow & cobalt seam sheen between local & remote panes during slide
+            if is_animating && layout.seam_alpha > 0.01 {
+                let sr = layout.seam_rect;
+                let edge = state.edge;
+                let seam_alpha = layout.seam_alpha;
+                ui.container(
+                    Style::column()
+                        .absolute()
+                        .left(sr.x)
+                        .top(sr.y)
+                        .w(sr.w)
+                        .h(sr.h),
+                )
+                .children(|ui| {
+                    ui.canvas(sr.w, sr.h).paint(move |p| {
+                        paint_slide_seam(p, edge, seam_alpha);
+                    });
+                });
+            }
+        });
+
+    if state.phase == SlidePhase::Active {
+        sync_remote_window_keyboard_passthrough(ui, &mut state.viewer, commands);
+    }
+
+    actions
+}
+
+/// State for the subtle 4 px cobalt edge-preheat glow bar while pushing against a `SlideScreen` edge.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EdgeGlowState {
+    pub(crate) edge: Edge,
+    pub(crate) progress: f32,
+    pub(crate) monitor_bounds: Rect,
+}
+
+impl Default for EdgeGlowState {
+    fn default() -> Self {
+        Self {
+            edge: Edge::Right,
+            progress: 0.0,
+            monitor_bounds: Rect::new(0.0, 0.0, 1440.0, 900.0),
+        }
+    }
+}
+
+/// Renders the click-through 4 px cobalt edge-preheat glow bar (`progress: 0.0..=1.0`).
+pub(crate) fn render_edge_glow_window(
+    ui: &mut Ui<'_>,
+    state: &EdgeGlowState,
+    close_glow: &mut bool,
+) {
+    let progress = state.progress.clamp(0.0, 1.0);
+    if progress <= 0.005 {
+        *close_glow = true;
+        return;
+    }
+    let eased = ease_out_cubic(progress);
+    let edge = state.edge;
+    let (win_w, win_h) = ui.window_size();
+
+    ui.canvas(win_w, win_h).paint(move |p| {
+        let (w, h) = p.size();
+        if w <= 0.5 || h <= 0.5 {
+            return;
+        }
+        let cobalt = Color::hex(0x284EF5);
+        let sky = Color::hex(0x60A5FA);
+        let alpha = (0.28 + 0.72 * eased).clamp(0.0, 1.0);
+        let span_ratio = 0.24 + 0.64 * eased;
+
+        match edge {
+            Edge::Left | Edge::Right => {
+                let is_left = edge == Edge::Left;
+                let bar_h = (h * span_ratio).max(48.0_f32.min(h)).min(h);
+                let top = (h - bar_h) * 0.5;
+                let aura_rect = Rect::new(0.0, top, w, bar_h);
+                let angle = if is_left { 90.0 } else { 270.0 };
+                p.fill_gradient(
+                    aura_rect,
+                    2.0,
+                    GradientShape::Linear(angle),
+                    &[
+                        ColorStop::new(cobalt.alpha(0.55 * alpha), 0.0),
+                        ColorStop::new(sky.alpha(0.24 * alpha), 0.45),
+                        ColorStop::new(cobalt.alpha(0.0), 1.0),
+                    ],
+                );
+                let core_x = if is_left {
+                    0.0
+                } else {
+                    (w - EDGE_GLOW_CORE_PX).max(0.0)
+                };
+                p.rounded(
+                    Rect::new(core_x, top, EDGE_GLOW_CORE_PX, bar_h),
+                    2.0,
+                    cobalt.alpha(alpha),
+                );
+            }
+            Edge::Top | Edge::Bottom => {
+                let is_top = edge == Edge::Top;
+                let bar_w = (w * span_ratio).max(48.0_f32.min(w)).min(w);
+                let left = (w - bar_w) * 0.5;
+                let aura_rect = Rect::new(left, 0.0, bar_w, h);
+                let angle = if is_top { 180.0 } else { 0.0 };
+                p.fill_gradient(
+                    aura_rect,
+                    2.0,
+                    GradientShape::Linear(angle),
+                    &[
+                        ColorStop::new(cobalt.alpha(0.55 * alpha), 0.0),
+                        ColorStop::new(sky.alpha(0.24 * alpha), 0.45),
+                        ColorStop::new(cobalt.alpha(0.0), 1.0),
+                    ],
+                );
+                let core_y = if is_top {
+                    0.0
+                } else {
+                    (h - EDGE_GLOW_CORE_PX).max(0.0)
+                };
+                p.rounded(
+                    Rect::new(left, core_y, bar_w, EDGE_GLOW_CORE_PX),
+                    2.0,
+                    cobalt.alpha(alpha),
+                );
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unbezel_proto::{
+        DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, MonitorRect, Platform,
+    };
+    use unbezel_runtime::{HubPeerSnapshot, StreamTelemetrySnapshot, UspStreamMode};
+
+    fn make_peer_snap(id: &str, name: &str, platform: Platform, monitors: Vec<MonitorRect>) -> AppSnapshot {
+        let mut snap = AppSnapshot::default();
+        let dev = DeviceInfo::new(
+            DeviceId::new(id),
+            name.to_owned(),
+            platform,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        snap.connected_peers.push(HubPeerSnapshot {
+            device: dev,
+            fingerprint: "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff".into(),
+            origin_x_mm: 500.0,
+            origin_y_mm: 0.0,
+            rtt_ms: 1.0,
+            remote_addr: String::new(),
+            connected: true,
+            generation: 0,
+            layout_conflict: false,
+            screen_off: false,
+            monitors,
+        });
+        snap
+    }
+
+    fn make_frame(target: UiTarget, req_id: u64, session_id: u64, w: u32, h: u32) -> UspUiFrame {
+        UspUiFrame {
+            request_id: req_id,
+            session_id,
+            target,
+            width: w,
+            height: h,
+            logical_width: w,
+            logical_height: h,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::from(vec![0x44; (w * h * 4) as usize]),
+            telemetry: StreamTelemetrySnapshot {
+                session_id,
+                fps: 60.0,
+                bitrate_kbps: 3_600,
+                rtt_us: 1_100,
+                loss_pct: 0.0,
+                fec_recovered: 2,
+                idle_ratio: 0.2,
+                mode_label: "混合自适应".to_owned(),
+                frame_prep_us: 110,
+                quic_fallback: false,
+                audio_active: true,
+                audio_frames_rx: 90,
+                audio_plc_frames: 0,
+                relay_active: false,
+                gpu_zero_copy: true,
+                gpu_cas_active: true,
+            },
+        }
+    }
+
+    struct SlideTestApp {
+        snap: AppSnapshot,
+        state: SlideViewportState,
+        commands: Vec<UiCommand>,
+        last_actions: SlideViewportActions,
+        saw_handoff: bool,
+        saw_return: bool,
+    }
+
+    impl cpui::App for SlideTestApp {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let actions =
+                render_slide_viewport_window(ui, &self.snap, &mut self.state, &mut self.commands);
+            self.saw_handoff |= actions.handoff_to_window;
+            self.saw_return |= actions.return_to_local;
+            self.last_actions = actions;
+        }
+    }
+
+    fn click_label(
+        ctx: &mut cpui::Context,
+        surface: &mut cpui::Offscreen,
+        app: &mut impl cpui::App,
+        label: &str,
+    ) {
+        let rect = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("missing slide HUD control {label:?}"));
+        let cx = rect.x0.midpoint(rect.x1) as f32;
+        let cy = rect.y0.midpoint(rect.y1) as f32;
+        for down in [false, true, false, false] {
+            ctx.input.pointer = Some((cx, cy));
+            ctx.input.pressed = down && !ctx.input.down;
+            ctx.input.released = !down && ctx.input.down;
+            ctx.input.down = down;
+            ctx.frame(surface, app);
+        }
+    }
+
+    #[test]
+    fn slide_pane_layout_bounds_for_all_four_edges_and_animation_timing() {
+        let (w, h) = (1440.0, 900.0);
+
+        // At anim_t = 0.0: local occupies full screen; remote waits flush outside the configured edge.
+        let r0 = compute_slide_pane_layout(Edge::Right, w, h, 0.0);
+        assert_eq!(r0.local_rect, Rect::new(0.0, 0.0, w, h));
+        assert_eq!(r0.remote_rect, Rect::new(w, 0.0, w, h));
+
+        let l0 = compute_slide_pane_layout(Edge::Left, w, h, 0.0);
+        assert_eq!(l0.remote_rect, Rect::new(-w, 0.0, w, h));
+
+        let t0 = compute_slide_pane_layout(Edge::Top, w, h, 0.0);
+        assert_eq!(t0.remote_rect, Rect::new(0.0, -h, w, h));
+
+        let b0 = compute_slide_pane_layout(Edge::Bottom, w, h, 0.0);
+        assert_eq!(b0.remote_rect, Rect::new(0.0, h, w, h));
+
+        // Mid-slide (anim_t = 0.5): eased > 0.5 (ease_out_cubic), panes stay seamlessly flush!
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let mid = compute_slide_pane_layout(edge, w, h, 0.5);
+            assert!(mid.eased > 0.8 && mid.eased < 0.95, "ease_out_cubic(0.5)={}", mid.eased);
+            assert!(mid.seam_alpha > 0.2);
+            match edge {
+                Edge::Right => {
+                    assert!(((mid.local_rect.x + w) - mid.remote_rect.x).abs() < 0.01);
+                }
+                Edge::Left => {
+                    assert!(((mid.remote_rect.x + w) - mid.local_rect.x).abs() < 0.01);
+                }
+                Edge::Top => {
+                    assert!(((mid.remote_rect.y + h) - mid.local_rect.y).abs() < 0.01);
+                }
+                Edge::Bottom => {
+                    assert!(((mid.local_rect.y + h) - mid.remote_rect.y).abs() < 0.01);
+                }
+            }
+            // At anim_t = 1.0: remote covers the full monitor cleanly.
+            let done = compute_slide_pane_layout(edge, w, h, 1.0);
+            assert_eq!(done.remote_rect, Rect::new(0.0, 0.0, w, h));
+            assert!(done.seam_alpha < 0.001);
+        }
+
+        // Verify 220ms slide-in & 190ms slide-out state machine progression.
+        let mut st = SlideViewportState::default();
+        let t_start = Instant::now();
+        st.begin_slide_in(
+            UiTarget::Peer("win".into()),
+            Edge::Right,
+            Rect::new(0.0, 0.0, w, h),
+            0,
+            t_start,
+        );
+        assert_eq!(st.phase, SlidePhase::SlidingIn);
+        // Step in 40ms chunks (within 50ms clamp) up to 240ms -> completes into Active.
+        for step in 1..=6 {
+            st.advance_animation(t_start + Duration::from_millis(step * 40));
+        }
+        assert_eq!(st.phase, SlidePhase::Active);
+        assert_eq!(st.anim_t, 1.0);
+
+        let t_out = t_start + Duration::from_millis(300);
+        st.begin_slide_out(t_out);
+        assert_eq!(st.phase, SlidePhase::SlidingOut);
+        for step in 1..=6 {
+            st.advance_animation(t_out + Duration::from_millis(step * 40));
+        }
+        assert_eq!(st.phase, SlidePhase::Hidden);
+        assert_eq!(st.anim_t, 0.0);
+    }
+
+    #[test]
+    fn dual_pane_snapshot_translation_and_portrait_mobile_framing_render_cleanly() {
+        let snap = make_peer_snap("iphone", "小熊 iPhone", Platform::Ios, Vec::new());
+        let peer = UiTarget::Peer("iphone".into());
+        let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
+
+        let mut app = SlideTestApp {
+            snap,
+            state: SlideViewportState::default(),
+            commands: Vec::new(),
+            last_actions: SlideViewportActions::default(),
+            saw_handoff: false,
+            saw_return: false,
+        };
+        let t0 = Instant::now();
+        let cmds = app.state.begin_slide_in(peer.clone(), Edge::Right, bounds, 0, t0);
+        let req_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                UiCommand::StartUspStream { request_id, .. } => Some(*request_id),
+                _ => None,
+            })
+            .expect("begin_slide_in must start USP stream");
+        assert!(app.state.set_local_snapshot(
+            160,
+            90,
+            Arc::from(vec![0xCC; 160 * 90 * 4])
+        ));
+        app.state
+            .on_usp_started(req_id, 21, &peer, UspStreamMode::HybridAdaptive);
+        // Portrait mobile aspect ratio (180x390) on landscape 1280x720 host -> rounded phone card.
+        app.state.on_usp_frame(make_frame(peer, req_id, 21, 180, 390));
+
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(1280.0, 720.0, 1.0).unwrap();
+
+        // Mid-slide dual-pane frame renders cleanly without panics or out-of-bounds failures.
+        app.state.anim_t = 0.45;
+        app.state.last_frame_at = Instant::now();
+        ctx.frame(&mut surface, &mut app);
+        assert!(!app.last_actions.close_viewport);
+
+        // Settle into Active state -> portrait mobile screen stays centered & strictly inside 1280x720.
+        app.state.phase = SlidePhase::Active;
+        app.state.anim_t = 1.0;
+        app.state.last_frame_at = Instant::now();
+        ctx.frame(&mut surface, &mut app);
+
+        let img_rect = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("iphone 远端实时画面"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("missing portrait remote screen image");
+        let img_w = img_rect.x1 - img_rect.x0;
+        let img_h = img_rect.y1 - img_rect.y0;
+        assert!(
+            img_w < img_h,
+            "portrait mobile frame must stay portrait: {img_rect:?}"
+        );
+        // Centered horizontally inside 1280px host with generous ambient backdrop around phone card.
+        let center_x = img_rect.x0.midpoint(img_rect.x1);
+        assert!(
+            (center_x - 640.0).abs() < 4.0,
+            "portrait card must be centered horizontally: {center_x}"
+        );
+        assert!(img_rect.y0 > 20.0 && img_rect.y1 < 700.0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn auto_hiding_hud_capsule_popover_bounds_and_window_handoff() {
+        let monitors = vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            MonitorRect {
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        let snap = make_peer_snap("win-work", "办公 Windows", Platform::Windows, monitors);
+        let peer = UiTarget::Peer("win-work".into());
+        let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
+
+        let mut app = SlideTestApp {
+            snap,
+            state: SlideViewportState::default(),
+            commands: Vec::new(),
+            last_actions: SlideViewportActions::default(),
+            saw_handoff: false,
+            saw_return: false,
+        };
+        let cmds = app
+            .state
+            .begin_slide_in(peer.clone(), Edge::Left, bounds, 0, Instant::now());
+        let req_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                UiCommand::StartUspStream { request_id, .. } => Some(*request_id),
+                _ => None,
+            })
+            .unwrap();
+        app.state
+            .on_usp_started(req_id, 88, &peer, UspStreamMode::HybridAdaptive);
+        app.state
+            .on_usp_frame(make_frame(peer.clone(), req_id, 88, 320, 180));
+        app.state.phase = SlidePhase::Active;
+        app.state.anim_t = 1.0;
+
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(1280.0, 720.0, 1.0).unwrap();
+
+        // 1. Pointer in center of screen -> HUD stays hidden.
+        ctx.input.pointer = Some((640.0, 400.0));
+        ctx.frame(&mut surface, &mut app);
+        assert!(!app.state.hud_revealed);
+        assert!(
+            !ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("切为窗口")),
+            "HUD capsule must stay hidden until pointer enters top-center hotzone"
+        );
+
+        // 2. Move pointer into top-center hotzone -> HUD reveals smoothly with all controls in bounds!
+        ctx.input.pointer = Some((640.0, 6.0));
+        app.state.hud_reveal_t = 1.0;
+        for _ in 0..3 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        assert!(app.state.hud_revealed);
+
+        let nodes = ctx.accessibility().nodes;
+        for label in [
+            "主屏 2560×1440",
+            "控制",
+            "仅看",
+            "声音",
+            "60 fps · 1.1 ms",
+            "文本输入",
+            "快捷键",
+            "切为窗口",
+            "返回本机",
+        ] {
+            let rect = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing HUD capsule control {label:?}"));
+            assert!(
+                rect.x0 >= 0.0 && rect.x1 <= 1280.0 && rect.y0 >= 0.0 && rect.y1 <= 100.0,
+                "HUD control {label:?} out of top capsule bounds: {rect:?}"
+            );
+        }
+
+        // 3. Click telemetry pill -> quality/mode/resolution/FEC popover opens within bounds!
+        click_label(&mut ctx, &mut surface, &mut app, "60 fps · 1.1 ms");
+        assert!(app.state.popover_open);
+        let pop_nodes = ctx.accessibility().nodes;
+        for label in ["混合自适应", "极速视频", "锐利办公", "原生 4K", "刷新单帧"] {
+            let rect = pop_nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing slide popover item {label:?}"));
+            assert!(
+                rect.x0 >= 0.0 && rect.x1 <= 1280.0 && rect.y0 >= 0.0 && rect.y1 <= 720.0,
+                "slide popover item {label:?} out of bounds: {rect:?}"
+            );
+        }
+
+        // Dismiss popover by clicking telemetry pill again, then test 「切为窗口」 handoff!
+        click_label(&mut ctx, &mut surface, &mut app, "60 fps · 1.1 ms");
+        click_label(&mut ctx, &mut surface, &mut app, "切为窗口");
+        assert!(app.saw_handoff);
+
+        let mut standalone_viewer = RemoteViewerState::default();
+        let handoff_cmds = app.state.handoff_to_viewer(&mut standalone_viewer);
+        assert!(
+            !handoff_cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::StopUspStream { .. })),
+            "handoff to standalone window must keep live USP stream alive"
+        );
+        assert_eq!(standalone_viewer.target, Some(peer.clone()));
+        assert_eq!(standalone_viewer.active_stream_session_id, Some(88));
+        assert_eq!(standalone_viewer.stream_status, UspStreamStatus::Streaming);
+        assert!(standalone_viewer.last_frame.is_some());
+        assert_eq!(app.state.phase, SlidePhase::Hidden);
+
+        // 4. Test 「返回本机」 button triggers SlidingOut + EmergencyEscape.
+        app.saw_return = false;
+        app.commands.clear();
+        app.state
+            .begin_slide_in(peer, Edge::Left, bounds, 0, Instant::now());
+        app.state.phase = SlidePhase::Active;
+        app.state.anim_t = 1.0;
+        app.state.hud_revealed = true;
+        app.state.hud_reveal_t = 1.0;
+        ctx.input.pointer = Some((640.0, 6.0));
+        ctx.frame(&mut surface, &mut app);
+        click_label(&mut ctx, &mut surface, &mut app, "返回本机");
+        assert!(app.saw_return);
+        assert_eq!(app.state.phase, SlidePhase::SlidingOut);
+        assert!(
+            app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::EmergencyEscape))
+        );
+    }
+
+    #[test]
+    fn edge_glow_window_bounds_and_auto_close() {
+        struct GlowApp {
+            state: EdgeGlowState,
+            closed: bool,
+        }
+        impl cpui::App for GlowApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                render_edge_glow_window(ui, &self.state, &mut self.closed);
+            }
+        }
+
+        let monitor = Rect::new(100.0, 50.0, 1440.0, 900.0);
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let r = compute_edge_glow_window_bounds(edge, monitor);
+            match edge {
+                Edge::Left => assert_eq!(r, Rect::new(100.0, 50.0, 12.0, 900.0)),
+                Edge::Right => assert_eq!(r, Rect::new(1528.0, 50.0, 12.0, 900.0)),
+                Edge::Top => assert_eq!(r, Rect::new(100.0, 50.0, 1440.0, 12.0)),
+                Edge::Bottom => assert_eq!(r, Rect::new(100.0, 938.0, 1440.0, 12.0)),
+            }
+
+            let mut app = GlowApp {
+                state: EdgeGlowState {
+                    edge,
+                    progress: 0.65,
+                    monitor_bounds: monitor,
+                },
+                closed: false,
+            };
+            let mut ctx = cpui::Context::new(crate::unbezel_theme());
+            let mut surface = cpui::Offscreen::new(r.w, r.h, 1.0).unwrap();
+            ctx.frame(&mut surface, &mut app);
+            assert!(!app.closed);
+
+            app.state.progress = 0.0;
+            ctx.frame(&mut surface, &mut app);
+            assert!(app.closed, "zero progress must close edge glow window");
+        }
+    }
+}
