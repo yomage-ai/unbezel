@@ -56,6 +56,12 @@ const EDGE_GLOW_CORE_PX: f32 = 4.0;
 const HUD_CAPSULE_H: f32 = 46.0;
 /// Top inset of the revealed floating HUD capsule.
 const HUD_CAPSULE_TOP: f32 = 12.0;
+/// Distance from the return edge (`edge.opposite()`) within which dwell accumulates (logical px).
+const RETURN_EDGE_BAND_PX: f32 = 3.0;
+/// Inward travel required away from `edge.opposite()` before return-edge exit arms (anti-bounce).
+const RETURN_EDGE_ARM_INWARD_PX: f32 = 24.0;
+/// Dwell duration at `edge.opposite()` required to smoothly slide back to local (matches core 110 ms).
+const RETURN_EDGE_DWELL: Duration = Duration::from_millis(110);
 
 pub(crate) fn slide_viewport_window() -> Window {
     Window::named("unbezel_slide_viewport")
@@ -251,6 +257,8 @@ pub(crate) struct SlideViewportState {
     pub(crate) ime_open: bool,
     pub(crate) hotkeys_open: bool,
     pub(crate) esc_last_pressed_at: Option<Instant>,
+    pub(crate) return_edge_armed: bool,
+    pub(crate) return_edge_dwell_since: Option<Instant>,
     pub(crate) placed: bool,
     pub(crate) viewer: RemoteViewerState,
 }
@@ -273,6 +281,8 @@ impl Default for SlideViewportState {
             ime_open: false,
             hotkeys_open: false,
             esc_last_pressed_at: None,
+            return_edge_armed: false,
+            return_edge_dwell_since: None,
             placed: false,
             viewer: RemoteViewerState::default(),
         }
@@ -382,6 +392,8 @@ impl SlideViewportState {
         self.viewer.ime_open = false;
         self.viewer.bottom_input_focused = false;
         self.esc_last_pressed_at = None;
+        self.return_edge_armed = false;
+        self.return_edge_dwell_since = None;
         cmds
     }
 
@@ -426,6 +438,8 @@ impl SlideViewportState {
         self.viewer.ime_open = false;
         self.viewer.bottom_input_focused = false;
         self.esc_last_pressed_at = None;
+        self.return_edge_armed = false;
+        self.return_edge_dwell_since = None;
         cmds
     }
 
@@ -460,6 +474,8 @@ impl SlideViewportState {
         self.viewer.ime_open = false;
         self.viewer.bottom_input_focused = false;
         self.esc_last_pressed_at = None;
+        self.return_edge_armed = false;
+        self.return_edge_dwell_since = None;
         if self.phase != SlidePhase::Hidden {
             self.phase = SlidePhase::SlidingOut;
             self.last_frame_at = now;
@@ -482,6 +498,8 @@ impl SlideViewportState {
         self.ime_open = false;
         self.hotkeys_open = false;
         self.esc_last_pressed_at = None;
+        self.return_edge_armed = false;
+        self.return_edge_dwell_since = None;
         self.placed = false;
         cmds
     }
@@ -505,6 +523,8 @@ impl SlideViewportState {
         self.ime_open = false;
         self.hotkeys_open = false;
         self.esc_last_pressed_at = None;
+        self.return_edge_armed = false;
+        self.return_edge_dwell_since = None;
         self.placed = false;
         cmds
     }
@@ -642,6 +662,78 @@ impl SlideViewportState {
         }
         None
     }
+
+    /// Evaluates return-edge dwell at `self.edge.opposite()` while `SlidePhase::Active` and
+    /// relative pointer lock is inactive.
+    ///
+    /// Anti-bounce: suppresses return until the pointer first moves `> 24 px` inward away from
+    /// `edge.opposite()`. Once armed, dwelling within `<= 3 px` of `edge.opposite()` for
+    /// `>= 110 ms` triggers `(true, None)` to slide smoothly back to local.
+    pub(crate) fn update_return_edge_dwell(
+        &mut self,
+        now: Instant,
+        pointer: Option<(f32, f32)>,
+        win_w: f32,
+        win_h: f32,
+    ) -> (bool, Option<Duration>) {
+        if self.phase != SlidePhase::Active
+            || self.viewer.relative_pointer_lock
+            || self.viewer.ime_open
+            || self.popover_open
+            || self.hotkeys_open
+            || win_w < 64.0
+            || win_h < 64.0
+        {
+            self.return_edge_dwell_since = None;
+            return (false, None);
+        }
+        let Some((px, py)) = pointer else {
+            self.return_edge_dwell_since = None;
+            return (false, None);
+        };
+        let dist_from_return = match self.edge.opposite() {
+            Edge::Left => px.max(0.0),
+            Edge::Right => (win_w - 1.0 - px).max(0.0),
+            Edge::Top => py.max(0.0),
+            Edge::Bottom => (win_h - 1.0 - py).max(0.0),
+        };
+        if !self.return_edge_armed {
+            if dist_from_return > RETURN_EDGE_ARM_INWARD_PX {
+                self.return_edge_armed = true;
+            }
+            self.return_edge_dwell_since = None;
+            return (false, None);
+        }
+        if dist_from_return <= RETURN_EDGE_BAND_PX {
+            let since = *self.return_edge_dwell_since.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(since);
+            if elapsed >= RETURN_EDGE_DWELL {
+                self.return_edge_dwell_since = None;
+                self.return_edge_armed = false;
+                return (true, None);
+            }
+            return (false, Some(RETURN_EDGE_DWELL.saturating_sub(elapsed)));
+        }
+        self.return_edge_dwell_since = None;
+        (false, None)
+    }
+}
+
+/// Resolves signed logical OS monitor bounds for `monitor_index` from live `cpui` monitor bounds
+/// (supporting negative secondary-monitor origins and Windows `HiDPI` logical coordinates), falling
+/// back to `fallback` when headless.
+pub(crate) fn resolve_logical_monitor_bounds(
+    monitors: &[Rect],
+    monitor_index: usize,
+    fallback: Rect,
+) -> Rect {
+    if let Some(&b) = monitors.get(monitor_index).or_else(|| monitors.first())
+        && b.w >= 320.0
+        && b.h >= 240.0
+    {
+        return b;
+    }
+    fallback
 }
 
 /// Paints the subtle directional drop shadow and `#284EF5` cobalt seam sheen between panes during slide.
@@ -912,12 +1004,16 @@ pub(crate) fn render_slide_viewport_window(
         commands.push(cmd);
     }
 
-    // Place window cleanly onto the target monitor bounds on first frame.
-    if !state.placed {
-        let b = state.monitor_bounds;
-        if b.w >= 320.0 && b.h >= 240.0 {
-            ui.set_window_size(b.w, b.h);
-            ui.set_window_position(b.x, b.y);
+    // Place window cleanly onto the true signed logical OS monitor bounds on first frame or
+    // monitor topology change (matching control_banner.rs / table_drawer.rs).
+    let os_monitors: Vec<Rect> = ui.monitors().iter().map(|m| m.bounds).collect();
+    let resolved_bounds =
+        resolve_logical_monitor_bounds(&os_monitors, state.monitor_index, state.monitor_bounds);
+    if !state.placed || (!os_monitors.is_empty() && resolved_bounds != state.monitor_bounds) {
+        state.monitor_bounds = resolved_bounds;
+        if resolved_bounds.w >= 320.0 && resolved_bounds.h >= 240.0 {
+            ui.set_window_size(resolved_bounds.w, resolved_bounds.h);
+            ui.set_window_position(resolved_bounds.x, resolved_bounds.y);
         }
         state.placed = true;
     }
@@ -938,6 +1034,14 @@ pub(crate) fn render_slide_viewport_window(
 
     let (win_w, win_h) = ui.window_size();
     let pointer = ui.pointer();
+    let (return_edge_triggered, return_dwell_delay) =
+        state.update_return_edge_dwell(now, pointer, win_w, win_h);
+    if return_edge_triggered {
+        commands.extend(state.begin_slide_out(now));
+        actions.return_to_local = true;
+    } else if let Some(delay) = return_dwell_delay {
+        ui.request_repaint_after(delay);
+    }
     if let Some(delay) = state.update_hud_reveal(now, pointer, win_w) {
         ui.request_repaint_after(delay);
     }
@@ -1069,6 +1173,8 @@ pub(crate) struct EdgeGlowState {
     pub(crate) edge: Edge,
     pub(crate) progress: f32,
     pub(crate) monitor_bounds: Rect,
+    pub(crate) monitor_index: usize,
+    pub(crate) placed: bool,
 }
 
 impl Default for EdgeGlowState {
@@ -1077,6 +1183,8 @@ impl Default for EdgeGlowState {
             edge: Edge::Right,
             progress: 0.0,
             monitor_bounds: Rect::new(0.0, 0.0, 1440.0, 900.0),
+            monitor_index: 0,
+            placed: false,
         }
     }
 }
@@ -1084,13 +1192,24 @@ impl Default for EdgeGlowState {
 /// Renders the click-through 4 px cobalt edge-preheat glow bar (`progress: 0.0..=1.0`).
 pub(crate) fn render_edge_glow_window(
     ui: &mut Ui<'_>,
-    state: &EdgeGlowState,
+    state: &mut EdgeGlowState,
     close_glow: &mut bool,
 ) {
     let progress = state.progress.clamp(0.0, 1.0);
     if progress <= 0.005 {
+        state.placed = false;
         *close_glow = true;
         return;
+    }
+    let os_monitors: Vec<Rect> = ui.monitors().iter().map(|m| m.bounds).collect();
+    let resolved_bounds =
+        resolve_logical_monitor_bounds(&os_monitors, state.monitor_index, state.monitor_bounds);
+    if !state.placed || (!os_monitors.is_empty() && resolved_bounds != state.monitor_bounds) {
+        state.monitor_bounds = resolved_bounds;
+        let r = compute_edge_glow_window_bounds(state.edge, resolved_bounds);
+        ui.set_window_size(r.w, r.h);
+        ui.set_window_position(r.x, r.y);
+        state.placed = true;
     }
     let eased = ease_out_cubic(progress);
     let edge = state.edge;
@@ -1577,7 +1696,7 @@ mod tests {
         }
         impl cpui::App for GlowApp {
             fn ui(&mut self, ui: &mut Ui<'_>) {
-                render_edge_glow_window(ui, &self.state, &mut self.closed);
+                render_edge_glow_window(ui, &mut self.state, &mut self.closed);
             }
         }
 
@@ -1596,6 +1715,8 @@ mod tests {
                     edge,
                     progress: 0.65,
                     monitor_bounds: monitor,
+                    monitor_index: 0,
+                    placed: false,
                 },
                 closed: false,
             };
@@ -1608,5 +1729,95 @@ mod tests {
             ctx.frame(&mut surface, &mut app);
             assert!(app.closed, "zero progress must close edge glow window");
         }
+    }
+
+    #[test]
+    fn return_edge_dwell_enforces_anti_bounce_and_respects_relative_lock() {
+        let peer = UiTarget::Peer("win-pc".into());
+        let bounds = Rect::new(-1920.0, 0.0, 1920.0, 1080.0);
+        let t0 = Instant::now();
+        let mut st = SlideViewportState::default();
+        let _ = st.begin_slide_in(peer, Edge::Right, bounds, 0, t0);
+        st.phase = SlidePhase::Active;
+        st.anim_t = 1.0;
+
+        // 1. Immediately after entry near Left (return edge = Right.opposite()), dwelling at x=1
+        //    must NOT trigger return until pointer first moves > 24 px inward (anti-bounce).
+        assert!(!st.return_edge_armed);
+        assert_eq!(
+            st.update_return_edge_dwell(t0 + Duration::from_millis(200), Some((1.0, 500.0)), 1920.0, 1080.0),
+            (false, None)
+        );
+        assert!(!st.return_edge_armed);
+
+        // 2. Moving > 24 px inward arms return-edge detection cleanly.
+        assert_eq!(
+            st.update_return_edge_dwell(t0 + Duration::from_millis(220), Some((40.0, 500.0)), 1920.0, 1080.0),
+            (false, None)
+        );
+        assert!(st.return_edge_armed);
+
+        // 3. Returning within <= 3 px of Left starts dwell timer; < 110 ms returns remaining delay.
+        let t_dwell = t0 + Duration::from_millis(300);
+        let (trig1, rem1) = st.update_return_edge_dwell(t_dwell, Some((2.0, 500.0)), 1920.0, 1080.0);
+        assert!(!trig1);
+        assert!(rem1.is_some());
+
+        let (trig2, rem2) = st.update_return_edge_dwell(
+            t_dwell + Duration::from_millis(70),
+            Some((1.0, 500.0)),
+            1920.0,
+            1080.0,
+        );
+        assert!(!trig2);
+        assert!(rem2.is_some());
+
+        // 4. Relative pointer lock suppresses return-edge dwell completely.
+        st.viewer.relative_pointer_lock = true;
+        assert_eq!(
+            st.update_return_edge_dwell(
+                t_dwell + Duration::from_millis(150),
+                Some((0.0, 500.0)),
+                1920.0,
+                1080.0,
+            ),
+            (false, None)
+        );
+        st.viewer.relative_pointer_lock = false;
+
+        // 5. After unlocking, fresh dwell of >= 110 ms at <= 3 px triggers return_to_local.
+        let t_dwell2 = t0 + Duration::from_millis(500);
+        let (trig3, _) = st.update_return_edge_dwell(t_dwell2, Some((0.0, 500.0)), 1920.0, 1080.0);
+        assert!(!trig3);
+        let (trig4, rem4) = st.update_return_edge_dwell(
+            t_dwell2 + Duration::from_millis(115),
+            Some((0.0, 500.0)),
+            1920.0,
+            1080.0,
+        );
+        assert!(trig4, "110ms dwell at edge.opposite() after arming must trigger return");
+        assert!(rem4.is_none());
+    }
+
+    #[test]
+    fn resolve_logical_monitor_bounds_preserves_negative_secondary_origin() {
+        let left_monitor = Rect::new(-1920.0, -120.0, 1920.0, 1080.0);
+        let primary = Rect::new(0.0, 0.0, 2560.0, 1440.0);
+        let fallback = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        assert_eq!(
+            resolve_logical_monitor_bounds(&[left_monitor, primary], 0, fallback),
+            left_monitor
+        );
+        assert_eq!(
+            resolve_logical_monitor_bounds(&[left_monitor, primary], 1, fallback),
+            primary
+        );
+        // Edge glow on negative-origin secondary monitor computes exact signed strip bounds.
+        let right_glow = compute_edge_glow_window_bounds(Edge::Right, left_monitor);
+        assert_eq!(right_glow, Rect::new(-12.0, -120.0, 12.0, 1080.0));
+        assert_eq!(
+            resolve_logical_monitor_bounds(&[], 0, fallback),
+            fallback
+        );
     }
 }

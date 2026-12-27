@@ -192,7 +192,8 @@ struct UnbezelApp {
     close_viewer_requested: bool,
     slide_viewport: SlideViewportState,
     edge_glow: EdgeGlowState,
-    edge_glow_open_key: Option<(Edge, Rect)>,
+    edge_glow_open_key: Option<(Edge, usize, Rect)>,
+    local_os_monitors: Vec<Rect>,
     local_snapshot_req_id: u64,
 
     // Form inputs & transient UI states
@@ -297,6 +298,7 @@ impl UnbezelApp {
             slide_viewport: SlideViewportState::default(),
             edge_glow: EdgeGlowState::default(),
             edge_glow_open_key: None,
+            local_os_monitors: Vec::new(),
             local_snapshot_req_id: 0,
             device_id_input: String::new(),
             device_id_synced: String::new(),
@@ -366,28 +368,12 @@ impl UnbezelApp {
     }
 
     fn local_monitor_bounds(&self, monitor_index: usize) -> Rect {
-        if let Some(m) = self
-            .snap
-            .local_monitors
-            .get(monitor_index)
-            .or_else(|| self.snap.local_monitors.first())
-            && m.width > 0
-            && m.height > 0
-        {
-            return Rect::new(m.x as f32, m.y as f32, m.width as f32, m.height as f32);
-        }
-        if let Some(dev) = self.snap.local_device.as_ref()
-            && dev.display.pixel_width > 0
-            && dev.display.pixel_height > 0
-        {
-            return Rect::new(
-                0.0,
-                0.0,
-                dev.display.pixel_width as f32,
-                dev.display.pixel_height as f32,
-            );
-        }
-        Rect::new(0.0, 0.0, 1440.0, 900.0)
+        resolve_fallback_monitor_bounds(
+            &self.local_os_monitors,
+            self.snap.local_device.as_ref().map(|d| d.display),
+            monitor_index,
+            cfg!(target_os = "macos"),
+        )
     }
 
     fn handoff_slide_to_viewer(&mut self) {
@@ -504,10 +490,15 @@ impl UnbezelApp {
                     if self.slide_viewport.is_visible() {
                         self.edge_glow.progress = 0.0;
                     } else {
+                        let same_slot = self.edge_glow.placed
+                            && self.edge_glow.edge == edge
+                            && self.edge_glow.monitor_index == monitor_index;
                         self.edge_glow = EdgeGlowState {
                             edge,
                             progress: progress.clamp(0.0, 1.0),
                             monitor_bounds: bounds,
+                            monitor_index,
+                            placed: same_slot,
                         };
                         if progress >= 0.25 {
                             let target = UiTarget::Peer(device_id);
@@ -1154,6 +1145,10 @@ impl UnbezelApp {
 
     #[allow(clippy::too_many_lines)]
     fn render_main_window(&mut self, ui: &mut Ui<'_>) {
+        let os_monitors: Vec<Rect> = ui.monitors().iter().map(|m| m.bounds).collect();
+        if !os_monitors.is_empty() {
+            self.local_os_monitors = os_monitors;
+        }
         self.handle_toast_navigation(ui);
         self.flush_toasts(ui);
 
@@ -5133,17 +5128,23 @@ impl UnbezelApp {
         let glow_win = edge_glow_window();
         let glow_open = app.windows().contains(&glow_win);
         if !self.slide_viewport.is_visible() && self.edge_glow.progress > 0.005 {
-            let desired = (self.edge_glow.edge, self.edge_glow.monitor_bounds);
+            let desired = (
+                self.edge_glow.edge,
+                self.edge_glow.monitor_index,
+                self.edge_glow.monitor_bounds,
+            );
             if glow_open && self.edge_glow_open_key == Some(desired) {
                 return;
             }
             if glow_open {
                 app.close_window(glow_win);
             }
-            app.open_window(glow_win, edge_glow_window_options(desired.0, desired.1));
+            self.edge_glow.placed = false;
+            app.open_window(glow_win, edge_glow_window_options(desired.0, desired.2));
             self.edge_glow_open_key = Some(desired);
         } else if glow_open {
             app.close_window(glow_win);
+            self.edge_glow.placed = false;
             self.edge_glow_open_key = None;
         } else {
             self.edge_glow_open_key = None;
@@ -5225,9 +5226,10 @@ impl App for UnbezelApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if ui.window() == edge_glow_window() {
             let mut close_glow = false;
-            render_edge_glow_window(ui, &self.edge_glow, &mut close_glow);
+            render_edge_glow_window(ui, &mut self.edge_glow, &mut close_glow);
             if close_glow {
                 self.edge_glow.progress = 0.0;
+                self.edge_glow.placed = false;
                 self.edge_glow_open_key = None;
                 ui.close_window();
             }
@@ -5466,6 +5468,44 @@ impl App for UnbezelApp {
 
 pub(crate) fn a_card_shadow() -> Color {
     Color::hex(0x0F172A).alpha(0.055)
+}
+
+/// Resolves initial logical OS monitor bounds before `ui.monitors()` runs inside the opened window:
+/// prefers cached signed OS monitor bounds from `cpui::Ui::monitors()`, falling back to `DisplaySpec`
+/// scaled by `scale_factor.max(1.0)` on non-macOS platforms (matching `table_drawer.rs`).
+fn resolve_fallback_monitor_bounds(
+    os_monitors: &[Rect],
+    display: Option<unbezel_proto::DisplaySpec>,
+    monitor_index: usize,
+    is_macos: bool,
+) -> Rect {
+    if let Some(&b) = os_monitors
+        .get(monitor_index)
+        .or_else(|| os_monitors.first())
+        && b.w >= 320.0
+        && b.h >= 240.0
+    {
+        return b;
+    }
+    if let Some(d) = display
+        && d.pixel_width > 0
+        && d.pixel_height > 0
+    {
+        let (w, h) = if is_macos {
+            (
+                d.pixel_width.max(640) as f32,
+                d.pixel_height.max(480) as f32,
+            )
+        } else {
+            let scale = d.scale_factor.max(1.0);
+            (
+                (d.pixel_width.max(640) as f32 / scale).max(640.0),
+                (d.pixel_height.max(480) as f32 / scale).max(480.0),
+            )
+        };
+        return Rect::new(0.0, 0.0, w, h);
+    }
+    Rect::new(0.0, 0.0, 1440.0, 900.0)
 }
 
 fn render_section_badge(ui: &mut Ui<'_>, icon: IconName, bg: Color, fg: Color) {
@@ -6103,10 +6143,13 @@ mod tests {
         let mut drawer = TableDrawerState::default();
         let light = unbezel_theme();
         assert!(!light.is_dark());
+        let slide_bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
         for window in [
             main_window_options(),
             viewer_window_options(None, "Mac"),
             drawer_window_options(Edge::Top, None, &mut drawer, config::DrawerMode::Smart),
+            slide_viewport_window_options(slide_bounds),
+            edge_glow_window_options(Edge::Right, slide_bounds),
         ] {
             assert_eq!(window.appearance, Appearance::Light);
             assert_eq!(window.themes, (light, light));
@@ -7250,6 +7293,10 @@ mod tests {
             DeviceCapabilities::desktop_full(),
         );
         app.snap.local_device = Some(local_dev);
+        app.local_os_monitors = vec![
+            Rect::new(-1440.0, 0.0, 1440.0, 900.0),
+            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+        ];
         app.snap.local_monitors = vec![
             MonitorRect {
                 x: 0,
@@ -7330,9 +7377,10 @@ mod tests {
         let _ = app.drain_backend_events_inner();
 
         assert!((app.edge_glow.progress - 0.6).abs() < 0.001);
+        assert_eq!(app.edge_glow.monitor_index, 1);
         assert_eq!(
             app.edge_glow.monitor_bounds,
-            Rect::new(1440.0, 0.0, 1920.0, 1080.0)
+            Rect::new(0.0, 0.0, 1920.0, 1080.0)
         );
         assert_eq!(app.slide_viewport.viewer.active_stream_session_id, Some(77));
         assert!(app.slide_viewport.viewer.last_frame.is_some());
@@ -7356,7 +7404,7 @@ mod tests {
         assert_eq!(app.slide_viewport.phase, SlidePhase::SlidingIn);
         assert_eq!(
             app.slide_viewport.monitor_bounds,
-            Rect::new(1440.0, 0.0, 1920.0, 1080.0)
+            Rect::new(0.0, 0.0, 1920.0, 1080.0)
         );
         assert_eq!(app.active_remote_screen_id(), Some("win-peer"));
         assert_eq!(app.slide_viewport.viewer.active_stream_session_id, Some(77));
@@ -7448,5 +7496,36 @@ mod tests {
         .unwrap();
         let _ = app.drain_backend_events_inner();
         assert_eq!(app.slide_viewport.phase, SlidePhase::SlidingOut);
+    }
+
+    #[test]
+    fn fallback_monitor_bounds_handles_negative_origin_and_windows_hidpi_scale() {
+        let win_4k_150 = unbezel_proto::DisplaySpec::from_diagonal_inches(3840, 2160, 27.0, 1.5);
+        // Without cached OS monitors: Windows divides physical pixels by scale_factor (1.5 -> 2560x1440).
+        let win_logical = resolve_fallback_monitor_bounds(&[], Some(win_4k_150), 0, false);
+        assert_eq!(win_logical, Rect::new(0.0, 0.0, 2560.0, 1440.0));
+
+        // macOS DisplaySpec is already logical points (not divided again).
+        let mac_logical = resolve_fallback_monitor_bounds(
+            &[],
+            Some(unbezel_proto::DisplaySpec::from_diagonal_inches(
+                1512, 982, 14.2, 2.0,
+            )),
+            0,
+            true,
+        );
+        assert_eq!(mac_logical, Rect::new(0.0, 0.0, 1512.0, 982.0));
+
+        // Cached signed OS monitors take priority, preserving negative secondary origins.
+        let neg_left = Rect::new(-1920.0, -200.0, 1920.0, 1080.0);
+        let primary = Rect::new(0.0, 0.0, 2560.0, 1440.0);
+        assert_eq!(
+            resolve_fallback_monitor_bounds(&[neg_left, primary], Some(win_4k_150), 0, false),
+            neg_left
+        );
+        assert_eq!(
+            resolve_fallback_monitor_bounds(&[neg_left, primary], Some(win_4k_150), 1, false),
+            primary
+        );
     }
 }

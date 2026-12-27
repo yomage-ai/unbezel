@@ -509,7 +509,19 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         dy_px: 0.0,
         now_ms: 315,
     });
-    assert_eq!(engine.focus().active_device, DeviceId::new("mac"));
+    // Option B: SlideScreen keeps edge focus local without CaptureLocalInput cursor lock so the
+    // borderless viewport can natively receive HUD hover, pointer mapping, IME, and file drops.
+    assert_eq!(engine.focus().active_device, DeviceId::new("win"));
+    assert_eq!(
+        engine.active_slide(),
+        Some((&DeviceId::new("mac"), Edge::Right))
+    );
+    assert!(
+        !eff_enter
+            .iter()
+            .any(|e| matches!(e, EngineEffect::CaptureLocalInput { lock_cursor: true })),
+        "SlideScreen entry must not lock local cursor via CaptureLocalInput"
+    );
     assert!(eff_enter.contains(&EngineEffect::EdgeApproach {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
@@ -519,26 +531,46 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
     }));
+    // Entry cursor warps cleanly onto the entry side (Left = Right.opposite()) of the monitor.
+    assert!(
+        engine.cursor_px().0 <= 16.0,
+        "expected entry cursor near Left side, got {:?}",
+        engine.cursor_px()
+    );
 
-    // 4. Hold a key and push return edge hard -> releases key + emits SlideFocusExited { edge: Right }.
+    // 4. Active SlideScreen accepts SetRemoteWindowControl + keyboard passthrough and releases all
+    //    held keys cleanly when returning to local via FocusDevice(local).
+    let eff_rw = engine.handle(EngineInput::SetRemoteWindowControl {
+        target: Some(DeviceId::new("mac")),
+        keyboard_capture: true,
+        now_ms: 325,
+    });
+    assert_eq!(engine.remote_window_target(), Some(&DeviceId::new("mac")));
+    assert!(engine.remote_window_keyboard_capture());
+    assert!(eff_rw.contains(&EngineEffect::SetKeyboardPassthrough { enabled: true }));
     engine.handle(EngineInput::LocalKey {
         code: KeyCode::ShiftLeft,
         state: KeyState::Down,
         now_ms: 330,
     });
-    let eff_return = engine.handle(EngineInput::RemotePointerDelta {
-        dx_px: -500.0,
-        dy_px: 0.0,
+    assert!(!engine.remote_window_held_keys().is_empty());
+
+    let eff_return = engine.handle(EngineInput::FocusDevice {
+        target: DeviceId::new("win"),
         now_ms: 600,
     });
     assert_eq!(engine.focus().active_device, DeviceId::new("win"));
-    assert!(engine.remote_held_keys().is_empty());
+    assert!(engine.active_slide().is_none());
+    assert!(engine.remote_window_held_keys().is_empty());
+    assert!(!engine.remote_window_keyboard_capture());
+    assert!(eff_return.contains(&EngineEffect::SetKeyboardPassthrough { enabled: false }));
     assert!(eff_return.contains(&EngineEffect::SlideFocusExited {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
     }));
 
-    // 5. Explicit FocusDevice while touching seam emits SlideFocusEntered; EmergencyEscape emits SlideFocusExited.
+    // 5. Explicit FocusDevice while touching seam emits SlideFocusEntered; EmergencyEscape releases
+    //    held remote-window keys and emits SlideFocusExited.
     let eff_explicit = engine.handle(EngineInput::FocusDevice {
         target: DeviceId::new("mac"),
         now_ms: 650,
@@ -547,13 +579,30 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
     }));
+    assert!(
+        !eff_explicit
+            .iter()
+            .any(|e| matches!(e, EngineEffect::CaptureLocalInput { lock_cursor: true }))
+    );
+    engine.handle(EngineInput::SetRemoteWindowControl {
+        target: Some(DeviceId::new("mac")),
+        keyboard_capture: true,
+        now_ms: 652,
+    });
+    engine.handle(EngineInput::LocalKey {
+        code: KeyCode::KeyA,
+        state: KeyState::Down,
+        now_ms: 655,
+    });
     let eff_esc = engine.handle(EngineInput::EmergencyEscape { now_ms: 660 });
+    assert!(engine.active_slide().is_none());
+    assert!(engine.remote_window_held_keys().is_empty());
     assert!(eff_esc.contains(&EngineEffect::SlideFocusExited {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
     }));
 
-    // 6. Heartbeat timeout while in SlideScreen emits SlideFocusExited.
+    // 6. Heartbeat timeout while in SlideScreen releases held keys and emits SlideFocusExited.
     engine.handle(EngineInput::HeartbeatReceived {
         device: DeviceId::new("mac"),
         now_ms: 700,
@@ -562,14 +611,56 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         target: DeviceId::new("mac"),
         now_ms: 710,
     });
+    engine.handle(EngineInput::SetRemoteWindowControl {
+        target: Some(DeviceId::new("mac")),
+        keyboard_capture: true,
+        now_ms: 712,
+    });
+    engine.handle(EngineInput::LocalKey {
+        code: KeyCode::KeyB,
+        state: KeyState::Down,
+        now_ms: 715,
+    });
     let eff_timeout = engine.handle(EngineInput::Tick { now_ms: 1100 });
     assert_eq!(engine.focus().active_device, DeviceId::new("win"));
+    assert!(engine.active_slide().is_none());
+    assert!(engine.remote_window_held_keys().is_empty());
     assert!(eff_timeout.contains(&EngineEffect::SlideFocusExited {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
     }));
 
-    // 7. Detached peer (not touching a seam) does NOT emit SlideFocusEntered on explicit FocusDevice.
+    // 7. PeerDisconnected while in SlideScreen releases held keys and emits SlideFocusExited.
+    engine.handle(EngineInput::PeerConnected {
+        device: DeviceId::new("mac"),
+        now_ms: 1150,
+    });
+    engine.handle(EngineInput::FocusDevice {
+        target: DeviceId::new("mac"),
+        now_ms: 1155,
+    });
+    engine.handle(EngineInput::SetRemoteWindowControl {
+        target: Some(DeviceId::new("mac")),
+        keyboard_capture: true,
+        now_ms: 1156,
+    });
+    engine.handle(EngineInput::LocalKey {
+        code: KeyCode::KeyC,
+        state: KeyState::Down,
+        now_ms: 1158,
+    });
+    let eff_disc = engine.handle(EngineInput::PeerDisconnected {
+        device: DeviceId::new("mac"),
+        now_ms: 1160,
+    });
+    assert!(engine.active_slide().is_none());
+    assert!(engine.remote_window_held_keys().is_empty());
+    assert!(eff_disc.contains(&EngineEffect::SlideFocusExited {
+        target: DeviceId::new("mac"),
+        edge: Edge::Right,
+    }));
+
+    // 8. Detached peer (not touching a seam) does NOT emit SlideFocusEntered on explicit FocusDevice.
     engine.handle(EngineInput::PeerConnected {
         device: DeviceId::new("mac"),
         now_ms: 1200,

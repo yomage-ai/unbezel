@@ -7138,6 +7138,10 @@ impl DeskHubRuntime {
                     self.maybe_prewarm_usp_stream(&target, true);
                 } else if progress == 0.0
                     && self.engine.focus().active_device != target
+                    && self
+                        .engine
+                        .active_slide()
+                        .is_none_or(|(id, _)| id != &target)
                     && let Some((ref prewarm_peer, prewarm_sid)) = self.usp_prewarm_session
                     && *prewarm_peer == target
                 {
@@ -7174,7 +7178,11 @@ impl DeskHubRuntime {
                     self.usp_prewarm_session = None;
                 }
                 self.maybe_prewarm_usp_stream(&target, false);
+                let (wx, wy) = self.engine.cursor_px();
                 let monitor_index = self.local_monitor_index();
+                let _ = self
+                    .injector
+                    .warp_absolute(wx - self.primary_offset.0, wy - self.primary_offset.1);
                 let _ = self.notify_tx.send(HubNotification::SlideFocusEntered {
                     device_id: target,
                     edge,

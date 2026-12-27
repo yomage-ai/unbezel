@@ -235,7 +235,19 @@ impl World {
         let engine_slide = engine.active_slide().map(|(id, e)| (id.to_string(), e));
         assert_eq!(self.active_slide, engine_slide, "active slide mismatch");
         if let Some((ref slide_id, _)) = self.active_slide {
-            assert_eq!(slide_id.as_str(), active, "slide active for unfocused peer {slide_id}");
+            assert_eq!(
+                active, LOCAL,
+                "SlideScreen must keep edge focus local (no cursor lock) for {slide_id}"
+            );
+            assert!(
+                !self.captured,
+                "SlideScreen must never lock local OS cursor via CaptureLocalInput"
+            );
+            let peer = engine.peer_state(&DeviceId::new(slide_id.as_str()));
+            assert!(
+                peer.is_some_and(|p| p.connected),
+                "slide active for offline peer {slide_id}"
+            );
         }
     }
 }
