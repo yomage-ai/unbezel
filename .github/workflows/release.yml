@@ -192,11 +192,11 @@ jobs:
     needs: [build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        修复 Windows `UnbezelInputService` 远程输入失效问题并强化桌面切换与自检兜底：
+        修复 Windows 远程查看/控制 MacBook Pro（及非 16 对齐分辨率）画面卡顿与「从上到下刷新到一半」问题：
 
-        • 修复 Session-N 代理令牌与 `TokenUIAccess`：Session-0 `LocalSystem` 服务改为优先克隆活动交互会话 `winlogon.exe` 主令牌（`SecurityImpersonation` + `TokenPrimary`），并统一开启 `TokenUIAccess = 1` 与完整特权，解决 Windows 10/11 下服务代理内 `SendInput` 静默返回 0 导致鼠标完全无法移动的问题。
-        • 独立干净桌面输入线程与热切换：新增 `DesktopInputDispatcher`，按渐进权限掩码绑定活动输入桌面（先 `SetThreadDesktop` 再 `SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2)` 避免 `ERROR_BUSY 170`），在 `Default <-> Winlogon`（UAC / 锁屏）切换或 `SendInput` 失败时自动重建干净输入线程并立即重试。
-        • 连接期 0 像素自检与服务诊断日志：连接 `UnbezelInputService` 时执行不可见的零位移 `SendInput` 自检，若服务端异常立即断开并自动回退普通权限本地输入（绝不黑洞吞掉正常键鼠）；同时写入有界服务诊断日志 `C:\ProgramData\Unbezel\elevated\service-diag.log`。
+        • 修复 Windows Media Foundation 硬解显示裁剪（Aperture）与 Compositor 同步：解析 `MF_MT_MINIMUM_DISPLAY_APERTURE` / `MF_MT_GEOMETRIC_APERTURE`，为 D3D11 VideoProcessor 配置 1:1 `SourceRect` / `DestRect` / `OutputTargetRect` 硬件裁剪（同时兼容 CPU 回退路径与接收端对齐裁剪），解决 `3342×2160` 等非 16 对齐分辨率解码输出尺寸不匹配导致整帧视频被丢弃、静态精修从上到下覆盖黑屏/旧画面的问题。
+        • 消除 Windows 端每帧 28.8 MB Staging 纹理分配卡顿与异步尾帧滞留：为 `WinMfVideoDecoder` 接入复用 `StagingTextureCache`；放宽异步硬解首帧/流变更与稳态等待窗口并新增非阻塞 `poll_output()` 轮询，确保尾帧及时落入 Compositor，首帧丢失或多块视频残缺时立即请求关键帧恢复。
+        • 优化 Mac 采图色域一致性、GPU 快路径与静止关键帧补发：macOS `ScreenCaptureKit` BGRA 采图统一输出 `sRGB` 色域消除精修色差跳变；`AutoHybrid` 超大帧回退视频后自动切入零拷贝 GPU 快路径；精修速率提升至 96 tiles/帧并在静止窗口支持即时响应远端 `REQUEST_KEYFRAME`。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
