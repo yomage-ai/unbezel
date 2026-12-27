@@ -192,11 +192,11 @@ jobs:
     needs: [build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Windows `LocalSystem` 系统输入服务与 Per-Machine 安装体验升级（开箱支持管理员窗口与 UAC 安全桌面控制）：
+        修复 Windows `UnbezelInputService` 远程输入失效问题并强化桌面切换与自检兜底：
 
-        • 开箱即控管理员窗口与 UAC 安全桌面：新增 `UnbezelInputService`（Session 0 `LocalSystem` Windows 服务）与 Session-N 持久输入代理，在保持 Unbezel 桌面 GUI 普通权限运行（不破坏资源管理器拖放至共享茶几与远程画面）的同时，直接支持远程控制管理员权限终端、任务管理器、UAC 弹窗及 `Ctrl+Alt+Del` (`SendSAS`)，无需再去设置页手动配置。
-        • 双向内核安全校验与单一二进制零漂移：Windows 安装包切换为 Per-Machine（`C:\Program Files\Unbezel`）安装，安装时单次 UAC 自动注册并启动服务、自动迁移清理旧版 `%LOCALAPPDATA%\Programs\Unbezel` 残留，并以非提权身份拉起桌面端；服务管道强制内核级 `NT AUTHORITY\SYSTEM` 所有者与客户端路径校验。
-        • 自更新与设置页全面适配：桌面端启动自动静默连接输入服务，设置页「系统权限」卡片新增服务状态展示及启动/更新/卸载入口；Windows 自更新支持单次 UAC 提权覆盖 `Program Files`、停服防占用、刷新服务并降权重启桌面端，兼容旧版计划任务回退。
+        • 修复 Session-N 代理令牌与 `TokenUIAccess`：Session-0 `LocalSystem` 服务改为优先克隆活动交互会话 `winlogon.exe` 主令牌（`SecurityImpersonation` + `TokenPrimary`），并统一开启 `TokenUIAccess = 1` 与完整特权，解决 Windows 10/11 下服务代理内 `SendInput` 静默返回 0 导致鼠标完全无法移动的问题。
+        • 独立干净桌面输入线程与热切换：新增 `DesktopInputDispatcher`，按渐进权限掩码绑定活动输入桌面（先 `SetThreadDesktop` 再 `SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2)` 避免 `ERROR_BUSY 170`），在 `Default <-> Winlogon`（UAC / 锁屏）切换或 `SendInput` 失败时自动重建干净输入线程并立即重试。
+        • 连接期 0 像素自检与服务诊断日志：连接 `UnbezelInputService` 时执行不可见的零位移 `SendInput` 自检，若服务端异常立即断开并自动回退普通权限本地输入（绝不黑洞吞掉正常键鼠）；同时写入有界服务诊断日志 `C:\ProgramData\Unbezel\elevated\service-diag.log`。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
