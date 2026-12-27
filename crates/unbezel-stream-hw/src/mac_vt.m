@@ -3754,6 +3754,11 @@ int32_t unbezel_sck_stream_start(
             cfg.height = out_h;
             cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
             cfg.pixelFormat = pixfmt_to_cv_type(pixfmt);
+            if (pixfmt == UNBEZEL_PIXFMT_BGRA8) {
+                // Normalize Display P3 Retina capture into sRGB so lossless SettleRefine tiles
+                // match BT.709/sRGB hardware video frames with zero gamut shift on Windows viewers.
+                cfg.colorSpaceName = kCGColorSpaceSRGB;
+            }
             cfg.showsCursor = show_cursor != 0;
             cfg.scalesToFit = YES;
             cfg.queueDepth = (NSInteger)(queue_depth > 0 ? (queue_depth > 8 ? 8 : queue_depth) : 3);

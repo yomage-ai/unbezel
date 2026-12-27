@@ -69,8 +69,9 @@ mod ffi {
         MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformDrainComplete, METransformHaveOutput,
         METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
         MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
-        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
+        MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
         MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
         MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown,
         MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
@@ -93,6 +94,9 @@ mod ffi {
     use windows_core::{GUID, Interface};
 
     use crate::error::{HwError, HwResult};
+    use crate::mf_geometry::{
+        MfOutputGeometry, MfVideoAperture, parse_mf_video_area, resolve_mf_output_geometry,
+    };
     use crate::types::{BitDepth, DirtyRect, MoveRect, PixelFormat, VideoCodec};
 
     pub(super) fn map_win_err(ctx: &str, err: &windows_core::Error) -> HwError {
@@ -2258,8 +2262,9 @@ mod ffi {
         token: Arc<()>,
     }
 
-    /// D3D11 `ID3D11VideoProcessor`-backed GPU NV12 (BT.709) -> BGRA8 converter turning hardware
-    /// decoder `IMFDXGIBuffer` output textures into zero-copy [`D3d11SurfaceInner`] surfaces.
+    /// D3D11 `ID3D11VideoProcessor`-backed GPU NV12/P010 (BT.709) -> BGRA8 converter turning
+    /// hardware decoder `IMFDXGIBuffer` output textures into aperture-cropped zero-copy
+    /// [`D3d11SurfaceInner`] surfaces.
     struct GpuNv12ToBgra {
         // Drop children before video_ctx / video_device.
         pool: Vec<GpuBgraOutputSlot>,
@@ -2267,8 +2272,7 @@ mod ffi {
         enumerator: ID3D11VideoProcessorEnumerator,
         video_ctx: ID3D11VideoContext,
         video_device: ID3D11VideoDevice,
-        width: u32,
-        height: u32,
+        geometry: MfOutputGeometry,
     }
 
     impl GpuNv12ToBgra {
@@ -2350,8 +2354,7 @@ mod ffi {
         fn new(
             device: &ID3D11Device,
             context: &ID3D11DeviceContext,
-            width: u32,
-            height: u32,
+            geometry: MfOutputGeometry,
         ) -> HwResult<Self> {
             let video_device: ID3D11VideoDevice = device
                 .cast()
@@ -2366,14 +2369,14 @@ mod ffi {
                     Numerator: 60,
                     Denominator: 1,
                 },
-                InputWidth: width,
-                InputHeight: height,
+                InputWidth: geometry.coded_width,
+                InputHeight: geometry.coded_height,
                 OutputFrameRate: DXGI_RATIONAL {
                     Numerator: 60,
                     Denominator: 1,
                 },
-                OutputWidth: width,
-                OutputHeight: height,
+                OutputWidth: geometry.display_width,
+                OutputHeight: geometry.display_height,
                 Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
 
@@ -2385,15 +2388,52 @@ mod ffi {
             let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
                 .map_err(|e| map_win_err("decoder CreateVideoProcessor", &e))?;
 
-            // YCbCr BT.709 studio-range (16..235) -> RGB full-range (0..255).
+            // YCbCr BT.709 studio-range (16..235) -> RGB full-range (0..255), with exact 1:1
+            // source/destination aperture rectangles so CTU/DPB padding on the decoded NV12/P010
+            // surface is cropped rather than rescaled into the BGRA output texture.
             let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
                 _bitfield: (1 << 2) | (1 << 4),
             };
             let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
-            // SAFETY: Valid color space structs for `processor`.
+            let src_rect = RECT {
+                left: geometry.crop_x.cast_signed(),
+                top: geometry.crop_y.cast_signed(),
+                right: geometry
+                    .crop_x
+                    .saturating_add(geometry.display_width)
+                    .cast_signed(),
+                bottom: geometry
+                    .crop_y
+                    .saturating_add(geometry.display_height)
+                    .cast_signed(),
+            };
+            let dst_rect = RECT {
+                left: 0,
+                top: 0,
+                right: geometry.display_width.cast_signed(),
+                bottom: geometry.display_height.cast_signed(),
+            };
+            // SAFETY: Valid color space and rectangle structs for `processor`.
             unsafe {
                 video_ctx.VideoProcessorSetStreamColorSpace(&processor, 0, &raw const in_cs);
                 video_ctx.VideoProcessorSetOutputColorSpace(&processor, &raw const out_cs);
+                video_ctx.VideoProcessorSetStreamSourceRect(
+                    &processor,
+                    0,
+                    true,
+                    Some(&raw const src_rect),
+                );
+                video_ctx.VideoProcessorSetStreamDestRect(
+                    &processor,
+                    0,
+                    true,
+                    Some(&raw const dst_rect),
+                );
+                video_ctx.VideoProcessorSetOutputTargetRect(
+                    &processor,
+                    true,
+                    Some(&raw const dst_rect),
+                );
             }
 
             let mut pool = Vec::with_capacity(4);
@@ -2402,8 +2442,8 @@ mod ffi {
                     device,
                     &video_device,
                     &enumerator,
-                    width,
-                    height,
+                    geometry.display_width,
+                    geometry.display_height,
                 )?);
             }
 
@@ -2413,8 +2453,7 @@ mod ffi {
                 enumerator,
                 video_ctx,
                 video_device,
-                width,
-                height,
+                geometry,
             })
         }
 
@@ -2422,6 +2461,7 @@ mod ffi {
             &mut self,
             device: &ID3D11Device,
             context_arc: &Arc<Mutex<ID3D11DeviceContext>>,
+            staging_cache: &StagingTextureCache,
             src_tex: &ID3D11Texture2D,
             array_slice: u32,
             adapter_luid: u64,
@@ -2464,8 +2504,8 @@ mod ffi {
                     device,
                     &self.video_device,
                     &self.enumerator,
-                    self.width,
-                    self.height,
+                    self.geometry.display_width,
+                    self.geometry.display_height,
                 )?;
                 self.pool.push(slot);
                 Some(self.pool.len() - 1)
@@ -2481,8 +2521,8 @@ mod ffi {
                     device,
                     &self.video_device,
                     &self.enumerator,
-                    self.width,
-                    self.height,
+                    self.geometry.display_width,
+                    self.geometry.display_height,
                 )?;
                 &transient_slot
             };
@@ -2518,12 +2558,12 @@ mod ffi {
                 slot.texture.clone(),
                 Arc::clone(context_arc),
                 device.clone(),
-                self.width,
-                self.height,
+                self.geometry.display_width,
+                self.geometry.display_height,
                 PixelFormat::Bgra8,
                 adapter_luid,
                 slot.shared_handle,
-                None,
+                Some(Arc::clone(staging_cache)),
                 slot_idx.map(|_| Arc::clone(&slot.token)),
             ))
         }
@@ -2549,9 +2589,10 @@ mod ffi {
     }
 
     pub(super) struct MfDecoderInner {
-        // Drop order: release queued GPU outputs, event generator, MFT, GPU VP, DXGI device
-        // manager, context, and D3D11 device BEFORE `MFShutdown()`.
+        // Drop order: release queued GPU outputs, cached staging texture, event generator, MFT,
+        // GPU VP, DXGI device manager, context, and D3D11 device BEFORE `MFShutdown()`.
         queued_outputs: VecDeque<MfDecodedRaw>,
+        staging_cache: StagingTextureCache,
         async_gen: Option<IMFMediaEventGenerator>,
         mft: IMFTransform,
         gpu_bgra: Option<GpuNv12ToBgra>,
@@ -2560,8 +2601,9 @@ mod ffi {
         device: ID3D11Device,
         _mf: MfSessionGuard,
         adapter_luid: u64,
-        width: u32,
-        height: u32,
+        requested_width: u32,
+        requested_height: u32,
+        geometry: MfOutputGeometry,
         low_latency: bool,
         prefer_p010: bool,
         output_format: DecoderOutputFormat,
@@ -2582,13 +2624,21 @@ mod ffi {
     }
 
     impl MfDecoderInner {
+        fn read_media_type_aperture(mt: &IMFMediaType, key: &GUID) -> Option<MfVideoAperture> {
+            let mut blob = [0u8; 16];
+            let mut written = 0u32;
+            // SAFETY: Reads fixed 16-byte `MFVideoArea` attribute blob if present on `mt`.
+            unsafe { mt.GetBlob(key, &mut blob, Some(&raw mut written)) }.ok()?;
+            parse_mf_video_area(&blob[..usize::min(written as usize, blob.len())])
+        }
+
         fn select_output_type(
             mft: &IMFTransform,
             prefer_gpu_yuv: bool,
             prefer_p010: bool,
-            fallback_w: u32,
-            fallback_h: u32,
-        ) -> HwResult<(DecoderOutputFormat, u32, u32)> {
+            requested_w: u32,
+            requested_h: u32,
+        ) -> HwResult<(DecoderOutputFormat, MfOutputGeometry)> {
             // Prefer native hardware YUV (P010 for 10-bit/HDR, NV12 for 8-bit) when D3D11 GPU VP
             // is active so conversion stays 100% in VRAM; always include P010 as a fallback so
             // Main10 stream changes never fail on Windows HEVC hardware decoders.
@@ -2622,19 +2672,28 @@ mod ffi {
                         && sub == preferred_guid
                         && unsafe { mft.SetOutputType(0, &cand, 0) }.is_ok()
                     {
-                        let (w, h) = unsafe { cand.GetUINT64(&MF_MT_FRAME_SIZE) }.ok().map_or(
-                            (fallback_w, fallback_h),
-                            |packed| {
-                                let pw = (packed >> 32) as u32;
-                                let ph = (packed & 0xFFFF_FFFF) as u32;
-                                if pw >= 16 && ph >= 16 {
-                                    (pw, ph)
-                                } else {
-                                    (fallback_w, fallback_h)
-                                }
-                            },
+                        // Inspect `GetOutputCurrentType` after `SetOutputType` so driver-populated
+                        // SPS conformance apertures are observed alongside `MF_MT_FRAME_SIZE`.
+                        let current =
+                            unsafe { mft.GetOutputCurrentType(0) }.unwrap_or(cand);
+                        let (coded_w, coded_h) = unsafe { current.GetUINT64(&MF_MT_FRAME_SIZE) }
+                            .ok()
+                            .map_or((requested_w, requested_h), |packed| {
+                                ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
+                            });
+                        let min_ap =
+                            Self::read_media_type_aperture(&current, &MF_MT_MINIMUM_DISPLAY_APERTURE);
+                        let geom_ap =
+                            Self::read_media_type_aperture(&current, &MF_MT_GEOMETRIC_APERTURE);
+                        let geometry = resolve_mf_output_geometry(
+                            coded_w,
+                            coded_h,
+                            min_ap,
+                            geom_ap,
+                            requested_w,
+                            requested_h,
                         );
-                        return Ok((fmt, w, h));
+                        return Ok((fmt, geometry));
                     }
                     idx = idx.saturating_add(1);
                 }
@@ -2726,17 +2785,18 @@ mod ffi {
                 .is_ok();
             }
 
+            let initial_geom = MfOutputGeometry::uncropped(width, height);
             let gpu_bgra = if d3d_manager_bound {
-                GpuNv12ToBgra::new(&device, &ctx, width, height).ok()
+                GpuNv12ToBgra::new(&device, &ctx, initial_geom).ok()
             } else {
                 None
             };
 
-            let (selected_output_format, actual_w, actual_h) =
+            let (selected_output_format, geometry) =
                 Self::select_output_type(&mft, gpu_bgra.is_some(), prefer_p010, width, height)?;
 
-            let gpu_bgra = if gpu_bgra.is_some() && (actual_w != width || actual_h != height) {
-                GpuNv12ToBgra::new(&device, &ctx, actual_w, actual_h).ok()
+            let gpu_bgra = if gpu_bgra.is_some() && geometry != initial_geom {
+                GpuNv12ToBgra::new(&device, &ctx, geometry).ok()
             } else {
                 gpu_bgra
             };
@@ -2748,6 +2808,8 @@ mod ffi {
             }
 
             Ok(Self {
+                queued_outputs: VecDeque::new(),
+                staging_cache: Arc::new(Mutex::new(None)),
                 async_gen,
                 mft,
                 gpu_bgra,
@@ -2756,8 +2818,9 @@ mod ffi {
                 device,
                 _mf: mf,
                 adapter_luid,
-                width: actual_w,
-                height: actual_h,
+                requested_width: width,
+                requested_height: height,
+                geometry,
                 low_latency,
                 prefer_p010,
                 output_format: selected_output_format,
@@ -2765,7 +2828,6 @@ mod ffi {
                 pending_need_input: 0,
                 pending_have_output: 0,
                 produced_any_frame: false,
-                queued_outputs: VecDeque::new(),
             })
         }
 
@@ -2777,22 +2839,28 @@ mod ffi {
             self.gpu_bgra.is_some()
         }
 
+        pub(super) fn has_queued_output(&self) -> bool {
+            !self.queued_outputs.is_empty() || self.pending_have_output > 0
+        }
+
         fn handle_stream_change(&mut self) -> HwResult<()> {
-            let (fmt, new_w, new_h) = Self::select_output_type(
+            let (fmt, new_geom) = Self::select_output_type(
                 &self.mft,
                 self.d3d_manager_bound && self.gpu_bgra.is_some(),
                 self.prefer_p010,
-                self.width,
-                self.height,
+                self.requested_width,
+                self.requested_height,
             )?;
             self.output_format = fmt;
-            if new_w != self.width || new_h != self.height {
-                self.width = new_w;
-                self.height = new_h;
+            if new_geom != self.geometry {
+                self.geometry = new_geom;
+                if let Ok(mut cache) = self.staging_cache.lock() {
+                    *cache = None;
+                }
                 if self.d3d_manager_bound
                     && let Ok(ctx) = self.context.lock()
                 {
-                    self.gpu_bgra = GpuNv12ToBgra::new(&self.device, &ctx, new_w, new_h).ok();
+                    self.gpu_bgra = GpuNv12ToBgra::new(&self.device, &ctx, new_geom).ok();
                 }
             }
             Ok(())
@@ -2849,6 +2917,8 @@ mod ffi {
             start: Instant,
         ) -> Option<MfDecodedRaw> {
             let (decoded_tex, subresource_idx) = Self::extract_dxgi_texture(sample)?;
+            let disp_w = self.geometry.display_width;
+            let disp_h = self.geometry.display_height;
             if matches!(
                 self.output_format,
                 DecoderOutputFormat::Nv12 | DecoderOutputFormat::P010
@@ -2858,6 +2928,7 @@ mod ffi {
                     .convert_nv12_subresource(
                         &self.device,
                         &self.context,
+                        &self.staging_cache,
                         &decoded_tex,
                         subresource_idx,
                         self.adapter_luid,
@@ -2866,15 +2937,15 @@ mod ffi {
                 let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
                 return Some(MfDecodedRaw {
                     surface: MfDecodedSurface::Gpu(surf),
-                    width: self.width,
-                    height: self.height,
+                    width: disp_w,
+                    height: disp_h,
                     decode_latency_us: elapsed_us,
                 });
             }
 
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: self.width,
-                Height: self.height,
+                Width: disp_w,
+                Height: disp_h,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -2897,14 +2968,14 @@ mod ffi {
             let owned = owned?;
             let ctx = self.context.lock().ok()?;
             let src_box = D3D11_BOX {
-                left: 0,
-                top: 0,
+                left: self.geometry.crop_x,
+                top: self.geometry.crop_y,
                 front: 0,
-                right: self.width,
-                bottom: self.height,
+                right: self.geometry.crop_x.saturating_add(disp_w),
+                bottom: self.geometry.crop_y.saturating_add(disp_h),
                 back: 1,
             };
-            // SAFETY: Copies decoded BGRA subresource into owned GPU texture.
+            // SAFETY: Copies aperture-cropped decoded BGRA subresource into owned GPU texture.
             unsafe {
                 ctx.CopySubresourceRegion(
                     &owned,
@@ -2924,16 +2995,16 @@ mod ffi {
                     owned,
                     Arc::clone(&self.context),
                     self.device.clone(),
-                    self.width,
-                    self.height,
+                    disp_w,
+                    disp_h,
                     PixelFormat::Bgra8,
                     self.adapter_luid,
                     0,
-                    None,
+                    Some(Arc::clone(&self.staging_cache)),
                     None,
                 )),
-                width: self.width,
-                height: self.height,
+                width: disp_w,
+                height: disp_h,
                 decode_latency_us: elapsed_us,
             })
         }
@@ -2947,55 +3018,73 @@ mod ffi {
             unsafe { buf2d.Lock2D(&raw mut scanline0, &raw mut pitch) }.ok()?;
             let conv_res = if !scanline0.is_null() && pitch > 0 {
                 let stride = pitch as usize;
-                let h = self.height as usize;
+                let coded_h = self.geometry.coded_height as usize;
+                let disp_w = self.geometry.display_width;
+                let disp_h = self.geometry.display_height;
+                let crop_x = self.geometry.crop_x as usize;
+                let crop_y = self.geometry.crop_y as usize;
                 let mut bgra = vec![0u8; bgra_len];
                 match self.output_format {
-                    DecoderOutputFormat::Nv12 => {
-                        let y_bytes = h * stride;
-                        let uv_bytes = h.div_ceil(2) * stride;
-                        // SAFETY: 2D NV12 lock covers `(h + h/2) * stride` readable bytes.
+                    DecoderOutputFormat::Nv12
+                        if stride >= crop_x.saturating_add(disp_w as usize)
+                            && crop_y.saturating_add(disp_h as usize) <= coded_h =>
+                    {
+                        let y_bytes = coded_h * stride;
+                        let uv_bytes = coded_h.div_ceil(2) * stride;
+                        // SAFETY: 2D NV12 lock covers `(coded_h + coded_h/2) * stride` readable bytes.
                         let bytes = unsafe { slice::from_raw_parts(scanline0, y_bytes + uv_bytes) };
                         let (y_p, uv_p) = bytes.split_at(y_bytes);
+                        let y_off = crop_y * stride + crop_x;
+                        let uv_off = (crop_y / 2) * stride + (crop_x & !1);
                         nv12_to_bgra_or_rgba_strided(
-                            y_p,
+                            &y_p[y_off..],
                             stride,
-                            uv_p,
+                            &uv_p[uv_off..],
                             stride,
-                            self.width,
-                            self.height,
+                            disp_w,
+                            disp_h,
                             &mut bgra,
                             false,
                         )
                         .ok()
                         .map(|()| bgra)
                     }
-                    DecoderOutputFormat::P010 if stride >= (self.width as usize) * 2 => {
-                        let y_bytes = h * stride;
-                        let uv_bytes = h.div_ceil(2) * stride;
-                        // SAFETY: 2D P010 lock covers `(h + h/2) * stride` readable bytes.
+                    DecoderOutputFormat::P010
+                        if stride >= crop_x.saturating_add(disp_w as usize) * 2
+                            && crop_y.saturating_add(disp_h as usize) <= coded_h =>
+                    {
+                        let y_bytes = coded_h * stride;
+                        let uv_bytes = coded_h.div_ceil(2) * stride;
+                        // SAFETY: 2D P010 lock covers `(coded_h + coded_h/2) * stride` readable bytes.
                         let bytes = unsafe { slice::from_raw_parts(scanline0, y_bytes + uv_bytes) };
                         let (y_p, uv_p) = bytes.split_at(y_bytes);
+                        let y_off = crop_y * stride + crop_x * 2;
+                        let uv_off = (crop_y / 2) * stride + (crop_x & !1) * 2;
                         p010_to_bgra_or_rgba_strided(
-                            y_p,
+                            &y_p[y_off..],
                             stride,
-                            uv_p,
+                            &uv_p[uv_off..],
                             stride,
-                            self.width,
-                            self.height,
+                            disp_w,
+                            disp_h,
                             &mut bgra,
                             false,
                         )
                         .ok()
                         .map(|()| bgra)
                     }
-                    DecoderOutputFormat::Argb32 if stride >= (self.width as usize) * 4 => {
-                        // SAFETY: 2D ARGB32 lock covers `h * stride` readable bytes.
-                        let bytes = unsafe { slice::from_raw_parts(scanline0, h * stride) };
+                    DecoderOutputFormat::Argb32
+                        if stride >= crop_x.saturating_add(disp_w as usize) * 4
+                            && crop_y.saturating_add(disp_h as usize) <= coded_h =>
+                    {
+                        // SAFETY: 2D ARGB32 lock covers `coded_h * stride` readable bytes.
+                        let bytes = unsafe { slice::from_raw_parts(scanline0, coded_h * stride) };
+                        let start_off = crop_y * stride + crop_x * 4;
                         copy_or_swap_bgra_strided(
-                            bytes,
+                            &bytes[start_off..],
                             stride,
-                            self.width as usize,
-                            h,
+                            disp_w as usize,
+                            disp_h as usize,
                             &mut bgra,
                             false,
                         );
@@ -3011,6 +3100,95 @@ mod ffi {
             conv_res
         }
 
+        fn convert_contiguous_buffer_to_bgra(
+            &self,
+            raw: &[u8],
+            bgra_len: usize,
+        ) -> HwResult<Vec<u8>> {
+            let (disp_w, disp_h) = (self.geometry.display_width, self.geometry.display_height);
+            let (coded_w, coded_h) = (
+                self.geometry.coded_width as usize,
+                self.geometry.coded_height as usize,
+            );
+            let (crop_x, crop_y) = (self.geometry.crop_x as usize, self.geometry.crop_y as usize);
+            match self.output_format {
+                DecoderOutputFormat::Nv12 => {
+                    let coded_uv_stride = coded_w.div_ceil(2) * 2;
+                    let coded_y_bytes = coded_w * coded_h;
+                    let coded_uv_bytes = coded_h.div_ceil(2) * coded_uv_stride;
+                    if raw.len() >= coded_y_bytes + coded_uv_bytes {
+                        let (y_p, uv_p) = raw.split_at(coded_y_bytes);
+                        let y_off = crop_y * coded_w + crop_x;
+                        let uv_off = (crop_y / 2) * coded_uv_stride + (crop_x & !1);
+                        let mut bgra = vec![0u8; bgra_len];
+                        nv12_to_bgra_or_rgba_strided(
+                            &y_p[y_off..],
+                            coded_w,
+                            &uv_p[uv_off..],
+                            coded_uv_stride,
+                            disp_w,
+                            disp_h,
+                            &mut bgra,
+                            false,
+                        )
+                        .map(|()| bgra)
+                    } else {
+                        nv12_to_bgra(raw, disp_w, disp_h)
+                    }
+                }
+                DecoderOutputFormat::P010 => {
+                    let (coded_stride, disp_stride) = (coded_w * 2, (disp_w as usize) * 2);
+                    let coded_y_bytes = coded_h * coded_stride;
+                    let coded_total = coded_y_bytes + coded_h.div_ceil(2) * coded_stride;
+                    let disp_y_bytes = (disp_h as usize) * disp_stride;
+                    let disp_total = disp_y_bytes + (disp_h as usize).div_ceil(2) * disp_stride;
+                    let (y_p, uv_p, stride) = if raw.len() >= coded_total {
+                        let (y, uv) = raw.split_at(coded_y_bytes);
+                        let y_off = crop_y * coded_stride + crop_x * 2;
+                        let uv_off = (crop_y / 2) * coded_stride + (crop_x & !1) * 2;
+                        (&y[y_off..], &uv[uv_off..], coded_stride)
+                    } else if raw.len() >= disp_total {
+                        let (y, uv) = raw.split_at(disp_y_bytes);
+                        (y, uv, disp_stride)
+                    } else {
+                        return Err(HwError::Surface(format!(
+                            "decoded P010 buffer too short: need {disp_total}, got {}",
+                            raw.len()
+                        )));
+                    };
+                    let mut bgra = vec![0u8; bgra_len];
+                    p010_to_bgra_or_rgba_strided(
+                        y_p, stride, uv_p, stride, disp_w, disp_h, &mut bgra, false,
+                    )
+                    .map(|()| bgra)
+                }
+                DecoderOutputFormat::Argb32 => {
+                    let coded_stride = coded_w * 4;
+                    if raw.len() >= coded_h * coded_stride
+                        && (coded_w != disp_w as usize || crop_x > 0 || crop_y > 0)
+                    {
+                        let mut bgra = vec![0u8; bgra_len];
+                        copy_or_swap_bgra_strided(
+                            &raw[crop_y * coded_stride + crop_x * 4..],
+                            coded_stride,
+                            disp_w as usize,
+                            disp_h as usize,
+                            &mut bgra,
+                            false,
+                        );
+                        Ok(bgra)
+                    } else if raw.len() >= bgra_len {
+                        Ok(raw[..bgra_len].to_vec())
+                    } else {
+                        Err(HwError::Surface(format!(
+                            "decoded ARGB32 buffer too short: need {bgra_len}, got {}",
+                            raw.len()
+                        )))
+                    }
+                }
+            }
+        }
+
         fn sample_to_decoded_raw(
             &mut self,
             sample: &IMFSample,
@@ -3021,14 +3199,17 @@ mod ffi {
                 return Ok(gpu_raw);
             }
 
+            let disp_w = self.geometry.display_width;
+            let disp_h = self.geometry.display_height;
+
             // Fast path 2: CPU 2D lock + parallel BT.709 NV12 -> BGRA8 conversion.
-            let bgra_len = PixelFormat::bgra_byte_len(self.width, self.height)?;
+            let bgra_len = PixelFormat::bgra_byte_len(disp_w, disp_h)?;
             if let Some(bgra) = self.try_2d_buffer_to_bgra(sample, bgra_len) {
                 let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
                 return Ok(MfDecodedRaw {
                     surface: MfDecodedSurface::CpuBgra(bgra),
-                    width: self.width,
-                    height: self.height,
+                    width: disp_w,
+                    height: disp_h,
                     decode_latency_us: elapsed_us,
                 });
             }
@@ -3044,45 +3225,7 @@ mod ffi {
             let bgra_res = if !data_ptr.is_null() && cur_len > 0 {
                 // SAFETY: Valid readable byte range until `Unlock`.
                 let raw = unsafe { slice::from_raw_parts(data_ptr, cur_len as usize) };
-                match self.output_format {
-                    DecoderOutputFormat::Nv12 => nv12_to_bgra(raw, self.width, self.height),
-                    DecoderOutputFormat::P010 => {
-                        let y_stride = (self.width as usize) * 2;
-                        let y_bytes = (self.height as usize) * y_stride;
-                        let uv_bytes = (self.height as usize).div_ceil(2) * y_stride;
-                        if raw.len() >= y_bytes + uv_bytes {
-                            let (y_p, uv_p) = raw.split_at(y_bytes);
-                            let mut bgra = vec![0u8; bgra_len];
-                            p010_to_bgra_or_rgba_strided(
-                                y_p,
-                                y_stride,
-                                uv_p,
-                                y_stride,
-                                self.width,
-                                self.height,
-                                &mut bgra,
-                                false,
-                            )
-                            .map(|()| bgra)
-                        } else {
-                            Err(HwError::Surface(format!(
-                                "decoded P010 buffer too short: need {}, got {}",
-                                y_bytes + uv_bytes,
-                                raw.len()
-                            )))
-                        }
-                    }
-                    DecoderOutputFormat::Argb32 => {
-                        if raw.len() >= bgra_len {
-                            Ok(raw[..bgra_len].to_vec())
-                        } else {
-                            Err(HwError::Surface(format!(
-                                "decoded ARGB32 buffer too short: need {bgra_len}, got {}",
-                                raw.len()
-                            )))
-                        }
-                    }
-                }
+                self.convert_contiguous_buffer_to_bgra(raw, bgra_len)
             } else {
                 Err(HwError::Surface("decoder output buffer was empty".into()))
             };
@@ -3093,8 +3236,8 @@ mod ffi {
             let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
             Ok(MfDecodedRaw {
                 surface: MfDecodedSurface::CpuBgra(bgra),
-                width: self.width,
-                height: self.height,
+                width: disp_w,
+                height: disp_h,
                 decode_latency_us: elapsed_us,
             })
         }
@@ -3202,12 +3345,17 @@ mod ffi {
             if self.async_gen.is_some() {
                 // Poll/wait for `METransformHaveOutput` cleanly without deadlocking if the
                 // hardware decoder still needs additional input frames to prime its DPB.
-                let wait_budget = if self.produced_any_frame && self.low_latency {
-                    Duration::from_millis(6)
+                // Initial 4K/Retina IDR + `MF_E_TRANSFORM_STREAM_CHANGE` renegotiation takes
+                // 6-20 ms on hardware MFTs; once steady-state, 12 ms still exits in < 1 ms on
+                // fast hardware while preventing late motion frames from sitting unread on idle.
+                let mut wait_budget = if !self.produced_any_frame {
+                    Duration::from_millis(25)
+                } else if self.low_latency {
+                    Duration::from_millis(12)
                 } else {
-                    Duration::from_millis(2)
+                    Duration::from_millis(16)
                 };
-                let poll_start = Instant::now();
+                let mut poll_start = Instant::now();
                 let mut stream_change_retries = 0u32;
 
                 loop {
@@ -3220,10 +3368,13 @@ mod ffi {
                                 break;
                             }
                             PullOutcome::StreamChanged => {
-                                // After `SetOutputType` on an async MFT, wait for the follow-up
-                                // `METransformHaveOutput` carrying the renegotiated frame.
+                                // After `SetOutputType` on an async MFT, grant a fresh window for
+                                // the follow-up `METransformHaveOutput` carrying the renegotiated
+                                // frame so the initial IDR is never abandoned on a static screen.
                                 stream_change_retries += 1;
-                                if stream_change_retries <= 2 {
+                                poll_start = Instant::now();
+                                wait_budget = Duration::from_millis(25);
+                                if stream_change_retries <= 3 {
                                     continue;
                                 }
                                 break;
@@ -3275,6 +3426,33 @@ mod ffi {
                 }
                 Ok(None)
             }
+        }
+
+        pub(super) fn poll_ready_output(&mut self) -> HwResult<Option<MfDecodedRaw>> {
+            if let Some(frame) = self.queued_outputs.pop_front() {
+                return Ok(Some(frame));
+            }
+            if self.async_gen.is_none() {
+                return Ok(None);
+            }
+            let start = Instant::now();
+            let _ = self.drain_nonblocking_events()?;
+            let mut stream_change_retries = 0u32;
+            while self.pending_have_output > 0 {
+                self.pending_have_output -= 1;
+                match self.pull_one_output(start)? {
+                    PullOutcome::Frame(frame) => return Ok(Some(frame)),
+                    PullOutcome::StreamChanged => {
+                        stream_change_retries += 1;
+                        let _ = self.drain_nonblocking_events()?;
+                        if stream_change_retries > 3 {
+                            break;
+                        }
+                    }
+                    PullOutcome::NeedMoreInput => break,
+                }
+            }
+            Ok(self.queued_outputs.pop_front())
         }
 
         pub(super) fn flush(&mut self) -> Vec<MfDecodedRaw> {
@@ -4105,6 +4283,17 @@ impl HardwareVideoDecoder for WinMfVideoDecoder {
         };
 
         let Some(decoded) = decoded else {
+            return Ok(None);
+        };
+        let (frame_id, capture_ts_us) = self.take_output_meta();
+        Self::wrap_decoded_raw(decoded, frame_id, capture_ts_us).map(Some)
+    }
+
+    fn poll_output(&mut self) -> HwResult<Option<DecodedFrame>> {
+        if self.in_flight_meta.is_empty() && !self.inner.has_queued_output() {
+            return Ok(None);
+        }
+        let Some(decoded) = self.inner.poll_ready_output()? else {
             return Ok(None);
         };
         let (frame_id, capture_ts_us) = self.take_output_meta();

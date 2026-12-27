@@ -75,8 +75,14 @@ const PRODUCTION_UDP_POOL_CAPACITY: usize = 4096;
 const PRODUCTION_REASSEMBLER_SLOTS: usize = 64;
 /// Progressive `SettleRefine` debounce delay in stationary frames (~167 ms @ 60 Hz).
 const PRODUCTION_SETTLE_DELAY_FRAMES: u16 = 10;
-/// Progressive `SettleRefine` per-frame tile cap so each settle burst stays within one FEC block.
-const PRODUCTION_MAX_SETTLE_TILES_PER_FRAME: usize = 24;
+/// Progressive `SettleRefine` per-frame tile cap tuned so 3342×2160 / 3440×1440 screens settle
+/// in ~0.3 s (~19 ticks) while keeping typical desktop settle batches within 1–2 FEC blocks.
+const PRODUCTION_MAX_SETTLE_TILES_PER_FRAME: usize = 96;
+/// How long to retain the latest captured frame during static idle so an immediate
+/// `REQUEST_KEYFRAME` from the viewer can be served even when OS capture emits zero frames.
+const STATIC_IDLE_KEYFRAME_HOLD: Duration = Duration::from_secs(2);
+/// Minimum spacing between static-idle keyframe resends to avoid duplicate-ACK floods.
+const STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN: Duration = Duration::from_millis(80);
 /// Default upper width cap for USP live streams (native 1080p, 2K, 3440×1440 ultrawide, and 4K).
 pub const DEFAULT_USP_MAX_WIDTH: u32 = 3840;
 /// Maximum negotiated stream width in pixels.
@@ -3002,7 +3008,8 @@ fn run_sender_loop(
     let capture_timeout = Duration::from_millis(8);
     let mut consecutive_errors = 0u32;
     let mut consecutive_send_errors = 0u32;
-    let mut last_settle_frame: Option<CapturedFrame> = None;
+    let mut last_captured_frame: Option<(CapturedFrame, Instant)> = None;
+    let mut last_idle_keyframe_resend: Option<Instant> = None;
     let mut last_cursor: Option<(i32, i32, bool, u64)> = None;
     let mut last_cursor_source_shape_id = 0u64;
     let mut last_cursor_wire_shape_id = 0u64;
@@ -3035,11 +3042,7 @@ fn run_sender_loop(
                     Ok(frame) => match sender.send_captured_frame(&frame) {
                         Ok(_) => {
                             consecutive_send_errors = 0;
-                            if sender.has_pending_settle() {
-                                last_settle_frame = Some(frame);
-                            } else {
-                                last_settle_frame = None;
-                            }
+                            last_captured_frame = Some((frame, Instant::now()));
                         }
                         Err(e) => {
                             if stop.load(Ordering::Acquire) {
@@ -3061,7 +3064,7 @@ fn run_sender_loop(
                             // Transient TX backpressure or codec hiccup: let rings drain and
                             // recover cleanly on the next frame instead of killing the session.
                             sender.request_keyframe();
-                            last_settle_frame = None;
+                            last_captured_frame = None;
                             std::thread::sleep(Duration::from_millis(5));
                         }
                     },
@@ -3077,19 +3080,23 @@ fn run_sender_loop(
                 }
             }
             Err(HwError::Timeout(_)) => {
-                // Static screen / no new OS compositor frame: drive progressive budgeted
-                // `SettleRefine` chunks only while post-video tiles remain unrefined; otherwise
-                // emit 0 wire bytes and hold 0 pinned GPU textures.
+                // Static screen / no new OS compositor frame:
+                // 1. Honor viewer `REQUEST_KEYFRAME` immediately using the recent cached frame so
+                //    recovery never stalls on a static macOS/Windows desktop.
+                // 2. Otherwise drive progressive budgeted `SettleRefine` chunks while unrefined
+                //    post-video tiles remain.
+                // 3. After `STATIC_IDLE_KEYFRAME_HOLD` of pure idle, drop the cached frame so
+                //    zero GPU textures stay pinned long-term.
                 consecutive_errors = 0;
-                if sender.has_pending_settle()
-                    && let Some(ref settled_frame) = last_settle_frame
+                if sender.has_pending_keyframe()
+                    && last_idle_keyframe_resend
+                        .is_none_or(|t| t.elapsed() >= STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN)
+                    && let Some((ref cached_frame, _)) = last_captured_frame
                 {
-                    match sender.tick_pending_settle(settled_frame) {
+                    match sender.send_captured_frame(cached_frame) {
                         Ok(_) => {
                             consecutive_send_errors = 0;
-                            if !sender.has_pending_settle() {
-                                last_settle_frame = None;
-                            }
+                            last_idle_keyframe_resend = Some(Instant::now());
                         }
                         Err(e) => {
                             if stop.load(Ordering::Acquire) {
@@ -3111,8 +3118,40 @@ fn run_sender_loop(
                             std::thread::sleep(Duration::from_millis(5));
                         }
                     }
-                } else {
-                    last_settle_frame = None;
+                } else if sender.has_pending_settle()
+                    && let Some((ref settled_frame, _)) = last_captured_frame
+                {
+                    match sender.tick_pending_settle(settled_frame) {
+                        Ok(_) => {
+                            consecutive_send_errors = 0;
+                        }
+                        Err(e) => {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if is_fatal_stream_error(&e) {
+                                if let Some(cb) = on_fatal_error {
+                                    cb(format!("stream_send_error: {e}"));
+                                }
+                                break;
+                            }
+                            consecutive_send_errors = consecutive_send_errors.saturating_add(1);
+                            if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                                if let Some(cb) = on_fatal_error {
+                                    cb(format!("stream_send_error: {e}"));
+                                }
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                } else if !sender.has_pending_settle()
+                    && !sender.has_pending_keyframe()
+                    && last_captured_frame
+                        .as_ref()
+                        .is_some_and(|(_, ts)| ts.elapsed() >= STATIC_IDLE_KEYFRAME_HOLD)
+                {
+                    last_captured_frame = None;
                 }
             }
             Err(HwError::PermissionDenied(msg)) => {

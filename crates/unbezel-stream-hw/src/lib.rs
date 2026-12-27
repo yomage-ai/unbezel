@@ -13,6 +13,7 @@
 //! the entire public API is 100% safe Rust.
 
 pub mod error;
+pub(crate) mod mf_geometry;
 pub mod nalu;
 pub mod synthetic;
 pub mod traits;

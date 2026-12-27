@@ -174,6 +174,12 @@ struct PendingHybridFrame {
     payload: Vec<u8>,
 }
 
+enum VideoFeedOutcome {
+    Decoded(DecodedFrame),
+    Queued,
+    RecoveredError,
+}
+
 /// Unified USP v1 media receiver supporting `HybridAdaptive`, `UltraLowLatencyVideo`, and
 /// `SharpDesktop` modes with 0-RTT Cauchy RS FEC recovery and continuous `FeedbackAck` loop.
 pub struct UspReceiver {
@@ -198,6 +204,12 @@ pub struct UspReceiver {
     // Oversized multi-block video reassembly & video gap detection:
     pending_video_blocks: Vec<PendingVideoBlock>,
     last_video_block_fid: Option<u32>,
+    /// Metadata for video access units submitted to an async hardware decoder that returned
+    /// `Ok(None)` (consumed in FIFO / `frame_id` order when `HardwareVideoDecoder::poll_output` yields).
+    pending_video_meta: VecDeque<(u32, u32, usize, bool)>,
+    /// Tracks whether `compositor` has been seeded by either a hybrid keyframe or a decoded video
+    /// frame (prevents applying partial `SettleRefine` tiles onto an all-black uninitialized canvas).
+    compositor_has_base: bool,
 
     // Low-latency audio track + adaptive jitter buffer + A/V sync tracker:
     audio_pcm_codec: Pcm16AudioCodec,
@@ -342,6 +354,8 @@ impl UspReceiver {
             ready_frames: VecDeque::with_capacity(16),
             pending_video_blocks: Vec::with_capacity(8),
             last_video_block_fid: None,
+            pending_video_meta: VecDeque::with_capacity(8),
+            compositor_has_base: false,
             audio_pcm_codec: Pcm16AudioCodec,
             audio_adpcm_codec: ImaAdpcmAudioCodec::new(),
             audio_jitter: AudioJitterBuffer::new(AudioJitterConfig::default()),
@@ -472,6 +486,7 @@ impl UspReceiver {
         let deadline = Instant::now() + timeout;
         loop {
             self.drain_available_packets()?;
+            self.poll_pending_video_decoder_output()?;
             if let Some(frame) = self.ready_frames.pop_front() {
                 return Ok(Some(frame));
             }
@@ -480,6 +495,7 @@ impl UspReceiver {
             if remaining.is_zero() {
                 // Flush any timed-out pending hybrid frames if nothing else arrived.
                 self.flush_stale_hybrid_if_needed()?;
+                self.poll_pending_video_decoder_output()?;
                 return Ok(self.ready_frames.pop_front());
             }
 
@@ -487,6 +503,7 @@ impl UspReceiver {
             if let Some(pkt) = self.transport.recv_packet_timeout(wait)? {
                 self.process_received_packet(&pkt)?;
             }
+            self.poll_pending_video_decoder_output()?;
             self.maybe_send_periodic_feedback(false)?;
             if let Some(frame) = self.ready_frames.pop_front() {
                 return Ok(Some(frame));
@@ -579,6 +596,7 @@ impl UspReceiver {
             return;
         }
         self.shutdown_called = true;
+        self.pending_video_meta.clear();
         if let Some(dec) = self.video_decoder.as_mut() {
             let _ = dec.flush();
         }
@@ -1095,6 +1113,7 @@ impl UspReceiver {
         let should_flush = !matches!(err, HwError::Codec(_));
         if should_flush && let Some(dec) = self.video_decoder.as_mut() {
             let _ = dec.flush();
+            self.pending_video_meta.clear();
         }
         if !should_flush && self.last_ltr_frame_id.is_some() && !is_keyframe && !is_retransmit_hint
         {
@@ -1105,14 +1124,44 @@ impl UspReceiver {
         let _ = self.maybe_send_periodic_feedback(true);
     }
 
+    /// Prepares `compositor` before applying a hybrid `BlitOp` or `DamageTile` payload.
+    /// Returns `false` when the payload must be skipped while waiting for a requested keyframe.
+    fn prepare_compositor_for_hybrid_payload(&mut self, is_keyframe: bool) -> bool {
+        if is_keyframe {
+            self.deferred_video_surface = None;
+            self.pending_video_blocks.clear();
+            return true;
+        }
+        let _ = self.poll_pending_video_decoder_output();
+        self.flush_deferred_video_to_compositor();
+        if self.config.mode == StreamMode::HybridAdaptive && self.video_decoder.is_some() {
+            if !self.pending_video_blocks.is_empty() {
+                // An earlier multi-block video frame never completed before this lossless
+                // delta/SettleRefine arrived: drop the stale partial video chain and request
+                // an immediate full keyframe so the compositor converges cleanly.
+                self.pending_video_blocks.clear();
+                self.keyframe_requested_pending = true;
+                let _ = self.maybe_send_periodic_feedback(true);
+            }
+            if !self.compositor_has_base {
+                // Never emit partial `SettleRefine` tiles onto an all-black unseeded canvas
+                // after losing the initial Video IDR: request an immediate full keyframe.
+                self.pending_blits_for_frame = 0;
+                self.pending_tiles_for_frame = 0;
+                self.keyframe_requested_pending = true;
+                let _ = self.maybe_send_periodic_feedback(true);
+                return false;
+            }
+        }
+        true
+    }
+
     fn apply_hybrid_payload(&mut self, item: &PendingHybridFrame) -> StreamResult<()> {
         if self.compositor.is_none() {
             return Ok(());
         }
-        if item.is_keyframe {
-            self.deferred_video_surface = None;
-        } else {
-            self.flush_deferred_video_to_compositor();
+        if !self.prepare_compositor_for_hybrid_payload(item.is_keyframe) {
+            return Ok(());
         }
         let Some(compositor) = self.compositor.as_mut() else {
             return Ok(());
@@ -1131,6 +1180,12 @@ impl UspReceiver {
                     }
                     Err(err) => return Err(err),
                 };
+                if item.is_keyframe
+                    || self.config.mode == StreamMode::SharpDesktop
+                    || self.video_decoder.is_none()
+                {
+                    self.compositor_has_base = true;
+                }
                 self.pending_blits_for_frame += blits;
                 if item.end_of_frame {
                     let blits_applied = std::mem::take(&mut self.pending_blits_for_frame);
@@ -1160,6 +1215,12 @@ impl UspReceiver {
                     }
                     Err(err) => return Err(err),
                 };
+                if item.is_keyframe
+                    || self.config.mode == StreamMode::SharpDesktop
+                    || self.video_decoder.is_none()
+                {
+                    self.compositor_has_base = true;
+                }
                 self.pending_tiles_for_frame += tiles;
                 if item.end_of_frame {
                     let blits_applied = std::mem::take(&mut self.pending_blits_for_frame);
@@ -1217,21 +1278,19 @@ impl UspReceiver {
         let slice_count = sm.max_slice_id.saturating_add(1);
         let can_split_slices =
             slice_count > 1 && has_complete_slice_bounds(&sm, slice_count, completed.data_k);
-        let decoded_out = if can_split_slices {
+        let outcome = if can_split_slices {
             self.decode_single_block_multi_slice(completed, sm, codec, slice_count)?
         } else {
             self.decode_single_block_full_frame(completed, sm, codec)?
         };
 
-        if let Some(decoded) = decoded_out {
-            self.finish_decoded_video_frame(
-                completed.frame_id,
-                completed.capture_ts_us,
-                completed.recovered_symbols,
-                sm.is_ltr || sm.is_keyframe,
-                decoded,
-            );
-        }
+        self.handle_video_feed_outcome(
+            completed.frame_id,
+            completed.capture_ts_us,
+            completed.recovered_symbols,
+            sm.is_ltr || sm.is_keyframe,
+            outcome,
+        );
         Ok(())
     }
 
@@ -1241,7 +1300,7 @@ impl UspReceiver {
         sm: SlotMeta,
         codec: unbezel_stream_hw::VideoCodec,
         slice_count: u8,
-    ) -> StreamResult<Option<DecodedFrame>> {
+    ) -> StreamResult<VideoFeedOutcome> {
         if self.video_decoder.is_none() {
             return Err(StreamError::MissingVideoDecoder);
         }
@@ -1260,7 +1319,7 @@ impl UspReceiver {
                         sm.is_retransmit_hint,
                         &HwError::InvalidInput("missing slice symbol".into()),
                     );
-                    return Ok(None);
+                    return Ok(VideoFeedOutcome::RecoveredError);
                 };
                 if completed.data_k == 1 && completed.parity_m == 0 {
                     self.frame_scratch.extend_from_slice(sym);
@@ -1271,7 +1330,7 @@ impl UspReceiver {
                             sm.is_retransmit_hint,
                             &HwError::InvalidInput("invalid fec symbol len".into()),
                         );
-                        return Ok(None);
+                        return Ok(VideoFeedOutcome::RecoveredError);
                     };
                     let valid_len = usize::from(valid_len_u16);
                     let end = unbezel_stream_proto::FEC_SYMBOL_PREFIX_LEN + valid_len;
@@ -1281,7 +1340,7 @@ impl UspReceiver {
                             sm.is_retransmit_hint,
                             &HwError::InvalidInput("slice symbol len exceeds payload".into()),
                         );
-                        return Ok(None);
+                        return Ok(VideoFeedOutcome::RecoveredError);
                     }
                     self.frame_scratch
                         .extend_from_slice(&sym[unbezel_stream_proto::FEC_SYMBOL_PREFIX_LEN..end]);
@@ -1315,12 +1374,15 @@ impl UspReceiver {
                         sm.is_retransmit_hint,
                         &err,
                     );
-                    return Ok(None);
+                    return Ok(VideoFeedOutcome::RecoveredError);
                 }
             }
             sym_start = sym_end + 1;
         }
-        Ok(decoded_out)
+        Ok(match decoded_out {
+            Some(frame) => VideoFeedOutcome::Decoded(frame),
+            None => VideoFeedOutcome::Queued,
+        })
     }
 
     fn decode_single_block_full_frame(
@@ -1328,7 +1390,7 @@ impl UspReceiver {
         completed: CompletedFrame,
         sm: SlotMeta,
         codec: unbezel_stream_hw::VideoCodec,
-    ) -> StreamResult<Option<DecodedFrame>> {
+    ) -> StreamResult<VideoFeedOutcome> {
         const SYNTH_SLICE_PREFIX: [u8; 8] = [0, 0, 0, 1, b'U', b'Z', b'S', b'Y'];
         if self.video_decoder.is_none() {
             return Err(StreamError::MissingVideoDecoder);
@@ -1340,7 +1402,7 @@ impl UspReceiver {
                 sm.is_retransmit_hint,
                 &HwError::InvalidInput("corrupt single-block video payload".into()),
             );
-            return Ok(None);
+            return Ok(VideoFeedOutcome::RecoveredError);
         }
 
         // If an intermediate `END_OF_SLICE` header packet of a multi-slice synthetic frame was
@@ -1398,11 +1460,11 @@ impl UspReceiver {
                                 sm.is_retransmit_hint,
                                 &err,
                             );
-                            return Ok(None);
+                            return Ok(VideoFeedOutcome::RecoveredError);
                         }
                     }
                 }
-                return Ok(decoded_out);
+                return Ok(decoded_out.map_or(VideoFeedOutcome::Queued, VideoFeedOutcome::Decoded));
             }
         }
 
@@ -1426,10 +1488,11 @@ impl UspReceiver {
             .expect("checked video_decoder above")
             .decode_slice(&slice);
         match decode_res {
-            Ok(frame_opt) => Ok(frame_opt),
+            Ok(Some(frame)) => Ok(VideoFeedOutcome::Decoded(frame)),
+            Ok(None) => Ok(VideoFeedOutcome::Queued),
             Err(err) => {
                 self.recover_from_video_decode_error(sm.is_keyframe, sm.is_retransmit_hint, &err);
-                Ok(None)
+                Ok(VideoFeedOutcome::RecoveredError)
             }
         }
     }
@@ -1551,17 +1614,145 @@ impl UspReceiver {
             }
         }
 
-        if let Some(decoded) = decoded_out {
-            self.video_multi_block_frames_reassembled += 1;
-            self.finish_decoded_video_frame(
-                first.frame_id,
-                first.capture_ts_us,
-                total_recovered,
-                is_ltr || is_keyframe,
-                decoded,
-            );
-        }
+        self.video_multi_block_frames_reassembled += 1;
+        let outcome = match decoded_out {
+            Some(decoded) => VideoFeedOutcome::Decoded(decoded),
+            None => VideoFeedOutcome::Queued,
+        };
+        self.handle_video_feed_outcome(
+            first.frame_id,
+            first.capture_ts_us,
+            total_recovered,
+            is_ltr || is_keyframe,
+            outcome,
+        );
         Ok(())
+    }
+
+    fn push_pending_video_meta(
+        &mut self,
+        frame_id: u32,
+        capture_ts_us: u32,
+        recovered_symbols: usize,
+        is_ltr_anchor: bool,
+    ) {
+        if self.pending_video_meta.len() >= 32 {
+            let _ = self.pending_video_meta.pop_front();
+        }
+        self.pending_video_meta.push_back((
+            frame_id,
+            capture_ts_us,
+            recovered_symbols,
+            is_ltr_anchor,
+        ));
+    }
+
+    fn take_pending_video_meta(&mut self, frame_id: u32) -> Option<(u32, u32, usize, bool)> {
+        if let Some(pos) = self
+            .pending_video_meta
+            .iter()
+            .position(|(fid, _, _, _)| *fid == frame_id)
+        {
+            self.pending_video_meta.remove(pos)
+        } else {
+            self.pending_video_meta.pop_front()
+        }
+    }
+
+    fn handle_video_feed_outcome(
+        &mut self,
+        frame_id: u32,
+        capture_ts_us: u32,
+        recovered_symbols: usize,
+        is_ltr_anchor: bool,
+        outcome: VideoFeedOutcome,
+    ) {
+        match outcome {
+            VideoFeedOutcome::Decoded(decoded) => {
+                let decoded_fid = decoded.frame_id as u32;
+                if self.pending_video_meta.is_empty() || decoded_fid == frame_id {
+                    if !self.pending_video_meta.is_empty()
+                        && let Some(pos) = self
+                            .pending_video_meta
+                            .iter()
+                            .position(|(fid, _, _, _)| *fid == decoded_fid)
+                    {
+                        let _ = self.pending_video_meta.remove(pos);
+                    }
+                    self.finish_decoded_video_frame(
+                        frame_id,
+                        capture_ts_us,
+                        recovered_symbols,
+                        is_ltr_anchor,
+                        decoded,
+                    );
+                } else {
+                    let prev = self.take_pending_video_meta(decoded_fid).unwrap_or((
+                        decoded_fid,
+                        decoded.capture_ts_us as u32,
+                        0,
+                        false,
+                    ));
+                    self.push_pending_video_meta(
+                        frame_id,
+                        capture_ts_us,
+                        recovered_symbols,
+                        is_ltr_anchor,
+                    );
+                    self.finish_decoded_video_frame(prev.0, prev.1, prev.2, prev.3, decoded);
+                }
+            }
+            VideoFeedOutcome::Queued => {
+                self.push_pending_video_meta(
+                    frame_id,
+                    capture_ts_us,
+                    recovered_symbols,
+                    is_ltr_anchor,
+                );
+            }
+            VideoFeedOutcome::RecoveredError => {}
+        }
+    }
+
+    fn poll_pending_video_decoder_output(&mut self) -> StreamResult<usize> {
+        let mut drained = 0usize;
+        loop {
+            let poll_res = {
+                let Some(dec) = self.video_decoder.as_mut() else {
+                    break;
+                };
+                dec.poll_output()
+            };
+            match poll_res {
+                Ok(Some(decoded)) => {
+                    let decoded_fid = decoded.frame_id as u32;
+                    let (fid, capture_ts_us, recovered_symbols, is_ltr_anchor) =
+                        self.take_pending_video_meta(decoded_fid).unwrap_or((
+                            decoded_fid,
+                            decoded.capture_ts_us as u32,
+                            0,
+                            false,
+                        ));
+                    self.finish_decoded_video_frame(
+                        fid,
+                        capture_ts_us,
+                        recovered_symbols,
+                        is_ltr_anchor,
+                        decoded,
+                    );
+                    drained += 1;
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    self.recover_from_video_decode_error(false, false, &err);
+                    break;
+                }
+            }
+        }
+        if drained > 0 {
+            self.maybe_send_periodic_feedback(true)?;
+        }
+        Ok(drained)
     }
 
     fn finish_decoded_video_frame(
@@ -1602,7 +1793,12 @@ impl UspReceiver {
         let Some(comp) = self.compositor.as_mut() else {
             return;
         };
-        if w != comp.width() || h != comp.height() {
+        let comp_w = comp.width();
+        let comp_h = comp.height();
+        // Accept exact matches AND CTU/macroblock-padded decoded surfaces (`w >= comp_w`,
+        // `h >= comp_h`) by blitting the top-left `comp_w × comp_h` crop with `stride = w * 4`
+        // rather than silently dropping the video base and exposing a black/stale compositor.
+        if w < comp_w || h < comp_h {
             return;
         }
         let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
@@ -1617,11 +1813,16 @@ impl UspReceiver {
             let full_rect = HybridRect {
                 x: 0,
                 y: 0,
-                width: w,
-                height: h,
+                width: comp_w,
+                height: comp_h,
             };
             let stride = (w as usize) * 4;
-            let _ = comp.apply_raw_rect(full_rect, &self.video_sync_scratch, stride);
+            if comp
+                .apply_raw_rect(full_rect, &self.video_sync_scratch, stride)
+                .is_ok()
+            {
+                self.compositor_has_base = true;
+            }
         }
     }
 
@@ -2196,5 +2397,317 @@ mod tests {
             .expect("second chain must decode cleanly");
         assert_eq!(rx.video_frames_decoded, 1);
         assert!(rx.deferred_video_surface.is_some());
+    }
+
+    fn make_solid_tile_payload_at(x: u16, y: u16, width: u16, height: u16, bgra: [u8; 4]) -> Vec<u8> {
+        let hdr = unbezel_stream_proto::DamageTileHeader {
+            x,
+            y,
+            width,
+            height,
+            encoding: unbezel_stream_proto::TileEncoding::SolidFill,
+            flags: unbezel_stream_proto::TileFlags::BGR_ORDER,
+            payload_len: 4,
+        };
+        let mut out = vec![0u8; unbezel_stream_proto::DAMAGE_TILE_HEADER_LEN + 4];
+        hdr.encode_into(&mut out).unwrap();
+        out[unbezel_stream_proto::DAMAGE_TILE_HEADER_LEN..].copy_from_slice(&bgra);
+        out
+    }
+
+    #[derive(Debug)]
+    struct PaddedOrAsyncMockDecoder {
+        cfg: DecodeConfig,
+        out_width: u32,
+        out_height: u32,
+        fill_bgra: [u8; 4],
+        async_queue: VecDeque<DecodedFrame>,
+        delay_to_poll: bool,
+    }
+
+    impl PaddedOrAsyncMockDecoder {
+        fn build_frame(&self, frame_id: u64, capture_ts_us: u64) -> DecodedFrame {
+            let px_count = (self.out_width as usize) * (self.out_height as usize);
+            let mut bgra = Vec::with_capacity(px_count * 4);
+            for _ in 0..px_count {
+                bgra.extend_from_slice(&self.fill_bgra);
+            }
+            let surface =
+                Arc::new(CpuFrameSurface::from_bgra(self.out_width, self.out_height, bgra).unwrap());
+            DecodedFrame {
+                frame_id,
+                capture_ts_us,
+                decode_done_ts_us: monotonic_now_us(),
+                decode_latency_us: 100,
+                width: self.out_width,
+                height: self.out_height,
+                pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
+                surface,
+            }
+        }
+    }
+
+    impl HardwareVideoDecoder for PaddedOrAsyncMockDecoder {
+        fn config(&self) -> &DecodeConfig {
+            &self.cfg
+        }
+
+        fn is_hardware_accelerated(&self) -> bool {
+            true
+        }
+
+        fn decode_slice(
+            &mut self,
+            slice: &EncodedSlice,
+        ) -> unbezel_stream_hw::HwResult<Option<DecodedFrame>> {
+            let frame = self.build_frame(slice.frame_id, slice.capture_ts_us);
+            if self.delay_to_poll {
+                self.async_queue.push_back(frame);
+                Ok(None)
+            } else {
+                Ok(Some(frame))
+            }
+        }
+
+        fn poll_output(&mut self) -> unbezel_stream_hw::HwResult<Option<DecodedFrame>> {
+            Ok(self.async_queue.pop_front())
+        }
+
+        fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<DecodedFrame>> {
+            Ok(self.async_queue.drain(..).collect())
+        }
+    }
+
+    #[test]
+    fn padded_video_frame_seeds_compositor_before_settle_tiles() {
+        let (client_backend, _server_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        // Negotiated non-16-aligned width `126x64` while decoder outputs CTU-padded `128x64`.
+        let cfg = ReceiverConfig::new(126, 64, 60, StreamMode::HybridAdaptive);
+        let video_fill = [0x11, 0x22, 0x33, 0xFF];
+        let dec = PaddedOrAsyncMockDecoder {
+            cfg: DecodeConfig::low_latency(126, 64, VideoCodec::Hevc),
+            out_width: 128,
+            out_height: 64,
+            fill_bgra: video_fill,
+            async_queue: VecDeque::new(),
+            delay_to_poll: false,
+        };
+        let mut rx = UspReceiver::with_transport(cfg, transport, Some(Box::new(dec))).unwrap();
+
+        let hdr = PacketHeader::new(
+            PacketType::VideoSlice,
+            PacketFlags::KEYFRAME | PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME,
+            0,
+            0,
+            0,
+            CodecMode::Hevc,
+            1,
+            1,
+            0,
+            1,
+            0,
+            1000,
+        );
+        rx.process_received_packet(&make_raw_packet(&hdr, &[0, 0, 0, 1, 0x26]))
+            .unwrap();
+        assert_eq!(rx.video_frames_decoded, 1);
+        assert!(rx.deferred_video_surface.is_some());
+
+        // Apply a top-left 16x16 SettleRefine patch: compositor must be seeded with the cropped
+        // 126x64 video frame (zero uninitialized black pixels outside the patched tile!).
+        let tile_color = [0xAA, 0xBB, 0xCC, 0xFF];
+        rx.enqueue_hybrid_frame(PendingHybridFrame {
+            frame_id: 2,
+            codec_mode: CodecMode::YCoCgRLossless,
+            is_keyframe: false,
+            end_of_frame: true,
+            capture_ts_us: 2000,
+            complete_ts_us: 2010,
+            recovered_symbols: 0,
+            payload: make_solid_tile_payload_at(0, 0, 16, 16, tile_color),
+        })
+        .unwrap();
+
+        assert!(rx.compositor_has_base);
+        let fb = rx.compositor().unwrap().framebuffer();
+        // Pixel (0, 0) comes from the lossless tile.
+        assert_eq!(&fb[0..4], &tile_color);
+        // Pixel (125, 63) (bottom-right) must come from the seeded padded video frame, never black!
+        let last_off = ((63 * 126) + 125) * 4;
+        assert_eq!(&fb[last_off..last_off + 4], &video_fill);
+    }
+
+    #[test]
+    fn async_video_decoder_poll_output_drains_frame_before_settle_tiles() {
+        let (client_backend, _server_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cfg = ReceiverConfig::new(64, 64, 60, StreamMode::HybridAdaptive);
+        let video_fill = [0x40, 0x80, 0xC0, 0xFF];
+        let dec = PaddedOrAsyncMockDecoder {
+            cfg: DecodeConfig::low_latency(64, 64, VideoCodec::Hevc),
+            out_width: 64,
+            out_height: 64,
+            fill_bgra: video_fill,
+            async_queue: VecDeque::new(),
+            delay_to_poll: true,
+        };
+        let mut rx = UspReceiver::with_transport(cfg, transport, Some(Box::new(dec))).unwrap();
+
+        let hdr = PacketHeader::new(
+            PacketType::VideoSlice,
+            PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE | PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME,
+            0,
+            0,
+            0,
+            CodecMode::Hevc,
+            1,
+            7,
+            0,
+            1,
+            0,
+            7000,
+        );
+        rx.process_received_packet(&make_raw_packet(&hdr, &[0, 0, 0, 1, 0x26]))
+            .unwrap();
+        // Async decoder returned Ok(None); frame sits pending in decoder queue.
+        assert_eq!(rx.video_frames_decoded, 0);
+        assert_eq!(rx.pending_video_meta.len(), 1);
+
+        // A SettleRefine tile arrives before poll_frame: receiver must drain `poll_output()` first
+        // so the delayed video frame seeds the compositor AND confirms LTR before the tile applies!
+        let tile_color = [0x10, 0xF0, 0x20, 0xFF];
+        rx.enqueue_hybrid_frame(PendingHybridFrame {
+            frame_id: 8,
+            codec_mode: CodecMode::YCoCgRLossless,
+            is_keyframe: false,
+            end_of_frame: true,
+            capture_ts_us: 8000,
+            complete_ts_us: 8010,
+            recovered_symbols: 0,
+            payload: make_solid_tile_payload_at(0, 0, 16, 16, tile_color),
+        })
+        .unwrap();
+
+        assert_eq!(rx.video_frames_decoded, 1);
+        assert_eq!(rx.last_ltr_frame_id, Some(7));
+        assert!(rx.compositor_has_base);
+        let fb = rx.compositor().unwrap().framebuffer();
+        assert_eq!(&fb[0..4], &tile_color);
+        let bottom_right = ((63 * 64) + 63) * 4;
+        assert_eq!(&fb[bottom_right..bottom_right + 4], &video_fill);
+    }
+
+    #[test]
+    fn non_keyframe_tiles_without_base_or_with_incomplete_video_request_keyframe() {
+        let (client_backend, server_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let peer_transport = Arc::new(QuicDatagramFallback::new(
+            server_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cfg = ReceiverConfig::new(64, 64, 60, StreamMode::HybridAdaptive);
+        let dec = PaddedOrAsyncMockDecoder {
+            cfg: DecodeConfig::low_latency(64, 64, VideoCodec::Hevc),
+            out_width: 64,
+            out_height: 64,
+            fill_bgra: [0x22, 0x44, 0x66, 0xFF],
+            async_queue: VecDeque::new(),
+            delay_to_poll: false,
+        };
+        let mut rx = UspReceiver::with_transport(cfg, transport, Some(Box::new(dec))).unwrap();
+
+        // Non-keyframe SettleRefine arriving before ANY video frame or hybrid keyframe must NOT
+        // emit a partial black Desktop frame, and must request a keyframe immediately!
+        rx.enqueue_hybrid_frame(PendingHybridFrame {
+            frame_id: 2,
+            codec_mode: CodecMode::YCoCgRLossless,
+            is_keyframe: false,
+            end_of_frame: true,
+            capture_ts_us: 2000,
+            complete_ts_us: 2010,
+            recovered_symbols: 0,
+            payload: make_solid_tile_payload_at(0, 0, 16, 16, [0xFF, 0xFF, 0xFF, 0xFF]),
+        })
+        .unwrap();
+        assert!(rx.ready_frames.is_empty());
+        assert!(!rx.compositor_has_base);
+        assert!(rx.keyframe_requested_pending);
+        let _ = peer_transport;
+
+        // Seed compositor with a valid video frame, then inject an incomplete multi-block video
+        // chunk (missing continuation block) and send a non-keyframe SettleRefine tile.
+        rx.keyframe_requested_pending = false;
+        let hdr_v = PacketHeader::new(
+            PacketType::VideoSlice,
+            PacketFlags::KEYFRAME | PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME,
+            0,
+            0,
+            0,
+            CodecMode::Hevc,
+            5,
+            3,
+            0,
+            1,
+            0,
+            3000,
+        );
+        rx.process_received_packet(&make_raw_packet(&hdr_v, &[0, 0, 0, 1, 0x26]))
+            .unwrap();
+        let _ = rx.ready_frames.pop_front();
+        rx.pending_video_blocks.push(PendingVideoBlock {
+            frame_id: 4,
+            codec_mode: CodecMode::Hevc,
+            capture_ts_us: 4000,
+            complete_ts_us: 4010,
+            min_slice_id: 0,
+            is_keyframe: false,
+            is_ltr: false,
+            end_of_slice: false,
+            end_of_frame: false,
+            recovered_symbols: 0,
+            payload: vec![1, 2, 3],
+        });
+
+        rx.enqueue_hybrid_frame(PendingHybridFrame {
+            frame_id: 5,
+            codec_mode: CodecMode::YCoCgRLossless,
+            is_keyframe: false,
+            end_of_frame: true,
+            capture_ts_us: 5000,
+            complete_ts_us: 5010,
+            recovered_symbols: 0,
+            payload: make_solid_tile_payload_at(0, 0, 16, 16, [0x01, 0x02, 0x03, 0xFF]),
+        })
+        .unwrap();
+        assert!(rx.pending_video_blocks.is_empty());
+        assert!(rx.compositor_has_base);
+        // FeedbackAck with REQUEST_KEYFRAME was transmitted on the wire.
+        let mut ack_batch = Vec::new();
+        let n = peer_transport.try_recv_batch(&mut ack_batch, 16).unwrap();
+        assert!(n > 0);
+        let saw_kf_req = ack_batch.iter().any(|p| {
+            let b = p.buf.as_slice();
+            decode_header(b).is_ok_and(|h| h.packet_type == PacketType::FeedbackAck)
+                && unbezel_stream_proto::decode_feedback_ack(&b[HEADER_LEN..])
+                    .is_ok_and(|ack| ack.flags.contains(FeedbackFlags::REQUEST_KEYFRAME))
+        });
+        assert!(
+            saw_kf_req || rx.keyframe_requested_pending,
+            "incomplete multi-block video before SettleRefine must trigger REQUEST_KEYFRAME"
+        );
     }
 }

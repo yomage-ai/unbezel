@@ -120,6 +120,12 @@ pub trait HardwareVideoDecoder: Send + fmt::Debug {
     /// Feeds one encoded slice / access unit and returns a [`DecodedFrame`] as soon as available.
     fn decode_slice(&mut self, slice: &EncodedSlice) -> HwResult<Option<DecodedFrame>>;
 
+    /// Non-blocking poll for asynchronously decoded frames that completed after the last
+    /// [`Self::decode_slice`] call returned `Ok(None)` (e.g. async Media Foundation HW decoders).
+    fn poll_output(&mut self) -> HwResult<Option<DecodedFrame>> {
+        Ok(None)
+    }
+
     /// Flushes any pending frames buffered inside the decoder.
     fn flush(&mut self) -> HwResult<Vec<DecodedFrame>>;
 }

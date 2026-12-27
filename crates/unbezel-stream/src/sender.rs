@@ -663,6 +663,13 @@ impl UspSender {
                 .is_some_and(HybridEncoder::has_pending_settle)
     }
 
+    /// Returns `true` when a full keyframe has been requested (e.g. via `FeedbackAck`
+    /// `REQUEST_KEYFRAME` after loss or decoder reset) and has not yet been transmitted.
+    #[inline]
+    pub const fn has_pending_keyframe(&self) -> bool {
+        self.pending_hybrid_keyframe
+    }
+
     /// Advances stationary `HybridAdaptive` post-video settle refinement during OS capture idle
     /// timeouts (e.g. Windows DXGI `WAIT_TIMEOUT` when the desktop stops changing).
     ///
@@ -903,6 +910,15 @@ impl UspSender {
                         None => self.send_view_as_video(frame, capture_ts_us)?,
                     };
                     self.pending_hybrid_keyframe = false;
+                    if captured_gpu.is_some_and(|c| c.surface.is_zero_copy_gpu()) {
+                        // Engage the zero-copy GPU fast path on subsequent moving frames so high
+                        // resolutions (e.g. 3342×2160 Mac Retina) do not repeat 28.8 MB CPU
+                        // readbacks + full tile encodes + rollbacks on every frame of motion.
+                        self.hybrid_prev_stale = true;
+                        self.settled_bgra_valid = false;
+                        self.settle_idle_ticks = 0;
+                        self.small_dirty_while_stale = 0;
+                    }
                     // Arm `HybridEncoder` settle refinement so once motion stops for
                     // `settle_delay_frames`, static pixels converge back to exact 4:4:4 lossless!
                     if let Some(hybrid) = self.hybrid.as_mut() {
@@ -1255,6 +1271,7 @@ impl UspSender {
         let is_ltr = slices.iter().any(|s| s.is_ltr);
         if is_keyframe {
             base_flags |= PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE;
+            self.pending_hybrid_keyframe = false;
         } else if mark_ltr_slot.is_some() && !is_ltr {
             // Encoder did not mark this non-keyframe as an LTR reference (e.g., Media Foundation
             // fallback); clear the candidate bit so the receiver does not overwrite its confirmed
@@ -2066,5 +2083,127 @@ mod tests {
             r1.seq, 1,
             "failed send_audio_frame must not advance audio_seq"
         );
+    }
+
+    #[derive(Debug)]
+    struct MockGpuSurface {
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+        read_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl unbezel_stream_hw::FrameSurface for MockGpuSurface {
+        fn width(&self) -> u32 {
+            self.width
+        }
+        fn height(&self) -> u32 {
+            self.height
+        }
+        fn pixel_format(&self) -> HwPixelFormat {
+            HwPixelFormat::Bgra8
+        }
+        fn native_handle(&self) -> unbezel_stream_hw::NativeSurfaceHandle {
+            unbezel_stream_hw::NativeSurfaceHandle::MacOs {
+                iosurface_id: 42,
+                has_cv_pixel_buffer: true,
+            }
+        }
+        fn read_bgra_into(&self, dst: &mut [u8]) -> unbezel_stream_hw::HwResult<()> {
+            self.read_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            dst[..self.bgra.len()].copy_from_slice(&self.bgra);
+            Ok(())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn gpu_oversized_delta_fallback_engages_gpu_fast_path_on_next_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use unbezel_stream_hw::{EncodeConfig, SyntheticVideoEncoder, VideoCodec};
+
+        let width = 320u32;
+        let height = 180u32;
+        // Small `max_fec_data_k` so a full-screen high-entropy delta exceeds one FEC block and
+        // triggers AutoHybrid oversized-delta fallback without overflowing the in-memory queue.
+        let (client_backend, server_backend) = InMemoryQuicDatagramPair::connected(2048, 1452);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let peer_rx = Arc::new(QuicDatagramFallback::new(
+            server_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = SenderConfig::new(width, height, 60, StreamMode::HybridAdaptive);
+        cfg.max_fec_data_k = 4;
+        let enc = SyntheticVideoEncoder::new(EncodeConfig::low_latency(
+            width,
+            height,
+            60,
+            VideoCodec::Hevc,
+        ))
+        .unwrap();
+        let mut sender =
+            UspSender::with_transport(cfg, transport, None, Some(Box::new(enc))).unwrap();
+
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let make_frame = |fid: u64, seed: u32| -> CapturedFrame {
+            let mut bgra = vec![0u8; (width * height) as usize * 4];
+            if seed > 0 {
+                let mut x = seed;
+                for b in &mut bgra {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *b = (x >> 24) as u8;
+                }
+            }
+            CapturedFrame {
+                frame_id: fid,
+                capture_ts_us: fid * 16_666,
+                width,
+                height,
+                pixel_format: HwPixelFormat::Bgra8,
+                dirty_rects: Vec::new(),
+                move_rects: Vec::new(),
+                surface: Arc::new(MockGpuSurface {
+                    width,
+                    height,
+                    bgra,
+                    read_calls: Arc::clone(&read_calls),
+                }),
+                is_idle: false,
+            }
+        };
+
+        // Frame 0: solid black (< 720p) takes lossless hybrid keyframe path cleanly (1 CPU readback).
+        sender.send_captured_frame(&make_frame(0, 0)).unwrap();
+        assert_eq!(read_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(sender.stats().hybrid_frames_sent, 1);
+
+        // Frame 1: high-entropy full-screen noise with empty dirty_rects triggers oversized-delta
+        // fallback (1 hybrid readback + 1 SyntheticVideoEncoder readback) -> sends video frame AND
+        // sets `hybrid_prev_stale = true`!
+        let before_f1 = read_calls.load(Ordering::Relaxed);
+        sender.send_captured_frame(&make_frame(1, 1)).unwrap();
+        assert_eq!(read_calls.load(Ordering::Relaxed) - before_f1, 2);
+        assert_eq!(sender.stats().video_frames_sent, 1);
+        assert!(sender.hybrid_prev_stale);
+        let mut drain_buf = Vec::new();
+        while peer_rx.try_recv_batch(&mut drain_buf, 64).unwrap() > 0 {
+            drain_buf.clear();
+        }
+
+        // Frame 2: subsequent moving frame MUST take `try_send_captured_gpu_fast_path` directly
+        // without an extra hybrid CPU readback (only 1 readback from SyntheticVideoEncoder).
+        let before_f2 = read_calls.load(Ordering::Relaxed);
+        sender.send_captured_frame(&make_frame(2, 2)).unwrap();
+        assert_eq!(sender.stats().video_frames_sent, 2);
+        assert_eq!(sender.stats().hybrid_frames_sent, 1);
+        assert_eq!(read_calls.load(Ordering::Relaxed) - before_f2, 1);
     }
 }
