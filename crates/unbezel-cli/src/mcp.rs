@@ -15,7 +15,7 @@ use unbezel_proto::{
     CallerKind, MouseButton, OverwritePolicy, ScreenRegion, UiScrollDirection,
 };
 
-use unbezel_runtime::{IpcCommand, call_daemon_as};
+use unbezel_runtime::{IpcCommand, call_daemon_as, ipc::TaskOperation};
 
 use crate::ctl::{
     parse_global_action, parse_key_code, parse_mouse_button, parse_ui_scroll_direction,
@@ -114,6 +114,10 @@ async fn handle_jsonrpc_message(msg: Value, caller: &mut CallerIdentity) -> Opti
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if matches!(name, "unbezel_exec" | "unbezel_inspect" | "unbezel_peers") || name.starts_with("unbezel_task_") {
+                let result = call_desktop_tool(name, &args, caller).await;
+                return Some(jsonrpc_ok(&id, &desktop_response(name, result)));
+            }
             match call_tool(name, &args, caller).await {
                 Ok(content) => Some(jsonrpc_ok(
                     &id,
@@ -141,10 +145,6 @@ async fn handle_jsonrpc_message(msg: Value, caller: &mut CallerIdentity) -> Opti
 
 async fn call_tool(name: &str, args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
     match name {
-        "unbezel_peers" => {
-            let val = call_daemon_as(IpcCommand::Peers, caller.clone(), None).await?;
-            Ok(vec![text_content(&pretty(&val))])
-        }
         "unbezel_state" => {
             let target = str_arg(args, "target").unwrap_or("local").to_owned();
             let val = call_daemon_as(IpcCommand::State { target }, caller.clone(), None).await?;
@@ -156,7 +156,6 @@ async fn call_tool(name: &str, args: &Value, caller: &CallerIdentity) -> Result<
                 call_daemon_as(IpcCommand::Capabilities { target }, caller.clone(), None).await?;
             Ok(vec![text_content(&pretty(&val))])
         }
-        "unbezel_exec" => call_exec_tool(args, caller).await,
         "unbezel_file_push" => call_file_push_tool(args, caller).await,
         "unbezel_file_pull" => call_file_pull_tool(args, caller).await,
         "unbezel_ssh_hosts" => {
@@ -214,33 +213,119 @@ async fn call_tool(name: &str, args: &Value, caller: &CallerIdentity) -> Result<
     }
 }
 
-async fn call_exec_tool(args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
-    let target = str_arg(args, "target")
-        .ok_or_else(|| "missing `target` (device_id, 'local', or 'ssh:<host>')".to_owned())?
-        .to_owned();
-    let command = str_arg(args, "command")
-        .ok_or_else(|| "missing `command`".to_owned())?
-        .to_owned();
-    let cwd = str_arg(args, "cwd").map(ToOwned::to_owned);
-    let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
-    let use_shell = args
-        .get("use_shell")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let val = call_daemon_as(
-        IpcCommand::ExecCommand {
-            target,
-            command,
-            args: Vec::new(),
-            cwd,
-            timeout_ms,
-            use_shell,
+fn desktop_response(name: &str, result: Result<Value, String>) -> Value {
+    let (value, failed) = match result {
+        Ok(val) => {
+            let failed = name == "unbezel_exec" && val["ok"] == false;
+            (val, failed)
+        }
+        Err(error) => {
+            let status = if error.contains("user_denied") || error.contains("caller_revoked") {
+                "denied"
+            } else if error.contains("platform_unsupported") {
+                "unsupported"
+            } else if error.contains("device_offline")
+                || error.contains("disconnected")
+                || error.contains("daemon")
+                || error.contains("IPC")
+                || error.contains("timed out")
+                || error.contains("hub closed")
+            {
+                "transport_error"
+            } else {
+                "request_failed"
+            };
+            (json!({"status":status,"ok":false,"error":error}), true)
+        }
+    };
+    json!({"content":[text_content(&pretty(&value))], "structuredContent":value, "isError":failed})
+}
+
+fn desktop_request(name: &str, args: &Value) -> Result<IpcCommand, String> {
+    let required = |key: &str| {
+        str_arg(args, key)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("missing `{key}`"))
+    };
+    let number = |key: &str| {
+        args.get(key)
+            .map(|v| v.as_u64().ok_or_else(|| format!("invalid `{key}`")))
+            .transpose()
+    };
+    let flag = |key: &str, default: bool| {
+        args.get(key).map_or(Ok(default), |v| {
+            v.as_bool().ok_or_else(|| format!("invalid `{key}`"))
+        })
+    };
+    if name == "unbezel_peers" {
+        return Ok(if flag("full", false)? {
+            IpcCommand::Peers
+        } else {
+            IpcCommand::PeerSummary
+        });
+    }
+    let target = required("target")?;
+    let operation = match name {
+        "unbezel_exec" => {
+            let command = required("command")?;
+            let cwd = str_arg(args, "cwd").map(str::to_owned);
+            let timeout_ms = number("timeout_ms")?;
+            let use_shell = flag("use_shell", true)?;
+            let background = flag("background", false)?;
+            let secret_env: std::collections::BTreeMap<String, String> = args
+                .get("secret_env")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| "expected secret reference map")?
+                .unwrap_or_default();
+            if secret_env.values().any(|key| !key.starts_with("secret://")) {
+                return Err("secret_env accepts only secret:// references".into());
+            }
+            if !background && secret_env.is_empty() {
+                return Ok(IpcCommand::ExecCommand {
+                    target,
+                    command,
+                    args: Vec::new(),
+                    cwd,
+                    timeout_ms,
+                    use_shell,
+                });
+            }
+            TaskOperation::Start {
+                command,
+                cwd,
+                timeout_ms,
+                use_shell,
+                background,
+                secret_env,
+            }
+        }
+        "unbezel_inspect" => TaskOperation::Inspect,
+        "unbezel_task_list" => TaskOperation::List,
+        "unbezel_task_status" => TaskOperation::Status {
+            task_id: required("task_id")?,
         },
-        caller.clone(),
-        None,
-    )
-    .await?;
-    Ok(vec![text_content(&pretty(&val))])
+        "unbezel_task_cancel" => TaskOperation::Cancel {
+            task_id: required("task_id")?,
+        },
+        "unbezel_task_output" => TaskOperation::Output {
+            task_id: required("task_id")?,
+            cursor: number("cursor")?.unwrap_or(0),
+            limit: u32::try_from(number("limit")?.unwrap_or(16)).map_err(|_| "invalid limit")?,
+        },
+        _ => return Err("unknown task tool".into()),
+    };
+    Ok(IpcCommand::Task { target, operation })
+}
+
+async fn call_desktop_tool(
+    name: &str,
+    args: &Value,
+    caller: &CallerIdentity,
+) -> Result<Value, String> {
+    call_daemon_as(desktop_request(name, args)?, caller.clone(), None).await
 }
 
 async fn call_file_push_tool(args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
@@ -671,10 +756,10 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "unbezel_peers",
-            "description": "List the local machine and any connected remote unbezel peer (ID, OS platform, display logical/physical geometry, and whether remote --allow-agent control is enabled).",
+            "description": "List local and connected devices compactly. Use the returned target (fp:... pins a peer) for commands. Request full details for layout, updates, offline roster and SSH.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {"full":{"type":"boolean","default":false}},
                 "additionalProperties": false
             }
         }),
@@ -825,19 +910,46 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "unbezel_exec",
-            "description": "Execute a single command on a paired peer (native QUIC shell when enabled) or configured SSH host (`ssh:<alias>`), returning separated stdout, stderr, exit_code, execution_account, and outcome without auto-retrying.",
+            "description": "Execute once. Check ok/status and exit_code. Background jobs and one-use secret references require a native desktop with command permission. Query task_list after disconnect instead of retrying. Credentialed commands suppress both output streams.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "Target device ID, 'local', or 'ssh:<host>'." },
-                    "command": { "type": "string", "description": "Command line to execute." },
+                    "target": { "type": "string", "description": "Device ID, fp:<fingerprint>, local, or ssh:<host> (synchronous only)." },
+                    "command": { "type": "string", "description": "Command line. Never interpolate credentials here." },
+                    "background": {"type":"boolean","default":false,"description":"Return a task_id immediately. Default timeout 1 hour, maximum 24 hours."},
+                    "secret_env":{"type":"object","maxProperties":8,"additionalProperties":{"type":"string","pattern":"^secret://[A-Za-z0-9_-]+$"},"description":"Map environment variable names to one-use references from ctl secret-put. Never pass plaintext."},
                     "cwd": { "type": "string", "description": "Optional working directory on the target." },
-                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (default 30000)." },
+                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (sync default 30000, background default 3600000)." },
                     "use_shell": { "type": "boolean", "description": "Execute via OS shell (default true)." }
                 },
-                "required": ["target", "command"]
+                "required": ["target", "command"], "additionalProperties":false
             }
         }),
+        task_tool(
+            "unbezel_inspect",
+            "Probe authorized desktop hostname, model, OS, architecture, CPU, RAM, free system disk, account and fingerprint.",
+            false,
+        ),
+        task_tool(
+            "unbezel_task_list",
+            "List your running and recent jobs on a desktop, including after reconnect. No command bodies or output.",
+            false,
+        ),
+        task_tool(
+            "unbezel_task_status",
+            "Read status, duration, exit code and available output cursor range. Poll until done.",
+            true,
+        ),
+        task_tool(
+            "unbezel_task_output",
+            "Read ordered stdout/stderr chunks. Pass next_cursor on the next call. Check truncated and has_more.",
+            true,
+        ),
+        task_tool(
+            "unbezel_task_cancel",
+            "Request cancellation of your task. Poll status until done.",
+            true,
+        ),
         json!({
             "name": "unbezel_file_push",
             "description": "Push a local file to an authorized path on a paired QUIC peer (Lane-3 BLAKE3 verified) or SSH host.",
@@ -897,6 +1009,24 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
     ]
+}
+
+fn task_tool(name: &str, description: &str, needs_id: bool) -> Value {
+    let mut schema = json!({
+        "type":"object","additionalProperties":false,
+        "properties":{"target":{"type":"string","description":"local, device ID or fp:<fingerprint> from peers."}},
+        "required":["target"]
+    });
+    if needs_id {
+        schema["properties"]["task_id"] = json!({"type":"string"});
+        schema["required"] = json!(["target", "task_id"]);
+    }
+    if name == "unbezel_task_output" {
+        schema["properties"]["cursor"] = json!({"type":"integer","minimum":0,"default":0});
+        schema["properties"]["limit"] =
+            json!({"type":"integer","minimum":1,"maximum":16,"default":16});
+    }
+    json!({"name":name,"description":description,"inputSchema":schema})
 }
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -986,9 +1116,60 @@ mod tests {
         .await
         .expect("tools list");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 21);
         assert!(tools.iter().any(|t| t["name"] == "unbezel_logs"));
         assert!(tools.iter().any(|t| t["name"] == "unbezel_ui_tree"));
         assert!(tools.iter().any(|t| t["name"] == "unbezel_ui_action"));
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+    #[test]
+    fn compact_peers_and_managed_commands_are_explicit() {
+        assert!(matches!(
+            desktop_request("unbezel_peers", &json!({})),
+            Ok(IpcCommand::PeerSummary)
+        ));
+        assert!(matches!(
+            desktop_request("unbezel_peers", &json!({"full":true})),
+            Ok(IpcCommand::Peers)
+        ));
+        let mut args = json!({"target":"desk","command":"echo hi"});
+        assert!(matches!(
+            desktop_request("unbezel_exec", &args),
+            Ok(IpcCommand::ExecCommand { .. })
+        ));
+        args["background"] = json!(true);
+        assert!(matches!(
+            desktop_request("unbezel_exec", &args),
+            Ok(IpcCommand::Task {
+                operation: TaskOperation::Start {
+                    background: true,
+                    ..
+                },
+                ..
+            })
+        ));
+        args["secret_env"] = json!({"EXAMPLE":"plaintext"});
+        let err = desktop_request("unbezel_exec", &args).unwrap_err();
+        assert!(!err.contains("plaintext"));
+        assert!(desktop_request("unbezel_task_status", &json!({"target":"desk"})).is_err());
+    }
+
+    #[test]
+    fn command_failure_is_a_tool_error_but_a_successful_status_query_is_not() {
+        let failed =
+            json!({"outcome":"completed","ok":false,"status":"command_failed","exit_code":3});
+        let response = desktop_response("unbezel_exec", Ok(failed.clone()));
+        assert_eq!(response["isError"], true);
+        assert_eq!(response["structuredContent"]["exit_code"], 3);
+        assert_eq!(
+            desktop_response("unbezel_task_status", Ok(failed))["isError"],
+            false
+        );
+        let offline = desktop_response("unbezel_exec", Err("device_offline: no peer".into()));
+        assert_eq!(offline["structuredContent"]["status"], "transport_error");
     }
 }

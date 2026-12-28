@@ -2260,8 +2260,9 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 st.daemon_state
                     .allow_agent
                     .store(st.allow_agent, Ordering::Relaxed);
-                *st.daemon_state.permission_policy.write().await =
-                    st.config.permission_policy.clone();
+                st.daemon_state
+                    .set_policy(st.config.permission_policy.clone())
+                    .await;
                 if let Some(ref hub) = st.hub_client {
                     let _ = hub.send(HubCommand::SetPermissionPolicy {
                         policy: st.config.permission_policy.clone(),
@@ -2808,7 +2809,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             st.daemon_state
                 .allow_agent
                 .store(st.allow_agent, Ordering::Relaxed);
-            *st.daemon_state.permission_policy.write().await = policy.clone();
+            st.daemon_state.set_policy(policy.clone()).await;
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.send(HubCommand::SetPermissionPolicy { policy });
             }
@@ -2817,7 +2818,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             st.push_state();
         }
         UiCommand::RevokeCaller { caller_id } => {
-            st.daemon_state.audit.revoke_caller(&caller_id);
+            st.daemon_state.revoke_caller(&caller_id);
             st.config.revoked_callers = st.daemon_state.audit.revoked_caller_ids();
             let _ = st.persist_config();
             st.push_log("warn", &format!("已撤销调用端 `{caller_id}` 的自动化授权"));

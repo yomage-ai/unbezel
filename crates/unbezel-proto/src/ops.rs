@@ -248,3 +248,44 @@ pub struct FileOpResponse {
     pub denial_reason: Option<DenialReason>,
     pub error: Option<String>,
 }
+
+/// Opaque to Debug (including enclosing IPC and QUIC requests). Only serialized
+/// on the authenticated invocation path. Never put these bytes in command text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretValue(pub String);
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl Drop for SecretValue {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+pub type SecretEnv = std::collections::BTreeMap<String, SecretValue>;
+
+/// The controlling peer is identified by the authenticated transport, never by this payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskAction {
+    Start {
+        request: RemoteCommandRequest,
+        secrets: SecretEnv,
+    },
+    List,
+    Status {
+        task_id: String,
+    },
+    Output {
+        task_id: String,
+        cursor: u64,
+        limit: u32,
+    },
+    Cancel {
+        task_id: String,
+    },
+    Inspect,
+}

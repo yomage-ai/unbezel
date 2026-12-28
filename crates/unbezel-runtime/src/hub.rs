@@ -83,6 +83,7 @@ const UIPI_NOTIFY_THROTTLE: Duration = Duration::from_secs(15);
 /// Maximum consecutive incoming `PointerDelta` datagrams folded into one `move_delta` call.
 const MAX_COALESCED_RX_DELTAS: usize = 64;
 /// Backward-compatible v3 capability probe (old v3 peers ignore unknown `TableSyncRequest` circle IDs).
+const TASK_PROBE: &str = "__unbezel_cap_tasks_v1__";
 const DIAG_CAP_PROBE: &str = "__unbezel_cap_diag_v1__";
 /// Backward-compatible v3 capability probe indicating support for `ControlMessage::SpaceSync`.
 const SPACE_SYNC_CAP_PROBE: &str = "__unbezel_cap_space_v1__";
@@ -429,6 +430,17 @@ pub enum HubCommand {
     GetRemoteCapabilities {
         target: DeviceId,
         reply: oneshot::Sender<Result<DeviceCapabilityReport, String>>,
+    },
+    TaskEndpoint {
+        target: DeviceId,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    TaskRpc {
+        target: DeviceId,
+        fingerprint: String,
+        caller: String,
+        action: Box<unbezel_proto::ops::TaskAction>,
+        reply: oneshot::Sender<Result<String, String>>,
     },
     ExecRemoteCommand {
         target: DeviceId,
@@ -1421,6 +1433,7 @@ struct ConnectedPeer {
     heartbeat: heartbeat::Heartbeat,
     mobile: Option<mobile::Subscription>,
     table_metadata: bool,
+    supports_tasks: bool,
     supports_diagnostics: bool,
     supports_gen_entry_warp: bool,
     supports_space_sync: bool,
@@ -1638,6 +1651,8 @@ pub struct DeskHubRuntime {
     pending_actions: HashMap<u64, PendingPeerRpc<AgentActionResponse>>,
     pending_ui_trees: HashMap<u64, PendingPeerRpc<UiTreeResponse>>,
     pending_states: HashMap<u64, PendingPeerRpc<AgentStateSnapshot>>,
+    task_registry: crate::tasks::Registry,
+    pending_tasks: HashMap<u64, PendingPeerRpc<String>>,
     pending_caps: HashMap<u64, PendingPeerRpc<DeviceCapabilityReport>>,
     pending_cmds: HashMap<u64, PendingPeerRpc<RemoteCommandResult>>,
     pending_file_prepares: HashMap<u64, PendingPeerRpc<FileOpResponse>>,
@@ -1839,6 +1854,8 @@ impl DeskHubRuntime {
             pending_actions: HashMap::new(),
             pending_ui_trees: HashMap::new(),
             pending_states: HashMap::new(),
+            task_registry: crate::tasks::Registry::default(),
+            pending_tasks: HashMap::new(),
             pending_caps: HashMap::new(),
             pending_cmds: HashMap::new(),
             pending_file_prepares: HashMap::new(),
@@ -2130,6 +2147,7 @@ impl DeskHubRuntime {
                 heartbeat: heartbeat::Heartbeat::new(now),
                 mobile: None,
                 table_metadata: false,
+                supports_tasks: false,
                 supports_diagnostics: false,
                 supports_gen_entry_warp: false,
                 supports_space_sync: false,
@@ -2167,6 +2185,17 @@ impl DeskHubRuntime {
                 circle_id: heartbeat::PROBE.to_owned(),
             },
         );
+        if !matches!(
+            self.local_device.platform,
+            Platform::Ios | Platform::Android
+        ) {
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: TASK_PROBE.to_owned(),
+                },
+            );
+        }
         let _ = self.enqueue_control(
             &peer_id,
             ControlMessage::TableSyncRequest {
@@ -2370,6 +2399,7 @@ impl DeskHubRuntime {
         fail_peer_rpc_map(&mut self.pending_actions, peer_id, &err_msg);
         fail_peer_rpc_map(&mut self.pending_ui_trees, peer_id, &err_msg);
         fail_peer_rpc_map(&mut self.pending_states, peer_id, &err_msg);
+        fail_peer_rpc_map(&mut self.pending_tasks, peer_id, &err_msg);
         fail_peer_rpc_map(&mut self.pending_caps, peer_id, &err_msg);
 
         let disconnected_cmds: Vec<u64> = self
@@ -2427,6 +2457,7 @@ impl DeskHubRuntime {
         sweep_expired_rpc_map(&mut self.pending_actions, now, "remote action");
         sweep_expired_rpc_map(&mut self.pending_ui_trees, now, "remote ui tree");
         sweep_expired_rpc_map(&mut self.pending_states, now, "remote state");
+        sweep_expired_rpc_map(&mut self.pending_tasks, now, "task request");
         sweep_expired_rpc_map(&mut self.pending_caps, now, "remote capabilities");
         sweep_expired_rpc_map(&mut self.pending_cmds, now, "remote command");
         sweep_expired_rpc_map(&mut self.pending_file_prepares, now, "file prepare");
@@ -3171,6 +3202,9 @@ impl DeskHubRuntime {
                     || policy.file_read
                     || policy.file_write
                     || policy.command_exec;
+                if !policy.command_exec {
+                    self.task_registry.revoke(None, None);
+                }
                 self.config.permission_policy = policy;
                 self.enforce_usp_sender_permissions();
             }
@@ -3183,6 +3217,12 @@ impl DeskHubRuntime {
                 let shared_table = policy.shared_table;
                 let allows_clip_fetch = policy.allows_clipboard_fetch();
                 self.peer_policies.insert(device_id.clone(), policy);
+                if !self.effective_agent_policy_for(&device_id).command_exec
+                    && let Some(peer) = self.peers.get(&device_id)
+                {
+                    self.task_registry
+                        .revoke(Some(&peer.session.remote_fingerprint().full_hex()), None);
+                }
                 self.enforce_usp_sender_permissions();
                 if !allows_clip_fetch
                     && self
@@ -3698,6 +3738,44 @@ impl DeskHubRuntime {
                     let _ = entry
                         .reply
                         .send(Err(format!("send capabilities request failed: {e}")));
+                }
+            }
+            HubCommand::TaskEndpoint { target, reply } => {
+                let _ = reply.send(self.task_endpoint(&target));
+            }
+            HubCommand::TaskRpc {
+                target,
+                fingerprint,
+                caller,
+                action,
+                reply,
+            } => {
+                if self.task_endpoint(&target).as_ref() != Ok(&fingerprint) {
+                    let _ = reply.send(Err(
+                        "identity_changed: target changed before task dispatch".into(),
+                    ));
+                    return false;
+                }
+                self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1);
+                let request_id = self.next_remote_req_id;
+                let deadline = Instant::now() + PENDING_RPC_TTL;
+                self.pending_tasks.insert(
+                    request_id,
+                    PendingPeerRpc {
+                        peer_id: target.clone(),
+                        deadline,
+                        reply,
+                    },
+                );
+                let msg = ControlMessage::TaskRequest {
+                    request_id,
+                    caller,
+                    action,
+                };
+                if let Err(e) = self.enqueue_control_with_expiry(&target, msg, Some(deadline))
+                    && let Some(entry) = self.pending_tasks.remove(&request_id)
+                {
+                    let _ = entry.reply.send(Err(e));
                 }
             }
             HubCommand::ExecRemoteCommand {
@@ -4427,7 +4505,12 @@ impl DeskHubRuntime {
                 );
             }
             ControlMessage::CapabilitiesResponse { request_id, report } => {
-                if let Some(entry) = self.pending_caps.remove(&request_id) {
+                if self
+                    .pending_caps
+                    .get(&request_id)
+                    .is_some_and(|p| p.peer_id == *peer_id)
+                    && let Some(entry) = self.pending_caps.remove(&request_id)
+                {
                     let _ = entry.reply.send(Ok(*report));
                 }
             }
@@ -4437,6 +4520,23 @@ impl DeskHubRuntime {
             ControlMessage::UiTreeResponse(resp) => {
                 if let Some(entry) = self.pending_ui_trees.remove(&resp.request_id) {
                     let _ = entry.reply.send(Ok(*resp));
+                }
+            }
+            ControlMessage::TaskRequest {
+                request_id,
+                caller,
+                action,
+            } => {
+                self.serve_task(peer_id, request_id, caller, *action);
+            }
+            ControlMessage::TaskResponse { request_id, result } => {
+                if self
+                    .pending_tasks
+                    .get(&request_id)
+                    .is_some_and(|p| p.peer_id == *peer_id)
+                    && let Some(entry) = self.pending_tasks.remove(&request_id)
+                {
+                    let _ = entry.reply.send(result);
                 }
             }
             ControlMessage::RemoteCommandExec(req) => {
@@ -4631,6 +4731,12 @@ impl DeskHubRuntime {
                 if circle_id == USP_STREAM_CAP_PROBE {
                     if let Some(peer) = self.peers.get_mut(peer_id) {
                         peer.supports_usp_stream = true;
+                    }
+                    return;
+                }
+                if circle_id == TASK_PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.supports_tasks = true;
                     }
                     return;
                 }
@@ -6486,6 +6592,55 @@ impl DeskHubRuntime {
             .unwrap_or_default()
     }
 
+    fn task_endpoint(&self, id: &DeviceId) -> Result<String, String> {
+        let peer = self
+            .peers
+            .get(id)
+            .ok_or("device_offline: task peer disconnected")?;
+        if !peer.supports_tasks {
+            return Err("platform_unsupported: tasks require a compatible desktop peer".into());
+        }
+        Ok(peer.session.remote_fingerprint().full_hex())
+    }
+
+    fn serve_task(
+        &self,
+        peer_id: &DeviceId,
+        request_id: u64,
+        caller: String,
+        action: unbezel_proto::ops::TaskAction,
+    ) {
+        let Some(peer) = self.peers.get(peer_id) else {
+            return;
+        };
+        let target = self.local_device.id.to_string();
+        let result = if matches!(
+            self.local_device.platform,
+            Platform::Android | Platform::Ios
+        ) {
+            Err("platform_unsupported: desktop tasks only".to_owned())
+        } else if !self.effective_agent_policy_for(peer_id).command_exec {
+            Err("user_denied: command execution disabled".to_owned())
+        } else if caller.is_empty() || caller.len() > 256 {
+            Err("invalid caller".to_owned())
+        } else if matches!(action, unbezel_proto::ops::TaskAction::Inspect) {
+            let session = peer.session.clone();
+            tokio::spawn(async move {
+                let result = crate::inspect::inspect(target).await.map(|v| v.to_string());
+                let _ = session
+                    .send_control(&ControlMessage::TaskResponse { request_id, result })
+                    .await;
+            });
+            return;
+        } else {
+            let owner = (peer.session.remote_fingerprint().full_hex(), caller);
+            self.task_registry
+                .handle(owner, target, action)
+                .map(|v| v.to_string())
+        };
+        let _ = self.enqueue_control(peer_id, ControlMessage::TaskResponse { request_id, result });
+    }
+
     fn effective_agent_policy_for(&self, peer_id: &DeviceId) -> PermissionPolicy {
         self.effective_peer_policy(peer_id)
             .effective_agent_policy(&self.config.permission_policy)
@@ -7497,6 +7652,9 @@ impl DeskHubRuntime {
             let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
         for (_, entry) in self.pending_states.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
+        }
+        for (_, entry) in self.pending_tasks.drain() {
             let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
         for (_, entry) in self.pending_caps.drain() {

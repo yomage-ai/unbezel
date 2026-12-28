@@ -4,6 +4,9 @@
 //! Uses `127.0.0.1:<port>` with a per-session random bearer token persisted to
 //! `~/.unbezel/control.json`, working identically across macOS, Windows, and Linux.
 
+mod jobs;
+pub use jobs::TaskOperation;
+
 use std::{
     collections::hash_map::RandomState,
     hash::{BuildHasher, Hasher},
@@ -72,6 +75,8 @@ pub struct DaemonControlState {
     pub local_fingerprint: RwLock<String>,
     pub inbox_dir: RwLock<PathBuf>,
     pub audit: AuditAndCallerState,
+    jobs: crate::tasks::Registry,
+    vault: Arc<crate::tasks::Vault>,
     pub log_store: RwLock<Arc<UnbezelLogStore>>,
     pub services: RwLock<Option<PlatformServices>>,
     pub active_peer: RwLock<Option<LiveControlClient>>,
@@ -81,6 +86,23 @@ pub struct DaemonControlState {
 }
 
 impl DaemonControlState {
+    pub async fn set_policy(&self, policy: PermissionPolicy) {
+        let mut current = self.permission_policy.write().await;
+        if !policy.command_exec {
+            self.jobs.revoke(None, None);
+        }
+        *current = policy;
+    }
+
+    pub fn revoke_caller(&self, id: &str) {
+        self.audit.revoke_caller(id);
+        for kind in ["Cli", "McpClient"] {
+            let owner = format!("{kind}:{id}");
+            self.vault.revoke(&owner);
+            self.jobs.revoke(None, Some(&owner));
+        }
+    }
+
     pub fn new(
         local_device: DeviceInfo,
         allow_agent: bool,
@@ -93,6 +115,8 @@ impl DaemonControlState {
             local_fingerprint: RwLock::new(String::new()),
             inbox_dir: RwLock::new(std::env::temp_dir().join("unbezel-shelf-inbox")),
             audit: AuditAndCallerState::new(),
+            jobs: crate::tasks::Registry::default(),
+            vault: Arc::default(),
             log_store: RwLock::new(Arc::new(UnbezelLogStore::in_memory_only())),
             services: RwLock::new(services),
             active_peer: RwLock::new(None),
@@ -108,6 +132,11 @@ impl DaemonControlState {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcCommand {
     Peers,
+    PeerSummary,
+    Task {
+        target: String,
+        operation: TaskOperation,
+    },
     State {
         target: String,
     },
@@ -422,7 +451,8 @@ async fn handle_ipc_connection(
 
 fn command_op_name(cmd: &IpcCommand) -> &'static str {
     match cmd {
-        IpcCommand::Peers => "peers",
+        IpcCommand::Peers | IpcCommand::PeerSummary => "peers",
+        IpcCommand::Task { operation, .. } => operation.name(),
         IpcCommand::State { .. } => "state",
         IpcCommand::Screenshot { .. } => "screenshot",
         IpcCommand::Action { .. } => "action",
@@ -467,7 +497,10 @@ async fn resolve_target(
     let peer_opt = state.active_peer.read().await.clone();
     let local_id = state.local_device.read().await.id.as_str().to_owned();
     let t = target.trim();
-    if t.is_empty() || t.eq_ignore_ascii_case("local") || t == local_id {
+    if t.starts_with("fp:") && hub_opt.is_none() {
+        return Err("device_offline: fingerprint not connected".into());
+    }
+    if t.is_empty() || t.eq_ignore_ascii_case("local") || (t == local_id && !t.starts_with("fp:")) {
         return Ok((ResolvedTarget::Local, hub_opt, peer_opt));
     }
 
@@ -479,35 +512,33 @@ async fn resolve_target(
     }
 
     if let Some(hub) = hub_opt.clone() {
-        let peers = hub.list_peers().await.unwrap_or_default();
-        if t.eq_ignore_ascii_case("peer") || t.eq_ignore_ascii_case("remote") {
-            if peers.len() == 1 {
-                return Ok((
-                    ResolvedTarget::HubRemote(hub, peers[0].device.id.clone()),
-                    hub_opt,
-                    peer_opt,
-                ));
+        let peers = hub.list_peers().await?;
+        let found = if let Some(fp) = t.strip_prefix("fp:") {
+            let mut matches = peers.iter().filter(|p| !fp.is_empty() && p.fingerprint == fp);
+            let found = matches.next().ok_or("device_offline: fingerprint not connected")?;
+            if matches.next().is_some() {
+                return Err("target_ambiguous: duplicate fingerprint".to_owned());
             }
-            if peers.len() > 1 {
-                let ids: Vec<&str> = peers.iter().map(|p| p.device.id.as_str()).collect();
-                return Err(format!(
-                    "{}: ambiguous target `{target}` with {} peers connected [{}]; pass an explicit device_id",
-                    DenialReason::TargetAmbiguous.as_code(),
-                    peers.len(),
-                    ids.join(", ")
-                ));
+            Some(found)
+        } else if t.eq_ignore_ascii_case("peer") || t.eq_ignore_ascii_case("remote") {
+            match peers.as_slice() {
+                [only] => Some(only),
+                [] => return Err("device_offline: no remote peer is currently connected".into()),
+                _ => {
+                    let ids: Vec<&str> = peers.iter().map(|p| p.device.id.as_str()).collect();
+                    return Err(format!(
+                        "target_ambiguous: ambiguous target `{target}` with {} peers connected [{}]; pass an explicit device_id",
+                        peers.len(), ids.join(", ")
+                    ));
+                }
             }
-            return Err(format!(
-                "{}: no remote peer is currently connected",
-                DenialReason::DeviceOffline.as_code()
-            ));
-        }
-        if let Some(found) = peers.iter().find(|p| p.device.id.as_str() == t) {
-            return Ok((
-                ResolvedTarget::HubRemote(hub, found.device.id.clone()),
-                hub_opt,
-                peer_opt,
-            ));
+        } else {
+            peers.iter().find(|p| p.device.id.as_str() == t)
+        };
+        if let Some(peer) = found {
+            let id = peer.device.id.clone();
+            let client = hub.for_connection(id.clone(), peer.generation);
+            return Ok((ResolvedTarget::HubRemote(client, id), hub_opt, peer_opt));
         }
         if allow_ssh && list_ssh_hosts().iter().any(|h| h.alias == t) {
             return Ok((ResolvedTarget::Ssh(t.to_owned()), hub_opt, peer_opt));
@@ -557,6 +588,10 @@ async fn dispatch_ipc(
     cmd: IpcCommand,
 ) -> Result<Value, String> {
     match cmd {
+        IpcCommand::PeerSummary => jobs::summary(state).await,
+        IpcCommand::Task { target, operation } => {
+            jobs::dispatch(state, caller, &target, operation).await
+        }
         IpcCommand::Peers => {
             let updates = if let Some(app) = state.app_ipc.read().await.clone() {
                 let (reply, rx) = oneshot::channel();
@@ -939,7 +974,7 @@ async fn dispatch_ipc(
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
         IpcCommand::SetPolicy { policy } => {
-            *state.permission_policy.write().await = policy.clone();
+            state.set_policy(policy.clone()).await;
             let any_agent = policy.screenshot
                 || policy.input
                 || policy.file_read
@@ -989,7 +1024,7 @@ async fn dispatch_ipc(
             "callers": state.audit.list_callers(),
         })),
         IpcCommand::RevokeCaller { caller_id } => {
-            state.audit.revoke_caller(&caller_id);
+            state.revoke_caller(&caller_id);
             if let Some(app_tx) = state.app_ipc.read().await.clone() {
                 let (tx, rx) = oneshot::channel();
                 let _ = app_tx.send(AppIpcRequest {
@@ -1110,7 +1145,7 @@ async fn dispatch_ipc(
                     result.outcome, result.exit_code, result.duration_ms
                 ),
             );
-            serde_json::to_value(result).map_err(|e| e.to_string())
+            Ok(crate::tasks::result_json(&result))
         }
         IpcCommand::FilePush {
             target,

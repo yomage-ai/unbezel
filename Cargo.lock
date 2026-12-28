@@ -3728,6 +3728,7 @@ dependencies = [
  "postcard",
  "serde",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -3739,6 +3740,7 @@ dependencies = [
  "png",
  "quinn",
  "ring",
+ "rustix 1.1.6",
  "semver",
  "serde",
  "serde_json",

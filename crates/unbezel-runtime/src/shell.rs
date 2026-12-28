@@ -384,8 +384,24 @@ pub async fn execute_local_command<F>(
     req: RemoteCommandRequest,
     target_device: String,
     transport: String,
+    cancel_rx: watch::Receiver<bool>,
+    on_output: Arc<F>,
+) -> RemoteCommandResult
+where
+    F: Fn(bool, Vec<u8>) + Send + Sync + 'static,
+{
+    execute_command(req, target_device, transport, cancel_rx, on_output, None).await
+}
+
+/// Managed jobs are validated by the task registry and have their own timeout budget.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn execute_command<F>(
+    req: RemoteCommandRequest,
+    target_device: String,
+    transport: String,
     mut cancel_rx: watch::Receiver<bool>,
     on_output: Arc<F>,
+    managed: Option<unbezel_proto::ops::SecretEnv>,
 ) -> RemoteCommandResult
 where
     F: Fn(bool, Vec<u8>) + Send + Sync + 'static,
@@ -394,6 +410,8 @@ where
     let account = current_execution_account();
     let timeout_ms = if req.timeout_ms == 0 {
         DEFAULT_TIMEOUT_MS
+    } else if managed.is_some() {
+        req.timeout_ms
     } else {
         req.timeout_ms.min(MAX_TIMEOUT_MS)
     };
@@ -422,9 +440,27 @@ where
     {
         cmd.current_dir(cwd.trim());
     }
+    // Suppress both streams at the source for credentialed jobs, including partial,
+    // transformed and interleaved echoes. Do not route raw bytes to a callback.
+    let private = managed.as_ref().is_some_and(|env| !env.is_empty());
+    if let Some(env) = &managed {
+        for (name, value) in env {
+            cmd.env(name, &value.0);
+        }
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(if private {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(if private {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .kill_on_drop(true);
 
     let mut child = match cmd.spawn() {
@@ -446,6 +482,8 @@ where
         }
     };
 
+    drop(cmd);
+    drop(managed);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -463,7 +501,7 @@ where
             Err(e) => (CommandOutcome::FailedToStart, None, Some(format!("wait failed: {e}"))),
         },
         () = &mut deadline => {
-            let _ = child.kill().await;
+            terminate_tree(&mut child).await;
             (
                 CommandOutcome::TimedOut,
                 None,
@@ -471,7 +509,7 @@ where
             )
         }
         () = wait_cancelled(&mut cancel_rx) => {
-            let _ = child.kill().await;
+            terminate_tree(&mut child).await;
             (
                 CommandOutcome::Cancelled,
                 None,
@@ -480,8 +518,8 @@ where
         }
     };
 
-    let stdout = stdout_task.await.unwrap_or_default();
-    let stderr = stderr_task.await.unwrap_or_default();
+    // A detached grandchild can keep inherited pipe handles open indefinitely.
+    let (stdout, stderr) = tokio::join!(finish_pipe(stdout_task), finish_pipe(stderr_task));
 
     RemoteCommandResult {
         request_id: req.request_id,
@@ -496,6 +534,37 @@ where
         denial_reason: None,
         error: err_msg,
     }
+}
+
+async fn finish_pipe(mut task: tokio::task::JoinHandle<String>) -> String {
+    if let Ok(result) = tokio::time::timeout(Duration::from_secs(1), &mut task).await {
+        result.unwrap_or_default()
+    } else {
+        task.abort();
+        "...[pipe still open after process exit]".to_owned()
+    }
+}
+
+async fn terminate_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child
+        .id()
+        .and_then(|id| rustix::process::Pid::from_raw(id.cast_signed()))
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            Command::new("taskkill.exe")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+    }
+    let _ = child.kill().await;
 }
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {

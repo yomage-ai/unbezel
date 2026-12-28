@@ -421,4 +421,14 @@ pub enum ControlMessage {
     UiTreeRequest(Box<crate::UiTreeRequest>),
     /// Reply carrying peer's semantic UI accessibility tree snapshot or structured error.
     UiTreeResponse(Box<crate::UiTreeResponse>),
+    // Append-only. Never send these messages before the peer's task capability probe.
+    TaskRequest {
+        request_id: u64,
+        caller: String,
+        action: Box<crate::ops::TaskAction>,
+    },
+    TaskResponse {
+        request_id: u64,
+        result: Result<String, String>,
+    },
 }

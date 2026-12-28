@@ -1456,6 +1456,8 @@ impl LivePeerRuntime {
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
             | ControlMessage::StreamRouteUpdate(_)
+            | ControlMessage::TaskRequest { .. }
+            | ControlMessage::TaskResponse { .. }
             | ControlMessage::RemoteCommandOutput { .. }
             | ControlMessage::ControlBusy { .. }
             | ControlMessage::ScreenActive(_)

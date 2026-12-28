@@ -71,10 +71,12 @@ Mac、Windows、Android、iPhone 和 iPad 都可以发起共享。选择对方�
 ### 3. 让 AI（MCP）或脚本操作你的另一台真机
 在本机保持桌面端运行，在目标设备按需开启「查看画面与截屏」「远端键鼠输入」或「执行远程命令」权限。
 
-在桌面端「设置 → 远程访问 → AI 接入 · MCP」点击 **复制 MCP 配置**，粘贴到支持 stdio MCP 的客户端（如 T3 Code、Claude Desktop、Cursor 等），启动命令为本机 `unbezel-cli` 路径，参数为 `mcp`。当前提供 13 个工具：
-- 设备与状态：`unbezel_peers`、`unbezel_state`、`unbezel_capabilities`、`unbezel_ssh_hosts`、`unbezel_activity`
-- 画面与交互：`unbezel_screenshot`、`unbezel_pointer`、`unbezel_keyboard`、`unbezel_clipboard`、`unbezel_focus`
+在桌面端「设置 → 远程访问 → AI 接入 · MCP」点击 **复制 MCP 配置**，粘贴到支持 stdio MCP 的客户端（如 T3 Code、Claude Desktop、Cursor 等），启动命令为本机 `unbezel-cli` 路径，参数为 `mcp`。当前提供 21 个工具。可参考[桌面设备探测、后台任务和一次性凭据](docs/desktop-jobs.md)。
+
+- 设备与状态：`unbezel_peers`、`unbezel_state`、`unbezel_capabilities`、`unbezel_ssh_hosts`、`unbezel_activity`、`unbezel_inspect`、`unbezel_logs`
+- 画面与交互：`unbezel_screenshot`、`unbezel_pointer`、`unbezel_keyboard`、`unbezel_clipboard`、`unbezel_focus`、`unbezel_ui_tree`、`unbezel_ui_action`
 - 命令与文件：`unbezel_exec`、`unbezel_file_push`、`unbezel_file_pull`
+- 后台任务：`unbezel_task_list`、`unbezel_task_status`、`unbezel_task_output`、`unbezel_task_cancel`
 
 也可以直接用命令行 `ctl` 调用：
 

@@ -9,7 +9,7 @@ use unbezel_proto::{
     ScreenRegion, UiScrollDirection,
 };
 
-use unbezel_runtime::{IpcCommand, call_daemon, call_daemon_as};
+use unbezel_runtime::{IpcCommand, call_daemon, call_daemon_as, ipc::TaskOperation};
 
 fn cli_caller(args: &[String]) -> CallerIdentity {
     let id = parse_flag(args, "--caller-id").unwrap_or_else(|| "cli".to_owned());
@@ -44,6 +44,9 @@ pub(crate) fn run_ctl_command(args: &[String]) {
         "activity" => rt.block_on(cmd_activity(&args[1..])),
         "ssh-hosts" => rt.block_on(cmd_ssh_hosts(&args[1..])),
         "exec" => rt.block_on(cmd_exec(&args[1..])),
+        "inspect" | "secret-put" | "task-list" | "task-status" | "task-output" | "task-cancel" => {
+            rt.block_on(cmd_task(sub, &args[1..]))
+        }
         "push-file" => rt.block_on(cmd_push_file(&args[1..])),
         "pull-file" => rt.block_on(cmd_pull_file(&args[1..])),
         "state" => rt.block_on(cmd_state(&args[1..])),
@@ -70,7 +73,7 @@ pub(crate) fn run_ctl_command(args: &[String]) {
 fn print_ctl_help() {
     println!(
         "Usage: unbezel-cli ctl <subcommand>\n\
-         \x20 peers                                           List local, connected QUIC peers & SSH hosts (JSON)\n\
+         \x20 peers [--compact]                               List devices (compact omits layout, updates & SSH)\n\
          \x20 status                                          Query full desktop app status & permissions (JSON)\n\
          \x20 diagnostics [--target local|peer|<id>]          Inspect Unbezel flight recorder counters, RTT & input perf telemetry (JSON)\n\
          \x20 logs [--target local|peer|<id>] [--limit <n>] [--no-diagnostics]\n\
@@ -84,7 +87,12 @@ fn print_ctl_help() {
          \x20 restore-caller --id <caller_id>                 Restore a previously revoked caller\n\
          \x20 activity [--limit <n>]                          Inspect privacy-safe activity audit records\n\
          \x20 ssh-hosts                                       List hosts discovered from ~/.ssh/config\n\
-         \x20 exec --target <id|ssh:host> --cmd <shell_cmd> [--cwd <dir>] [--timeout-ms <ms>]\n\
+         \x20 inspect --target <local|id|fp:fingerprint>      Probe an authorized desktop\n\
+         \x20 secret-put --target <target> [--for-caller <id>] Read one credential from piped stdin, return a one-use reference\n\
+         \x20 exec --target <target> --cmd <shell_cmd> [--cwd <dir>] [--timeout-ms <ms>]\n\
+         \x20      [--background] [--secret-env NAME=secret://ref]...\n\
+         \x20 task-list --target <target>\n\
+         \x20 task-status|task-output|task-cancel --target <target> --task-id <id> [--cursor <n>] [--limit <1..16>]\n\
          \x20 push-file --target <id|ssh:host> --local <src> --remote <dst> [--overwrite]\n\
          \x20 pull-file --target <id|ssh:host> --remote <src> --local <dst> [--overwrite]\n\
          \x20 listen [--port <n>]                             Start multi-peer listener in Unbezel desktop app\n\
@@ -107,7 +115,12 @@ fn print_ctl_help() {
 }
 
 async fn cmd_peers(args: &[String]) -> Result<(), String> {
-    let val = call_daemon_as(IpcCommand::Peers, cli_caller(args), None).await?;
+    let command = if args.iter().any(|a| a == "--compact") {
+        IpcCommand::PeerSummary
+    } else {
+        IpcCommand::Peers
+    };
+    let val = call_daemon_as(command, cli_caller(args), None).await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
 }
@@ -639,7 +652,34 @@ async fn cmd_exec(args: &[String]) -> Result<(), String> {
     let timeout_ms = parse_flag(args, "--timeout-ms")
         .map(|s| s.parse::<u64>().map_err(|e| format!("invalid --timeout-ms: {e}")))
         .transpose()?;
-    let val = call_daemon_as(
+    let background = args.iter().any(|a| a == "--background");
+    let mut secret_env = std::collections::BTreeMap::new();
+    for (i, arg) in args.iter().enumerate() {
+        if arg == "--secret-env" {
+            let (name, key) = args
+                .get(i + 1)
+                .and_then(|v| v.split_once('='))
+                .ok_or("expected --secret-env NAME=secret://reference")?;
+            if !key.starts_with("secret://")
+                || secret_env.insert(name.to_owned(), key.to_owned()).is_some()
+            {
+                return Err("invalid or duplicate secret reference".into());
+            }
+        }
+    }
+    let cmd = if background || !secret_env.is_empty() {
+        IpcCommand::Task {
+            target,
+            operation: TaskOperation::Start {
+                command,
+                cwd,
+                timeout_ms,
+                use_shell: true,
+                background,
+                secret_env,
+            },
+        }
+    } else {
         IpcCommand::ExecCommand {
             target,
             command,
@@ -647,11 +687,65 @@ async fn cmd_exec(args: &[String]) -> Result<(), String> {
             cwd,
             timeout_ms,
             use_shell: true,
+        }
+    };
+    let val = call_daemon_as(cmd, cli_caller(args), None).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_task(sub: &str, args: &[String]) -> Result<(), String> {
+    use std::io::{IsTerminal, Read};
+    let target = parse_flag(args, "--target").ok_or("missing --target")?;
+    let task_id = || parse_flag(args, "--task-id").ok_or("missing --task-id");
+    let caller = cli_caller(args);
+    let operation = match sub {
+        "inspect" => TaskOperation::Inspect,
+        "secret-put" => {
+            if std::io::stdin().is_terminal() {
+                return Err("pipe a credential from a trusted provider into stdin".into());
+            }
+            let mut value = unbezel_proto::ops::SecretValue(String::new());
+            std::io::stdin()
+                .take(16_387)
+                .read_to_string(&mut value.0)
+                .map_err(|_| "cannot read UTF-8 secret from stdin")?;
+            if value.0.ends_with('\n') {
+                value.0.pop();
+                if value.0.ends_with('\r') {
+                    value.0.pop();
+                }
+            }
+            let for_caller =
+                parse_flag(args, "--for-caller").unwrap_or_else(|| caller.caller_id.clone());
+            TaskOperation::PutSecret { for_caller, value }
+        }
+        "task-list" => TaskOperation::List,
+        "task-status" => TaskOperation::Status {
+            task_id: task_id()?,
         },
-        cli_caller(args),
-        None,
-    )
-    .await?;
+        "task-cancel" => TaskOperation::Cancel {
+            task_id: task_id()?,
+        },
+        "task-output" => TaskOperation::Output {
+            task_id: task_id()?,
+            cursor: parse_flag(args, "--cursor")
+                .map(|s| s.parse())
+                .transpose()
+                .map_err(|_| "invalid --cursor")?
+                .unwrap_or(0),
+            limit: parse_flag(args, "--limit")
+                .map(|s| s.parse())
+                .transpose()
+                .map_err(|_| "invalid --limit")?
+                .unwrap_or(16),
+        },
+        _ => return Err("unknown task operation".into()),
+    };
+    let val = call_daemon_as(IpcCommand::Task {target,operation},caller,None).await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
     Ok(())
 }
