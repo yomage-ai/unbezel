@@ -135,6 +135,62 @@ pub(crate) fn resolve_mf_output_geometry(
     MfOutputGeometry::uncropped(cw, ch)
 }
 
+/// Canonical monitor sort key matching `unbezel_platform::DesktopGeometry::from_native`:
+/// primary display at `(0, 0)` first, then ascending `(left, top)`.
+pub(crate) const fn canonical_monitor_sort_key(left: i32, top: i32) -> (bool, i32, i32) {
+    ((left != 0) || (top != 0), left, top)
+}
+
+/// Maps a logical `display_index` (ordered per `DesktopGeometry::from_native`) to the raw DXGI
+/// enumeration index given each output's `(DesktopCoordinates.left, DesktopCoordinates.top)`.
+///
+/// Falls back to the canonical primary output (index 0 after sorting) if `display_index` exceeds
+/// the enumerated output count, or `None` when `coords` is empty.
+pub(crate) fn select_canonical_output_index(
+    coords: &[(i32, i32)],
+    display_index: u32,
+) -> Option<usize> {
+    if coords.is_empty() {
+        return None;
+    }
+    let mut order: Vec<(usize, (bool, i32, i32))> = coords
+        .iter()
+        .enumerate()
+        .map(|(idx, &(left, top))| (idx, canonical_monitor_sort_key(left, top)))
+        .collect();
+    order.sort_by_key(|&(idx, key)| (key, idx));
+    let target = (display_index as usize).min(order.len() - 1);
+    Some(order[target].0)
+}
+
+/// Converts raw Win32 `GetCursorInfo().ptScreenPos` coordinates into stream pixel coordinates for
+/// a display whose origin (`origin_x`, `origin_y`) is normalized relative to the virtual desktop
+/// upper-left `(virt_x, virt_y)` (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`).
+///
+/// Returns `(stream_x, stream_y, on_display)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_win_cursor_to_stream(
+    screen_x: i32,
+    screen_y: i32,
+    virt_x: i32,
+    virt_y: i32,
+    origin_x: f32,
+    origin_y: f32,
+    logical_w: u32,
+    logical_h: u32,
+    stream_w: u32,
+    stream_h: u32,
+) -> (i32, i32, bool) {
+    let lw = logical_w.max(1) as f32;
+    let lh = logical_h.max(1) as f32;
+    let rel_x = (screen_x.saturating_sub(virt_x) as f32) - origin_x;
+    let rel_y = (screen_y.saturating_sub(virt_y) as f32) - origin_y;
+    let on_display = rel_x >= 0.0 && rel_x <= lw && rel_y >= 0.0 && rel_y <= lh;
+    let sx = ((rel_x / lw).clamp(0.0, 1.0) * (stream_w.saturating_sub(1) as f32)).round() as i32;
+    let sy = ((rel_y / lh).clamp(0.0, 1.0) * (stream_h.saturating_sub(1) as f32)).round() as i32;
+    (sx, sy, on_display)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +326,43 @@ mod tests {
         assert_eq!(g_offset.crop_y, 4);
         assert_eq!(g_offset.display_width, 1920);
         assert_eq!(g_offset.display_height, 1080);
+    }
+
+    #[test]
+    fn select_canonical_output_index_aligns_dxgi_ports_with_desktop_geometry() {
+        // Secondary right monitor plugged into GPU port 0 (`2560, 0`), primary on GPU port 1 (`0, 0`).
+        let coords = [(2560, 0), (0, 0)];
+        assert_eq!(select_canonical_output_index(&coords, 0), Some(1));
+        assert_eq!(select_canonical_output_index(&coords, 1), Some(0));
+        // Out-of-range clamps cleanly to last canonical output.
+        assert_eq!(select_canonical_output_index(&coords, 9), Some(0));
+
+        // Left negative monitor on port 0 (`-2560, 0`), right on port 1 (`2560, 0`), primary on port 2 (`0, 0`).
+        let triple = [(-2560, 0), (2560, 0), (0, 0)];
+        assert_eq!(select_canonical_output_index(&triple, 0), Some(2));
+        assert_eq!(select_canonical_output_index(&triple, 1), Some(0));
+        assert_eq!(select_canonical_output_index(&triple, 2), Some(1));
+        assert_eq!(select_canonical_output_index(&[], 0), None);
+    }
+
+    #[test]
+    fn map_win_cursor_to_stream_handles_negative_virtual_desktop_origin() {
+        // Layout: Left secondary at (-2560, 0), Primary at (0, 0) => SM_XVIRTUALSCREEN = -2560.
+        // DesktopGeometry normalized origins: Primary = (2560, 0), Left secondary = (0, 0).
+        let (sx_prim, sy_prim, on_prim) =
+            map_win_cursor_to_stream(1280, 720, -2560, 0, 2560.0, 0.0, 2560, 1440, 1920, 1080);
+        assert!(on_prim);
+        assert!((sx_prim - 960).abs() <= 1);
+        assert!((sy_prim - 540).abs() <= 1);
+
+        // Cursor on left monitor (-1280, 720) must be hidden on Primary, visible at center on Left.
+        let (_, _, on_prim_when_left) =
+            map_win_cursor_to_stream(-1280, 720, -2560, 0, 2560.0, 0.0, 2560, 1440, 1920, 1080);
+        assert!(!on_prim_when_left);
+        let (sx_left, sy_left, on_left) =
+            map_win_cursor_to_stream(-1280, 720, -2560, 0, 0.0, 0.0, 2560, 1440, 1920, 1080);
+        assert!(on_left);
+        assert!((sx_left - 960).abs() <= 1);
+        assert!((sy_left - 540).abs() <= 1);
     }
 }

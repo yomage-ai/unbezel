@@ -101,6 +101,8 @@ pub struct PeerState {
     pub last_heartbeat_ms: u64,
     /// Negotiated per connection. Never extends the watchdog on a focused screen.
     pub idle_timeout_ms: Option<u64>,
+    /// Optional active-control heartbeat timeout floor for high-RTT/relayed peers.
+    pub active_timeout_ms: Option<u64>,
     pub foreground_app: Option<String>,
     pub fullscreen_active: bool,
 }
@@ -336,6 +338,7 @@ impl DeskEngine {
                     connected: is_local,
                     last_heartbeat_ms: 0,
                     idle_timeout_ms: None,
+                    active_timeout_ms: None,
                     foreground_app: None,
                     fullscreen_active: false,
                 },
@@ -422,6 +425,12 @@ impl DeskEngine {
     pub fn set_idle_timeout(&mut self, id: &DeviceId, timeout_ms: Option<u64>) {
         if let Some(peer) = self.peers.get_mut(id) {
             peer.idle_timeout_ms = timeout_ms;
+        }
+    }
+
+    pub fn set_active_timeout(&mut self, id: &DeviceId, timeout_ms: Option<u64>) {
+        if let Some(peer) = self.peers.get_mut(id) {
+            peer.active_timeout_ms = timeout_ms;
         }
     }
 
@@ -803,7 +812,9 @@ impl DeskEngine {
                     || self.remote_window_target.as_ref() == Some(*id)
                     || self.active_slide.as_ref().is_some_and(|(sid, _)| sid == *id);
                 let timeout = if is_active {
-                    self.config.heartbeat_timeout_ms
+                    peer.active_timeout_ms
+                        .unwrap_or(self.config.heartbeat_timeout_ms)
+                        .max(self.config.heartbeat_timeout_ms)
                 } else {
                     peer.idle_timeout_ms.unwrap_or(self.config.heartbeat_timeout_ms)
                 };
@@ -2839,5 +2850,72 @@ mod clamped_edge_tests {
             matches!((up_focus, up_btn), (Some(f), Some(u)) if f < u),
             "moved release must order FocusEnter before MouseButton(Up): {eff_up_drag:?}"
         );
+    }
+
+    #[test]
+    fn active_timeout_override_protects_relayed_slide_and_remote_window_sessions() {
+        let local = DeviceInfo::new(
+            DeviceId::new("mac"),
+            "Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1728, 1117, 16.2, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let remote = DeviceInfo::new(
+            DeviceId::new("win"),
+            "Win",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let mut layout = SpaceLayout::new();
+        layout
+            .add_device(PlacedDevice::new(local.clone(), 0.0, 0.0))
+            .expect("local placed");
+        layout
+            .place_relative(remote.clone(), &local.id, Edge::Left, Alignment::Center)
+            .expect("peer placed");
+        let mut engine = DeskEngine::new(
+            local.id.clone(),
+            layout,
+            EngineConfig {
+                heartbeat_timeout_ms: 3_000,
+                ..EngineConfig::default()
+            },
+        )
+        .expect("engine init");
+        let _ = engine.handle(EngineInput::PeerConnected {
+            device: remote.id.clone(),
+            now_ms: 1_000,
+        });
+        engine.set_idle_timeout(&remote.id, Some(35_000));
+        engine.set_active_timeout(&remote.id, Some(8_000));
+        let _ = engine.handle(EngineInput::SetPeerCrossingMode {
+            device: remote.id.clone(),
+            mode: CrossingMode::SlideScreen,
+        });
+
+        // Enter active slide at t = 1_000 ms; simulate 4_500 ms WAN relay stream startup without heartbeat.
+        engine.enter_slide_screen(remote.id.clone(), Edge::Left, 1_000, &mut Vec::new());
+        let eff_4500 = engine.handle(EngineInput::Tick { now_ms: 5_500 });
+        assert!(
+            !eff_4500
+                .iter()
+                .any(|e| matches!(e, EngineEffect::SlideFocusExited { .. })),
+            "relayed active_timeout_ms=8000 must not evict active slide at 4.5s: {eff_4500:?}"
+        );
+        assert!(engine.active_slide().is_some());
+
+        // Past the 8_000 ms relayed active timeout (t = 9_500 ms), watchdog still fires cleanly.
+        let eff_9500 = engine.handle(EngineInput::Tick { now_ms: 9_500 });
+        assert!(
+            eff_9500
+                .iter()
+                .any(|e| matches!(e, EngineEffect::SlideFocusExited { .. })),
+            "relayed active_timeout_ms=8000 must still trigger SlideFocusExited after 8.5s silence: {eff_9500:?}"
+        );
+        assert!(engine.active_slide().is_none());
     }
 }

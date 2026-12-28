@@ -88,6 +88,16 @@ const TABLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const PERF_SUMMARY_INTERVAL: Duration = Duration::from_secs(5);
 /// Grace period before tearing down a pre-warmed USP stream after `EdgeApproach` drops to `0.0`,
 /// preventing rapid session thrashing when the cursor micro-jitters 1px off the screen edge.
+const RELAY_ACTIVE_HEARTBEAT_MIN_MS: u64 = 8_000;
+const RELAY_ACTIVE_HEARTBEAT_MAX_MS: u64 = 15_000;
+
+fn relayed_active_heartbeat_timeout_ms(rtt: Duration) -> u64 {
+    let rtt_ms = u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX);
+    rtt_ms
+        .saturating_mul(8)
+        .clamp(RELAY_ACTIVE_HEARTBEAT_MIN_MS, RELAY_ACTIVE_HEARTBEAT_MAX_MS)
+}
+
 const USP_PREWARM_RETREAT_GRACE: Duration = Duration::from_millis(600);
 /// Minimum interval between UIPI-blocked notifications emitted to the UI.
 const UIPI_NOTIFY_THROTTLE: Duration = Duration::from_secs(15);
@@ -1760,6 +1770,8 @@ pub struct DeskHubRuntime {
     last_local_cursor_px: Option<(f32, f32)>,
     active_usp_viewer: Option<(DeviceId, u64)>,
     relayed_offer_nonce: u64,
+    in_flight_relayed_offer: Option<(DeviceId, u64)>,
+    usp_prewarm_pending_nonce: Option<(DeviceId, u64)>,
     usp_prewarm_session: Option<(DeviceId, u64)>,
     usp_prewarm_retreat_deadline: Option<(DeviceId, u64, Instant)>,
     last_host_control_status: Option<HostControlStatus>,
@@ -1972,6 +1984,8 @@ impl DeskHubRuntime {
             last_local_cursor_px: None,
             active_usp_viewer: None,
             relayed_offer_nonce: 0,
+            in_flight_relayed_offer: None,
+            usp_prewarm_pending_nonce: None,
             usp_prewarm_session: None,
             usp_prewarm_retreat_deadline: None,
             last_host_control_status: None,
@@ -2222,7 +2236,8 @@ impl DeskHubRuntime {
             }
         });
 
-        let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
+        let initial_rtt = session.rtt();
+        let rtt_ms = initial_rtt.as_secs_f64() * 1000.0;
         let remote_addr_str = session.remote_addr().to_string();
         let used_0rtt = session.used_zero_rtt();
         let connection_path = session.connection_path();
@@ -2295,6 +2310,10 @@ impl DeskHubRuntime {
 
         // The new connection reports a dark screen again if it still is.
         self.engine.set_screen_asleep(&peer_id, false);
+        self.engine.set_active_timeout(
+            &peer_id,
+            is_relayed.then(|| relayed_active_heartbeat_timeout_ms(initial_rtt)),
+        );
         // Relayed WAN peers default to `SlideScreen` so users never accidentally push the cursor
         // across a physical monitor edge onto an absent remote screen; direct LAN peers default to
         // seamless `Physical` crossing unless the user explicitly chose otherwise.
@@ -2692,7 +2711,15 @@ impl DeskHubRuntime {
         } else {
             return;
         }
-        self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
+        if self
+            .in_flight_relayed_offer
+            .as_ref()
+            .is_some_and(|(id, _)| id == peer_id)
+        {
+            self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
+            self.in_flight_relayed_offer = None;
+            self.usp_prewarm_pending_nonce = None;
+        }
 
         // A bystander disconnect must not release another peer's held keys.
         self.last_busy_sent_at.remove(peer_id);
@@ -4318,6 +4345,8 @@ impl DeskHubRuntime {
             }
             HubCommand::StopUspStream { session_id, reason } => {
                 self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
+                self.in_flight_relayed_offer = None;
+                self.usp_prewarm_pending_nonce = None;
                 let msg = reason.unwrap_or_else(|| "viewer stopped stream".to_owned());
                 self.clear_usp_viewer_matching(None, session_id);
                 if let Some((peer_id, sid)) = self.usp_streams.stop_viewer_stream(session_id, &msg)
@@ -4866,6 +4895,10 @@ impl DeskHubRuntime {
                 udp_port,
                 offer_bytes,
             } => {
+                self.dispatch_engine(EngineInput::HeartbeatReceived {
+                    device: peer_id.clone(),
+                    now_ms,
+                });
                 self.serve_usp_stream_offer(peer_id, session_id, udp_port, offer_bytes);
             }
             ControlMessage::StreamAccept {
@@ -4873,6 +4906,10 @@ impl DeskHubRuntime {
                 udp_port,
                 accept_bytes,
             } => {
+                self.dispatch_engine(EngineInput::HeartbeatReceived {
+                    device: peer_id.clone(),
+                    now_ms,
+                });
                 match self
                     .usp_streams
                     .handle_incoming_accept(peer_id, session_id, udp_port, &accept_bytes)
@@ -4900,6 +4937,10 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::StreamStop { session_id, reason } => {
+                self.dispatch_engine(EngineInput::HeartbeatReceived {
+                    device: peer_id.clone(),
+                    now_ms,
+                });
                 if let Some(peer) = self.peers.get_mut(peer_id) {
                     if peer.stopped_incoming_offers.len() >= 16 {
                         peer.stopped_incoming_offers.clear();
@@ -4912,6 +4953,10 @@ impl DeskHubRuntime {
                 self.sync_host_control_status();
             }
             ControlMessage::StreamRejected { session_id, reason } => {
+                self.dispatch_engine(EngineInput::HeartbeatReceived {
+                    device: peer_id.clone(),
+                    now_ms,
+                });
                 self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
                 self.usp_streams
                     .handle_incoming_rejected(peer_id, session_id, reason);
@@ -5547,6 +5592,8 @@ impl DeskHubRuntime {
     ) {
         self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
         let offer_nonce = self.relayed_offer_nonce;
+        self.in_flight_relayed_offer = None;
+        self.usp_prewarm_pending_nonce = None;
         let Some(peer_id) = target else {
             self.active_usp_viewer = None;
             self.usp_prewarm_session = None;
@@ -5620,12 +5667,23 @@ impl DeskHubRuntime {
             let _ = reply.send(Err(err));
             return;
         }
+        if peer.heartbeat.negotiated {
+            let now_ms = self.now_ms();
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::Heartbeat { sent_at_ms: now_ms },
+            );
+        }
+        let Some(peer) = self.peers.get(&peer_id) else {
+            return;
+        };
         if peer.session.via_relay() {
             let conn_gen = peer.conn_gen;
             let remote_cert_fp = peer.session.remote_fingerprint();
             let local_fp = self.local_full_fingerprint();
             let wan_relay_control = self.config.wan_relay_control.clone();
             if let (Some(endpoint), Some(local_fp)) = (wan_relay_control, local_fp) {
+                self.in_flight_relayed_offer = Some((peer_id.clone(), offer_nonce));
                 let wire_tx = self.wire_tx.clone();
                 let peer_id_task = peer_id.clone();
                 tokio::spawn(async move {
@@ -5750,6 +5808,20 @@ impl DeskHubRuntime {
         prebound_ubr3: Option<PreboundUbr3Relay>,
         ubr3_error: Option<String>,
     ) {
+        if self
+            .in_flight_relayed_offer
+            .as_ref()
+            .is_some_and(|(_, n)| *n == nonce)
+        {
+            self.in_flight_relayed_offer = None;
+        }
+        let was_prewarm = self
+            .usp_prewarm_pending_nonce
+            .as_ref()
+            .is_some_and(|(_, n)| *n == nonce);
+        if was_prewarm {
+            self.usp_prewarm_pending_nonce = None;
+        }
         if nonce != self.relayed_offer_nonce {
             let _ = reply.send(Err("stream request superseded".to_owned()));
             return;
@@ -5850,9 +5922,25 @@ impl DeskHubRuntime {
                     self.usp_streams
                         .abort_pending_offer(session_id, format!("send stream offer failed: {e}"));
                 } else {
-                    self.active_usp_viewer = Some((peer_id, session_id));
-                    self.usp_prewarm_session = None;
-                    self.usp_prewarm_retreat_deadline = None;
+                    self.active_usp_viewer = Some((peer_id.clone(), session_id));
+                    let still_prewarm = was_prewarm
+                        && self.engine.focus().active_device != peer_id
+                        && self
+                            .engine
+                            .active_slide()
+                            .is_none_or(|(id, _)| id != &peer_id);
+                    if still_prewarm {
+                        self.usp_prewarm_session = Some((peer_id.clone(), session_id));
+                        if let Some((ref id, ref mut sid, _)) = self.usp_prewarm_retreat_deadline
+                            && *id == peer_id
+                            && *sid == 0
+                        {
+                            *sid = session_id;
+                        }
+                    } else {
+                        self.usp_prewarm_session = None;
+                        self.usp_prewarm_retreat_deadline = None;
+                    }
                 }
             }
             Err(err) => {
@@ -6262,6 +6350,7 @@ impl DeskHubRuntime {
         });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_heartbeat_tick(&mut self) {
         self.poll_mobile();
         let now_ms = self.now_ms();
@@ -6272,9 +6361,23 @@ impl DeskHubRuntime {
             let _ = self.enqueue_control(&active, ControlMessage::ModifierSync { mask });
         }
         let sweep = now.saturating_duration_since(self.last_table_sweep_at) >= TABLE_SWEEP_INTERVAL;
+        let active_focus = self.engine.focus().active_device.clone();
+        let active_slide_peer = self.engine.active_slide().map(|(id, _)| id.clone());
+        let remote_window_peer = self.engine.remote_window_target().cloned();
+        let mut relayed_timeouts: Vec<(DeviceId, u64)> = Vec::new();
         for (peer_id, peer) in &mut self.peers {
-            let input = self.engine.focus().active_device == *peer_id
-                || self.controlling_peer.as_ref() == Some(peer_id);
+            let input = active_focus == *peer_id
+                || self.controlling_peer.as_ref() == Some(peer_id)
+                || active_slide_peer.as_ref() == Some(peer_id)
+                || remote_window_peer.as_ref() == Some(peer_id)
+                || self
+                    .active_usp_viewer
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == peer_id)
+                || self
+                    .in_flight_relayed_offer
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == peer_id);
             if peer.heartbeat.due(now, peer.is_outbound, input, || {
                 peer.session.bulk_stream_frames()
             }) {
@@ -6291,7 +6394,14 @@ impl DeskHubRuntime {
                     .observe_peer_rtt(peer_id.as_str(), rtt.as_secs_f64() * 1000.0);
                 self.usp_streams
                     .observe_peer_rtt(peer_id, u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX));
+                if peer.session.via_relay() {
+                    relayed_timeouts
+                        .push((peer_id.clone(), relayed_active_heartbeat_timeout_ms(rtt)));
+                }
             }
+        }
+        for (peer_id, timeout_ms) in relayed_timeouts {
+            self.engine.set_active_timeout(&peer_id, Some(timeout_ms));
         }
         self.sweep_expired_pending_rpcs(now);
         for (peer_id, session_id) in self.usp_streams.sweep_expired_offers(now) {
@@ -8059,19 +8169,30 @@ impl DeskHubRuntime {
                         .engine
                         .active_slide()
                         .is_none_or(|(id, _)| id != &target)
-                    && let Some((ref prewarm_peer, prewarm_sid)) = self.usp_prewarm_session
-                    && *prewarm_peer == target
                 {
-                    let already_armed = self
-                        .usp_prewarm_retreat_deadline
+                    let prewarm_sid = self
+                        .usp_prewarm_session
                         .as_ref()
-                        .is_some_and(|(id, sid, _)| id == &target && *sid == prewarm_sid);
-                    if !already_armed {
-                        self.usp_prewarm_retreat_deadline = Some((
-                            target.clone(),
-                            prewarm_sid,
-                            Instant::now() + USP_PREWARM_RETREAT_GRACE,
-                        ));
+                        .filter(|(id, _)| *id == target)
+                        .map(|(_, sid)| *sid)
+                        .or_else(|| {
+                            self.usp_prewarm_pending_nonce
+                                .as_ref()
+                                .filter(|(id, _)| *id == target)
+                                .map(|_| 0_u64)
+                        });
+                    if let Some(prewarm_sid) = prewarm_sid {
+                        let already_armed = self
+                            .usp_prewarm_retreat_deadline
+                            .as_ref()
+                            .is_some_and(|(id, sid, _)| id == &target && *sid == prewarm_sid);
+                        if !already_armed {
+                            self.usp_prewarm_retreat_deadline = Some((
+                                target.clone(),
+                                prewarm_sid,
+                                Instant::now() + USP_PREWARM_RETREAT_GRACE,
+                            ));
+                        }
                     }
                 }
                 let monitor_index = self.local_monitor_index();
@@ -8090,6 +8211,20 @@ impl DeskHubRuntime {
                     .is_some_and(|(id, _)| id == &target)
                 {
                     self.usp_prewarm_session = None;
+                }
+                if self
+                    .usp_prewarm_pending_nonce
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &target)
+                {
+                    self.usp_prewarm_pending_nonce = None;
+                }
+                if self.peers.get(&target).is_some_and(|p| p.heartbeat.negotiated) {
+                    let now_ms = self.now_ms();
+                    let _ = self.enqueue_control(
+                        &target,
+                        ControlMessage::Heartbeat { sent_at_ms: now_ms },
+                    );
                 }
                 self.maybe_prewarm_usp_stream(&target, false);
                 let (wx, wy) = self.engine.cursor_px();
@@ -8212,6 +8347,25 @@ impl DeskHubRuntime {
         {
             return;
         }
+        if sid == 0 {
+            if let Some((_, pending_nonce)) = self
+                .usp_prewarm_pending_nonce
+                .as_ref()
+                .filter(|(id, _)| id == &target)
+                .cloned()
+            {
+                self.usp_prewarm_pending_nonce = None;
+                if self
+                    .in_flight_relayed_offer
+                    .as_ref()
+                    .is_some_and(|(id, n)| id == &target && *n == pending_nonce)
+                {
+                    self.in_flight_relayed_offer = None;
+                    self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
+                }
+            }
+            return;
+        }
         let still_prewarm = self
             .usp_prewarm_session
             .as_ref()
@@ -8257,6 +8411,20 @@ impl DeskHubRuntime {
         {
             self.usp_prewarm_retreat_deadline = None;
         }
+        if self
+            .in_flight_relayed_offer
+            .as_ref()
+            .is_some_and(|(id, _)| id == peer_id)
+        {
+            self.in_flight_relayed_offer = None;
+        }
+        if self
+            .usp_prewarm_pending_nonce
+            .as_ref()
+            .is_some_and(|(id, _)| id == peer_id)
+        {
+            self.usp_prewarm_pending_nonce = None;
+        }
     }
 
     fn clear_usp_viewer_matching(&mut self, peer_id: Option<&DeviceId>, session_id: Option<u64>) {
@@ -8286,6 +8454,10 @@ impl DeskHubRuntime {
             .active_usp_viewer
             .as_ref()
             .is_some_and(|(id, _)| id == target)
+            || self
+                .in_flight_relayed_offer
+                .as_ref()
+                .is_some_and(|(id, _)| id == target)
         {
             return;
         }
@@ -8310,26 +8482,37 @@ impl DeskHubRuntime {
             peer.session.remote_device().platform,
             unbezel_proto::Platform::Android | unbezel_proto::Platform::Ios
         );
+        let is_relayed = peer.session.via_relay();
         let (reply_tx, _reply_rx) = oneshot::channel();
         let req = UspStreamRequest {
             request_id: USP_PREWARM_REQUEST_ID,
             max_width: if is_phone {
                 PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE
+            } else if is_relayed {
+                1920
             } else {
                 UspStreamRequest::default().max_width
             },
             ..UspStreamRequest::default()
         };
         self.handle_start_usp_stream(Some(target.clone()), req, reply_tx);
-        if is_prewarm && let Some((ref active_id, sid)) = self.active_usp_viewer
-            && active_id == target
-        {
-            self.usp_prewarm_session = Some((target.clone(), sid));
+        if is_prewarm {
+            if let Some((ref active_id, sid)) = self.active_usp_viewer
+                && active_id == target
+            {
+                self.usp_prewarm_session = Some((target.clone(), sid));
+            } else if let Some((ref pending_id, nonce)) = self.in_flight_relayed_offer
+                && pending_id == target
+            {
+                self.usp_prewarm_pending_nonce = Some((target.clone(), nonce));
+            }
         }
     }
 
     fn shutdown_all_peers(&mut self) {
         self.active_usp_viewer = None;
+        self.in_flight_relayed_offer = None;
+        self.usp_prewarm_pending_nonce = None;
         self.usp_prewarm_session = None;
         self.usp_prewarm_retreat_deadline = None;
         self.usp_streams.shutdown_all();
@@ -11308,5 +11491,25 @@ mod tests {
         node_b.close("done");
         let _ = hub_a.shutdown().await;
         let _ = hub_b.shutdown().await;
+    }
+
+    #[test]
+    fn relayed_active_heartbeat_timeout_scales_with_rtt_and_clamps() {
+        assert_eq!(
+            relayed_active_heartbeat_timeout_ms(Duration::from_millis(50)),
+            RELAY_ACTIVE_HEARTBEAT_MIN_MS
+        );
+        assert_eq!(
+            relayed_active_heartbeat_timeout_ms(Duration::from_millis(600)),
+            RELAY_ACTIVE_HEARTBEAT_MIN_MS
+        );
+        assert_eq!(
+            relayed_active_heartbeat_timeout_ms(Duration::from_millis(1_250)),
+            10_000
+        );
+        assert_eq!(
+            relayed_active_heartbeat_timeout_ms(Duration::from_millis(4_000)),
+            RELAY_ACTIVE_HEARTBEAT_MAX_MS
+        );
     }
 }

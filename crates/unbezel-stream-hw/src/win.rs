@@ -12,7 +12,7 @@ mod win_nvenc;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::error::{HwError, HwResult};
@@ -20,7 +20,7 @@ use crate::traits::{HardwareVideoDecoder, HardwareVideoEncoder, VideoCaptureSour
 use crate::types::{
     BitDepth, CaptureConfig, CapturedFrame, ChromaFormat, CpuFrameSurface, DecodeConfig,
     DecodedFrame, EncodeConfig, EncodedSlice, FrameSurface, NativeSurfaceHandle, ParameterSets,
-    PixelFormat, monotonic_now_us,
+    PixelFormat, VideoCodec, monotonic_now_us,
 };
 
 #[allow(unsafe_code)]
@@ -648,9 +648,34 @@ mod ffi {
             // SAFETY: Valid COM pointer.
             let adapter = unsafe { dxgi_dev.GetAdapter() }
                 .map_err(|e| map_win_err("IDXGIDevice::GetAdapter failed", &e))?;
-            // SAFETY: Enumerating output by index on valid adapter.
-            let output = unsafe { adapter.EnumOutputs(display_index) }
-                .map_err(|e| map_win_err("IDXGIAdapter::EnumOutputs failed", &e))?;
+            // SAFETY: Enumerate all outputs on the adapter and select by canonical `DesktopCoordinates`
+            // order (primary `(0, 0)` first, then ascending `(left, top)`) so `display_index` matches
+            // `DesktopGeometry::from_native` regardless of physical GPU port enumeration order.
+            let mut outputs = Vec::new();
+            let mut coords = Vec::new();
+            for raw_idx in 0..32u32 {
+                // SAFETY: Valid adapter handle; `EnumOutputs` returns `DXGI_ERROR_NOT_FOUND` past end.
+                match unsafe { adapter.EnumOutputs(raw_idx) } {
+                    Ok(out) => {
+                        // SAFETY: Read-only output descriptor query on valid `IDXGIOutput`.
+                        if let Ok(desc) = unsafe { out.GetDesc() }
+                            && desc.AttachedToDesktop.as_bool()
+                            && desc.DesktopCoordinates.right > desc.DesktopCoordinates.left
+                            && desc.DesktopCoordinates.bottom > desc.DesktopCoordinates.top
+                        {
+                            coords.push((desc.DesktopCoordinates.left, desc.DesktopCoordinates.top));
+                            outputs.push(out);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let selected_idx =
+                crate::mf_geometry::select_canonical_output_index(&coords, display_index)
+                    .ok_or_else(|| {
+                        HwError::Capture("IDXGIAdapter::EnumOutputs returned no displays".into())
+                    })?;
+            let output = outputs.swap_remove(selected_idx);
             let output1: IDXGIOutput1 = output
                 .cast()
                 .map_err(|e| map_win_err("IDXGIOutput -> IDXGIOutput1 failed", &e))?;
@@ -990,6 +1015,30 @@ mod ffi {
         selected.ok_or_else(|| {
             HwError::Unsupported("no matching Windows Media Foundation hardware MFT found".into())
         })
+    }
+
+    pub(super) fn probe_hw_video_decoder(codec: VideoCodec) -> bool {
+        ensure_thread_com_initialized();
+        let Ok(_mf) = MfSessionGuard::startup() else {
+            return false;
+        };
+        let in_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: codec_to_mf_guid(codec),
+        };
+        enumerate_hw_mft(MFT_CATEGORY_VIDEO_DECODER, Some(in_info), None).is_ok()
+    }
+
+    pub(super) fn probe_hw_video_encoder(codec: VideoCodec) -> bool {
+        ensure_thread_com_initialized();
+        let Ok(_mf) = MfSessionGuard::startup() else {
+            return false;
+        };
+        let out_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: codec_to_mf_guid(codec),
+        };
+        enumerate_hw_mft(MFT_CATEGORY_VIDEO_ENCODER, None, Some(out_info)).is_ok()
     }
 
     fn unlock_async_mft_if_needed(mft: &IMFTransform) -> Option<IMFMediaEventGenerator> {
@@ -4299,6 +4348,28 @@ impl HardwareVideoDecoder for WinMfVideoDecoder {
         }
         self.in_flight_meta.clear();
         Ok(frames)
+    }
+}
+
+pub(crate) fn has_hardware_video_decoder(codec: VideoCodec) -> bool {
+    static H264: OnceLock<bool> = OnceLock::new();
+    static HEVC: OnceLock<bool> = OnceLock::new();
+    static AV1: OnceLock<bool> = OnceLock::new();
+    match codec {
+        VideoCodec::H264 => *H264.get_or_init(|| ffi::probe_hw_video_decoder(VideoCodec::H264)),
+        VideoCodec::Hevc => *HEVC.get_or_init(|| ffi::probe_hw_video_decoder(VideoCodec::Hevc)),
+        VideoCodec::Av1 => *AV1.get_or_init(|| ffi::probe_hw_video_decoder(VideoCodec::Av1)),
+    }
+}
+
+pub(crate) fn has_hardware_video_encoder(codec: VideoCodec) -> bool {
+    static H264: OnceLock<bool> = OnceLock::new();
+    static HEVC: OnceLock<bool> = OnceLock::new();
+    static AV1: OnceLock<bool> = OnceLock::new();
+    match codec {
+        VideoCodec::H264 => *H264.get_or_init(|| ffi::probe_hw_video_encoder(VideoCodec::H264)),
+        VideoCodec::Hevc => *HEVC.get_or_init(|| ffi::probe_hw_video_encoder(VideoCodec::Hevc)),
+        VideoCodec::Av1 => *AV1.get_or_init(|| ffi::probe_hw_video_encoder(VideoCodec::Av1)),
     }
 }
 

@@ -46,6 +46,46 @@ pub use types::{
     NativeSurfaceHandle, ParameterSets, PixelFormat, VideoCodec, monotonic_now_us,
 };
 
+/// Probes whether a native hardware video decoder for `codec` is actually available on this host.
+///
+/// On Windows, queries Media Foundation (`MFTEnumEx`) once per codec and caches the result so
+/// systems without optional codec extensions (e.g. Microsoft HEVC Video Extensions) never
+/// advertise an unsupported decoder during USP negotiation.
+pub fn has_hardware_video_decoder(codec: VideoCodec) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(codec, VideoCodec::Hevc | VideoCodec::H264)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win::has_hardware_video_decoder(codec)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = codec;
+        false
+    }
+}
+
+/// Probes whether a native hardware video encoder for `codec` is available on this host.
+///
+/// Cached per codec after the first probe so capability advertisement stays zero-cost.
+pub fn has_hardware_video_encoder(codec: VideoCodec) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(codec, VideoCodec::Hevc | VideoCodec::H264)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win::has_hardware_video_encoder(codec)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = codec;
+        false
+    }
+}
+
 /// Creates the preferred native hardware video encoder for the current host OS.
 pub fn create_hardware_encoder(config: EncodeConfig) -> HwResult<Box<dyn HardwareVideoEncoder>> {
     #[cfg(target_os = "macos")]

@@ -26,7 +26,8 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, ICONINFO,
+    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, GetSystemMetrics, HCURSOR, ICONINFO,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::error::{HwError, HwResult};
@@ -321,17 +322,25 @@ impl CursorCaptureSource for WinCursorCaptureSource {
             return None;
         }
         let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
-        let logical_w = self.cfg.logical_width.max(1) as f32;
-        let logical_h = self.cfg.logical_height.max(1) as f32;
-        let rel_x = (ci.ptScreenPos.x as f32) - self.cfg.display_origin_x;
-        let rel_y = (ci.ptScreenPos.y as f32) - self.cfg.display_origin_y;
-        let on_display = rel_x >= 0.0 && rel_x <= logical_w && rel_y >= 0.0 && rel_y <= logical_h;
-        let stream_x = ((rel_x / logical_w).clamp(0.0, 1.0)
-            * (self.cfg.stream_width.saturating_sub(1) as f32))
-            .round() as i32;
-        let stream_y = ((rel_y / logical_h).clamp(0.0, 1.0)
-            * (self.cfg.stream_height.saturating_sub(1) as f32))
-            .round() as i32;
+        // SAFETY: Read-only Win32 virtual-screen origin metrics (`SM_XVIRTUALSCREEN` / `SM_YVIRTUALSCREEN`).
+        let (virt_x, virt_y) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+            )
+        };
+        let (stream_x, stream_y, on_display) = crate::mf_geometry::map_win_cursor_to_stream(
+            ci.ptScreenPos.x,
+            ci.ptScreenPos.y,
+            virt_x,
+            virt_y,
+            self.cfg.display_origin_x,
+            self.cfg.display_origin_y,
+            self.cfg.logical_width,
+            self.cfg.logical_height,
+            self.cfg.stream_width,
+            self.cfg.stream_height,
+        );
 
         let hraw = ci.hCursor.0 as usize;
         if visible && hraw != 0 {

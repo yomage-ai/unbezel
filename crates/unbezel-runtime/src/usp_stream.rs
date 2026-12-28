@@ -34,11 +34,11 @@ use unbezel_proto::{
     decode_frame, encode_frame,
 };
 use unbezel_stream::{
-    AudioConfig, BitDepth, ChromaFormat, CodecMode, CursorShape, MediaDatagramTransport, PollMode,
-    ReceivedFrame, ReceiverConfig, SenderConfig, SessionCredentials, StreamAccept,
-    StreamCapabilities, StreamError, StreamMode, StreamOffer, TransportMode, UspReceiver,
-    UspSender, VideoCodec, build_stream_offer, negotiate_stream_accept, video_codec_to_wire,
-    wire_to_bit_depth, wire_to_chroma, wire_to_video_codec,
+    AudioConfig, BitDepth, ChromaFormat, CodecMode, CursorShape, LinkProfile,
+    MediaDatagramTransport, PollMode, ReceivedFrame, ReceiverConfig, SenderConfig,
+    SessionCredentials, StreamAccept, StreamCapabilities, StreamError, StreamMode, StreamOffer,
+    TransportMode, UspReceiver, UspSender, VideoCodec, build_stream_offer, negotiate_stream_accept,
+    video_codec_to_wire, wire_to_bit_depth, wire_to_chroma, wire_to_video_codec,
 };
 use unbezel_stream_hw::{
     AudioCaptureSource, AudioRenderSink, CaptureConfig, CapturedFrame, CpuFrameSurface,
@@ -47,7 +47,7 @@ use unbezel_stream_hw::{
     SyntheticAudioCaptureSource, SyntheticCaptureSource, SyntheticCursorSource, VideoCaptureSource,
     create_hardware_audio_capture, create_hardware_audio_renderer, create_hardware_capture,
     create_hardware_cursor_capture, create_hardware_decoder, create_hardware_encoder,
-    monotonic_now_us,
+    has_hardware_video_decoder, monotonic_now_us,
 };
 use unbezel_stream_transport::{
     LAN_JUMBO_MTU_BYTES, MicrosecondPacer, MtuConfig, NoopPacer, PacerHook, QuicDatagramBackend,
@@ -92,6 +92,18 @@ pub use unbezel_stream::StreamMode as UspStreamMode;
 
 /// Maximum serialized control-plane payload size accepted in `StreamOffer` / `StreamAccept`.
 const MAX_NEGOTIATION_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Default max stream width when auto-negotiating over a WAN relay circuit.
+const WAN_RELAY_DEFAULT_MAX_WIDTH: u32 = 1920;
+/// RTT threshold above which WAN relay streams default to 30 fps to prevent proxy/NAT queue bloat.
+const WAN_RELAY_HIGH_RTT_THRESHOLD_US: u64 = 150_000;
+const WAN_RELAY_HIGH_RTT_MAX_FPS: u32 = 30;
+/// WAN relay congestion-control envelope (avoids 30 Mbps LAN bursts overflowing WAN/proxy buffers).
+const WAN_RELAY_INITIAL_BITRATE_BPS: u64 = 4_000_000;
+const WAN_RELAY_MIN_BITRATE_BPS: u64 = 400_000;
+const WAN_RELAY_MAX_BITRATE_BPS: u64 = 12_000_000;
+/// Sender stops automatically if active video transmission gets zero receiver feedback for this long.
+const SENDER_FEEDBACK_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
+const SENDER_FEEDBACK_SILENCE_MIN_FRAMES: u32 = 10;
 /// Negotiation timeout before an unanswered `StreamOffer` is cleaned up.
 const OFFER_NEGOTIATION_TTL: Duration = Duration::from_secs(10);
 /// Telemetry push cadence (ensures UI metrics stay fresh even during 0-byte static idle periods).
@@ -877,10 +889,23 @@ impl Drop for UspStreamManager {
     }
 }
 
+fn random_session_id_start() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(monotonic_now_us());
+    let mut prefix = hasher.finish() & 0xFFFF_FFFF_0000_0000;
+    if prefix == 0 {
+        prefix = 1_u64 << 32;
+    }
+    prefix | 1
+}
+
 impl UspStreamManager {
     pub(crate) fn new(notify_tx: mpsc::UnboundedSender<HubNotification>) -> Self {
         Self {
-            next_session_id: 1,
+            next_session_id: random_session_id_start(),
             pending_viewer: None,
             active_viewer: None,
             active_senders: HashMap::new(),
@@ -1342,8 +1367,6 @@ impl UspStreamManager {
         let (eff_display_index, selected_display, logical_origin_x, logical_origin_y) =
             resolve_display_selection(target_display, &target_monitors, request.display_index);
         let stream_id = eff_display_index.min(15) as u8;
-        let (width, height, _, _) = compute_stream_dimensions(selected_display, request.max_width);
-        let fps = request.target_fps.clamp(1, 120);
 
         let wan_relay_server = self.wan_relay_server;
 
@@ -1362,6 +1385,26 @@ impl UspStreamManager {
         } else {
             bind_policy
         };
+
+        let is_relayed_offer = prebound_ubr3.is_some()
+            || matches!(
+                effective_policy,
+                UdpBindPolicy::EncryptedRelayOnly | UdpBindPolicy::QuicFallbackOnly
+            );
+        let effective_max_width = if is_relayed_offer
+            && !target_is_phone
+            && request.max_width >= MAX_STREAM_WIDTH
+        {
+            WAN_RELAY_DEFAULT_MAX_WIDTH
+        } else {
+            request.max_width
+        };
+        let (width, height, _, _) =
+            compute_stream_dimensions(selected_display, effective_max_width);
+        let mut fps = request.target_fps.clamp(1, 120);
+        if is_relayed_offer && initial_rtt_us >= WAN_RELAY_HIGH_RTT_THRESHOLD_US {
+            fps = fps.min(WAN_RELAY_HIGH_RTT_MAX_FPS);
+        }
 
         let mut quic_fallback = quic_fallback;
         let build = (|| -> Result<_, String> {
@@ -1383,7 +1426,7 @@ impl UspStreamManager {
             let bind_addr = bind_addr_for_peer_ip(remote_ip);
             let mut quic_fallback_only = false;
             let fallback_for_offer = if let Some(prebound) = prebound_ubr3 {
-                match attach_ubr3_relay_transport(prebound, &creds, SessionRole::Responder) {
+                match attach_ubr3_relay_transport(prebound, &creds, SessionRole::Responder, None) {
                     Ok(ubr3) => {
                         if let Some(unused_quic) = quic_fallback.take() {
                             shutdown_transport_in_background(unused_quic);
@@ -1462,6 +1505,9 @@ impl UspStreamManager {
             let mut offer_cfg = SenderConfig::new(width, height, fps, request.mode);
             offer_cfg.stream_id = stream_id;
             offer_cfg.initial_mtu = resolved.initial_mtu;
+            if is_relayed_offer {
+                configure_wan_relay_sender(&mut offer_cfg, initial_rtt_us, None);
+            }
             let audio_proposal = request
                 .enable_audio
                 .then(AudioConfig::stereo_low_latency);
@@ -1474,7 +1520,7 @@ impl UspStreamManager {
                         );
                         format!("failed to build USP StreamOffer: {e}")
                     })?;
-            let mut caps = local_usp_capabilities();
+            let mut caps = local_viewer_usp_capabilities();
             caps.supports_audio_opus = request.enable_audio;
             // Pin offered ciphers strictly to the exact suite already bound into `udp` for 0-RTT RX.
             caps.supported_ciphers = vec![creds.cipher_suite];
@@ -2455,12 +2501,16 @@ fn attach_ubr3_relay_transport(
     prebound: PreboundUbr3Relay,
     creds: &SessionCredentials,
     role: SessionRole,
+    pacer: Option<Arc<dyn PacerHook>>,
 ) -> Result<Arc<dyn MediaDatagramTransport>, String> {
     let cipher = creds
         .derive_cipher(role)
         .map_err(|e| format!("failed to derive 0-RTT USP UBR3 relay cipher: {e}"))?;
     let ticket = unbezel_relay_proto::Ticket::new(prebound.lease.circuit, &prebound.lease.secret);
-    let cfg = Ubr3TransportConfig::new(prebound.lease.udp_addr, prebound.lease.side);
+    let mut cfg = Ubr3TransportConfig::new(prebound.lease.udp_addr, prebound.lease.side);
+    if let Some(pacer) = pacer {
+        cfg = cfg.with_pacer(pacer);
+    }
     Ubr3MediaTransport::from_validated_socket(prebound.socket, cfg, ticket, cipher)
         .map(|t| Arc::new(t) as Arc<dyn MediaDatagramTransport>)
         .map_err(|e| format!("failed to construct UBR3 media transport: {e}"))
@@ -2573,6 +2623,7 @@ fn resolve_sender_transport<F>(
     policy: UdpBindPolicy,
     try_bind_udp: F,
     quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+    fallback_pacer: Option<Arc<MicrosecondPacer>>,
 ) -> Result<ResolvedSenderTransport, String>
 where
     F: FnOnce() -> Result<(Arc<UdpMediaTransport>, Option<Arc<MicrosecondPacer>>), String>,
@@ -2609,7 +2660,7 @@ where
                     .clamp(512, SAFE_ETHERNET_MTU);
                 return Ok(ResolvedSenderTransport {
                     transport: fallback,
-                    pacer: None,
+                    pacer: fallback_pacer,
                     sender_udp_port: 0,
                     selected_transport: TransportMode::QuicDatagramFallback,
                     effective_mtu: mtu,
@@ -2629,7 +2680,7 @@ where
         .clamp(512, SAFE_ETHERNET_MTU);
     Ok(ResolvedSenderTransport {
         transport: fallback,
-        pacer: None,
+        pacer: fallback_pacer,
         sender_udp_port: 0,
         selected_transport: TransportMode::QuicDatagramFallback,
         effective_mtu: mtu,
@@ -2742,6 +2793,19 @@ const fn encoded_codec_to_hw(codec: EncodedVideoCodec) -> VideoCodec {
     }
 }
 
+fn filter_supported_video_codecs(
+    codecs: Vec<CodecMode>,
+    supports_video: impl Fn(VideoCodec) -> bool,
+) -> Vec<CodecMode> {
+    codecs
+        .into_iter()
+        .filter(|c| match wire_to_video_codec(*c) {
+            Some(vc) => supports_video(vc),
+            None => true,
+        })
+        .collect()
+}
+
 fn local_usp_capabilities() -> StreamCapabilities {
     let mut caps = StreamCapabilities::desktop_default();
     caps.max_mtu = SAFE_ETHERNET_MTU as u16;
@@ -2755,6 +2819,17 @@ fn local_usp_capabilities() -> StreamCapabilities {
         caps.supported_bit_depths = vec![BitDepth::Bit8];
         caps.supports_ltr_recovery = false;
     }
+    caps
+}
+
+/// Capabilities advertised by the local viewer when initiating a `StreamOffer`.
+///
+/// Filters hardware video codecs against real host decoder availability so Windows hosts without
+/// optional codec extensions (e.g. Microsoft HEVC Video Extensions) cleanly negotiate H.264.
+fn local_viewer_usp_capabilities() -> StreamCapabilities {
+    let mut caps = local_usp_capabilities();
+    caps.supported_codecs =
+        filter_supported_video_codecs(caps.supported_codecs, has_hardware_video_decoder);
     caps
 }
 
@@ -2827,9 +2902,25 @@ fn bgra_to_rgba_alpha_arc(bgra: &[u8]) -> Arc<[u8]> {
     arc
 }
 
+fn select_encoder_candidates(preferred: CodecMode, offered: &[CodecMode]) -> Vec<VideoCodec> {
+    let raw: &[VideoCodec] = match preferred {
+        CodecMode::H264 => &[VideoCodec::H264, VideoCodec::Hevc],
+        CodecMode::Av1 => &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+        _ => &[VideoCodec::Hevc, VideoCodec::H264],
+    };
+    if offered.is_empty() {
+        return raw.to_vec();
+    }
+    raw.iter()
+        .copied()
+        .filter(|vc| offered.contains(&video_codec_to_wire(*vc)))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_create_hw_encoder(
     preferred: CodecMode,
+    offered_codecs: &[CodecMode],
     width: u32,
     height: u32,
     fps: u32,
@@ -2837,18 +2928,17 @@ fn try_create_hw_encoder(
     chroma: ChromaFormat,
     bit_depth: BitDepth,
     hdr: bool,
+    initial_bitrate_bps: Option<u32>,
 ) -> Option<(CodecMode, Box<dyn HardwareVideoEncoder>)> {
-    let candidates: &[VideoCodec] = match preferred {
-        CodecMode::H264 => &[VideoCodec::H264, VideoCodec::Hevc],
-        CodecMode::Av1 => &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
-        _ => &[VideoCodec::Hevc, VideoCodec::H264],
-    };
-    for &codec in candidates {
+    for codec in select_encoder_candidates(preferred, offered_codecs) {
         let mut cfg = EncodeConfig::low_latency(width, height, fps, codec);
         cfg.slice_count = slice_count.clamp(1, 16);
         cfg.chroma_format = wire_to_chroma(chroma);
         cfg.bit_depth = wire_to_bit_depth(bit_depth);
         cfg.hdr = hdr;
+        if let Some(bps) = initial_bitrate_bps {
+            cfg.bitrate_bps = bps.max(300_000);
+        }
         if let Ok(enc) = create_hardware_encoder(cfg) {
             return Some((video_codec_to_wire(codec), enc));
         }
@@ -2922,7 +3012,7 @@ fn predict_receiver_decoder_key(
             hdr: false,
         });
     }
-    let preferred_codec = local_usp_capabilities()
+    let preferred_codec = local_viewer_usp_capabilities()
         .supported_codecs
         .into_iter()
         .find(|c| wire_to_video_codec(*c).is_some())?;
@@ -3065,8 +3155,15 @@ fn build_loopback_codecs(
             decoder: None,
         };
     }
+    let viewer_codecs = local_viewer_usp_capabilities().supported_codecs;
+    let preferred_loopback = viewer_codecs
+        .iter()
+        .copied()
+        .find(|c| wire_to_video_codec(*c).is_some())
+        .unwrap_or(CodecMode::Hevc);
     if let Some((wire_codec, enc)) = try_create_hw_encoder(
-        CodecMode::Hevc,
+        preferred_loopback,
+        &viewer_codecs,
         width,
         height,
         fps,
@@ -3074,6 +3171,7 @@ fn build_loopback_codecs(
         ChromaFormat::Yuv420,
         BitDepth::Bit8,
         false,
+        None,
     ) && let Ok(Some(dec)) = build_receiver_decoder(
         requested_mode,
         wire_codec,
@@ -3543,12 +3641,26 @@ fn run_remote_sender_lifecycle<F>(
     };
     let audio_capture = build_and_start_audio_capture(params.capture_mode, audio_enabled);
 
+    let is_relayed_tx = bind_policy != UdpBindPolicy::PreferRawUdp
+        || params.prebound_ubr3.is_some()
+        || accept.selected_transport == TransportMode::QuicDatagramFallback;
+    let initial_encoder_bitrate_bps = is_relayed_tx.then(|| {
+        let offered_bps = u64::from(payload.offer.initial_bitrate_kbps).saturating_mul(1_000);
+        let target = if offered_bps > 0 {
+            offered_bps.clamp(WAN_RELAY_MIN_BITRATE_BPS, WAN_RELAY_MAX_BITRATE_BPS)
+        } else {
+            WAN_RELAY_INITIAL_BITRATE_BPS
+        };
+        u32::try_from(target).unwrap_or(u32::MAX)
+    });
+
     let (video_encoder, hardware_accelerated) = if accept.selected_mode == StreamMode::SharpDesktop
     {
         accept.selected_video_codec = CodecMode::YCoCgRLossless;
         (None, false)
     } else if let Some((wire_codec, enc)) = try_create_hw_encoder(
         accept.selected_video_codec,
+        &payload.offer.capabilities.supported_codecs,
         width,
         height,
         fps,
@@ -3556,6 +3668,7 @@ fn run_remote_sender_lifecycle<F>(
         accept.selected_chroma,
         accept.selected_bit_depth,
         accept.hdr_enabled,
+        initial_encoder_bitrate_bps,
     ) {
         let hw = enc.is_hardware_accelerated();
         accept.selected_video_codec = wire_codec;
@@ -3605,6 +3718,13 @@ fn run_remote_sender_lifecycle<F>(
         poll_timeout: Duration::from_millis(5),
     };
     configure_production_sender(&mut sender_cfg);
+    if is_relayed_tx {
+        configure_wan_relay_sender(
+            &mut sender_cfg,
+            0,
+            Some(payload.offer.initial_bitrate_kbps),
+        );
+    }
     if let Some(codec) = wire_to_video_codec(accept.selected_video_codec) {
         sender_cfg.video_codec = codec;
     }
@@ -3615,8 +3735,19 @@ fn run_remote_sender_lifecycle<F>(
         || (accept.selected_transport == TransportMode::QuicDatagramFallback
             && quic_fallback.is_none()
             && params.wan_relay_server.is_some());
+    let mut fallback_pacer: Option<Arc<MicrosecondPacer>> = None;
     let effective_fallback = if let Some(prebound) = params.prebound_ubr3.take() {
-        if let Ok(ubr3) = attach_ubr3_relay_transport(prebound, &creds, SessionRole::Initiator) {
+        let ubr3_pacer = sender_cfg.enable_pacer.then(|| {
+            let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 115) / 100;
+            Arc::new(MicrosecondPacer::new(initial_pace, 1_000))
+        });
+        let pacer_hook = ubr3_pacer
+            .as_ref()
+            .map(|p| Arc::clone(p) as Arc<dyn PacerHook>);
+        if let Ok(ubr3) =
+            attach_ubr3_relay_transport(prebound, &creds, SessionRole::Initiator, pacer_hook)
+        {
+            fallback_pacer = ubr3_pacer;
             if let Some(unused_quic) = quic_fallback {
                 shutdown_transport_in_background(unused_quic);
             }
@@ -3682,6 +3813,7 @@ fn run_remote_sender_lifecycle<F>(
             Ok((udp, pacer_opt))
         },
         effective_fallback,
+        fallback_pacer,
     ) {
         Ok(tx) => tx,
         Err(reason)
@@ -3954,6 +4086,32 @@ fn configure_production_sender(cfg: &mut SenderConfig) {
     }
 }
 
+/// Tunes congestion control & bitrate envelope for high-RTT WAN relay circuits so initial IDR
+/// keyframes and steady-state bursts never overflow proxy/NAT UDP buffers.
+fn configure_wan_relay_sender(
+    cfg: &mut SenderConfig,
+    initial_rtt_us: u64,
+    offered_initial_kbps: Option<u32>,
+) {
+    cfg.cc.profile = LinkProfile::Wifi;
+    cfg.cc.min_bitrate_bps = WAN_RELAY_MIN_BITRATE_BPS;
+    cfg.cc.max_bitrate_bps = WAN_RELAY_MAX_BITRATE_BPS;
+    let initial_bps = offered_initial_kbps
+        .filter(|&kbps| kbps > 0)
+        .map_or(WAN_RELAY_INITIAL_BITRATE_BPS, |kbps| {
+            u64::from(kbps)
+                .saturating_mul(1_000)
+                .clamp(WAN_RELAY_MIN_BITRATE_BPS, WAN_RELAY_MAX_BITRATE_BPS)
+        });
+    cfg.cc.initial_bitrate_bps = initial_bps;
+    cfg.cc.control_interval_us = if initial_rtt_us > 0 {
+        (initial_rtt_us / 2).clamp(25_000, 150_000)
+    } else {
+        40_000
+    };
+    cfg.cc.probe_gain_per_sec = 0.25;
+}
+
 fn is_fatal_stream_error(err: &StreamError) -> bool {
     matches!(
         err,
@@ -3988,10 +4146,25 @@ fn run_sender_loop(
     let mut last_cursor_source_shape_id = 0u64;
     let mut last_cursor_wire_shape_id = 0u64;
     let mut audio_pending: Vec<i16> = Vec::with_capacity(4_800);
+    let mut unacked_since: Option<Instant> = None;
+    let mut frames_since_feedback = 0u32;
 
     while !stop.load(Ordering::Acquire) {
         let iter_start = Instant::now();
-        let _ = sender.poll_feedback();
+        if let Ok(fb) = sender.poll_feedback()
+            && fb > 0
+        {
+            unacked_since = None;
+            frames_since_feedback = 0;
+        }
+        if frames_since_feedback >= SENDER_FEEDBACK_SILENCE_MIN_FRAMES
+            && unacked_since.is_some_and(|since| since.elapsed() >= SENDER_FEEDBACK_SILENCE_TIMEOUT)
+        {
+            if let Some(cb) = on_fatal_error {
+                cb("receiver_feedback_timeout: viewer stopped responding".to_owned());
+            }
+            break;
+        }
         poll_and_send_cursor(
             &mut cursor_source,
             &mut sender,
@@ -4014,8 +4187,14 @@ fn run_sender_loop(
                 }
                 match normalize_captured_frame(raw_frame, target_width, target_height) {
                     Ok(frame) => match sender.send_captured_frame(&frame) {
-                        Ok(_) => {
+                        Ok(report) => {
                             consecutive_send_errors = 0;
+                            if !report.is_idle {
+                                frames_since_feedback = frames_since_feedback.saturating_add(1);
+                                if unacked_since.is_none() {
+                                    unacked_since = Some(Instant::now());
+                                }
+                            }
                             last_captured_frame = Some((frame, Instant::now()));
                         }
                         Err(e) => {
@@ -4315,7 +4494,17 @@ fn run_external_encoded_sender_lifecycle(
     sender_cfg.cc.initial_bitrate_bps = u64::from(initial_bitrate_bps);
     sender_cfg.cc.min_bitrate_bps = 800_000;
     sender_cfg.cc.max_bitrate_bps = 16_000_000;
+    let is_relayed_ext = bind_policy != UdpBindPolicy::PreferRawUdp
+        || prebound_ubr3.is_some()
+        || accept.selected_transport == TransportMode::QuicDatagramFallback;
     configure_production_sender(&mut sender_cfg);
+    if is_relayed_ext {
+        configure_wan_relay_sender(
+            &mut sender_cfg,
+            0,
+            Some(payload.offer.initial_bitrate_kbps),
+        );
+    }
 
     let bind_addr = bind_addr_for_peer_ip(params.viewer_ip);
     let viewer_udp_addr = SocketAddr::new(params.viewer_ip, params.viewer_udp_port);
@@ -4323,8 +4512,19 @@ fn run_external_encoded_sender_lifecycle(
         || (accept.selected_transport == TransportMode::QuicDatagramFallback
             && quic_fallback.is_none()
             && params.wan_relay_server.is_some());
+    let mut fallback_pacer: Option<Arc<MicrosecondPacer>> = None;
     let effective_fallback = if let Some(prebound) = prebound_ubr3 {
-        if let Ok(ubr3) = attach_ubr3_relay_transport(prebound, &creds, SessionRole::Initiator) {
+        let ubr3_pacer = sender_cfg.enable_pacer.then(|| {
+            let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 115) / 100;
+            Arc::new(MicrosecondPacer::new(initial_pace, 1_000))
+        });
+        let pacer_hook = ubr3_pacer
+            .as_ref()
+            .map(|p| Arc::clone(p) as Arc<dyn PacerHook>);
+        if let Ok(ubr3) =
+            attach_ubr3_relay_transport(prebound, &creds, SessionRole::Initiator, pacer_hook)
+        {
+            fallback_pacer = ubr3_pacer;
             if let Some(unused_quic) = quic_fallback {
                 shutdown_transport_in_background(unused_quic);
             }
@@ -4391,6 +4591,7 @@ fn run_external_encoded_sender_lifecycle(
             Ok((udp, pacer_opt))
         },
         effective_fallback,
+        fallback_pacer,
     ) {
         Ok(tx) => tx,
         Err(reason) => {
@@ -4563,9 +4764,22 @@ fn run_external_encoded_sender_loop(
     let mut last_encode_wait_us = 0u64;
     let mut last_send_us = 0u64;
     let mut last_interval_us = 0u64;
+    let mut unacked_since: Option<Instant> = None;
+    let mut frames_since_feedback = 0u32;
 
     while !stop.load(Ordering::Acquire) {
-        let _ = sender.poll_feedback();
+        if let Ok(fb) = sender.poll_feedback()
+            && fb > 0
+        {
+            unacked_since = None;
+            frames_since_feedback = 0;
+        }
+        if frames_since_feedback >= SENDER_FEEDBACK_SILENCE_MIN_FRAMES
+            && unacked_since.is_some_and(|since| since.elapsed() >= SENDER_FEEDBACK_SILENCE_TIMEOUT)
+        {
+            on_stop_reason("receiver_feedback_timeout: viewer stopped responding".to_owned());
+            break;
+        }
         if sender.take_keyframe_request()
             && last_keyframe_req
                 .is_none_or(|t| t.elapsed() >= STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN)
@@ -4611,6 +4825,10 @@ fn run_external_encoded_sender_loop(
                         let send_us =
                             u64::try_from(send_start.elapsed().as_micros()).unwrap_or(u64::MAX);
                         consecutive_send_errors = 0;
+                        frames_since_feedback = frames_since_feedback.saturating_add(1);
+                        if unacked_since.is_none() {
+                            unacked_since = Some(Instant::now());
+                        }
                         total_frames_sent = total_frames_sent.saturating_add(1);
                         if frame.is_keyframe {
                             total_keyframes_sent = total_keyframes_sent.saturating_add(1);
@@ -6575,5 +6793,57 @@ mod tests {
         assert_eq!(pred.mode, StreamMode::UltraLowLatencyVideo);
         assert_eq!((pred.width, pred.height), (ext_w, ext_h));
         assert_eq!((ext_w, ext_h), (576, 1280));
+    }
+
+    #[test]
+    fn filter_supported_video_codecs_drops_missing_hevc_and_keeps_h264_and_lossless() {
+        let base = vec![
+            CodecMode::Hevc,
+            CodecMode::H264,
+            CodecMode::YCoCgRLossless,
+            CodecMode::BlitOps,
+        ];
+        // Simulates a Windows host without Microsoft HEVC Video Extensions installed.
+        let filtered = filter_supported_video_codecs(base, |vc| vc == VideoCodec::H264);
+        assert_eq!(
+            filtered,
+            vec![CodecMode::H264, CodecMode::YCoCgRLossless, CodecMode::BlitOps]
+        );
+        // Sender encoder candidate selection must NEVER promote HEVC when viewer only offered H.264.
+        assert_eq!(
+            select_encoder_candidates(CodecMode::H264, &filtered),
+            vec![VideoCodec::H264]
+        );
+    }
+
+    #[test]
+    fn wan_relay_sender_config_caps_bitrate_and_scales_control_interval() {
+        let mut cfg = SenderConfig::new(1920, 1080, 30, StreamMode::HybridAdaptive);
+        configure_wan_relay_sender(&mut cfg, 600_000, None);
+        assert_eq!(cfg.cc.profile, LinkProfile::Wifi);
+        assert_eq!(cfg.cc.initial_bitrate_bps, WAN_RELAY_INITIAL_BITRATE_BPS);
+        assert_eq!(cfg.cc.min_bitrate_bps, WAN_RELAY_MIN_BITRATE_BPS);
+        assert_eq!(cfg.cc.max_bitrate_bps, WAN_RELAY_MAX_BITRATE_BPS);
+        assert_eq!(cfg.cc.control_interval_us, 150_000);
+
+        // Offered bitrate from viewer is honored within the WAN relay envelope.
+        let mut cfg_offered = SenderConfig::new(1920, 1080, 30, StreamMode::HybridAdaptive);
+        configure_wan_relay_sender(&mut cfg_offered, 120_000, Some(6_500));
+        assert_eq!(cfg_offered.cc.initial_bitrate_bps, 6_500_000);
+        assert_eq!(cfg_offered.cc.control_interval_us, 60_000);
+    }
+
+    #[test]
+    fn session_ids_from_separate_managers_use_distinct_high_prefixes() {
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let mut mgr1 = UspStreamManager::new(tx1);
+        let mut mgr2 = UspStreamManager::new(tx2);
+        let s1 = mgr1.alloc_session_id();
+        let s2 = mgr2.alloc_session_id();
+        assert_ne!(s1, 0);
+        assert_ne!(s2, 0);
+        assert_ne!(s1, s2, "independent peers must not collide on session_id=1");
+        assert_eq!(mgr1.alloc_session_id(), s1 + 1);
     }
 }

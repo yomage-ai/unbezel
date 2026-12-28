@@ -39,8 +39,8 @@ use crate::{
     fallback::{MediaDatagramTransport, TransportKind},
     pool::{PacketBuf, PacketPool},
     udp::{
-        BoundedRing, RX_BURST_MAX, ReceivedPacket, TelemetrySnapshot, TransportTelemetry,
-        UDP_SOCKET_BUFFER_TARGETS,
+        BoundedRing, NoopPacer, PacerHook, RX_BURST_MAX, ReceivedPacket, TelemetrySnapshot,
+        TransportTelemetry, UDP_SOCKET_BUFFER_TARGETS,
     },
 };
 
@@ -64,7 +64,7 @@ const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 const RX_SCRATCH_BYTES: usize = MAX_PACKET + 256;
 
 /// Configuration for [`Ubr3MediaTransport`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Ubr3TransportConfig {
     /// Authenticated relay worker UDP address.
     pub relay_addr: SocketAddr,
@@ -78,11 +78,13 @@ pub struct Ubr3TransportConfig {
     pub rx_queue_capacity: usize,
     /// Periodic `UBRC` `Keepalive` interval (`Duration::ZERO` disables keepalives).
     pub keepalive_interval: Duration,
+    /// Optional transmit pacer smoothing bursts across high-RTT WAN/proxy links.
+    pub pacer: Arc<dyn PacerHook>,
 }
 
 impl Ubr3TransportConfig {
     /// Creates a WAN-safe default `UBR3` media configuration for `relay_addr` and `side`.
-    pub const fn new(relay_addr: SocketAddr, side: u8) -> Self {
+    pub fn new(relay_addr: SocketAddr, side: u8) -> Self {
         Self {
             relay_addr,
             side,
@@ -90,7 +92,15 @@ impl Ubr3TransportConfig {
             tx_queue_capacity: 512,
             rx_queue_capacity: 512,
             keepalive_interval: UBR3_DEFAULT_KEEPALIVE_INTERVAL,
+            pacer: Arc::new(NoopPacer),
         }
+    }
+
+    /// Attaches a lock-free transmit pacer (e.g. [`crate::udp::MicrosecondPacer`]).
+    #[must_use]
+    pub fn with_pacer(mut self, pacer: Arc<dyn PacerHook>) -> Self {
+        self.pacer = pacer;
+        self
     }
 }
 
@@ -175,6 +185,7 @@ impl Ubr3MediaTransport {
             relay_addr: config.relay_addr,
             side: config.side,
             keepalive_interval: config.keepalive_interval,
+            pacer: config.pacer,
         })?;
 
         let rx_thread = spawn_ubr3_rx_thread(RxThreadArgs {
@@ -280,6 +291,7 @@ struct TxThreadArgs {
     relay_addr: SocketAddr,
     side: u8,
     keepalive_interval: Duration,
+    pacer: Arc<dyn PacerHook>,
 }
 
 fn send_keepalive(
@@ -308,6 +320,7 @@ fn send_keepalive(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::Error> {
     thread::Builder::new()
         .name("usp-ubr3-tx".to_owned())
@@ -323,6 +336,7 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                 relay_addr,
                 side,
                 keepalive_interval,
+                pacer,
             } = args;
 
             let mut wire = [0u8; MAX_PACKET];
@@ -387,6 +401,13 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                                 continue;
                             };
                             data_seq = next_seq;
+                            let delay = pacer.pace_delay(encoded.len(), Instant::now());
+                            if !delay.is_zero() {
+                                pace_wait_interruptible(delay, &shutdown);
+                                if shutdown.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
                             match socket.send_to(encoded, relay_addr) {
                                 Ok(_) => {
                                     telemetry.tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -409,6 +430,24 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                 }
             }
         })
+}
+
+fn pace_wait_interruptible(delay: Duration, shutdown: &AtomicBool) {
+    let deadline = Instant::now() + delay;
+    while !shutdown.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        if rem >= Duration::from_millis(2) {
+            thread::sleep(rem.min(Duration::from_millis(2)));
+        } else if rem >= Duration::from_micros(250) {
+            thread::sleep(Duration::from_micros(200));
+        } else {
+            thread::yield_now();
+        }
+    }
 }
 
 struct RxThreadArgs {
@@ -983,6 +1022,91 @@ mod tests {
         }
         assert_eq!(total, 32);
         assert_eq!(batch.capacity(), initial_cap);
+
+        sender.shutdown();
+        viewer.shutdown();
+    }
+
+    #[test]
+    fn ubr3_transport_invokes_pacer_hook_on_send() {
+        #[derive(Debug, Default)]
+        struct CountingPacer {
+            calls: AtomicU64,
+            total_bytes: AtomicU64,
+        }
+        impl PacerHook for CountingPacer {
+            fn pace_delay(&self, wire_bytes: usize, _now: Instant) -> Duration {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.total_bytes
+                    .fetch_add(wire_bytes as u64, Ordering::Relaxed);
+                Duration::ZERO
+            }
+        }
+
+        let circuit = Circuit {
+            id: 101,
+            generation: 1,
+        };
+        let secret_a = [0x55u8; 32];
+        let secret_b = [0x66u8; 32];
+        let sock_a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let sock_b = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let relay = MockUbr3Relay::spawn(
+            circuit,
+            secret_a,
+            sock_a.local_addr().unwrap(),
+            secret_b,
+            sock_b.local_addr().unwrap(),
+        );
+        let pacer = Arc::new(CountingPacer::default());
+
+        let cfg_a = Ubr3TransportConfig::new(relay.addr, 0)
+            .with_pacer(Arc::clone(&pacer) as Arc<dyn PacerHook>);
+        let cfg_b = Ubr3TransportConfig::new(relay.addr, 1);
+
+        let exporter = [0x41u8; 32];
+        let sid = b"ubr3-pacer-test-sid";
+        let sender = Ubr3MediaTransport::from_validated_socket(
+            sock_a,
+            cfg_a,
+            Ticket::new(circuit, &secret_a),
+            MediaCipher::from_exporter_secret(
+                &exporter,
+                sid,
+                SessionRole::Initiator,
+                CipherSuite::ChaCha20Poly1305,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let viewer = Ubr3MediaTransport::from_validated_socket(
+            sock_b,
+            cfg_b,
+            Ticket::new(circuit, &secret_b),
+            MediaCipher::from_exporter_secret(
+                &exporter,
+                sid,
+                SessionRole::Responder,
+                CipherSuite::ChaCha20Poly1305,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        for seq in 1u16..=6 {
+            sender
+                .send_packet(make_usp_packet(sender.pool(), seq, b"paced-payload"))
+                .unwrap();
+        }
+        for _ in 0..6 {
+            let pkt = viewer
+                .recv_packet_timeout(Duration::from_secs(2))
+                .unwrap()
+                .expect("paced packet delivered");
+            assert_eq!(pkt.payload(), b"paced-payload");
+        }
+        assert_eq!(pacer.calls.load(Ordering::Relaxed), 6);
+        assert!(pacer.total_bytes.load(Ordering::Relaxed) >= 6 * (UBR3_OVERHEAD as u64 + 13));
 
         sender.shutdown();
         viewer.shutdown();
