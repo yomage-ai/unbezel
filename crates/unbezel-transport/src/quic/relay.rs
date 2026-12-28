@@ -94,7 +94,10 @@ impl AsyncUdpSocket for RelaySocket {
                     // QUIC recover any dropped tail without duplicating already-sent packets.
                     return if sent == 0 { Err(e) } else { Ok(()) };
                 }
-                Err(e) => return Err(e),
+                // Match `quinn-udp::UdpSocketState::send`: UDP send errors (notably Linux
+                // `ECONNREFUSED` from ICMP Port Unreachable on a connected socket when the
+                // relay stops) are non-fatal; QUIC loss detection and idle timeout handle them.
+                Err(_) => return Ok(()),
             }
         }
         Ok(())
@@ -123,7 +126,17 @@ impl AsyncUdpSocket for RelaySocket {
                     }
                     return Poll::Ready(Ok(n));
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                // Ignore transient errors on connected UDP sockets (Linux delivers ICMP Port
+                // Unreachable as `ConnectionRefused`; Windows delivers `ConnectionReset`) so
+                // Quinn's EndpointDriver keeps running until idle timeout closes the session.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::ConnectionReset
+                    ) => {}
                 Err(e) => return Poll::Ready(Err(e)),
             }
         }
