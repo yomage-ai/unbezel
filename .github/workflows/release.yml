@@ -82,31 +82,35 @@ jobs:
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
         run: |
           if [[ -n "${MACOS_CERT_P12_BASE64:-}" ]]; then
-            KEYCHAIN_PATH="${RUNNER_TEMP}/unbezel-signing.keychain-db"
+            KEYCHAIN_PATH="${RUNNER_TEMP}/unbezel-signing-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db"
             KEYCHAIN_PASS="$(openssl rand -hex 24)"
             CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
             printf '%s' "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${CERT_PATH}"
 
+            trap 'rm -f "${CERT_PATH}"' EXIT
             security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            echo "UNBEZEL_SIGN_KEYCHAIN=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
             security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
             security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-            curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "${RUNNER_TEMP}/DeveloperIDG2CA.cer"
-            security import "${RUNNER_TEMP}/DeveloperIDG2CA.cer" -k "${KEYCHAIN_PATH}" || true
+            # Public Apple intermediate from https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+            # Validate against the system roots without a network download on the signing host.
+            security verify-cert -L -p basic -c scripts/macos/DeveloperIDG2CA.pem
+            security import scripts/macos/DeveloperIDG2CA.pem -k "${KEYCHAIN_PATH}"
             security import "${CERT_PATH}" \
               -P "${MACOS_CERT_PASSWORD}" \
               -A -t cert -f pkcs12 \
               -k "${KEYCHAIN_PATH}"
             security list-keychain -d user -s "${KEYCHAIN_PATH}" login.keychain-db
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-            rm -f "${CERT_PATH}"
-            echo "UNBEZEL_SIGN_KEYCHAIN=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
 
             IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk '/Developer ID Application:/ {print $2; exit}')"
-            if [[ -n "${IDENTITY}" ]]; then
-              echo "UNBEZEL_SIGN_IDENTITY=${IDENTITY}" >> "$GITHUB_ENV"
-              echo "UNBEZEL_NOTARIZE=1" >> "$GITHUB_ENV"
-              echo "Imported Developer ID signing identity: ${IDENTITY}"
+            if [[ -z "${IDENTITY}" ]]; then
+              echo "::error::Configured certificate has no valid Developer ID Application identity"
+              exit 1
             fi
+            echo "UNBEZEL_SIGN_IDENTITY=${IDENTITY}" >> "$GITHUB_ENV"
+            echo "UNBEZEL_NOTARIZE=1" >> "$GITHUB_ENV"
+            echo "Imported Developer ID signing identity: ${IDENTITY}"
           fi
       - name: Build & Package Notarized macOS DMG + Legacy Tarball (aarch64 & x86_64)
         if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
@@ -246,11 +250,14 @@ jobs:
     needs: [checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        全新桌面「手机小窗」体验 + Android 内置增强模式 60fps 硬件 USP 实时串流与底层键鼠触控注入：
+        通过 MCP 或命令行在另一台电脑上启动后台任务，断线重连后也能继续查看进度。
 
-        • 桌面端「手机小窗（边缘滑出抽屉 / 独立置顶小窗）」：2D 画布支持将 Android/iOS 手机配置为「滑出小窗」，鼠标推过接缝不再铺满整屏，而是从对应停靠边平滑滑出紧凑悬浮抽屉（保留约 75% 桌面可见，未固定时移出 380 ms 自动收起，支持固定与零断流「切为窗口」至 404×820 置顶独立手机小窗）；共用 42 px 底部快捷导航栏（返回 / 主页 / 最近任务 / 通知栏 / 亮屏 / 锁屏 / 文本输入）与画布右键直连返回。
-        • Android 内置「增强模式」零弹窗 60fps 硬件 USP 串流：无需安装第三方工具或每次点击 MediaProjection 录屏弹窗，本机无线调试通知栏配对一次（或 Root 一键拉起）即可运行内置 `UnbezelShellDaemon`；支持 `MediaCodec` H.264/HEVC 硬件低延迟编码经抽象 Unix Socket 零 JNI 拷贝直入加密 USP 通道，横竖屏旋转自动无缝重连并适配窗口比例。
-        • Android 持久化底层 `InputManager` 注入与语义自动化：增强模式就绪时通过持久输入通道实时注入连续触控拖拽、双轴滚轮、完整物理键盘/修饰键、Unicode 文本与息屏唤醒/锁屏；同步补充 Android 无障碍/增强双模式控件树与节点操作及 CLI / MCP 能力。
+        • 后台任务支持分段读取标准输出和错误输出、查询状态与取消。任务记录保存在目标桌面端内存中，重启后清空。
+        • 一次性凭据引用绑定调用方和目标设备，5 分钟内有效。带凭据的命令关闭输出，避免令牌回显到 AI 会话。
+        • 设备列表默认精简展示，可按指纹选中同名设备。新增设备探测工具，查看主机名、系统、硬件、磁盘余量和执行账号。
+        • 命令结果明确区分执行成功、非零退出、权限拒绝和连接异常。
+
+        使用新功能时，请更新两端桌面应用和控制端 CLI，重新连接 MCP 客户端，并在目标设备开启「执行远程命令」。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
