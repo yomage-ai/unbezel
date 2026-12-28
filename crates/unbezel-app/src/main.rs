@@ -29,6 +29,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use unbezel_proto::{
     CirclePreset, DeviceUpdateStatus, Edge, PermissionPolicy, Platform, UpdateStage,
 };
+use unbezel_runtime::{DiagnosticBundleReport, TraceStatus};
 
 use crate::backend::{
     LaunchOptions, TraySnapshot, UiCommand, UiEventSink, UiPushEvent, UiTarget, spawn_backend,
@@ -221,6 +222,11 @@ struct UnbezelApp {
     exec_result: Option<CommandResultInfo>,
     net_doctor_running: bool,
     net_doctor_report: Option<NetDoctorReport>,
+    diag_exporting: bool,
+    last_diag_export: Option<DiagnosticBundleReport>,
+    trace_status: TraceStatus,
+    edge_approach_started: Option<(String, Instant)>,
+    pending_slide_startup: Option<(String, Instant, u64)>,
 
     // Granular Permission Policy form (live-synced when backend policy changes)
     policy_draft: PermissionPolicy,
@@ -325,6 +331,11 @@ impl UnbezelApp {
             exec_result: None,
             net_doctor_running: false,
             net_doctor_report: None,
+            diag_exporting: false,
+            last_diag_export: None,
+            trace_status: TraceStatus::default(),
+            edge_approach_started: None,
+            pending_slide_startup: None,
             policy_draft: PermissionPolicy::default(),
             policy_roots_input: String::new(),
             policy_synced_snapshot: None,
@@ -514,6 +525,18 @@ impl UnbezelApp {
                     monitor_index,
                 } => {
                     let bounds = self.local_monitor_bounds(monitor_index);
+                    if progress > 0.0 && !self.slide_viewport.is_visible() {
+                        let same_peer = self
+                            .edge_approach_started
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == &device_id);
+                        if !same_peer {
+                            self.edge_approach_started =
+                                Some((device_id.clone(), Instant::now()));
+                        }
+                    } else if progress <= 0.0 {
+                        self.edge_approach_started = None;
+                    }
                     if self.slide_viewport.is_visible() {
                         self.edge_glow.progress = 0.0;
                     } else {
@@ -574,6 +597,13 @@ impl UnbezelApp {
                         }
                     }
                     let now = Instant::now();
+                    let edge_to_enter_ms = self
+                        .edge_approach_started
+                        .take()
+                        .filter(|(id, _)| id == &device_id)
+                        .map_or(0, |(_, t0)| {
+                            u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+                        });
                     for cmd in self.slide_viewport.begin_slide_in_with_hub_stream(
                         target.clone(),
                         edge,
@@ -582,6 +612,23 @@ impl UnbezelApp {
                         now,
                     ) {
                         self.send(cmd);
+                    }
+                    let had_prewarm_frame = self.slide_viewport.viewer.last_frame.is_some();
+                    if had_prewarm_frame {
+                        self.slide_viewport.viewer.last_slide_startup_ms =
+                            Some((edge_to_enter_ms, 0, true));
+                        self.pending_slide_startup = None;
+                        self.send(UiCommand::RecordDiagnosticLog {
+                            level: "info".to_owned(),
+                            subsystem: "slide".to_owned(),
+                            message: format!(
+                                "slide enter peer={device_id} phone={is_phone} edge_to_enter={edge_to_enter_ms}ms first_frame=0ms (prewarm_hit)"
+                            ),
+                        });
+                    } else {
+                        self.slide_viewport.viewer.last_slide_startup_ms = None;
+                        self.pending_slide_startup =
+                            Some((device_id.clone(), now, edge_to_enter_ms));
                     }
                     let presentation = if is_phone {
                         SlidePresentation::PhoneDrawer
@@ -714,6 +761,29 @@ impl UnbezelApp {
             self.viewer.on_usp_frame(frame);
         }
         if let Some(frame) = latest_slide_usp_frame {
+            if let Some((ref peer_id, enter_at, edge_ms)) = self.pending_slide_startup
+                && frame.target == UiTarget::Peer(peer_id.clone())
+            {
+                let enter_to_first_ms =
+                    u64::try_from(enter_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let tel = &frame.telemetry;
+                self.slide_viewport.viewer.last_slide_startup_ms =
+                    Some((edge_ms, enter_to_first_ms, false));
+                self.send(UiCommand::RecordDiagnosticLog {
+                    level: "info".to_owned(),
+                    subsystem: "slide".to_owned(),
+                    message: format!(
+                        "slide first frame peer={peer_id} edge_to_enter={edge_ms}ms enter_to_first={enter_to_first_ms}ms usp_startup={}ms(offer_accept={}ms) transport={} codec={} decode={}us prep={}us",
+                        tel.startup_first_frame_ms,
+                        tel.startup_offer_to_accept_ms,
+                        tel.transport_label(),
+                        tel.codec_label,
+                        tel.decode_us,
+                        tel.frame_prep_us
+                    ),
+                });
+                self.pending_slide_startup = None;
+            }
             self.slide_viewport.on_usp_frame(frame);
         }
         focus_main
@@ -772,6 +842,20 @@ impl UnbezelApp {
                 self.net_doctor_running = false;
                 if let Ok(report) = serde_json::from_value::<NetDoctorReport>(data) {
                     self.net_doctor_report = Some(report);
+                }
+            }
+            "diag_export" => {
+                self.diag_exporting = false;
+                if let Ok(report) = serde_json::from_value::<DiagnosticBundleReport>(data) {
+                    self.last_diag_export = Some(report);
+                }
+            }
+            "diag_export_cancelled" => {
+                self.diag_exporting = false;
+            }
+            "trace_status" => {
+                if let Ok(status) = serde_json::from_value::<TraceStatus>(data) {
+                    self.trace_status = status;
                 }
             }
             "command_result" => {
@@ -1631,20 +1715,51 @@ impl UnbezelApp {
                 }
             }
             SettingsTab::Diagnostics => {
-                let label = if self.net_doctor_running {
-                    "检测中…"
-                } else {
-                    "运行网络自检"
-                };
-                if ui
-                    .button(label)
-                    .primary()
-                    .disabled(self.net_doctor_running)
-                    .clicked()
-                {
-                    self.net_doctor_running = true;
-                    self.send(UiCommand::RunNetDoctor);
-                }
+                ui.row().gap(8).items_center().children(|ui| {
+                    let trace_active = self.trace_status.active;
+                    if ui
+                        .button(if trace_active {
+                            "停止追踪"
+                        } else {
+                            "录制 15s 延迟追踪"
+                        })
+                        .outline()
+                        .clicked()
+                    {
+                        if trace_active {
+                            self.send(UiCommand::StopLatencyTrace);
+                        } else {
+                            self.send(UiCommand::StartLatencyTrace { duration_secs: 15 });
+                        }
+                    }
+                    if ui
+                        .button(if self.diag_exporting {
+                            "导出中…"
+                        } else {
+                            "导出诊断包"
+                        })
+                        .outline()
+                        .disabled(self.diag_exporting)
+                        .clicked()
+                    {
+                        self.diag_exporting = true;
+                        self.send(UiCommand::ExportDiagnosticBundle { target_peer: None });
+                    }
+                    let label = if self.net_doctor_running {
+                        "检测中…"
+                    } else {
+                        "运行网络自检"
+                    };
+                    if ui
+                        .button(label)
+                        .primary()
+                        .disabled(self.net_doctor_running)
+                        .clicked()
+                    {
+                        self.net_doctor_running = true;
+                        self.send(UiCommand::RunNetDoctor);
+                    }
+                });
             }
             SettingsTab::Access => {
                 if ui.button("终端与 SSH 主机").outline().clicked() {
@@ -4327,9 +4442,67 @@ impl UnbezelApp {
                             ui.text(lines.join("\n")).text_sm().mono().selectable();
                         });
                 } else {
-                    ui.text("点击右上角「运行网络自检」，快速排查局域网 IP、代理网卡、UDP 端口与自动发现服务。")
+                    ui.text("点击右上角「运行网络自检」排查局域网与代理网卡；若出现串流卡顿或鼠标不跟手，可先点击「录制 15s 延迟追踪」复现操作，再点击「导出诊断包」一键打包双端指标与日志。")
                         .text_sm()
                         .muted();
+                }
+
+                if self.trace_status.active
+                    || self.trace_status.sample_count > 0
+                    || self.last_diag_export.is_some()
+                {
+                    ui.column()
+                        .w_fill()
+                        .p(12)
+                        .gap(6)
+                        .rounded(12)
+                        .bg(theme.background)
+                        .children(|ui| {
+                            ui.row().gap(8).items_center().children(|ui| {
+                                if self.trace_status.active {
+                                    ui.badge("延迟追踪录制中").primary();
+                                    ui.text(format!(
+                                        "已采集 {} 条样本（结束后点击「导出诊断包」保存）",
+                                        self.trace_status.sample_count
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                } else if self.trace_status.sample_count > 0 {
+                                    ui.badge("追踪样本就绪").success();
+                                    ui.text(format!(
+                                        "已缓存 {} 条逐帧/输入延迟样本，导出诊断包时将自动附带",
+                                        self.trace_status.sample_count
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                }
+                            });
+                            if let Some(ref rep) = self.last_diag_export {
+                                ui.text(format!(
+                                    "最近导出：{}（{} · {} 台对端 · {} 条日志 · {} 条追踪）",
+                                    rep.path,
+                                    format_bytes(rep.bytes),
+                                    rep.peer_count,
+                                    rep.local_log_count,
+                                    rep.trace_sample_count
+                                ))
+                                .text_sm()
+                                .mono()
+                                .selectable();
+                                if !rep.hints.is_empty() {
+                                    let hint_lines: Vec<String> = rep
+                                        .hints
+                                        .iter()
+                                        .take(5)
+                                        .map(|h| format!("• {h}"))
+                                        .collect();
+                                    ui.text(hint_lines.join("\n"))
+                                        .text_sm()
+                                        .muted()
+                                        .selectable();
+                                }
+                            }
+                        });
                 }
 
                 ui.separator();
@@ -7549,6 +7722,7 @@ mod tests {
                 relay_active: false,
                 gpu_zero_copy: true,
                 gpu_cas_active: false,
+                ..StreamTelemetrySnapshot::default()
             },
         };
         sink.send_event(UiPushEvent::UspStreamFrame(Box::new(prewarm_frame)))

@@ -224,6 +224,16 @@ pub enum IpcCommand {
         #[serde(default = "default_include_diagnostics")]
         include_diagnostics: bool,
     },
+    TraceStart {
+        duration_secs: Option<u64>,
+    },
+    TraceStop,
+    TraceSnapshot,
+    ExportDiagnostics {
+        target: Option<String>,
+        out_path: Option<String>,
+        log_limit: Option<usize>,
+    },
 }
 
 const fn default_use_shell() -> bool {
@@ -477,6 +487,10 @@ fn command_op_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::FilePull { .. } => "file_pull",
         IpcCommand::Diagnostics => "diagnostics",
         IpcCommand::Logs { .. } => "logs",
+        IpcCommand::TraceStart { .. } => "trace_start",
+        IpcCommand::TraceStop => "trace_stop",
+        IpcCommand::TraceSnapshot => "trace_snapshot",
+        IpcCommand::ExportDiagnostics { .. } => "export_diagnostics",
     }
 }
 
@@ -1314,6 +1328,50 @@ async fn dispatch_ipc(
                 }
             }
         }
+        IpcCommand::TraceStart { duration_secs } => {
+            let secs = duration_secs.unwrap_or(15).clamp(1, 60);
+            let Some(hub) = state.active_hub.read().await.clone() else {
+                return Err("no active Unbezel hub runtime for trace capture".to_owned());
+            };
+            let status = hub.start_trace(secs).await?;
+            serde_json::to_value(status).map_err(|e| e.to_string())
+        }
+        IpcCommand::TraceStop => {
+            let Some(hub) = state.active_hub.read().await.clone() else {
+                return Err("no active Unbezel hub runtime for trace capture".to_owned());
+            };
+            let status = hub.stop_trace().await?;
+            serde_json::to_value(status).map_err(|e| e.to_string())
+        }
+        IpcCommand::TraceSnapshot => {
+            let Some(hub) = state.active_hub.read().await.clone() else {
+                return Err("no active Unbezel hub runtime for trace capture".to_owned());
+            };
+            let (status, samples) = hub.trace_samples().await?;
+            Ok(serde_json::json!({
+                "status": status,
+                "samples": samples,
+            }))
+        }
+        IpcCommand::ExportDiagnostics {
+            target,
+            out_path,
+            log_limit,
+        } => {
+            let report =
+                dispatch_ipc_export_diagnostics(state, target, out_path, log_limit).await?;
+            state.audit.record_activity(
+                caller,
+                "local",
+                "export_diagnostics",
+                None,
+                "local_ipc",
+                true,
+                None,
+                format!("exported diagnostic bundle ({} B)", report.bytes),
+            );
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
         app_cmd @ (IpcCommand::Status
         | IpcCommand::Discovered
         | IpcCommand::StartListen { .. }
@@ -1338,6 +1396,114 @@ async fn dispatch_ipc(
                 .map_err(|_| "Unbezel app IPC backend dropped reply".to_owned())?
         }
     }
+}
+
+async fn dispatch_ipc_export_diagnostics(
+    state: &DaemonControlState,
+    target: Option<String>,
+    out_path: Option<String>,
+    log_limit: Option<usize>,
+) -> Result<crate::diag_bundle::DiagnosticBundleReport, String> {
+    let cap = log_limit.unwrap_or(500).clamp(10, 512);
+    let hub_opt = state.active_hub.read().await.clone();
+    let store = state.log_store.read().await.clone();
+    let (local_diagnostics, local_logs, trace_status, trace_samples) = if let Some(ref hub) = hub_opt
+    {
+        let mut diag = hub.diagnostics().await?;
+        let logs = hub.local_logs(cap).await.unwrap_or_else(|_| store.recent(cap));
+        let (ts, samples) = hub
+            .trace_samples()
+            .await
+            .unwrap_or_else(|_| (diag.trace_status.clone(), Vec::new()));
+        if diag.log_file_path.is_none() {
+            diag.log_file_path = store.file_path().map(|p| p.display().to_string());
+        }
+        (diag, logs, ts, samples)
+    } else {
+        let local = state.local_device.read().await.clone();
+        let mut diag = DiagnosticsSnapshot::idle(local.id.as_str(), 0);
+        diag.log_file_path = store.file_path().map(|p| p.display().to_string());
+        (
+            diag,
+            store.recent(cap),
+            crate::telemetry::TraceStatus::default(),
+            Vec::new(),
+        )
+    };
+
+    let connected_peers = if let Some(ref hub) = hub_opt {
+        hub.list_peers().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let peer_ids: Vec<DeviceId> = if let Some(raw) = target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+    {
+        if raw.eq_ignore_ascii_case("peer") {
+            connected_peers
+                .first()
+                .map_or_default(|p| vec![p.device.id.clone()])
+        } else {
+            vec![DeviceId::new(raw)]
+        }
+    } else {
+        connected_peers.iter().map(|p| p.device.id.clone()).collect()
+    };
+
+    let mut peer_sections = Vec::with_capacity(peer_ids.len());
+    if let Some(ref hub) = hub_opt {
+        for peer_id in peer_ids {
+            match hub
+                .remote_diagnostics(peer_id.clone(), true, cap as u32)
+                .await
+            {
+                Ok(resp) => {
+                    peer_sections.push(crate::diag_bundle::PeerBundleSection {
+                        peer_id: peer_id.as_str().to_owned(),
+                        diagnostics_json: resp.diagnostics_json,
+                        logs: resp.logs,
+                        error: resp.error,
+                    });
+                }
+                Err(err) => {
+                    peer_sections.push(crate::diag_bundle::PeerBundleSection {
+                        peer_id: peer_id.as_str().to_owned(),
+                        diagnostics_json: None,
+                        logs: Vec::new(),
+                        error: Some(err),
+                    });
+                }
+            }
+        }
+    }
+
+    let net_doctor = tokio::task::spawn_blocking(crate::diag_bundle::collect_net_doctor_json)
+        .await
+        .ok();
+    let dest_path = match out_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => PathBuf::from(raw),
+        None => crate::diag_bundle::default_diag_export_dir()
+            .join(crate::diag_bundle::default_diag_bundle_filename()),
+    };
+
+    let input = crate::diag_bundle::DiagnosticBundleInput {
+        exported_at_ms: crate::diag_bundle::now_epoch_ms(),
+        local_diagnostics,
+        local_logs,
+        net_doctor,
+        peers: peer_sections,
+        trace_status,
+        trace_samples,
+    };
+
+    tokio::task::spawn_blocking(move || {
+        crate::diag_bundle::write_diagnostic_bundle(&dest_path, &input)
+    })
+    .await
+    .map_err(|e| format!("diagnostic bundle export task failed: {e}"))?
 }
 
 #[allow(clippy::too_many_lines)]

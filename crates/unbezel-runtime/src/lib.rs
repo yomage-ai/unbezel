@@ -9,6 +9,7 @@
 pub mod agent_exec;
 pub mod audit;
 mod control_writer;
+pub mod diag_bundle;
 mod drawer_gesture;
 pub mod hub;
 mod inspect;
@@ -30,6 +31,11 @@ pub mod usp_stream;
 
 pub use agent_exec::execute_agent_action;
 pub use audit::{AuditAndCallerState, CallerRecord};
+pub use diag_bundle::{
+    DiagnosticBundleInput, DiagnosticBundleReport, PeerBundleSection, analyze_bundle_hints,
+    build_diagnostic_zip_bytes, collect_net_doctor_json, default_diag_bundle_filename,
+    default_diag_export_dir, write_diagnostic_bundle,
+};
 pub use hub::{
     DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES,
     DeskHubClient, DeskHubHandle, DeskHubRuntime, DrawerPlacement, HostControlStatus, HubCommand,
@@ -56,7 +62,9 @@ pub use ssh::{
 };
 pub use telemetry::{
     DEFAULT_FLIGHT_RING_CAPACITY, DiagnosticsSnapshot, FlightEvent, FlightEventKind,
-    FlightRecorder, PeerRttStats, TelemetryCounters,
+    FlightRecorder, PeerRttStats, StreamTraceRecorder, TelemetryCounters, TraceEventKind,
+    TraceSample, TraceStatus, USP_HISTORY_RING_CAPACITY, UspDiagnosticsRegistry, UspSecondSample,
+    UspStartupTiming, UspStreamDiagnostics,
 };
 pub use usp_stream::{
     StreamTelemetrySnapshot, UspCaptureMode, UspCursorShapeRgba, UspCursorUpdate, UspDecodedFrame,

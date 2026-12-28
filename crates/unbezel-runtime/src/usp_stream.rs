@@ -55,7 +55,34 @@ use unbezel_stream_transport::{
 };
 use unbezel_transport::PeerFingerprint;
 
-use crate::{control_writer::PeerControlTx, hub::HubNotification};
+use crate::{
+    control_writer::PeerControlTx,
+    hub::HubNotification,
+    log_store::UnbezelLogStore,
+    telemetry::{
+        TraceEventKind, TraceSample, UspDiagnosticsRegistry, UspSecondSample, UspStartupTiming,
+        UspStreamDiagnostics,
+    },
+};
+
+fn codec_mode_label(codec: CodecMode) -> &'static str {
+    match codec {
+        CodecMode::H264 => "H264",
+        CodecMode::Hevc => "HEVC",
+        CodecMode::Av1 => "AV1",
+        CodecMode::YCoCgRLossless | CodecMode::BlitOps | CodecMode::Opus | CodecMode::RawControl => {
+            "Hybrid"
+        }
+    }
+}
+
+fn transport_kind_label(kind: TransportKind) -> &'static str {
+    match kind {
+        TransportKind::RawUdp => "UDP",
+        TransportKind::QuicDatagram => "QUIC",
+        TransportKind::EncryptedRelay => "Relay",
+    }
+}
 
 /// Re-exported USP streaming mode so downstream crates (e.g. `unbezel-app`) do not need direct
 /// `unbezel-stream-proto` imports.
@@ -147,7 +174,7 @@ impl Default for UspStreamRequest {
 }
 
 /// Live USP telemetry snapshot surfaced to the desktop viewer and diagnostics.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StreamTelemetrySnapshot {
     pub session_id: u64,
     pub fps: f32,
@@ -182,6 +209,30 @@ pub struct StreamTelemetrySnapshot {
     /// `true` when GPU Contrast-Adaptive Sharpening (`FidelityFX CAS` over Metal) processed video.
     #[serde(default)]
     pub gpu_cas_active: bool,
+    /// Hardware video decoder latency for the latest video frame in microseconds.
+    #[serde(default)]
+    pub decode_us: u64,
+    /// Inter-frame arrival cadence on the receiver in microseconds.
+    #[serde(default)]
+    pub frame_interval_us: u64,
+    /// 99th-percentile transport RTT in microseconds (`0` when unavailable).
+    #[serde(default)]
+    pub rtt_p99_us: u64,
+    /// Cumulative completed frames reassembled in this session.
+    #[serde(default)]
+    pub frames_completed: u64,
+    /// Cumulative incomplete frames evicted/dropped in this session.
+    #[serde(default)]
+    pub frames_dropped: u64,
+    /// Negotiated video codec label (e.g. `"H264"`, `"HEVC"`, `"Hybrid"`).
+    #[serde(default)]
+    pub codec_label: String,
+    /// Startup latency: `StreamOffer` sent -> `StreamAccept` received (ms).
+    #[serde(default)]
+    pub startup_offer_to_accept_ms: u64,
+    /// Startup latency: `StreamOffer` sent -> first decoded visual frame ready (ms).
+    #[serde(default)]
+    pub startup_first_frame_ms: u64,
 }
 
 /// Pre-converted alpha-preserving RGBA8 hardware cursor bitmap ready for zero-copy CPUI `Bitmap`.
@@ -393,6 +444,7 @@ struct PendingViewerStream {
     /// Optional RFC 9221 QUIC datagram fallback transport ready if direct UDP cannot be used.
     quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
     rtt_us: Arc<AtomicU64>,
+    offer_started_at: Instant,
     deadline: Instant,
     reply: Option<oneshot::Sender<Result<u64, String>>>,
 }
@@ -461,6 +513,8 @@ pub(crate) struct UspStreamManager {
     wan_relay_server: Option<SocketAddr>,
     use_null_audio_sink: bool,
     active_workers: Arc<AtomicUsize>,
+    diag: Arc<UspDiagnosticsRegistry>,
+    log_store: Option<Arc<UnbezelLogStore>>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
 
@@ -494,8 +548,18 @@ impl UspStreamManager {
             wan_relay_server: None,
             use_null_audio_sink: false,
             active_workers: Arc::new(AtomicUsize::new(0)),
+            diag: Arc::new(UspDiagnosticsRegistry::new()),
+            log_store: None,
             notify_tx,
         }
+    }
+
+    pub(crate) fn set_log_store(&mut self, log_store: Arc<UnbezelLogStore>) {
+        self.log_store = Some(log_store);
+    }
+
+    pub(crate) fn diag(&self) -> &Arc<UspDiagnosticsRegistry> {
+        &self.diag
     }
 
     pub(crate) fn set_wan_config(
@@ -765,11 +829,25 @@ impl UspStreamManager {
             mode: effective_mode,
         });
 
+        let loopback_started_at = Instant::now();
+        let loopback_codec = codec_mode_label(selected_codec).to_owned();
+        self.diag.register_stream(UspStreamDiagnostics {
+            role: "receiver".to_owned(),
+            peer_id: "local-loopback".to_owned(),
+            session_id,
+            transport: "UDP".to_owned(),
+            mode: stream_mode_label(effective_mode).to_owned(),
+            codec: loopback_codec.clone(),
+            width,
+            height,
+            ..UspStreamDiagnostics::default()
+        });
         let rx_thread = match spawn_receiver_worker(ReceiverWorkerArgs {
             request_id: request.request_id,
             session_id,
             target: None,
             mode: effective_mode,
+            codec_label: loopback_codec,
             transport_kind: TransportKind::RawUdp,
             width,
             height,
@@ -784,6 +862,11 @@ impl UspStreamManager {
             audio_sink,
             receiver,
             rtt_us: Arc::clone(&rtt_us),
+            offer_started_at: loopback_started_at,
+            accept_received_at: loopback_started_at,
+            offer_to_accept_ms: 0,
+            diag: Arc::clone(&self.diag),
+            log_store: self.log_store.clone(),
             stop: Arc::clone(&stop),
             active_workers: Arc::clone(&self.active_workers),
             notify_tx: self.notify_tx.clone(),
@@ -1025,6 +1108,7 @@ impl UspStreamManager {
             udp,
             quic_fallback,
             rtt_us: Arc::new(AtomicU64::new(initial_rtt_us)),
+            offer_started_at: Instant::now(),
             deadline: Instant::now() + OFFER_NEGOTIATION_TTL,
             reply: Some(reply),
         });
@@ -1145,6 +1229,8 @@ impl UspStreamManager {
             capture_mode: params.capture_mode,
             screen_capture: params.screen_capture,
             wan_relay_server: self.wan_relay_server,
+            diag: Arc::clone(&self.diag),
+            log_store: self.log_store.clone(),
         };
 
         active_workers.fetch_add(1, Ordering::AcqRel);
@@ -1368,11 +1454,48 @@ impl UspStreamManager {
         };
         let audio_sink = build_audio_render_sink(audio_mode, audio_enabled);
         let rx_transport_kind = rx_transport.kind();
+        let accept_received_at = Instant::now();
+        let offer_to_accept_ms =
+            u64::try_from(pending.offer_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let codec_label = codec_mode_label(wire.accept.selected_video_codec).to_owned();
+        let transport_label = transport_kind_label(rx_transport_kind).to_owned();
+        self.diag.register_stream(UspStreamDiagnostics {
+            role: "receiver".to_owned(),
+            peer_id: peer_id.as_str().to_owned(),
+            session_id,
+            transport: transport_label.clone(),
+            mode: stream_mode_label(mode).to_owned(),
+            codec: codec_label.clone(),
+            width,
+            height,
+            startup: UspStartupTiming {
+                offer_to_accept_ms,
+                ..UspStartupTiming::default()
+            },
+            ..UspStreamDiagnostics::default()
+        });
+        if let Some(ref store) = self.log_store {
+            store.record(
+                "info",
+                "usp",
+                format!(
+                    "rx accepted peer={} sid={} {}x{} {} {} offer_to_accept={}ms",
+                    peer_id.as_str(),
+                    session_id,
+                    width,
+                    height,
+                    codec_label,
+                    transport_label,
+                    offer_to_accept_ms
+                ),
+            );
+        }
         let rx_thread = match spawn_receiver_worker(ReceiverWorkerArgs {
             request_id,
             session_id,
             target: Some(peer_id.clone()),
             mode,
+            codec_label,
             transport_kind: rx_transport_kind,
             width,
             height,
@@ -1387,6 +1510,11 @@ impl UspStreamManager {
             audio_sink,
             receiver,
             rtt_us: Arc::clone(&pending.rtt_us),
+            offer_started_at: pending.offer_started_at,
+            accept_received_at,
+            offer_to_accept_ms,
+            diag: Arc::clone(&self.diag),
+            log_store: self.log_store.clone(),
             stop: Arc::clone(&stop),
             active_workers: Arc::clone(&self.active_workers),
             notify_tx: self.notify_tx.clone(),
@@ -2597,6 +2725,8 @@ struct SenderLifecycleParams {
     capture_mode: UspCaptureMode,
     screen_capture: Arc<dyn ScreenCapture>,
     wan_relay_server: Option<SocketAddr>,
+    diag: Arc<UspDiagnosticsRegistry>,
+    log_store: Option<Arc<UnbezelLogStore>>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2610,6 +2740,7 @@ fn run_remote_sender_lifecycle<F>(
 ) where
     F: Fn(ControlMessage) -> Result<(), String> + Send + Sync + 'static,
 {
+    let offer_rx_at = Instant::now();
     let session_id = params.session_id;
     let send_control = Arc::new(send_control);
     let reject = |reason: String| {
@@ -2738,6 +2869,11 @@ fn run_remote_sender_lifecycle<F>(
         accept.selected_video_codec = CodecMode::YCoCgRLossless;
         (None, false)
     };
+
+    let sender_encoder_setup_ms =
+        u64::try_from(offer_rx_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let selected_mode_label = stream_mode_label(accept.selected_mode).to_owned();
+    let selected_codec_label = codec_mode_label(accept.selected_video_codec).to_owned();
 
     let exporter_secret = derive_usp_exporter_secret(
         params.viewer_peer.as_str(),
@@ -2872,6 +3008,7 @@ fn run_remote_sender_lifecycle<F>(
     let sender_udp_port = resolved_tx.sender_udp_port;
     sender_cfg.initial_mtu = resolved_tx.effective_mtu;
 
+    let tx_transport_kind = resolved_tx.transport.kind();
     let tx_for_err = Arc::clone(&resolved_tx.transport);
     let mut sender = match UspSender::with_transport(
         sender_cfg,
@@ -2922,7 +3059,45 @@ fn run_remote_sender_lifecycle<F>(
         return;
     }
 
+    let sender_offer_to_accept_ms =
+        u64::try_from(offer_rx_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let tx_transport_label = transport_kind_label(tx_transport_kind).to_owned();
+    params.diag.register_stream(UspStreamDiagnostics {
+        role: "sender".to_owned(),
+        peer_id: params.viewer_peer.as_str().to_owned(),
+        session_id,
+        transport: tx_transport_label.clone(),
+        mode: selected_mode_label.clone(),
+        codec: selected_codec_label.clone(),
+        width,
+        height,
+        startup: UspStartupTiming {
+            sender_encoder_setup_ms,
+            sender_offer_to_accept_ms,
+            ..UspStartupTiming::default()
+        },
+        ..UspStreamDiagnostics::default()
+    });
+    if let Some(ref store) = params.log_store {
+        store.record(
+            "info",
+            "usp",
+            format!(
+                "tx accepted peer={} sid={} {}x{} {} {} setup={}ms offer_to_accept={}ms",
+                params.viewer_peer.as_str(),
+                session_id,
+                width,
+                height,
+                selected_codec_label,
+                tx_transport_label,
+                sender_encoder_setup_ms,
+                sender_offer_to_accept_ms
+            ),
+        );
+    }
+
     let send_err = Arc::clone(&send_control);
+    let diag_for_stop = Arc::clone(&params.diag);
     run_sender_loop(
         width,
         height,
@@ -2933,12 +3108,14 @@ fn run_remote_sender_lifecycle<F>(
         sender,
         stop,
         Some(&move |err_reason: String| {
+            diag_for_stop.mark_stream_stopped("sender", session_id, Some(err_reason.clone()));
             let _ = send_err(ControlMessage::StreamStop {
                 session_id,
                 reason: Some(err_reason),
             });
         }),
     );
+    params.diag.mark_stream_stopped("sender", session_id, None);
 }
 
 struct SenderWorkerArgs {
@@ -3310,6 +3487,7 @@ fn run_external_encoded_sender_lifecycle(
     quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
     send_control: Arc<dyn Fn(ControlMessage) -> Result<(), String> + Send + Sync>,
 ) {
+    let offer_rx_at = Instant::now();
     let session_id = params.session_id;
     let reject = |reason: String| {
         let _ = send_control(ControlMessage::StreamRejected { session_id, reason });
@@ -3366,6 +3544,9 @@ fn run_external_encoded_sender_lifecycle(
         }
     };
 
+    let sender_encoder_setup_ms =
+        u64::try_from(offer_rx_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let stream_info = stream_handle.stream_info();
     let (actual_w, actual_h) = stream_handle.negotiated_dimensions();
     let width = (actual_w & !1).clamp(MIN_STREAM_DIM, MAX_STREAM_WIDTH);
     let height = (actual_h & !1).clamp(MIN_STREAM_DIM, MAX_STREAM_HEIGHT);
@@ -3496,6 +3677,7 @@ fn run_external_encoded_sender_lifecycle(
     let sender_udp_port = resolved_tx.sender_udp_port;
     sender_cfg.initial_mtu = resolved_tx.effective_mtu;
 
+    let tx_transport_kind = resolved_tx.transport.kind();
     let tx_for_err = Arc::clone(&resolved_tx.transport);
     let mut sender =
         match UspSender::with_transport(sender_cfg, resolved_tx.transport, resolved_tx.pacer, None)
@@ -3542,32 +3724,116 @@ fn run_external_encoded_sender_lifecycle(
         return;
     }
 
+    let sender_offer_to_accept_ms =
+        u64::try_from(offer_rx_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let codec_str = codec_mode_label(encoded_codec_to_wire(negotiated_codec)).to_owned();
+    let transport_str = transport_kind_label(tx_transport_kind).to_owned();
+    let daemon_codec_setup_ms = stream_info.as_ref().map_or(0, |i| i.codec_setup_ms);
+    let daemon_mirror_setup_ms = stream_info.as_ref().map_or(0, |i| i.mirror_setup_ms);
+    let encoder_name = stream_info
+        .as_ref()
+        .filter(|i| !i.encoder_name.is_empty())
+        .map(|i| i.encoder_name.clone());
+    let mirror_backend = stream_info
+        .as_ref()
+        .filter(|i| !i.mirror_backend.is_empty())
+        .map(|i| i.mirror_backend.clone());
+    let low_latency_active = stream_info.as_ref().map(|i| i.low_latency_active);
+    params.diag.register_stream(UspStreamDiagnostics {
+        role: "sender".to_owned(),
+        peer_id: params.viewer_peer.as_str().to_owned(),
+        session_id,
+        transport: transport_str.clone(),
+        mode: stream_mode_label(StreamMode::UltraLowLatencyVideo).to_owned(),
+        codec: codec_str.clone(),
+        encoder_name: encoder_name.clone(),
+        mirror_backend: mirror_backend.clone(),
+        low_latency_active,
+        width,
+        height,
+        startup: UspStartupTiming {
+            sender_encoder_setup_ms,
+            sender_offer_to_accept_ms,
+            daemon_codec_setup_ms,
+            daemon_mirror_setup_ms,
+            ..UspStartupTiming::default()
+        },
+        ..UspStreamDiagnostics::default()
+    });
+    if let Some(ref store) = params.log_store {
+        store.record(
+            "info",
+            "usp",
+            format!(
+                "external tx started peer={} sid={} {}x{} {} {} enc={} mirror={} ll={:?} setup={}ms(codec={}ms,mirror={}ms) accept={}ms",
+                params.viewer_peer.as_str(),
+                session_id,
+                width,
+                height,
+                codec_str,
+                transport_str,
+                encoder_name.as_deref().unwrap_or("unknown"),
+                mirror_backend.as_deref().unwrap_or("unknown"),
+                low_latency_active,
+                sender_encoder_setup_ms,
+                daemon_codec_setup_ms,
+                daemon_mirror_setup_ms,
+                sender_offer_to_accept_ms
+            ),
+        );
+    }
+
+    let diag_for_stop = Arc::clone(&params.diag);
     run_external_encoded_sender_loop(
+        session_id,
+        params.viewer_peer.as_str(),
         width,
         height,
         stream_handle,
         sender,
         stop,
+        offer_rx_at,
+        &params.diag,
+        params.log_store.as_deref(),
         &move |reason: String| {
+            diag_for_stop.mark_stream_stopped("sender", session_id, Some(reason.clone()));
             let _ = send_control(ControlMessage::StreamStop {
                 session_id,
                 reason: Some(reason),
             });
         },
     );
+    params.diag.mark_stream_stopped("sender", session_id, None);
 }
 
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn run_external_encoded_sender_loop(
+    session_id: u64,
+    peer_id: &str,
     stream_w: u32,
     stream_h: u32,
     mut handle: Box<dyn EncodedVideoStreamHandle>,
     mut sender: UspSender,
     stop: &AtomicBool,
+    offer_rx_at: Instant,
+    diag: &UspDiagnosticsRegistry,
+    log_store: Option<&UnbezelLogStore>,
     on_stop_reason: &(dyn Fn(String) + Send),
 ) {
     let poll_timeout = Duration::from_millis(20);
     let mut consecutive_send_errors = 0u32;
     let mut last_keyframe_req: Option<Instant> = None;
+    let mut first_frame_sent = false;
+    let mut last_frame_at: Option<Instant> = None;
+    let mut window_start = Instant::now();
+    let mut window_frames = 0u32;
+    let mut window_bytes = 0u64;
+    let mut total_frames_sent = 0u64;
+    let mut total_keyframes_sent = 0u64;
+    let mut last_encode_wait_us = 0u64;
+    let mut last_send_us = 0u64;
+    let mut last_interval_us = 0u64;
 
     while !stop.load(Ordering::Acquire) {
         let _ = sender.poll_feedback();
@@ -3582,6 +3848,7 @@ fn run_external_encoded_sender_loop(
             handle.set_bitrate(bitrate_bps);
         }
 
+        let wait_start = Instant::now();
         match handle.next_frame(poll_timeout) {
             Ok(Some(frame)) => {
                 if stop.load(Ordering::Acquire) {
@@ -3591,20 +3858,76 @@ fn run_external_encoded_sender_loop(
                     on_stop_reason("orientation_changed".to_owned());
                     break;
                 }
+                let encode_wait_us =
+                    u64::try_from(wait_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let frame_interval_us = last_frame_at.map_or(0, |prev| {
+                    u64::try_from(prev.elapsed().as_micros()).unwrap_or(u64::MAX)
+                });
+                last_frame_at = Some(Instant::now());
                 let hw_codec = encoded_codec_to_hw(frame.codec);
                 let ts_us = if frame.pts_us > 0 {
                     frame.pts_us as u32
                 } else {
                     monotonic_now_us() as u32
                 };
+                let payload_len = frame.annex_b.len();
+                let send_start = Instant::now();
                 match sender.send_preencoded_video_frame(
                     hw_codec,
                     &frame.annex_b,
                     frame.is_keyframe,
                     ts_us,
                 ) {
-                    Ok(_) => {
+                    Ok(report) => {
+                        let send_us =
+                            u64::try_from(send_start.elapsed().as_micros()).unwrap_or(u64::MAX);
                         consecutive_send_errors = 0;
+                        total_frames_sent = total_frames_sent.saturating_add(1);
+                        if frame.is_keyframe {
+                            total_keyframes_sent = total_keyframes_sent.saturating_add(1);
+                        }
+                        window_frames = window_frames.saturating_add(1);
+                        window_bytes = window_bytes.saturating_add(payload_len as u64);
+                        last_encode_wait_us = encode_wait_us;
+                        last_send_us = send_us;
+                        last_interval_us = frame_interval_us;
+
+                        if !first_frame_sent {
+                            first_frame_sent = true;
+                            let first_ms = u64::try_from(offer_rx_at.elapsed().as_millis())
+                                .unwrap_or(u64::MAX);
+                            diag.update_startup_timing("sender", session_id, |s| {
+                                s.sender_first_frame_ms = first_ms;
+                            });
+                            if let Some(store) = log_store {
+                                store.record(
+                                    "info",
+                                    "usp",
+                                    format!(
+                                        "external tx first frame peer={peer_id} sid={session_id} first_frame={first_ms}ms bytes={payload_len} key={} send_us={send_us}",
+                                        frame.is_keyframe
+                                    ),
+                                );
+                            }
+                        }
+
+                        if diag.trace().is_active() {
+                            let s_stats = sender.stats();
+                            diag.trace().record(TraceSample {
+                                ts_ms: 0,
+                                kind: TraceEventKind::VideoTx,
+                                session_id,
+                                peer_id: Some(peer_id.to_owned()),
+                                frame_id: report.frame_id.unwrap_or(total_frames_sent as u32),
+                                bytes: u32::try_from(payload_len).unwrap_or(u32::MAX),
+                                is_keyframe: frame.is_keyframe,
+                                stage1_us: encode_wait_us,
+                                stage2_us: send_us,
+                                interval_us: frame_interval_us,
+                                rtt_us: u64::from(s_stats.transport.rtt.p50_us),
+                                detail: None,
+                            });
+                        }
                     }
                     Err(e) => {
                         if stop.load(Ordering::Acquire) {
@@ -3636,6 +3959,42 @@ fn run_external_encoded_sender_loop(
                 }
                 break;
             }
+        }
+
+        let win_dt = window_start.elapsed();
+        if win_dt >= Duration::from_secs(1) {
+            let secs = win_dt.as_secs_f32().max(0.001);
+            let fps = (window_frames as f32) / secs;
+            let kbps = (((window_bytes as f64) * 8.0) / (f64::from(secs) * 1000.0)).round() as u32;
+            let s_stats = sender.stats();
+            let loss_pct = ((s_stats.cc.loss_rate * 100.0) as f32).clamp(0.0, 100.0);
+            diag.update_stream_sample(
+                "sender",
+                session_id,
+                UspSecondSample {
+                    ts_ms: 0,
+                    fps,
+                    bitrate_kbps: kbps,
+                    rtt_us: u64::from(s_stats.transport.rtt.p50_us),
+                    rtt_p99_us: u64::from(s_stats.transport.rtt.p99_us),
+                    loss_pct,
+                    fec_recovered: 0,
+                    frames_dropped: s_stats.transport.tx_queue_drops,
+                    decode_us: 0,
+                    frame_prep_us: 0,
+                    frame_interval_us: last_interval_us,
+                    encode_wait_us: last_encode_wait_us,
+                    send_us: last_send_us,
+                    keyframes: total_keyframes_sent,
+                },
+                total_frames_sent,
+                s_stats.transport.tx_queue_drops,
+                total_keyframes_sent,
+                true,
+            );
+            window_frames = 0;
+            window_bytes = 0;
+            window_start = Instant::now();
         }
     }
 
@@ -3804,6 +4163,7 @@ struct ReceiverWorkerArgs {
     session_id: u64,
     target: Option<DeviceId>,
     mode: StreamMode,
+    codec_label: String,
     transport_kind: TransportKind,
     width: u32,
     height: u32,
@@ -3818,6 +4178,11 @@ struct ReceiverWorkerArgs {
     audio_sink: Option<Box<dyn AudioRenderSink>>,
     receiver: UspReceiver,
     rtt_us: Arc<AtomicU64>,
+    offer_started_at: Instant,
+    accept_received_at: Instant,
+    offer_to_accept_ms: u64,
+    diag: Arc<UspDiagnosticsRegistry>,
+    log_store: Option<Arc<UnbezelLogStore>>,
     stop: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
@@ -3835,9 +4200,14 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             let mut receiver = args.receiver;
             let mut audio_sink = args.audio_sink;
             let mode_label = stream_mode_label(args.mode).to_owned();
+            let codec_label = args.codec_label.clone();
             let relay_active = args.transport_kind == TransportKind::EncryptedRelay;
             let quic_fallback = args.transport_kind == TransportKind::QuicDatagram;
             let target_fps = f32::from(args.target_fps.clamp(1, 240) as u16);
+            let peer_label = args
+                .target
+                .as_ref()
+                .map_or_else(|| "local-loopback".to_owned(), |d| d.as_str().to_owned());
 
             let mut rgba_pool = RgbaFramePool::new();
             #[cfg(target_os = "macos")]
@@ -3848,20 +4218,30 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             let mut window_frames = 0u32;
             let mut last_rx_bytes = 0u64;
             let mut last_telemetry_at = Instant::now();
+            let mut last_history_at = Instant::now();
+            let mut last_visual_frame_at: Option<Instant> = None;
             let mut smoothed_fps = 0.0f32;
             let mut smoothed_kbps = 0u32;
             let mut last_frame_prep_us = 0u64;
+            let mut last_decode_us = 0u64;
+            let mut last_frame_interval_us = 0u64;
+            let mut startup_first_frame_ms = 0u64;
+            let mut first_frame_logged = false;
             let mut last_gpu_zero_copy = false;
             let mut last_gpu_cas_active = false;
             let mut audio_frames_rx = 0u64;
             let mut audio_plc_frames = 0u64;
             let mut last_muted = false;
             let mut consecutive_recv_errors = 0u32;
+            let mut stop_reason: Option<String> = None;
 
             let build_telemetry = |rx: &UspReceiver,
                                    fps: f32,
                                    kbps: u32,
                                    frame_prep_us: u64,
+                                   decode_us: u64,
+                                   frame_interval_us: u64,
+                                   first_frame_ms: u64,
                                    aud_rx: u64,
                                    aud_plc: u64,
                                    gpu_zero_copy: bool,
@@ -3872,6 +4252,11 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     u64::from(stats.transport.rtt.p50_us)
                 } else {
                     args.rtt_us.load(Ordering::Relaxed)
+                };
+                let rtt_p99_us = if stats.transport.rtt.sample_count > 0 {
+                    u64::from(stats.transport.rtt.p99_us)
+                } else {
+                    rtt_us
                 };
                 let loss_pct = ((stats.cc.loss_rate * 100.0) as f32).clamp(0.0, 100.0);
                 let idle_ratio = (1.0 - (fps / target_fps).clamp(0.0, 1.0)).clamp(0.0, 1.0);
@@ -3892,6 +4277,14 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     relay_active,
                     gpu_zero_copy,
                     gpu_cas_active,
+                    decode_us,
+                    frame_interval_us,
+                    rtt_p99_us,
+                    frames_completed: stats.frames_completed,
+                    frames_dropped: stats.reassembler.frames_evicted_incomplete,
+                    codec_label: codec_label.clone(),
+                    startup_offer_to_accept_ms: args.offer_to_accept_ms,
+                    startup_first_frame_ms: first_frame_ms,
                 }
             };
 
@@ -3920,13 +4313,14 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         })
                                         .ok()
                                 });
-                                Some((frame_id, args.width, args.height, rgba))
+                                Some((frame_id, args.width, args.height, 0u64, rgba))
                             }
                             ReceivedFrame::Video {
                                 frame_id, decoded, ..
                             } => {
                                 let w = decoded.width;
                                 let h = decoded.height;
+                                let decode_latency_us = decoded.decode_latency_us;
                                 let expected =
                                     (w as usize).saturating_mul(h as usize).saturating_mul(4);
                                 let rgba = if expected == 0 {
@@ -4007,7 +4401,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     last_gpu_cas_active = used_cas;
                                     filled
                                 };
-                                Some((frame_id, w, h, rgba))
+                                Some((frame_id, w, h, decode_latency_us, rgba))
                             }
                             ReceivedFrame::Audio {
                                 channels,
@@ -4063,9 +4457,66 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                             }
                         };
 
-                        if let Some((frame_id, width, height, rgba_opt)) = visual_frame {
+                        if let Some((frame_id, width, height, decode_us, rgba_opt)) = visual_frame {
                             let frame_prep_us =
                                 u64::try_from(prep_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            let frame_interval_us = last_visual_frame_at.map_or(0, |prev| {
+                                u64::try_from(prev.elapsed().as_micros()).unwrap_or(u64::MAX)
+                            });
+                            last_visual_frame_at = Some(Instant::now());
+                            if decode_us > 0 {
+                                last_decode_us = decode_us;
+                            }
+                            if frame_interval_us > 0 {
+                                last_frame_interval_us = frame_interval_us;
+                            }
+                            if !first_frame_logged {
+                                first_frame_logged = true;
+                                let accept_to_first_ms = u64::try_from(
+                                    args.accept_received_at.elapsed().as_millis(),
+                                )
+                                .unwrap_or(u64::MAX);
+                                startup_first_frame_ms =
+                                    u64::try_from(args.offer_started_at.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX);
+                                args.diag.update_startup_timing("receiver", session_id, |s| {
+                                    s.offer_to_accept_ms = args.offer_to_accept_ms;
+                                    s.accept_to_first_frame_ms = accept_to_first_ms;
+                                    s.offer_to_first_frame_ms = startup_first_frame_ms;
+                                });
+                                if let Some(ref store) = args.log_store {
+                                    store.record(
+                                        "info",
+                                        "usp",
+                                        format!(
+                                            "rx first frame peer={} sid={} {}x{} total={}ms (offer_to_accept={}ms, accept_to_first={}ms, decode={}us, prep={}us)",
+                                            peer_label,
+                                            session_id,
+                                            width,
+                                            height,
+                                            startup_first_frame_ms,
+                                            args.offer_to_accept_ms,
+                                            accept_to_first_ms,
+                                            decode_us,
+                                            frame_prep_us
+                                        ),
+                                    );
+                                }
+                                if args.diag.trace().is_active() {
+                                    args.diag.trace().record(TraceSample {
+                                        ts_ms: 0,
+                                        kind: TraceEventKind::StreamEvent,
+                                        session_id,
+                                        peer_id: Some(peer_label.clone()),
+                                        frame_id,
+                                        stage1_us: args.offer_to_accept_ms.saturating_mul(1_000),
+                                        stage2_us: accept_to_first_ms.saturating_mul(1_000),
+                                        interval_us: startup_first_frame_ms.saturating_mul(1_000),
+                                        detail: Some("rx_first_frame".to_owned()),
+                                        ..TraceSample::default()
+                                    });
+                                }
+                            }
 
                             window_frames = window_frames.saturating_add(1);
                             let dt = window_start.elapsed();
@@ -4096,10 +4547,57 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     smoothed_fps,
                                     smoothed_kbps,
                                     frame_prep_us,
+                                    last_decode_us,
+                                    last_frame_interval_us,
+                                    startup_first_frame_ms,
                                     audio_frames_rx,
                                     audio_plc_frames,
                                     last_gpu_zero_copy,
                                     last_gpu_cas_active,
+                                );
+                                if args.diag.trace().is_active() {
+                                    args.diag.trace().record(TraceSample {
+                                        ts_ms: 0,
+                                        kind: TraceEventKind::VideoRx,
+                                        session_id,
+                                        peer_id: Some(peer_label.clone()),
+                                        frame_id,
+                                        bytes: u32::try_from(rgba.len()).unwrap_or(u32::MAX),
+                                        is_keyframe: false,
+                                        stage1_us: decode_us,
+                                        stage2_us: frame_prep_us,
+                                        interval_us: frame_interval_us,
+                                        rtt_us: telemetry.rtt_us,
+                                        detail: None,
+                                    });
+                                }
+                                let push_hist = last_history_at.elapsed() >= Duration::from_secs(1);
+                                if push_hist {
+                                    last_history_at = Instant::now();
+                                }
+                                args.diag.update_stream_sample(
+                                    "receiver",
+                                    session_id,
+                                    UspSecondSample {
+                                        ts_ms: 0,
+                                        fps: telemetry.fps,
+                                        bitrate_kbps: telemetry.bitrate_kbps,
+                                        rtt_us: telemetry.rtt_us,
+                                        rtt_p99_us: telemetry.rtt_p99_us,
+                                        loss_pct: telemetry.loss_pct,
+                                        fec_recovered: telemetry.fec_recovered,
+                                        frames_dropped: telemetry.frames_dropped,
+                                        decode_us: telemetry.decode_us,
+                                        frame_prep_us: telemetry.frame_prep_us,
+                                        frame_interval_us: telemetry.frame_interval_us,
+                                        encode_wait_us: 0,
+                                        send_us: 0,
+                                        keyframes: 0,
+                                    },
+                                    telemetry.frames_completed,
+                                    telemetry.frames_dropped,
+                                    0,
+                                    push_hist,
                                 );
                                 let bgra_alias = Arc::clone(&rgba);
                                 let decoded = UspDecodedFrame {
@@ -4135,22 +4633,26 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                             break;
                         }
                         if is_fatal_stream_error(&e) {
+                            let reason = format!("USP receiver error: {e}");
+                            stop_reason = Some(reason.clone());
                             let _ = args.notify_tx.send(HubNotification::UspStreamStopped {
                                 request_id: args.request_id,
                                 session_id,
                                 target: args.target.clone(),
-                                reason: format!("USP receiver error: {e}"),
+                                reason,
                                 is_error: true,
                             });
                             break;
                         }
                         consecutive_recv_errors = consecutive_recv_errors.saturating_add(1);
                         if consecutive_recv_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                            let reason = format!("USP receiver error: {e}");
+                            stop_reason = Some(reason.clone());
                             let _ = args.notify_tx.send(HubNotification::UspStreamStopped {
                                 request_id: args.request_id,
                                 session_id,
                                 target: args.target.clone(),
-                                reason: format!("USP receiver error: {e}"),
+                                reason,
                                 is_error: true,
                             });
                             break;
@@ -4190,10 +4692,41 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                         smoothed_fps,
                         smoothed_kbps,
                         last_frame_prep_us,
+                        last_decode_us,
+                        last_frame_interval_us,
+                        startup_first_frame_ms,
                         audio_frames_rx,
                         audio_plc_frames,
                         last_gpu_zero_copy,
                         last_gpu_cas_active,
+                    );
+                    let push_hist = last_history_at.elapsed() >= Duration::from_secs(1);
+                    if push_hist {
+                        last_history_at = Instant::now();
+                    }
+                    args.diag.update_stream_sample(
+                        "receiver",
+                        session_id,
+                        UspSecondSample {
+                            ts_ms: 0,
+                            fps: telemetry.fps,
+                            bitrate_kbps: telemetry.bitrate_kbps,
+                            rtt_us: telemetry.rtt_us,
+                            rtt_p99_us: telemetry.rtt_p99_us,
+                            loss_pct: telemetry.loss_pct,
+                            fec_recovered: telemetry.fec_recovered,
+                            frames_dropped: telemetry.frames_dropped,
+                            decode_us: telemetry.decode_us,
+                            frame_prep_us: telemetry.frame_prep_us,
+                            frame_interval_us: telemetry.frame_interval_us,
+                            encode_wait_us: 0,
+                            send_us: 0,
+                            keyframes: 0,
+                        },
+                        telemetry.frames_completed,
+                        telemetry.frames_dropped,
+                        0,
+                        push_hist,
                     );
                     if args
                         .notify_tx
@@ -4210,6 +4743,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                 }
             }
 
+            args.diag
+                .mark_stream_stopped("receiver", session_id, stop_reason);
             if let Some(mut sink) = audio_sink {
                 let _ = sink.stop();
             }
@@ -4543,6 +5078,8 @@ mod tests {
                     capture_mode: UspCaptureMode::Synthetic,
                     screen_capture: bundle.screen_capture,
                     wan_relay_server: None,
+                    diag: Arc::new(UspDiagnosticsRegistry::new()),
+                    log_store: None,
                 };
                 let sender_thread = std::thread::spawn(move || {
                     run_remote_sender_lifecycle(
@@ -4900,6 +5437,8 @@ mod tests {
             capture_mode: UspCaptureMode::Synthetic,
             screen_capture: bundle.screen_capture,
             wan_relay_server: Some(relay_server.local_addr()),
+            diag: Arc::new(UspDiagnosticsRegistry::new()),
+            log_store: None,
         };
         let sender_thread = std::thread::spawn(move || {
             run_remote_sender_lifecycle(
@@ -5198,6 +5737,8 @@ mod tests {
                     capture_mode: UspCaptureMode::Native,
                     screen_capture: capture,
                     wan_relay_server: None,
+                    diag: Arc::new(UspDiagnosticsRegistry::new()),
+                    log_store: None,
                 },
                 &payload,
                 &stop_sender_clone,

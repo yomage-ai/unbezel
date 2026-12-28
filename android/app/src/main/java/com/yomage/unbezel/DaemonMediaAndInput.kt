@@ -78,6 +78,7 @@ internal data class DaemonDisplayInfo(
 
 internal object DaemonDisplayMirror {
     interface MirrorHandle : AutoCloseable {
+        val backendName: String
         override fun close()
     }
 
@@ -165,6 +166,7 @@ internal object DaemonDisplayMirror {
             ) as? VirtualDisplay
             if (vd != null) {
                 return object : MirrorHandle {
+                    override val backendName: String = "display_manager"
                     override fun close() {
                         runCatching { vd.release() }
                     }
@@ -227,6 +229,7 @@ internal object DaemonDisplayMirror {
             }
 
             return object : MirrorHandle {
+                override val backendName: String = "surface_control"
                 override fun close() {
                     runCatching { destroyDisplay.invoke(null, displayToken) }
                 }
@@ -314,17 +317,31 @@ internal object DaemonVideoStreamer {
         val (encW, encH) = DaemonDisplayMirror.computeEncodedDimensions(logicalW, logicalH, reqW, reqH)
 
         var activeCodecName = if (reqCodec == "hevc" || reqCodec == "h265") "hevc" else "h264"
+        var encoderComponentName = ""
+        var lowLatencyActive = false
+        var codecSetupMs = 0L
+        var mirrorSetupMs = 0L
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
         var mirror: DaemonDisplayMirror.MirrorHandle? = null
 
         try {
+            val codecStartMs = SystemClock.elapsedRealtime()
             val configured = configureEncoderWithFallback(activeCodecName, encW, encH, fps, bitrateBps)
-            codec = configured.first
-            activeCodecName = configured.second
+            codec = configured.codec
+            activeCodecName = configured.shortName
+            encoderComponentName = configured.componentName
+            lowLatencyActive = configured.lowLatencyActive
             inputSurface = codec.createInputSurface()
+            codecSetupMs = (SystemClock.elapsedRealtime() - codecStartMs).coerceAtLeast(0L)
+
+            val mirrorStartMs = SystemClock.elapsedRealtime()
             mirror = DaemonDisplayMirror.createMirror(encW, encH, logicalW, logicalH, layerStack, inputSurface)
+            mirrorSetupMs = (SystemClock.elapsedRealtime() - mirrorStartMs).coerceAtLeast(0L)
+
+            val startBeginMs = SystemClock.elapsedRealtime()
             codec.start()
+            codecSetupMs += (SystemClock.elapsedRealtime() - startBeginMs).coerceAtLeast(0L)
         } catch (t: Throwable) {
             runCatching { mirror?.close() }
             runCatching { inputSurface?.release() }
@@ -355,6 +372,11 @@ internal object DaemonVideoStreamer {
                 put("height", encH)
                 put("logical_width", logicalW)
                 put("logical_height", logicalH)
+                put("encoder_name", encoderComponentName)
+                put("mirror_backend", mirror?.backendName ?: "unknown")
+                put("low_latency", lowLatencyActive)
+                put("codec_setup_ms", codecSetupMs)
+                put("mirror_setup_ms", mirrorSetupMs)
             }.toString()
             out.write((ack + "\n").toByteArray(Charsets.UTF_8))
             out.flush()
@@ -506,13 +528,20 @@ internal object DaemonVideoStreamer {
         }
     }
 
+    private data class ConfiguredEncoder(
+        val codec: MediaCodec,
+        val shortName: String,
+        val componentName: String,
+        val lowLatencyActive: Boolean,
+    )
+
     private fun configureEncoderWithFallback(
         requestedCodec: String,
         width: Int,
         height: Int,
         fps: Int,
         bitrateBps: Int,
-    ): Pair<MediaCodec, String> {
+    ): ConfiguredEncoder {
         val candidates = if (requestedCodec == "hevc") {
             listOf("hevc" to MediaFormat.MIMETYPE_VIDEO_HEVC, "h264" to MediaFormat.MIMETYPE_VIDEO_AVC)
         } else {
@@ -545,7 +574,8 @@ internal object DaemonVideoStreamer {
                         }
                     }
                     mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    return mc to shortName
+                    val compName = runCatching { mc.name }.getOrDefault(mime)
+                    return ConfiguredEncoder(mc, shortName, compName, lowLatencyExtras)
                 } catch (t: Throwable) {
                     lastError = t
                     runCatching { mc.release() }

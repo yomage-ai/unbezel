@@ -238,12 +238,31 @@ pub struct EncodedVideoFrame {
     pub annex_b: Vec<u8>,
 }
 
+/// Hardware encoder and display-mirror metadata reported by an external pre-encoded video stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncodedVideoStreamInfo {
+    /// Concrete hardware encoder component name (e.g. `"c2.qti.avc.encoder"`).
+    pub encoder_name: String,
+    /// Display mirroring backend used (e.g. `"display_manager"` or `"surface_control"`).
+    pub mirror_backend: String,
+    /// `true` when low-latency `MediaFormat` flags (`KEY_LOW_LATENCY` / `KEY_LATENCY=0`) were accepted.
+    pub low_latency_active: bool,
+    /// Time in milliseconds spent configuring and starting `MediaCodec` inside the daemon.
+    pub codec_setup_ms: u64,
+    /// Time in milliseconds spent creating the mirrored `VirtualDisplay` / `SurfaceControl` inside the daemon.
+    pub mirror_setup_ms: u64,
+}
+
 /// Active handle to a continuous external pre-encoded hardware video stream.
 pub trait EncodedVideoStreamHandle: Send + std::fmt::Debug {
     /// Actual codec negotiated by the platform hardware encoder.
     fn negotiated_codec(&self) -> EncodedVideoCodec;
     /// Actual `(width, height)` encoded by the platform hardware encoder.
     fn negotiated_dimensions(&self) -> (u32, u32);
+    /// Optional encoder / mirror diagnostics metadata negotiated during startup.
+    fn stream_info(&self) -> Option<EncodedVideoStreamInfo> {
+        None
+    }
     /// Blocks up to `timeout` for the next Annex-B access unit. Returns `Ok(None)` on timeout.
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<EncodedVideoFrame>, PlatformError>;
     /// Requests an immediate IDR keyframe (with SPS/PPS parameter sets prepended).

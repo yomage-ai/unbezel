@@ -43,11 +43,13 @@ use unbezel_proto::{
 };
 use unbezel_runtime::{
     AppIpcRequest, CrossingMode, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState,
-    DeskHubClient, DeskHubRuntime, DiagnosticsSnapshot, HubCommand, HubConfig, HubNotification,
-    HubPeerSnapshot, IpcCommand, IpcServerGuard, StreamTelemetrySnapshot, UnbezelLogStore,
-    UspStreamMode, UspStreamRequest, default_alignment_for_edge, default_control_path,
-    default_log_file_path, execute_agent_action, list_ssh_hosts, run_ssh_command,
-    split_platform_bundle, start_ipc_server, stream_mode_label, strip_ssh_prefix,
+    DeskHubClient, DeskHubRuntime, DiagnosticBundleInput, DiagnosticsSnapshot, HubCommand,
+    HubConfig, HubNotification, HubPeerSnapshot, IpcCommand, IpcServerGuard, PeerBundleSection,
+    StreamTelemetrySnapshot, TraceStatus, UnbezelLogStore, UspStreamMode, UspStreamRequest,
+    collect_net_doctor_json, default_alignment_for_edge, default_control_path,
+    default_diag_bundle_filename, default_log_file_path, execute_agent_action, list_ssh_hosts,
+    run_ssh_command, split_platform_bundle, start_ipc_server, stream_mode_label, strip_ssh_prefix,
+    write_diagnostic_bundle,
 };
 use unbezel_transport::{
     DiscoveredPeer, DiscoveryEvent, DiscoveryProfile, DiscoveryService, NodeIdentity, PeerSession,
@@ -321,6 +323,18 @@ pub(crate) enum UiCommand {
     },
     ReconnectWinElevatedInput,
     RunNetDoctor,
+    ExportDiagnosticBundle {
+        target_peer: Option<String>,
+    },
+    StartLatencyTrace {
+        duration_secs: u64,
+    },
+    StopLatencyTrace,
+    RecordDiagnosticLog {
+        level: String,
+        subsystem: String,
+        message: String,
+    },
     SetConfig {
         device_id: Option<String>,
         peer_side: Option<String>,
@@ -2199,6 +2213,210 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     None,
                 );
             }
+        }
+        UiCommand::ExportDiagnosticBundle { target_peer } => {
+            let hub_opt = st.hub_client.clone();
+            let log_store = Arc::clone(&st.log_store);
+            let local_id = st.local_device.id.as_str().to_owned();
+            let peer_ids: Vec<DeviceId> = match target_peer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => vec![DeviceId::new(id)],
+                None => st
+                    .connected_peers
+                    .iter()
+                    .map(|p| p.device.id.clone())
+                    .collect(),
+            };
+            let connected_count = st.connected_peers.len();
+            let proxy = st.proxy.clone();
+            tokio::spawn(async move {
+                let emit_json = |kind: &str, payload: Value| {
+                    let msg = json!({ "type": kind, "data": payload });
+                    let _ = proxy.send_event(UiPushEvent::Json(msg.to_string()));
+                };
+                let default_name = default_diag_bundle_filename();
+                let picked = rfd::AsyncFileDialog::new()
+                    .set_title("导出 Unbezel 网络与延迟诊断包")
+                    .set_file_name(&default_name)
+                    .add_filter("ZIP 诊断包", &["zip"])
+                    .save_file()
+                    .await;
+                let Some(handle) = picked else {
+                    emit_json("diag_export_cancelled", json!({}));
+                    return;
+                };
+                let dest_path = handle.path().to_path_buf();
+
+                let (local_diagnostics, local_logs, trace_status, trace_samples) =
+                    if let Some(ref hub) = hub_opt {
+                        let mut diag = hub
+                            .diagnostics()
+                            .await
+                            .unwrap_or_else(|_| DiagnosticsSnapshot::idle(&local_id, connected_count));
+                        let logs = hub
+                            .local_logs(500)
+                            .await
+                            .unwrap_or_else(|_| log_store.recent(500));
+                        let (ts, samples) = hub
+                            .trace_samples()
+                            .await
+                            .unwrap_or_else(|_| (diag.trace_status.clone(), Vec::new()));
+                        if diag.log_file_path.is_none() {
+                            diag.log_file_path =
+                                log_store.file_path().map(|p| p.display().to_string());
+                        }
+                        (diag, logs, ts, samples)
+                    } else {
+                        let mut diag = DiagnosticsSnapshot::idle(&local_id, connected_count);
+                        diag.log_file_path = log_store.file_path().map(|p| p.display().to_string());
+                        (diag, log_store.recent(500), TraceStatus::default(), Vec::new())
+                    };
+
+                let mut peers = Vec::with_capacity(peer_ids.len());
+                if let Some(ref hub) = hub_opt {
+                    for pid in peer_ids {
+                        match hub.remote_diagnostics(pid.clone(), true, 500).await {
+                            Ok(resp) => peers.push(PeerBundleSection {
+                                peer_id: pid.as_str().to_owned(),
+                                diagnostics_json: resp.diagnostics_json,
+                                logs: resp.logs,
+                                error: resp.error,
+                            }),
+                            Err(err) => peers.push(PeerBundleSection {
+                                peer_id: pid.as_str().to_owned(),
+                                diagnostics_json: None,
+                                logs: Vec::new(),
+                                error: Some(err),
+                            }),
+                        }
+                    }
+                }
+
+                let net_doctor = tokio::task::spawn_blocking(collect_net_doctor_json)
+                    .await
+                    .ok();
+                let exported_at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                let input = DiagnosticBundleInput {
+                    exported_at_ms,
+                    local_diagnostics,
+                    local_logs,
+                    net_doctor,
+                    peers,
+                    trace_status,
+                    trace_samples,
+                };
+                let write_res = tokio::task::spawn_blocking(move || {
+                    write_diagnostic_bundle(&dest_path, &input)
+                })
+                .await
+                .map_err(|e| format!("export task failed: {e}"))
+                .and_then(|r| r);
+
+                match write_res {
+                    Ok(report) => {
+                        log_store.record(
+                            "info",
+                            "diag",
+                            format!(
+                                "exported diagnostic bundle path={} bytes={} peers={} trace={}",
+                                report.path,
+                                report.bytes,
+                                report.peer_count,
+                                report.trace_sample_count
+                            ),
+                        );
+                        emit_json(
+                            "diag_export",
+                            serde_json::to_value(&report).unwrap_or_else(|_| json!({})),
+                        );
+                        emit_json(
+                            "toast",
+                            json!({
+                                "level": "ok",
+                                "title": "已导出网络与延迟诊断包",
+                                "message": format!(
+                                    "{}（含 {} 台对端与 {} 条追踪样本）",
+                                    report.path, report.peer_count, report.trace_sample_count
+                                ),
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        emit_json("diag_export_cancelled", json!({ "error": err }));
+                        emit_json(
+                            "toast",
+                            json!({
+                                "level": "error",
+                                "title": "导出诊断包失败",
+                                "message": err,
+                            }),
+                        );
+                    }
+                }
+            });
+        }
+        UiCommand::StartLatencyTrace { duration_secs } => {
+            if let Some(ref hub) = st.hub_client {
+                match hub.start_trace(duration_secs).await {
+                    Ok(status) => {
+                        st.push_event(
+                            "trace_status",
+                            &serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
+                        );
+                        st.push_toast(
+                            "info",
+                            "已开始延迟追踪录制",
+                            &format!(
+                                "将在未来 {} 秒内高频记录逐帧与指针延迟，结束后请点击「导出诊断包」。",
+                                duration_secs.clamp(1, 60)
+                            ),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        st.push_toast("error", "开启延迟追踪失败", &e, None);
+                    }
+                }
+            } else {
+                st.push_toast(
+                    "warn",
+                    "无法开启延迟追踪",
+                    "尚未建立运行中的跨屏会话。",
+                    None,
+                );
+            }
+        }
+        UiCommand::StopLatencyTrace => {
+            if let Some(ref hub) = st.hub_client
+                && let Ok(status) = hub.stop_trace().await
+            {
+                st.push_event(
+                    "trace_status",
+                    &serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
+                );
+                st.push_toast(
+                    "ok",
+                    "已停止延迟追踪",
+                    &format!(
+                        "已采集 {} 条样本，点击「导出诊断包」即可保存分析。",
+                        status.sample_count
+                    ),
+                    None,
+                );
+            }
+        }
+        UiCommand::RecordDiagnosticLog {
+            level,
+            subsystem,
+            message,
+        } => {
+            st.log_store.record(&level, &subsystem, &message);
+            st.push_log(&level, &message);
         }
         UiCommand::SetConfig {
             device_id,

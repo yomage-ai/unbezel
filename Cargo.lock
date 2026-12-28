@@ -3697,6 +3697,8 @@ dependencies = [
  "unbezel-core",
  "unbezel-platform",
  "unbezel-proto",
+ "unbezel-relay",
+ "unbezel-relay-proto",
  "unbezel-runtime",
  "unbezel-stream",
  "unbezel-stream-core",
@@ -3782,6 +3784,7 @@ dependencies = [
  "unbezel-stream-proto",
  "unbezel-stream-transport",
  "unbezel-transport",
+ "zip",
 ]
 
 [[package]]

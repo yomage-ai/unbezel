@@ -22,6 +22,8 @@ import java.net.Socket
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 enum class EnhancedShellStage {
     DISABLED,
@@ -102,6 +104,13 @@ object EnhancedShellManager {
     private val inputLock = Any()
     private var inputSocket: Socket? = null
     private var inputWriter: BufferedWriter? = null
+    private val inputPendingDepth = AtomicInteger(0)
+    private val inputMaxQueueDepth = AtomicInteger(0)
+    private val inputSentCount = AtomicLong(0L)
+    private val inputReconnectCount = AtomicLong(0L)
+    private val inputMaxWaitUs = AtomicLong(0L)
+    private val inputMaxWriteUs = AtomicLong(0L)
+    private val lastInputDiagLogMs = AtomicLong(0L)
 
     @Volatile
     private var lastDaemonConnectError: String? = null
@@ -818,9 +827,48 @@ object EnhancedShellManager {
 
     // --- Sub-millisecond persistent InputManager injection channel ---
 
+    private fun updateMaxAtomicLong(target: AtomicLong, value: Long) {
+        while (true) {
+            val prev = target.get()
+            if (value <= prev || target.compareAndSet(prev, value)) return
+        }
+    }
+
+    private fun updateMaxAtomicInt(target: AtomicInteger, value: Int) {
+        while (true) {
+            val prev = target.get()
+            if (value <= prev || target.compareAndSet(prev, value)) return
+        }
+    }
+
+    private fun executeMeasuredInput(label: String, block: () -> Unit) {
+        val enqueuedNs = System.nanoTime()
+        val depth = inputPendingDepth.incrementAndGet()
+        updateMaxAtomicInt(inputMaxQueueDepth, depth)
+        inputExecutor.execute {
+            val waitUs = ((System.nanoTime() - enqueuedNs) / 1_000L).coerceAtLeast(0L)
+            updateMaxAtomicLong(inputMaxWaitUs, waitUs)
+            val remaining = inputPendingDepth.decrementAndGet().coerceAtLeast(0)
+            try {
+                block()
+            } finally {
+                if (waitUs >= 15_000L || depth >= 8) {
+                    val nowMs = System.currentTimeMillis()
+                    val prev = lastInputDiagLogMs.get()
+                    if (nowMs - prev >= 3_000L && lastInputDiagLogMs.compareAndSet(prev, nowMs)) {
+                        UnbezelState.appendLog(
+                            "warn",
+                            "enhanced input spike ($label): queue_wait=${waitUs}us depth=$depth/$remaining max_q=${inputMaxQueueDepth.get()} max_write=${inputMaxWriteUs.get()}us sent=${inputSentCount.get()} reconnects=${inputReconnectCount.get()}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun injectTouchAsync(action: String, xPx: Float, yPx: Float) {
         if (!isReady()) return
-        inputExecutor.execute {
+        executeMeasuredInput("touch:$action") {
             sendInputCommand(
                 JSONObject().apply {
                     put("t", "touch")
@@ -834,7 +882,7 @@ object EnhancedShellManager {
 
     fun injectScrollAsync(xPx: Float, yPx: Float, dx: Float, dy: Float) {
         if (!isReady()) return
-        inputExecutor.execute {
+        executeMeasuredInput("scroll") {
             sendInputCommand(
                 JSONObject().apply {
                     put("t", "scroll")
@@ -849,14 +897,14 @@ object EnhancedShellManager {
 
     fun injectKeyAsync(keyName: String, down: Boolean) {
         if (!isReady()) return
-        inputExecutor.execute {
+        executeMeasuredInput("key") {
             when (keyName) {
                 "ShiftLeft", "ShiftRight" -> modShift = down
                 "ControlLeft", "ControlRight" -> modCtrl = down
                 "AltLeft", "AltRight" -> modAlt = down
                 "MetaLeft", "MetaRight" -> modMeta = down
             }
-            val code = keyNameToAndroidKeyCode(keyName) ?: return@execute
+            val code = keyNameToAndroidKeyCode(keyName) ?: return@executeMeasuredInput
             var meta = 0
             if (modShift) meta = meta or KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
             if (modCtrl) meta = meta or KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
@@ -939,11 +987,16 @@ object EnhancedShellManager {
             repeat(2) {
                 val writer = ensureInputSessionLocked(ctx) ?: return false
                 try {
+                    val t0 = System.nanoTime()
                     writer.write(cmd.toString())
                     writer.newLine()
                     writer.flush()
+                    val writeUs = ((System.nanoTime() - t0) / 1_000L).coerceAtLeast(0L)
+                    updateMaxAtomicLong(inputMaxWriteUs, writeUs)
+                    inputSentCount.incrementAndGet()
                     return true
                 } catch (_: Throwable) {
+                    inputReconnectCount.incrementAndGet()
                     closeInputSessionLocked()
                 }
             }
@@ -953,6 +1006,7 @@ object EnhancedShellManager {
 
     private fun ensureInputSessionLocked(ctx: Context): BufferedWriter? {
         inputWriter?.let { return it }
+        val connectStartNs = System.nanoTime()
         val (endpoint, token) = currentSocketSession(ctx) ?: return null
         val sock = openDaemonSocket(endpoint, timeoutMs = 3_000) ?: return null
         return try {
@@ -974,6 +1028,11 @@ object EnhancedShellManager {
             sock.soTimeout = 0
             inputSocket = sock
             inputWriter = writer
+            val connectUs = ((System.nanoTime() - connectStartNs) / 1_000L).coerceAtLeast(0L)
+            UnbezelState.appendLog(
+                "info",
+                "enhanced input_session connected (${connectUs}us, reconnects=${inputReconnectCount.get()})",
+            )
             writer
         } catch (_: Throwable) {
             runCatching { sock.close() }

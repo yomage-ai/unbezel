@@ -245,6 +245,39 @@ pub(crate) fn format_usp_telemetry_secondary(
     parts.join(" · ")
 }
 
+/// Formats a single-line compact latency breakdown HUD for the opt-in live overlay.
+pub(crate) fn format_usp_latency_hud(
+    tel: &StreamTelemetrySnapshot,
+    slide_startup: Option<(u64, u64, bool)>,
+) -> String {
+    let mut parts = Vec::with_capacity(6);
+    parts.push(format!(
+        "{} {}",
+        tel.transport_label(),
+        format_rtt_us(tel.rtt_us)
+    ));
+    if tel.decode_us > 0 {
+        parts.push(format!("解码 {}", format_prep_us(tel.decode_us)));
+    }
+    if tel.frame_prep_us > 0 {
+        parts.push(format!("准备 {}", format_prep_us(tel.frame_prep_us)));
+    }
+    if tel.frame_interval_us > 0 {
+        parts.push(format!("间隔 {}", format_prep_us(tel.frame_interval_us)));
+    }
+    parts.push(format!("{:.0}fps", tel.fps.max(0.0)));
+    if let Some((_, enter_ms, warm)) = slide_startup {
+        if warm {
+            parts.push("滑启 0ms(预热)".to_owned());
+        } else {
+            parts.push(format!("滑启 {enter_ms}ms"));
+        }
+    } else if tel.startup_first_frame_ms > 0 {
+        parts.push(format!("首帧 {}ms", tel.startup_first_frame_ms));
+    }
+    parts.join(" · ")
+}
+
 /// Formats full USP telemetry details for hover tooltips & diagnostics summary.
 pub(crate) fn format_usp_telemetry_detail(tel: &StreamTelemetrySnapshot) -> String {
     let idle_pct = (tel.idle_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
@@ -482,6 +515,9 @@ pub(crate) struct RemoteViewerState {
     pub(crate) active_stream_request_id: u64,
     pub(crate) active_stream_session_id: Option<u64>,
     pub(crate) stream_telemetry: Option<StreamTelemetrySnapshot>,
+    pub(crate) latency_hud_enabled: bool,
+    /// `(edge_to_enter_ms, enter_to_first_frame_ms, had_prewarm_frame)` from the most recent slide-in.
+    pub(crate) last_slide_startup_ms: Option<(u64, u64, bool)>,
     pub(crate) audio_enabled: bool,
     pub(crate) audio_muted: bool,
     pub(crate) remote_cursor: Option<RemoteCursorState>,
@@ -533,6 +569,8 @@ impl Default for RemoteViewerState {
             active_stream_request_id: 0,
             active_stream_session_id: None,
             stream_telemetry: None,
+            latency_hud_enabled: false,
+            last_slide_startup_ms: None,
             audio_enabled: true,
             audio_muted: false,
             remote_cursor: None,
@@ -619,6 +657,8 @@ impl RemoteViewerState {
         dst.active_stream_request_id = self.active_stream_request_id;
         dst.active_stream_session_id = self.active_stream_session_id.take();
         dst.stream_telemetry = self.stream_telemetry.take();
+        dst.latency_hud_enabled = self.latency_hud_enabled;
+        dst.last_slide_startup_ms = self.last_slide_startup_ms;
         dst.audio_enabled = self.audio_enabled;
         dst.audio_muted = self.audio_muted;
         dst.remote_cursor = self.remote_cursor.take();
@@ -1682,6 +1722,59 @@ pub(crate) fn render_telemetry_quality_popover(
                         let secondary_line = format_usp_telemetry_secondary(tel, true);
                         ui.text(secondary_line).text_sm().mono().muted().truncate();
 
+                        let mut stage_parts = Vec::with_capacity(5);
+                        if !tel.codec_label.is_empty() {
+                            stage_parts.push(tel.codec_label.clone());
+                        }
+                        if tel.decode_us > 0 {
+                            stage_parts.push(format!("解码 {}", format_prep_us(tel.decode_us)));
+                        }
+                        if tel.frame_interval_us > 0 {
+                            stage_parts
+                                .push(format!("帧间隔 {}", format_prep_us(tel.frame_interval_us)));
+                        }
+                        if tel.rtt_p99_us > 0 {
+                            stage_parts.push(format!("p99 {}", format_rtt_us(tel.rtt_p99_us)));
+                        }
+                        if tel.frames_dropped > 0 {
+                            stage_parts.push(format!("掉帧 {}", tel.frames_dropped));
+                        }
+                        if !stage_parts.is_empty() {
+                            ui.text(stage_parts.join(" · "))
+                                .text_sm()
+                                .mono()
+                                .muted()
+                                .truncate();
+                        }
+
+                        if tel.startup_first_frame_ms > 0
+                            || tel.startup_offer_to_accept_ms > 0
+                            || viewer.last_slide_startup_ms.is_some()
+                        {
+                            let mut start_parts = Vec::with_capacity(3);
+                            if tel.startup_first_frame_ms > 0 || tel.startup_offer_to_accept_ms > 0
+                            {
+                                start_parts.push(format!(
+                                    "建流 {}ms (协商 {}ms)",
+                                    tel.startup_first_frame_ms, tel.startup_offer_to_accept_ms
+                                ));
+                            }
+                            if let Some((edge_ms, enter_ms, warm)) = viewer.last_slide_startup_ms {
+                                if warm {
+                                    start_parts
+                                        .push(format!("滑屏 边缘 {edge_ms}ms · 首帧 0ms(预热)"));
+                                } else {
+                                    start_parts
+                                        .push(format!("滑屏 边缘 {edge_ms}ms · 首帧 {enter_ms}ms"));
+                                }
+                            }
+                            ui.text(start_parts.join(" · "))
+                                .text_sm()
+                                .mono()
+                                .muted()
+                                .truncate();
+                        }
+
                         let mut hw_parts = Vec::new();
                         if tel.gpu_zero_copy && tel.gpu_cas_active {
                             hw_parts.push("Metal GPU CAS".to_owned());
@@ -1728,6 +1821,54 @@ pub(crate) fn render_telemetry_quality_popover(
                         };
                         ui.text(meta).text_sm().mono().muted().truncate();
                     }
+                });
+
+                // Quick diagnostics actions: latency HUD, 15s trace, dual-side bundle export
+                ui.separator();
+                ui.with_theme(chip_theme, |ui| {
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        let hud_btn = ui
+                            .button(if viewer.latency_hud_enabled {
+                                "隐藏延迟条"
+                            } else {
+                                "延迟条"
+                            })
+                            .small()
+                            .w(Sizing::FILL)
+                            .tooltip("在画面左下角显示实时分阶段延迟 HUD");
+                        let hud_btn = if viewer.latency_hud_enabled {
+                            hud_btn.primary()
+                        } else {
+                            hud_btn.outline()
+                        };
+                        if hud_btn.clicked() {
+                            viewer.latency_hud_enabled = !viewer.latency_hud_enabled;
+                        }
+                        if ui
+                            .button("录 15s 追踪")
+                            .outline()
+                            .small()
+                            .w(Sizing::FILL)
+                            .tooltip("高频记录未来 15 秒的逐帧与指针延迟样本")
+                            .clicked()
+                        {
+                            commands.push(UiCommand::StartLatencyTrace { duration_secs: 15 });
+                        }
+                        if ui
+                            .button("导出诊断包")
+                            .outline()
+                            .small()
+                            .w(Sizing::FILL)
+                            .tooltip("打包本机与当前对端的网络自检、USP 指标、追踪与日志 (.zip)")
+                            .clicked()
+                        {
+                            let target_peer = match viewer.target {
+                                Some(UiTarget::Peer(ref id)) => Some(id.clone()),
+                                _ => None,
+                            };
+                            commands.push(UiCommand::ExportDiagnosticBundle { target_peer });
+                        }
+                    });
                 });
 
                 // Legacy single-frame capture & manual reconnect
@@ -2153,6 +2294,7 @@ pub(crate) fn sync_remote_window_keyboard_passthrough(
 }
 
 /// Renders non-blocking floating drop or stale-frame error notices at the top of the stage.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn render_stage_top_banners(
     ui: &mut Ui<'_>,
     snap: &AppSnapshot,
@@ -2258,6 +2400,33 @@ pub(crate) fn render_stage_top_banners(
         if retry_clicked && let Some(cmd) = viewer.start_stream() {
             commands.push(cmd);
         }
+    }
+
+    if viewer.latency_hud_enabled
+        && let Some(ref tel) = viewer.stream_telemetry
+    {
+        let hud_line = format_usp_latency_hud(tel, viewer.last_slide_startup_ms);
+        let max_hud_w = (win_w - 20.0).clamp(180.0, 520.0);
+        let ((), resp) = ui
+            .row()
+            .absolute()
+            .bottom(10)
+            .left(10)
+            .max_w(max_hud_w)
+            .px(10)
+            .py(5)
+            .rounded(8)
+            .bg(Color::hex(0x0B1020).alpha(0.84))
+            .border(1, Color::hex(0x334155).alpha(0.85))
+            .items_center()
+            .children_with_response(|ui| {
+                ui.text(hud_line)
+                    .text_sm()
+                    .mono()
+                    .text_color(Color::hex(0xE2E8F0))
+                    .truncate();
+            });
+        overlay_rects.push(resp.rect());
     }
 }
 
@@ -3151,6 +3320,7 @@ mod tests {
             relay_active: false,
             gpu_zero_copy: false,
             gpu_cas_active: false,
+            ..StreamTelemetrySnapshot::default()
         };
         let mut rgba_vec = vec![0u8; 160 * 90 * 4];
         rgba_vec
@@ -3371,6 +3541,7 @@ mod tests {
                 relay_active: false,
                 gpu_zero_copy: false,
                 gpu_cas_active: false,
+                ..StreamTelemetrySnapshot::default()
             },
         });
         assert!(viewer.last_frame.is_none());
@@ -3464,6 +3635,7 @@ mod tests {
             relay_active: false,
             gpu_zero_copy: false,
             gpu_cas_active: false,
+            ..StreamTelemetrySnapshot::default()
         };
         viewer.on_usp_frame(UspUiFrame {
             request_id: req1,
@@ -3505,6 +3677,7 @@ mod tests {
             relay_active: false,
             gpu_zero_copy: false,
             gpu_cas_active: false,
+            ..StreamTelemetrySnapshot::default()
         };
         viewer.on_usp_frame(UspUiFrame {
             request_id: req2,
@@ -3676,6 +3849,7 @@ mod tests {
                 relay_active: false,
                 gpu_zero_copy: false,
                 gpu_cas_active: false,
+                ..StreamTelemetrySnapshot::default()
             },
         });
 
@@ -3777,6 +3951,7 @@ mod tests {
                 relay_active: false,
                 gpu_zero_copy: false,
                 gpu_cas_active: false,
+                ..StreamTelemetrySnapshot::default()
             },
         });
 
@@ -3913,6 +4088,7 @@ mod tests {
             relay_active: false,
             gpu_zero_copy: true,
             gpu_cas_active: true,
+            ..StreamTelemetrySnapshot::default()
         };
         assert!(format_usp_telemetry_detail(&tel).contains("音频 150 帧 (PLC 2)"));
         assert!(format_usp_telemetry_detail(&tel).contains("Metal GPU CAS"));
@@ -4067,6 +4243,7 @@ mod tests {
             relay_active: true,
             gpu_zero_copy: true,
             gpu_cas_active: true,
+            ..StreamTelemetrySnapshot::default()
         };
         assert_eq!(relay_tel.transport_label(), "Relay");
         assert!(format_usp_telemetry_secondary(&relay_tel, true).contains("Relay"));
@@ -4230,6 +4407,7 @@ mod tests {
                 relay_active: false,
                 gpu_zero_copy: true,
                 gpu_cas_active: false,
+                ..StreamTelemetrySnapshot::default()
             },
         });
 
@@ -4309,5 +4487,34 @@ mod tests {
             )),
             "right-click on phone surface should not send desktop right-click"
         );
+    }
+
+    #[test]
+    fn latency_hud_formats_stage_breakdown_and_slide_startup_cleanly() {
+        let tel = StreamTelemetrySnapshot {
+            session_id: 5,
+            fps: 60.0,
+            bitrate_kbps: 4800,
+            rtt_us: 2_300,
+            decode_us: 1_800,
+            frame_prep_us: 400,
+            frame_interval_us: 16_700,
+            startup_offer_to_accept_ms: 48,
+            startup_first_frame_ms: 92,
+            codec_label: "H264".to_owned(),
+            ..StreamTelemetrySnapshot::default()
+        };
+        let cold = format_usp_latency_hud(&tel, None);
+        assert!(cold.contains("UDP"));
+        assert!(cold.contains("解码"));
+        assert!(cold.contains("准备"));
+        assert!(cold.contains("间隔"));
+        assert!(cold.contains("首帧 92ms"));
+
+        let slide_cold = format_usp_latency_hud(&tel, Some((115, 240, false)));
+        assert!(slide_cold.contains("滑启 240ms"));
+
+        let slide_warm = format_usp_latency_hud(&tel, Some((115, 0, true)));
+        assert!(slide_warm.contains("滑启 0ms(预热)"));
     }
 }

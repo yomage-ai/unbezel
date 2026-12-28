@@ -2068,6 +2068,7 @@ mod tests {
                 relay_active: false,
                 gpu_zero_copy: true,
                 gpu_cas_active: true,
+                ..StreamTelemetrySnapshot::default()
             },
         }
     }

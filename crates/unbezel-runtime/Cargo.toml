@@ -25,6 +25,7 @@ unbezel-stream-hw.workspace = true
 unbezel-stream-proto.workspace = true
 unbezel-stream-transport.workspace = true
 unbezel-transport.workspace = true
+zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

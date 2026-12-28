@@ -7,9 +7,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,12 @@ use unbezel_proto::{APP_VERSION, DisplaySpec};
 
 /// Default bounded event ring buffer size for [`FlightRecorder`].
 pub const DEFAULT_FLIGHT_RING_CAPACITY: usize = 256;
+/// Maximum 1-second rolling USP telemetry samples retained per stream (60 seconds).
+pub const USP_HISTORY_RING_CAPACITY: usize = 60;
+/// Maximum concurrent/recent USP stream records retained in [`UspDiagnosticsRegistry`].
+pub const MAX_USP_STREAM_DIAG_ENTRIES: usize = 8;
+/// Maximum high-frequency trace samples retained during an on-demand latency trace capture.
+pub const MAX_TRACE_SAMPLES: usize = 2_400;
 
 /// Category of a structured event recorded in [`FlightRecorder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +43,7 @@ pub enum FlightEventKind {
     DeadMansSwitch,
     PerfSummary,
     UipiBlocked,
+    UspStream,
     Warning,
 }
 
@@ -86,6 +94,415 @@ pub struct PeerRttStats {
     pub samples: u64,
 }
 
+/// One 1-second rolling telemetry bucket for an active USP sender or receiver stream.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UspSecondSample {
+    pub ts_ms: u64,
+    pub fps: f32,
+    pub bitrate_kbps: u32,
+    pub rtt_us: u64,
+    pub rtt_p99_us: u64,
+    pub loss_pct: f32,
+    pub fec_recovered: u64,
+    pub frames_dropped: u64,
+    /// Hardware video decode duration in microseconds (receiver role).
+    pub decode_us: u64,
+    /// Frame RGBA/Metal prep duration in microseconds (receiver role).
+    pub frame_prep_us: u64,
+    /// Inter-frame arrival or emit interval in microseconds.
+    pub frame_interval_us: u64,
+    /// External encoder read wait / encode time in microseconds (sender role).
+    pub encode_wait_us: u64,
+    /// Packetize + encrypt + UDP/QUIC send duration in microseconds (sender role).
+    pub send_us: u64,
+    pub keyframes: u64,
+}
+
+/// Cold-start / slide-in startup timing breakdown (in milliseconds) for diagnosing slow stream
+/// startup (e.g. pushing mouse to Phone Drawer edge -> first live frame visible).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UspStartupTiming {
+    /// Receiver: `StreamOffer` sent -> `StreamAccept` received (QUIC RTT + remote encoder setup).
+    pub offer_to_accept_ms: u64,
+    /// Receiver: `StreamAccept` received -> first decoded visual frame ready.
+    pub accept_to_first_frame_ms: u64,
+    /// Receiver: total `StreamOffer` sent -> first decoded visual frame ready.
+    pub offer_to_first_frame_ms: u64,
+    /// Sender: `StreamOffer` received -> external/HW encoder + mirror display ready (`MediaCodec` / `VirtualDisplay`).
+    pub sender_encoder_setup_ms: u64,
+    /// Sender: `StreamOffer` received -> `StreamAccept` sent on control stream.
+    pub sender_offer_to_accept_ms: u64,
+    /// Sender: encoder started -> very first video frame emitted to USP transport.
+    pub sender_first_frame_ms: u64,
+    /// Daemon-reported breakdown inside Android `UnbezelShellDaemon` (ms): `MediaCodec` configure/start + `VirtualDisplay`.
+    pub daemon_codec_setup_ms: u64,
+    pub daemon_mirror_setup_ms: u64,
+}
+
+/// Live & recently-ended USP stream diagnostics surfaced inside [`DiagnosticsSnapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UspStreamDiagnostics {
+    /// `"receiver"` or `"sender"`.
+    pub role: String,
+    pub peer_id: String,
+    pub session_id: u64,
+    pub active: bool,
+    /// `"UDP"`, `"QUIC"`, or `"Relay"`.
+    pub transport: String,
+    pub mode: String,
+    pub codec: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoder_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low_latency_active: Option<bool>,
+    pub width: u32,
+    pub height: u32,
+    pub started_ts_ms: u64,
+    pub updated_ts_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    pub startup: UspStartupTiming,
+    pub latest_fps: f32,
+    pub latest_bitrate_kbps: u32,
+    pub latest_rtt_us: u64,
+    pub latest_rtt_p99_us: u64,
+    pub latest_loss_pct: f32,
+    pub latest_decode_us: u64,
+    pub latest_frame_prep_us: u64,
+    pub latest_frame_interval_us: u64,
+    pub latest_encode_wait_us: u64,
+    pub latest_send_us: u64,
+    pub fec_recovered: u64,
+    pub frames_completed: u64,
+    pub frames_dropped: u64,
+    pub keyframes: u64,
+    pub history_1s: Vec<UspSecondSample>,
+}
+
+/// Event kind recorded inside an on-demand high-frequency latency trace capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceEventKind {
+    VideoRx,
+    VideoTx,
+    InputPointerTx,
+    InputButtonTx,
+    InputPointerRx,
+    StreamEvent,
+}
+
+/// Single privacy-safe microsecond-timestamped trace entry captured during active recording.
+///
+/// Privacy invariant: NEVER contains typed characters, key names, passwords, clipboard, or pixels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraceSample {
+    pub ts_ms: u64,
+    pub kind: TraceEventKind,
+    pub session_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    pub frame_id: u32,
+    pub bytes: u32,
+    pub is_keyframe: bool,
+    /// Primary stage duration in microseconds (e.g. `decode_us` on `VideoRx`, `encode_wait_us` on `VideoTx`).
+    pub stage1_us: u64,
+    /// Secondary stage duration in microseconds (e.g. `frame_prep_us` on `VideoRx`, `send_us` on `VideoTx`).
+    pub stage2_us: u64,
+    /// Inter-event interval in microseconds (e.g. `frame_interval_us`).
+    pub interval_us: u64,
+    pub rtt_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Default for TraceSample {
+    fn default() -> Self {
+        Self {
+            ts_ms: 0,
+            kind: TraceEventKind::StreamEvent,
+            session_id: 0,
+            peer_id: None,
+            frame_id: 0,
+            bytes: 0,
+            is_keyframe: false,
+            stage1_us: 0,
+            stage2_us: 0,
+            interval_us: 0,
+            rtt_us: 0,
+            detail: None,
+        }
+    }
+}
+
+/// Live status of the on-demand latency trace recorder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraceStatus {
+    pub active: bool,
+    pub started_ts_ms: u64,
+    pub ends_ts_ms: u64,
+    pub remaining_ms: u64,
+    pub sample_count: usize,
+    pub capacity: usize,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Zero-overhead-when-idle bounded high-frequency trace recorder for latency waterfall exports.
+#[derive(Debug)]
+pub struct StreamTraceRecorder {
+    active_until_ms: AtomicU64,
+    started_ts_ms: AtomicU64,
+    samples: Mutex<VecDeque<TraceSample>>,
+}
+
+impl Default for StreamTraceRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamTraceRecorder {
+    pub fn new() -> Self {
+        Self {
+            active_until_ms: AtomicU64::new(0),
+            started_ts_ms: AtomicU64::new(0),
+            samples: Mutex::new(VecDeque::with_capacity(256)),
+        }
+    }
+
+    /// Starts (or restarts) a bounded trace recording window for `duration_secs` (`1..=60`).
+    pub fn start(&self, duration_secs: u64) -> TraceStatus {
+        let clamped = duration_secs.clamp(1, 60);
+        let now = now_epoch_ms();
+        let ends = now.saturating_add(clamped.saturating_mul(1_000));
+        if let Ok(mut guard) = self.samples.lock() {
+            guard.clear();
+        }
+        self.started_ts_ms.store(now, Ordering::Release);
+        self.active_until_ms.store(ends, Ordering::Release);
+        self.status()
+    }
+
+    /// Stops recording while keeping already captured samples ready for bundle export.
+    pub fn stop(&self) -> TraceStatus {
+        self.active_until_ms.store(0, Ordering::Release);
+        self.status()
+    }
+
+    /// Fast hot-path check (1 atomic load when idle).
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        let until = self.active_until_ms.load(Ordering::Acquire);
+        if until == 0 {
+            return false;
+        }
+        if now_epoch_ms() <= until {
+            true
+        } else {
+            self.active_until_ms.store(0, Ordering::Release);
+            false
+        }
+    }
+
+    /// Appends one sample when recording is active; no-op with zero lock contention when idle.
+    pub fn record(&self, mut sample: TraceSample) {
+        if !self.is_active() {
+            return;
+        }
+        if sample.ts_ms == 0 {
+            sample.ts_ms = now_epoch_ms();
+        }
+        let mut guard = self
+            .samples
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.len() >= MAX_TRACE_SAMPLES {
+            guard.pop_front();
+        }
+        guard.push_back(sample);
+    }
+
+    pub fn status(&self) -> TraceStatus {
+        let now = now_epoch_ms();
+        let until = self.active_until_ms.load(Ordering::Acquire);
+        let active = until > 0 && now <= until;
+        let remaining_ms = if active { until.saturating_sub(now) } else { 0 };
+        let sample_count = self
+            .samples
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        TraceStatus {
+            active,
+            started_ts_ms: self.started_ts_ms.load(Ordering::Acquire),
+            ends_ts_ms: if until > 0 { until } else { 0 },
+            remaining_ms,
+            sample_count,
+            capacity: MAX_TRACE_SAMPLES,
+        }
+    }
+
+    pub fn snapshot_samples(&self) -> Vec<TraceSample> {
+        self.samples
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+/// Shared registry collecting live/recent USP sender & receiver diagnostics plus optional trace.
+#[derive(Debug, Default)]
+pub struct UspDiagnosticsRegistry {
+    streams: Mutex<VecDeque<UspStreamDiagnostics>>,
+    trace: StreamTraceRecorder,
+}
+
+impl UspDiagnosticsRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn trace(&self) -> &StreamTraceRecorder {
+        &self.trace
+    }
+
+    /// Registers a new active USP stream (evicting oldest inactive entries past capacity).
+    pub fn register_stream(&self, mut entry: UspStreamDiagnostics) {
+        let now = now_epoch_ms();
+        if entry.started_ts_ms == 0 {
+            entry.started_ts_ms = now;
+        }
+        entry.updated_ts_ms = now;
+        entry.active = true;
+        let mut guard = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|s| !(s.role == entry.role && s.session_id == entry.session_id));
+        while guard.len() >= MAX_USP_STREAM_DIAG_ENTRIES {
+            if let Some(pos) = guard.iter().position(|s| !s.active) {
+                guard.remove(pos);
+            } else {
+                guard.pop_front();
+            }
+        }
+        guard.push_back(entry);
+    }
+
+    /// Updates live stats and appends a 1-second rolling history sample (capped at 60 seconds).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_stream_sample(
+        &self,
+        role: &str,
+        session_id: u64,
+        sample: UspSecondSample,
+        frames_completed: u64,
+        frames_dropped: u64,
+        keyframes: u64,
+        push_history: bool,
+    ) {
+        let mut guard = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = guard
+            .iter_mut()
+            .rev()
+            .find(|s| s.role == role && s.session_id == session_id)
+        else {
+            return;
+        };
+        entry.updated_ts_ms = if sample.ts_ms > 0 {
+            sample.ts_ms
+        } else {
+            now_epoch_ms()
+        };
+        entry.latest_fps = sample.fps;
+        entry.latest_bitrate_kbps = sample.bitrate_kbps;
+        entry.latest_rtt_us = sample.rtt_us;
+        entry.latest_rtt_p99_us = sample.rtt_p99_us;
+        entry.latest_loss_pct = sample.loss_pct;
+        entry.latest_decode_us = sample.decode_us;
+        entry.latest_frame_prep_us = sample.frame_prep_us;
+        entry.latest_frame_interval_us = sample.frame_interval_us;
+        entry.latest_encode_wait_us = sample.encode_wait_us;
+        entry.latest_send_us = sample.send_us;
+        entry.fec_recovered = sample.fec_recovered;
+        entry.frames_completed = frames_completed;
+        entry.frames_dropped = frames_dropped;
+        entry.keyframes = keyframes;
+        if push_history {
+            if entry.history_1s.len() >= USP_HISTORY_RING_CAPACITY {
+                let overflow = entry.history_1s.len() + 1 - USP_HISTORY_RING_CAPACITY;
+                entry.history_1s.drain(0..overflow);
+            }
+            entry.history_1s.push(sample);
+        }
+    }
+
+    /// Updates startup timing milestones for an existing USP stream.
+    pub fn update_startup_timing(
+        &self,
+        role: &str,
+        session_id: u64,
+        update: impl FnOnce(&mut UspStartupTiming),
+    ) {
+        let mut guard = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard
+            .iter_mut()
+            .rev()
+            .find(|s| s.role == role && s.session_id == session_id)
+        {
+            update(&mut entry.startup);
+            entry.updated_ts_ms = now_epoch_ms();
+        }
+    }
+
+    /// Marks an existing USP stream as finished while preserving its final metrics & 60s history.
+    pub fn mark_stream_stopped(&self, role: &str, session_id: u64, reason: Option<String>) {
+        let mut guard = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard
+            .iter_mut()
+            .rev()
+            .find(|s| s.role == role && s.session_id == session_id)
+        {
+            entry.active = false;
+            entry.updated_ts_ms = now_epoch_ms();
+            if reason.is_some() {
+                entry.stop_reason = reason;
+            }
+        }
+    }
+
+    pub fn snapshot_streams(&self) -> Vec<UspStreamDiagnostics> {
+        self.streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
 /// Serializable diagnostics snapshot exposed via `HubCommand::GetDiagnostics` and `IpcCommand::Diagnostics`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -103,6 +520,8 @@ pub struct DiagnosticsSnapshot {
     pub windows_elevated: WindowsElevatedInputStatus,
     pub log_file_path: Option<String>,
     pub peer_rtt: Vec<PeerRttStats>,
+    pub usp_streams: Vec<UspStreamDiagnostics>,
+    pub trace_status: TraceStatus,
     pub recent_events: Vec<FlightEvent>,
 }
 
@@ -129,6 +548,8 @@ impl DiagnosticsSnapshot {
             windows_elevated: WindowsElevatedInputStatus::default(),
             log_file_path: None,
             peer_rtt: Vec::new(),
+            usp_streams: Vec::new(),
+            trace_status: TraceStatus::default(),
             recent_events: Vec::new(),
         }
     }
@@ -498,6 +919,8 @@ impl FlightRecorder {
             windows_elevated: WindowsElevatedInputStatus::default(),
             log_file_path: None,
             peer_rtt,
+            usp_streams: Vec::new(),
+            trace_status: TraceStatus::default(),
             recent_events: self.events.iter().cloned().collect(),
         }
     }
@@ -590,5 +1013,77 @@ mod tests {
         let parsed: DiagnosticsSnapshot =
             serde_json::from_str(&json).expect("deserialize diagnostics");
         assert_eq!(parsed, snap);
+    }
+
+    #[test]
+    fn usp_diagnostics_registry_bounds_history_and_tracks_startup_and_trace() {
+        let reg = UspDiagnosticsRegistry::new();
+        reg.register_stream(UspStreamDiagnostics {
+            role: "receiver".to_owned(),
+            peer_id: "android-1".to_owned(),
+            session_id: 77,
+            transport: "UDP".to_owned(),
+            mode: "极速视频".to_owned(),
+            codec: "H264".to_owned(),
+            width: 864,
+            height: 1920,
+            ..UspStreamDiagnostics::default()
+        });
+        reg.update_startup_timing("receiver", 77, |s| {
+            s.offer_to_accept_ms = 42;
+            s.accept_to_first_frame_ms = 35;
+            s.offer_to_first_frame_ms = 77;
+        });
+        for sec in 0..80u64 {
+            reg.update_stream_sample(
+                "receiver",
+                77,
+                UspSecondSample {
+                    ts_ms: 1000 + sec * 1000,
+                    fps: 60.0,
+                    bitrate_kbps: 4500,
+                    rtt_us: 2100,
+                    decode_us: 1800,
+                    frame_prep_us: 250,
+                    frame_interval_us: 16_666,
+                    ..UspSecondSample::default()
+                },
+                sec + 1,
+                0,
+                1,
+                true,
+            );
+        }
+        let streams = reg.snapshot_streams();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].history_1s.len(), USP_HISTORY_RING_CAPACITY);
+        assert_eq!(streams[0].history_1s.first().unwrap().ts_ms, 21_000);
+        assert_eq!(streams[0].startup.offer_to_first_frame_ms, 77);
+
+        // Trace recorder stays inactive (0 samples) until explicitly started.
+        assert!(!reg.trace().is_active());
+        reg.trace().record(TraceSample {
+            kind: TraceEventKind::VideoRx,
+            frame_id: 1,
+            ..TraceSample::default()
+        });
+        assert!(reg.trace().snapshot_samples().is_empty());
+
+        let status = reg.trace().start(15);
+        assert!(status.active);
+        reg.trace().record(TraceSample {
+            kind: TraceEventKind::VideoRx,
+            session_id: 77,
+            frame_id: 2,
+            stage1_us: 1400,
+            stage2_us: 210,
+            interval_us: 16_500,
+            rtt_us: 2200,
+            ..TraceSample::default()
+        });
+        assert_eq!(reg.trace().snapshot_samples().len(), 1);
+        let stopped = reg.trace().stop();
+        assert!(!stopped.active);
+        assert_eq!(stopped.sample_count, 1);
     }
 }

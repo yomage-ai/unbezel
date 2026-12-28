@@ -60,7 +60,10 @@ use crate::{
         spawn_commit_incoming_file_push, spawn_serve_file_read, spawn_serve_remote_command,
     },
     table_drop::{DropReply, TableDrops},
-    telemetry::{ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder},
+    telemetry::{
+        ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder, TraceEventKind,
+        TraceSample, TraceStatus,
+    },
     usp_stream::{
         IncomingOfferParams, PreparedRemoteOffer, RemoteOfferParams, StartedLocalStream,
         StreamTelemetrySnapshot, UspCaptureMode, UspCursorUpdate, UspDecodedFrame,
@@ -493,6 +496,16 @@ pub enum HubCommand {
         include_logs: bool,
         log_limit: u32,
         reply: oneshot::Sender<Result<RemoteDiagnosticsResponse, String>>,
+    },
+    StartTrace {
+        duration_secs: u64,
+        reply: oneshot::Sender<TraceStatus>,
+    },
+    StopTrace {
+        reply: oneshot::Sender<TraceStatus>,
+    },
+    GetTraceSamples {
+        reply: oneshot::Sender<(TraceStatus, Vec<TraceSample>)>,
     },
     /// Starts a 0-RTT USP live screen stream (`target: None` = local loopback self-test,
     /// `target: Some(peer)` = remote peer over mTLS QUIC control + encrypted UDP).
@@ -1337,6 +1350,30 @@ impl DeskHubClient {
             .map_err(|_| "hub closed before local logs reply".to_owned())
     }
 
+    pub async fn start_trace(&self, duration_secs: u64) -> Result<TraceStatus, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::StartTrace {
+            duration_secs,
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "hub closed before start_trace reply".to_owned())
+    }
+
+    pub async fn stop_trace(&self) -> Result<TraceStatus, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::StopTrace { reply: tx })?;
+        rx.await
+            .map_err(|_| "hub closed before stop_trace reply".to_owned())
+    }
+
+    pub async fn trace_samples(&self) -> Result<(TraceStatus, Vec<TraceSample>), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::GetTraceSamples { reply: tx })?;
+        rx.await
+            .map_err(|_| "hub closed before trace_samples reply".to_owned())
+    }
+
     pub async fn remote_diagnostics(
         &self,
         target: DeviceId,
@@ -1865,12 +1902,13 @@ impl DeskHubRuntime {
             active_cmd_cancels: Arc::new(Mutex::new(HashMap::new())),
             agent_lease_until: None,
             flight: FlightRecorder::with_default_capacity(),
-            log_store,
+            log_store: Arc::clone(&log_store),
             perf_state: PerfLogState::new(now),
             usp_streams: {
                 let mut mgr = UspStreamManager::new(notify_tx.clone());
                 mgr.set_use_null_audio_sink(use_null_audio_sink);
                 mgr.set_wan_config(wan_stun_server, wan_relay_server);
+                mgr.set_log_store(log_store);
                 mgr
             },
             last_local_cursor_px: None,
@@ -2743,6 +2781,16 @@ impl DeskHubRuntime {
         };
         self.flight.inc_datagrams_rx_by(merged as u64);
         self.flight.record_pointer_rx(merged, gap_ms);
+        if self.usp_streams.diag().trace().is_active() {
+            self.usp_streams.diag().trace().record(TraceSample {
+                ts_ms: 0,
+                kind: TraceEventKind::InputPointerRx,
+                peer_id: Some(peer_id.as_str().to_owned()),
+                bytes: u32::try_from(merged).unwrap_or(u32::MAX),
+                interval_us: gap_ms.unwrap_or(0).saturating_mul(1_000),
+                ..TraceSample::default()
+            });
+        }
         if !allows_motion || !self.authorize_input_event(peer_id, true) {
             return;
         }
@@ -4036,6 +4084,34 @@ impl DeskHubRuntime {
             HubCommand::GetLocalLogs { limit, reply } => {
                 let _ = reply.send(self.log_store.recent(limit));
             }
+            HubCommand::StartTrace {
+                duration_secs,
+                reply,
+            } => {
+                let status = self.usp_streams.diag().trace().start(duration_secs);
+                self.log_store.record(
+                    "info",
+                    "diag",
+                    format!("started latency trace recording ({duration_secs}s)"),
+                );
+                let _ = reply.send(status);
+            }
+            HubCommand::StopTrace { reply } => {
+                let status = self.usp_streams.diag().trace().stop();
+                self.log_store.record(
+                    "info",
+                    "diag",
+                    format!(
+                        "stopped latency trace recording ({} samples)",
+                        status.sample_count
+                    ),
+                );
+                let _ = reply.send(status);
+            }
+            HubCommand::GetTraceSamples { reply } => {
+                let trace = self.usp_streams.diag().trace();
+                let _ = reply.send((trace.status(), trace.snapshot_samples()));
+            }
             HubCommand::GetRemoteDiagnostics {
                 target,
                 include_logs,
@@ -5256,6 +5332,8 @@ impl DeskHubRuntime {
             .log_store
             .file_path()
             .map(|p| p.display().to_string());
+        snap.usp_streams = self.usp_streams.diag().snapshot_streams();
+        snap.trace_status = self.usp_streams.diag().trace().status();
         snap
     }
 
@@ -7378,6 +7456,15 @@ impl DeskHubRuntime {
                         self.flight.inc_datagrams_tx();
                         if is_pointer {
                             self.flight.inc_pointer_tx();
+                            if self.usp_streams.diag().trace().is_active() {
+                                self.usp_streams.diag().trace().record(TraceSample {
+                                    ts_ms: 0,
+                                    kind: TraceEventKind::InputPointerTx,
+                                    peer_id: Some(target.as_str().to_owned()),
+                                    rtt_us: peer.session.rtt().as_micros() as u64,
+                                    ..TraceSample::default()
+                                });
+                            }
                         }
                     } else {
                         self.flight.inc_datagrams_tx_error();

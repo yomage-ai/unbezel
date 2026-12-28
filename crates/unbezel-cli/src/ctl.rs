@@ -32,6 +32,8 @@ pub(crate) fn run_ctl_command(args: &[String]) {
         "status" => rt.block_on(cmd_status(&args[1..])),
         "diagnostics" => rt.block_on(cmd_diagnostics(&args[1..])),
         "logs" => rt.block_on(cmd_logs(&args[1..])),
+        "export-diag" => rt.block_on(cmd_export_diag(&args[1..])),
+        "trace" => rt.block_on(cmd_trace(&args[1..])),
         "discovered" => rt.block_on(cmd_discovered(&args[1..])),
         "listen" => rt.block_on(cmd_listen(&args[1..])),
         "disconnect" => rt.block_on(cmd_disconnect(&args[1..])),
@@ -78,6 +80,10 @@ fn print_ctl_help() {
          \x20 diagnostics [--target local|peer|<id>]          Inspect Unbezel flight recorder counters, RTT & input perf telemetry (JSON)\n\
          \x20 logs [--target local|peer|<id>] [--limit <n>] [--no-diagnostics]\n\
          \x20                                                 Fetch strictly Unbezel-only diagnostic logs & perf telemetry (JSON)\n\
+         \x20 export-diag [--target <id>] [--out <file.zip>] [--trace-secs <1..60>] [--limit <n>]\n\
+         \x20                                                 Export dual-side network, USP latency & log diagnostic bundle (.zip)\n\
+         \x20 trace [--start|--stop|--status] [--secs <1..60>]\n\
+         \x20                                                 Record or inspect high-frequency per-frame & pointer latency traces\n\
          \x20 discovered                                      List LAN peers discovered via mDNS + UDP beacon\n\
          \x20 capabilities [--target local|<id>|ssh:<host>]   Inspect granular capabilities & denial reasons\n\
          \x20 policy [--screenshot true|false] [--input ...] [--clipboard ...] [--file-read ...] [--file-write ...]\n\
@@ -166,6 +172,71 @@ async fn cmd_logs(args: &[String]) -> Result<(), String> {
     )
     .await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_trace(args: &[String]) -> Result<(), String> {
+    let caller = cli_caller(args);
+    let stop = args.iter().any(|a| a == "--stop");
+    let status_only = args.iter().any(|a| a == "--status");
+    let secs = parse_flag(args, "--secs")
+        .map(|s| s.parse::<u64>().map_err(|e| format!("invalid --secs: {e}")))
+        .transpose()?;
+    let cmd = if stop {
+        IpcCommand::TraceStop
+    } else if status_only {
+        IpcCommand::TraceSnapshot
+    } else {
+        IpcCommand::TraceStart {
+            duration_secs: Some(secs.unwrap_or(15).clamp(1, 60)),
+        }
+    };
+    let val = call_daemon_as(cmd, caller, None).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_export_diag(args: &[String]) -> Result<(), String> {
+    let caller = cli_caller(args);
+    let target = parse_flag(args, "--target");
+    let out_path = parse_flag(args, "--out");
+    let limit = parse_flag(args, "--limit")
+        .map(|s| s.parse::<usize>().map_err(|e| format!("invalid --limit: {e}")))
+        .transpose()?;
+    if let Some(secs_str) = parse_flag(args, "--trace-secs") {
+        let secs = secs_str
+            .parse::<u64>()
+            .map_err(|e| format!("invalid --trace-secs: {e}"))?
+            .clamp(1, 60);
+        let _ = call_daemon_as(
+            IpcCommand::TraceStart {
+                duration_secs: Some(secs),
+            },
+            caller.clone(),
+            None,
+        )
+        .await?;
+        eprintln!("Recording latency trace for {secs}s...");
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        let _ = call_daemon_as(IpcCommand::TraceStop, caller.clone(), None).await;
+    }
+    let val = call_daemon_as(
+        IpcCommand::ExportDiagnostics {
+            target,
+            out_path,
+            log_limit: limit,
+        },
+        caller,
+        None,
+    )
+    .await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 

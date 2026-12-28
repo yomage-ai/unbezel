@@ -37,7 +37,7 @@ use std::{
 use serde_json::{Value, json};
 use unbezel_platform::{
     EncodedVideoCodec, EncodedVideoFrame, EncodedVideoStreamConfig, EncodedVideoStreamHandle,
-    PlatformError,
+    EncodedVideoStreamInfo, PlatformError,
 };
 
 /// Binary frame header size in bytes (`len + flags + width + height + pts_us`).
@@ -82,6 +82,7 @@ pub(crate) struct DaemonVideoStream<R: Read + TimeoutStream + Send, W: Write + S
     codec: EncodedVideoCodec,
     width: u32,
     height: u32,
+    info: EncodedVideoStreamInfo,
     stopped: AtomicBool,
 }
 
@@ -159,6 +160,30 @@ impl<R: Read + TimeoutStream + Send, W: Write + Send> DaemonVideoStream<R, W> {
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&h| h >= 64)
             .unwrap_or(config.height);
+        let info = EncodedVideoStreamInfo {
+            encoder_name: resp
+                .get("encoder_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            mirror_backend: resp
+                .get("mirror_backend")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            low_latency_active: resp
+                .get("low_latency")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            codec_setup_ms: resp
+                .get("codec_setup_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            mirror_setup_ms: resp
+                .get("mirror_setup_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        };
 
         Ok(Self {
             reader: buf_reader,
@@ -166,6 +191,7 @@ impl<R: Read + TimeoutStream + Send, W: Write + Send> DaemonVideoStream<R, W> {
             codec: negotiated_codec,
             width,
             height,
+            info,
             stopped: AtomicBool::new(false),
         })
     }
@@ -217,6 +243,10 @@ impl<R: Read + TimeoutStream + Send, W: Write + Send> EncodedVideoStreamHandle
 
     fn negotiated_dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    fn stream_info(&self) -> Option<EncodedVideoStreamInfo> {
+        Some(self.info.clone())
     }
 
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<EncodedVideoFrame>, PlatformError> {
@@ -462,7 +492,7 @@ mod tests {
             assert_eq!(req["width"], 864);
             assert_eq!(req["height"], 1920);
 
-            let ack = r#"{"ok":true,"codec":"h264","width":864,"height":1920}"#;
+            let ack = r#"{"ok":true,"codec":"h264","width":864,"height":1920,"encoder_name":"c2.qti.avc.encoder","mirror_backend":"display_manager","low_latency":true,"codec_setup_ms":18,"mirror_setup_ms":11}"#;
             sock.write_all(format!("{ack}\n").as_bytes()).unwrap();
             sock.flush().unwrap();
 
@@ -518,6 +548,12 @@ mod tests {
             },
         )
         .unwrap();
+        let info = handle.stream_info().expect("stream_info populated");
+        assert_eq!(info.encoder_name, "c2.qti.avc.encoder");
+        assert_eq!(info.mirror_backend, "display_manager");
+        assert!(info.low_latency_active);
+        assert_eq!(info.codec_setup_ms, 18);
+        assert_eq!(info.mirror_setup_ms, 11);
 
         assert_eq!(handle.negotiated_codec(), EncodedVideoCodec::H264);
         assert_eq!(handle.negotiated_dimensions(), (864, 1920));
