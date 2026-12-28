@@ -39,10 +39,15 @@ use crate::remote_viewer::{
 };
 use crate::state::AppSnapshot;
 
-/// Slide-in motion duration (DESIGN.md: 220 ms expand baseline).
+/// Slide-in motion duration for full-display desktop slide (DESIGN.md: 220 ms expand baseline).
 pub(crate) const SLIDE_IN_SECS: f32 = 0.22;
-/// Slide-out motion duration (DESIGN.md: 190 ms collapse baseline).
+/// Slide-out motion duration for full-display desktop slide (DESIGN.md: 190 ms collapse baseline).
 pub(crate) const SLIDE_OUT_SECS: f32 = 0.19;
+/// Snappier slide-in / slide-out motion durations for compact Phone Drawer sheets.
+pub(crate) const PHONE_DRAWER_SLIDE_IN_SECS: f32 = 0.13;
+pub(crate) const PHONE_DRAWER_SLIDE_OUT_SECS: f32 = 0.12;
+/// How long a collapsed Phone Drawer keeps its USP stream warm in the background for 0ms re-open.
+pub(crate) const PHONE_DRAWER_KEEP_WARM_MS: u64 = 20_000;
 /// Smooth HUD capsule reveal/hide duration (DESIGN.md: 150 ms interaction baseline).
 const HUD_REVEAL_SECS: f32 = 0.15;
 /// Grace delay before auto-hiding the top-center HUD capsule once pointer leaves its zone.
@@ -511,6 +516,17 @@ impl SlideViewportState {
         }
     }
 
+    /// Peer ID of a hidden keep-warm USP stream parked after Phone Drawer auto-collapse.
+    pub(crate) fn parked_peer_id(&self) -> Option<&str> {
+        if self.is_visible() || !self.viewer.is_usp_active() {
+            return None;
+        }
+        match &self.target {
+            Some(UiTarget::Peer(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
     /// Attaches to the hub-initiated 0-RTT pre-warmed USP stream (`USP_PREWARM_REQUEST_ID`) while
     /// pushing against a `SlideScreen` edge (`EdgeApproach` `progress >= 0.25`) without issuing a
     /// duplicate `StartUspStream` command.
@@ -746,6 +762,36 @@ impl SlideViewportState {
         cmds
     }
 
+    /// Hides a collapsed Phone Drawer while keeping its USP live stream & latest decoded frame
+    /// warm in standby for [`PHONE_DRAWER_KEEP_WARM_MS`] so re-approaching the edge opens in 0 ms.
+    pub(crate) fn park_hidden_keep_warm(&mut self) -> Vec<UiCommand> {
+        let mut cmds = self.viewer.release_all_control_now();
+        if let Some(session_id) = self.viewer.active_stream_session_id {
+            cmds.push(UiCommand::ParkSlideStreamKeepWarm {
+                session_id,
+                timeout_ms: PHONE_DRAWER_KEEP_WARM_MS,
+            });
+        }
+        self.phase = SlidePhase::Hidden;
+        self.phone_pinned = false;
+        self.drawer_opened_at = None;
+        self.drawer_pointer_seen = false;
+        self.drawer_leave_since = None;
+        self.anim_t = 0.0;
+        self.local_snapshot = None;
+        self.hud_revealed = false;
+        self.hud_reveal_t = 0.0;
+        self.hud_hide_at = None;
+        self.popover_open = false;
+        self.ime_open = false;
+        self.hotkeys_open = false;
+        self.esc_last_pressed_at = None;
+        self.return_edge_armed = false;
+        self.return_edge_dwell_since = None;
+        self.placed = false;
+        cmds
+    }
+
     /// Fully resets the slide viewport, releasing inputs and stopping any active USP stream.
     pub(crate) fn reset(&mut self) -> Vec<UiCommand> {
         let mut cmds = self.viewer.release_all_control_now();
@@ -831,12 +877,17 @@ impl SlideViewportState {
         self.last_frame_at = now;
         let mut animating = false;
 
+        let (slide_in_secs, slide_out_secs) = match self.presentation {
+            SlidePresentation::FullDisplay => (SLIDE_IN_SECS, SLIDE_OUT_SECS),
+            SlidePresentation::PhoneDrawer => (PHONE_DRAWER_SLIDE_IN_SECS, PHONE_DRAWER_SLIDE_OUT_SECS),
+        };
+
         match self.phase {
             SlidePhase::Hidden => {
                 self.anim_t = 0.0;
             }
             SlidePhase::SlidingIn => {
-                self.anim_t = (self.anim_t + dt / SLIDE_IN_SECS).min(1.0);
+                self.anim_t = (self.anim_t + dt / slide_in_secs).min(1.0);
                 if self.anim_t >= 0.998 {
                     self.anim_t = 1.0;
                     self.phase = SlidePhase::Active;
@@ -848,7 +899,7 @@ impl SlideViewportState {
                 self.anim_t = 1.0;
             }
             SlidePhase::SlidingOut => {
-                self.anim_t = (self.anim_t - dt / SLIDE_OUT_SECS).max(0.0);
+                self.anim_t = (self.anim_t - dt / slide_out_secs).max(0.0);
                 if self.anim_t <= 0.002 {
                     self.anim_t = 0.0;
                     self.phase = SlidePhase::Hidden;
@@ -1428,6 +1479,8 @@ fn render_phone_drawer_viewport(
 
     let (dx, dy) = compute_phone_drawer_slide_offset(state.edge, win_w, win_h, state.anim_t);
     let is_animating = state.anim_t < 0.998;
+    let pointer_blocked_by_slide =
+        state.phase == SlidePhase::SlidingOut || state.anim_t < 0.45;
     let theme = ui.theme();
     let pill_theme = Theme {
         radius: 10.0,
@@ -1452,7 +1505,7 @@ fn render_phone_drawer_viewport(
     let mut collapse_clicked = false;
     let mut handoff_clicked = false;
     let mut overlay_rects: Vec<Rect> = Vec::new();
-    let pointer_blocked = is_animating
+    let pointer_blocked = pointer_blocked_by_slide
         || state.popover_open
         || state.hotkeys_open
         || (state.viewer.ime_open
@@ -2748,5 +2801,58 @@ mod tests {
         assert!(standalone.always_on_top);
         assert_eq!(standalone.active_stream_session_id, Some(55));
         assert_eq!(app.state.presentation, SlidePresentation::FullDisplay);
+    }
+
+    #[test]
+    fn phone_drawer_keep_warm_parks_stream_and_reopens_with_zero_cold_start() {
+        let peer = UiTarget::Peer("pixel-9".into());
+        let monitor = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let t0 = Instant::now();
+        let mut st = SlideViewportState::default();
+
+        let _ = st.begin_slide_in_with_hub_stream(peer.clone(), Edge::Right, monitor, 0, t0);
+        st.configure_presentation(SlidePresentation::PhoneDrawer, 0.45, 0.5, t0);
+        st.on_usp_started(
+            unbezel_runtime::USP_PREWARM_REQUEST_ID,
+            91,
+            &peer,
+            UspStreamMode::UltraLowLatencyVideo,
+        );
+        st.on_usp_frame(make_frame(
+            peer.clone(),
+            unbezel_runtime::USP_PREWARM_REQUEST_ID,
+            91,
+            576,
+            1280,
+        ));
+        st.phase = SlidePhase::Active;
+        st.anim_t = 1.0;
+
+        // Auto-collapse parks the stream in keep-warm standby without stopping USP.
+        let park_cmds = st.park_hidden_keep_warm();
+        assert!(!st.is_visible());
+        assert_eq!(st.parked_peer_id(), Some("pixel-9"));
+        assert!(st.viewer.last_frame.is_some());
+        assert!(park_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::ParkSlideStreamKeepWarm {
+                session_id: 91,
+                timeout_ms: PHONE_DRAWER_KEEP_WARM_MS,
+            }
+        )));
+        assert!(!park_cmds.iter().any(|c| matches!(c, UiCommand::StopUspStream { .. })));
+
+        // Re-entering the edge reuses the parked live stream + frame immediately (0ms prewarm hit).
+        let reopen_cmds = st.begin_slide_in_with_hub_stream(
+            peer,
+            Edge::Right,
+            monitor,
+            0,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(st.is_visible());
+        assert_eq!(st.viewer.active_stream_session_id, Some(91));
+        assert!(st.viewer.last_frame.is_some());
+        assert!(!reopen_cmds.iter().any(|c| matches!(c, UiCommand::StartUspStream { .. })));
     }
 }

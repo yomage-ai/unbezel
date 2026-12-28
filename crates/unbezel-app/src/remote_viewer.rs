@@ -2834,13 +2834,16 @@ fn handle_frame_surface_pointer(
         .unwrap_or((frame.logical_origin_x, frame.logical_origin_y));
 
     // Real-time continuous pointer warp (hover & drag, throttled to ~125 Hz with sub-pixel dedup).
+    // For phone peers (Android/iOS), the desktop viewport already draws a zero-latency local cursor;
+    // suppress passive hover warps so Android doesn't redraw an Accessibility overlay cursor and
+    // bounce a 50ms-lagging ghost cursor back over the video stream. Keep full-rate warps on drag.
     let moved_enough = viewer.last_pointer_warp_pos.is_none_or(|(px, py)| {
         (rx - px).abs() >= POINTER_WARP_MIN_DELTA_PX || (ry - py).abs() >= POINTER_WARP_MIN_DELTA_PX
     });
     let throttle_elapsed = viewer
         .last_pointer_warp_at
         .is_none_or(|t| now.saturating_duration_since(t) >= POINTER_WARP_MIN_INTERVAL);
-    if mapped.is_some() && moved_enough && (throttle_elapsed || active_drag) {
+    if mapped.is_some() && moved_enough && (throttle_elapsed || active_drag) && (!is_phone || active_drag) {
         viewer.last_pointer_warp_at = Some(now);
         viewer.last_pointer_warp_pos = Some((rx, ry));
         commands.push(UiCommand::RemotePointerMove {
@@ -4487,6 +4490,46 @@ mod tests {
             )),
             "right-click on phone surface should not send desktop right-click"
         );
+
+        // Hovering over the phone surface must NOT spam passive RemotePointerMove (prevents
+        // Android Accessibility overlay redraw lag), while active left-button drag MUST transmit
+        // real-time RemotePointerMove coordinates.
+        app.commands.clear();
+        ctx.input.pointer = Some((cx + 12.0, cy + 8.0));
+        ctx.input.down = false;
+        ctx.input.pressed = false;
+        ctx.input.released = false;
+        ctx.frame(&mut surface, &mut app);
+        assert!(
+            !app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::RemotePointerMove { .. })),
+            "passive hover on phone viewport must not emit RemotePointerMove, got: {:?}",
+            app.commands
+        );
+
+        app.commands.clear();
+        ctx.input.pointer = Some((cx + 12.0, cy + 8.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.viewer.drag_left_down);
+
+        app.commands.clear();
+        ctx.input.pointer = Some((cx + 36.0, cy + 28.0));
+        ctx.input.pressed = false;
+        ctx.input.down = true;
+        ctx.frame(&mut surface, &mut app);
+        assert!(
+            app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::RemotePointerMove { .. })),
+            "active drag on phone viewport must emit RemotePointerMove, got: {:?}",
+            app.commands
+        );
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut surface, &mut app);
     }
 
     #[test]

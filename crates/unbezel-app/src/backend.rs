@@ -506,6 +506,14 @@ pub(crate) enum UiCommand {
     StopUspStream {
         session_id: Option<u64>,
     },
+    /// Arms a bounded keep-warm standby timer for a hidden Phone Drawer stream so rapid re-entry
+    /// renders frame 0 instantaneously while guaranteeing clean teardown after `timeout_ms`.
+    ParkSlideStreamKeepWarm {
+        session_id: u64,
+        timeout_ms: u64,
+    },
+    /// Cancels any armed keep-warm standby timer once the stream is resumed or handed off.
+    CancelSlideStreamKeepWarm,
     SetUspAudioMuted {
         session_id: Option<u64>,
         muted: bool,
@@ -866,6 +874,7 @@ struct BackendState {
     cached_release: Option<AvailableRelease>,
     update_in_flight: bool,
     update_channel: String,
+    keep_warm_deadline: Option<(u64, time::Instant)>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 }
 
@@ -1057,6 +1066,7 @@ async fn run_backend(
         cached_release: None,
         update_in_flight: false,
         update_channel: "stable".into(),
+        keep_warm_deadline: None,
         internal_tx,
     };
 
@@ -1102,6 +1112,20 @@ async fn run_backend(
             }
             Some(ev) = internal_rx.recv() => {
                 handle_internal_event(&mut st, ev).await;
+            }
+            () = async {
+                if let Some((_, deadline)) = st.keep_warm_deadline {
+                    time::sleep_until(deadline).await;
+                }
+            }, if st.keep_warm_deadline.is_some() => {
+                if let Some((sid, _)) = st.keep_warm_deadline.take()
+                    && let Some(ref hub) = st.hub_client
+                {
+                    let _ = hub.stop_usp_stream(
+                        Some(sid),
+                        Some("keep-warm idle expired".to_owned()),
+                    );
+                }
             }
             _ = update_tick.tick(), if st.config.auto_check_updates => {
                 if !st.update_in_flight && !st.updating_for_restart {
@@ -3141,6 +3165,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             });
         }
         UiCommand::StopSession => {
+            st.keep_warm_deadline = None;
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.stop_usp_stream(None, Some("session stopped".to_owned()));
             }
@@ -3231,6 +3256,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             display_index,
             enable_audio,
         } => {
+            st.keep_warm_deadline = None;
             handle_start_usp_stream(
                 st,
                 request_id,
@@ -3242,9 +3268,23 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             );
         }
         UiCommand::StopUspStream { session_id } => {
+            st.keep_warm_deadline = None;
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.stop_usp_stream(session_id, Some("viewer stopped".to_owned()));
             }
+        }
+        UiCommand::ParkSlideStreamKeepWarm {
+            session_id,
+            timeout_ms,
+        } => {
+            let clamped = timeout_ms.clamp(1_000, 60_000);
+            st.keep_warm_deadline = Some((
+                session_id,
+                time::Instant::now() + Duration::from_millis(clamped),
+            ));
+        }
+        UiCommand::CancelSlideStreamKeepWarm => {
+            st.keep_warm_deadline = None;
         }
         UiCommand::SetUspAudioMuted { session_id, muted } => {
             if let Some(ref hub) = st.hub_client {
@@ -4797,6 +4837,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 edge,
                 monitor_index,
             } => {
+                st.keep_warm_deadline = None;
                 let _ = st.proxy.send_event(UiPushEvent::SlideFocusEntered {
                     device_id: device_id.as_str().to_owned(),
                     edge,
@@ -5246,6 +5287,12 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 reason,
                 is_error,
             } => {
+                if st
+                    .keep_warm_deadline
+                    .is_some_and(|(sid, _)| session_id == 0 || sid == session_id)
+                {
+                    st.keep_warm_deadline = None;
+                }
                 let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
                 let label = ui_target.display_label(st.local_device.id.as_str()).to_owned();
                 let display_reason = if is_error {

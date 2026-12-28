@@ -329,4 +329,22 @@ class AndroidRemoteControlModeTest {
         )
         assertEquals(formatted, withErr.summaryText)
     }
+
+    @Test
+    fun daemonUpgradeDetectionAndEncoderLatencyFallbackProfilesAreWellOrdered() {
+        val oldDaemon = EnhancedShellManager.DaemonPingInfo(uid = 2000, versionCode = 225, daemonProtocol = 0)
+        val currentDaemon = EnhancedShellManager.DaemonPingInfo(uid = 2000, versionCode = 230, daemonProtocol = 2)
+        val missingVer = EnhancedShellManager.DaemonPingInfo(uid = 2000, versionCode = 0, daemonProtocol = 0)
+        assertTrue(EnhancedShellManager.needsDaemonUpgrade(oldDaemon, currentVersionCode = 230))
+        assertTrue(EnhancedShellManager.needsDaemonUpgrade(missingVer, currentVersionCode = 230))
+        assertFalse(EnhancedShellManager.needsDaemonUpgrade(currentDaemon, currentVersionCode = 230))
+
+        // Verify progressive fallback separates KEY_LATENCY=0 from KEY_LOW_LATENCY=1 + KEY_MAX_B_FRAMES=0.
+        val profiles = DaemonVideoStreamer.ENCODER_LATENCY_PROFILES
+        assertEquals(4, profiles.size)
+        assertTrue(profiles[0].lowLatency && profiles[0].setLatencyZero && profiles[0].setMaxBFramesZero)
+        assertTrue(profiles[1].lowLatency && !profiles[1].setLatencyZero && profiles[1].setMaxBFramesZero)
+        assertTrue(!profiles[2].lowLatency && profiles[2].setPriorityZero && profiles[2].setMaxBFramesZero)
+        assertTrue(!profiles[3].lowLatency && !profiles[3].setPriorityZero && !profiles[3].setMaxBFramesZero)
+    }
 }

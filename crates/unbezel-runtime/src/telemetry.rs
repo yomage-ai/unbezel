@@ -126,6 +126,8 @@ pub struct UspSecondSample {
 pub struct UspStartupTiming {
     /// Receiver: `StreamOffer` sent -> `StreamAccept` received (QUIC RTT + remote encoder setup).
     pub offer_to_accept_ms: u64,
+    /// Receiver: local hardware decoder + audio sink acquisition/setup duration (ms).
+    pub receiver_decoder_setup_ms: u64,
     /// Receiver: `StreamAccept` received -> first decoded visual frame ready.
     pub accept_to_first_frame_ms: u64,
     /// Receiver: total `StreamOffer` sent -> first decoded visual frame ready.
@@ -408,7 +410,7 @@ impl UspDiagnosticsRegistry {
         &self,
         role: &str,
         session_id: u64,
-        sample: UspSecondSample,
+        mut sample: UspSecondSample,
         frames_completed: u64,
         frames_dropped: u64,
         keyframes: u64,
@@ -425,11 +427,13 @@ impl UspDiagnosticsRegistry {
         else {
             return;
         };
-        entry.updated_ts_ms = if sample.ts_ms > 0 {
+        let ts_ms = if sample.ts_ms > 0 {
             sample.ts_ms
         } else {
             now_epoch_ms()
         };
+        sample.ts_ms = ts_ms;
+        entry.updated_ts_ms = ts_ms;
         entry.latest_fps = sample.fps;
         entry.latest_bitrate_kbps = sample.bitrate_kbps;
         entry.latest_rtt_us = sample.rtt_us;
@@ -1085,5 +1089,25 @@ mod tests {
         let stopped = reg.trace().stop();
         assert!(!stopped.active);
         assert_eq!(stopped.sample_count, 1);
+
+        // Passing ts_ms == 0 must stamp current epoch ms on the stored history sample.
+        reg.update_stream_sample(
+            "receiver",
+            77,
+            UspSecondSample {
+                ts_ms: 0,
+                fps: 59.5,
+                ..UspSecondSample::default()
+            },
+            100,
+            0,
+            2,
+            true,
+        );
+        let latest = reg.snapshot_streams();
+        assert!(
+            latest[0].history_1s.last().unwrap().ts_ms > 0,
+            "history_1s sample ts_ms must be stamped automatically when 0"
+        );
     }
 }

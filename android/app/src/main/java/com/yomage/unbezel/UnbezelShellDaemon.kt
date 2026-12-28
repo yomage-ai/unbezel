@@ -152,6 +152,7 @@ object UnbezelShellDaemon {
                     put("uid", Process.myUid())
                     put("pid", Process.myPid())
                     put("version", BuildConfig.VERSION_CODE)
+                    put("daemon_protocol", 2)
                     put("video_stream", true)
                     put("input_session", true)
                 }

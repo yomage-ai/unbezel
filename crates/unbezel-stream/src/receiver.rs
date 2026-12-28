@@ -603,6 +603,13 @@ impl UspReceiver {
         self.transport.shutdown();
     }
 
+    /// Shuts down the transport, flushes the hardware video decoder, and returns it for warm
+    /// reuse by subsequent stream sessions (avoiding cold D3D11/MF/VideoToolbox setup latency).
+    pub fn into_decoder(mut self) -> Option<Box<dyn HardwareVideoDecoder>> {
+        self.shutdown();
+        self.video_decoder.take()
+    }
+
     fn drain_available_packets(&mut self) -> StreamResult<()> {
         let mut batch = std::mem::take(&mut self.rx_batch);
         batch.clear();

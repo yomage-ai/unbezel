@@ -226,6 +226,7 @@ struct UnbezelApp {
     last_diag_export: Option<DiagnosticBundleReport>,
     trace_status: TraceStatus,
     edge_approach_started: Option<(String, Instant)>,
+    recent_edge_approach_ended: Option<(String, Instant, Instant)>,
     pending_slide_startup: Option<(String, Instant, u64)>,
 
     // Granular Permission Policy form (live-synced when backend policy changes)
@@ -335,6 +336,7 @@ impl UnbezelApp {
             last_diag_export: None,
             trace_status: TraceStatus::default(),
             edge_approach_started: None,
+            recent_edge_approach_ended: None,
             pending_slide_startup: None,
             policy_draft: PermissionPolicy::default(),
             policy_roots_input: String::new(),
@@ -415,6 +417,7 @@ impl UnbezelApp {
     }
 
     fn handoff_slide_to_viewer(&mut self) {
+        self.send(UiCommand::CancelSlideStreamKeepWarm);
         for cmd in self.slide_viewport.handoff_to_viewer(&mut self.viewer) {
             self.send(cmd);
         }
@@ -526,6 +529,7 @@ impl UnbezelApp {
                 } => {
                     let bounds = self.local_monitor_bounds(monitor_index);
                     if progress > 0.0 && !self.slide_viewport.is_visible() {
+                        self.recent_edge_approach_ended = None;
                         let same_peer = self
                             .edge_approach_started
                             .as_ref()
@@ -534,8 +538,10 @@ impl UnbezelApp {
                             self.edge_approach_started =
                                 Some((device_id.clone(), Instant::now()));
                         }
-                    } else if progress <= 0.0 {
-                        self.edge_approach_started = None;
+                    } else if progress <= 0.0
+                        && let Some((id, started)) = self.edge_approach_started.take()
+                    {
+                        self.recent_edge_approach_ended = Some((id, started, Instant::now()));
                     }
                     if self.slide_viewport.is_visible() {
                         self.edge_glow.progress = 0.0;
@@ -597,13 +603,26 @@ impl UnbezelApp {
                         }
                     }
                     let now = Instant::now();
-                    let edge_to_enter_ms = self
+                    self.send(UiCommand::CancelSlideStreamKeepWarm);
+                    let approach_t0 = self
                         .edge_approach_started
                         .take()
                         .filter(|(id, _)| id == &device_id)
-                        .map_or(0, |(_, t0)| {
-                            u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+                        .map(|(_, t0)| t0)
+                        .or_else(|| {
+                            self.recent_edge_approach_ended
+                                .take()
+                                .filter(|(id, _, ended)| {
+                                    id == &device_id
+                                        && now.saturating_duration_since(*ended)
+                                            <= Duration::from_millis(250)
+                                })
+                                .map(|(_, t0, _)| t0)
                         });
+                    let edge_to_enter_ms = approach_t0.map_or(0, |t0| {
+                        u64::try_from(now.saturating_duration_since(t0).as_millis())
+                            .unwrap_or(u64::MAX)
+                    });
                     for cmd in self.slide_viewport.begin_slide_in_with_hub_stream(
                         target.clone(),
                         edge,
@@ -1141,7 +1160,9 @@ impl UnbezelApp {
     }
 
     fn open_remote_viewer(&mut self, id: &str) {
-        if self.slide_viewport.is_visible() && self.slide_viewport.active_peer_id() == Some(id) {
+        if (self.slide_viewport.is_visible() && self.slide_viewport.active_peer_id() == Some(id))
+            || self.slide_viewport.parked_peer_id() == Some(id)
+        {
             self.handoff_slide_to_viewer();
             return;
         }
@@ -1163,6 +1184,10 @@ impl UnbezelApp {
                     device_id: local_id,
                 });
             }
+            for cmd in self.slide_viewport.reset() {
+                self.send(cmd);
+            }
+        } else if self.slide_viewport.parked_peer_id().is_some() {
             for cmd in self.slide_viewport.reset() {
                 self.send(cmd);
             }
@@ -5498,7 +5523,24 @@ impl UnbezelApp {
             self.handoff_slide_to_viewer();
             ui.close_window();
         } else if actions.close_viewport {
-            for cmd in self.slide_viewport.reset() {
+            let keep_warm_phone = self.slide_viewport.presentation
+                == SlidePresentation::PhoneDrawer
+                && self.slide_viewport.viewer.is_usp_active()
+                && matches!(
+                    self.slide_viewport.target.as_ref(),
+                    Some(UiTarget::Peer(id))
+                        if self
+                            .snap
+                            .connected_peers
+                            .iter()
+                            .any(|p| p.device.id.as_str() == id && p.connected)
+                );
+            let cmds = if keep_warm_phone {
+                self.slide_viewport.park_hidden_keep_warm()
+            } else {
+                self.slide_viewport.reset()
+            };
+            for cmd in cmds {
                 self.send(cmd);
             }
             self.sync_tray_menu();
@@ -8005,5 +8047,56 @@ mod tests {
         assert!(app.viewer.always_on_top);
         assert!(app.open_viewer_requested);
         assert_eq!(app.viewer.target, Some(UiTarget::Peer("pixel-9".into())));
+    }
+
+    #[test]
+    fn edge_approach_zero_before_slide_enter_preserves_edge_to_enter_timing() {
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+
+        let (sink, rx) = UiEventSink::new();
+        let (tx, _cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink.clone());
+        let local_display = DisplaySpec::from_diagonal_inches(1440, 900, 14.2, 2.0);
+        app.snap.local_device = Some(DeviceInfo::new(
+            DeviceId::new("mac-local"),
+            "MacBook",
+            Platform::MacOs,
+            DeviceRole::Control,
+            local_display,
+            DeviceCapabilities::desktop_full(),
+        ));
+        app.local_os_monitors = vec![Rect::new(0.0, 0.0, 1440.0, 900.0)];
+
+        // Simulate `EdgeApproach(0.4)` -> brief push -> `clear_edge_approach(0.0)` -> `SlideFocusEntered`.
+        app.edge_approach_started = Some((
+            "pixel-9".to_owned(),
+            Instant::now()
+                .checked_sub(Duration::from_millis(85))
+                .expect("instant minus 85ms"),
+        ));
+        sink.send_event(UiPushEvent::EdgeApproach {
+            device_id: "pixel-9".into(),
+            edge: Edge::Right,
+            progress: 0.0,
+            monitor_index: 0,
+        })
+        .unwrap();
+        sink.send_event(UiPushEvent::SlideFocusEntered {
+            device_id: "pixel-9".into(),
+            edge: Edge::Right,
+            monitor_index: 0,
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+
+        let (peer, _, edge_to_enter_ms) = app
+            .pending_slide_startup
+            .as_ref()
+            .expect("cold slide enter should record pending_slide_startup");
+        assert_eq!(peer, "pixel-9");
+        assert!(
+            *edge_to_enter_ms >= 80,
+            "edge_to_enter_ms must survive EdgeApproach(0.0) immediately preceding SlideFocusEntered, got {edge_to_enter_ms}ms"
+        );
     }
 }

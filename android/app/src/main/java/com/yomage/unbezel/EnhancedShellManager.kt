@@ -136,6 +136,9 @@ object EnhancedShellManager {
     private var autoStartAttemptedPort = -1
 
     @Volatile
+    private var lastSelfUpgradeAttemptVersion = -1
+
+    @Volatile
     private var onReadyChanged: ((Boolean) -> Unit)? = null
 
     private var discovery: LocalAdbDiscovery? = null
@@ -211,17 +214,34 @@ object EnhancedShellManager {
         }
         ensureDiscoveryStarted(ctx)
         ioExecutor.execute {
-            val aliveUid = pingRunningDaemon(ctx)
-            if (aliveUid >= 0) {
+            val initialPing = pingRunningDaemonInfo(ctx)
+            if (initialPing != null && initialPing.uid >= 0) {
+                var activePing = initialPing
+                var upgraded = false
+                if (needsDaemonUpgrade(initialPing)) {
+                    val selfUpgraded = trySelfUpgradeRunningDaemon(ctx, initialPing)
+                    if (selfUpgraded != null) {
+                        activePing = selfUpgraded
+                        upgraded = true
+                    } else {
+                        val connectPort = discovery?.connectPort?.value
+                        if (isPaired(ctx) && connectPort != null && connectPort != autoStartAttemptedPort) {
+                            autoStartAttemptedPort = connectPort
+                            val (ok, _) = startViaWirelessAdbInternal(ctx, connectPort)
+                            if (ok) return@execute
+                        }
+                    }
+                }
                 pairingNotificationActive = false
                 AdbPairingNotificationReceiver.cancelNotification(ctx)
                 updateStatus(
                     paired = true,
                     stage = EnhancedShellStage.READY,
-                    uid = aliveUid,
+                    uid = activePing.uid,
                     pairingPort = discovery?.pairingPort?.value,
                     connectPort = discovery?.connectPort?.value,
                     error = null,
+                    forceNotifyReady = upgraded,
                 )
                 return@execute
             }
@@ -548,18 +568,37 @@ object EnhancedShellManager {
         return rawPort.toIntOrNull()?.takeIf { it in 1..65535 }
     }
 
-    private fun allocateFreshSocketSession(ctx: Context): Pair<String, String> {
+    internal data class DaemonPingInfo(
+        val uid: Int,
+        val versionCode: Int,
+        val daemonProtocol: Int,
+    )
+
+    internal fun needsDaemonUpgrade(
+        ping: DaemonPingInfo,
+        currentVersionCode: Int = BuildConfig.VERSION_CODE,
+    ): Boolean = ping.uid >= 0 && ping.versionCode in 0 until currentVersionCode
+
+    private fun allocateCandidateSocketSession(): Pair<String, String> {
         val port = runCatching {
             ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
         }.getOrElse {
             39000 + rng.nextInt(10000)
         }
         val token = randomHex(24)
-        val endpoint = "tcp://127.0.0.1:$port"
+        return "tcp://127.0.0.1:$port" to token
+    }
+
+    private fun commitSocketSession(ctx: Context, endpoint: String, token: String) {
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
             putString(KEY_SOCKET_NAME, endpoint)
             putString(KEY_SOCKET_TOKEN, token)
         }
+    }
+
+    private fun allocateFreshSocketSession(ctx: Context): Pair<String, String> {
+        val (endpoint, token) = allocateCandidateSocketSession()
+        commitSocketSession(ctx, endpoint, token)
         return endpoint to token
     }
 
@@ -581,10 +620,89 @@ object EnhancedShellManager {
         return -1
     }
 
-    private fun pingRunningDaemon(ctx: Context): Int {
-        val resp = callDaemon(ctx, JSONObject().apply { put("op", "ping") }, timeoutMs = 1_500)
-            ?: return -1
-        return if (resp.optBoolean("ok", false)) resp.optInt("uid", -1) else -1
+    private fun pingEndpoint(endpoint: String, token: String): DaemonPingInfo? {
+        val resp = callDaemonEndpoint(endpoint, token, JSONObject().apply { put("op", "ping") }, timeoutMs = 1_500)
+            ?: return null
+        if (!resp.optBoolean("ok", false)) return null
+        val uid = resp.optInt("uid", -1)
+        if (uid < 0) return null
+        return DaemonPingInfo(
+            uid = uid,
+            versionCode = resp.optInt("version", 0),
+            daemonProtocol = resp.optInt("daemon_protocol", 0),
+        )
+    }
+
+    private fun pingRunningDaemonInfo(ctx: Context): DaemonPingInfo? {
+        val (endpoint, token) = currentSocketSession(ctx) ?: return null
+        return pingEndpoint(endpoint, token)
+    }
+
+    private fun pingRunningDaemon(ctx: Context): Int =
+        pingRunningDaemonInfo(ctx)?.uid ?: -1
+
+    /**
+     * Zero-friction in-place daemon upgrade: uses the running older daemon's authenticated `exec`
+     * RPC (already running as `shell` UID 2000 or `root` UID 0) to spawn the new APK's
+     * [UnbezelShellDaemon] on a fresh loopback port + token, verifies it responds with the new
+     * `BuildConfig.VERSION_CODE`, swaps SharedPreferences, and shuts down the old daemon — zero
+     * Wireless Debugging required across APK upgrades!
+     */
+    private fun trySelfUpgradeRunningDaemon(ctx: Context, oldPing: DaemonPingInfo): DaemonPingInfo? {
+        if (lastSelfUpgradeAttemptVersion == BuildConfig.VERSION_CODE) {
+            return null
+        }
+        lastSelfUpgradeAttemptVersion = BuildConfig.VERSION_CODE
+        val (oldEndpoint, oldToken) = currentSocketSession(ctx) ?: return null
+        val (newEndpoint, newToken) = allocateCandidateSocketSession()
+        val launchCmd = buildDaemonLaunchCommand(ctx.applicationInfo.sourceDir, newEndpoint, newToken)
+        UnbezelState.appendLog(
+            "info",
+            "检测到旧版增强守护进程(v=${oldPing.versionCode} < ${BuildConfig.VERSION_CODE})，正在热升级至当前版本…",
+        )
+        val execReq = JSONObject().apply {
+            put("op", "exec")
+            put(
+                "request",
+                JSONObject().apply {
+                    put("request_id", 1L)
+                    put("command", launchCmd)
+                    put("use_shell", true)
+                    put("timeout_ms", 5_000L)
+                },
+            )
+        }
+        val execResp = callDaemonEndpoint(oldEndpoint, oldToken, execReq, timeoutMs = 6_000)
+        if (execResp == null || !execResp.optBoolean("ok", false)) {
+            UnbezelState.appendLog("warn", "增强守护进程热升级触发失败，暂时继续沿用现有守护进程")
+            return null
+        }
+
+        var waited = 0L
+        while (waited < 3_500L) {
+            val newPing = pingEndpoint(newEndpoint, newToken)
+            if (newPing != null && newPing.uid >= 0 && !needsDaemonUpgrade(newPing)) {
+                commitSocketSession(ctx, newEndpoint, newToken)
+                closeInputSession()
+                ioExecutor.execute {
+                    callDaemonEndpoint(
+                        oldEndpoint,
+                        oldToken,
+                        JSONObject().apply { put("op", "shutdown") },
+                        timeoutMs = 1_500,
+                    )
+                }
+                UnbezelState.appendLog(
+                    "ok",
+                    "内置增强守护进程已热升级成功（${oldPing.versionCode} -> ${newPing.versionCode}, UID=${newPing.uid}）",
+                )
+                return newPing
+            }
+            Thread.sleep(150L)
+            waited += 150L
+        }
+        UnbezelState.appendLog("warn", "新版增强守护进程启动超时，暂时继续沿用现有守护进程")
+        return null
     }
 
     private fun stopRunningDaemon(ctx: Context) {
@@ -611,8 +729,12 @@ object EnhancedShellManager {
         }
     }
 
-    private fun callDaemon(ctx: Context, payload: JSONObject, timeoutMs: Int): JSONObject? {
-        val (endpoint, token) = currentSocketSession(ctx) ?: return null
+    private fun callDaemonEndpoint(
+        endpoint: String,
+        token: String,
+        payload: JSONObject,
+        timeoutMs: Int,
+    ): JSONObject? {
         payload.put("token", token)
         val sock = openDaemonSocket(endpoint, timeoutMs) ?: return null
         return try {
@@ -629,6 +751,11 @@ object EnhancedShellManager {
         } finally {
             runCatching { sock.close() }
         }
+    }
+
+    private fun callDaemon(ctx: Context, payload: JSONObject, timeoutMs: Int): JSONObject? {
+        val (endpoint, token) = currentSocketSession(ctx) ?: return null
+        return callDaemonEndpoint(endpoint, token, payload, timeoutMs)
     }
 
     private fun ensureDiscoveryStarted(ctx: Context) {
@@ -680,6 +807,7 @@ object EnhancedShellManager {
         pairingPort: Int?,
         connectPort: Int?,
         error: String?,
+        forceNotifyReady: Boolean = false,
     ) {
         val prevReady = _status.value.isReady
         val next = EnhancedShellStatus(
@@ -695,7 +823,7 @@ object EnhancedShellManager {
         if (!next.isReady) {
             closeInputSession()
         }
-        if (prevReady != next.isReady) {
+        if (prevReady != next.isReady || (forceNotifyReady && next.isReady)) {
             onReadyChanged?.invoke(next.isReady)
         }
     }

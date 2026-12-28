@@ -535,6 +535,55 @@ internal object DaemonVideoStreamer {
         val lowLatencyActive: Boolean,
     )
 
+    internal data class EncoderLatencyProfile(
+        val name: String,
+        val lowLatency: Boolean,
+        val setLatencyZero: Boolean,
+        val setOperatingRate: Boolean,
+        val setPriorityZero: Boolean,
+        val setMaxBFramesZero: Boolean,
+    )
+
+    /**
+     * Progressive low-latency `MediaFormat` profiles: tries full low-latency + max operating rate
+     * first, then drops `KEY_LATENCY=0` / `KEY_OPERATING_RATE` (which Qualcomm/MediaTek encoders
+     * sometimes reject) while preserving `KEY_LOW_LATENCY=1` + `KEY_PRIORITY=0` + `KEY_MAX_B_FRAMES=0`.
+     */
+    internal val ENCODER_LATENCY_PROFILES: List<EncoderLatencyProfile> = listOf(
+        EncoderLatencyProfile(
+            name = "full_ll_op",
+            lowLatency = true,
+            setLatencyZero = true,
+            setOperatingRate = true,
+            setPriorityZero = true,
+            setMaxBFramesZero = true,
+        ),
+        EncoderLatencyProfile(
+            name = "ll_no_latency_zero",
+            lowLatency = true,
+            setLatencyZero = false,
+            setOperatingRate = false,
+            setPriorityZero = true,
+            setMaxBFramesZero = true,
+        ),
+        EncoderLatencyProfile(
+            name = "priority_no_b",
+            lowLatency = false,
+            setLatencyZero = false,
+            setOperatingRate = false,
+            setPriorityZero = true,
+            setMaxBFramesZero = true,
+        ),
+        EncoderLatencyProfile(
+            name = "baseline",
+            lowLatency = false,
+            setLatencyZero = false,
+            setOperatingRate = false,
+            setPriorityZero = false,
+            setMaxBFramesZero = false,
+        ),
+    )
+
     private fun configureEncoderWithFallback(
         requestedCodec: String,
         width: Int,
@@ -550,7 +599,7 @@ internal object DaemonVideoStreamer {
 
         var lastError: Throwable? = null
         for ((shortName, mime) in candidates) {
-            for (lowLatencyExtras in listOf(true, false)) {
+            for (profile in ENCODER_LATENCY_PROFILES) {
                 val mc = createPreferredEncoder(mime) ?: continue
                 try {
                     val format = MediaFormat.createVideoFormat(mime, width, height).apply {
@@ -565,17 +614,26 @@ internal object DaemonVideoStreamer {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                         }
-                        if (lowLatencyExtras) {
+                        if (profile.setPriorityZero) {
                             setInteger(MediaFormat.KEY_PRIORITY, 0)
+                        }
+                        if (profile.setMaxBFramesZero && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                        }
+                        if (profile.setOperatingRate) {
+                            setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                        }
+                        if (profile.setLatencyZero) {
                             setInteger(MediaFormat.KEY_LATENCY, 0)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                            }
+                        }
+                        if (profile.lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                         }
                     }
                     mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                     val compName = runCatching { mc.name }.getOrDefault(mime)
-                    return ConfiguredEncoder(mc, shortName, compName, lowLatencyExtras)
+                    val llApplied = profile.lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    return ConfiguredEncoder(mc, shortName, "$compName(${profile.name})", llApplied)
                 } catch (t: Throwable) {
                     lastError = t
                     runCatching { mc.release() }

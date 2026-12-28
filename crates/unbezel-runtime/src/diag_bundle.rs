@@ -153,10 +153,16 @@ fn inspect_stream_hints(
     }
     if stream.startup.offer_to_first_frame_ms >= 250 {
         hints.push(format!(
-            "{side} 串流冷启动首帧较慢：总计 {}ms（Offer->Accept {}ms，Accept->首帧 {}ms）",
+            "{side} 串流冷启动首帧较慢：总计 {}ms（Offer->Accept {}ms，解码器初始化 {}ms，Accept->首帧 {}ms）",
             stream.startup.offer_to_first_frame_ms,
             stream.startup.offer_to_accept_ms,
+            stream.startup.receiver_decoder_setup_ms,
             stream.startup.accept_to_first_frame_ms
+        ));
+    } else if stream.startup.receiver_decoder_setup_ms >= 80 {
+        hints.push(format!(
+            "{side} 接收端解码器冷初始化较慢：{}ms（未命中缓存或并行预建）",
+            stream.startup.receiver_decoder_setup_ms
         ));
     }
     if stream.startup.sender_encoder_setup_ms >= 150 {

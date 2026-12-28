@@ -15,7 +15,7 @@ use std::{
     io::Cursor,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
@@ -114,14 +114,19 @@ const STATIC_IDLE_KEYFRAME_HOLD: Duration = Duration::from_secs(2);
 const STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN: Duration = Duration::from_millis(80);
 /// Default upper width cap for USP live streams (native 1080p, 2K, 3440×1440 ultrawide, and 4K).
 pub const DEFAULT_USP_MAX_WIDTH: u32 = 3840;
+/// Default upper long-edge cap for compact Phone Drawer streams (matches ~1:1 `HiDPI` drawer size
+/// while cutting Android encode, UDP packetization, and Windows GPU readback bandwidth by ~55%).
+pub const PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE: u32 = 1280;
 /// Maximum negotiated stream width in pixels.
 const MAX_STREAM_WIDTH: u32 = 3840;
 /// Maximum negotiated stream height in pixels.
 const MAX_STREAM_HEIGHT: u32 = 2160;
 /// Minimum negotiated even dimension in pixels.
 const MIN_STREAM_DIM: u32 = 64;
-/// Pixel threshold (`>= 720p`) above which BGRA8->RGBA8 conversion uses parallel `std::thread::scope` stripes.
-const PARALLEL_RGBA_MIN_PIXELS: usize = 1280 * 720;
+/// Pixel threshold (`>= 1440p`) above which CPU BGRA8->RGBA8 conversion uses parallel stripes.
+const PARALLEL_RGBA_MIN_PIXELS: usize = 2560 * 1440;
+/// How long a flushed receiver hardware decoder is cached warm for instant reuse across reopen cycles.
+const RECEIVER_DECODER_CACHE_TTL: Duration = Duration::from_secs(300);
 /// Conservative QUIC datagram MTU ceiling when falling back from raw UDP.
 const QUIC_FALLBACK_DEFAULT_MTU: usize = 1200;
 /// How long to remember that direct UDP failed for a peer before retrying raw UDP.
@@ -368,6 +373,7 @@ pub(crate) struct RemoteOfferParams {
     pub(crate) target_peer: DeviceId,
     pub(crate) target_display: DisplaySpec,
     pub(crate) target_monitors: Vec<MonitorRect>,
+    pub(crate) target_is_phone: bool,
     pub(crate) remote_addr: SocketAddr,
     pub(crate) remote_cert_fp: PeerFingerprint,
     pub(crate) initial_rtt_us: u64,
@@ -429,6 +435,30 @@ pub(crate) enum UdpBindPolicy {
     QuicFallbackOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecoderCacheKey {
+    mode: StreamMode,
+    codec: CodecMode,
+    width: u32,
+    height: u32,
+    chroma: ChromaFormat,
+    bit_depth: BitDepth,
+    hdr: bool,
+}
+
+struct CachedReceiverDecoder {
+    key: DecoderCacheKey,
+    decoder: Box<dyn HardwareVideoDecoder>,
+    cached_at: Instant,
+}
+
+type ReceiverDecoderCache = Arc<Mutex<Option<CachedReceiverDecoder>>>;
+
+struct PrebuiltReceiverDecoder {
+    key: DecoderCacheKey,
+    handle: JoinHandle<Result<Option<Box<dyn HardwareVideoDecoder>>, String>>,
+}
+
 struct PendingViewerStream {
     request_id: u64,
     session_id: u64,
@@ -443,6 +473,9 @@ struct PendingViewerStream {
     udp: Option<Arc<UdpMediaTransport>>,
     /// Optional RFC 9221 QUIC datagram fallback transport ready if direct UDP cannot be used.
     quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+    /// Optional hardware video decoder pre-built in parallel with the `StreamOffer` -> `StreamAccept`
+    /// RTT so Windows D3D11 + Media Foundation MFT init does not stall receiver startup.
+    prebuild_decoder: Option<PrebuiltReceiverDecoder>,
     rtt_us: Arc<AtomicU64>,
     offer_started_at: Instant,
     deadline: Instant,
@@ -513,6 +546,7 @@ pub(crate) struct UspStreamManager {
     wan_relay_server: Option<SocketAddr>,
     use_null_audio_sink: bool,
     active_workers: Arc<AtomicUsize>,
+    decoder_cache: ReceiverDecoderCache,
     diag: Arc<UspDiagnosticsRegistry>,
     log_store: Option<Arc<UnbezelLogStore>>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
@@ -548,6 +582,7 @@ impl UspStreamManager {
             wan_relay_server: None,
             use_null_audio_sink: false,
             active_workers: Arc::new(AtomicUsize::new(0)),
+            decoder_cache: Arc::new(Mutex::new(None)),
             diag: Arc::new(UspDiagnosticsRegistry::new()),
             log_store: None,
             notify_tx,
@@ -865,6 +900,8 @@ impl UspStreamManager {
             offer_started_at: loopback_started_at,
             accept_received_at: loopback_started_at,
             offer_to_accept_ms: 0,
+            receiver_decoder_setup_ms: 0,
+            decoder_cache_slot: None,
             diag: Arc::clone(&self.diag),
             log_store: self.log_store.clone(),
             stop: Arc::clone(&stop),
@@ -929,6 +966,7 @@ impl UspStreamManager {
             target_peer,
             target_display,
             target_monitors,
+            target_is_phone,
             remote_addr,
             remote_cert_fp,
             initial_rtt_us,
@@ -1096,6 +1134,20 @@ impl UspStreamManager {
             self.mark_peer_udp_unreachable(target_peer.clone(), Instant::now());
         }
 
+        let prebuild_decoder = if self.use_null_audio_sink {
+            None
+        } else {
+            predict_receiver_decoder_key(
+                request.mode,
+                selected_display,
+                width,
+                height,
+                target_is_phone,
+            )
+            .filter(|key| !has_cached_decoder(&self.decoder_cache, *key))
+            .and_then(spawn_decoder_prebuild)
+        };
+
         self.pending_viewer = Some(PendingViewerStream {
             request_id: request.request_id,
             session_id,
@@ -1107,6 +1159,7 @@ impl UspStreamManager {
             creds,
             udp,
             quic_fallback,
+            prebuild_decoder,
             rtt_us: Arc::new(AtomicU64::new(initial_rtt_us)),
             offer_started_at: Instant::now(),
             deadline: Instant::now() + OFFER_NEGOTIATION_TTL,
@@ -1130,6 +1183,9 @@ impl UspStreamManager {
             && let Some(mut pending) = self.pending_viewer.take()
         {
             shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
+            if let Some(prebuilt) = pending.prebuild_decoder.take() {
+                recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
+            }
             if let Some(reply) = pending.reply.take() {
                 let _ = reply.send(Err(err));
             }
@@ -1398,16 +1454,27 @@ impl UspStreamManager {
             }
         };
 
-        let video_decoder = match build_receiver_decoder(
+        // Measure pure network + remote-sender negotiation time BEFORE local hardware decoder setup.
+        let accept_received_at = Instant::now();
+        let offer_to_accept_ms =
+            u64::try_from(pending.offer_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let decoder_setup_started_at = Instant::now();
+        let decoder_key = DecoderCacheKey {
             mode,
-            wire.accept.selected_video_codec,
+            codec: wire.accept.selected_video_codec,
             width,
             height,
-            wire.accept.selected_chroma,
-            wire.accept.selected_bit_depth,
-            wire.accept.hdr_enabled,
+            chroma: wire.accept.selected_chroma,
+            bit_depth: wire.accept.selected_bit_depth,
+            hdr: wire.accept.hdr_enabled,
+        };
+        let (video_decoder, decoder_source) = match acquire_receiver_decoder(
+            decoder_key,
+            pending.prebuild_decoder.take(),
+            &self.decoder_cache,
         ) {
-            Ok(dec) => dec,
+            Ok(pair) => pair,
             Err(err) => {
                 shutdown_transport_in_background(rx_transport);
                 self.fail_pending_viewer(pending, err.clone());
@@ -1453,10 +1520,9 @@ impl UspStreamManager {
             UspCaptureMode::Native
         };
         let audio_sink = build_audio_render_sink(audio_mode, audio_enabled);
+        let receiver_decoder_setup_ms =
+            u64::try_from(decoder_setup_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let rx_transport_kind = rx_transport.kind();
-        let accept_received_at = Instant::now();
-        let offer_to_accept_ms =
-            u64::try_from(pending.offer_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let codec_label = codec_mode_label(wire.accept.selected_video_codec).to_owned();
         let transport_label = transport_kind_label(rx_transport_kind).to_owned();
         self.diag.register_stream(UspStreamDiagnostics {
@@ -1470,6 +1536,7 @@ impl UspStreamManager {
             height,
             startup: UspStartupTiming {
                 offer_to_accept_ms,
+                receiver_decoder_setup_ms,
                 ..UspStartupTiming::default()
             },
             ..UspStreamDiagnostics::default()
@@ -1479,17 +1546,27 @@ impl UspStreamManager {
                 "info",
                 "usp",
                 format!(
-                    "rx accepted peer={} sid={} {}x{} {} {} offer_to_accept={}ms",
+                    "rx accepted peer={} sid={} {}x{} {} {} offer_to_accept={}ms dec_setup={}ms({})",
                     peer_id.as_str(),
                     session_id,
                     width,
                     height,
                     codec_label,
                     transport_label,
-                    offer_to_accept_ms
+                    offer_to_accept_ms,
+                    receiver_decoder_setup_ms,
+                    decoder_source
                 ),
             );
         }
+        let decoder_cache_slot = if !self.use_null_audio_sink
+            && mode != StreamMode::SharpDesktop
+            && wire_to_video_codec(wire.accept.selected_video_codec).is_some()
+        {
+            Some((decoder_key, Arc::clone(&self.decoder_cache)))
+        } else {
+            None
+        };
         let rx_thread = match spawn_receiver_worker(ReceiverWorkerArgs {
             request_id,
             session_id,
@@ -1513,6 +1590,8 @@ impl UspStreamManager {
             offer_started_at: pending.offer_started_at,
             accept_received_at,
             offer_to_accept_ms,
+            receiver_decoder_setup_ms,
+            decoder_cache_slot,
             diag: Arc::clone(&self.diag),
             log_store: self.log_store.clone(),
             stop: Arc::clone(&stop),
@@ -1557,6 +1636,9 @@ impl UspStreamManager {
 
     fn fail_pending_viewer(&self, mut pending: PendingViewerStream, err: String) {
         shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
+        if let Some(prebuilt) = pending.prebuild_decoder.take() {
+            recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
+        }
         if let Some(reply) = pending.reply.take() {
             let _ = reply.send(Err(err.clone()));
         }
@@ -1615,6 +1697,9 @@ impl UspStreamManager {
                 .unwrap_or_else(|| "remote peer stopped stream".to_owned());
             let is_error = is_error_stop_reason(&msg);
             shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
+            if let Some(prebuilt) = pending.prebuild_decoder.take() {
+                recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
+            }
             if let Some(reply) = pending.reply.take() {
                 let _ = reply.send(Err(msg.clone()));
             }
@@ -1674,6 +1759,9 @@ impl UspStreamManager {
             let sid = pending.session_id;
             let peer = pending.peer_id.clone();
             shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
+            if let Some(prebuilt) = pending.prebuild_decoder.take() {
+                recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
+            }
             if let Some(reply) = pending.reply.take() {
                 let _ = reply.send(Err(reason.to_owned()));
             }
@@ -1729,6 +1817,9 @@ impl UspStreamManager {
         {
             let sid = pending.session_id;
             shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
+            if let Some(prebuilt) = pending.prebuild_decoder.take() {
+                recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
+            }
             if let Some(reply) = pending.reply.take() {
                 let _ = reply.send(Err(format!("peer disconnected: {reason}")));
             }
@@ -1812,6 +1903,9 @@ impl UspStreamManager {
             if let Some(quic) = pending.quic_fallback.take() {
                 quic.shutdown();
             }
+            if let Some(prebuilt) = pending.prebuild_decoder.take() {
+                let _ = prebuilt.handle.join();
+            }
             if let Some(reply) = pending.reply.take() {
                 let _ = reply.send(Err("hub shut down".to_owned()));
             }
@@ -1830,6 +1924,9 @@ impl UspStreamManager {
         }
         for (_, sender) in self.active_senders.drain() {
             sender.worker.stop_and_join();
+        }
+        if let Ok(mut guard) = self.decoder_cache.lock() {
+            *guard = None;
         }
     }
 }
@@ -2120,7 +2217,13 @@ fn compute_stream_dimensions(display: DisplaySpec, max_width: u32) -> (u32, u32,
         .round()
         .max(f64::from(MIN_STREAM_DIM));
     let cap_w = f64::from(max_width.clamp(MIN_STREAM_DIM, MAX_STREAM_WIDTH));
-    let cap_h = f64::from(MAX_STREAM_HEIGHT);
+    // For portrait displays (e.g. phones), treat `max_width` as the long-edge cap as well so
+    // requesting `1280` for a compact Phone Drawer caps height to `1280` (not `2160`).
+    let cap_h = if raw_h > raw_w {
+        cap_w.min(f64::from(MAX_STREAM_HEIGHT))
+    } else {
+        f64::from(MAX_STREAM_HEIGHT)
+    };
 
     // Uniform scale preserving aspect ratio whenever either width or height exceeds its cap.
     let fit_scale = (cap_w / raw_w).min(cap_h / raw_h).min(1.0);
@@ -2353,6 +2456,159 @@ fn build_receiver_decoder(
     create_hardware_decoder(cfg)
         .map(Some)
         .map_err(|e| format!("hardware video decoder unavailable for {codec:?}: {e}"))
+}
+
+fn predict_receiver_decoder_key(
+    mode: StreamMode,
+    selected_display: DisplaySpec,
+    offered_w: u32,
+    offered_h: u32,
+    target_is_phone: bool,
+) -> Option<DecoderCacheKey> {
+    if mode == StreamMode::SharpDesktop {
+        return None;
+    }
+    if target_is_phone {
+        let offer_max_dim = offered_w.max(offered_h);
+        let (pred_w, pred_h, _, _) =
+            compute_external_encoded_dimensions(selected_display, offer_max_dim);
+        return Some(DecoderCacheKey {
+            mode: StreamMode::UltraLowLatencyVideo,
+            codec: CodecMode::H264,
+            width: pred_w,
+            height: pred_h,
+            chroma: ChromaFormat::Yuv420,
+            bit_depth: BitDepth::Bit8,
+            hdr: false,
+        });
+    }
+    let preferred_codec = local_usp_capabilities()
+        .supported_codecs
+        .into_iter()
+        .find(|c| wire_to_video_codec(*c).is_some())?;
+    Some(DecoderCacheKey {
+        mode,
+        codec: preferred_codec,
+        width: offered_w,
+        height: offered_h,
+        chroma: ChromaFormat::Yuv420,
+        bit_depth: BitDepth::Bit8,
+        hdr: false,
+    })
+}
+
+fn has_cached_decoder(cache: &ReceiverDecoderCache, key: DecoderCacheKey) -> bool {
+    let Ok(guard) = cache.lock() else {
+        return false;
+    };
+    guard.as_ref().is_some_and(|entry| {
+        entry.key == key && entry.cached_at.elapsed() < RECEIVER_DECODER_CACHE_TTL
+    })
+}
+
+fn take_cached_decoder(
+    cache: &ReceiverDecoderCache,
+    key: DecoderCacheKey,
+) -> Option<Box<dyn HardwareVideoDecoder>> {
+    let mut guard = cache.lock().ok()?;
+    let matches = guard.as_ref().is_some_and(|entry| {
+        entry.key == key && entry.cached_at.elapsed() < RECEIVER_DECODER_CACHE_TTL
+    });
+    if matches {
+        guard.take().map(|entry| entry.decoder)
+    } else {
+        if guard
+            .as_ref()
+            .is_some_and(|entry| entry.cached_at.elapsed() >= RECEIVER_DECODER_CACHE_TTL)
+        {
+            *guard = None;
+        }
+        None
+    }
+}
+
+fn store_cached_decoder(
+    cache: &ReceiverDecoderCache,
+    key: DecoderCacheKey,
+    decoder: Box<dyn HardwareVideoDecoder>,
+) {
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedReceiverDecoder {
+            key,
+            decoder,
+            cached_at: Instant::now(),
+        });
+    }
+}
+
+fn spawn_decoder_prebuild(key: DecoderCacheKey) -> Option<PrebuiltReceiverDecoder> {
+    let handle = std::thread::Builder::new()
+        .name("unbezel-usp-dec-prebuild".to_owned())
+        .spawn(move || {
+            build_receiver_decoder(
+                key.mode,
+                key.codec,
+                key.width,
+                key.height,
+                key.chroma,
+                key.bit_depth,
+                key.hdr,
+            )
+        })
+        .ok()?;
+    Some(PrebuiltReceiverDecoder { key, handle })
+}
+
+fn recycle_prebuilt_in_background(
+    prebuilt: PrebuiltReceiverDecoder,
+    cache: ReceiverDecoderCache,
+) {
+    let _ = std::thread::Builder::new()
+        .name("unbezel-usp-dec-recycle".to_owned())
+        .spawn(move || {
+            if let Ok(Ok(Some(dec))) = prebuilt.handle.join() {
+                store_cached_decoder(&cache, prebuilt.key, dec);
+            }
+        });
+}
+
+type AcquiredReceiverDecoder = (Option<Box<dyn HardwareVideoDecoder>>, &'static str);
+
+fn acquire_receiver_decoder(
+    key: DecoderCacheKey,
+    prebuilt: Option<PrebuiltReceiverDecoder>,
+    cache: &ReceiverDecoderCache,
+) -> Result<AcquiredReceiverDecoder, String> {
+    if key.mode == StreamMode::SharpDesktop || wire_to_video_codec(key.codec).is_none() {
+        if let Some(pb) = prebuilt {
+            recycle_prebuilt_in_background(pb, Arc::clone(cache));
+        }
+        return Ok((None, "none"));
+    }
+    if let Some(pb) = prebuilt {
+        if pb.key == key {
+            match pb.handle.join() {
+                Ok(Ok(dec)) => return Ok((dec, "prebuilt")),
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {}
+            }
+        } else {
+            recycle_prebuilt_in_background(pb, Arc::clone(cache));
+        }
+    }
+    if let Some(cached) = take_cached_decoder(cache, key) {
+        return Ok((Some(cached), "cache_hit"));
+    }
+    let dec = build_receiver_decoder(
+        key.mode,
+        key.codec,
+        key.width,
+        key.height,
+        key.chroma,
+        key.bit_depth,
+        key.hdr,
+    )?;
+    Ok((dec, "cold_build"))
 }
 
 fn build_loopback_codecs(
@@ -4016,10 +4272,12 @@ fn bgra_to_rgba_opaque_chunk(src: &[u8], dst: &mut [u8]) {
     let (src_px, _) = src.as_chunks::<4>();
     let (dst_px, _) = dst.as_chunks_mut::<4>();
     for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
-        d[0] = s[2];
-        d[1] = s[1];
-        d[2] = s[0];
-        d[3] = 0xFF;
+        let px = u32::from_le_bytes(*s);
+        let rgba = (px & 0x0000_FF00)
+            | ((px & 0x00FF_0000) >> 16)
+            | ((px & 0x0000_00FF) << 16)
+            | 0xFF00_0000;
+        *d = rgba.to_le_bytes();
     }
 }
 
@@ -4181,6 +4439,8 @@ struct ReceiverWorkerArgs {
     offer_started_at: Instant,
     accept_received_at: Instant,
     offer_to_accept_ms: u64,
+    receiver_decoder_setup_ms: u64,
+    decoder_cache_slot: Option<(DecoderCacheKey, ReceiverDecoderCache)>,
     diag: Arc<UspDiagnosticsRegistry>,
     log_store: Option<Arc<UnbezelLogStore>>,
     stop: Arc<AtomicBool>,
@@ -4481,6 +4741,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         .unwrap_or(u64::MAX);
                                 args.diag.update_startup_timing("receiver", session_id, |s| {
                                     s.offer_to_accept_ms = args.offer_to_accept_ms;
+                                    s.receiver_decoder_setup_ms = args.receiver_decoder_setup_ms;
                                     s.accept_to_first_frame_ms = accept_to_first_ms;
                                     s.offer_to_first_frame_ms = startup_first_frame_ms;
                                 });
@@ -4489,13 +4750,14 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         "info",
                                         "usp",
                                         format!(
-                                            "rx first frame peer={} sid={} {}x{} total={}ms (offer_to_accept={}ms, accept_to_first={}ms, decode={}us, prep={}us)",
+                                            "rx first frame peer={} sid={} {}x{} total={}ms (offer_to_accept={}ms, dec_setup={}ms, accept_to_first={}ms, decode={}us, prep={}us)",
                                             peer_label,
                                             session_id,
                                             width,
                                             height,
                                             startup_first_frame_ms,
                                             args.offer_to_accept_ms,
+                                            args.receiver_decoder_setup_ms,
                                             accept_to_first_ms,
                                             decode_us,
                                             frame_prep_us
@@ -4744,11 +5006,21 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             }
 
             args.diag
-                .mark_stream_stopped("receiver", session_id, stop_reason);
+                .mark_stream_stopped("receiver", session_id, stop_reason.clone());
             if let Some(mut sink) = audio_sink {
                 let _ = sink.stop();
             }
-            receiver.shutdown();
+            // Recycle the flushed hardware decoder for instant 0ms reuse on clean stop (e.g.
+            // Phone Drawer collapse -> reopen); discard on fatal decoder/stream error.
+            if stop_reason.is_none()
+                && let Some((cache_key, cache)) = args.decoder_cache_slot
+            {
+                if let Some(dec) = receiver.into_decoder() {
+                    store_cached_decoder(&cache, cache_key, dec);
+                }
+            } else {
+                receiver.shutdown();
+            }
         })
         .map_err(|e| {
             args.active_workers.fetch_sub(1, Ordering::AcqRel);
@@ -4813,6 +5085,7 @@ mod tests {
                     target_peer: DeviceId::new("sender"),
                     target_display: DisplaySpec::from_diagonal_inches(1280, 720, 14.0, 1.0),
                     target_monitors: Vec::new(),
+                    target_is_phone: false,
                     remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
                     remote_cert_fp: PeerFingerprint([0x55; 32]),
                     initial_rtt_us: 1_000,
@@ -5032,6 +5305,7 @@ mod tests {
                             target_peer: sender_id.clone(),
                             target_display: disp,
                             target_monitors: Vec::new(),
+                            target_is_phone: false,
                             remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
                             remote_cert_fp: sender_fp,
                             initial_rtt_us: 1_500,
@@ -5191,6 +5465,7 @@ mod tests {
                 target_peer: sender_id.clone(),
                 target_display: disp,
                 target_monitors: Vec::new(),
+                target_is_phone: false,
                 remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
                 remote_cert_fp: sender_fp,
                 initial_rtt_us: 1_000,
@@ -5240,6 +5515,7 @@ mod tests {
                 target_peer: sender_id.clone(),
                 target_display: disp,
                 target_monitors: Vec::new(),
+                target_is_phone: false,
                 remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_466)),
                 remote_cert_fp: sender_fp,
                 initial_rtt_us: 1_000,
@@ -5349,6 +5625,7 @@ mod tests {
                 target_peer: DeviceId::new("win-s"),
                 target_display: primary,
                 target_monitors: monitors,
+                target_is_phone: false,
                 remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_477)),
                 remote_cert_fp: PeerFingerprint([0x33; 32]),
                 initial_rtt_us: 1_000,
@@ -5402,6 +5679,7 @@ mod tests {
                     target_peer: sender_id.clone(),
                     target_display: display,
                     target_monitors: Vec::new(),
+                    target_is_phone: false,
                     remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 54_477)),
                     remote_cert_fp: sender_fp,
                     initial_rtt_us: 12_000,
@@ -5700,6 +5978,7 @@ mod tests {
                 target_peer: DeviceId::new("android-phone"),
                 target_display: android_display,
                 target_monitors: Vec::new(),
+                target_is_phone: true,
                 remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 50000)),
                 remote_cert_fp: sender_fp,
                 initial_rtt_us: 1_200,
@@ -5789,5 +6068,36 @@ mod tests {
         stop_sender.store(true, Ordering::Release);
         viewer_mgr.shutdown_all();
         let _ = sender_thread.join();
+    }
+
+    #[test]
+    fn portrait_phone_stream_dimensions_respect_long_edge_cap_and_decoder_prediction() {
+        let android_display = DisplaySpec {
+            pixel_width: 1080,
+            pixel_height: 2400,
+            physical_width_mm: 70.0,
+            physical_height_mm: 155.0,
+            scale_factor: 3.0,
+        };
+        let (w, h, lw, lh) =
+            compute_stream_dimensions(android_display, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE);
+        assert_eq!((lw, lh), (1080, 2400));
+        assert_eq!(h, 1280, "portrait long-edge cap must clamp height to 1280");
+        assert_eq!(w, 576);
+
+        let pred = predict_receiver_decoder_key(
+            StreamMode::HybridAdaptive,
+            android_display,
+            w,
+            h,
+            true,
+        )
+        .expect("phone peer must predict H264 decoder key");
+        let (ext_w, ext_h, _, _) =
+            compute_external_encoded_dimensions(android_display, w.max(h));
+        assert_eq!(pred.codec, CodecMode::H264);
+        assert_eq!(pred.mode, StreamMode::UltraLowLatencyVideo);
+        assert_eq!((pred.width, pred.height), (ext_w, ext_h));
+        assert_eq!((ext_w, ext_h), (576, 1280));
     }
 }

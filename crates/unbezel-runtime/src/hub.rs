@@ -65,9 +65,9 @@ use crate::{
         TraceSample, TraceStatus,
     },
     usp_stream::{
-        IncomingOfferParams, PreparedRemoteOffer, RemoteOfferParams, StartedLocalStream,
-        StreamTelemetrySnapshot, UspCaptureMode, UspCursorUpdate, UspDecodedFrame,
-        UspStreamManager, UspStreamMode, UspStreamRequest,
+        IncomingOfferParams, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE, PreparedRemoteOffer,
+        RemoteOfferParams, StartedLocalStream, StreamTelemetrySnapshot, UspCaptureMode,
+        UspCursorUpdate, UspDecodedFrame, UspStreamManager, UspStreamMode, UspStreamRequest,
     },
 };
 
@@ -81,6 +81,9 @@ const CONTROL_BUSY_THROTTLE: Duration = Duration::from_millis(500);
 const TABLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// Periodic interval for logging concise Unbezel-only input performance summaries.
 const PERF_SUMMARY_INTERVAL: Duration = Duration::from_secs(5);
+/// Grace period before tearing down a pre-warmed USP stream after `EdgeApproach` drops to `0.0`,
+/// preventing rapid session thrashing when the cursor micro-jitters 1px off the screen edge.
+const USP_PREWARM_RETREAT_GRACE: Duration = Duration::from_millis(600);
 /// Minimum interval between UIPI-blocked notifications emitted to the UI.
 const UIPI_NOTIFY_THROTTLE: Duration = Duration::from_secs(15);
 /// Maximum consecutive incoming `PointerDelta` datagrams folded into one `move_delta` call.
@@ -1705,6 +1708,7 @@ pub struct DeskHubRuntime {
     last_local_cursor_px: Option<(f32, f32)>,
     active_usp_viewer: Option<(DeviceId, u64)>,
     usp_prewarm_session: Option<(DeviceId, u64)>,
+    usp_prewarm_retreat_deadline: Option<(DeviceId, u64, Instant)>,
     last_host_control_status: Option<HostControlStatus>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
@@ -1914,6 +1918,7 @@ impl DeskHubRuntime {
             last_local_cursor_px: None,
             active_usp_viewer: None,
             usp_prewarm_session: None,
+            usp_prewarm_retreat_deadline: None,
             last_host_control_status: None,
             notify_tx,
         };
@@ -2034,6 +2039,13 @@ impl DeskHubRuntime {
                     }
                 }, if self.pending_drag_probe.and_then(|p| p.deadline).is_some() => {
                     self.handle_pending_drag_probe(true);
+                }
+                () = async {
+                    if let Some((_, _, deadline)) = self.usp_prewarm_retreat_deadline {
+                        time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                }, if self.usp_prewarm_retreat_deadline.is_some() => {
+                    self.flush_prewarm_retreat_deadline();
                 }
             }
         }
@@ -4338,6 +4350,7 @@ impl DeskHubRuntime {
                 };
                 match decision {
                     WarpDecision::Accept => {
+                        self.flight.record_pointer_rx(1, None);
                         if self.authorize_remote_input(peer_id, true) {
                             self.warp_desktop(x_px, y_px);
                         }
@@ -5362,6 +5375,7 @@ impl DeskHubRuntime {
         let Some(peer_id) = target else {
             self.active_usp_viewer = None;
             self.usp_prewarm_session = None;
+            self.usp_prewarm_retreat_deadline = None;
             let local_monitors = self
                 .engine
                 .layout()
@@ -5432,6 +5446,10 @@ impl DeskHubRuntime {
             return;
         }
         let target_display = peer.session.remote_device().display;
+        let target_is_phone = matches!(
+            peer.session.remote_device().platform,
+            unbezel_proto::Platform::Android | unbezel_proto::Platform::Ios
+        );
         let target_monitors = self
             .engine
             .layout()
@@ -5447,6 +5465,7 @@ impl DeskHubRuntime {
             target_peer: peer_id.clone(),
             target_display,
             target_monitors,
+            target_is_phone,
             remote_addr,
             remote_cert_fp,
             initial_rtt_us,
@@ -5478,11 +5497,13 @@ impl DeskHubRuntime {
                 ) {
                     self.active_usp_viewer = None;
                     self.usp_prewarm_session = None;
+                    self.usp_prewarm_retreat_deadline = None;
                     self.usp_streams
                         .abort_pending_offer(session_id, format!("send stream offer failed: {e}"));
                 } else {
                     self.active_usp_viewer = Some((peer_id, session_id));
                     self.usp_prewarm_session = None;
+                    self.usp_prewarm_retreat_deadline = None;
                 }
             }
             Err(err) => {
@@ -7547,6 +7568,7 @@ impl DeskHubRuntime {
                 progress,
             } => {
                 if progress >= 0.25 {
+                    self.usp_prewarm_retreat_deadline = None;
                     self.maybe_prewarm_usp_stream(&target, true);
                 } else if progress == 0.0
                     && self.engine.focus().active_device != target
@@ -7557,20 +7579,16 @@ impl DeskHubRuntime {
                     && let Some((ref prewarm_peer, prewarm_sid)) = self.usp_prewarm_session
                     && *prewarm_peer == target
                 {
-                    let sid = prewarm_sid;
-                    self.usp_prewarm_session = None;
-                    self.clear_usp_viewer_matching(Some(&target), Some(sid));
-                    if let Some((peer_id, stopped_sid)) = self
-                        .usp_streams
-                        .stop_viewer_stream(Some(sid), "edge approach retreated")
-                    {
-                        let _ = self.enqueue_control(
-                            &peer_id,
-                            ControlMessage::StreamStop {
-                                session_id: stopped_sid,
-                                reason: Some("edge approach retreated".to_owned()),
-                            },
-                        );
+                    let already_armed = self
+                        .usp_prewarm_retreat_deadline
+                        .as_ref()
+                        .is_some_and(|(id, sid, _)| id == &target && *sid == prewarm_sid);
+                    if !already_armed {
+                        self.usp_prewarm_retreat_deadline = Some((
+                            target.clone(),
+                            prewarm_sid,
+                            Instant::now() + USP_PREWARM_RETREAT_GRACE,
+                        ));
                     }
                 }
                 let monitor_index = self.local_monitor_index();
@@ -7582,6 +7600,7 @@ impl DeskHubRuntime {
                 });
             }
             EngineEffect::SlideFocusEntered { target, edge } => {
+                self.usp_prewarm_retreat_deadline = None;
                 if self
                     .usp_prewarm_session
                     .as_ref()
@@ -7670,6 +7689,38 @@ impl DeskHubRuntime {
             .map_or(0, |(idx, _)| idx)
     }
 
+    fn flush_prewarm_retreat_deadline(&mut self) {
+        let Some((target, sid, _)) = self.usp_prewarm_retreat_deadline.take() else {
+            return;
+        };
+        if self.engine.focus().active_device == target
+            || self.engine.active_slide().is_some_and(|(id, _)| id == &target)
+        {
+            return;
+        }
+        let still_prewarm = self
+            .usp_prewarm_session
+            .as_ref()
+            .is_some_and(|(id, s)| id == &target && *s == sid);
+        if !still_prewarm {
+            return;
+        }
+        self.usp_prewarm_session = None;
+        self.clear_usp_viewer_matching(Some(&target), Some(sid));
+        if let Some((peer_id, stopped_sid)) = self
+            .usp_streams
+            .stop_viewer_stream(Some(sid), "edge approach retreated")
+        {
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::StreamStop {
+                    session_id: stopped_sid,
+                    reason: Some("edge approach retreated".to_owned()),
+                },
+            );
+        }
+    }
+
     fn clear_usp_viewer_for_peer(&mut self, peer_id: &DeviceId) {
         if self
             .active_usp_viewer
@@ -7685,6 +7736,13 @@ impl DeskHubRuntime {
         {
             self.usp_prewarm_session = None;
         }
+        if self
+            .usp_prewarm_retreat_deadline
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == peer_id)
+        {
+            self.usp_prewarm_retreat_deadline = None;
+        }
     }
 
     fn clear_usp_viewer_matching(&mut self, peer_id: Option<&DeviceId>, session_id: Option<u64>) {
@@ -7697,6 +7755,15 @@ impl DeskHubRuntime {
             peer_id.is_none_or(|p| p == id) && session_id.is_none_or(|s| s == *sid)
         }) {
             self.usp_prewarm_session = None;
+        }
+        if self
+            .usp_prewarm_retreat_deadline
+            .as_ref()
+            .is_some_and(|(id, sid, _)| {
+                peer_id.is_none_or(|p| p == id) && session_id.is_none_or(|s| s == *sid)
+            })
+        {
+            self.usp_prewarm_retreat_deadline = None;
         }
     }
 
@@ -7725,9 +7792,18 @@ impl DeskHubRuntime {
             }
             return;
         }
+        let is_phone = matches!(
+            peer.session.remote_device().platform,
+            unbezel_proto::Platform::Android | unbezel_proto::Platform::Ios
+        );
         let (reply_tx, _reply_rx) = oneshot::channel();
         let req = UspStreamRequest {
             request_id: USP_PREWARM_REQUEST_ID,
+            max_width: if is_phone {
+                PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE
+            } else {
+                UspStreamRequest::default().max_width
+            },
             ..UspStreamRequest::default()
         };
         self.handle_start_usp_stream(Some(target.clone()), req, reply_tx);
@@ -7741,6 +7817,7 @@ impl DeskHubRuntime {
     fn shutdown_all_peers(&mut self) {
         self.active_usp_viewer = None;
         self.usp_prewarm_session = None;
+        self.usp_prewarm_retreat_deadline = None;
         self.usp_streams.shutdown_all();
         for (_, entry) in self.pending_captures.drain() {
             let _ = entry.reply.send(Err("hub shut down".to_owned()));
