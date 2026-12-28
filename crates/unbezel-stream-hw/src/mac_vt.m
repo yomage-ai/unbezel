@@ -1997,7 +1997,9 @@ static OSStatus configure_and_prepare_encoder_session(
         }
     }
 
-    if (enc->low_latency) {
+    // Keep speed-over-quality enabled for high-frame-rate (>= 60 fps) LAN sessions, while letting
+    // <= 30 fps WAN/desktop streams use full Apple VideoToolbox quality for crisper text edges.
+    if (enc->low_latency && enc->fps > 30) {
         if (@available(macOS 11.0, *)) {
             (void)VTSessionSetProperty(
                 session,

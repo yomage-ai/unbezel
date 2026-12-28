@@ -72,7 +72,8 @@ use crate::{
         PreboundUbr3Relay, PreparedRemoteOffer, RemoteOfferParams, StartedLocalStream,
         StreamTelemetrySnapshot, USP_RELAY_QUIC_FALLBACK_PREFIX, UspCaptureMode, UspCursorUpdate,
         UspDecodedFrame, UspStreamManager, UspStreamMode, UspStreamRequest,
-        build_peer_quic_fallback, prepare_ubr3_media_socket, usp_quic_fallback_hint,
+        WAN_RELAY_DEFAULT_MAX_WIDTH, build_peer_quic_fallback, prepare_ubr3_media_socket,
+        usp_quic_fallback_hint,
     },
 };
 
@@ -8489,7 +8490,7 @@ impl DeskHubRuntime {
             max_width: if is_phone {
                 PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE
             } else if is_relayed {
-                1920
+                WAN_RELAY_DEFAULT_MAX_WIDTH
             } else {
                 UspStreamRequest::default().max_width
             },

@@ -93,22 +93,22 @@ pub use unbezel_stream::StreamMode as UspStreamMode;
 /// Maximum serialized control-plane payload size accepted in `StreamOffer` / `StreamAccept`.
 const MAX_NEGOTIATION_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Default max stream width when auto-negotiating over a WAN relay circuit (preserves crisp
-/// native 2560×1440 QHD pixels without blurry 0.75× downscaling).
-const WAN_RELAY_DEFAULT_MAX_WIDTH: u32 = 2560;
+/// native 2560×1440 QHD / 2560×1654 Retina pixels without blurry 1920 downscaling).
+pub(crate) const WAN_RELAY_DEFAULT_MAX_WIDTH: u32 = 2560;
 /// RTT threshold above which WAN relay streams default to 30 fps to prevent proxy/NAT queue bloat.
 const WAN_RELAY_HIGH_RTT_THRESHOLD_US: u64 = 150_000;
 const WAN_RELAY_HIGH_RTT_MAX_FPS: u32 = 30;
-/// WAN relay congestion-control envelope tuned for sharp desktop text and smooth 600 ms WAN/proxy links.
-const WAN_RELAY_INITIAL_BITRATE_BPS: u64 = 6_000_000;
-const WAN_RELAY_MIN_BITRATE_BPS: u64 = 1_500_000;
-const WAN_RELAY_MAX_BITRATE_BPS: u64 = 16_000_000;
+/// WAN relay congestion-control envelope tuned for sharp 2K desktop text and smooth 600 ms WAN links.
+const WAN_RELAY_INITIAL_BITRATE_BPS: u64 = 8_000_000;
+const WAN_RELAY_MIN_BITRATE_BPS: u64 = 2_000_000;
+const WAN_RELAY_MAX_BITRATE_BPS: u64 = 20_000_000;
 /// Microsecond pacer burst allowance on WAN relay (`20 ms`) so coarse Windows OS timer ticks
 /// (`15.6 ms`) never discard earned pacing credits or throttle throughput to 1 packet per tick.
 const WAN_RELAY_PACER_BURST_US: u64 = 20_000;
-/// Gentle trickle 4:4:4 `SettleRefine` batch cap on WAN relay so static text converges sharp
-/// without overflowing the relay TX queue.
-const WAN_RELAY_SETTLE_DELAY_FRAMES: u16 = 12;
-const WAN_RELAY_MAX_SETTLE_TILES_PER_FRAME: usize = 16;
+/// Responsive 4:4:4 `SettleRefine` batch cap on WAN relay (protected by TX queue backpressure in
+/// `UspSender`) so static text converges to lossless clarity in ~0.5 s without queue overflow.
+const WAN_RELAY_SETTLE_DELAY_FRAMES: u16 = 6;
+const WAN_RELAY_MAX_SETTLE_TILES_PER_FRAME: usize = 48;
 /// WAN relay receiver/sender packet reordering tolerance and FEC parity overhead ceiling.
 const WAN_RELAY_REORDER_WINDOW: u8 = 64;
 const WAN_RELAY_FEC_MAX_OVERHEAD_RATIO: f64 = 0.35;

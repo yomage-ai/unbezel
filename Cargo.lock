@@ -3594,7 +3594,7 @@ checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unbezel-android"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "curve25519-dalek",
  "jni 0.21.1",
@@ -3611,7 +3611,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-app"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "base64 0.22.1",
  "cpui",
@@ -3641,7 +3641,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-cli"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
@@ -3655,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-core"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -3664,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-ios"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "serde_json",
  "tokio",
@@ -3676,7 +3676,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-mobile"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "serde",
  "serde_json",
@@ -3689,7 +3689,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-perf"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "blake3",
  "serde",
@@ -3712,7 +3712,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-platform"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "png",
  "serde",
@@ -3726,7 +3726,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-proto"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "postcard",
  "serde",
@@ -3736,7 +3736,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-relay"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "base64 0.22.1",
  "quinn-udp",
@@ -3760,14 +3760,14 @@ dependencies = [
 
 [[package]]
 name = "unbezel-relay-proto"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "ring",
 ]
 
 [[package]]
 name = "unbezel-runtime"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3797,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "thiserror 2.0.21",
  "unbezel-stream-core",
@@ -3809,7 +3809,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream-core"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -3818,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream-hw"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "thiserror 2.0.21",
  "windows",
@@ -3827,7 +3827,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream-hybrid"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "png",
  "proptest",
@@ -3837,7 +3837,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream-proto"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "postcard",
  "proptest",
@@ -3848,7 +3848,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream-transport"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "bytes",
  "quinn",
@@ -3863,7 +3863,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-transport"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "base64 0.22.1",
  "blake3",

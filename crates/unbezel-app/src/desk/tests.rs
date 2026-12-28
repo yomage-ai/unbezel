@@ -157,9 +157,15 @@ fn canvas_focus_and_emergency_return_are_explicit() {
     let mut desk = Desk::new();
     desk.render();
     let (x, y) = desk.center(CANVAS);
-    desk.click((x + 70., y));
+    let target = (x + 70., y);
+    // Keep the two presses separated by only a single release frame so busy CI runners never
+    // exceed cpui's double-click interval across redundant idle frames.
+    desk.pointer(target, false);
+    desk.pointer(target, true);
+    desk.pointer(target, false);
     assert!(desk.commands.try_recv().is_err());
-    desk.click((x + 70., y));
+    desk.pointer(target, true);
+    desk.pointer(target, false);
     assert!(
         matches!(desk.commands.try_recv(), Ok(UiCommand::FocusDevice { device_id }) if device_id == "Studio")
     );

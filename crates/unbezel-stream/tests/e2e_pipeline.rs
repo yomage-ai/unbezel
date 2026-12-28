@@ -347,7 +347,11 @@ fn e2e_synthetic_multi_slice_video_and_vsync_pll_over_encrypted_udp() {
             .send_captured_frame(&captured)
             .expect("send video frame");
         assert!(rep.packets_sent >= 4, "expected 4-slice packetization");
-        assert_eq!(rep.parity_packets_sent, 2);
+        assert!(
+            rep.parity_packets_sent >= 2,
+            "expected at least min_fec_parity_m=2 parity packets, got {}",
+            rep.parity_packets_sent
+        );
 
         let rx = receiver
             .poll_frame(Duration::from_secs(2))

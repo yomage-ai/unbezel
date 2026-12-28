@@ -816,7 +816,7 @@ impl UspSender {
             return Ok(None);
         }
         let _ = self.poll_feedback();
-        if self.config.cc.profile == LinkProfile::WanRelay && self.transport.tx_queue_len() > 32 {
+        if self.config.cc.profile == LinkProfile::WanRelay && self.transport.tx_queue_len() > 96 {
             // Let the WAN pacer drain existing packets before emitting the next 4:4:4 settle
             // refinement batch so text converges cleanly without overflowing the TX queue.
             return Ok(None);
@@ -1242,13 +1242,18 @@ impl UspSender {
         // video (e.g. continuous typing right after switching windows), sync `HybridEncoder` once
         // so subsequent tiny edits return to crisp 4:4:4 `DamageTile`s cleanly.
         let is_small_dirty = !frame.dirty_rects.is_empty() && !large_dirty;
+        let resync_threshold = if self.config.cc.profile == LinkProfile::WanRelay {
+            5
+        } else {
+            12
+        };
         let should_resync = self.hybrid_prev_stale
             && !cpu_tripped
             && !initial_gpu_keyframe
             && is_small_dirty
             && {
                 self.small_dirty_while_stale = self.small_dirty_while_stale.saturating_add(1);
-                self.small_dirty_while_stale >= 12
+                self.small_dirty_while_stale >= resync_threshold
             };
         if !is_small_dirty {
             self.small_dirty_while_stale = 0;
@@ -1371,7 +1376,7 @@ impl UspSender {
         let q_len = self.transport.tx_queue_len();
         let q_cap = self.transport.tx_queue_capacity();
         if is_settle_frame {
-            q_len > 32
+            q_len > 96
         } else {
             q_len >= 192 || (q_cap > 0 && q_len.saturating_mul(2) >= q_cap)
         }
