@@ -612,6 +612,9 @@ pub enum HubNotification {
         device_id: DeviceId,
         edge: Edge,
         monitor_index: usize,
+        /// Cursor position fraction (`0.0..=1.0`) along the docked edge on the active monitor so
+        /// a Phone Drawer slides out right where the pointer pushed instead of far away.
+        cursor_anchor_frac: Option<f32>,
     },
     /// Emitted alongside [`Self::FocusChanged`] when focus exits a `SlideScreen` peer.
     SlideFocusExited {
@@ -1944,6 +1947,7 @@ impl DeskHubRuntime {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_loop(
         mut self,
         mut plat_rx: mpsc::UnboundedReceiver<PlatformEvent>,
@@ -2046,6 +2050,16 @@ impl DeskHubRuntime {
                     }
                 }, if self.usp_prewarm_retreat_deadline.is_some() => {
                     self.flush_prewarm_retreat_deadline();
+                }
+                () = async {
+                    if let Some(wakeup_ms) = self.engine.next_edge_dwell_wakeup_ms() {
+                        let deadline =
+                            self.origin + Duration::from_millis(wakeup_ms.saturating_add(1));
+                        time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                }, if self.engine.next_edge_dwell_wakeup_ms().is_some() => {
+                    let now_ms = self.now_ms();
+                    self.dispatch_engine(EngineInput::Tick { now_ms });
                 }
             }
         }
@@ -3070,6 +3084,9 @@ impl DeskHubRuntime {
                 if self.engine.focus().is_remote() {
                     self.dispatch_engine(EngineInput::LocalMouseButton { button, state });
                 } else {
+                    if state == ButtonState::Down && !self.peers.is_empty() {
+                        self.dispatch_engine(EngineInput::LocalMouseButton { button, state });
+                    }
                     self.handle_drag_drawer_button(button, state);
                 }
             }
@@ -7611,6 +7628,7 @@ impl DeskHubRuntime {
                 self.maybe_prewarm_usp_stream(&target, false);
                 let (wx, wy) = self.engine.cursor_px();
                 let monitor_index = self.local_monitor_index();
+                let cursor_anchor_frac = self.local_cursor_edge_anchor_frac(monitor_index, edge, wx, wy);
                 let _ = self
                     .injector
                     .warp_absolute(wx - self.primary_offset.0, wy - self.primary_offset.1);
@@ -7618,6 +7636,7 @@ impl DeskHubRuntime {
                     device_id: target,
                     edge,
                     monitor_index,
+                    cursor_anchor_frac,
                 });
             }
             EngineEffect::SlideFocusExited { target, edge } => {
@@ -7687,6 +7706,35 @@ impl DeskHubRuntime {
                 dist(a).total_cmp(&dist(b))
             })
             .map_or(0, |(idx, _)| idx)
+    }
+
+    fn local_cursor_edge_anchor_frac(
+        &self,
+        monitor_index: usize,
+        edge: Edge,
+        wx: f32,
+        wy: f32,
+    ) -> Option<f32> {
+        let placed = self.engine.layout().get(&self.local_device.id)?;
+        let (mx, my, mw, mh) = placed
+            .monitors()
+            .get(monitor_index)
+            .or_else(|| placed.monitors().first())
+            .map_or_else(
+                || {
+                    let d = placed.info.display;
+                    (0.0, 0.0, d.pixel_width as f32, d.pixel_height as f32)
+                },
+                |m| (m.x as f32, m.y as f32, m.width as f32, m.height as f32),
+            );
+        if mw <= 1.0 || mh <= 1.0 {
+            return None;
+        }
+        let frac = match edge {
+            Edge::Left | Edge::Right => (wy - my) / mh,
+            Edge::Top | Edge::Bottom => (wx - mx) / mw,
+        };
+        frac.is_finite().then(|| frac.clamp(0.0, 1.0))
     }
 
     fn flush_prewarm_retreat_deadline(&mut self) {
@@ -10742,6 +10790,7 @@ mod tests {
                     device_id,
                     edge,
                     monitor_index,
+                    ..
                 })) => {
                     assert_eq!(device_id, dev_b.id);
                     assert_eq!(edge, Edge::Right);

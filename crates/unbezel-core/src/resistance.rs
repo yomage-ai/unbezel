@@ -79,6 +79,20 @@ impl EdgeResistanceTracker {
         self.pushing = None;
     }
 
+    /// Returns `(edge, started_at_ms)` if an edge push is currently holding in dwell resistance.
+    pub fn pending_push(&self) -> Option<(Edge, u64)> {
+        self.pushing.map(|p| (p.edge, p.started_at_ms))
+    }
+
+    /// Returns the effective dwell threshold in milliseconds for `is_slide` vs physical crossing.
+    pub fn effective_dwell_ms(&self, is_slide: bool) -> u64 {
+        if is_slide {
+            self.config.dwell_ms.max(SLIDE_SCREEN_MIN_DWELL_MS)
+        } else {
+            self.config.dwell_ms
+        }
+    }
+
     pub fn record_manual_cross(&mut self, now_ms: u64) {
         self.pushing = None;
         self.last_cross_at_ms = Some(now_ms);

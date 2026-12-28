@@ -58,9 +58,10 @@ use windows_sys::Win32::{
         },
         Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
         WindowsAndMessaging::{
-            CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
-            GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-            GetWindowTextW, GWL_EXSTYLE, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+            CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW,
+            GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetMessageW, GetShellWindow,
+            GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GWL_EXSTYLE,
+            GWL_STYLE, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
             LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
             RegisterClassW, SetCursorPos, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos,
             SetWindowsHookExW, ShowWindow, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
@@ -91,9 +92,10 @@ use crate::{
     win_elevated::{
         AnchorSettleDecision, ConnectElevatedError, DEFAULT_TYPE_CHUNK_UTF16_UNITS,
         ElevatedCommand, ElevatedPipeClient, WinAbsoluteCursor, WindowsElevatedInputStatus,
-        evaluate_win_anchor_settle, is_process_elevated, is_scheduled_task_installed,
-        query_windows_service_status, split_utf16_chunks, start_windows_service_and_wait,
-        trigger_ensure_windows_service_uac, trigger_remove_windows_service_uac,
+        classify_windows_fullscreen, evaluate_win_anchor_settle, is_process_elevated,
+        is_scheduled_task_installed, query_windows_service_status, split_utf16_chunks,
+        start_windows_service_and_wait, trigger_ensure_windows_service_uac,
+        trigger_remove_windows_service_uac,
     },
 };
 
@@ -1355,7 +1357,25 @@ fn poll_foreground_app(globals: &Arc<HookRuntimeGlobals>, screen_w: i32, screen_
                 };
                 let mut rect: RECT = std::mem::zeroed();
                 let fs = if GetWindowRect(hwnd, &raw mut rect) != 0 {
-                    (rect.right - rect.left) >= screen_w && (rect.bottom - rect.top) >= screen_h
+                    let is_shell_or_desktop =
+                        hwnd == GetShellWindow() || hwnd == GetDesktopWindow();
+                    let mut class_buf = [0u16; 128];
+                    let class_len =
+                        GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+                    let class_name = if class_len > 0 {
+                        String::from_utf16_lossy(&class_buf[..class_len as usize])
+                    } else {
+                        String::new()
+                    };
+                    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                    classify_windows_fullscreen(
+                        (rect.left, rect.top, rect.right, rect.bottom),
+                        screen_w,
+                        screen_h,
+                        &class_name,
+                        style,
+                        is_shell_or_desktop,
+                    )
                 } else {
                     false
                 };

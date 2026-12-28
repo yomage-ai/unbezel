@@ -474,6 +474,150 @@ impl SpaceLayout {
 
         best.map(|(_, m)| m)
     }
+
+    /// Fallback edge-crossing lookup for `SlideScreen` peers (such as compact phones docked along
+    /// a wide or tall desktop monitor).
+    ///
+    /// When [`Self::find_crossing`] finds no exact physical-span hit at `(cursor_x_px, cursor_y_px)`,
+    /// this matches the nearest adjacent candidate along `exit_edge` whose `predicate` returns
+    /// `true`, allowing pushing anywhere along the docked screen edge to reveal a slide drawer
+    /// while preserving exact physical spans whenever multiple peers share an edge.
+    pub fn find_slide_edge_fallback(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+        mut predicate: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<CrossingMatch> {
+        if self.is_blocked(from_id) {
+            return None;
+        }
+        let from = self.devices.get(from_id)?;
+        if !from.contains_pixel(cursor_x_px, cursor_y_px) {
+            return None;
+        }
+        let (gx_mm, gy_mm) = from.pixel_to_global_mm(cursor_x_px, cursor_y_px);
+
+        let mut best: Option<(f32, f32, CrossingMatch)> = None;
+
+        for candidate in self.devices.values() {
+            if candidate.info.id == *from_id
+                || !candidate.info.role.accepts_edge_crossing()
+                || self.is_blocked(&candidate.info.id)
+                || self.is_asleep(&candidate.info.id)
+                || !predicate(&candidate.info.id)
+            {
+                continue;
+            }
+
+            let seam_gap = match exit_edge {
+                Edge::Right => (candidate.left_mm() - from.right_mm()).abs(),
+                Edge::Left => (from.left_mm() - candidate.right_mm()).abs(),
+                Edge::Bottom => (candidate.top_mm() - from.bottom_mm()).abs(),
+                Edge::Top => (from.top_mm() - candidate.bottom_mm()).abs(),
+            };
+            if seam_gap > SEAM_EPSILON_MM {
+                continue;
+            }
+
+            // Require the candidate to overlap at least part of the source device's edge span
+            // (not detached in outer space) so it genuinely shares this docked edge.
+            let shares_edge = if exit_edge.is_horizontal_crossing() {
+                from.bottom_mm().min(candidate.bottom_mm())
+                    - from.top_mm().max(candidate.top_mm())
+                    >= -SEAM_EPSILON_MM
+            } else {
+                from.right_mm().min(candidate.right_mm())
+                    - from.left_mm().max(candidate.left_mm())
+                    >= -SEAM_EPSILON_MM
+            };
+            if !shares_edge {
+                continue;
+            }
+
+            let span_dist = if exit_edge.is_horizontal_crossing() {
+                if gy_mm < candidate.top_mm() {
+                    candidate.top_mm() - gy_mm
+                } else if gy_mm > candidate.bottom_mm() {
+                    gy_mm - candidate.bottom_mm()
+                } else {
+                    0.0
+                }
+            } else if gx_mm < candidate.left_mm() {
+                candidate.left_mm() - gx_mm
+            } else if gx_mm > candidate.right_mm() {
+                gx_mm - candidate.right_mm()
+            } else {
+                0.0
+            };
+
+            let Some(matched) = build_crossing_match(candidate, exit_edge, gx_mm, gy_mm) else {
+                continue;
+            };
+
+            let better = best.as_ref().is_none_or(|(best_dist, best_gap, _)| {
+                span_dist < *best_dist - f32::EPSILON
+                    || ((span_dist - *best_dist).abs() <= f32::EPSILON && seam_gap < *best_gap)
+            });
+            if better {
+                best = Some((span_dist, seam_gap, matched));
+            }
+        }
+
+        best.map(|(_, _, m)| m)
+    }
+}
+
+fn build_crossing_match(
+    candidate: &PlacedDevice,
+    exit_edge: Edge,
+    gx_mm: f32,
+    gy_mm: f32,
+) -> Option<CrossingMatch> {
+    let entry_edge = exit_edge.opposite();
+    let (entry_x_mm, entry_y_mm) = match exit_edge {
+        Edge::Right => (
+            candidate.left_mm(),
+            gy_mm.clamp(candidate.top_mm(), candidate.bottom_mm()),
+        ),
+        Edge::Left => (
+            candidate.right_mm(),
+            gy_mm.clamp(candidate.top_mm(), candidate.bottom_mm()),
+        ),
+        Edge::Bottom => (
+            gx_mm.clamp(candidate.left_mm(), candidate.right_mm()),
+            candidate.top_mm(),
+        ),
+        Edge::Top => (
+            gx_mm.clamp(candidate.left_mm(), candidate.right_mm()),
+            candidate.bottom_mm(),
+        ),
+    };
+
+    let (mut entry_x_px, mut entry_y_px) = candidate.global_mm_to_pixel(entry_x_mm, entry_y_mm);
+    if !candidate.contains_pixel(entry_x_px, entry_y_px) {
+        return None;
+    }
+    let max_x = (candidate.info.display.pixel_width.saturating_sub(1)) as f32;
+    let max_y = (candidate.info.display.pixel_height.saturating_sub(1)) as f32;
+    match entry_edge {
+        Edge::Left => entry_x_px = ENTRY_INSET_PX.min(max_x),
+        Edge::Right => entry_x_px = (max_x - ENTRY_INSET_PX).max(0.0),
+        Edge::Top => entry_y_px = ENTRY_INSET_PX.min(max_y),
+        Edge::Bottom => entry_y_px = (max_y - ENTRY_INSET_PX).max(0.0),
+    }
+    if !candidate.contains_pixel(entry_x_px, entry_y_px) {
+        return None;
+    }
+    Some(CrossingMatch {
+        target_device: candidate.info.id.clone(),
+        entry_edge,
+        entry_x_mm,
+        entry_y_mm,
+        entry_x_px,
+        entry_y_px,
+    })
 }
 
 fn align_axis(anchor_start: f32, anchor_len: f32, dev_len: f32, alignment: Alignment) -> f32 {

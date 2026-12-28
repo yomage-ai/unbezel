@@ -281,6 +281,7 @@ pub(crate) enum UiPushEvent {
         device_id: String,
         edge: Edge,
         monitor_index: usize,
+        cursor_anchor_frac: Option<f32>,
     },
     SlideFocusExited {
         device_id: String,
@@ -4836,12 +4837,14 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 device_id,
                 edge,
                 monitor_index,
+                cursor_anchor_frac,
             } => {
                 st.keep_warm_deadline = None;
                 let _ = st.proxy.send_event(UiPushEvent::SlideFocusEntered {
                     device_id: device_id.as_str().to_owned(),
                     edge,
                     monitor_index,
+                    cursor_anchor_frac,
                 });
             }
             HubNotification::SlideFocusExited { device_id, edge } => {

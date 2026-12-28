@@ -2691,6 +2691,8 @@ fn emit_mouse_buttons_and_scroll(
         now,
     } = ctx;
     // Left mouse button real-time Down -> Drag -> Up (full drag-and-drop & text selection).
+    // Keep Down and Up as independent `if` checks so a fast tap whose press and release land in
+    // the same CPUI frame emits BOTH Down and Up instead of leaving the remote button stuck down.
     if hovered && snap.pressed && !viewer.drag_left_down {
         viewer.drag_left_down = true;
         viewer.bottom_input_focused = false;
@@ -2704,7 +2706,8 @@ fn emit_mouse_buttons_and_scroll(
             button: MouseButton::Left,
             state: ButtonState::Down,
         });
-    } else if viewer.drag_left_down && (snap.released || !snap.down || snap.cancel) {
+    }
+    if viewer.drag_left_down && (snap.released || !snap.down || snap.cancel) {
         viewer.drag_left_down = false;
         commands.push(UiCommand::RemoteMouseButton {
             target: frame.target.clone(),
@@ -2716,7 +2719,7 @@ fn emit_mouse_buttons_and_scroll(
         viewer.schedule_post_action_refresh();
     }
 
-    // Middle mouse button real-time Down -> Drag -> Up.
+    // Middle mouse button real-time Down -> Drag -> Up (independent Down/Up for same-frame clicks).
     if hovered && snap.middle_pressed && !viewer.drag_middle_down {
         viewer.drag_middle_down = true;
         commands.push(UiCommand::RemoteMouseButton {
@@ -2726,7 +2729,8 @@ fn emit_mouse_buttons_and_scroll(
             button: MouseButton::Middle,
             state: ButtonState::Down,
         });
-    } else if viewer.drag_middle_down && (snap.middle_released || !snap.middle_down) {
+    }
+    if viewer.drag_middle_down && (snap.middle_released || !snap.middle_down) {
         viewer.drag_middle_down = false;
         commands.push(UiCommand::RemoteMouseButton {
             target: frame.target.clone(),
@@ -2833,17 +2837,22 @@ fn handle_frame_surface_pointer(
         .or(viewer.hover_coords)
         .unwrap_or((frame.logical_origin_x, frame.logical_origin_y));
 
-    // Real-time continuous pointer warp (hover & drag, throttled to ~125 Hz with sub-pixel dedup).
-    // For phone peers (Android/iOS), the desktop viewport already draws a zero-latency local cursor;
-    // suppress passive hover warps so Android doesn't redraw an Accessibility overlay cursor and
-    // bounce a 50ms-lagging ghost cursor back over the video stream. Keep full-rate warps on drag.
+    // Real-time continuous pointer warp (hover & drag, sub-pixel dedup).
+    // Keep desktop & active drags at ~125 Hz (`POINTER_WARP_MIN_INTERVAL`), and passive phone hover
+    // at ~60 Hz (`16 ms`) so Android's in-device cursor follows smoothly without overwhelming
+    // Accessibility overlay redraws.
     let moved_enough = viewer.last_pointer_warp_pos.is_none_or(|(px, py)| {
         (rx - px).abs() >= POINTER_WARP_MIN_DELTA_PX || (ry - py).abs() >= POINTER_WARP_MIN_DELTA_PX
     });
+    let warp_interval = if is_phone && !active_drag {
+        Duration::from_millis(16)
+    } else {
+        POINTER_WARP_MIN_INTERVAL
+    };
     let throttle_elapsed = viewer
         .last_pointer_warp_at
-        .is_none_or(|t| now.saturating_duration_since(t) >= POINTER_WARP_MIN_INTERVAL);
-    if mapped.is_some() && moved_enough && (throttle_elapsed || active_drag) && (!is_phone || active_drag) {
+        .is_none_or(|t| now.saturating_duration_since(t) >= warp_interval);
+    if mapped.is_some() && moved_enough && (throttle_elapsed || active_drag) {
         viewer.last_pointer_warp_at = Some(now);
         viewer.last_pointer_warp_pos = Some((rx, ry));
         commands.push(UiCommand::RemotePointerMove {
@@ -2868,6 +2877,12 @@ fn handle_frame_surface_pointer(
         },
         commands,
     );
+
+    // Keep repainting smoothly at 60 Hz while a button is held or click feedback ripple is active
+    // so release transitions never stall waiting on idle 120 ms drawer ticks or static video frames.
+    if viewer.drag_left_down || viewer.drag_middle_down || viewer.last_click_feedback.is_some() {
+        ui.request_repaint_after(Duration::from_millis(16));
+    }
 }
 
 /// Shared interactive remote frame stack: draws the decoded remote frame, optional hardware cursor
@@ -4491,9 +4506,8 @@ mod tests {
             "right-click on phone surface should not send desktop right-click"
         );
 
-        // Hovering over the phone surface must NOT spam passive RemotePointerMove (prevents
-        // Android Accessibility overlay redraw lag), while active left-button drag MUST transmit
-        // real-time RemotePointerMove coordinates.
+        // Hovering over the phone surface MUST emit RemotePointerMove so the in-device Android
+        // cursor smoothly tracks the pointer, and active drags must continue transmitting motion.
         app.commands.clear();
         ctx.input.pointer = Some((cx + 12.0, cy + 8.0));
         ctx.input.down = false;
@@ -4501,10 +4515,44 @@ mod tests {
         ctx.input.released = false;
         ctx.frame(&mut surface, &mut app);
         assert!(
-            !app.commands
+            app.commands
                 .iter()
                 .any(|c| matches!(c, UiCommand::RemotePointerMove { .. })),
-            "passive hover on phone viewport must not emit RemotePointerMove, got: {:?}",
+            "hover on phone viewport must emit RemotePointerMove so device cursor follows, got: {:?}",
+            app.commands
+        );
+
+        // A fast tap whose press & release land in the SAME CPUI frame (`pressed=true,
+        // released=true, down=false`) must emit BOTH Down and Up in order and never leave
+        // `drag_left_down` stuck held down.
+        app.commands.clear();
+        ctx.input.pointer = Some((cx + 14.0, cy + 10.0));
+        ctx.input.pressed = true;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = false;
+        assert!(
+            !app.viewer.drag_left_down,
+            "same-frame tap must not leave drag_left_down stuck"
+        );
+        let btn_states: Vec<ButtonState> = app
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                UiCommand::RemoteMouseButton {
+                    button: MouseButton::Left,
+                    state,
+                    ..
+                } => Some(*state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            btn_states,
+            vec![ButtonState::Down, ButtonState::Up],
+            "same-frame tap must emit ordered [Down, Up], got: {:?}",
             app.commands
         );
 
@@ -4530,6 +4578,7 @@ mod tests {
         ctx.input.down = false;
         ctx.input.released = true;
         ctx.frame(&mut surface, &mut app);
+        assert!(!app.viewer.drag_left_down);
     }
 
     #[test]

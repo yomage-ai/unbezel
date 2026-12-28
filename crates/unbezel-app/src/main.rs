@@ -578,6 +578,7 @@ impl UnbezelApp {
                     device_id,
                     edge,
                     monitor_index,
+                    cursor_anchor_frac,
                 } => {
                     self.edge_glow.progress = 0.0;
                     let bounds = self.local_monitor_bounds(monitor_index);
@@ -659,7 +660,12 @@ impl UnbezelApp {
                         Some(&target),
                         self.slide_viewport.viewer.last_frame.as_ref(),
                     );
-                    let anchor_frac = self.phone_anchor_fraction_for_peer(&device_id, edge);
+                    let anchor_frac = cursor_anchor_frac
+                        .filter(|f| f.is_finite())
+                        .map_or_else(
+                            || self.phone_anchor_fraction_for_peer(&device_id, edge),
+                            |f| f.clamp(0.0, 1.0),
+                        );
                     self.slide_viewport.configure_presentation(
                         presentation,
                         phone_aspect,
@@ -7792,6 +7798,7 @@ mod tests {
             device_id: "win-peer".into(),
             edge: Edge::Right,
             monitor_index: 1,
+            cursor_anchor_frac: None,
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
@@ -8017,6 +8024,7 @@ mod tests {
             device_id: "pixel-9".into(),
             edge: Edge::Right,
             monitor_index: 0,
+            cursor_anchor_frac: None,
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
@@ -8085,6 +8093,7 @@ mod tests {
             device_id: "pixel-9".into(),
             edge: Edge::Right,
             monitor_index: 0,
+            cursor_anchor_frac: None,
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();

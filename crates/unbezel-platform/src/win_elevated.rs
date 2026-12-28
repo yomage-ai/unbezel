@@ -4775,6 +4775,45 @@ pub fn evaluate_win_anchor_settle(
     }
 }
 
+/// Win32 `WS_CAPTION` style bit (`0x00C0_0000`) mirrored here for cross-platform unit testing.
+pub const WIN_STYLE_CAPTION: u32 = 0x00C0_0000;
+
+/// Classifies whether a foreground Win32 window is a genuine fullscreen application (e.g.
+/// exclusive/borderless game or video player) rather than the Windows desktop shell (`Progman`,
+/// `WorkerW`, taskbar) or a standard titled window filling the monitor.
+///
+/// Keeping this pure allows full unit testing on non-Windows CI hosts.
+pub fn classify_windows_fullscreen(
+    rect: (i32, i32, i32, i32),
+    screen_w: i32,
+    screen_h: i32,
+    class_name: &str,
+    style: u32,
+    is_shell_or_desktop: bool,
+) -> bool {
+    if is_shell_or_desktop || screen_w <= 0 || screen_h <= 0 {
+        return false;
+    }
+    if matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "ApplicationManager_DesktopShellWindow"
+            | "Windows.UI.Core.CoreWindow"
+    ) {
+        return false;
+    }
+    // Standard titled windows (`WS_CAPTION`) that happen to span the display (e.g. maximized app
+    // with auto-hidden taskbar) are NOT exclusive/borderless fullscreen apps.
+    if (style & WIN_STYLE_CAPTION) == WIN_STYLE_CAPTION {
+        return false;
+    }
+    let (left, top, right, bottom) = rect;
+    (right - left) >= screen_w && (bottom - top) >= screen_h
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -5157,6 +5196,49 @@ mod tests {
         assert!(!is_admin_protected_install_path(
             r"D:\Program Files\Unbezel\unbezel-app.exe",
             "C:"
+        ));
+    }
+
+    #[test]
+    fn classify_windows_fullscreen_ignores_desktop_shell_and_titled_windows() {
+        let full = (0, 0, 5120, 1440);
+        assert!(!classify_windows_fullscreen(full, 5120, 1440, "Progman", 0, false));
+        assert!(!classify_windows_fullscreen(full, 5120, 1440, "WorkerW", 0, false));
+        assert!(!classify_windows_fullscreen(
+            full,
+            5120,
+            1440,
+            "Shell_TrayWnd",
+            0,
+            false
+        ));
+        assert!(!classify_windows_fullscreen(full, 5120, 1440, "SomeApp", 0, true));
+        // Maximized window with standard title bar (`WS_CAPTION`) is NOT exclusive fullscreen.
+        assert!(!classify_windows_fullscreen(
+            full,
+            5120,
+            1440,
+            "Chrome_WidgetWin_1",
+            WIN_STYLE_CAPTION,
+            false
+        ));
+        // True borderless fullscreen game / media player (no WS_CAPTION) IS fullscreen.
+        assert!(classify_windows_fullscreen(
+            full,
+            5120,
+            1440,
+            "UnrealWindow",
+            0x8000_0000,
+            false
+        ));
+        // Non-fullscreen borderless window smaller than screen is NOT fullscreen.
+        assert!(!classify_windows_fullscreen(
+            (100, 100, 1920, 1080),
+            5120,
+            1440,
+            "UnrealWindow",
+            0x8000_0000,
+            false
         ));
     }
 }

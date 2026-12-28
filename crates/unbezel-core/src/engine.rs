@@ -291,6 +291,8 @@ pub struct DeskEngine {
     peers: BTreeMap<DeviceId, PeerState>,
     crossing_modes: BTreeMap<DeviceId, CrossingMode>,
     active_approach: Option<(DeviceId, Edge)>,
+    active_approach_progress: f32,
+    pending_edge_crossing: Option<(crate::layout::CrossingMatch, Edge, bool)>,
     active_slide: Option<(DeviceId, Edge)>,
     focus: FocusState,
     cursor_x_px: f32,
@@ -302,6 +304,7 @@ pub struct DeskEngine {
     remote_held_keys: SmallSortedSet<KeyCode>,
     remote_held_buttons: SmallSortedSet<MouseButton>,
     remote_window_target: Option<DeviceId>,
+    remote_window_last_reliable_warp: Option<(DeviceId, f32, f32)>,
     remote_window_kb_capture: bool,
     remote_window_relative_lock: bool,
     remote_window_held_keys: SmallSortedSet<KeyCode>,
@@ -350,6 +353,8 @@ impl DeskEngine {
             peers,
             crossing_modes: BTreeMap::new(),
             active_approach: None,
+            active_approach_progress: 0.0,
+            pending_edge_crossing: None,
             active_slide: None,
             cursor_x_px: center_x,
             cursor_y_px: center_y,
@@ -360,6 +365,7 @@ impl DeskEngine {
             remote_held_keys: SmallSortedSet::with_capacity(16),
             remote_held_buttons: SmallSortedSet::with_capacity(8),
             remote_window_target: None,
+            remote_window_last_reliable_warp: None,
             remote_window_kb_capture: false,
             remote_window_relative_lock: false,
             remote_window_held_keys: SmallSortedSet::with_capacity(16),
@@ -530,6 +536,7 @@ impl DeskEngine {
     ) -> Result<(), CoreError> {
         self.layout.update_desktop(id, display, monitors)?;
         self.resistance.reset_push();
+        self.pending_edge_crossing = None;
         if self.focus.active_device == *id {
             let max_x = display.pixel_width.saturating_sub(1) as f32;
             let max_y = display.pixel_height.saturating_sub(1) as f32;
@@ -560,6 +567,35 @@ impl DeskEngine {
     pub fn set_edge_dwell_ms(&mut self, dwell_ms: u64) {
         self.config.resistance.dwell_ms = dwell_ms;
         self.resistance.set_dwell_ms(dwell_ms);
+        self.pending_edge_crossing = None;
+    }
+
+    /// Returns the next monotonic millisecond timestamp at which an active stationary edge dwell
+    /// should be woken via [`EngineInput::Tick`] (pre-warm milestone for `SlideScreen`, then full
+    /// dwell completion) so resting the pointer at a screen edge triggers cleanly without requiring
+    /// continued pointer jitter.
+    pub fn next_edge_dwell_wakeup_ms(&self) -> Option<u64> {
+        if self.focus.is_remote() || self.active_slide.is_some() {
+            return None;
+        }
+        let (crossing, edge, target_is_slide) = self.pending_edge_crossing.as_ref()?;
+        if !self.is_peer_connected(&crossing.target_device) {
+            return None;
+        }
+        let (push_edge, started_at_ms) = self.resistance.pending_push()?;
+        if push_edge != *edge {
+            return None;
+        }
+        let dwell_ms = self.resistance.effective_dwell_ms(*target_is_slide);
+        if dwell_ms == 0 {
+            return Some(started_at_ms);
+        }
+        if *target_is_slide && self.active_approach_progress < 0.25 {
+            // Wake once around ~30% dwell to light the edge pre-warm glow & start 0-RTT stream.
+            let prewarm_offset = ((dwell_ms * 3) / 10).clamp(20, dwell_ms.saturating_sub(1).max(1));
+            return Some(started_at_ms.saturating_add(prewarm_offset));
+        }
+        Some(started_at_ms.saturating_add(dwell_ms))
     }
 
     /// Updates local display geometry metadata if needed (e.g., device ID rename while idle).
@@ -592,6 +628,7 @@ impl DeskEngine {
             }
             EngineInput::Tick { now_ms } => {
                 self.check_heartbeat_timeouts(now_ms, effects);
+                self.check_pending_edge_dwell(now_ms, effects);
             }
             EngineInput::LocalPointerMove {
                 x_px,
@@ -782,6 +819,40 @@ impl DeskEngine {
         }
     }
 
+    fn check_pending_edge_dwell(&mut self, now_ms: u64, effects: &mut Vec<EngineEffect>) {
+        if self.focus.is_remote() || self.active_slide.is_some() {
+            self.pending_edge_crossing = None;
+            return;
+        }
+        let Some((crossing, edge, _)) = self.pending_edge_crossing.clone() else {
+            return;
+        };
+        if !self.is_peer_connected(&crossing.target_device)
+            || self
+                .resistance
+                .pending_push()
+                .is_none_or(|(push_edge, _)| push_edge != edge)
+        {
+            self.pending_edge_crossing = None;
+            self.resistance.reset_push();
+            self.clear_edge_approach(effects);
+            return;
+        }
+        let fullscreen = self
+            .peers
+            .get(&self.local_device)
+            .is_some_and(|p| p.fullscreen_active);
+        let _ = self.evaluate_crossing_attempt(
+            crossing,
+            edge,
+            0.0,
+            now_ms,
+            fullscreen,
+            false,
+            effects,
+        );
+    }
+
     fn handle_peer_lost(
         &mut self,
         device: &DeviceId,
@@ -798,6 +869,14 @@ impl DeskEngine {
         }
         if self.remote_window_target.as_ref() == Some(device) {
             self.release_remote_window_control(effects);
+        }
+        if self
+            .pending_edge_crossing
+            .as_ref()
+            .is_some_and(|(m, _, _)| m.target_device == *device)
+        {
+            self.pending_edge_crossing = None;
+            self.resistance.reset_push();
         }
         if self.active_approach.as_ref().is_some_and(|(id, _)| id == device) {
             self.clear_edge_approach(effects);
@@ -858,6 +937,7 @@ impl DeskEngine {
         // and return-edge dwell; suppress core edge-crossing probes until slide exits.
         if self.active_slide.is_some() {
             self.resistance.reset_push();
+            self.pending_edge_crossing = None;
             self.clear_edge_approach(effects);
             return;
         }
@@ -875,26 +955,33 @@ impl DeskEngine {
 
         let Some((edge, push_mm)) = edge_push else {
             self.resistance.reset_push();
+            self.pending_edge_crossing = None;
             self.clear_edge_approach(effects);
             return;
         };
 
-        let Some(crossing) = self.layout.find_crossing(
-            &self.local_device,
-            edge,
-            self.cursor_x_px,
-            self.cursor_y_px,
-        ) else {
+        let exact = self
+            .layout
+            .find_crossing(&self.local_device, edge, self.cursor_x_px, self.cursor_y_px)
+            .filter(|m| self.is_peer_connected(&m.target_device));
+        let crossing = exact.or_else(|| {
+            self.layout.find_slide_edge_fallback(
+                &self.local_device,
+                edge,
+                self.cursor_x_px,
+                self.cursor_y_px,
+                |id| {
+                    self.peer_crossing_mode(id) == CrossingMode::SlideScreen
+                        && self.is_peer_connected(id)
+                },
+            )
+        });
+        let Some(crossing) = crossing else {
             self.resistance.reset_push();
+            self.pending_edge_crossing = None;
             self.clear_edge_approach(effects);
             return;
         };
-
-        if !self.is_peer_connected(&crossing.target_device) {
-            self.resistance.reset_push();
-            self.clear_edge_approach(effects);
-            return;
-        }
 
         let fullscreen = self
             .peers
@@ -1030,6 +1117,7 @@ impl DeskEngine {
                     .evaluate_slide(edge, push_mm, now_ms, fullscreen, bypass_held);
             match decision {
                 EdgeDecision::Cross => {
+                    self.pending_edge_crossing = None;
                     let slide_edge = if self.focus.is_remote() {
                         self.seam_edge_between_local(&crossing.target_device)
                             .unwrap_or(edge)
@@ -1040,10 +1128,15 @@ impl DeskEngine {
                     true
                 }
                 EdgeDecision::Holding { .. } => {
-                    self.update_edge_approach(crossing.target_device, edge, progress, effects);
+                    let target = crossing.target_device.clone();
+                    if !self.focus.is_remote() {
+                        self.pending_edge_crossing = Some((crossing, edge, true));
+                    }
+                    self.update_edge_approach(target, edge, progress, effects);
                     false
                 }
                 EdgeDecision::Cooldown | EdgeDecision::LockedByFullscreen => {
+                    self.pending_edge_crossing = None;
                     self.clear_edge_approach(effects);
                     false
                 }
@@ -1058,18 +1151,29 @@ impl DeskEngine {
                 self.resistance
                     .evaluate(edge, push_mm, now_ms, fullscreen, bypass_held)
             };
-            if decision == EdgeDecision::Cross {
-                self.transition_focus(
-                    &crossing.target_device,
-                    crossing.entry_x_px,
-                    crossing.entry_y_px,
-                    FocusReason::EdgeCross(edge),
-                    now_ms,
-                    effects,
-                );
-                true
-            } else {
-                false
+            match decision {
+                EdgeDecision::Cross => {
+                    self.pending_edge_crossing = None;
+                    self.transition_focus(
+                        &crossing.target_device,
+                        crossing.entry_x_px,
+                        crossing.entry_y_px,
+                        FocusReason::EdgeCross(edge),
+                        now_ms,
+                        effects,
+                    );
+                    true
+                }
+                EdgeDecision::Holding { .. } => {
+                    if !self.focus.is_remote() {
+                        self.pending_edge_crossing = Some((crossing, edge, false));
+                    }
+                    false
+                }
+                EdgeDecision::Cooldown | EdgeDecision::LockedByFullscreen => {
+                    self.pending_edge_crossing = None;
+                    false
+                }
             }
         }
     }
@@ -1210,6 +1314,14 @@ impl DeskEngine {
                 target,
                 message: ControlMessage::MouseButton { button, state },
             });
+            return;
+        }
+        // Clicking locally (e.g. a window close button or scrollbar right against a screen edge)
+        // cancels any pending stationary edge dwell so the click never opens a slide drawer.
+        if state == ButtonState::Down {
+            self.resistance.reset_push();
+            self.pending_edge_crossing = None;
+            self.clear_edge_approach(effects);
         }
     }
 
@@ -1305,6 +1417,7 @@ impl DeskEngine {
             return;
         }
 
+        self.pending_edge_crossing = None;
         self.clear_edge_approach(effects);
 
         // Cross-screen focus transitions always supersede remote viewer window control cleanly.
@@ -1493,6 +1606,7 @@ impl DeskEngine {
         }
 
         self.active_slide = Some((target.clone(), edge));
+        self.pending_edge_crossing = None;
         self.clear_edge_approach(effects);
         effects.push(EngineEffect::SlideFocusEntered { target, edge });
     }
@@ -1559,15 +1673,18 @@ impl DeskEngine {
                 progress: 0.0,
             });
         }
+        let clamped = progress.clamp(0.0, 1.0);
         self.active_approach = Some((target.clone(), edge));
+        self.active_approach_progress = clamped;
         effects.push(EngineEffect::EdgeApproach {
             target,
             edge,
-            progress: progress.clamp(0.0, 1.0),
+            progress: clamped,
         });
     }
 
     fn clear_edge_approach(&mut self, effects: &mut Vec<EngineEffect>) {
+        self.active_approach_progress = 0.0;
         if let Some((target, edge)) = self.active_approach.take() {
             effects.push(EngineEffect::EdgeApproach {
                 target,
@@ -1755,24 +1872,7 @@ impl DeskEngine {
         let coords = entry_coords
             .or_else(|| self.layout.get(target).map(super::layout::PlacedDevice::primary_center));
         if let Some((cx, cy)) = coords {
-            self.focus.generation += 1;
-            effects.push(EngineEffect::SendControl {
-                target: target.clone(),
-                message: ControlMessage::FocusEnter {
-                    target: target.clone(),
-                    entry_x_px: cx,
-                    entry_y_px: cy,
-                    generation: self.focus.generation,
-                },
-            });
-            effects.push(EngineEffect::SendDatagram {
-                target: target.clone(),
-                frame: DatagramFrame::PointerWarp {
-                    seq: self.focus.generation as u32,
-                    x_px: cx,
-                    y_px: cy,
-                },
-            });
+            self.emit_remote_window_reliable_warp(target, cx, cy, effects);
         }
         true
     }
@@ -1782,6 +1882,7 @@ impl DeskEngine {
         let had_rel = self.remote_window_relative_lock;
         self.remote_window_kb_capture = false;
         self.remote_window_relative_lock = false;
+        self.remote_window_last_reliable_warp = None;
         self.last_escape_down_ms = None;
         if let Some(prev) = self.remote_window_target.take() {
             self.release_remote_window_inputs(&prev, effects);
@@ -1895,6 +1996,37 @@ impl DeskEngine {
         });
     }
 
+    /// Emits a Lane-0 ordered `FocusEnter` alongside a Lane-1 fast-path `PointerWarp` sharing the
+    /// same `generation`, guaranteeing the receiver warps to `(x_px, y_px)` strictly BEFORE any
+    /// immediately following Lane-0 `ControlMessage::MouseButton` (deduplicated by `EntryWarpTracker`).
+    fn emit_remote_window_reliable_warp(
+        &mut self,
+        target: &DeviceId,
+        x_px: f32,
+        y_px: f32,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        self.focus.generation += 1;
+        self.remote_window_last_reliable_warp = Some((target.clone(), x_px, y_px));
+        effects.push(EngineEffect::SendControl {
+            target: target.clone(),
+            message: ControlMessage::FocusEnter {
+                target: target.clone(),
+                entry_x_px: x_px,
+                entry_y_px: y_px,
+                generation: self.focus.generation,
+            },
+        });
+        effects.push(EngineEffect::SendDatagram {
+            target: target.clone(),
+            frame: DatagramFrame::PointerWarp {
+                seq: self.focus.generation as u32,
+                x_px,
+                y_px,
+            },
+        });
+    }
+
     fn handle_remote_window_pointer_move(
         &mut self,
         target: &DeviceId,
@@ -1928,7 +2060,23 @@ impl DeskEngine {
         let coords = self.clamp_remote_coords(&target, x_px, y_px);
         let entered = self.enter_remote_window_target(&target, coords, None, effects);
         if !entered && let Some((cx, cy)) = coords {
-            self.emit_remote_window_warp(&target, cx, cy, effects);
+            let need_reliable_warp = match state {
+                // Always send an ordered Lane-0 warp ahead of ButtonState::Down so UDP Lane-1
+                // PointerWarp loss or cross-lane reordering can never land ACTION_DOWN at a stale
+                // position (which turns taps into drags on Android).
+                ButtonState::Down => true,
+                // On release, only emit a Lane-0 warp when coordinates moved since the last Lane-0
+                // warp (avoids redundant 0px ACTION_MOVE on stationary taps while keeping drag
+                // endpoints 100% accurate).
+                ButtonState::Up => self.remote_window_last_reliable_warp.as_ref().is_none_or(
+                    |(prev_target, px, py)| {
+                        prev_target != &target || (cx - *px).abs() >= 0.5 || (cy - *py).abs() >= 0.5
+                    },
+                ),
+            };
+            if need_reliable_warp {
+                self.emit_remote_window_reliable_warp(&target, cx, cy, effects);
+            }
         }
         match state {
             ButtonState::Down => {
@@ -2105,22 +2253,57 @@ fn detect_edge_push(
 ) -> Option<(Edge, f32)> {
     const EDGE_BAND_PX: f32 = 1.0;
     // Windows WH_MOUSE_LL clamps `pt` to the display boundary once the cursor hits an edge,
-    // causing continued slow outward pushes to report `dx == 0` (or `dy == 0`) while `WM_MOUSEMOVE`
-    // keeps firing. Treat active edge-pinned motion with negligible perpendicular movement as a
-    // gentle outward push instead of resetting the dwell timer.
-    const CLAMPED_ORTHO_TOLERANCE_PX: f32 = 2.0;
+    // causing continued outward pushes to report `dx == 0` (or `dy == 0`) while `WM_MOUSEMOVE`
+    // keeps firing with minor natural hand drift along the perpendicular axis.
+    // - Within `CLAMPED_ORTHO_PUSH_PX` (<= 3px), count a gentle 1px outward push.
+    // - Within `CLAMPED_ORTHO_HOLD_PX` (<= 12px), maintain dwell (`0.0` push_mm) instead of
+    //   resetting the dwell timer on slight diagonal hand motion at high DPI.
+    const CLAMPED_ORTHO_PUSH_PX: f32 = 3.0;
+    const CLAMPED_ORTHO_HOLD_PX: f32 = 12.0;
 
-    if x_px >= max_x - EDGE_BAND_PX && (dx_px > 0.0 || (dx_px == 0.0 && dy_px.abs() <= CLAMPED_ORTHO_TOLERANCE_PX)) {
-        let push_px = if dx_px > 0.0 { dx_px } else { 1.0 };
+    if x_px >= max_x - EDGE_BAND_PX
+        && (dx_px > 0.0 || (dx_px == 0.0 && dy_px.abs() <= CLAMPED_ORTHO_HOLD_PX))
+    {
+        let push_px = if dx_px > 0.0 {
+            dx_px
+        } else if dy_px.abs() <= CLAMPED_ORTHO_PUSH_PX {
+            1.0
+        } else {
+            0.0
+        };
         Some((Edge::Right, push_px / px_per_mm_x))
-    } else if x_px <= EDGE_BAND_PX && (dx_px < 0.0 || (dx_px == 0.0 && dy_px.abs() <= CLAMPED_ORTHO_TOLERANCE_PX)) {
-        let push_px = if dx_px < 0.0 { -dx_px } else { 1.0 };
+    } else if x_px <= EDGE_BAND_PX
+        && (dx_px < 0.0 || (dx_px == 0.0 && dy_px.abs() <= CLAMPED_ORTHO_HOLD_PX))
+    {
+        let push_px = if dx_px < 0.0 {
+            -dx_px
+        } else if dy_px.abs() <= CLAMPED_ORTHO_PUSH_PX {
+            1.0
+        } else {
+            0.0
+        };
         Some((Edge::Left, push_px / px_per_mm_x))
-    } else if y_px >= max_y - EDGE_BAND_PX && (dy_px > 0.0 || (dy_px == 0.0 && dx_px.abs() <= CLAMPED_ORTHO_TOLERANCE_PX)) {
-        let push_px = if dy_px > 0.0 { dy_px } else { 1.0 };
+    } else if y_px >= max_y - EDGE_BAND_PX
+        && (dy_px > 0.0 || (dy_px == 0.0 && dx_px.abs() <= CLAMPED_ORTHO_HOLD_PX))
+    {
+        let push_px = if dy_px > 0.0 {
+            dy_px
+        } else if dx_px.abs() <= CLAMPED_ORTHO_PUSH_PX {
+            1.0
+        } else {
+            0.0
+        };
         Some((Edge::Bottom, push_px / px_per_mm_y))
-    } else if y_px <= EDGE_BAND_PX && (dy_px < 0.0 || (dy_px == 0.0 && dx_px.abs() <= CLAMPED_ORTHO_TOLERANCE_PX)) {
-        let push_px = if dy_px < 0.0 { -dy_px } else { 1.0 };
+    } else if y_px <= EDGE_BAND_PX
+        && (dy_px < 0.0 || (dy_px == 0.0 && dx_px.abs() <= CLAMPED_ORTHO_HOLD_PX))
+    {
+        let push_px = if dy_px < 0.0 {
+            -dy_px
+        } else if dx_px.abs() <= CLAMPED_ORTHO_PUSH_PX {
+            1.0
+        } else {
+            0.0
+        };
         Some((Edge::Top, push_px / px_per_mm_y))
     } else {
         None
@@ -2376,5 +2559,276 @@ mod clamped_edge_tests {
         }));
         let (wx, _) = engine.cursor_px();
         assert!(wx > 1700.0, "desktop full-screen slide entry must still enter from opposite edge: {wx}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ultrawide_full_edge_slide_and_stationary_dwell_tick_trigger_reliably() {
+        // 49" 32:9 ultrawide (5120x1440, 1194x336mm) + compact Android phone docked at bottom-right.
+        let win = DeviceInfo::new(
+            DeviceId::new("qianding"),
+            "Win",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec {
+                pixel_width: 5120,
+                pixel_height: 1440,
+                physical_width_mm: 1194.0,
+                physical_height_mm: 336.0,
+                scale_factor: 1.0,
+            },
+            DeviceCapabilities::desktop_full(),
+        );
+        let phone = DeviceInfo::new(
+            DeviceId::new("android-1"),
+            "Phone",
+            Platform::Android,
+            DeviceRole::Control,
+            DisplaySpec {
+                pixel_width: 1200,
+                pixel_height: 2670,
+                physical_width_mm: 70.0,
+                physical_height_mm: 155.0,
+                scale_factor: 3.0,
+            },
+            DeviceCapabilities::desktop_full(),
+        );
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(win, 0.0, 0.0)).unwrap();
+        layout
+            .place_relative(phone, &DeviceId::new("qianding"), Edge::Right, Alignment::End)
+            .unwrap();
+
+        let mut engine =
+            DeskEngine::new(DeviceId::new("qianding"), layout, EngineConfig::default()).unwrap();
+        engine.handle(EngineInput::PeerConnected {
+            device: DeviceId::new("android-1"),
+            now_ms: 950,
+        });
+        engine.handle(EngineInput::SetPeerCrossingMode {
+            device: DeviceId::new("android-1"),
+            mode: CrossingMode::SlideScreen,
+        });
+
+        // 1. Push near the TOP of the right edge (y=120px, well outside the bottom-aligned phone's
+        //    155mm physical span) and STOP moving the mouse.
+        let eff_hit = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 5119.0,
+            y_px: 120.0,
+            dx_px: 8.0,
+            dy_px: 0.0,
+            now_ms: 1000,
+        });
+        assert!(
+            eff_hit.iter().any(|e| matches!(
+                e,
+                EngineEffect::EdgeApproach { target, edge: Edge::Right, progress }
+                    if target == &DeviceId::new("android-1") && *progress > 0.0
+            )),
+            "full-edge slide fallback must start approach even far outside phone physical span: {eff_hit:?}"
+        );
+        // Moderate perpendicular drift (dy=8px) while clamped at x=5119 must NOT reset dwell.
+        let eff_drift = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 5119.0,
+            y_px: 128.0,
+            dx_px: 0.0,
+            dy_px: 8.0,
+            now_ms: 1020,
+        });
+        assert!(
+            !eff_drift.iter().any(|e| matches!(
+                e,
+                EngineEffect::EdgeApproach { progress, .. } if *progress == 0.0
+            )),
+            "minor clamped vertical drift must not abort dwell: {eff_drift:?}"
+        );
+
+        // 2. Stationary mouse: Engine schedules a pre-warm wakeup, then completes dwell at 110ms
+        //    purely via EngineInput::Tick with ZERO further pointer events.
+        let prewarm_at = engine
+            .next_edge_dwell_wakeup_ms()
+            .expect("expected prewarm wakeup while holding");
+        assert!(prewarm_at > 1000 && prewarm_at < 1120, "prewarm_at={prewarm_at}");
+        let eff_prewarm = engine.handle(EngineInput::Tick { now_ms: prewarm_at });
+        assert!(
+            eff_prewarm.iter().any(|e| matches!(
+                e,
+                EngineEffect::EdgeApproach { progress, .. } if *progress >= 0.25
+            )),
+            "prewarm tick must push EdgeApproach >= 0.25: {eff_prewarm:?}"
+        );
+
+        let cross_at = engine
+            .next_edge_dwell_wakeup_ms()
+            .expect("expected dwell completion wakeup");
+        assert!(cross_at >= 1110, "cross_at={cross_at}");
+        let eff_cross = engine.handle(EngineInput::Tick { now_ms: cross_at });
+        assert!(
+            eff_cross.contains(&EngineEffect::SlideFocusEntered {
+                target: DeviceId::new("android-1"),
+                edge: Edge::Right,
+            }),
+            "stationary edge dwell must enter SlideScreen on tick: {eff_cross:?}"
+        );
+        assert_eq!(engine.next_edge_dwell_wakeup_ms(), None);
+
+        // 3. Local mouse button Down cancels any pending stationary dwell (e.g. clicking edge UI).
+        engine.handle(EngineInput::EmergencyEscape { now_ms: 1200 });
+        engine.handle(EngineInput::LocalPointerMove {
+            x_px: 5119.0,
+            y_px: 200.0,
+            dx_px: 6.0,
+            dy_px: 0.0,
+            now_ms: 1500,
+        });
+        assert!(engine.next_edge_dwell_wakeup_ms().is_some());
+        let eff_click = engine.handle(EngineInput::LocalMouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Down,
+        });
+        assert_eq!(engine.next_edge_dwell_wakeup_ms(), None);
+        assert!(eff_click.iter().any(|e| matches!(
+            e,
+            EngineEffect::EdgeApproach { progress, .. } if *progress == 0.0
+        )));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn remote_window_mouse_button_orders_lane0_warp_strictly_before_down() {
+        let win = DeviceInfo::new(
+            DeviceId::new("win"),
+            "Win",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let phone = DeviceInfo::new(
+            DeviceId::new("android-1"),
+            "Phone",
+            Platform::Android,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1080, 2400, 6.7, 3.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(win, 0.0, 0.0)).unwrap();
+        layout
+            .place_relative(phone, &DeviceId::new("win"), Edge::Right, Alignment::End)
+            .unwrap();
+
+        let mut engine = DeskEngine::new(DeviceId::new("win"), layout, EngineConfig::default()).unwrap();
+        engine.handle(EngineInput::PeerConnected {
+            device: DeviceId::new("android-1"),
+            now_ms: 0,
+        });
+
+        // Initial hover enters remote window target at A=(100, 200).
+        let _ = engine.handle(EngineInput::RemoteWindowPointerMove {
+            target: DeviceId::new("android-1"),
+            x_px: 100.0,
+            y_px: 200.0,
+        });
+
+        // Clicking at B=(540, 1200) must emit Lane-0 ControlMessage::FocusEnter(540, 1200)
+        // STRICTLY BEFORE ControlMessage::MouseButton(Left, Down) so cross-lane UDP reordering
+        // cannot land ACTION_DOWN at old position A.
+        let eff_down = engine.handle(EngineInput::RemoteWindowMouseButton {
+            target: DeviceId::new("android-1"),
+            x_px: 540.0,
+            y_px: 1200.0,
+            button: MouseButton::Left,
+            state: ButtonState::Down,
+        });
+        let focus_pos = eff_down.iter().position(|e| {
+            matches!(
+                e,
+                EngineEffect::SendControl {
+                    message: ControlMessage::FocusEnter {
+                        entry_x_px,
+                        entry_y_px,
+                        ..
+                    },
+                    ..
+                } if (*entry_x_px - 540.0).abs() < 0.1 && (*entry_y_px - 1200.0).abs() < 0.1
+            )
+        });
+        let down_pos = eff_down.iter().position(|e| {
+            matches!(
+                e,
+                EngineEffect::SendControl {
+                    message: ControlMessage::MouseButton {
+                        button: MouseButton::Left,
+                        state: ButtonState::Down,
+                    },
+                    ..
+                }
+            )
+        });
+        assert!(
+            matches!((focus_pos, down_pos), (Some(f), Some(d)) if f < d),
+            "FocusEnter(540, 1200) must precede MouseButton(Down) on Lane 0: {eff_down:?}"
+        );
+
+        // Stationary release at the exact same coords skips redundant FocusEnter.
+        let eff_up_same = engine.handle(EngineInput::RemoteWindowMouseButton {
+            target: DeviceId::new("android-1"),
+            x_px: 540.0,
+            y_px: 1200.0,
+            button: MouseButton::Left,
+            state: ButtonState::Up,
+        });
+        assert!(
+            !eff_up_same.iter().any(|e| matches!(
+                e,
+                EngineEffect::SendControl {
+                    message: ControlMessage::FocusEnter { .. },
+                    ..
+                }
+            )),
+            "stationary release should not emit redundant FocusEnter: {eff_up_same:?}"
+        );
+
+        // Drag release at a moved endpoint emits Lane-0 FocusEnter strictly before MouseButton(Up).
+        let _ = engine.handle(EngineInput::RemoteWindowMouseButton {
+            target: DeviceId::new("android-1"),
+            x_px: 540.0,
+            y_px: 1200.0,
+            button: MouseButton::Left,
+            state: ButtonState::Down,
+        });
+        let eff_up_drag = engine.handle(EngineInput::RemoteWindowMouseButton {
+            target: DeviceId::new("android-1"),
+            x_px: 540.0,
+            y_px: 600.0,
+            button: MouseButton::Left,
+            state: ButtonState::Up,
+        });
+        let up_focus = eff_up_drag.iter().position(|e| {
+            matches!(
+                e,
+                EngineEffect::SendControl {
+                    message: ControlMessage::FocusEnter { entry_y_px, .. },
+                    ..
+                } if (*entry_y_px - 600.0).abs() < 0.1
+            )
+        });
+        let up_btn = eff_up_drag.iter().position(|e| {
+            matches!(
+                e,
+                EngineEffect::SendControl {
+                    message: ControlMessage::MouseButton {
+                        button: MouseButton::Left,
+                        state: ButtonState::Up,
+                    },
+                    ..
+                }
+            )
+        });
+        assert!(
+            matches!((up_focus, up_btn), (Some(f), Some(u)) if f < u),
+            "moved release must order FocusEnter before MouseButton(Up): {eff_up_drag:?}"
+        );
     }
 }
