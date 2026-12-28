@@ -921,6 +921,8 @@ impl UnbezelApp {
             }
             "trace_status" => {
                 if let Ok(status) = serde_json::from_value::<TraceStatus>(data) {
+                    self.viewer.trace_status = status.clone();
+                    self.slide_viewport.viewer.trace_status = status.clone();
                     self.trace_status = status;
                 }
             }
@@ -1843,16 +1845,24 @@ impl UnbezelApp {
             }
             SettingsTab::Diagnostics => {
                 ui.row().gap(8).items_center().children(|ui| {
-                    let trace_active = self.trace_status.active;
-                    if ui
-                        .button(if trace_active {
-                            "停止追踪"
+                    let trace_active = remote_viewer::trace_is_active(&self.trace_status);
+                    let trace_label = if trace_active {
+                        let rem = remote_viewer::trace_remaining_secs(&self.trace_status);
+                        if rem > 0 {
+                            format!("停止追踪 ({rem}s)")
                         } else {
-                            "录制 15s 延迟追踪"
-                        })
-                        .outline()
-                        .clicked()
-                    {
+                            "停止追踪".to_owned()
+                        }
+                    } else {
+                        "录制 15s 延迟追踪".to_owned()
+                    };
+                    let trace_btn = ui.button(&trace_label);
+                    let trace_btn = if trace_active {
+                        trace_btn.primary()
+                    } else {
+                        trace_btn.outline()
+                    };
+                    if trace_btn.clicked() {
                         if trace_active {
                             self.send(UiCommand::StopLatencyTrace);
                         } else {
@@ -5184,7 +5194,8 @@ impl UnbezelApp {
                         .muted();
                 }
 
-                if self.trace_status.active
+                let trace_active = remote_viewer::trace_is_active(&self.trace_status);
+                if trace_active
                     || self.trace_status.sample_count > 0
                     || self.last_diag_export.is_some()
                 {
@@ -5195,25 +5206,45 @@ impl UnbezelApp {
                         .rounded(12)
                         .bg(theme.background)
                         .children(|ui| {
-                            ui.row().gap(8).items_center().children(|ui| {
-                                if self.trace_status.active {
-                                    ui.badge("延迟追踪录制中").primary();
-                                    ui.text(format!(
-                                        "已采集 {} 条样本（结束后点击「导出诊断包」保存）",
-                                        self.trace_status.sample_count
-                                    ))
-                                    .text_sm()
-                                    .muted();
-                                } else if self.trace_status.sample_count > 0 {
-                                    ui.badge("追踪样本就绪").success();
-                                    ui.text(format!(
-                                        "已缓存 {} 条逐帧/输入延迟样本，导出诊断包时将自动附带",
-                                        self.trace_status.sample_count
-                                    ))
-                                    .text_sm()
-                                    .muted();
-                                }
-                            });
+                            ui.row()
+                                .w_fill()
+                                .gap(8)
+                                .items_center()
+                                .justify_between()
+                                .children(|ui| {
+                                    ui.row().gap(8).items_center().children(|ui| {
+                                        if trace_active {
+                                            let rem = remote_viewer::trace_remaining_secs(
+                                                &self.trace_status,
+                                            );
+                                            ui.badge(if rem > 0 {
+                                                format!("延迟追踪录制中 · {rem}s")
+                                            } else {
+                                                "延迟追踪录制中".to_owned()
+                                            })
+                                            .primary();
+                                            ui.text(format!(
+                                                "已采集 {} 条样本（结束后点击「导出诊断包」保存）",
+                                                self.trace_status.sample_count
+                                            ))
+                                            .text_sm()
+                                            .muted();
+                                        } else if self.trace_status.sample_count > 0 {
+                                            ui.badge("追踪样本就绪").success();
+                                            ui.text(format!(
+                                                "已缓存 {} 条逐帧/输入延迟样本，导出诊断包时将自动附带",
+                                                self.trace_status.sample_count
+                                            ))
+                                            .text_sm()
+                                            .muted();
+                                        }
+                                    });
+                                    if trace_active
+                                        && ui.button("停止追踪").outline().small().clicked()
+                                    {
+                                        self.send(UiCommand::StopLatencyTrace);
+                                    }
+                                });
                             if let Some(ref rep) = self.last_diag_export {
                                 ui.text(format!(
                                     "最近导出：{}（{} · {} 台对端 · {} 条日志 · {} 条追踪）",

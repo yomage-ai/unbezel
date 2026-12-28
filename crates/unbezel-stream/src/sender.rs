@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use unbezel_stream_core::{
-    DecoderFeedback, EncodeDirective, LtrController, UspCc, VsyncPll, VsyncPllSnapshot,
-    frame_id_wrapping_add,
+    DecoderFeedback, EncodeDirective, LinkProfile, LtrController, UspCc, VsyncPll,
+    VsyncPllSnapshot, frame_id_wrapping_add,
 };
 use unbezel_stream_hw::{
     CapturedFrame, CpuFrameSurface, HardwareVideoEncoder, PixelFormat as HwPixelFormat,
@@ -816,6 +816,11 @@ impl UspSender {
             return Ok(None);
         }
         let _ = self.poll_feedback();
+        if self.config.cc.profile == LinkProfile::WanRelay && self.transport.tx_queue_len() > 32 {
+            // Let the WAN pacer drain existing packets before emitting the next 4:4:4 settle
+            // refinement batch so text converges cleanly without overflowing the TX queue.
+            return Ok(None);
+        }
 
         let settle_delay = self
             .hybrid
@@ -1053,6 +1058,17 @@ impl UspSender {
                     }
                     video_rep.encode_us = video_rep.encode_us.saturating_add(encode_us);
                     return Ok(video_rep);
+                }
+
+                if self.should_defer_wan_non_keyframe(is_settle_frame) {
+                    if let Some(hybrid) = self.hybrid.as_mut() {
+                        hybrid.rollback_last_frame_history();
+                    }
+                    return Ok(SendFrameReport {
+                        is_idle: true,
+                        encode_us,
+                        ..SendFrameReport::default()
+                    });
                 }
 
                 let mut report = SendFrameReport {
@@ -1348,10 +1364,35 @@ impl UspSender {
         }
     }
 
+    fn should_defer_wan_non_keyframe(&self, is_settle_frame: bool) -> bool {
+        if self.config.cc.profile != LinkProfile::WanRelay || self.pending_hybrid_keyframe {
+            return false;
+        }
+        let q_len = self.transport.tx_queue_len();
+        let q_cap = self.transport.tx_queue_capacity();
+        if is_settle_frame {
+            q_len > 32
+        } else {
+            q_len >= 192 || (q_cap > 0 && q_len.saturating_mul(2) >= q_cap)
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn send_video_captured_frame(
         &mut self,
         frame: &CapturedFrame,
     ) -> StreamResult<SendFrameReport> {
+        if self.video_frames_sent > 0
+            && !self.ltr.recovery_pending()
+            && self.should_defer_wan_non_keyframe(false)
+        {
+            // Skip encoding an intermediate P-frame while the WAN pacer is still draining a deep
+            // queue so we never truncate a frame halfway or corrupt the encoder DPB reference chain.
+            return Ok(SendFrameReport {
+                is_idle: true,
+                ..SendFrameReport::default()
+            });
+        }
         let now_us = monotonic_now_us();
         let fid = self.alloc_frame_id();
         let directive = self.ltr.on_encode_frame(fid, now_us, false);
@@ -1695,7 +1736,12 @@ impl UspSender {
             .on_rate_feedback(now_us, queue_delay_us, delay_gradient, delivery_rate_bps);
 
         if let Some(pacer) = self.pacer.as_ref() {
-            let paced = (self.cc.target_bitrate_bps() * 115) / 100;
+            let headroom_pct = if self.config.cc.profile == LinkProfile::WanRelay {
+                125
+            } else {
+                115
+            };
+            let paced = (self.cc.target_bitrate_bps() * headroom_pct) / 100;
             pacer.set_target_bps(paced);
         }
 
@@ -2332,5 +2378,120 @@ mod tests {
         assert_eq!(sender.stats().video_frames_sent, 2);
         assert_eq!(sender.stats().hybrid_frames_sent, 1);
         assert_eq!(read_calls.load(Ordering::Relaxed) - before_f2, 1);
+    }
+
+    #[test]
+    fn wan_relay_sender_defers_non_keyframe_under_tx_backpressure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use unbezel_stream_hw::{EncodeConfig, SyntheticVideoEncoder, VideoCodec};
+        use unbezel_stream_transport::{
+            PacketBuf, PacketPool, ReceivedPacket, TelemetrySnapshot, TransportError, TransportKind,
+        };
+
+        #[derive(Debug)]
+        struct MockBackpressureTransport {
+            pool: PacketPool,
+            queued: AtomicUsize,
+            capacity: usize,
+            sent: AtomicUsize,
+        }
+
+        impl MediaDatagramTransport for MockBackpressureTransport {
+            fn kind(&self) -> TransportKind {
+                TransportKind::EncryptedRelay
+            }
+            fn pool(&self) -> &PacketPool {
+                &self.pool
+            }
+            fn max_datagram_payload(&self) -> usize {
+                1128
+            }
+            fn active_mtu(&self) -> usize {
+                1160
+            }
+            fn send_packet(&self, _packet: PacketBuf) -> Result<(), TransportError> {
+                self.sent.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn tx_queue_len(&self) -> usize {
+                self.queued.load(Ordering::Relaxed)
+            }
+            fn tx_queue_capacity(&self) -> usize {
+                self.capacity
+            }
+            fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError> {
+                Ok(None)
+            }
+            fn recv_packet_timeout(
+                &self,
+                _timeout: std::time::Duration,
+            ) -> Result<Option<ReceivedPacket>, TransportError> {
+                Ok(None)
+            }
+            fn try_recv_batch(
+                &self,
+                _out: &mut Vec<ReceivedPacket>,
+                _max: usize,
+            ) -> Result<usize, TransportError> {
+                Ok(0)
+            }
+            fn telemetry(&self) -> TelemetrySnapshot {
+                TelemetrySnapshot::default()
+            }
+            fn shutdown(&self) {}
+        }
+
+        let transport = Arc::new(MockBackpressureTransport {
+            pool: PacketPool::new(64, 1500),
+            queued: AtomicUsize::new(0),
+            capacity: 2048,
+            sent: AtomicUsize::new(0),
+        });
+        let mut cfg = SenderConfig::new(128, 128, 30, StreamMode::UltraLowLatencyVideo);
+        cfg.cc.profile = LinkProfile::WanRelay;
+        let enc =
+            SyntheticVideoEncoder::new(EncodeConfig::low_latency(128, 128, 30, VideoCodec::Hevc))
+                .unwrap();
+        let mut sender = UspSender::with_transport(
+            cfg,
+            Arc::clone(&transport) as Arc<dyn MediaDatagramTransport>,
+            None,
+            Some(Box::new(enc)),
+        )
+        .unwrap();
+
+        let make_frame = |fid: u64| CapturedFrame {
+            frame_id: fid,
+            capture_ts_us: fid * 33_333,
+            width: 128,
+            height: 128,
+            pixel_format: HwPixelFormat::Bgra8,
+            dirty_rects: Vec::new(),
+            move_rects: Vec::new(),
+            surface: Arc::new(
+                CpuFrameSurface::from_bgra(128, 128, vec![0x42u8; 128 * 128 * 4]).unwrap(),
+            ),
+            is_idle: false,
+        };
+
+        // Initial IDR must always transmit even if queue is empty.
+        let r0 = sender.send_captured_frame(&make_frame(0)).unwrap();
+        assert!(!r0.is_idle);
+        assert_eq!(sender.stats().video_frames_sent, 1);
+
+        // Under deep WAN TX backlog (>= 192 queued packets), intermediate P-frames are deferred
+        // cleanly BEFORE encoding so no half-frame truncation or DPB desync occurs.
+        transport.queued.store(250, Ordering::Relaxed);
+        let sent_before = transport.sent.load(Ordering::Relaxed);
+        let r1 = sender.send_captured_frame(&make_frame(1)).unwrap();
+        assert!(r1.is_idle);
+        assert_eq!(sender.stats().video_frames_sent, 1);
+        assert_eq!(transport.sent.load(Ordering::Relaxed), sent_before);
+
+        // Once queue drains, normal video transmission resumes cleanly.
+        transport.queued.store(16, Ordering::Relaxed);
+        let r2 = sender.send_captured_frame(&make_frame(2)).unwrap();
+        assert!(!r2.is_idle);
+        assert_eq!(sender.stats().video_frames_sent, 2);
     }
 }

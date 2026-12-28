@@ -53,6 +53,18 @@ pub trait MediaDatagramTransport: Send + Sync + fmt::Debug {
     /// Transmits a pooled packet `[16B USP header | plaintext payload]`.
     fn send_packet(&self, packet: PacketBuf) -> Result<(), TransportError>;
 
+    /// Current number of outbound packets queued for transmission (`0` if unqueued).
+    #[inline]
+    fn tx_queue_len(&self) -> usize {
+        0
+    }
+
+    /// Configured outbound transmit queue capacity (`0` if unqueued or unknown).
+    #[inline]
+    fn tx_queue_capacity(&self) -> usize {
+        0
+    }
+
     /// Non-blocking receive of the next inbound packet.
     fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError>;
 
@@ -100,6 +112,16 @@ impl MediaDatagramTransport for UdpMediaTransport {
     #[inline]
     fn send_packet(&self, packet: PacketBuf) -> Result<(), TransportError> {
         Self::send_packet(self, packet)
+    }
+
+    #[inline]
+    fn tx_queue_len(&self) -> usize {
+        Self::tx_queue_len(self)
+    }
+
+    #[inline]
+    fn tx_queue_capacity(&self) -> usize {
+        Self::tx_queue_capacity(self)
     }
 
     #[inline]

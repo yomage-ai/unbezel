@@ -16,6 +16,10 @@ pub enum LinkProfile {
     Lan,
     /// Wireless Wi-Fi / 5GHz / 6GHz: keeps queueing strictly `< 3.0 ms` (`1800 us` trigger).
     Wifi,
+    /// Public WAN / encrypted UDP relay (50–600+ ms RTT with 10–40 ms jitter and reordering):
+    /// uses a `30 ms` queueing budget and RTT-paced cut cooldown so normal WAN jitter never
+    /// collapses bitrate to floor.
+    WanRelay,
 }
 
 /// Congestion detector state driven by the Kalman + OLS trendline OWD estimator.
@@ -611,6 +615,7 @@ impl UspCc {
         let initial_target_queue_us = match config.profile {
             LinkProfile::Lan | LinkProfile::Auto => 400.0,
             LinkProfile::Wifi => 1_800.0,
+            LinkProfile::WanRelay => 30_000.0,
         };
         let initial_bitrate = config
             .initial_bitrate_bps
@@ -910,9 +915,10 @@ impl UspCc {
         let q = self.smoothed_queue_us;
         let budget = self.target_queue_us;
 
+        let is_wan_relay = self.config.profile == LinkProfile::WanRelay;
         let overusing = q > budget
             || (self.trendline_slope > 0.05 && q > 0.35 * budget)
-            || (self.kalman_gradient_us > 0.25 * budget && q > 0.30 * budget);
+            || (!is_wan_relay && self.kalman_gradient_us > 0.25 * budget && q > 0.30 * budget);
         let underusing = q < 0.45 * budget && self.trendline_slope <= 0.015;
 
         if overusing {
@@ -921,17 +927,31 @@ impl UspCc {
             let queue_growing =
                 q > self.prev_smoothed_queue_us + 20.0 || self.trendline_slope > 0.02;
             let since_last_cut = now_us.saturating_sub(self.last_cut_ts_us);
-            let should_cut = entering_overuse
-                || (queue_growing && since_last_cut >= 60_000)
-                || (q > 3.0 * budget && since_last_cut >= 180_000);
+            let (grow_cooldown_us, sustained_cooldown_us) = if is_wan_relay {
+                let grow = self.config.control_interval_us.max(250_000);
+                let sustained = grow.saturating_mul(2).max(500_000);
+                (grow, sustained)
+            } else {
+                (60_000, 180_000)
+            };
+            let should_cut = (entering_overuse && (!is_wan_relay || since_last_cut >= grow_cooldown_us))
+                || (queue_growing && since_last_cut >= grow_cooldown_us)
+                || (q > 3.0 * budget && since_last_cut >= sustained_cooldown_us);
 
             if should_cut {
                 let stepped = ((self.target_bitrate_bps as f64) * self.config.overuse_beta) as u64;
                 let next_bps = if self.delivery_rate_bps > 0 {
                     // Anchor toward 88% of measured bottleneck delivery rate on initial step-down
                     // so a 1 Gbps -> 20 Mbps drop drains immediately without spiraling below capacity.
+                    // On sparse desktop WAN relay streams, ignore tiny idle delivery-rate dips below
+                    // `min_bitrate_bps` and only anchor under deep standing queue (`q > 2.5 * budget`).
                     let drain_target = ((self.delivery_rate_bps as f64) * 0.88) as u64;
-                    if q > 1.5 * budget && self.target_bitrate_bps > drain_target {
+                    let anchor_allowed = if is_wan_relay {
+                        q > 2.5 * budget && self.delivery_rate_bps >= self.config.min_bitrate_bps
+                    } else {
+                        q > 1.5 * budget
+                    };
+                    if anchor_allowed && self.target_bitrate_bps > drain_target {
                         stepped.min(drain_target)
                     } else {
                         stepped
@@ -943,7 +963,8 @@ impl UspCc {
                     next_bps.clamp(self.config.min_bitrate_bps, self.config.max_bitrate_bps);
                 self.last_cut_ts_us = now_us;
             }
-            self.suggested_qp_delta = (self.suggested_qp_delta + 2).min(12);
+            let max_qp_delta = if is_wan_relay { 6 } else { 12 };
+            self.suggested_qp_delta = (self.suggested_qp_delta + 2).min(max_qp_delta);
         } else if underusing {
             self.state = BandwidthState::Underusing;
             let mult_inc =

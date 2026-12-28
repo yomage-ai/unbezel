@@ -10,7 +10,7 @@
 //!   slide viewport and standalone floating window.
 //! - Preserves legacy manual/polling PNG `CaptureScreen` fallback inside the quality popover.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui::{
     Align, Bitmap, Color, CursorIcon, IconName, Key, Options, Rect, Side, Sizing, Style, Theme,
@@ -19,7 +19,7 @@ use cpui::{
 use unbezel_proto::{
     AgentUiAction, ButtonState, DeviceGlobalAction, KeyCode, MonitorRect, MouseButton, Platform,
 };
-use unbezel_runtime::{StreamTelemetrySnapshot, UspStreamMode};
+use unbezel_runtime::{StreamTelemetrySnapshot, TraceStatus, UspStreamMode};
 
 use crate::a_card_shadow;
 use crate::backend::{ScreenshotFrame, UiCommand, UiTarget, UspUiCursor, UspUiFrame};
@@ -43,6 +43,32 @@ pub(crate) const PHONE_WINDOW_DEFAULT_W: f32 = 404.0;
 pub(crate) const PHONE_WINDOW_DEFAULT_H: f32 = 820.0;
 /// Dark neutral backdrop for full-bleed remote displays.
 pub(crate) const STAGE_BACKDROP_HEX: u32 = 0x0F131C;
+
+fn ui_now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Returns `true` when `status` is currently recording and has not passed its `ends_ts_ms` deadline.
+pub(crate) fn trace_is_active(status: &TraceStatus) -> bool {
+    status.active && (status.ends_ts_ms == 0 || ui_now_epoch_ms() < status.ends_ts_ms)
+}
+
+/// Whole seconds remaining in an active trace window (`0` once expired or inactive).
+pub(crate) fn trace_remaining_secs(status: &TraceStatus) -> u64 {
+    if !status.active {
+        return 0;
+    }
+    if status.ends_ts_ms > 0 {
+        status
+            .ends_ts_ms
+            .saturating_sub(ui_now_epoch_ms())
+            .div_ceil(1_000)
+    } else {
+        status.remaining_ms.div_ceil(1_000)
+    }
+}
 
 /// Returns `true` for mobile/phone peer platforms that use the compact Phone Drawer / Phone Window
 /// presentation rather than a full-monitor desktop slide-in viewport.
@@ -516,6 +542,7 @@ pub(crate) struct RemoteViewerState {
     pub(crate) active_stream_session_id: Option<u64>,
     pub(crate) stream_telemetry: Option<StreamTelemetrySnapshot>,
     pub(crate) latency_hud_enabled: bool,
+    pub(crate) trace_status: TraceStatus,
     /// `(edge_to_enter_ms, enter_to_first_frame_ms, had_prewarm_frame)` from the most recent slide-in.
     pub(crate) last_slide_startup_ms: Option<(u64, u64, bool)>,
     pub(crate) audio_enabled: bool,
@@ -570,6 +597,7 @@ impl Default for RemoteViewerState {
             active_stream_session_id: None,
             stream_telemetry: None,
             latency_hud_enabled: false,
+            trace_status: TraceStatus::default(),
             last_slide_startup_ms: None,
             audio_enabled: true,
             audio_muted: false,
@@ -658,6 +686,7 @@ impl RemoteViewerState {
         dst.active_stream_session_id = self.active_stream_session_id.take();
         dst.stream_telemetry = self.stream_telemetry.take();
         dst.latency_hud_enabled = self.latency_hud_enabled;
+        dst.trace_status = self.trace_status.clone();
         dst.last_slide_startup_ms = self.last_slide_startup_ms;
         dst.audio_enabled = self.audio_enabled;
         dst.audio_muted = self.audio_muted;
@@ -1844,15 +1873,37 @@ pub(crate) fn render_telemetry_quality_popover(
                         if hud_btn.clicked() {
                             viewer.latency_hud_enabled = !viewer.latency_hud_enabled;
                         }
-                        if ui
-                            .button("录 15s 追踪")
-                            .outline()
+                        let tracing_now = trace_is_active(&viewer.trace_status);
+                        let trace_label = if tracing_now {
+                            let rem = trace_remaining_secs(&viewer.trace_status);
+                            if rem > 0 {
+                                format!("停止追踪 ({rem}s)")
+                            } else {
+                                "停止追踪".to_owned()
+                            }
+                        } else {
+                            "录 15s 追踪".to_owned()
+                        };
+                        let trace_btn = ui
+                            .button(&trace_label)
                             .small()
                             .w(Sizing::FILL)
-                            .tooltip("高频记录未来 15 秒的逐帧与指针延迟样本")
-                            .clicked()
-                        {
-                            commands.push(UiCommand::StartLatencyTrace { duration_secs: 15 });
+                            .tooltip(if tracing_now {
+                                "立即停止延迟追踪录制，保留已采集样本"
+                            } else {
+                                "高频记录未来 15 秒的逐帧与指针延迟样本"
+                            });
+                        let trace_btn = if tracing_now {
+                            trace_btn.primary()
+                        } else {
+                            trace_btn.outline()
+                        };
+                        if trace_btn.clicked() {
+                            if tracing_now {
+                                commands.push(UiCommand::StopLatencyTrace);
+                            } else {
+                                commands.push(UiCommand::StartLatencyTrace { duration_secs: 15 });
+                            }
                         }
                         if ui
                             .button("导出诊断包")
@@ -4610,5 +4661,34 @@ mod tests {
 
         let slide_warm = format_usp_latency_hud(&tel, Some((115, 0, true)));
         assert!(slide_warm.contains("滑启 0ms(预热)"));
+    }
+
+    #[test]
+    fn trace_status_helper_auto_expires_and_computes_countdown() {
+        let now = ui_now_epoch_ms();
+        let active = TraceStatus {
+            active: true,
+            started_ts_ms: now.saturating_sub(2_000),
+            ends_ts_ms: now.saturating_add(12_500),
+            remaining_ms: 12_500,
+            sample_count: 10,
+            capacity: 2400,
+        };
+        assert!(trace_is_active(&active));
+        assert!(trace_remaining_secs(&active) >= 12);
+
+        let expired = TraceStatus {
+            active: true,
+            started_ts_ms: now.saturating_sub(20_000),
+            ends_ts_ms: now.saturating_sub(5_000),
+            remaining_ms: 0,
+            sample_count: 21,
+            capacity: 2400,
+        };
+        assert!(
+            !trace_is_active(&expired),
+            "expired trace_status must not stay stuck active in UI"
+        );
+        assert_eq!(trace_remaining_secs(&expired), 0);
     }
 }

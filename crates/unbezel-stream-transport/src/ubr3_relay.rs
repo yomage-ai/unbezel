@@ -88,9 +88,9 @@ impl Ubr3TransportConfig {
         Self {
             relay_addr,
             side,
-            pool_capacity: 1024,
-            tx_queue_capacity: 512,
-            rx_queue_capacity: 512,
+            pool_capacity: 4096,
+            tx_queue_capacity: 2048,
+            rx_queue_capacity: 2048,
             keepalive_interval: UBR3_DEFAULT_KEEPALIVE_INTERVAL,
             pacer: Arc::new(NoopPacer),
         }
@@ -390,6 +390,11 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                         continue;
                     };
                     let payload_len = plain_len - USP_HEADER_LEN;
+                    // Low-nibble of USP header byte 0 is `PacketType`:
+                    // CursorShape (4), FeedbackAck (6), and ControlSync (7) are tiny latency-critical
+                    // packets that should bypass video/tile transmit pacing.
+                    let usp_pkt_type = pkt.as_slice()[0] & 0x0F;
+                    let bypass_pacer = matches!(usp_pkt_type, 4 | 6 | 7);
                     match tx_cipher.seal_in_place(pkt.as_full_mut(), payload_len) {
                         Ok(sealed_len) => {
                             let Some(encoded) = ticket.encode_into(
@@ -401,11 +406,13 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                                 continue;
                             };
                             data_seq = next_seq;
-                            let delay = pacer.pace_delay(encoded.len(), Instant::now());
-                            if !delay.is_zero() {
-                                pace_wait_interruptible(delay, &shutdown);
-                                if shutdown.load(Ordering::Acquire) {
-                                    break;
+                            if !bypass_pacer {
+                                let delay = pacer.pace_delay(encoded.len(), Instant::now());
+                                if !delay.is_zero() {
+                                    pace_wait_interruptible(delay, &shutdown);
+                                    if shutdown.load(Ordering::Acquire) {
+                                        break;
+                                    }
                                 }
                             }
                             match socket.send_to(encoded, relay_addr) {
@@ -442,8 +449,8 @@ fn pace_wait_interruptible(delay: Duration, shutdown: &AtomicBool) {
         let rem = deadline.saturating_duration_since(now);
         if rem >= Duration::from_millis(2) {
             thread::sleep(rem.min(Duration::from_millis(2)));
-        } else if rem >= Duration::from_micros(250) {
-            thread::sleep(Duration::from_micros(200));
+        } else if rem >= Duration::from_millis(1) {
+            thread::sleep(Duration::from_millis(1));
         } else {
             thread::yield_now();
         }
@@ -599,6 +606,16 @@ impl MediaDatagramTransport for Ubr3MediaTransport {
             return Err(TransportError::QueueFull);
         }
         Ok(())
+    }
+
+    #[inline]
+    fn tx_queue_len(&self) -> usize {
+        self.tx_queue.len()
+    }
+
+    #[inline]
+    fn tx_queue_capacity(&self) -> usize {
+        self.tx_queue.capacity()
     }
 
     #[inline]

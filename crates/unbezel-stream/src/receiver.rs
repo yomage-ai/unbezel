@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use unbezel_stream_core::{
-    BandwidthState, CompletedFrame, FrameRingReassembler, IngestEvent, PacketMeta,
+    BandwidthState, CompletedFrame, FrameRingReassembler, IngestEvent, LinkProfile, PacketMeta,
     ReassemblerConfig, UspCc, VsyncPll, VsyncPllSample, VsyncPllSnapshot, frame_id_diff,
     frame_id_wrapping_add,
 };
@@ -334,7 +334,12 @@ impl UspReceiver {
         };
 
         let mut cc_cfg = config.cc;
-        cc_cfg.loss_tracker.reorder_window = cc_cfg.loss_tracker.reorder_window.min(12);
+        let max_reorder = if cc_cfg.profile == LinkProfile::WanRelay {
+            64
+        } else {
+            12
+        };
+        cc_cfg.loss_tracker.reorder_window = cc_cfg.loss_tracker.reorder_window.min(max_reorder);
 
         Ok(Self {
             slot_meta: vec![SlotMeta::default(); config.reassembler_slots],
@@ -2715,6 +2720,37 @@ mod tests {
         assert!(
             saw_kf_req || rx.keyframe_requested_pending,
             "incomplete multi-block video before SettleRefine must trigger REQUEST_KEYFRAME"
+        );
+    }
+
+    #[test]
+    fn wan_relay_receiver_tolerates_wide_packet_reordering_without_false_loss() {
+        let (rx_backend, _peer_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let rx_transport = Arc::new(QuicDatagramFallback::new(
+            rx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = ReceiverConfig::new(64, 64, 30, StreamMode::SharpDesktop);
+        cfg.cc.profile = LinkProfile::WanRelay;
+        cfg.cc.loss_tracker.reorder_window = 64;
+        let mut rx = UspReceiver::with_transport(cfg, rx_transport, None).unwrap();
+
+        // Deliver packets with 24-packet out-of-order swaps (which exceeded the old LAN `.min(12)`
+        // cap and triggered false loss / FEC storms over 600 ms proxy links).
+        for batch in 0u16..4 {
+            let base = batch * 32;
+            for seq in (base + 16)..(base + 32) {
+                rx.cc.loss_tracker_mut().on_packet_seq(seq);
+            }
+            for seq in base..(base + 16) {
+                rx.cc.loss_tracker_mut().on_packet_seq(seq);
+            }
+        }
+        assert_eq!(
+            rx.stats().cc.loss_rate,
+            0.0,
+            "WanRelay receiver must absorb 16-packet proxy reordering with 0% false loss"
         );
     }
 }

@@ -92,15 +92,27 @@ pub use unbezel_stream::StreamMode as UspStreamMode;
 
 /// Maximum serialized control-plane payload size accepted in `StreamOffer` / `StreamAccept`.
 const MAX_NEGOTIATION_PAYLOAD_BYTES: usize = 64 * 1024;
-/// Default max stream width when auto-negotiating over a WAN relay circuit.
-const WAN_RELAY_DEFAULT_MAX_WIDTH: u32 = 1920;
+/// Default max stream width when auto-negotiating over a WAN relay circuit (preserves crisp
+/// native 2560×1440 QHD pixels without blurry 0.75× downscaling).
+const WAN_RELAY_DEFAULT_MAX_WIDTH: u32 = 2560;
 /// RTT threshold above which WAN relay streams default to 30 fps to prevent proxy/NAT queue bloat.
 const WAN_RELAY_HIGH_RTT_THRESHOLD_US: u64 = 150_000;
 const WAN_RELAY_HIGH_RTT_MAX_FPS: u32 = 30;
-/// WAN relay congestion-control envelope (avoids 30 Mbps LAN bursts overflowing WAN/proxy buffers).
-const WAN_RELAY_INITIAL_BITRATE_BPS: u64 = 4_000_000;
-const WAN_RELAY_MIN_BITRATE_BPS: u64 = 400_000;
-const WAN_RELAY_MAX_BITRATE_BPS: u64 = 12_000_000;
+/// WAN relay congestion-control envelope tuned for sharp desktop text and smooth 600 ms WAN/proxy links.
+const WAN_RELAY_INITIAL_BITRATE_BPS: u64 = 6_000_000;
+const WAN_RELAY_MIN_BITRATE_BPS: u64 = 1_500_000;
+const WAN_RELAY_MAX_BITRATE_BPS: u64 = 16_000_000;
+/// Microsecond pacer burst allowance on WAN relay (`20 ms`) so coarse Windows OS timer ticks
+/// (`15.6 ms`) never discard earned pacing credits or throttle throughput to 1 packet per tick.
+const WAN_RELAY_PACER_BURST_US: u64 = 20_000;
+/// Gentle trickle 4:4:4 `SettleRefine` batch cap on WAN relay so static text converges sharp
+/// without overflowing the relay TX queue.
+const WAN_RELAY_SETTLE_DELAY_FRAMES: u16 = 12;
+const WAN_RELAY_MAX_SETTLE_TILES_PER_FRAME: usize = 16;
+/// WAN relay receiver/sender packet reordering tolerance and FEC parity overhead ceiling.
+const WAN_RELAY_REORDER_WINDOW: u8 = 64;
+const WAN_RELAY_FEC_MAX_OVERHEAD_RATIO: f64 = 0.35;
+const WAN_RELAY_FEC_MAX_PARITY_M: u8 = 16;
 /// Sender stops automatically if active video transmission gets zero receiver feedback for this long.
 const SENDER_FEEDBACK_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
 const SENDER_FEEDBACK_SILENCE_MIN_FRAMES: u32 = 10;
@@ -1965,6 +1977,9 @@ impl UspStreamManager {
         };
         rx_cfg.pool_capacity = PRODUCTION_UDP_POOL_CAPACITY;
         rx_cfg.reassembler_slots = PRODUCTION_REASSEMBLER_SLOTS;
+        if rx_transport.kind() != TransportKind::RawUdp {
+            configure_wan_relay_receiver(&mut rx_cfg);
+        }
         let receiver =
             match UspReceiver::with_transport(rx_cfg, Arc::clone(&rx_transport), video_decoder) {
                 Ok(r) => r,
@@ -3738,8 +3753,8 @@ fn run_remote_sender_lifecycle<F>(
     let mut fallback_pacer: Option<Arc<MicrosecondPacer>> = None;
     let effective_fallback = if let Some(prebound) = params.prebound_ubr3.take() {
         let ubr3_pacer = sender_cfg.enable_pacer.then(|| {
-            let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 115) / 100;
-            Arc::new(MicrosecondPacer::new(initial_pace, 1_000))
+            let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 125) / 100;
+            Arc::new(MicrosecondPacer::new(initial_pace, WAN_RELAY_PACER_BURST_US))
         });
         let pacer_hook = ubr3_pacer
             .as_ref()
@@ -4086,14 +4101,14 @@ fn configure_production_sender(cfg: &mut SenderConfig) {
     }
 }
 
-/// Tunes congestion control & bitrate envelope for high-RTT WAN relay circuits so initial IDR
-/// keyframes and steady-state bursts never overflow proxy/NAT UDP buffers.
+/// Tunes congestion control, FEC overhead ceiling, and trickle `SettleRefine` for high-RTT WAN
+/// relay circuits so normal WAN/proxy jitter never collapses bitrate and static text stays sharp.
 fn configure_wan_relay_sender(
     cfg: &mut SenderConfig,
     initial_rtt_us: u64,
     offered_initial_kbps: Option<u32>,
 ) {
-    cfg.cc.profile = LinkProfile::Wifi;
+    cfg.cc.profile = LinkProfile::WanRelay;
     cfg.cc.min_bitrate_bps = WAN_RELAY_MIN_BITRATE_BPS;
     cfg.cc.max_bitrate_bps = WAN_RELAY_MAX_BITRATE_BPS;
     let initial_bps = offered_initial_kbps
@@ -4105,11 +4120,34 @@ fn configure_wan_relay_sender(
         });
     cfg.cc.initial_bitrate_bps = initial_bps;
     cfg.cc.control_interval_us = if initial_rtt_us > 0 {
-        (initial_rtt_us / 2).clamp(25_000, 150_000)
+        (initial_rtt_us / 2).clamp(150_000, 400_000)
     } else {
-        40_000
+        250_000
     };
+    cfg.cc.overuse_beta = 0.88;
     cfg.cc.probe_gain_per_sec = 0.25;
+    cfg.cc.loss_tracker.reorder_window = WAN_RELAY_REORDER_WINDOW;
+    cfg.cc.loss_tracker.max_overhead_ratio = WAN_RELAY_FEC_MAX_OVERHEAD_RATIO;
+    cfg.cc.loss_tracker.max_parity_m = WAN_RELAY_FEC_MAX_PARITY_M;
+    cfg.max_fec_parity_m = usize::from(WAN_RELAY_FEC_MAX_PARITY_M);
+    if cfg.mode == StreamMode::HybridAdaptive {
+        cfg.hybrid.classifier.settle_delay_frames = WAN_RELAY_SETTLE_DELAY_FRAMES;
+        cfg.hybrid.classifier.max_settle_tiles_per_frame = WAN_RELAY_MAX_SETTLE_TILES_PER_FRAME;
+    }
+}
+
+/// Tunes receiver congestion detector and reordering tolerance for relayed/WAN circuits so
+/// normal 10–40 ms public-internet jitter and multi-frame proxy reordering do not trigger
+/// false `CONGESTION_WARNING` feedback or inflated loss rates.
+fn configure_wan_relay_receiver(cfg: &mut ReceiverConfig) {
+    cfg.cc.profile = LinkProfile::WanRelay;
+    cfg.cc.initial_bitrate_bps = WAN_RELAY_INITIAL_BITRATE_BPS;
+    cfg.cc.min_bitrate_bps = WAN_RELAY_MIN_BITRATE_BPS;
+    cfg.cc.max_bitrate_bps = WAN_RELAY_MAX_BITRATE_BPS;
+    cfg.cc.control_interval_us = 100_000;
+    cfg.cc.loss_tracker.reorder_window = WAN_RELAY_REORDER_WINDOW;
+    cfg.cc.loss_tracker.max_overhead_ratio = WAN_RELAY_FEC_MAX_OVERHEAD_RATIO;
+    cfg.cc.loss_tracker.max_parity_m = WAN_RELAY_FEC_MAX_PARITY_M;
 }
 
 fn is_fatal_stream_error(err: &StreamError) -> bool {
@@ -4515,8 +4553,8 @@ fn run_external_encoded_sender_lifecycle(
     let mut fallback_pacer: Option<Arc<MicrosecondPacer>> = None;
     let effective_fallback = if let Some(prebound) = prebound_ubr3 {
         let ubr3_pacer = sender_cfg.enable_pacer.then(|| {
-            let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 115) / 100;
-            Arc::new(MicrosecondPacer::new(initial_pace, 1_000))
+            let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 125) / 100;
+            Arc::new(MicrosecondPacer::new(initial_pace, WAN_RELAY_PACER_BURST_US))
         });
         let pacer_hook = ubr3_pacer
             .as_ref()
@@ -6818,19 +6856,32 @@ mod tests {
 
     #[test]
     fn wan_relay_sender_config_caps_bitrate_and_scales_control_interval() {
-        let mut cfg = SenderConfig::new(1920, 1080, 30, StreamMode::HybridAdaptive);
+        let mut cfg = SenderConfig::new(2560, 1440, 30, StreamMode::HybridAdaptive);
         configure_wan_relay_sender(&mut cfg, 600_000, None);
-        assert_eq!(cfg.cc.profile, LinkProfile::Wifi);
+        assert_eq!(cfg.cc.profile, LinkProfile::WanRelay);
         assert_eq!(cfg.cc.initial_bitrate_bps, WAN_RELAY_INITIAL_BITRATE_BPS);
         assert_eq!(cfg.cc.min_bitrate_bps, WAN_RELAY_MIN_BITRATE_BPS);
         assert_eq!(cfg.cc.max_bitrate_bps, WAN_RELAY_MAX_BITRATE_BPS);
-        assert_eq!(cfg.cc.control_interval_us, 150_000);
+        assert_eq!(cfg.cc.control_interval_us, 300_000);
+        assert_eq!(cfg.cc.loss_tracker.reorder_window, WAN_RELAY_REORDER_WINDOW);
+        assert_eq!(
+            cfg.hybrid.classifier.max_settle_tiles_per_frame,
+            WAN_RELAY_MAX_SETTLE_TILES_PER_FRAME
+        );
 
         // Offered bitrate from viewer is honored within the WAN relay envelope.
-        let mut cfg_offered = SenderConfig::new(1920, 1080, 30, StreamMode::HybridAdaptive);
+        let mut cfg_offered = SenderConfig::new(2560, 1440, 30, StreamMode::HybridAdaptive);
         configure_wan_relay_sender(&mut cfg_offered, 120_000, Some(6_500));
         assert_eq!(cfg_offered.cc.initial_bitrate_bps, 6_500_000);
-        assert_eq!(cfg_offered.cc.control_interval_us, 60_000);
+        assert_eq!(cfg_offered.cc.control_interval_us, 150_000);
+
+        let mut rx_cfg = ReceiverConfig::new(2560, 1440, 30, StreamMode::HybridAdaptive);
+        configure_wan_relay_receiver(&mut rx_cfg);
+        assert_eq!(rx_cfg.cc.profile, LinkProfile::WanRelay);
+        assert_eq!(
+            rx_cfg.cc.loss_tracker.reorder_window,
+            WAN_RELAY_REORDER_WINDOW
+        );
     }
 
     #[test]

@@ -17,7 +17,11 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::Ordering, mpsc as std_mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc as std_mpsc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -919,6 +923,7 @@ struct BackendState {
     update_in_flight: bool,
     update_channel: String,
     keep_warm_deadline: Option<(u64, time::Instant)>,
+    trace_watch_gen: Arc<AtomicU64>,
     relay: relay::RelayState,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 }
@@ -1113,6 +1118,7 @@ async fn run_backend(
         update_in_flight: false,
         update_channel: "stable".into(),
         keep_warm_deadline: None,
+        trace_watch_gen: Arc::new(AtomicU64::new(0)),
         relay: relay::RelayState::load(),
         internal_tx,
     };
@@ -2491,6 +2497,53 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                             ),
                             None,
                         );
+                        let watch_id = st.trace_watch_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                        let watch_gen = Arc::clone(&st.trace_watch_gen);
+                        let hub_bg = hub.clone();
+                        let proxy = st.proxy.clone();
+                        tokio::spawn(async move {
+                            let emit_json = |kind: &str, payload: Value| {
+                                let msg = json!({ "type": kind, "data": payload });
+                                let _ = proxy.send_event(UiPushEvent::Json(msg.to_string()));
+                            };
+                            loop {
+                                time::sleep(Duration::from_secs(1)).await;
+                                if watch_gen.load(Ordering::Acquire) != watch_id {
+                                    break;
+                                }
+                                if let Ok((cur_status, _)) = hub_bg.trace_samples().await {
+                                    if watch_gen.load(Ordering::Acquire) != watch_id {
+                                        break;
+                                    }
+                                    emit_json(
+                                        "trace_status",
+                                        serde_json::to_value(&cur_status)
+                                            .unwrap_or_else(|_| json!({})),
+                                    );
+                                    if !cur_status.active {
+                                        emit_json(
+                                            "toast",
+                                            json!({
+                                                "level": "ok",
+                                                "title": "延迟追踪录制完成",
+                                                "message": format!(
+                                                    "已采集 {} 条样本，点击「导出诊断包」即可保存分析。",
+                                                    cur_status.sample_count
+                                                ),
+                                            }),
+                                        );
+                                        break;
+                                    }
+                                } else {
+                                    emit_json(
+                                        "trace_status",
+                                        serde_json::to_value(TraceStatus::default())
+                                            .unwrap_or_else(|_| json!({})),
+                                    );
+                                    break;
+                                }
+                            }
+                        });
                     }
                     Err(e) => {
                         st.push_toast("error", "开启延迟追踪失败", &e, None);
@@ -2506,21 +2559,37 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             }
         }
         UiCommand::StopLatencyTrace => {
-            if let Some(ref hub) = st.hub_client
-                && let Ok(status) = hub.stop_trace().await
-            {
+            st.trace_watch_gen.fetch_add(1, Ordering::AcqRel);
+            if let Some(ref hub) = st.hub_client {
+                match hub.stop_trace().await {
+                    Ok(status) => {
+                        st.push_event(
+                            "trace_status",
+                            &serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
+                        );
+                        st.push_toast(
+                            "ok",
+                            "已停止延迟追踪",
+                            &format!(
+                                "已采集 {} 条样本，点击「导出诊断包」即可保存分析。",
+                                status.sample_count
+                            ),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        st.push_event(
+                            "trace_status",
+                            &serde_json::to_value(TraceStatus::default())
+                                .unwrap_or_else(|_| json!({})),
+                        );
+                        st.push_toast("warn", "延迟追踪已重置", &e, None);
+                    }
+                }
+            } else {
                 st.push_event(
                     "trace_status",
-                    &serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
-                );
-                st.push_toast(
-                    "ok",
-                    "已停止延迟追踪",
-                    &format!(
-                        "已采集 {} 条样本，点击「导出诊断包」即可保存分析。",
-                        status.sample_count
-                    ),
-                    None,
+                    &serde_json::to_value(TraceStatus::default()).unwrap_or_else(|_| json!({})),
                 );
             }
         }

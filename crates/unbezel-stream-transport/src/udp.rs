@@ -446,6 +446,7 @@ pub(crate) struct BoundedRing<T> {
     inner: Mutex<RingState<T>>,
     not_empty: Condvar,
     len_hint: AtomicUsize,
+    capacity: usize,
     closed: AtomicBool,
 }
 
@@ -469,8 +470,19 @@ impl<T> BoundedRing<T> {
             inner,
             not_empty: Condvar::new(),
             len_hint: AtomicUsize::new(0),
+            capacity,
             closed: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len_hint.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) const fn capacity(&self) -> usize {
+        self.capacity
     }
 
     #[inline]
@@ -909,6 +921,18 @@ impl UdpMediaTransport {
     pub fn send_packet(&self, packet: PacketBuf) -> Result<(), TransportError> {
         let dst = self.peer_addr();
         self.send_packet_to(packet, dst)
+    }
+
+    /// Current number of outbound packets queued in the TX ring.
+    #[inline]
+    pub fn tx_queue_len(&self) -> usize {
+        self.tx_ring.len()
+    }
+
+    /// Configured outbound TX ring capacity in packets.
+    #[inline]
+    pub fn tx_queue_capacity(&self) -> usize {
+        self.tx_ring.capacity()
     }
 
     /// Enqueues a pooled packet `[16B USP header | plaintext payload]` for in-place AEAD

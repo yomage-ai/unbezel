@@ -745,3 +745,52 @@ fn chaos_network_is_deterministic_and_models_all_impairments() {
     };
     let _ = BandwidthState::Normal;
 }
+
+#[test]
+fn usp_cc_wan_relay_profile_tolerates_wan_jitter_and_handles_real_congestion() {
+    let mut cc = UspCc::new(UspCcConfig {
+        profile: LinkProfile::WanRelay,
+        initial_bitrate_bps: 6_000_000,
+        min_bitrate_bps: 1_500_000,
+        max_bitrate_bps: 16_000_000,
+        control_interval_us: 250_000,
+        overuse_beta: 0.88,
+        probe_gain_per_sec: 0.25,
+        ..UspCcConfig::default()
+    });
+
+    // Normal 12–24 ms WAN/proxy jitter must NOT trip Overusing or collapse bitrate.
+    for step in 1u64..=20 {
+        let now_us = step * 100_000;
+        let jitter_us = if step % 2 == 0 { 22_000.0 } else { 12_000.0 };
+        cc.on_rate_feedback(now_us, jitter_us, 0.0, 4_500_000);
+    }
+    let after_jitter = cc.snapshot();
+    assert_ne!(
+        after_jitter.state,
+        BandwidthState::Overusing,
+        "22 ms WAN jitter must stay inside 30 ms WanRelay budget"
+    );
+    assert!(
+        after_jitter.target_bitrate_bps >= 5_500_000,
+        "WAN jitter must not crush healthy bitrate, got {} bps",
+        after_jitter.target_bitrate_bps
+    );
+
+    // Sparse desktop idle delivery rate (300 kbps) + moderate 45 ms spike must NOT anchor bitrate
+    // straight down to 400 kbps; it should step down gently by overuse_beta with RTT cooldown.
+    cc.on_rate_feedback(2_500_000, 45_000.0, 0.12, 300_000);
+    cc.on_rate_feedback(2_550_000, 48_000.0, 0.12, 300_000);
+    let after_spike = cc.snapshot();
+    assert_eq!(after_spike.state, BandwidthState::Overusing);
+    assert!(
+        after_spike.target_bitrate_bps >= 4_500_000,
+        "single RTT spike with sparse idle delivery rate must only step gently, got {} bps",
+        after_spike.target_bitrate_bps
+    );
+    assert!(
+        after_spike.suggested_qp_delta <= 6,
+        "WanRelay QP delta must stay bounded <= 6 to prevent smeared text, got {}",
+        after_spike.suggested_qp_delta
+    );
+}
