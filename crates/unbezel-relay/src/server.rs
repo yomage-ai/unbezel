@@ -1,0 +1,1822 @@
+//! Production multi-core Unbezel relay server (`unbezel-relay node`).
+//!
+//! Architecture:
+//! - Data plane: `N` Share-Nothing OS worker threads (`DynamicWorker`), each owning
+//!   its UDP socket (`udp_base_port + shard`), RX/TX buffers, `DynamicRouter`, and
+//!   per-account budgets with zero cross-core locks on the hot path.
+//! - Control plane: bounded TLS 1.3 (`tokio-rustls`) HTTP/1.1 JSON & SSE server isolated on
+//!   Tokio, providing:
+//!     * Multi-tenant account-scoped device presence & signaling (`GET /v1/events?fp=<64hex>`)
+//!     * Multi-tenant account-scoped device rendezvous (`POST /v1/rendezvous`, `POST /v1/revoke`)
+//!     * End-to-end TLS + auth + UDP path probe (`POST /v1/probe`)
+//!     * Admin provisioning & instant revocation (`POST /v1/grants`, `DELETE /v1/grants/{id}`,
+//!       `DELETE /v1/accounts/{id}`, `GET /v1/stats`)
+//!     * Observability (`GET /healthz`, optional loopback `GET /metrics` in Prometheus format)
+//! - Never logs bearer tokens, ticket secrets, or peer fingerprints.
+
+use std::{
+    collections::HashMap,
+    fmt, fs,
+    fmt::Write as _,
+    io,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use ring::{
+    digest::{SHA256, digest},
+    rand::{SecureRandom, SystemRandom},
+};
+use rustls::{
+    ServerConfig as RustlsServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+    sync::{Semaphore, mpsc, oneshot, watch},
+    task::JoinHandle,
+    time::{Instant as TokioInstant, MissedTickBehavior, interval_at, timeout},
+};
+use tokio_rustls::TlsAcceptor;
+
+use crate::{
+    AccountQuota, DynamicConfig, DynamicGrant, DynamicPeer, DynamicStats, DynamicWorker,
+    WorkerHandle,
+};
+
+const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONTROL_CONNS: usize = 1024;
+const MAX_SSE_CONNS: usize = 512;
+const SSE_PING_INTERVAL: Duration = Duration::from_secs(25);
+const SSE_CHANNEL_CAPACITY: usize = 64;
+const PROBE_TTL_SECS: u32 = 15;
+const RENDEZVOUS_WINDOW: Duration = Duration::from_secs(60);
+const RENDEZVOUS_MAX_PER_WINDOW: u32 = 60;
+
+/// TLS certificate source for the control/signaling HTTPS listener.
+#[derive(Debug, Clone)]
+pub enum TlsMode {
+    /// Load operator-managed PEM certificate chain and private key (e.g., Let's Encrypt).
+    PemFiles {
+        cert_path: PathBuf,
+        key_path: PathBuf,
+    },
+    /// Generate and persist an ECDSA P-256 certificate in `dir` for pinned-fingerprint deployments.
+    SelfSignedDir { dir: PathBuf, sans: Vec<String> },
+    /// Ephemeral in-memory ECDSA P-256 certificate (for automated tests).
+    SelfSignedEphemeral { sans: Vec<String> },
+}
+
+/// Complete configuration for starting a production [`RelayServer`].
+#[derive(Clone)]
+pub struct ServerConfig {
+    pub udp_listen: SocketAddr,
+    pub public_host: Option<String>,
+    pub control_listen: SocketAddr,
+    pub metrics_listen: Option<SocketAddr>,
+    pub workers: usize,
+    pub dynamic: DynamicConfig,
+    pub default_ttl_secs: u32,
+    pub admin_token: Option<String>,
+    pub account_tokens: Vec<(u64, String)>,
+    pub tls: TlsMode,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("udp_listen", &self.udp_listen)
+            .field("public_host", &self.public_host)
+            .field("control_listen", &self.control_listen)
+            .field("metrics_listen", &self.metrics_listen)
+            .field("workers", &self.workers)
+            .field("dynamic", &self.dynamic)
+            .field("default_ttl_secs", &self.default_ttl_secs)
+            .field("has_admin_token", &self.admin_token.is_some())
+            .field("account_token_count", &self.account_tokens.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Loaded multi-tenant account and admin token credentials (from a `0600` file, never CLI flags).
+#[derive(Default)]
+pub struct TokenFile {
+    pub admin_token: Option<String>,
+    pub account_tokens: Vec<(u64, String)>,
+}
+
+impl fmt::Debug for TokenFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenFile")
+            .field("has_admin_token", &self.admin_token.is_some())
+            .field("account_count", &self.account_tokens.len())
+            .finish()
+    }
+}
+
+/// Parses a token file with one credential per non-empty, non-`#` line:
+/// - `admin:<secret>` (optional operator provisioning/revocation credential)
+/// - `<account_id>:<secret>` (multi-tenant account rendezvous credential, `account_id >= 1`)
+pub fn load_token_file(path: &Path) -> io::Result<TokenFile> {
+    let raw = fs::read_to_string(path)?;
+    let mut parsed = TokenFile::default();
+    for (line_no, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once(':') else {
+            return Err(io::Error::other(format!(
+                "invalid token file syntax at line {}",
+                line_no + 1
+            )));
+        };
+        let key = lhs.trim();
+        let secret = rhs.trim();
+        if secret.len() < 16 {
+            return Err(io::Error::other(format!(
+                "token at line {} must be at least 16 characters",
+                line_no + 1
+            )));
+        }
+        if key.eq_ignore_ascii_case("admin") {
+            if parsed.admin_token.is_some() {
+                return Err(io::Error::other("duplicate admin token entry"));
+            }
+            parsed.admin_token = Some(secret.to_owned());
+        } else {
+            let account_id: u64 = key.parse().map_err(|_| {
+                io::Error::other(format!("invalid account id at line {}", line_no + 1))
+            })?;
+            if account_id == 0 {
+                return Err(io::Error::other("account id must be >= 1"));
+            }
+            if parsed.account_tokens.iter().any(|(id, _)| *id == account_id) {
+                return Err(io::Error::other(format!(
+                    "duplicate account id {account_id} in token file"
+                )));
+            }
+            parsed.account_tokens.push((account_id, secret.to_owned()));
+        }
+    }
+    if parsed.admin_token.is_none() && parsed.account_tokens.is_empty() {
+        return Err(io::Error::other("token file contains no credentials"));
+    }
+    Ok(parsed)
+}
+
+#[derive(Clone)]
+struct ActivePair {
+    circuit_id: u64,
+    generation: u32,
+    shard: usize,
+    secrets: [[u8; 32]; 2],
+    ttl_secs: u32,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct RateWindow {
+    window_start: Instant,
+    count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CircuitPurpose {
+    Control,
+    Media,
+}
+
+impl CircuitPurpose {
+    fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw {
+            None | Some("control") => Some(Self::Control),
+            Some("media") => Some(Self::Media),
+            Some(_) => None,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Media => "media",
+        }
+    }
+}
+
+struct PresenceEntry {
+    conn_id: u64,
+    tx: mpsc::Sender<String>,
+}
+
+type PairKey = (u64, [u8; 32], [u8; 32], CircuitPurpose);
+
+struct ControlState {
+    started: Instant,
+    public_host: String,
+    default_ttl_secs: u32,
+    admin_token: Option<Vec<u8>>,
+    account_tokens: Vec<(u64, Vec<u8>)>,
+    workers: Vec<WorkerHandle>,
+    next_circuit_id: AtomicU64,
+    next_conn_id: AtomicU64,
+    pairs: Mutex<HashMap<PairKey, ActivePair>>,
+    circuit_owners: Mutex<HashMap<u64, (u64, usize)>>,
+    rendezvous_rates: Mutex<HashMap<u64, RateWindow>>,
+    presence: Mutex<HashMap<u64, HashMap<[u8; 32], PresenceEntry>>>,
+    sse_sem: Arc<Semaphore>,
+    shutdown_watch: watch::Sender<bool>,
+}
+
+impl ControlState {
+    fn shard_for_account(&self, account_id: u64) -> usize {
+        (account_id.wrapping_sub(1) as usize) % self.workers.len()
+    }
+
+    fn udp_addr_for_shard(&self, shard: usize) -> String {
+        let port = self.workers[shard].local_addr().port();
+        if self.public_host.contains(':') && !self.public_host.starts_with('[') {
+            format!("[{}]:{port}", self.public_host)
+        } else {
+            format!("{}:{port}", self.public_host)
+        }
+    }
+
+    fn verify_admin(&self, token: &str) -> bool {
+        let Some(expected) = &self.admin_token else {
+            return false;
+        };
+        ct_eq_bytes(expected, token.as_bytes())
+    }
+
+    fn authenticate_account(&self, token: &str) -> Option<u64> {
+        let provided = token.as_bytes();
+        let mut matched = None;
+        // Scan every entry to avoid timing leaks on account table position.
+        for (account_id, expected) in &self.account_tokens {
+            if ct_eq_bytes(expected, provided) {
+                matched = Some(*account_id);
+            }
+        }
+        matched
+    }
+
+    fn check_rendezvous_rate(&self, account_id: u64) -> bool {
+        let Ok(mut map) = self.rendezvous_rates.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        let entry = map.entry(account_id).or_insert(RateWindow {
+            window_start: now,
+            count: 0,
+        });
+        if now.saturating_duration_since(entry.window_start) >= RENDEZVOUS_WINDOW {
+            entry.window_start = now;
+            entry.count = 0;
+        }
+        if entry.count >= RENDEZVOUS_MAX_PER_WINDOW {
+            return false;
+        }
+        entry.count += 1;
+        true
+    }
+
+    fn format_presence_event(account_map: &HashMap<[u8; 32], PresenceEntry>, exclude_fp: &[u8; 32]) -> String {
+        let mut online: Vec<String> = account_map
+            .keys()
+            .filter(|fp| *fp != exclude_fp)
+            .map(encode_hex_32)
+            .collect();
+        online.sort_unstable();
+        format!(
+            "event: presence\ndata: {}\n\n",
+            serde_json::json!({ "online": online })
+        )
+    }
+
+    fn register_presence(
+        &self,
+        account_id: u64,
+        fp: [u8; 32],
+    ) -> Option<(u64, mpsc::Receiver<String>, String)> {
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
+        let (initial_event, notifications) = {
+            let Ok(mut map) = self.presence.lock() else {
+                return None;
+            };
+            let account_map = map.entry(account_id).or_default();
+            // Replacing an older connection drops its `Sender`, terminating that SSE stream.
+            let replaced = account_map
+                .insert(fp, PresenceEntry { conn_id, tx })
+                .is_some();
+            let initial = Self::format_presence_event(account_map, &fp);
+            let mut notify = Vec::new();
+            if !replaced {
+                for (other_fp, entry) in account_map.iter() {
+                    if other_fp != &fp {
+                        let event = Self::format_presence_event(account_map, other_fp);
+                        notify.push((entry.tx.clone(), event));
+                    }
+                }
+            }
+            (initial, notify)
+        };
+        for (peer_tx, event) in notifications {
+            let _ = peer_tx.try_send(event);
+        }
+        Some((conn_id, rx, initial_event))
+    }
+
+    fn unregister_presence(&self, account_id: u64, fp: [u8; 32], conn_id: u64) {
+        let notifications = {
+            let Ok(mut map) = self.presence.lock() else {
+                return;
+            };
+            let Some(account_map) = map.get_mut(&account_id) else {
+                return;
+            };
+            if account_map
+                .get(&fp)
+                .is_none_or(|entry| entry.conn_id != conn_id)
+            {
+                return;
+            }
+            account_map.remove(&fp);
+            let mut notify = Vec::new();
+            if account_map.is_empty() {
+                map.remove(&account_id);
+            } else {
+                for (other_fp, entry) in account_map.iter() {
+                    let event = Self::format_presence_event(account_map, other_fp);
+                    notify.push((entry.tx.clone(), event));
+                }
+            }
+            notify
+        };
+        for (peer_tx, event) in notifications {
+            let _ = peer_tx.try_send(event);
+        }
+    }
+
+    fn push_incoming_rendezvous(&self, account_id: u64, peer_fp: [u8; 32], event: String) {
+        let target_tx = self
+            .presence
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&account_id)?.get(&peer_fp).map(|e| e.tx.clone()));
+        if let Some(tx) = target_tx {
+            let _ = tx.try_send(event);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_rendezvous(
+        &self,
+        account_id: u64,
+        req: &RendezvousRequest,
+    ) -> Result<RendezvousResponse, (u16, &'static str)> {
+        if !self.check_rendezvous_rate(account_id) {
+            return Err((429, "rendezvous rate limit exceeded"));
+        }
+        let purpose = CircuitPurpose::parse(req.purpose.as_deref())
+            .ok_or((400, "invalid purpose (expected \"control\" or \"media\")"))?;
+        let local_fp = parse_hex_32(&req.local_fingerprint)
+            .ok_or((400, "invalid local_fingerprint (expected 64 hex chars)"))?;
+        let peer_fp = parse_hex_32(&req.peer_fingerprint)
+            .ok_or((400, "invalid peer_fingerprint (expected 64 hex chars)"))?;
+        if local_fp == peer_fp {
+            return Err((400, "local_fingerprint and peer_fingerprint must differ"));
+        }
+        let ttl_secs = req
+            .ttl_secs
+            .unwrap_or(self.default_ttl_secs)
+            .clamp(30, 86_400);
+        let (fp0, fp1, side) = if local_fp < peer_fp {
+            (local_fp, peer_fp, 0_u8)
+        } else {
+            (peer_fp, local_fp, 1_u8)
+        };
+        let peer_side = 1 - side;
+        let pair_key = (account_id, fp0, fp1, purpose);
+        let now = Instant::now();
+
+        let (resp, peer_event) = {
+            let mut pairs = self
+                .pairs
+                .lock()
+                .map_err(|_| (500, "control state lock error"))?;
+            let mut generation = 1_u32;
+            if let Some(existing) = pairs.get(&pair_key) {
+                let remaining = existing.expires_at.saturating_duration_since(now).as_secs();
+                let min_remaining = u64::from((existing.ttl_secs / 4).clamp(5, 60));
+                if !req.replace && remaining > min_remaining {
+                    let udp_addr = self.udp_addr_for_shard(existing.shard);
+                    let expires_in_secs = remaining as u32;
+                    let peer_event = format_incoming_rendezvous_event(
+                        &local_fp,
+                        purpose,
+                        existing.circuit_id,
+                        existing.generation,
+                        peer_side,
+                        &existing.secrets[usize::from(peer_side)],
+                        &udp_addr,
+                        expires_in_secs,
+                    );
+                    let resp = RendezvousResponse {
+                        circuit_id: existing.circuit_id,
+                        generation: existing.generation,
+                        side,
+                        secret_b64: BASE64.encode(existing.secrets[usize::from(side)]),
+                        udp_addr,
+                        expires_in_secs,
+                    };
+                    (resp, peer_event)
+                } else {
+                    generation = existing.generation.saturating_add(1).max(1);
+                    let old_id = existing.circuit_id;
+                    let old_shard = existing.shard;
+                    let _ = self.workers[old_shard].revoke_circuit(old_id);
+                    if let Ok(mut owners) = self.circuit_owners.lock() {
+                        owners.remove(&old_id);
+                    }
+                    self.allocate_pair_locked(
+                        &mut pairs,
+                        account_id,
+                        pair_key,
+                        fp0,
+                        fp1,
+                        local_fp,
+                        purpose,
+                        side,
+                        peer_side,
+                        generation,
+                        ttl_secs,
+                        now,
+                    )?
+                }
+            } else {
+                self.allocate_pair_locked(
+                    &mut pairs,
+                    account_id,
+                    pair_key,
+                    fp0,
+                    fp1,
+                    local_fp,
+                    purpose,
+                    side,
+                    peer_side,
+                    generation,
+                    ttl_secs,
+                    now,
+                )?
+            }
+        };
+
+        self.push_incoming_rendezvous(account_id, peer_fp, peer_event);
+        Ok(resp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_pair_locked(
+        &self,
+        pairs: &mut HashMap<PairKey, ActivePair>,
+        account_id: u64,
+        pair_key: PairKey,
+        fp0: [u8; 32],
+        fp1: [u8; 32],
+        local_fp: [u8; 32],
+        purpose: CircuitPurpose,
+        side: u8,
+        peer_side: u8,
+        generation: u32,
+        ttl_secs: u32,
+        now: Instant,
+    ) -> Result<(RendezvousResponse, String), (u16, &'static str)> {
+        let shard = self.shard_for_account(account_id);
+        let circuit_id = self.next_circuit_id.fetch_add(1, Ordering::Relaxed);
+        let secrets = [
+            random_secret().map_err(|_| (500, "entropy failure"))?,
+            random_secret().map_err(|_| (500, "entropy failure"))?,
+        ];
+        let grant = DynamicGrant {
+            id: circuit_id,
+            generation,
+            account: account_id,
+            ttl_secs,
+            peers: [
+                DynamicPeer {
+                    fingerprint: fp0,
+                    secret: secrets[0],
+                    prebound: None,
+                },
+                DynamicPeer {
+                    fingerprint: fp1,
+                    secret: secrets[1],
+                    prebound: None,
+                },
+            ],
+            quota: None,
+        };
+        self.workers[shard]
+            .install_grant(grant)
+            .map_err(|msg| (503, msg))?;
+
+        pairs.insert(
+            pair_key,
+            ActivePair {
+                circuit_id,
+                generation,
+                shard,
+                secrets,
+                ttl_secs,
+                expires_at: now + Duration::from_secs(u64::from(ttl_secs)),
+            },
+        );
+        if let Ok(mut owners) = self.circuit_owners.lock() {
+            owners.insert(circuit_id, (account_id, shard));
+        }
+
+        let udp_addr = self.udp_addr_for_shard(shard);
+        let peer_event = format_incoming_rendezvous_event(
+            &local_fp,
+            purpose,
+            circuit_id,
+            generation,
+            peer_side,
+            &secrets[usize::from(peer_side)],
+            &udp_addr,
+            ttl_secs,
+        );
+        let resp = RendezvousResponse {
+            circuit_id,
+            generation,
+            side,
+            secret_b64: BASE64.encode(secrets[usize::from(side)]),
+            udp_addr,
+            expires_in_secs: ttl_secs,
+        };
+        Ok((resp, peer_event))
+    }
+
+    fn handle_probe(&self, account_id: u64) -> Result<ProbeResponse, (u16, &'static str)> {
+        if !self.check_rendezvous_rate(account_id) {
+            return Err((429, "probe rate limit exceeded"));
+        }
+        let shard = self.shard_for_account(account_id);
+        let circuit_id = self.next_circuit_id.fetch_add(1, Ordering::Relaxed);
+        let secrets = [
+            random_secret().map_err(|_| (500, "entropy failure"))?,
+            random_secret().map_err(|_| (500, "entropy failure"))?,
+        ];
+        let grant = DynamicGrant {
+            id: circuit_id,
+            generation: 1,
+            account: account_id,
+            ttl_secs: PROBE_TTL_SECS,
+            peers: [
+                DynamicPeer {
+                    fingerprint: [0x01; 32],
+                    secret: secrets[0],
+                    prebound: None,
+                },
+                DynamicPeer {
+                    fingerprint: [0x02; 32],
+                    secret: secrets[1],
+                    prebound: None,
+                },
+            ],
+            quota: None,
+        };
+        self.workers[shard]
+            .install_grant(grant)
+            .map_err(|msg| (503, msg))?;
+
+        Ok(ProbeResponse {
+            ok: true,
+            circuit_id,
+            generation: 1,
+            side: 0,
+            secret_b64: BASE64.encode(secrets[0]),
+            udp_addr: self.udp_addr_for_shard(shard),
+            expires_in_secs: PROBE_TTL_SECS,
+        })
+    }
+
+    fn handle_admin_grant(
+        &self,
+        req: &AdminGrantRequest,
+    ) -> Result<AdminGrantResponse, (u16, &'static str)> {
+        if req.account == 0 {
+            return Err((400, "account must be >= 1"));
+        }
+        let fp_a = parse_hex_32(&req.peer_a_fingerprint)
+            .ok_or((400, "invalid peer_a_fingerprint (expected 64 hex chars)"))?;
+        let fp_b = parse_hex_32(&req.peer_b_fingerprint)
+            .ok_or((400, "invalid peer_b_fingerprint (expected 64 hex chars)"))?;
+        if fp_a == fp_b {
+            return Err((400, "peer fingerprints must differ"));
+        }
+        let ttl_secs = req
+            .ttl_secs
+            .unwrap_or(self.default_ttl_secs)
+            .clamp(1, 86_400);
+        let shard = self.shard_for_account(req.account);
+        let circuit_id = self.next_circuit_id.fetch_add(1, Ordering::Relaxed);
+        let secrets = [
+            random_secret().map_err(|_| (500, "entropy failure"))?,
+            random_secret().map_err(|_| (500, "entropy failure"))?,
+        ];
+        let grant = DynamicGrant {
+            id: circuit_id,
+            generation: 1,
+            account: req.account,
+            ttl_secs,
+            peers: [
+                DynamicPeer {
+                    fingerprint: fp_a,
+                    secret: secrets[0],
+                    prebound: None,
+                },
+                DynamicPeer {
+                    fingerprint: fp_b,
+                    secret: secrets[1],
+                    prebound: None,
+                },
+            ],
+            quota: req.quota,
+        };
+        self.workers[shard]
+            .install_grant(grant)
+            .map_err(|msg| (503, msg))?;
+        if let Ok(mut owners) = self.circuit_owners.lock() {
+            owners.insert(circuit_id, (req.account, shard));
+        }
+        Ok(AdminGrantResponse {
+            circuit_id,
+            generation: 1,
+            udp_addr: self.udp_addr_for_shard(shard),
+            expires_in_secs: ttl_secs,
+            peer_a_secret_b64: BASE64.encode(secrets[0]),
+            peer_b_secret_b64: BASE64.encode(secrets[1]),
+        })
+    }
+
+    fn revoke_circuit_by_id(&self, circuit_id: u64, required_account: Option<u64>) -> bool {
+        let owner = self
+            .circuit_owners
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&circuit_id).copied());
+        if let Some((owner_acc, shard)) = owner {
+            if required_account.is_some_and(|req_acc| req_acc != owner_acc) {
+                return false;
+            }
+            let revoked = self.workers[shard]
+                .revoke_circuit(circuit_id)
+                .unwrap_or(false);
+            if let Ok(mut owners) = self.circuit_owners.lock() {
+                owners.remove(&circuit_id);
+            }
+            if let Ok(mut pairs) = self.pairs.lock() {
+                pairs.retain(|_, v| v.circuit_id != circuit_id);
+            }
+            return revoked;
+        }
+        if required_account.is_some() {
+            return false;
+        }
+        let mut any = false;
+        for w in &self.workers {
+            if w.revoke_circuit(circuit_id).unwrap_or(false) {
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn revoke_account(&self, account_id: u64) -> u64 {
+        let shard = self.shard_for_account(account_id);
+        let removed = self.workers[shard]
+            .revoke_account(account_id)
+            .unwrap_or(0);
+        if let Ok(mut pairs) = self.pairs.lock() {
+            pairs.retain(|(acc, _, _, _), _| *acc != account_id);
+        }
+        if let Ok(mut owners) = self.circuit_owners.lock() {
+            owners.retain(|_, (acc, _)| *acc != account_id);
+        }
+        if let Ok(mut presence) = self.presence.lock() {
+            presence.remove(&account_id);
+        }
+        removed
+    }
+
+    fn collect_stats(&self) -> NodeStats {
+        let mut per_worker = Vec::with_capacity(self.workers.len());
+        let mut total = DynamicStats::default();
+        let mut max_p99: Option<u64> = None;
+        for w in &self.workers {
+            let s = w.snapshot().unwrap_or_default();
+            total.active_circuits += s.active_circuits;
+            total.active_accounts += s.active_accounts;
+            total.grants_installed += s.grants_installed;
+            total.circuits_revoked += s.circuits_revoked;
+            total.circuits_expired += s.circuits_expired;
+            total.forwarded += s.forwarded;
+            total.bytes += s.bytes;
+            total.control_handled += s.control_handled;
+            total.bindings_completed += s.bindings_completed;
+            total.rebindings += s.rebindings;
+            total.unpaired += s.unpaired;
+            total.malformed += s.malformed;
+            total.denied += s.denied;
+            total.replayed += s.replayed;
+            total.limited += s.limited;
+            total.send_errors += s.send_errors;
+            total.receive_pool_bytes += s.receive_pool_bytes;
+            if let Some(p99) = s.dispatch_p99_us {
+                max_p99 = Some(max_p99.map_or(p99, |prev| prev.max(p99)));
+            }
+            per_worker.push(WorkerStatsView {
+                shard: w.shard_id(),
+                udp_port: w.local_addr().port(),
+                stats: s,
+            });
+        }
+        total.dispatch_p99_us = max_p99;
+        NodeStats {
+            uptime_secs: self.started.elapsed().as_secs(),
+            workers: self.workers.len(),
+            total,
+            per_worker,
+        }
+    }
+
+    fn render_prometheus_metrics(&self) -> String {
+        let ns = self.collect_stats();
+        let mut out = String::with_capacity(2048);
+        let _ = writeln!(out, "# TYPE unbezel_relay_uptime_seconds gauge");
+        let _ = writeln!(out, "unbezel_relay_uptime_seconds {}", ns.uptime_secs);
+        let _ = writeln!(out, "# TYPE unbezel_relay_active_circuits gauge");
+        let _ = writeln!(
+            out,
+            "unbezel_relay_active_circuits {}",
+            ns.total.active_circuits
+        );
+        let _ = writeln!(out, "# TYPE unbezel_relay_active_accounts gauge");
+        let _ = writeln!(
+            out,
+            "unbezel_relay_active_accounts {}",
+            ns.total.active_accounts
+        );
+        let _ = writeln!(out, "# TYPE unbezel_relay_forwarded_packets_total counter");
+        let _ = writeln!(
+            out,
+            "unbezel_relay_forwarded_packets_total {}",
+            ns.total.forwarded
+        );
+        let _ = writeln!(out, "# TYPE unbezel_relay_forwarded_bytes_total counter");
+        let _ = writeln!(
+            out,
+            "unbezel_relay_forwarded_bytes_total {}",
+            ns.total.bytes
+        );
+        let _ = writeln!(out, "# TYPE unbezel_relay_bindings_completed_total counter");
+        let _ = writeln!(
+            out,
+            "unbezel_relay_bindings_completed_total {}",
+            ns.total.bindings_completed
+        );
+        let _ = writeln!(out, "# TYPE unbezel_relay_rebindings_total counter");
+        let _ = writeln!(
+            out,
+            "unbezel_relay_rebindings_total {}",
+            ns.total.rebindings
+        );
+        let _ = writeln!(out, "# TYPE unbezel_relay_drops_total counter");
+        let _ = writeln!(
+            out,
+            "unbezel_relay_drops_total{{reason=\"malformed\"}} {}",
+            ns.total.malformed
+        );
+        let _ = writeln!(
+            out,
+            "unbezel_relay_drops_total{{reason=\"denied\"}} {}",
+            ns.total.denied
+        );
+        let _ = writeln!(
+            out,
+            "unbezel_relay_drops_total{{reason=\"replayed\"}} {}",
+            ns.total.replayed
+        );
+        let _ = writeln!(
+            out,
+            "unbezel_relay_drops_total{{reason=\"limited\"}} {}",
+            ns.total.limited
+        );
+        let _ = writeln!(
+            out,
+            "unbezel_relay_drops_total{{reason=\"unpaired\"}} {}",
+            ns.total.unpaired
+        );
+        let _ = writeln!(
+            out,
+            "unbezel_relay_drops_total{{reason=\"send_error\"}} {}",
+            ns.total.send_errors
+        );
+        if let Some(p99) = ns.total.dispatch_p99_us {
+            let _ = writeln!(out, "# TYPE unbezel_relay_dispatch_p99_microseconds gauge");
+            let _ = writeln!(out, "unbezel_relay_dispatch_p99_microseconds {p99}");
+        }
+        for w in &ns.per_worker {
+            let _ = writeln!(
+                out,
+                "unbezel_relay_worker_forwarded_packets_total{{shard=\"{}\"}} {}",
+                w.shard, w.stats.forwarded
+            );
+            let _ = writeln!(
+                out,
+                "unbezel_relay_worker_active_circuits{{shard=\"{}\"}} {}",
+                w.shard, w.stats.active_circuits
+            );
+        }
+        out
+    }
+}
+
+/// Request payload for `POST /v1/rendezvous` (account-scoped device pairing on relay).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RendezvousRequest {
+    pub local_fingerprint: String,
+    pub peer_fingerprint: String,
+    #[serde(default)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u32>,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+/// Response payload for `POST /v1/rendezvous` (contains ONLY the caller's own direction secret).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RendezvousResponse {
+    pub circuit_id: u64,
+    pub generation: u32,
+    pub side: u8,
+    pub secret_b64: String,
+    pub udp_addr: String,
+    pub expires_in_secs: u32,
+}
+
+/// Response payload for `POST /v1/probe` (short-lived single-side UDP path verification circuit).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProbeResponse {
+    pub ok: bool,
+    pub circuit_id: u64,
+    pub generation: u32,
+    pub side: u8,
+    pub secret_b64: String,
+    pub udp_addr: String,
+    pub expires_in_secs: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeRequest {
+    circuit_id: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminGrantRequest {
+    account: u64,
+    peer_a_fingerprint: String,
+    peer_b_fingerprint: String,
+    #[serde(default)]
+    ttl_secs: Option<u32>,
+    #[serde(default)]
+    quota: Option<AccountQuota>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AdminGrantResponse {
+    circuit_id: u64,
+    generation: u32,
+    udp_addr: String,
+    expires_in_secs: u32,
+    peer_a_secret_b64: String,
+    peer_b_secret_b64: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkerStatsView {
+    pub shard: usize,
+    pub udp_port: u16,
+    pub stats: DynamicStats,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NodeStats {
+    pub uptime_secs: u64,
+    pub workers: usize,
+    pub total: DynamicStats,
+    pub per_worker: Vec<WorkerStatsView>,
+}
+
+/// Running production multi-core Unbezel relay server.
+pub struct RelayServer {
+    control_addr: SocketAddr,
+    metrics_addr: Option<SocketAddr>,
+    udp_addrs: Vec<SocketAddr>,
+    tls_sha256_hex: String,
+    state: Arc<ControlState>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    control_task: Option<JoinHandle<()>>,
+    metrics_task: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for RelayServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayServer")
+            .field("control_addr", &self.control_addr)
+            .field("metrics_addr", &self.metrics_addr)
+            .field("udp_addrs", &self.udp_addrs)
+            .field("tls_sha256_hex", &self.tls_sha256_hex)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RelayServer {
+    /// Starts all Share-Nothing UDP worker threads plus the TLS 1.3 control plane.
+    #[allow(clippy::too_many_lines)]
+    pub async fn start(config: ServerConfig) -> io::Result<Self> {
+        if !(1..=64).contains(&config.workers) {
+            return Err(io::Error::other("workers must be between 1 and 64"));
+        }
+        if config.admin_token.is_none() && config.account_tokens.is_empty() {
+            return Err(io::Error::other(
+                "at least one admin or account token is required",
+            ));
+        }
+
+        let (tls_cfg, tls_sha256_hex) = build_tls_server_config(&config.tls)?;
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+        let mut workers = Vec::with_capacity(config.workers);
+        let mut udp_addrs = Vec::with_capacity(config.workers);
+        let base_port = config.udp_listen.port();
+        for shard in 0..config.workers {
+            let port = if base_port == 0 {
+                0
+            } else {
+                base_port
+                    .checked_add(shard as u16)
+                    .ok_or_else(|| io::Error::other("udp port range overflow"))?
+            };
+            let bind_addr = SocketAddr::new(config.udp_listen.ip(), port);
+            let handle = DynamicWorker::spawn(shard, bind_addr, config.dynamic)?;
+            udp_addrs.push(handle.local_addr());
+            workers.push(handle);
+        }
+
+        let public_host = config.public_host.unwrap_or_else(|| {
+            match config.udp_listen.ip() {
+                IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_owned(),
+                IpAddr::V6(ip) if ip.is_unspecified() => "::1".to_owned(),
+                ip => ip.to_string(),
+            }
+        });
+
+        let control_listener = TcpListener::bind(config.control_listen).await?;
+        let control_addr = control_listener.local_addr()?;
+
+        let metrics_listener = match config.metrics_listen {
+            Some(addr) => Some(TcpListener::bind(addr).await?),
+            None => None,
+        };
+        let metrics_addr = metrics_listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok());
+
+        let (shutdown_watch, _) = watch::channel(false);
+        let state = Arc::new(ControlState {
+            started: Instant::now(),
+            public_host,
+            default_ttl_secs: config.default_ttl_secs.clamp(30, 86_400),
+            admin_token: config.admin_token.map(String::into_bytes),
+            account_tokens: config
+                .account_tokens
+                .into_iter()
+                .map(|(id, tok)| (id, tok.into_bytes()))
+                .collect(),
+            workers,
+            next_circuit_id: AtomicU64::new(1),
+            next_conn_id: AtomicU64::new(1),
+            pairs: Mutex::new(HashMap::new()),
+            circuit_owners: Mutex::new(HashMap::new()),
+            rendezvous_rates: Mutex::new(HashMap::new()),
+            presence: Mutex::new(HashMap::new()),
+            sse_sem: Arc::new(Semaphore::new(MAX_SSE_CONNS)),
+            shutdown_watch,
+        });
+
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (metrics_stop_tx, mut metrics_stop_rx) = oneshot::channel::<()>();
+
+        let state_ctl = Arc::clone(&state);
+        let control_task = tokio::spawn(async move {
+            let sem = Arc::new(Semaphore::new(MAX_CONTROL_CONNS));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => {
+                        let _ = metrics_stop_tx.send(());
+                        break;
+                    }
+                    accepted = control_listener.accept() => {
+                        let Ok((stream, _peer)) = accepted else {
+                            continue;
+                        };
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let acceptor = acceptor.clone();
+                        let st = Arc::clone(&state_ctl);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = stream.set_nodelay(true);
+                            if let Ok(Ok(tls_stream)) =
+                                timeout(HTTP_IO_TIMEOUT, acceptor.accept(stream)).await
+                            {
+                                serve_http_connection(tls_stream, &st, false).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let metrics_task = metrics_listener.map(|listener| {
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let sem = Arc::new(Semaphore::new(32));
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut metrics_stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((stream, _)) = accepted else {
+                                continue;
+                            };
+                            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
+                            let st = Arc::clone(&st);
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                serve_http_connection(stream, &st, true).await;
+                            });
+                        }
+                    }
+                }
+            })
+        });
+
+        Ok(Self {
+            control_addr,
+            metrics_addr,
+            udp_addrs,
+            tls_sha256_hex,
+            state,
+            shutdown_tx: Some(shutdown_tx),
+            control_task: Some(control_task),
+            metrics_task,
+        })
+    }
+
+    pub const fn control_addr(&self) -> SocketAddr {
+        self.control_addr
+    }
+
+    pub const fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
+    }
+
+    pub fn udp_addrs(&self) -> &[SocketAddr] {
+        &self.udp_addrs
+    }
+
+    /// Lowercase 64-character SHA-256 hex digest of the control server's leaf DER certificate.
+    pub fn tls_sha256_hex(&self) -> &str {
+        &self.tls_sha256_hex
+    }
+
+    pub fn stats(&self) -> NodeStats {
+        self.state.collect_stats()
+    }
+
+    /// Stops control listeners and gracefully drains all Share-Nothing UDP workers.
+    pub async fn shutdown(mut self) -> NodeStats {
+        let _ = self.state.shutdown_watch.send(true);
+        if let Ok(mut presence) = self.state.presence.lock() {
+            presence.clear();
+        }
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.control_task.take() {
+            let _ = task.await;
+        }
+        if let Some(task) = self.metrics_task.take() {
+            let _ = task.await;
+        }
+        let final_stats = self.state.collect_stats();
+        for w in &self.state.workers {
+            let _ = w.shutdown();
+        }
+        final_stats
+    }
+}
+
+async fn serve_http_connection<S>(mut stream: S, state: &ControlState, metrics_only: bool)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Ok(Ok(req)) = timeout(HTTP_IO_TIMEOUT, read_http_request(&mut stream)).await else {
+        return;
+    };
+
+    if !metrics_only && req.method == "GET" && req.path == "/v1/events" {
+        serve_sse_events(stream, state, &req).await;
+        return;
+    }
+
+    let (status, content_type, body) = if metrics_only {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/metrics") => (
+                200,
+                "text/plain; version=0.0.4; charset=utf-8",
+                state.render_prometheus_metrics(),
+            ),
+            ("GET", "/healthz") => {
+                let st = state.collect_stats();
+                (
+                    200,
+                    "application/json",
+                    serde_json::json!({
+                        "status": "ok",
+                        "workers": st.workers,
+                        "active_circuits": st.total.active_circuits,
+                    })
+                    .to_string(),
+                )
+            }
+            _ => (404, "application/json", r#"{"error":"not found"}"#.to_owned()),
+        }
+    } else {
+        dispatch_control_request(state, &req)
+    };
+
+    write_http_response(&mut stream, status, content_type, &body).await;
+}
+
+async fn write_http_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    content_type: &str,
+    body: &str,
+) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = timeout(HTTP_IO_TIMEOUT, stream.write_all(resp.as_bytes())).await;
+    let _ = timeout(HTTP_IO_TIMEOUT, stream.shutdown()).await;
+}
+
+struct PresenceDropGuard<'a> {
+    state: &'a ControlState,
+    account_id: u64,
+    fp: [u8; 32],
+    conn_id: u64,
+}
+
+impl Drop for PresenceDropGuard<'_> {
+    fn drop(&mut self) {
+        self.state
+            .unregister_presence(self.account_id, self.fp, self.conn_id);
+    }
+}
+
+async fn write_sse_frame<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> bool {
+    matches!(timeout(HTTP_IO_TIMEOUT, writer.write_all(bytes)).await, Ok(Ok(())))
+        && matches!(timeout(HTTP_IO_TIMEOUT, writer.flush()).await, Ok(Ok(())))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn serve_sse_events<S>(mut stream: S, state: &ControlState, req: &HttpRequest)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(token) = req.bearer_token.as_deref() else {
+        write_http_response(
+            &mut stream,
+            401,
+            "application/json",
+            r#"{"error":"missing bearer authorization"}"#,
+        )
+        .await;
+        return;
+    };
+    let Some(account_id) = state.authenticate_account(token) else {
+        write_http_response(
+            &mut stream,
+            401,
+            "application/json",
+            r#"{"error":"unauthorized"}"#,
+        )
+        .await;
+        return;
+    };
+    let Some(fp_raw) = extract_query_param(req.query.as_deref(), "fp") else {
+        write_http_response(
+            &mut stream,
+            400,
+            "application/json",
+            r#"{"error":"missing fp query parameter (expected 64 hex chars)"}"#,
+        )
+        .await;
+        return;
+    };
+    let Some(fp) = (fp_raw.len() == 64).then(|| parse_hex_32(fp_raw)).flatten() else {
+        write_http_response(
+            &mut stream,
+            400,
+            "application/json",
+            r#"{"error":"invalid fp query parameter (expected 64 hex chars)"}"#,
+        )
+        .await;
+        return;
+    };
+
+    let Ok(_sse_permit) = Arc::clone(&state.sse_sem).try_acquire_owned() else {
+        write_http_response(
+            &mut stream,
+            503,
+            "application/json",
+            r#"{"error":"too many event streams"}"#,
+        )
+        .await;
+        return;
+    };
+
+    let mut shutdown_rx = state.shutdown_watch.subscribe();
+    if *shutdown_rx.borrow() {
+        return;
+    }
+
+    let Some((conn_id, mut rx, initial_event)) = state.register_presence(account_id, fp) else {
+        write_http_response(
+            &mut stream,
+            500,
+            "application/json",
+            r#"{"error":"presence state error"}"#,
+        )
+        .await;
+        return;
+    };
+    let _guard = PresenceDropGuard {
+        state,
+        account_id,
+        fp,
+        conn_id,
+    };
+
+    let mut head = String::with_capacity(160 + initial_event.len());
+    head.push_str(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream\r\n\
+         Cache-Control: no-cache\r\n\
+         Connection: close\r\n\
+         X-Accel-Buffering: no\r\n\r\n",
+    );
+    head.push_str(&initial_event);
+    if !write_sse_frame(&mut stream, head.as_bytes()).await {
+        return;
+    }
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut ping_interval = interval_at(TokioInstant::now() + SSE_PING_INTERVAL, SSE_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut discard = [0_u8; 64];
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_event = rx.recv() => {
+                let Some(event) = maybe_event else {
+                    break;
+                };
+                if !write_sse_frame(&mut writer, event.as_bytes()).await {
+                    break;
+                }
+            }
+            _ = ping_interval.tick() => {
+                if !write_sse_frame(&mut writer, b": ping\n\n").await {
+                    break;
+                }
+            }
+            read_res = reader.read(&mut discard) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+    let _ = timeout(Duration::from_secs(2), writer.shutdown()).await;
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch_control_request(state: &ControlState, req: &HttpRequest) -> (u16, &'static str, String) {
+    if req.method == "GET" && (req.path == "/healthz" || req.path == "/v1/health") {
+        let st = state.collect_stats();
+        return (
+            200,
+            "application/json",
+            serde_json::json!({
+                "status": "ok",
+                "workers": st.workers,
+                "active_circuits": st.total.active_circuits,
+            })
+            .to_string(),
+        );
+    }
+
+    let Some(token) = req.bearer_token.as_deref() else {
+        return (
+            401,
+            "application/json",
+            r#"{"error":"missing bearer authorization"}"#.to_owned(),
+        );
+    };
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/v1/rendezvous") => {
+            let Some(account_id) = state.authenticate_account(token) else {
+                return (
+                    401,
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_owned(),
+                );
+            };
+            let Ok(parsed) = serde_json::from_slice::<RendezvousRequest>(&req.body) else {
+                return (
+                    400,
+                    "application/json",
+                    r#"{"error":"invalid rendezvous JSON"}"#.to_owned(),
+                );
+            };
+            match state.handle_rendezvous(account_id, &parsed) {
+                Ok(resp) => (
+                    200,
+                    "application/json",
+                    serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_owned()),
+                ),
+                Err((code, msg)) => (
+                    code,
+                    "application/json",
+                    serde_json::json!({ "error": msg }).to_string(),
+                ),
+            }
+        }
+        ("POST", "/v1/probe") => {
+            let Some(account_id) = state.authenticate_account(token) else {
+                return (
+                    401,
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_owned(),
+                );
+            };
+            match state.handle_probe(account_id) {
+                Ok(resp) => (
+                    200,
+                    "application/json",
+                    serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_owned()),
+                ),
+                Err((code, msg)) => (
+                    code,
+                    "application/json",
+                    serde_json::json!({ "error": msg }).to_string(),
+                ),
+            }
+        }
+        ("POST", "/v1/revoke") => {
+            let Some(account_id) = state.authenticate_account(token) else {
+                return (
+                    401,
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_owned(),
+                );
+            };
+            let Ok(parsed) = serde_json::from_slice::<RevokeRequest>(&req.body) else {
+                return (
+                    400,
+                    "application/json",
+                    r#"{"error":"invalid revoke JSON"}"#.to_owned(),
+                );
+            };
+            let revoked = state.revoke_circuit_by_id(parsed.circuit_id, Some(account_id));
+            (
+                200,
+                "application/json",
+                serde_json::json!({ "revoked": revoked }).to_string(),
+            )
+        }
+        ("POST", "/v1/grants") => {
+            if !state.verify_admin(token) {
+                return (
+                    401,
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_owned(),
+                );
+            }
+            let Ok(parsed) = serde_json::from_slice::<AdminGrantRequest>(&req.body) else {
+                return (
+                    400,
+                    "application/json",
+                    r#"{"error":"invalid grant JSON"}"#.to_owned(),
+                );
+            };
+            match state.handle_admin_grant(&parsed) {
+                Ok(resp) => (
+                    200,
+                    "application/json",
+                    serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_owned()),
+                ),
+                Err((code, msg)) => (
+                    code,
+                    "application/json",
+                    serde_json::json!({ "error": msg }).to_string(),
+                ),
+            }
+        }
+        ("GET", "/v1/stats") => {
+            if !state.verify_admin(token) {
+                return (
+                    401,
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_owned(),
+                );
+            }
+            let stats = state.collect_stats();
+            (
+                200,
+                "application/json",
+                serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_owned()),
+            )
+        }
+        ("GET", "/metrics") => {
+            if !state.verify_admin(token) {
+                return (
+                    401,
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_owned(),
+                );
+            }
+            (
+                200,
+                "text/plain; version=0.0.4; charset=utf-8",
+                state.render_prometheus_metrics(),
+            )
+        }
+        ("DELETE", path) if path.starts_with("/v1/grants/") => {
+            if !state.verify_admin(token) {
+                return (
+                    401,
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_owned(),
+                );
+            }
+            let Some(id) = path.strip_prefix("/v1/grants/").and_then(|s| s.parse::<u64>().ok())
+            else {
+                return (
+                    400,
+                    "application/json",
+                    r#"{"error":"invalid circuit id"}"#.to_owned(),
+                );
+            };
+            let revoked = state.revoke_circuit_by_id(id, None);
+            (
+                200,
+                "application/json",
+                serde_json::json!({ "revoked": revoked }).to_string(),
+            )
+        }
+        ("DELETE", path) if path.starts_with("/v1/accounts/") => {
+            if !state.verify_admin(token) {
+                return (
+                    401,
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_owned(),
+                );
+            }
+            let Some(acc) = path
+                .strip_prefix("/v1/accounts/")
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                return (
+                    400,
+                    "application/json",
+                    r#"{"error":"invalid account id"}"#.to_owned(),
+                );
+            };
+            let revoked = state.revoke_account(acc);
+            (
+                200,
+                "application/json",
+                serde_json::json!({ "revoked_circuits": revoked }).to_string(),
+            )
+        }
+        _ => (404, "application/json", r#"{"error":"not found"}"#.to_owned()),
+    }
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: Option<String>,
+    bearer_token: Option<String>,
+    body: Vec<u8>,
+}
+
+fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<HttpRequest> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof before headers"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > MAX_HTTP_HEADER_BYTES {
+            return Err(io::Error::other("http headers too large"));
+        }
+    };
+
+    let header_text =
+        std::str::from_utf8(&buf[..header_end]).map_err(|_| io::Error::other("non-utf8 headers"))?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().ok_or_else(|| io::Error::other("missing request line"))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| io::Error::other("missing method"))?
+        .to_owned();
+    let raw_target = parts
+        .next()
+        .ok_or_else(|| io::Error::other("missing path"))?;
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+        None => (raw_target.to_owned(), None),
+    };
+
+    let mut content_length = 0_usize;
+    let mut bearer_token = None;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let val = val.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = val
+                    .parse::<usize>()
+                    .map_err(|_| io::Error::other("invalid content-length"))?;
+                if content_length > MAX_HTTP_BODY_BYTES {
+                    return Err(io::Error::other("http body too large"));
+                }
+            } else if name.eq_ignore_ascii_case("authorization")
+                && let Some(tok) = val.strip_prefix("Bearer ")
+            {
+                bearer_token = Some(tok.trim().to_owned());
+            }
+        }
+    }
+
+    let body_start = header_end + 4;
+    let mut body = Vec::with_capacity(content_length);
+    let already = buf.len().saturating_sub(body_start).min(content_length);
+    body.extend_from_slice(&buf[body_start..body_start + already]);
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let take = remaining.min(chunk.len());
+        let n = stream.read(&mut chunk[..take]).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated body"));
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+
+    Ok(HttpRequest {
+        method,
+        path,
+        query,
+        bearer_token,
+        body,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn build_tls_server_config(mode: &TlsMode) -> io::Result<(RustlsServerConfig, String)> {
+    let (certs, key) = match mode {
+        TlsMode::PemFiles {
+            cert_path,
+            key_path,
+        } => {
+            let cert_pem = fs::read(cert_path)?;
+            let key_pem = fs::read(key_path)?;
+            let certs = CertificateDer::pem_slice_iter(&cert_pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| io::Error::other(format!("invalid TLS cert PEM: {e}")))?;
+            if certs.is_empty() {
+                return Err(io::Error::other("TLS cert PEM contains no certificates"));
+            }
+            let key = PrivateKeyDer::from_pem_slice(&key_pem)
+                .map_err(|e| io::Error::other(format!("invalid TLS key PEM: {e}")))?;
+            (certs, key)
+        }
+        TlsMode::SelfSignedDir { dir, sans } => {
+            fs::create_dir_all(dir)?;
+            let cert_path = dir.join("cert.pem");
+            let key_path = dir.join("key.pem");
+            if cert_path.exists() && key_path.exists() {
+                return build_tls_server_config(&TlsMode::PemFiles {
+                    cert_path,
+                    key_path,
+                });
+            }
+            let (cert_pem, key_pem, cert_der, key_der) = generate_self_signed_cert(sans)?;
+            fs::write(&cert_path, cert_pem)?;
+            fs::write(&key_path, key_pem)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+            }
+            (vec![cert_der], key_der)
+        }
+        TlsMode::SelfSignedEphemeral { sans } => {
+            let (_, _, cert_der, key_der) = generate_self_signed_cert(sans)?;
+            (vec![cert_der], key_der)
+        }
+    };
+
+    let fp = sha256_hex(certs[0].as_ref());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = RustlsServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::other(format!("rustls versions: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| io::Error::other(format!("rustls server cert: {e}")))?;
+    Ok((cfg, fp))
+}
+
+fn generate_self_signed_cert(
+    sans: &[String],
+) -> io::Result<(String, String, CertificateDer<'static>, PrivateKeyDer<'static>)> {
+    let mut alt_names = sans.to_vec();
+    if alt_names.is_empty() {
+        alt_names.push("localhost".to_owned());
+        alt_names.push("127.0.0.1".to_owned());
+    }
+    let certified = rcgen::generate_simple_self_signed(alt_names)
+        .map_err(|e| io::Error::other(format!("generate self-signed cert: {e}")))?;
+    let cert_pem = certified.cert.pem();
+    let key_pem = certified.key_pair.serialize_pem();
+    let cert_der = certified.cert.der().clone();
+    let key_der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|e| io::Error::other(format!("parse generated key: {e}")))?;
+    Ok((cert_pem, key_pem, cert_der, key_der))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let d = digest(&SHA256, bytes);
+    let mut out = String::with_capacity(64);
+    for b in d.as_ref() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn random_secret() -> Result<[u8; 32], &'static str> {
+    let mut secret = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut secret)
+        .map_err(|_| "system entropy unavailable")?;
+    Ok(secret)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_incoming_rendezvous_event(
+    requester_fp: &[u8; 32],
+    purpose: CircuitPurpose,
+    circuit_id: u64,
+    generation: u32,
+    peer_side: u8,
+    peer_secret: &[u8; 32],
+    udp_addr: &str,
+    expires_in_secs: u32,
+) -> String {
+    let data = serde_json::json!({
+        "peer_fp": encode_hex_32(requester_fp),
+        "purpose": purpose.as_str(),
+        "circuit_id": circuit_id,
+        "generation": generation,
+        "side": peer_side,
+        "secret_b64": BASE64.encode(peer_secret),
+        "udp_addr": udp_addr,
+        "expires_in_secs": expires_in_secs,
+    });
+    format!("event: incoming_rendezvous\ndata: {data}\n\n")
+}
+
+fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn parse_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let s = hex.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[2 * i])?;
+        let lo = hex_nibble(bytes[2 * i + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[allow(deprecated)]
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    ring::constant_time::verify_slices_are_equal(a, b).is_ok()
+}

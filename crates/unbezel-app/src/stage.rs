@@ -3198,6 +3198,7 @@ mod tests {
             rtt_ms: 1.0,
             remote_addr: String::new(),
             connected: true,
+            connection_path: unbezel_transport::ConnectionPath::default(),
         };
 
         let mk_personal = |id: &str| unbezel_runtime::personal::PersonalDevice {
@@ -3272,6 +3273,7 @@ mod tests {
             rtt_ms: 1.0,
             remote_addr: String::new(),
             connected: true,
+            connection_path: unbezel_transport::ConnectionPath::default(),
         };
         let mk_personal = |id: &str| unbezel_runtime::personal::PersonalDevice {
             name: id.into(),

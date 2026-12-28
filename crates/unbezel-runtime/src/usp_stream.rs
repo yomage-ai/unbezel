@@ -11,17 +11,18 @@
 //! - Deterministic thread & UDP socket teardown on `StreamStop`, disconnect, revocation, or shutdown.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Cursor,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -49,11 +50,12 @@ use unbezel_stream_hw::{
     monotonic_now_us,
 };
 use unbezel_stream_transport::{
-    LAN_JUMBO_MTU_BYTES, MicrosecondPacer, MtuConfig, NoopPacer, PacerHook, RelayMediaTransport,
-    RelayTransportConfig, SAFE_ETHERNET_MTU, SessionRole, TransportError, TransportKind,
-    UdpMediaTransport, UdpTransportConfig, derive_relay_session_id,
+    LAN_JUMBO_MTU_BYTES, MicrosecondPacer, MtuConfig, NoopPacer, PacerHook, QuicDatagramBackend,
+    QuicDatagramConfig, QuicDatagramFallback, RelayMediaTransport, RelayTransportConfig,
+    SAFE_ETHERNET_MTU, SessionRole, TransportError, TransportKind, Ubr3MediaTransport,
+    Ubr3TransportConfig, UdpMediaTransport, UdpTransportConfig, derive_relay_session_id,
 };
-use unbezel_transport::PeerFingerprint;
+use unbezel_transport::{PeerFingerprint, PeerSession, RelayControlEndpoint, RelayLease};
 
 use crate::{
     control_writer::PeerControlTx,
@@ -131,6 +133,283 @@ const RECEIVER_DECODER_CACHE_TTL: Duration = Duration::from_secs(300);
 const QUIC_FALLBACK_DEFAULT_MTU: usize = 1200;
 /// How long to remember that direct UDP failed for a peer before retrying raw UDP.
 const UDP_UNREACHABLE_REMEMBER_TTL: Duration = Duration::from_secs(120);
+/// Maximum queued raw QUIC fallback media datagrams buffered per peer session.
+const PEER_QUIC_MEDIA_QUEUE_CAPACITY: usize = 512;
+/// Ordered control-stream capability hint prefix indicating a relayed peer fell back to
+/// `QuicDatagramFallback` for a given `session_id` (ignored harmlessly by older peers).
+pub(crate) const USP_RELAY_QUIC_FALLBACK_PREFIX: &str = "__unbezel_usp_quic_fallback_v1__:";
+
+pub(crate) fn usp_quic_fallback_hint(session_id: u64) -> String {
+    format!("{USP_RELAY_QUIC_FALLBACK_PREFIX}{session_id}")
+}
+
+/// Pre-validated `UBR3` `"media"` circuit socket ready to attach to a [`Ubr3MediaTransport`].
+pub(crate) struct PreboundUbr3Relay {
+    pub(crate) socket: std::net::UdpSocket,
+    pub(crate) lease: RelayLease,
+}
+
+impl std::fmt::Debug for PreboundUbr3Relay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreboundUbr3Relay")
+            .field("lease", &self.lease)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Reserves a `"media"` circuit on `endpoint` and completes 1-RTT `UBRC` return-routability
+/// path validation on a fresh unconnected UDP socket.
+pub(crate) async fn prepare_ubr3_media_socket(
+    endpoint: &RelayControlEndpoint,
+    local_fp: PeerFingerprint,
+    peer_fp: PeerFingerprint,
+    replace: bool,
+    wait_for_peer: bool,
+    validate_timeout: Duration,
+) -> Result<PreboundUbr3Relay, String> {
+    let lease = unbezel_transport::rendezvous_via_relay_purpose(
+        endpoint,
+        local_fp,
+        peer_fp,
+        "media",
+        Some(3600),
+        replace,
+    )
+    .await
+    .map_err(|e| format!("relay media rendezvous failed: {e}"))?;
+    let bind_addr = match lease.udp_addr {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    };
+    let socket = std::net::UdpSocket::bind(bind_addr)
+        .map_err(|e| format!("bind UBR3 media UDP socket failed: {e}"))?;
+    let ticket = unbezel_relay_proto::Ticket::new(lease.circuit, &lease.secret);
+    unbezel_transport::validate_relay_path(
+        &socket,
+        lease.udp_addr,
+        &ticket,
+        lease.side,
+        validate_timeout,
+        wait_for_peer,
+    )
+    .await
+    .map_err(|e| format!("relay media UBRC path validation failed: {e}"))?;
+    Ok(PreboundUbr3Relay { socket, lease })
+}
+
+#[derive(Debug)]
+struct PeerQuicInboxState {
+    queue: VecDeque<Bytes>,
+    epoch: u64,
+    active: bool,
+    closed_permanently: bool,
+}
+
+/// Per-peer demultiplexed QUIC datagram inbox fed by `hub.rs`'s single `recv_raw_datagram` loop
+/// so `QuicDatagramFallback` shares a relayed [`PeerSession`] without contending with KVM input.
+#[derive(Debug, Clone)]
+pub(crate) struct PeerQuicMediaInbox {
+    state: Arc<Mutex<PeerQuicInboxState>>,
+    not_empty: Arc<Condvar>,
+}
+
+impl Default for PeerQuicMediaInbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PeerQuicMediaInbox {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(PeerQuicInboxState {
+                queue: VecDeque::with_capacity(64),
+                epoch: 0,
+                active: false,
+                closed_permanently: false,
+            })),
+            not_empty: Arc::new(Condvar::new()),
+        }
+    }
+
+    pub(crate) fn push(&self, data: Bytes) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if !guard.active || guard.closed_permanently {
+            return;
+        }
+        if guard.queue.len() >= PEER_QUIC_MEDIA_QUEUE_CAPACITY {
+            guard.queue.pop_front();
+        }
+        guard.queue.push_back(data);
+        drop(guard);
+        self.not_empty.notify_one();
+    }
+
+    pub(crate) fn close_permanently(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed_permanently = true;
+            guard.active = false;
+            guard.queue.clear();
+            drop(guard);
+            self.not_empty.notify_all();
+        }
+    }
+
+    fn activate(&self) -> u64 {
+        let Ok(mut guard) = self.state.lock() else {
+            return 0;
+        };
+        guard.epoch = guard.epoch.wrapping_add(1).max(1);
+        guard.queue.clear();
+        guard.active = !guard.closed_permanently;
+        let epoch = guard.epoch;
+        drop(guard);
+        self.not_empty.notify_all();
+        epoch
+    }
+
+    fn deactivate(&self, epoch: u64) {
+        if let Ok(mut guard) = self.state.lock()
+            && guard.epoch == epoch
+        {
+            guard.active = false;
+            guard.queue.clear();
+            drop(guard);
+            self.not_empty.notify_all();
+        }
+    }
+
+    fn try_pop(&self, epoch: u64) -> Result<Option<Bytes>, TransportError> {
+        let Ok(mut guard) = self.state.lock() else {
+            return Err(TransportError::Closed);
+        };
+        if let Some(dgram) = guard.queue.pop_front() {
+            return Ok(Some(dgram));
+        }
+        if guard.closed_permanently || !guard.active || guard.epoch != epoch {
+            return Err(TransportError::Closed);
+        }
+        Ok(None)
+    }
+
+    fn pop_timeout(&self, epoch: u64, timeout: Duration) -> Result<Option<Bytes>, TransportError> {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut guard) = self.state.lock() else {
+            return Err(TransportError::Closed);
+        };
+        loop {
+            if let Some(dgram) = guard.queue.pop_front() {
+                return Ok(Some(dgram));
+            }
+            if guard.closed_permanently || !guard.active || guard.epoch != epoch {
+                return Err(TransportError::Closed);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let Ok((next_guard, wait_res)) = self.not_empty.wait_timeout(guard, remaining) else {
+                return Err(TransportError::Closed);
+            };
+            guard = next_guard;
+            if wait_res.timed_out() && guard.queue.is_empty() {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// [`QuicDatagramBackend`] multiplexing USP fallback datagrams over an existing [`PeerSession`].
+pub(crate) struct PeerQuicDatagramBackend {
+    session: PeerSession,
+    inbox: PeerQuicMediaInbox,
+    epoch: u64,
+    closed: AtomicBool,
+}
+
+impl std::fmt::Debug for PeerQuicDatagramBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerQuicDatagramBackend")
+            .field("remote_addr", &self.session.remote_addr())
+            .field("epoch", &self.epoch)
+            .field("closed", &self.closed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl PeerQuicDatagramBackend {
+    fn new(session: PeerSession, inbox: PeerQuicMediaInbox) -> Self {
+        let epoch = inbox.activate();
+        Self {
+            session,
+            inbox,
+            epoch,
+            closed: AtomicBool::new(false),
+        }
+    }
+}
+
+impl QuicDatagramBackend for PeerQuicDatagramBackend {
+    fn send_datagram(&self, data: Bytes) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Acquire) || self.session.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        self.session
+            .send_raw_datagram(data)
+            .map_err(|e| TransportError::QuicDatagram(e.to_string()))
+    }
+
+    fn try_recv_datagram(&self) -> Result<Option<Bytes>, TransportError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TransportError::Closed);
+        }
+        self.inbox.try_pop(self.epoch)
+    }
+
+    fn recv_datagram_timeout(&self, timeout: Duration) -> Result<Option<Bytes>, TransportError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TransportError::Closed);
+        }
+        self.inbox.pop_timeout(self.epoch, timeout)
+    }
+
+    fn max_datagram_size(&self) -> usize {
+        self.session
+            .max_datagram_size()
+            .unwrap_or(QUIC_FALLBACK_DEFAULT_MTU)
+    }
+
+    fn peer_addr(&self) -> SocketAddr {
+        self.session.remote_addr()
+    }
+
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.inbox.deactivate(self.epoch);
+        }
+    }
+}
+
+impl Drop for PeerQuicDatagramBackend {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Builds a [`QuicDatagramFallback`] transport riding over an existing mTLS [`PeerSession`].
+pub(crate) fn build_peer_quic_fallback(
+    session: PeerSession,
+    inbox: PeerQuicMediaInbox,
+) -> Arc<dyn MediaDatagramTransport> {
+    let backend = PeerQuicDatagramBackend::new(session, inbox);
+    Arc::new(QuicDatagramFallback::new(
+        backend,
+        QuicDatagramConfig::default(),
+        None,
+    ))
+}
 
 /// Selects how [`crate::DeskHubRuntime`] acquires screen frames when acting as a USP sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -412,6 +691,9 @@ pub(crate) struct PreparedRemoteOffer {
     pub(crate) udp_port: u16,
     pub(crate) offer_bytes: Vec<u8>,
     pub(crate) prev_remote_stop: Option<(DeviceId, u64)>,
+    /// `true` when this offer carries a QUIC datagram fallback transport instead of direct UDP or
+    /// `UBR3` relay (so the hub can hint the sender before sending `StreamOffer`).
+    pub(crate) quic_fallback_only: bool,
 }
 
 struct LoopbackCodecs {
@@ -471,8 +753,12 @@ struct PendingViewerStream {
     /// Pre-bound 0-RTT direct UDP media socket (`None` when raw UDP failed/skipped and offer
     /// directly requested `TransportMode::QuicDatagramFallback`).
     udp: Option<Arc<UdpMediaTransport>>,
-    /// Optional RFC 9221 QUIC datagram fallback transport ready if direct UDP cannot be used.
+    /// Optional RFC 9221 QUIC datagram fallback (or `UBR3` relay) transport ready if direct UDP
+    /// cannot be used.
     quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+    /// Secondary `QuicDatagramFallback` staged alongside `UBR3` relay so viewer cleanly matches
+    /// if the remote sender falls back to `QuicDatagramFallback`.
+    quic_backup: Option<Arc<dyn MediaDatagramTransport>>,
     /// Optional hardware video decoder pre-built in parallel with the `StreamOffer` -> `StreamAccept`
     /// RTT so Windows D3D11 + Media Foundation MFT init does not stall receiver startup.
     prebuild_decoder: Option<PrebuiltReceiverDecoder>,
@@ -480,6 +766,27 @@ struct PendingViewerStream {
     offer_started_at: Instant,
     deadline: Instant,
     reply: Option<oneshot::Sender<Result<u64, String>>>,
+}
+
+impl PendingViewerStream {
+    fn shutdown_transports_in_background(&mut self) {
+        shutdown_optional_transports(self.udp.take(), self.quic_fallback.take());
+        if let Some(backup) = self.quic_backup.take() {
+            shutdown_transport_in_background(backup);
+        }
+    }
+
+    fn shutdown_transports_sync(&mut self) {
+        if let Some(udp) = self.udp.take() {
+            udp.shutdown();
+        }
+        if let Some(quic) = self.quic_fallback.take() {
+            quic.shutdown();
+        }
+        if let Some(backup) = self.quic_backup.take() {
+            backup.shutdown();
+        }
+    }
 }
 
 struct WorkerHandle {
@@ -954,12 +1261,68 @@ impl UspStreamManager {
 
     /// Initiates a 0-RTT USP stream offer with explicit UDP bind policy and optional RFC 9221
     /// QUIC datagram fallback transport.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn start_remote_offer_with_transport(
         &mut self,
         params: RemoteOfferParams,
         bind_policy: UdpBindPolicy,
         quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+    ) -> Result<PreparedRemoteOffer, String> {
+        self.start_remote_offer_internal(params, bind_policy, quic_fallback, None, None)
+    }
+
+    /// Initiates a relayed USP stream offer using a pre-validated `UBR3` `"media"` circuit (when
+    /// available) and/or a [`QuicDatagramFallback`] transport over the existing relayed session.
+    /// Never attempts raw UDP to the relay server address.
+    pub(crate) fn start_remote_offer_for_relayed_peer(
+        &mut self,
+        params: RemoteOfferParams,
+        prebound_ubr3: Option<PreboundUbr3Relay>,
+        quic_backup: Arc<dyn MediaDatagramTransport>,
+    ) -> Result<PreparedRemoteOffer, String> {
+        if prebound_ubr3.is_some() {
+            self.start_remote_offer_internal(
+                params,
+                UdpBindPolicy::QuicFallbackOnly,
+                None,
+                prebound_ubr3,
+                Some(quic_backup),
+            )
+        } else {
+            self.start_remote_offer_internal(
+                params,
+                UdpBindPolicy::QuicFallbackOnly,
+                Some(quic_backup),
+                None,
+                None,
+            )
+        }
+    }
+
+    /// Promotes a pending relayed viewer offer from `UBR3` to its staged `QuicDatagramFallback`
+    /// backup when the remote sender indicates it fell back to QUIC datagrams before `StreamAccept`.
+    pub(crate) fn switch_pending_viewer_to_quic_backup(
+        &mut self,
+        peer_id: &DeviceId,
+        session_id: u64,
+    ) {
+        if let Some(ref mut pending) = self.pending_viewer
+            && pending.peer_id == *peer_id
+            && pending.session_id == session_id
+            && let Some(backup) = pending.quic_backup.take()
+            && let Some(unused_ubr3) = pending.quic_fallback.replace(backup)
+        {
+            shutdown_transport_in_background(unused_ubr3);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn start_remote_offer_internal(
+        &mut self,
+        params: RemoteOfferParams,
+        bind_policy: UdpBindPolicy,
+        quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+        prebound_ubr3: Option<PreboundUbr3Relay>,
+        mut quic_backup: Option<Arc<dyn MediaDatagramTransport>>,
     ) -> Result<PreparedRemoteOffer, String> {
         let RemoteOfferParams {
             viewer_id,
@@ -1018,7 +1381,25 @@ impl UspStreamManager {
 
             let remote_ip = remote_addr.ip();
             let bind_addr = bind_addr_for_peer_ip(remote_ip);
-            let fallback_for_offer = if effective_policy == UdpBindPolicy::EncryptedRelayOnly {
+            let mut quic_fallback_only = false;
+            let fallback_for_offer = if let Some(prebound) = prebound_ubr3 {
+                match attach_ubr3_relay_transport(prebound, &creds, SessionRole::Responder) {
+                    Ok(ubr3) => {
+                        if let Some(unused_quic) = quic_fallback.take() {
+                            shutdown_transport_in_background(unused_quic);
+                        }
+                        Some(ubr3)
+                    }
+                    Err(err) => {
+                        if let Some(backup) = quic_backup.take().or_else(|| quic_fallback.take()) {
+                            quic_fallback_only = true;
+                            Some(backup)
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            } else if effective_policy == UdpBindPolicy::EncryptedRelayOnly {
                 let relay_addr = wan_relay_server.ok_or_else(|| {
                     "wan_relay_unavailable: EncryptedRelayOnly requested without wan_relay_server"
                         .to_owned()
@@ -1032,7 +1413,15 @@ impl UspStreamManager {
                     relay_addr,
                 )?)
             } else {
-                quic_fallback.take()
+                let fb = quic_fallback.take();
+                if effective_policy == UdpBindPolicy::QuicFallbackOnly
+                    && fb
+                        .as_ref()
+                        .is_some_and(|t| t.kind() == TransportKind::QuicDatagram)
+                {
+                    quic_fallback_only = true;
+                }
+                fb
             };
             let resolved = match resolve_offer_transport(
                 effective_policy,
@@ -1109,6 +1498,7 @@ impl UspStreamManager {
                 resolved.quic_fallback,
                 resolved.viewer_udp_port,
                 resolved.fell_back_from_udp,
+                quic_fallback_only,
                 offer_bytes,
             ))
         })();
@@ -1120,11 +1510,15 @@ impl UspStreamManager {
             quic_fallback,
             viewer_udp_port,
             fell_back_from_udp,
+            quic_fallback_only,
             offer_bytes,
         ) = match build {
             Ok(parts) => parts,
             Err(err) => {
                 shutdown_optional_transports(None, quic_fallback.take());
+                if let Some(backup) = quic_backup.take() {
+                    shutdown_transport_in_background(backup);
+                }
                 let _ = reply.send(Err(err.clone()));
                 return Err(err);
             }
@@ -1159,6 +1553,7 @@ impl UspStreamManager {
             creds,
             udp,
             quic_fallback,
+            quic_backup,
             prebuild_decoder,
             rtt_us: Arc::new(AtomicU64::new(initial_rtt_us)),
             offer_started_at: Instant::now(),
@@ -1171,6 +1566,7 @@ impl UspStreamManager {
             udp_port: viewer_udp_port,
             offer_bytes,
             prev_remote_stop,
+            quic_fallback_only,
         })
     }
 
@@ -1182,7 +1578,7 @@ impl UspStreamManager {
             .is_some_and(|p| p.session_id == session_id)
             && let Some(mut pending) = self.pending_viewer.take()
         {
-            shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
+            pending.shutdown_transports_in_background();
             if let Some(prebuilt) = pending.prebuild_decoder.take() {
                 recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
             }
@@ -1201,12 +1597,39 @@ impl UspStreamManager {
 
     /// Handles an authorized `ControlMessage::StreamOffer` with an explicit UDP bind policy and
     /// optional RFC 9221 QUIC datagram fallback transport.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn handle_incoming_offer_with_transport(
         &mut self,
         params: IncomingOfferParams,
         bind_policy: UdpBindPolicy,
         quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+    ) {
+        self.handle_incoming_offer_internal(params, bind_policy, quic_fallback, None);
+    }
+
+    /// Handles an authorized `ControlMessage::StreamOffer` arriving over a relayed `PeerSession`,
+    /// preferring an authenticated `UBR3` `"media"` circuit when `prebound_ubr3` is present and
+    /// falling back gracefully to `quic_fallback` (never attempting raw UDP to the relay IP).
+    pub(crate) fn handle_incoming_offer_for_relayed_peer(
+        &mut self,
+        params: IncomingOfferParams,
+        prebound_ubr3: Option<PreboundUbr3Relay>,
+        quic_fallback: Arc<dyn MediaDatagramTransport>,
+    ) {
+        self.handle_incoming_offer_internal(
+            params,
+            UdpBindPolicy::QuicFallbackOnly,
+            Some(quic_fallback),
+            prebound_ubr3,
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_incoming_offer_internal(
+        &mut self,
+        params: IncomingOfferParams,
+        bind_policy: UdpBindPolicy,
+        quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+        prebound_ubr3: Option<PreboundUbr3Relay>,
     ) {
         let session_id = params.session_id;
         let reject_early = |reason: String, fallback: Option<Arc<dyn MediaDatagramTransport>>| {
@@ -1285,6 +1708,7 @@ impl UspStreamManager {
             capture_mode: params.capture_mode,
             screen_capture: params.screen_capture,
             wan_relay_server: self.wan_relay_server,
+            prebound_ubr3,
             diag: Arc::clone(&self.diag),
             log_store: self.log_store.clone(),
         };
@@ -1432,18 +1856,24 @@ impl UspStreamManager {
                     self.fail_pending_viewer(pending, err.clone());
                     return Err(err);
                 };
-                // Shut down unused QUIC fallback reader if one was staged.
+                // Shut down unused QUIC fallback/backup readers if staged.
                 if let Some(unused_quic) = pending.quic_fallback.take() {
                     shutdown_transport_in_background(unused_quic);
+                }
+                if let Some(unused_backup) = pending.quic_backup.take() {
+                    shutdown_transport_in_background(unused_backup);
                 }
                 // Lock UDP peer address to the authenticated peer IP + negotiated sender UDP port.
                 udp.set_peer_addr(SocketAddr::new(pending.remote_ip, sender_udp_port));
                 udp as Arc<dyn MediaDatagramTransport>
             }
             TransportMode::QuicDatagramFallback => {
-                // Close any unused pre-bound UDP socket cleanly so zero sockets leak.
+                // Close any unused pre-bound UDP socket or unused QUIC backup cleanly.
                 if let Some(unused_udp) = pending.udp.take() {
                     shutdown_udp_in_background(unused_udp);
+                }
+                if let Some(unused_backup) = pending.quic_backup.take() {
+                    shutdown_transport_in_background(unused_backup);
                 }
                 let Some(quic) = pending.quic_fallback.take() else {
                     let err = "quic_fallback_unavailable: peer selected QuicDatagramFallback but no QUIC datagram transport is attached to this session".to_owned();
@@ -1635,7 +2065,7 @@ impl UspStreamManager {
     }
 
     fn fail_pending_viewer(&self, mut pending: PendingViewerStream, err: String) {
-        shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
+        pending.shutdown_transports_in_background();
         if let Some(prebuilt) = pending.prebuild_decoder.take() {
             recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
         }
@@ -1696,7 +2126,7 @@ impl UspStreamManager {
                 .clone()
                 .unwrap_or_else(|| "remote peer stopped stream".to_owned());
             let is_error = is_error_stop_reason(&msg);
-            shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
+            pending.shutdown_transports_in_background();
             if let Some(prebuilt) = pending.prebuild_decoder.take() {
                 recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
             }
@@ -1758,7 +2188,7 @@ impl UspStreamManager {
         {
             let sid = pending.session_id;
             let peer = pending.peer_id.clone();
-            shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
+            pending.shutdown_transports_in_background();
             if let Some(prebuilt) = pending.prebuild_decoder.take() {
                 recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
             }
@@ -1816,7 +2246,7 @@ impl UspStreamManager {
             && let Some(mut pending) = self.pending_viewer.take()
         {
             let sid = pending.session_id;
-            shutdown_optional_transports(pending.udp.take(), pending.quic_fallback.take());
+            pending.shutdown_transports_in_background();
             if let Some(prebuilt) = pending.prebuild_decoder.take() {
                 recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
             }
@@ -1897,12 +2327,7 @@ impl UspStreamManager {
     /// Synchronously tears down and joins every USP worker thread and UDP socket on hub shutdown.
     pub(crate) fn shutdown_all(&mut self) {
         if let Some(mut pending) = self.pending_viewer.take() {
-            if let Some(udp) = pending.udp.take() {
-                udp.shutdown();
-            }
-            if let Some(quic) = pending.quic_fallback.take() {
-                quic.shutdown();
-            }
+            pending.shutdown_transports_sync();
             if let Some(prebuilt) = pending.prebuild_decoder.take() {
                 let _ = prebuilt.handle.join();
             }
@@ -2024,6 +2449,21 @@ fn connect_usp_relay_transport(
     RelayMediaTransport::connect(cfg, cipher)
         .map(|t| Arc::new(t) as Arc<dyn MediaDatagramTransport>)
         .map_err(|e| format!("failed to connect USP encrypted relay {relay_addr}: {e}"))
+}
+
+fn attach_ubr3_relay_transport(
+    prebound: PreboundUbr3Relay,
+    creds: &SessionCredentials,
+    role: SessionRole,
+) -> Result<Arc<dyn MediaDatagramTransport>, String> {
+    let cipher = creds
+        .derive_cipher(role)
+        .map_err(|e| format!("failed to derive 0-RTT USP UBR3 relay cipher: {e}"))?;
+    let ticket = unbezel_relay_proto::Ticket::new(prebound.lease.circuit, &prebound.lease.secret);
+    let cfg = Ubr3TransportConfig::new(prebound.lease.udp_addr, prebound.lease.side);
+    Ubr3MediaTransport::from_validated_socket(prebound.socket, cfg, ticket, cipher)
+        .map(|t| Arc::new(t) as Arc<dyn MediaDatagramTransport>)
+        .map_err(|e| format!("failed to construct UBR3 media transport: {e}"))
 }
 
 fn shutdown_udp_in_background(udp: Arc<UdpMediaTransport>) {
@@ -2981,13 +3421,14 @@ struct SenderLifecycleParams {
     capture_mode: UspCaptureMode,
     screen_capture: Arc<dyn ScreenCapture>,
     wan_relay_server: Option<SocketAddr>,
+    prebound_ubr3: Option<PreboundUbr3Relay>,
     diag: Arc<UspDiagnosticsRegistry>,
     log_store: Option<Arc<UnbezelLogStore>>,
 }
 
 #[allow(clippy::too_many_lines)]
 fn run_remote_sender_lifecycle<F>(
-    params: SenderLifecycleParams,
+    mut params: SenderLifecycleParams,
     payload: &WireStreamOfferPayload,
     stop: &AtomicBool,
     bind_policy: UdpBindPolicy,
@@ -3020,6 +3461,7 @@ fn run_remote_sender_lifecycle<F>(
     if params.capture_mode == UspCaptureMode::Native
         && params.screen_capture.supports_encoded_video_stream()
     {
+        let prebound_ubr3 = params.prebound_ubr3.take();
         run_external_encoded_sender_lifecycle(
             &params,
             selected_display,
@@ -3027,6 +3469,7 @@ fn run_remote_sender_lifecycle<F>(
             stop,
             bind_policy,
             quic_fallback,
+            prebound_ubr3,
             send_control,
         );
         return;
@@ -3172,7 +3615,21 @@ fn run_remote_sender_lifecycle<F>(
         || (accept.selected_transport == TransportMode::QuicDatagramFallback
             && quic_fallback.is_none()
             && params.wan_relay_server.is_some());
-    let effective_fallback = if need_relay_now {
+    let effective_fallback = if let Some(prebound) = params.prebound_ubr3.take() {
+        if let Ok(ubr3) = attach_ubr3_relay_transport(prebound, &creds, SessionRole::Initiator) {
+            if let Some(unused_quic) = quic_fallback {
+                shutdown_transport_in_background(unused_quic);
+            }
+            Some(ubr3)
+        } else {
+            if quic_fallback.is_some() {
+                let _ = send_control(ControlMessage::TableSyncRequest {
+                    circle_id: usp_quic_fallback_hint(session_id),
+                });
+            }
+            quic_fallback
+        }
+    } else if need_relay_now {
         if let Some(unused_quic) = quic_fallback {
             shutdown_transport_in_background(unused_quic);
         }
@@ -3734,6 +4191,7 @@ fn run_sender_loop(
 /// Lifecycle for external hardware-encoded Annex-B video streams (such as Android Enhanced Mode
 /// `MediaCodec` daemon), bypassing CPU pixel readbacks and in-process software/hybrid tiling.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn run_external_encoded_sender_lifecycle(
     params: &SenderLifecycleParams,
     selected_display: DisplaySpec,
@@ -3741,6 +4199,7 @@ fn run_external_encoded_sender_lifecycle(
     stop: &AtomicBool,
     bind_policy: UdpBindPolicy,
     quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
+    prebound_ubr3: Option<PreboundUbr3Relay>,
     send_control: Arc<dyn Fn(ControlMessage) -> Result<(), String> + Send + Sync>,
 ) {
     let offer_rx_at = Instant::now();
@@ -3864,7 +4323,21 @@ fn run_external_encoded_sender_lifecycle(
         || (accept.selected_transport == TransportMode::QuicDatagramFallback
             && quic_fallback.is_none()
             && params.wan_relay_server.is_some());
-    let effective_fallback = if need_relay_now {
+    let effective_fallback = if let Some(prebound) = prebound_ubr3 {
+        if let Ok(ubr3) = attach_ubr3_relay_transport(prebound, &creds, SessionRole::Initiator) {
+            if let Some(unused_quic) = quic_fallback {
+                shutdown_transport_in_background(unused_quic);
+            }
+            Some(ubr3)
+        } else {
+            if quic_fallback.is_some() {
+                let _ = send_control(ControlMessage::TableSyncRequest {
+                    circle_id: usp_quic_fallback_hint(session_id),
+                });
+            }
+            quic_fallback
+        }
+    } else if need_relay_now {
         if let Some(unused_quic) = quic_fallback {
             shutdown_transport_in_background(unused_quic);
         }
@@ -5352,6 +5825,7 @@ mod tests {
                     capture_mode: UspCaptureMode::Synthetic,
                     screen_capture: bundle.screen_capture,
                     wan_relay_server: None,
+                    prebound_ubr3: None,
                     diag: Arc::new(UspDiagnosticsRegistry::new()),
                     log_store: None,
                 };
@@ -5715,6 +6189,7 @@ mod tests {
             capture_mode: UspCaptureMode::Synthetic,
             screen_capture: bundle.screen_capture,
             wan_relay_server: Some(relay_server.local_addr()),
+            prebound_ubr3: None,
             diag: Arc::new(UspDiagnosticsRegistry::new()),
             log_store: None,
         };
@@ -6016,6 +6491,7 @@ mod tests {
                     capture_mode: UspCaptureMode::Native,
                     screen_capture: capture,
                     wan_relay_server: None,
+                    prebound_ubr3: None,
                     diag: Arc::new(UspDiagnosticsRegistry::new()),
                     log_store: None,
                 },

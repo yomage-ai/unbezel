@@ -13,6 +13,7 @@ pub mod mtu;
 pub mod nat;
 pub mod pool;
 pub mod relay;
+pub mod ubr3_relay;
 pub mod udp;
 
 pub use crypto::{
@@ -43,6 +44,9 @@ pub use relay::{
     RELAY_HEADER_LEN, RELAY_MAGIC, RELAY_OP_DATA, RELAY_OP_REGISTER, RELAY_OP_REGISTER_ACK,
     RelayMediaTransport, RelayServerConfig, RelayServerStats, RelayTransportConfig, UdpRelayServer,
     derive_relay_session_id,
+};
+pub use ubr3_relay::{
+    UBR3_DEFAULT_KEEPALIVE_INTERVAL, UBR3_SAFE_INNER_MTU, Ubr3MediaTransport, Ubr3TransportConfig,
 };
 pub use udp::{
     MicrosecondPacer, NoopPacer, PacerHook, PollMode, RX_BURST_MAX, ReceivedPacket, RttStats,

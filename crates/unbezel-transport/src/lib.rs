@@ -34,7 +34,13 @@ pub use framing::{BulkStats, STREAM_TAG_BULK, STREAM_TAG_CONTROL};
 pub use identity::{
     NodeIdentity, PeerFingerprint, TrustMode, TrustStore, default_identity_path,
 };
-pub use quic::{PeerSession, PersonalLink, QuicConfig, QuicNode, UNBEZEL_ALPN, UNBEZEL_BULK_ALPN};
+pub use quic::{
+    ConnectionPath, PeerSession, PersonalLink, QuicConfig, QuicNode, RelayConnectionInfo,
+    RelayControlEndpoint, RelayLease, RelayPathStatus, RelayPresenceClient, RelayPresenceEvent,
+    RelayPresenceHandle, RelayProbeReport, RelayProfileUri, UNBEZEL_ALPN, UNBEZEL_BULK_ALPN,
+    probe_relay_endpoint, rendezvous_via_relay, rendezvous_via_relay_purpose, revoke_relay_circuit,
+    validate_relay_path,
+};
 pub use reconnect::{LinkEvent, ManagedPeerLink, ReconnectPolicy};
 pub use space::{
     CircleInvite, CircleMembership, DiscoveryProfile, SpaceIdentity, SpaceInvite,

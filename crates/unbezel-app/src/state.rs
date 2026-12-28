@@ -55,7 +55,7 @@ fn detect_local_tz_offset_secs() -> Option<i64> {
     }
 }
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use unbezel_platform::WindowsElevatedInputStatus;
 use unbezel_proto::{
     APP_VERSION, ActivityRecord, CirclePreset, DeviceInfo, DeviceUpdateStatus, PROTOCOL_VERSION,
@@ -273,6 +273,83 @@ pub(crate) struct ToastPayload {
     pub(crate) action_tab: Option<String>,
 }
 
+/// Sanitized relay configuration exposed to the UI (NEVER contains `bearer_token`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RelaySettingsSnapshot {
+    pub(crate) enabled: bool,
+    pub(crate) mode: String,
+    pub(crate) control_addr: String,
+    pub(crate) tls_sha256_pin: String,
+    pub(crate) node_name: String,
+    pub(crate) has_token: bool,
+    pub(crate) on_demand_only: bool,
+    pub(crate) sync_clipboard_over_wan: bool,
+    pub(crate) auto_upgrade_lan: bool,
+}
+
+impl Default for RelaySettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "custom".to_owned(),
+            control_addr: String::new(),
+            tls_sha256_pin: String::new(),
+            node_name: String::new(),
+            has_token: false,
+            on_demand_only: true,
+            sync_clipboard_over_wan: true,
+            auto_upgrade_lan: true,
+        }
+    }
+}
+
+/// Live health status of the background WAN relay presence client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RelayStatusSnapshot {
+    /// `"disabled"` | `"unconfigured"` | `"connecting"` | `"ready"` | `"auth_failed"` | `"udp_blocked"` | `"error"`
+    pub(crate) state: String,
+    pub(crate) tls_rtt_ms: Option<f64>,
+    pub(crate) udp_rtt_ms: Option<f64>,
+    pub(crate) error: Option<String>,
+    pub(crate) online_peer_count: usize,
+}
+
+impl Default for RelayStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            state: "disabled".to_owned(),
+            tls_rtt_ms: None,
+            udp_rtt_ms: None,
+            error: None,
+            online_peer_count: 0,
+        }
+    }
+}
+
+/// WAN reachability / connection state for a known Personal Space member (keyed by fingerprint).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct WanPeerState {
+    /// `"reachable"` | `"connecting"` | `"failed"`
+    pub(crate) status: String,
+    pub(crate) detail: Option<String>,
+}
+
+/// Result of an end-to-end relay probe (`TLS` + `auth` + 1-RTT `UBRC` UDP bind).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RelayProbeSnapshot {
+    pub(crate) tls_ok: bool,
+    pub(crate) auth_ok: bool,
+    pub(crate) udp_ok: bool,
+    pub(crate) tls_rtt_ms: Option<f64>,
+    pub(crate) udp_rtt_ms: Option<f64>,
+    pub(crate) udp_addr: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub(crate) struct AppSnapshot {
@@ -341,6 +418,9 @@ pub(crate) struct AppSnapshot {
     pub(crate) skipped_update_version: Option<String>,
     pub(crate) local_update: DeviceUpdateStatus,
     pub(crate) updates: unbezel_runtime::personal::updates::Updates,
+    pub(crate) relay: RelaySettingsSnapshot,
+    pub(crate) relay_status: RelayStatusSnapshot,
+    pub(crate) wan_peers: HashMap<String, WanPeerState>,
 }
 
 /// Both drag previews and committed positions must account for the same occupied space.
@@ -445,6 +525,9 @@ impl Default for AppSnapshot {
             skipped_update_version: None,
             local_update: DeviceUpdateStatus::default(),
             updates: unbezel_runtime::personal::updates::Updates::default(),
+            relay: RelaySettingsSnapshot::default(),
+            relay_status: RelayStatusSnapshot::default(),
+            wan_peers: HashMap::new(),
         }
     }
 }
@@ -561,10 +644,22 @@ impl AppSnapshot {
             .map(|d| d.fingerprint.as_str())
     }
 
-    /// Returns whether the peer identified by `device_id` is configured for virtual edge slide-in.
+    /// Returns whether the peer identified by `device_id` is configured for virtual edge slide-in
+    /// (relayed WAN peers default to `SlideScreen` so users never accidentally push the cursor
+    /// into an absent remote monitor).
     pub(crate) fn is_slide_screen(&self, device_id: &str) -> bool {
         let dev = device_id.trim();
-        if dev.is_empty() || self.slide_screen_peers.is_empty() {
+        if dev.is_empty() {
+            return false;
+        }
+        if self
+            .connected_peers
+            .iter()
+            .any(|p| p.connected && p.device.id.as_str() == dev && Self::peer_path_info(p).1)
+        {
+            return true;
+        }
+        if self.slide_screen_peers.is_empty() {
             return false;
         }
         let fp = self
@@ -597,6 +692,28 @@ impl AppSnapshot {
     pub(crate) fn sidebar_update(&self) -> Option<&str> {
         self.updates
             .local_notice(self.skipped_update_version.as_deref())
+    }
+
+    /// Looks up the WAN reachability state of a known personal member by fingerprint (case-insensitive).
+    pub(crate) fn wan_peer_state(&self, fingerprint: &str) -> Option<&WanPeerState> {
+        let lower = fingerprint.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        self.wan_peers.get(&lower).or_else(|| {
+            self.wan_peers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&lower))
+                .map(|(_, v)| v)
+        })
+    }
+
+    /// Returns `(path_label_zh, is_relay)` for a connected peer snapshot.
+    pub(crate) fn peer_path_info(peer: &HubPeerSnapshot) -> (&'static str, bool) {
+        (
+            peer.connection_path.label_zh(),
+            peer.connection_path.is_relay(),
+        )
     }
 
     /// Unified AirDrop-style visibility mode combining listener state & strict pairing.
@@ -651,6 +768,15 @@ pub(crate) fn format_bitrate_kbps(kbps: u32) -> String {
 
 pub(crate) fn format_rtt_us(rtt_us: u64) -> String {
     let ms = (rtt_us as f64) / 1000.0;
+    if ms < 10.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{ms:.0} ms")
+    }
+}
+
+pub(crate) fn format_rtt_ms(rtt_ms: f64) -> String {
+    let ms = rtt_ms.max(0.0);
     if ms < 10.0 {
         format!("{ms:.1} ms")
     } else {
@@ -788,6 +914,7 @@ mod tests {
                 rtt_ms: 1.0,
                 remote_addr: String::new(),
                 connected: id != "offline",
+                connection_path: unbezel_transport::ConnectionPath::default(),
             });
         }
         let visible: Vec<_> = snap.screen_peers().map(|p| p.device.id.as_str()).collect();
@@ -889,6 +1016,7 @@ mod tests {
                 rtt_ms: 4.0,
                 remote_addr: String::new(),
                 connected: true,
+                connection_path: unbezel_transport::ConnectionPath::default(),
             });
         }
 
@@ -967,5 +1095,34 @@ mod tests {
         assert!(snap.is_slide_screen("mac-pro"));
         assert!(snap.is_slide_screen("fallback-pc"));
         assert!(!snap.is_slide_screen("other-device"));
+
+        // Relayed WAN peers default to SlideScreen even when not in `slide_screen_peers`.
+        let relayed_peer = HubPeerSnapshot {
+            generation: 1,
+            layout_conflict: false,
+            screen_off: false,
+            monitors: Vec::new(),
+            device: DeviceInfo::new(
+                DeviceId::new("wan-win"),
+                "wan-win",
+                Platform::Windows,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            fingerprint: "cc".repeat(32),
+            origin_x_mm: 350.0,
+            origin_y_mm: 0.0,
+            rtt_ms: 42.0,
+            remote_addr: "168.107.59.157:44780".into(),
+            connected: true,
+            connection_path: unbezel_transport::ConnectionPath::Relay {
+                udp_addr: "168.107.59.157:44780".parse().unwrap(),
+                circuit_id: 99,
+            },
+        };
+        assert_eq!(AppSnapshot::peer_path_info(&relayed_peer), ("中继转发", true));
+        snap.connected_peers.push(relayed_peer);
+        assert!(snap.is_slide_screen("wan-win"));
     }
 }

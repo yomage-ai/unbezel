@@ -824,14 +824,23 @@ impl DeskEngine {
             self.pending_edge_crossing = None;
             return;
         }
-        let Some((crossing, edge, _)) = self.pending_edge_crossing.clone() else {
+        let Some((crossing, edge, target_is_slide)) = self.pending_edge_crossing.clone() else {
             return;
         };
+        let Some((push_edge, started_at_ms)) = self.resistance.pending_push() else {
+            self.pending_edge_crossing = None;
+            self.clear_edge_approach(effects);
+            return;
+        };
+        let dwell_ms = self.resistance.effective_dwell_ms(target_is_slide);
+        // Cancel stale stationary dwells after a long silence/sleep jump (never past the active
+        // heartbeat watchdog) so a delayed Tick cannot surprise-cross into a silent peer.
+        let stale_after_ms = dwell_ms
+            .saturating_add(500)
+            .min(self.config.heartbeat_timeout_ms);
         if !self.is_peer_connected(&crossing.target_device)
-            || self
-                .resistance
-                .pending_push()
-                .is_none_or(|(push_edge, _)| push_edge != edge)
+            || push_edge != edge
+            || now_ms.saturating_sub(started_at_ms) >= stale_after_ms
         {
             self.pending_edge_crossing = None;
             self.resistance.reset_push();

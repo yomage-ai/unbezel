@@ -10,14 +10,21 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     hint::black_box,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    net::{Ipv4Addr, UdpSocket},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
+use unbezel_relay_proto::{Circuit, MAX_PACKET, Packet as Ubr3Packet, Ticket};
 use unbezel_stream_transport::{
-    CipherSuite, LAN_JUMBO_MTU_BYTES, MediaCipher, MicrosecondPacer, MtuAction, MtuConfig,
-    MtuDiscovery, PacerHook, PacketPool, PollMode, RttTracker, SessionRole, USP_CRYPTO_OVERHEAD,
-    USP_HEADER_LEN, UdpMediaTransport, UdpTransportConfig, WireHeader,
+    CipherSuite, LAN_JUMBO_MTU_BYTES, MediaCipher, MediaDatagramTransport, MicrosecondPacer,
+    MtuAction, MtuConfig, MtuDiscovery, PacerHook, PacketPool, PollMode, RttTracker, SessionRole,
+    UBR3_SAFE_INNER_MTU, USP_CRYPTO_OVERHEAD, USP_HEADER_LEN, Ubr3MediaTransport,
+    Ubr3TransportConfig, UdpMediaTransport, UdpTransportConfig, WireHeader,
 };
 
 struct CountingAllocator;
@@ -230,6 +237,149 @@ fn steady_state_crypto_pool_pacer_rtt_mtu_zero_alloc() {
     );
 
     verify_live_udp_loopback_zero_alloc(&exporter, session_id);
+    verify_live_ubr3_loopback_zero_alloc(&exporter, session_id);
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_live_ubr3_loopback_zero_alloc(exporter: &[u8; 32], session_id: &[u8]) {
+    let circuit = Circuit {
+        id: 0x4242,
+        generation: 1,
+    };
+    let secret_a = [0x17u8; 32];
+    let secret_b = [0x29u8; 32];
+    let sock_a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let sock_b = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr_a = sock_a.local_addr().unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+
+    let relay_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let relay_addr = relay_sock.local_addr().unwrap();
+    relay_sock
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let stop_relay = Arc::new(AtomicBool::new(false));
+    let stop_relay_bg = Arc::clone(&stop_relay);
+    let relay_thread = thread::spawn(move || {
+        let ticket_a = Ticket::new(circuit, &secret_a);
+        let ticket_b = Ticket::new(circuit, &secret_b);
+        let mut buf = [0u8; MAX_PACKET + 64];
+        while !stop_relay_bg.load(Ordering::Acquire) {
+            let Ok((n, src)) = relay_sock.recv_from(&mut buf) else {
+                continue;
+            };
+            let (ticket, dest) = if src == addr_a {
+                (&ticket_a, addr_b)
+            } else if src == addr_b {
+                (&ticket_b, addr_a)
+            } else {
+                continue;
+            };
+            if let Some((_seq, inner)) = Ubr3Packet::parse(&buf[..n]).and_then(|p| p.verify(ticket))
+            {
+                let _ = relay_sock.send_to(inner, dest);
+            }
+        }
+    });
+
+    let c_cipher = MediaCipher::from_exporter_secret(
+        exporter,
+        session_id,
+        SessionRole::Initiator,
+        CipherSuite::Aes128Gcm,
+    )
+    .unwrap();
+    let s_cipher = MediaCipher::from_exporter_secret(
+        exporter,
+        session_id,
+        SessionRole::Responder,
+        CipherSuite::Aes128Gcm,
+    )
+    .unwrap();
+
+    let mut cfg_a = Ubr3TransportConfig::new(relay_addr, 0);
+    cfg_a.pool_capacity = 128;
+    cfg_a.tx_queue_capacity = 128;
+    cfg_a.rx_queue_capacity = 128;
+    let mut cfg_b = Ubr3TransportConfig::new(relay_addr, 1);
+    cfg_b.pool_capacity = 128;
+    cfg_b.tx_queue_capacity = 128;
+    cfg_b.rx_queue_capacity = 128;
+
+    let sender = Ubr3MediaTransport::from_validated_socket(
+        sock_a,
+        cfg_a,
+        Ticket::new(circuit, &secret_a),
+        c_cipher,
+    )
+    .unwrap();
+    let viewer = Ubr3MediaTransport::from_validated_socket(
+        sock_b,
+        cfg_b,
+        Ticket::new(circuit, &secret_b),
+        s_cipher,
+    )
+    .unwrap();
+
+    // Warm up TX, relay, and RX threads before enabling CountingAllocator.
+    let mut warm = sender.pool().try_acquire().unwrap();
+    WireHeader {
+        packet_seq: 1,
+        frame_id: 1,
+        ..WireHeader::default()
+    }
+    .encode_into(warm.as_full_mut())
+    .unwrap();
+    warm.set_len(USP_HEADER_LEN + 64);
+    sender.send_packet(warm).unwrap();
+    let _ = viewer
+        .recv_packet_timeout(Duration::from_secs(2))
+        .unwrap()
+        .expect("warmup UBR3 packet delivered");
+
+    let payload_len = UBR3_SAFE_INNER_MTU - USP_CRYPTO_OVERHEAD;
+    let count = 300u16;
+    let (allocs, bytes) = measure_allocs(|| {
+        for i in 0..count {
+            let seq = i + 2;
+            let mut pkt = sender.pool().try_acquire().expect("pool ready");
+            WireHeader {
+                stream_id: 0,
+                packet_seq: seq,
+                frame_id: u32::from(seq),
+                ..WireHeader::default()
+            }
+            .encode_into(pkt.as_full_mut())
+            .unwrap();
+            pkt.as_full_mut()[USP_HEADER_LEN..USP_HEADER_LEN + payload_len].fill(0x4C);
+            pkt.set_len(USP_HEADER_LEN + payload_len);
+            sender.send_packet(pkt).unwrap();
+
+            let rx = loop {
+                if let Some(p) = viewer.try_recv_packet().unwrap() {
+                    break p;
+                }
+                std::hint::spin_loop();
+            };
+            debug_assert_eq!(rx.payload().len(), payload_len);
+            black_box(rx.payload());
+            drop(rx);
+        }
+    });
+
+    sender.shutdown();
+    viewer.shutdown();
+    stop_relay.store(true, Ordering::Release);
+    let _ = relay_thread.join();
+
+    assert_eq!(
+        allocs, 0,
+        "live UBR3 media relay allocated {allocs} times ({bytes} bytes) across {count} packets!"
+    );
+    assert_eq!(bytes, 0);
+    println!(
+        "[ZERO-ALLOC] Live UBR3 Media Relay ({count}x {payload_len}B across OS TX/relay/RX threads): allocs=0 bytes=0"
+    );
 }
 
 fn verify_live_udp_loopback_zero_alloc(exporter: &[u8; 32], session_id: &[u8]) {

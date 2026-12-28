@@ -3758,6 +3758,7 @@ mod tests {
             connected: true,
             generation: 0,
             layout_conflict: false,
+            connection_path: unbezel_transport::ConnectionPath::default(),
             screen_off: false,
             monitors,
         });
@@ -4378,6 +4379,7 @@ mod tests {
             connected: true,
             generation: 1,
             layout_conflict: false,
+            connection_path: unbezel_transport::ConnectionPath::default(),
             screen_off: false,
             monitors: Vec::new(),
         });

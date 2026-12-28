@@ -2087,6 +2087,7 @@ mod tests {
             layout_conflict: false,
             screen_off: false,
             monitors,
+            connection_path: unbezel_transport::ConnectionPath::default(),
         });
         snap
     }

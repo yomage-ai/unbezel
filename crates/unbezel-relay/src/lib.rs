@@ -2,7 +2,19 @@
 //! Packets never create state, extend a lease, or nominate a destination.
 #![forbid(unsafe_code)]
 
+mod dynamic;
+mod dynamic_worker;
+mod server;
 mod worker;
+pub use dynamic::{
+    AccountQuota, CompactAddr, DynamicConfig, DynamicGrant, DynamicPeer, DynamicRouter,
+    DynamicStats, MAX_DYNAMIC_CIRCUITS,
+};
+pub use dynamic_worker::{DynamicWorker, WorkerCmd, WorkerHandle};
+pub use server::{
+    NodeStats, ProbeResponse, RelayServer, RendezvousRequest, RendezvousResponse, ServerConfig,
+    TlsMode, TokenFile, WorkerStatsView, load_token_file,
+};
 pub use worker::Worker;
 
 use std::{
@@ -18,8 +30,8 @@ use unbezel_relay_proto::{Circuit, Key, MTU, Packet};
 
 pub const MAX_GRANTS: usize = 4096;
 
-const EMPTY_SLOT: u16 = u16::MAX;
-const SECOND: u64 = 1_000_000_000;
+pub(crate) const EMPTY_SLOT: u16 = u16::MAX;
+pub(crate) const SECOND: u64 = 1_000_000_000;
 
 /// Loopback fixtures are passed on a private pipe. Never log the ticket material.
 #[derive(Serialize, Deserialize)]
@@ -123,14 +135,14 @@ impl CompactAddrV4 {
 
 /// 128-bit sliding replay window packed to 24 bytes (8-byte aligned, no padding).
 #[derive(Debug, Default, Clone, Copy)]
-struct Window {
+pub(crate) struct Window {
     highest: u64,
     seen: [u64; 2],
 }
 
 impl Window {
     #[inline]
-    fn accept(&mut self, seq: u64) -> bool {
+    pub(crate) fn accept(&mut self, seq: u64) -> bool {
         let mut seen = u128::from(self.seen[0]) | (u128::from(self.seen[1]) << 64);
         if seq > self.highest {
             let gap = seq - self.highest;
@@ -164,16 +176,16 @@ struct Route {
 /// Fixed-point tokens, one second maximum burst. Relative nanosecond clock avoids
 /// per-packet `Instant` arithmetic and skips refill on same-timestamp batches.
 #[derive(Debug, Clone, Copy)]
-struct Budget {
-    last_ns: u64,
-    bytes: u64,
-    packets: u64,
-    remaining: u64,
+pub(crate) struct Budget {
+    pub(crate) last_ns: u64,
+    pub(crate) bytes: u64,
+    pub(crate) packets: u64,
+    pub(crate) remaining: u64,
 }
 
 impl Budget {
     #[inline]
-    fn consume_ns(
+    pub(crate) fn consume_ns(
         &mut self,
         now_ns: u64,
         len: u64,

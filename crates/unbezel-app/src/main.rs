@@ -32,7 +32,8 @@ use unbezel_proto::{
 use unbezel_runtime::{DiagnosticBundleReport, TraceStatus};
 
 use crate::backend::{
-    LaunchOptions, TraySnapshot, UiCommand, UiEventSink, UiPushEvent, UiTarget, spawn_backend,
+    LaunchOptions, SecretRelayToken, SecretRelayUri, TraySnapshot, UiCommand, UiEventSink,
+    UiPushEvent, UiTarget, spawn_backend,
 };
 use crate::config::{DrawerMode, default_inbox_dir};
 use crate::control_banner::{
@@ -55,8 +56,9 @@ use crate::slide_viewport::{
 use crate::stage::StageDragState;
 use crate::state::{
     AppSnapshot, CommandResultInfo, DiscoveredPeerInfo, LogEntryInfo, NetDoctorReport,
-    PermissionsSnapshot, ToastPayload, command_outcome_label, format_bytes, format_time_hms,
-    mime_types_label, parked_status_label, platform_enum_label, platform_label,
+    PermissionsSnapshot, RelayProbeSnapshot, ToastPayload, command_outcome_label, format_bytes,
+    format_rtt_ms, format_time_hms, mime_types_label, parked_status_label, platform_enum_label,
+    platform_label,
 };
 use crate::table_drawer::{
     CoffeeTableBoardState, TableDrawerState, drawer_edge_to_str, drawer_window,
@@ -90,6 +92,7 @@ cpui::actions! {
         Share = "toast-nav-share",
         Agent = "toast-nav-agent",
         Settings = "toast-nav-settings",
+        Relay = "toast-nav-relay",
         Permissions = "toast-nav-permissions",
     }
 }
@@ -106,11 +109,18 @@ enum NavTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     General,
+    Relay,
     Crossing,
     Permissions,
     Access,
     Updates,
     Diagnostics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayModeChoice {
+    Custom,
+    Official,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,6 +259,20 @@ struct UnbezelApp {
     update_manifest_input: String,
     update_manifest_synced: String,
 
+    // WAN Relay settings form & probe state (never stores plaintext token across snapshots)
+    relay_mode_choice: RelayModeChoice,
+    relay_uri_input: String,
+    relay_addr_input: String,
+    relay_addr_synced: String,
+    relay_pin_input: String,
+    relay_pin_synced: String,
+    relay_name_input: String,
+    relay_name_synced: String,
+    relay_token_input: String,
+    relay_probe_running: bool,
+    relay_probe_report: Option<RelayProbeSnapshot>,
+    pending_copy_relay_uri: Option<SecretRelayUri>,
+
     // Floating Shared Coffee Table drawer window & main spatial board state
     drawer: TableDrawerState,
     drawer_open_edge: Option<Edge>,
@@ -268,6 +292,7 @@ struct UnbezelApp {
 }
 
 impl UnbezelApp {
+    #[allow(clippy::too_many_lines)]
     fn new(
         backend_tx: tokio_mpsc::UnboundedSender<UiCommand>,
         event_rx: std_mpsc::Receiver<UiPushEvent>,
@@ -352,6 +377,18 @@ impl UnbezelApp {
             open_update_dialog: false,
             update_manifest_input: String::new(),
             update_manifest_synced: String::new(),
+            relay_mode_choice: RelayModeChoice::Custom,
+            relay_uri_input: String::new(),
+            relay_addr_input: String::new(),
+            relay_addr_synced: String::new(),
+            relay_pin_input: String::new(),
+            relay_pin_synced: String::new(),
+            relay_name_input: String::new(),
+            relay_name_synced: String::new(),
+            relay_token_input: String::new(),
+            relay_probe_running: false,
+            relay_probe_report: None,
+            pending_copy_relay_uri: None,
             drawer: TableDrawerState::default(),
             drawer_open_edge: None,
             open_drawer_requested: false,
@@ -780,6 +817,9 @@ impl UnbezelApp {
                     self.otp_hud.show(ev, pointer_hint);
                     self.open_otp_hud_requested = true;
                 }
+                UiPushEvent::CopyRelayUri(uri) => {
+                    self.pending_copy_relay_uri = Some(uri);
+                }
             }
         }
         if let Some(frame) = latest_viewer_usp_frame {
@@ -814,6 +854,7 @@ impl UnbezelApp {
         focus_main
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_json_event(&mut self, raw: &str) {
         let Ok(val) = serde_json::from_str::<Value>(raw) else {
             return;
@@ -912,6 +953,26 @@ impl UnbezelApp {
                 self.viewer
                     .on_capture_error(target.as_ref(), request_id, err);
             }
+            "relay_probe" => {
+                self.relay_probe_running = false;
+                if let Ok(report) = serde_json::from_value::<RelayProbeSnapshot>(data) {
+                    self.relay_probe_report = Some(report);
+                }
+            }
+            "relay_uri_imported" => {
+                self.relay_uri_input.clear();
+                self.relay_token_input.clear();
+                self.relay_addr_synced.clear();
+                self.relay_pin_synced.clear();
+                self.relay_name_synced.clear();
+            }
+            "open_remote_viewer" => {
+                if let Some(device_id) = data.get("device_id").and_then(Value::as_str)
+                    && !device_id.trim().is_empty()
+                {
+                    self.open_remote_viewer(device_id);
+                }
+            }
             _ => {}
         }
     }
@@ -932,6 +993,28 @@ impl UnbezelApp {
                 .clone_from(&next.update_manifest_url);
             self.update_manifest_input
                 .clone_from(&next.update_manifest_url);
+        }
+        let next_relay_mode = if next.relay.mode.eq_ignore_ascii_case("official") {
+            RelayModeChoice::Official
+        } else {
+            RelayModeChoice::Custom
+        };
+        if self.relay_mode_choice != next_relay_mode
+            && self.snap.relay.mode != next.relay.mode
+        {
+            self.relay_mode_choice = next_relay_mode;
+        }
+        if self.relay_addr_synced != next.relay.control_addr {
+            self.relay_addr_synced.clone_from(&next.relay.control_addr);
+            self.relay_addr_input.clone_from(&next.relay.control_addr);
+        }
+        if self.relay_pin_synced != next.relay.tls_sha256_pin {
+            self.relay_pin_synced.clone_from(&next.relay.tls_sha256_pin);
+            self.relay_pin_input.clone_from(&next.relay.tls_sha256_pin);
+        }
+        if self.relay_name_synced != next.relay.node_name {
+            self.relay_name_synced.clone_from(&next.relay.node_name);
+            self.relay_name_input.clone_from(&next.relay.node_name);
         }
 
         let vis = next.visibility_mode();
@@ -1257,6 +1340,9 @@ impl UnbezelApp {
         } else if ui.action(ToastNav::Settings) {
             self.active_tab = NavTab::Settings;
             self.settings_tab = SettingsTab::General;
+        } else if ui.action(ToastNav::Relay) {
+            self.active_tab = NavTab::Settings;
+            self.settings_tab = SettingsTab::Relay;
         } else if ui.action(ToastNav::Permissions) {
             self.active_tab = NavTab::Settings;
             self.settings_tab = SettingsTab::Permissions;
@@ -1276,6 +1362,7 @@ impl UnbezelApp {
                     "share" => ("去查看", ToastNav::Share),
                     "agent" => ("查看终端", ToastNav::Agent),
                     "perms" => ("查看权限", ToastNav::Permissions),
+                    "relay" => ("跨网设置", ToastNav::Relay),
                     "settings" => ("去设置", ToastNav::Settings),
                     _ => ("去查看", ToastNav::Desk),
                 };
@@ -1314,6 +1401,12 @@ impl UnbezelApp {
         }
         self.handle_toast_navigation(ui);
         self.flush_toasts(ui);
+        if let Some(uri) = self.pending_copy_relay_uri.take() {
+            ui.copy_text(&uri.0);
+            ui.toast("已复制中继配置链接")
+                .description("链接内含账号访问凭据，仅粘贴到自己的其他设备使用。")
+                .success();
+        }
 
         let hover_message = self.handle_drops(ui);
         let theme = ui.theme();
@@ -1675,7 +1768,8 @@ impl UnbezelApp {
                         ui.icon(IconName::Laptop)
                             .size(16)
                             .text_color(theme.muted_foreground);
-                        ui.row().max_w(190).items_center().children(|ui| {
+                        let local_max_w = if self.snap.relay.enabled { 148 } else { 190 };
+                        ui.row().max_w(local_max_w).items_center().children(|ui| {
                             ui.text(self.snap.local_id())
                                 .text_sm()
                                 .font_semibold()
@@ -1707,7 +1801,8 @@ impl UnbezelApp {
                             self.delivery.set_popup_open();
                         }
                         let fp = &self.snap.fingerprint;
-                        ui.row().max_w(150).items_center().children(|ui| {
+                        let fp_max_w = if self.snap.relay.enabled { 126 } else { 150 };
+                        ui.row().max_w(fp_max_w).items_center().children(|ui| {
                             ui.text(if fp.is_empty() {
                                 "等待生成配对码"
                             } else {
@@ -1734,6 +1829,7 @@ impl UnbezelApp {
                         }
                     });
 
+                self.render_relay_status_footer_chip(ui);
                 self.render_sidebar_update_footer(ui);
             });
     }
@@ -1797,7 +1893,10 @@ impl UnbezelApp {
                     self.active_tab = NavTab::Terminal;
                 }
             }
-            SettingsTab::General | SettingsTab::Crossing | SettingsTab::Updates => {}
+            SettingsTab::General
+            | SettingsTab::Relay
+            | SettingsTab::Crossing
+            | SettingsTab::Updates => {}
         }
     }
 
@@ -3899,6 +3998,7 @@ impl UnbezelApp {
                 &mut self.settings_tab,
                 &[
                     (SettingsTab::General, "常规"),
+                    (SettingsTab::Relay, "跨网连接"),
                     (SettingsTab::Crossing, "跨屏与茶几"),
                     (SettingsTab::Permissions, "系统权限"),
                     (SettingsTab::Access, "远程访问"),
@@ -3910,12 +4010,601 @@ impl UnbezelApp {
 
         match self.settings_tab {
             SettingsTab::General => self.render_general(ui),
+            SettingsTab::Relay => self.render_relay(ui),
             SettingsTab::Crossing => self.render_crossing(ui),
             SettingsTab::Permissions => self.render_permissions(ui),
             SettingsTab::Access => self.render_access(ui),
             SettingsTab::Updates => self.render_update_management_card(ui),
             SettingsTab::Diagnostics => self.render_diagnostics(ui),
         }
+    }
+
+    fn render_relay_status_footer_chip(&mut self, ui: &mut Ui<'_>) {
+        if !self.snap.relay.enabled {
+            return;
+        }
+        let st = &self.snap.relay_status;
+        let (icon, label, tip) = match st.state.as_str() {
+            "ready" => {
+                let rtt = st
+                    .udp_rtt_ms
+                    .or(st.tls_rtt_ms)
+                    .map(format_rtt_ms);
+                let label = rtt
+                    .as_deref()
+                    .map_or_else(|| "跨网就绪".to_owned(), |r| format!("跨网 {r}"));
+                let node = if self.snap.relay.node_name.trim().is_empty() {
+                    self.snap.relay.control_addr.as_str()
+                } else {
+                    self.snap.relay.node_name.as_str()
+                };
+                (
+                    IconName::Globe,
+                    label,
+                    format!("跨网中继已就绪（{node}）· 点击进入设置"),
+                )
+            }
+            "connecting" => (
+                IconName::Globe,
+                "跨网连接中".to_owned(),
+                "正在连接跨网中继节点 · 不影响局域网使用 · 点击查看".to_owned(),
+            ),
+            "auth_failed" => (
+                IconName::Warning,
+                "跨网认证失败".to_owned(),
+                "跨网中继认证失败（不影响局域网）· 点击核对凭据".to_owned(),
+            ),
+            "udp_blocked" => (
+                IconName::Warning,
+                "跨网 UDP 受阻".to_owned(),
+                "跨网 UDP 转发探测受阻（不影响局域网）· 点击排查".to_owned(),
+            ),
+            "unconfigured" => (
+                IconName::Globe,
+                "跨网待配置".to_owned(),
+                "跨网连接已开启但节点配置未完成 · 点击前往设置".to_owned(),
+            ),
+            _ => (
+                IconName::Warning,
+                "跨网暂不可用".to_owned(),
+                st.error
+                    .clone()
+                    .unwrap_or_else(|| "跨网中继暂不可用（不影响局域网）· 点击查看".to_owned()),
+            ),
+        };
+        if ui
+            .button(label)
+            .icon(icon)
+            .ghost()
+            .small()
+            .tooltip(tip)
+            .clicked()
+        {
+            self.active_tab = NavTab::Settings;
+            self.settings_tab = SettingsTab::Relay;
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_relay(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let st = self.snap.relay_status.clone();
+        let cfg = self.snap.relay.clone();
+
+        // Card 1: Master switch, status badge, mode selector, URI bar, node credentials & probe
+        ui.column()
+            .w_fill()
+            .p(18)
+            .gap(12)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    render_section_badge(
+                        ui,
+                        IconName::Globe,
+                        brand_wash(&theme),
+                        brand_ink(&theme),
+                    );
+                    ui.text("跨网连接").text_size(16).font_semibold();
+                    if cfg.enabled {
+                        match st.state.as_str() {
+                            "ready" => {
+                                let label = st.udp_rtt_ms.or(st.tls_rtt_ms).map_or_else(
+                                    || "已就绪".to_owned(),
+                                    |ms| format!("已就绪 · {}", format_rtt_ms(ms)),
+                                );
+                                ui.badge(label).success();
+                            }
+                            "connecting" => {
+                                ui.badge("连接中…").primary();
+                            }
+                            "udp_blocked" => {
+                                ui.badge("UDP 受阻").warning();
+                            }
+                            "auth_failed" => {
+                                ui.badge("认证失败").danger();
+                            }
+                            "unconfigured" => {
+                                ui.badge("待配置").warning();
+                            }
+                            _ => {
+                                ui.badge("连接异常").warning();
+                            }
+                        }
+                    } else {
+                        ui.badge("未开启");
+                    }
+                    ui.spacer();
+                    if cfg.enabled && st.online_peer_count > 0 {
+                        ui.text(format!("{} 台个人设备跨网在线", st.online_peer_count))
+                            .text_sm()
+                            .muted();
+                    }
+                });
+
+                let mut enabled = cfg.enabled;
+                if render_pref_switch(
+                    ui,
+                    "启用跨网连接",
+                    "开启后，已配对的个人设备分处不同网络时可通过中继节点互连并打开远程画面；关闭或节点异常不影响局域网。",
+                    &mut enabled,
+                ) {
+                    self.snap.relay.enabled = enabled;
+                    self.send(UiCommand::SaveRelayConfig {
+                        enabled: Some(enabled),
+                        mode: None,
+                        control_addr: None,
+                        tls_sha256_pin: None,
+                        node_name: None,
+                        bearer_token: None,
+                        on_demand_only: None,
+                        sync_clipboard_over_wan: None,
+                        auto_upgrade_lan: None,
+                    });
+                }
+
+                // Pre-enable / always-clear privacy boundary callout
+                ui.row()
+                    .w_fill()
+                    .p(12)
+                    .gap(10)
+                    .rounded(12)
+                    .bg(theme.background)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Shield)
+                            .size(16)
+                            .text_color(brand_ink(&theme));
+                        ui.text("首次配对仍在局域网完成。跨网仅允许本机个人空间内已配对且未暂停的设备恢复连接，连上后将沿用本机剪贴板、短信验证码与远程访问授权；中继仅转发端到端密文，无法读取任何内容。")
+                            .text_sm()
+                            .muted()
+                            .w(Sizing::FILL);
+                    });
+
+                if cfg.enabled
+                    && let Some(ref err) = st.error
+                    && !err.trim().is_empty()
+                {
+                    ui.row()
+                        .w_fill()
+                        .p(10)
+                        .gap(8)
+                        .rounded(10)
+                        .bg(if st.state == "auth_failed" {
+                            Color::hex(0xFEF3F2)
+                        } else {
+                            Color::hex(0xFFFAEB)
+                        })
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Warning).size(15).text_color(
+                                if st.state == "auth_failed" {
+                                    Color::hex(0xB42318)
+                                } else {
+                                    Color::hex(0xB54708)
+                                },
+                            );
+                            ui.text(err)
+                                .text_sm()
+                                .text_color(if st.state == "auth_failed" {
+                                    Color::hex(0xB42318)
+                                } else {
+                                    Color::hex(0xB54708)
+                                })
+                                .w(Sizing::FILL);
+                        });
+                }
+
+                ui.separator();
+
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                            ui.text("连接方式").font_semibold();
+                            ui.text("支持接入自己的公网中继节点；官方托管云服务即将分批开放。")
+                                .text_sm()
+                                .muted();
+                        });
+                        let prev_mode = self.relay_mode_choice;
+                        ui.segmented(&mut self.relay_mode_choice)
+                            .small()
+                            .children(|s| {
+                                s.item(RelayModeChoice::Custom, "自建中继节点");
+                                s.item(RelayModeChoice::Official, "官方云服务（即将开放）");
+                            });
+                        if self.relay_mode_choice != prev_mode {
+                            let mode_str = match self.relay_mode_choice {
+                                RelayModeChoice::Custom => "custom",
+                                RelayModeChoice::Official => "official",
+                            };
+                            mode_str.clone_into(&mut self.snap.relay.mode);
+                            self.send(UiCommand::SaveRelayConfig {
+                                enabled: None,
+                                mode: Some(mode_str.to_owned()),
+                                control_addr: None,
+                                tls_sha256_pin: None,
+                                node_name: None,
+                                bearer_token: None,
+                                on_demand_only: None,
+                                sync_clipboard_over_wan: None,
+                                auto_upgrade_lan: None,
+                            });
+                        }
+                    });
+
+                if self.relay_mode_choice == RelayModeChoice::Official {
+                    ui.row()
+                        .w_fill()
+                        .p(14)
+                        .gap(12)
+                        .rounded(12)
+                        .bg(brand_wash(&theme).alpha(0.55))
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.column().gap(3).w(Sizing::FILL).children(|ui| {
+                                ui.text("Unbezel Cloud 官方跨网服务即将开放")
+                                    .font_semibold()
+                                    .text_color(brand_ink(&theme));
+                                ui.text("无需手动填写节点地址或证书指纹，支持就近接入与免配置漫游。现阶段可切换至「自建中继节点」立即使用。")
+                                    .text_sm()
+                                    .muted();
+                            });
+                            if ui.button("切回自建节点").outline().small().clicked() {
+                                self.relay_mode_choice = RelayModeChoice::Custom;
+                                "custom".clone_into(&mut self.snap.relay.mode);
+                                self.send(UiCommand::SaveRelayConfig {
+                                    enabled: None,
+                                    mode: Some("custom".to_owned()),
+                                    control_addr: None,
+                                    tls_sha256_pin: None,
+                                    node_name: None,
+                                    bearer_token: None,
+                                    on_demand_only: None,
+                                    sync_clipboard_over_wan: None,
+                                    auto_upgrade_lan: None,
+                                });
+                            }
+                        });
+                } else {
+                    ui.separator();
+
+                    // One-click URI import / copy bar
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        ui.text("一键导入 / 复制配置链接").font_semibold();
+                        ui.text("粘贴 unbezel-relay:// 链接即可自动填入节点地址、证书指纹和访问凭据，无需逐项手抄。")
+                            .text_sm()
+                            .muted();
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            let resp = ui
+                                .text_input(&mut self.relay_uri_input)
+                                .placeholder("unbezel-relay://host:44781?pin=...&token=...")
+                                .password()
+                                .revealable()
+                                .w(Sizing::FILL)
+                                .small()
+                                .response();
+                            let import_clicked = ui
+                                .button("导入")
+                                .outline()
+                                .small()
+                                .disabled(self.relay_uri_input.trim().is_empty())
+                                .clicked();
+                            if (resp.submitted() || import_clicked)
+                                && !self.relay_uri_input.trim().is_empty()
+                            {
+                                let raw = self.relay_uri_input.trim().to_owned();
+                                self.send(UiCommand::ImportRelayUri {
+                                    uri: SecretRelayUri(raw),
+                                });
+                            }
+                            if ui
+                                .button("复制配置链接")
+                                .icon(IconName::Copy)
+                                .ghost()
+                                .small()
+                                .disabled(
+                                    cfg.control_addr.trim().is_empty()
+                                        || cfg.tls_sha256_pin.trim().len() != 64
+                                        || !cfg.has_token,
+                                )
+                                .clicked()
+                            {
+                                self.send(UiCommand::CopyRelayUri);
+                            }
+                        });
+                    });
+
+                    ui.separator();
+
+                    // Manual node fields: Control Address + Node Name
+                    ui.row().w_fill().gap(12).children(|ui| {
+                        ui.column().gap(4).w(Sizing::FILL).children(|ui| {
+                            ui.text("控制面地址（Host:Port）").text_sm().font_semibold();
+                            ui.text_input(&mut self.relay_addr_input)
+                                .placeholder("例如：168.107.59.157:44781")
+                                .w_fill()
+                                .small();
+                        });
+                        ui.column().gap(4).w(220).children(|ui| {
+                            ui.text("节点名称（可选）").text_sm().font_semibold();
+                            ui.text_input(&mut self.relay_name_input)
+                                .placeholder("例如：Tokyo 节点")
+                                .w_fill()
+                                .small();
+                        });
+                    });
+
+                    // TLS SHA-256 Pin
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text("TLS 证书 SHA-256 指纹（64 位十六进制）")
+                            .text_sm()
+                            .font_semibold();
+                        ui.text_input(&mut self.relay_pin_input)
+                            .placeholder("64 位小写十六进制 SHA-256 证书指纹")
+                            .w_fill()
+                            .small();
+                    });
+
+                    // Masked Bearer Token
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.text("账号访问凭据（Bearer Token）")
+                                .text_sm()
+                                .font_semibold();
+                            if cfg.has_token {
+                                ui.badge("已安全保存").success();
+                            } else {
+                                ui.badge("未设置").warning();
+                            }
+                        });
+                        let token_placeholder = if cfg.has_token {
+                            "已单独保存在 relay-secret.json（留空保持不变，输入新值可替换）"
+                        } else {
+                            "输入中继节点签发的账号访问凭据"
+                        };
+                        ui.text_input(&mut self.relay_token_input)
+                            .placeholder(token_placeholder)
+                            .password()
+                            .revealable()
+                            .w_fill()
+                            .small();
+                    });
+
+                    // Save & Probe buttons
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        if ui.button("保存").primary().small().clicked() {
+                            let new_token = (!self.relay_token_input.trim().is_empty())
+                                .then(|| SecretRelayToken(self.relay_token_input.trim().to_owned()));
+                            self.send(UiCommand::SaveRelayConfig {
+                                enabled: None,
+                                mode: Some("custom".to_owned()),
+                                control_addr: Some(self.relay_addr_input.trim().to_owned()),
+                                tls_sha256_pin: Some(self.relay_pin_input.trim().to_owned()),
+                                node_name: Some(self.relay_name_input.trim().to_owned()),
+                                bearer_token: new_token,
+                                on_demand_only: None,
+                                sync_clipboard_over_wan: None,
+                                auto_upgrade_lan: None,
+                            });
+                            self.relay_token_input.clear();
+                        }
+                        if ui
+                            .button(if self.relay_probe_running {
+                                "测试中…"
+                            } else {
+                                "测试连通性"
+                            })
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .small()
+                            .disabled(self.relay_probe_running)
+                            .clicked()
+                        {
+                            self.relay_probe_running = true;
+                            let draft_token = (!self.relay_token_input.trim().is_empty())
+                                .then(|| SecretRelayToken(self.relay_token_input.trim().to_owned()));
+                            self.send(UiCommand::TestRelayConnection {
+                                control_addr: Some(self.relay_addr_input.trim().to_owned()),
+                                tls_sha256_pin: Some(self.relay_pin_input.trim().to_owned()),
+                                bearer_token: draft_token,
+                            });
+                        }
+                    });
+
+                    // Inline probe results (TLS / Auth / UDP RTT capsules)
+                    if let Some(ref rep) = self.relay_probe_report {
+                        ui.column()
+                            .w_fill()
+                            .p(12)
+                            .gap(8)
+                            .rounded(12)
+                            .bg(theme.background)
+                            .children(|ui| {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    if rep.tls_ok {
+                                        let lbl = rep.tls_rtt_ms.map_or_else(
+                                            || "TLS 正常".to_owned(),
+                                            |ms| format!("TLS · {}", format_rtt_ms(ms)),
+                                        );
+                                        ui.badge(lbl).success();
+                                    } else {
+                                        ui.badge("TLS 失败").danger();
+                                    }
+                                    if rep.auth_ok {
+                                        ui.badge("鉴权通过").success();
+                                    } else if rep.tls_ok {
+                                        ui.badge("鉴权失败").danger();
+                                    } else {
+                                        ui.badge("鉴权未执行");
+                                    }
+                                    if rep.udp_ok {
+                                        let lbl = rep.udp_rtt_ms.map_or_else(
+                                            || "UDP 正常".to_owned(),
+                                            |ms| format!("UDP · {}", format_rtt_ms(ms)),
+                                        );
+                                        ui.badge(lbl).success();
+                                    } else if rep.auth_ok {
+                                        ui.badge("UDP 受阻").warning();
+                                    } else {
+                                        ui.badge("UDP 未执行");
+                                    }
+                                    if let Some(ref udp_addr) = rep.udp_addr {
+                                        ui.spacer();
+                                        ui.text(format!("UDP {udp_addr}"))
+                                            .text_sm()
+                                            .mono()
+                                            .muted();
+                                    }
+                                });
+                                if let Some(ref err) = rep.error
+                                    && !err.trim().is_empty()
+                                {
+                                    ui.text(err).text_sm().muted().selectable();
+                                }
+                            });
+                    }
+                }
+            });
+
+        // Card 2: WAN behavior & privacy switches
+        ui.column()
+            .w_fill()
+            .p(18)
+            .gap(12)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    render_section_badge(
+                        ui,
+                        IconName::ShieldCheck,
+                        Color::hex(0xECFDF3),
+                        Color::hex(0x067647),
+                    );
+                    ui.text("跨网行为与隐私").text_size(16).font_semibold();
+                });
+
+                let mut on_demand = cfg.on_demand_only;
+                if render_pref_switch(
+                    ui,
+                    "仅在需要时建立跨网连接",
+                    "空闲时仅维持轻量在线心跳，点击「远程画面」或「连接」时再建会话；关闭后会自动连接跨网在线的个人设备。",
+                    &mut on_demand,
+                ) {
+                    self.snap.relay.on_demand_only = on_demand;
+                    self.send(UiCommand::SaveRelayConfig {
+                        enabled: None,
+                        mode: None,
+                        control_addr: None,
+                        tls_sha256_pin: None,
+                        node_name: None,
+                        bearer_token: None,
+                        on_demand_only: Some(on_demand),
+                        sync_clipboard_over_wan: None,
+                        auto_upgrade_lan: None,
+                    });
+                }
+
+                ui.separator();
+
+                let mut wan_clip = cfg.sync_clipboard_over_wan;
+                if render_pref_switch(
+                    ui,
+                    "跨网时允许自动同步剪贴板",
+                    "关闭后，经中继连接的设备不再自动同步剪贴板（保留手动拉取）；不影响局域网直连设备。",
+                    &mut wan_clip,
+                ) {
+                    self.snap.relay.sync_clipboard_over_wan = wan_clip;
+                    self.send(UiCommand::SaveRelayConfig {
+                        enabled: None,
+                        mode: None,
+                        control_addr: None,
+                        tls_sha256_pin: None,
+                        node_name: None,
+                        bearer_token: None,
+                        on_demand_only: None,
+                        sync_clipboard_over_wan: Some(wan_clip),
+                        auto_upgrade_lan: None,
+                    });
+                }
+
+                ui.separator();
+
+                let mut auto_upgrade = cfg.auto_upgrade_lan;
+                if render_pref_switch(
+                    ui,
+                    "回到局域网时自动切回直连",
+                    "当中继连接的设备重新在局域网被发现且当前未在远端输入时，自动无感切回低延迟局域网直连并保留屏幕布局。",
+                    &mut auto_upgrade,
+                ) {
+                    self.snap.relay.auto_upgrade_lan = auto_upgrade;
+                    self.send(UiCommand::SaveRelayConfig {
+                        enabled: None,
+                        mode: None,
+                        control_addr: None,
+                        tls_sha256_pin: None,
+                        node_name: None,
+                        bearer_token: None,
+                        on_demand_only: None,
+                        sync_clipboard_over_wan: None,
+                        auto_upgrade_lan: Some(auto_upgrade),
+                    });
+                }
+            });
+
+        // Card 3 (collapsible): Security & self-hosted node notes
+        ui.column()
+            .w_fill()
+            .p(18)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.collapsible("跨网安全与自建节点说明").children(|ui| {
+                    ui.column().gap(6).pt(8).children(|ui| {
+                        ui.text("• 端到端加密：设备间仍执行完整的双向 mTLS QUIC 握手与个人空间名册准入，中继节点只转发密文包，无法解密画面、键鼠、剪贴板或文件。")
+                            .text_sm()
+                            .muted();
+                        ui.text("• 凭据安全：账号访问凭据单独保存在隔离数据目录的 relay-secret.json（仅本机当前用户可读），绝不写入 app-config.json、运行日志或导出的诊断包。")
+                            .text_sm()
+                            .muted();
+                        ui.text("• 自建节点：在公网服务器运行 unbezel-relay node（开放 TCP 44781 控制面与 UDP 44780 数据面），将生成的 unbezel-relay:// 链接粘贴到各设备导入即可。")
+                            .text_sm()
+                            .muted();
+                    });
+                });
+            });
     }
 
     fn render_crossing(&mut self, ui: &mut Ui<'_>) {
@@ -4535,6 +5224,91 @@ impl UnbezelApp {
                             }
                         });
                 }
+
+                ui.separator();
+
+                // Per-peer connection path & RTT table (LAN direct vs WAN relay)
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.text("当前设备连接路径与延迟").font_semibold();
+                            if self.snap.relay.enabled
+                                && ui.button("跨网设置").ghost().small().clicked()
+                            {
+                                self.settings_tab = SettingsTab::Relay;
+                            }
+                        });
+                    if self.snap.connected_peers.is_empty() {
+                        ui.text("当前暂无已连接设备。").text_sm().muted();
+                    } else {
+                        for peer in self.snap.connected_peers.iter().filter(|p| p.connected) {
+                            let (path_label, relayed) = AppSnapshot::peer_path_info(peer);
+                            let rtt_str = format_rtt_ms(peer.rtt_ms);
+                            ui.row()
+                                .w_fill()
+                                .px(12)
+                                .py(8)
+                                .gap(10)
+                                .rounded(10)
+                                .bg(theme.background)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.icon(device_icon(peer.device.platform))
+                                        .size(16)
+                                        .text_color(theme.foreground);
+                                    ui.text(peer.device.id.as_str())
+                                        .font_semibold()
+                                        .truncate()
+                                        .tooltip(peer.device.id.as_str());
+                                    if relayed {
+                                        ui.badge(path_label).primary();
+                                    } else {
+                                        ui.badge(path_label).success();
+                                    }
+                                    ui.text(format!("RTT {rtt_str}"))
+                                        .text_sm()
+                                        .mono()
+                                        .muted();
+                                    ui.spacer();
+                                    if !peer.remote_addr.is_empty() {
+                                        ui.text(&peer.remote_addr)
+                                            .text_sm()
+                                            .mono()
+                                            .muted()
+                                            .truncate();
+                                    }
+                                });
+                        }
+                    }
+                    if self.snap.relay.enabled {
+                        let relay_summary = match self.snap.relay_status.state.as_str() {
+                            "ready" => format!(
+                                "跨网中继控制面：已就绪（TLS {}，UDP {}，{} 台个人设备在线）",
+                                self.snap
+                                    .relay_status
+                                    .tls_rtt_ms
+                                    .map_or_else(|| "-".to_owned(), format_rtt_ms),
+                                self.snap
+                                    .relay_status
+                                    .udp_rtt_ms
+                                    .map_or_else(|| "-".to_owned(), format_rtt_ms),
+                                self.snap.relay_status.online_peer_count
+                            ),
+                            other => format!(
+                                "跨网中继控制面：{other}{}",
+                                self.snap
+                                    .relay_status
+                                    .error
+                                    .as_deref()
+                                    .map_or_else(String::new, |e| format!("（{e}）"))
+                            ),
+                        };
+                        ui.text(relay_summary).text_sm().muted();
+                    }
+                });
 
                 ui.separator();
 
@@ -6715,6 +7489,7 @@ mod tests {
                     rtt_ms: 1.0,
                     remote_addr: String::new(),
                     connected: true,
+                    connection_path: unbezel_transport::ConnectionPath::default(),
                 });
             for (tab, label) in [(NavTab::Desk, "发文件"), (NavTab::Desk, "移除设备")] {
                 app.active_tab = tab;
@@ -7242,7 +8017,15 @@ mod tests {
                 a11y.nodes.iter().any(|(_, n)| n.role() == Role::TabList),
                 "settings navigation must expose Role::TabList"
             );
-            for label in ["常规", "跨屏与茶几", "系统权限", "远程访问", "更新", "网络与日志"] {
+            for label in [
+                "常规",
+                "跨网连接",
+                "跨屏与茶几",
+                "系统权限",
+                "远程访问",
+                "更新",
+                "网络与日志",
+            ] {
                 let (_, node) = a11y
                     .nodes
                     .iter()
@@ -7723,6 +8506,7 @@ mod tests {
             layout_conflict: false,
             screen_off: false,
             monitors: Vec::new(),
+            connection_path: unbezel_transport::ConnectionPath::default(),
         });
 
         // 1. EdgeApproach >= 0.25 updates edge glow on monitor 1 and attaches hub pre-warm
@@ -7974,6 +8758,7 @@ mod tests {
             layout_conflict: false,
             screen_off: false,
             monitors: Vec::new(),
+            connection_path: unbezel_transport::ConnectionPath::default(),
         });
         app.snap.personal_joined = true;
         app.snap
@@ -8107,5 +8892,199 @@ mod tests {
             *edge_to_enter_ms >= 80,
             "edge_to_enter_ms must survive EdgeApproach(0.0) immediately preceding SlideFocusEntered, got {edge_to_enter_ms}ms"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::field_reassign_with_default)]
+    fn relay_settings_footer_chip_diagnostics_and_open_viewer_work_at_1180_and_920() {
+        use cpui::accesskit::Role;
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+        use unbezel_runtime::HubPeerSnapshot;
+
+        let mut theme = unbezel_theme();
+        theme.motion = 0.0;
+
+        for (w, h) in [(1180.0_f32, 780.0_f32), (920.0_f32, 620.0_f32)] {
+            let (sink, rx) = UiEventSink::new();
+            let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
+            let mut app = UnbezelApp::new(tx, rx, sink.clone());
+            assert!(matches!(cmds.try_recv(), Ok(UiCommand::Init)));
+
+            let mut snap = AppSnapshot::default();
+            snap.local_device = Some(DeviceInfo::new(
+                DeviceId::new("MacBook-Pro"),
+                "MacBook Pro",
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1728, 1117, 16.0, 2.0),
+                DeviceCapabilities::desktop_full(),
+            ));
+            snap.fingerprint = "AA11-BB22-CC33".into();
+            snap.listening = true;
+            snap.permissions.accessibility = true;
+            snap.permissions.screen_recording = true;
+            snap.permissions.platform_ready = true;
+            snap.relay.enabled = true;
+            snap.relay.mode = "custom".into();
+            snap.relay.control_addr = "168.107.59.157:44781".into();
+            snap.relay.tls_sha256_pin = "a".repeat(64);
+            snap.relay.node_name = "Oracle Tokyo".into();
+            snap.relay.has_token = true;
+            snap.relay_status.state = "ready".into();
+            snap.relay_status.tls_rtt_ms = Some(28.4);
+            snap.relay_status.udp_rtt_ms = Some(41.2);
+            snap.relay_status.online_peer_count = 1;
+            snap.personal_joined = true;
+            snap.personal_devices
+                .push(unbezel_runtime::personal::PersonalDevice {
+                    name: "Studio-Win".into(),
+                    fingerprint: "b".repeat(64),
+                    platform: Platform::Windows,
+                    paused: false,
+                });
+            snap.connected_peers.push(HubPeerSnapshot {
+                generation: 1,
+                layout_conflict: false,
+                screen_off: false,
+                monitors: Vec::new(),
+                device: DeviceInfo::new(
+                    DeviceId::new("Studio-Win"),
+                    "Studio-Win",
+                    Platform::Windows,
+                    DeviceRole::Control,
+                    DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                    DeviceCapabilities::desktop_full(),
+                ),
+                fingerprint: "b".repeat(64),
+                origin_x_mm: 344.0,
+                origin_y_mm: 0.0,
+                rtt_ms: 42.0,
+                remote_addr: "168.107.59.157:44780".into(),
+                connected: true,
+                connection_path: unbezel_transport::ConnectionPath::Relay {
+                    udp_addr: "168.107.59.157:44780".parse().unwrap(),
+                    circuit_id: 42,
+                },
+            });
+            app.apply_snapshot(snap);
+
+            // Simulate relay_probe event so inline TLS/Auth/UDP RTT capsules render.
+            sink.send_event(UiPushEvent::Json(
+                serde_json::json!({
+                    "type": "relay_probe",
+                    "data": {
+                        "tls_ok": true,
+                        "auth_ok": true,
+                        "udp_ok": true,
+                        "tls_rtt_ms": 24.5,
+                        "udp_rtt_ms": 38.0,
+                        "udp_addr": "168.107.59.157:44780",
+                        "error": null
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+            let _ = app.drain_backend_events_inner();
+
+            let mut ctx = cpui::Context::new(theme);
+            let mut surf = cpui::Offscreen::new(w, h, 1.0).unwrap();
+
+            // 1. On Desk tab, bottom status bar shows subtle relay chip; clicking jumps to Settings -> Relay.
+            app.active_tab = NavTab::Desk;
+            ctx.frame(&mut surf, &mut app);
+            ctx.frame(&mut surf, &mut app);
+            let chip_rect = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == Role::Button
+                        && n.label().is_some_and(|l| l.starts_with("跨网"))
+                })
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("relay status footer chip missing at {w}x{h}"));
+            assert!(
+                chip_rect.x0 >= 0.0 && chip_rect.x1 <= f64::from(w) + 1.0,
+                "relay footer chip overflowed at {w}x{h}: {chip_rect:?}"
+            );
+            let pt = (
+                f64::midpoint(chip_rect.x0, chip_rect.x1) as f32,
+                f64::midpoint(chip_rect.y0, chip_rect.y1) as f32,
+            );
+            for down in [false, true, false] {
+                ctx.input.pointer = Some(pt);
+                ctx.input.pressed = down && !ctx.input.down;
+                ctx.input.released = !down && ctx.input.down;
+                ctx.input.down = down;
+                ctx.frame(&mut surf, &mut app);
+            }
+            ctx.input.pressed = false;
+            ctx.input.released = false;
+            ctx.frame(&mut surf, &mut app);
+            assert_eq!(app.active_tab, NavTab::Settings);
+            assert_eq!(app.settings_tab, SettingsTab::Relay);
+
+            // 2. Settings -> Relay renders all 3 cards + probe capsules without horizontal overflow.
+            ctx.frame(&mut surf, &mut app);
+            for (_, node) in &ctx.accessibility().nodes {
+                if node.role() == Role::Button
+                    && let Some(r) = node.bounds()
+                    && r.x1 > r.x0
+                    && r.y1 > r.y0
+                {
+                    assert!(
+                        r.x0 >= -1.0 && r.x1 <= f64::from(w) + 1.0,
+                        "button {:?} overflowed horizontally on SettingsTab::Relay at {w}x{h}: {r:?}",
+                        node.label()
+                    );
+                }
+            }
+            let relay_texts: Vec<String> = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .flat_map(|(_, n)| [n.label(), n.value()])
+                .flatten()
+                .map(str::to_owned)
+                .collect();
+            assert!(relay_texts.iter().any(|l| l == "启用跨网连接"));
+            assert!(relay_texts.iter().any(|l| l == "测试连通性"));
+            assert!(relay_texts.iter().any(|l| l == "鉴权通过"));
+            assert!(relay_texts.iter().any(|l| l.contains("TLS · 24")));
+            assert!(relay_texts.iter().any(|l| l.contains("UDP · 38")));
+            assert!(relay_texts.iter().any(|l| l == "仅在需要时建立跨网连接"));
+            assert!(relay_texts.iter().any(|l| l == "跨网时允许自动同步剪贴板"));
+            assert!(relay_texts.iter().any(|l| l == "回到局域网时自动切回直连"));
+
+            // 3. Settings -> Diagnostics shows per-peer connection path & RTT alongside LAN diagnostics.
+            app.settings_tab = SettingsTab::Diagnostics;
+            ctx.frame(&mut surf, &mut app);
+            ctx.frame(&mut surf, &mut app);
+            let diag_texts: Vec<String> = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .flat_map(|(_, n)| [n.label(), n.value()])
+                .flatten()
+                .map(str::to_owned)
+                .collect();
+            assert!(diag_texts.iter().any(|l| l == "当前设备连接路径与延迟"));
+            assert!(diag_texts.iter().any(|l| l == "Studio-Win"));
+            assert!(diag_texts.iter().any(|l| l == "中继转发"));
+
+            // 4. `open_remote_viewer` JSON event opens the viewer for a newly connected WAN peer.
+            sink.send_event(UiPushEvent::Json(
+                serde_json::json!({
+                    "type": "open_remote_viewer",
+                    "data": { "device_id": "Studio-Win" }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+            let _ = app.drain_backend_events_inner();
+            assert!(app.open_viewer_requested);
+            assert_eq!(app.viewer.target, Some(UiTarget::Peer("Studio-Win".into())));
+        }
     }
 }

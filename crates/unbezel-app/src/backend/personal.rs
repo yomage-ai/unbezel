@@ -108,6 +108,7 @@ impl BackendState {
                 false
             });
         }
+        self.recompute_wan_peers();
         self.push_state();
     }
 
@@ -155,6 +156,7 @@ impl BackendState {
     pub(super) fn finish_personal_dial(&mut self, fp: &str, success: bool) {
         if success {
             self.personal_attempts.remove(fp);
+            self.relay.lan_upgrade_attempts.remove(&fp.to_ascii_lowercase());
         } else if let Some(retry) = self.personal_attempts.get_mut(fp) {
             let delay = (1_u64 << retry.failures.min(5)).min(30);
             retry.failures = retry.failures.saturating_add(1);

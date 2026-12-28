@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+bytes.workspace = true
 png.workspace = true
 quinn.workspace = true
 ring.workspace = true
@@ -20,6 +21,7 @@ tokio.workspace = true
 unbezel-core.workspace = true
 unbezel-platform.workspace = true
 unbezel-proto.workspace = true
+unbezel-relay-proto.workspace = true
 unbezel-stream.workspace = true
 unbezel-stream-hw.workspace = true
 unbezel-stream-proto.workspace = true
@@ -32,6 +34,7 @@ rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 blake3.workspace = true
+unbezel-relay = { path = "../unbezel-relay" }
 
 [lints]
 workspace = true

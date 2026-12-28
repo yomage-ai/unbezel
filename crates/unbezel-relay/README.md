@@ -1,8 +1,44 @@
-# Unbezel UDP 转发原型
+# Unbezel UDP 中继服务器（`unbezel-relay`）
 
-这个进程只监听 `127.0.0.1`，用于验证[跨网方案](../../docs/relay-plan.md)的第一阶段。无需账号、外网或正在运行的 Unbezel。客户端尚未接入桌面入口。当前版本只接受父进程预先授权的本机端口，没有公网地址验证、动态授权或在线撤权，请勿向公网暴露。
+提供两套运行模式：
 
-## 复现
+1. **`unbezel-relay node`（生产多核公网中继节点）**：支持 IPv4/IPv6、多核 Share-Nothing 分片（按账号哈希至独立工作线程，热路径零跨核锁、零堆分配）、`UBRC` 60 B 对称 1-RTT 无状态回程地址验证与 NAT 漂移重绑、TLS 1.3 控制面与多租户设备信令（`POST /v1/rendezvous`、`POST /v1/revoke`、管理员 `POST /v1/grants` / `DELETE /v1/grants/{id}` / `DELETE /v1/accounts/{id}`）以及 Prometheus `/metrics`。
+2. **`unbezel-relay serve`（第一阶段本机回环原型）**：仅监听 `127.0.0.1`，经私有 stdin 管道读取静态配置，用于回环集成测试和性能对照。
+
+## 生产部署与真机跨网测试
+
+```sh
+# 1. 生成高熵令牌文件（禁止通过命令行参数传密钥）
+mkdir -p /etc/unbezel-relay /var/lib/unbezel-relay/tls
+cat > /etc/unbezel-relay/tokens.conf <<EOF
+admin:$(unbezel-relay gen-token)
+1:$(unbezel-relay gen-token)
+EOF
+chmod 600 /etc/unbezel-relay/tokens.conf
+
+# 2. 启动生产多核节点（systemd 模板见 scripts/linux/unbezel-relay.service）
+unbezel-relay node \
+  --udp-listen 0.0.0.0:44780 \
+  --public-host <PUBLIC_IP_OR_HOST> \
+  --control-listen 0.0.0.0:44781 \
+  --metrics-listen 127.0.0.1:9100 \
+  --workers 1 \
+  --token-file /etc/unbezel-relay/tokens.conf \
+  --tls-self-signed-dir /var/lib/unbezel-relay/tls
+
+# 3. 两台真机跨网验证（分别先查各自 64 位指纹）
+unbezel-cli net relay-id --name mac
+unbezel-cli net relay-id --name win
+
+# 真机 A（响应端）：
+unbezel-cli net relay-listen --control <HOST>:44781 --tls-pin <TLS_SHA256> --token <ACCT_TOKEN> --name mac --peer-fp <WIN_FP>
+# 真机 B（发起端，测 RTT 与并发大文件吞吐）：
+unbezel-cli net relay-connect --control <HOST>:44781 --tls-pin <TLS_SHA256> --token <ACCT_TOKEN> --name win --peer-fp <MAC_FP> --pings 100 --bulk-mb 4
+```
+
+- [生产节点集成测试](tests/production_node.rs)拉起 2-worker `RelayServer` + TLS 1.3 + 双独立账号，验证错误证书指纹/错误令牌拒收、跨账号撤权隔离、`UBRC` 回程验证、双向 `PersonalLink::Resume` + `PersonalSpace::admit` + 键鼠/截图/256 KiB 文件校验、在线撤权断流与 Prometheus `/metrics`。
+
+## 本机复现与压测
 
 在仓库根目录运行。第一条命令自动生成临时证书、启动独立转发进程、运行测试并清理数据。后两条命令分别构建独立进程和压测程序。
 

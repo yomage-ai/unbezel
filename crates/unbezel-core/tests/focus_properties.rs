@@ -382,6 +382,23 @@ proptest! {
     }
 }
 
+#[test]
+fn stale_edge_dwell_never_crosses_after_heartbeat_silence() {
+    let mut sim = Sim::new();
+    for step in [
+        Step::Remove(1),
+        Step::Push(Edge::Left),
+        Step::Connect(1),
+        Step::Move(-49.63488, 0.0),
+        Step::IdleTimeout(1, true),
+        Step::Wait(EngineConfig::default().heartbeat_timeout_ms + 1),
+    ] {
+        sim.run(&step);
+    }
+    assert_eq!(sim.engine.focus().active_device.as_str(), LOCAL);
+    assert!(sim.world.active_slide.is_none());
+}
+
 /// Guards the generator: if it stopped reaching these states the property would pass vacuously.
 #[test]
 fn random_steps_reach_the_interesting_states() {

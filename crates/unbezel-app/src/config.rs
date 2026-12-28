@@ -23,6 +23,144 @@ pub(crate) enum DrawerMode {
     Smart,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RelayConfig {
+    pub(crate) enabled: bool,
+    /// `"custom"` (self-hosted relay node) or `"official"` (official cloud, coming soon).
+    pub(crate) mode: String,
+    pub(crate) control_addr: String,
+    pub(crate) tls_sha256_pin: String,
+    pub(crate) node_name: String,
+    pub(crate) on_demand_only: bool,
+    pub(crate) sync_clipboard_over_wan: bool,
+    pub(crate) auto_upgrade_lan: bool,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "custom".to_owned(),
+            control_addr: String::new(),
+            tls_sha256_pin: String::new(),
+            node_name: String::new(),
+            on_demand_only: true,
+            sync_clipboard_over_wan: true,
+            auto_upgrade_lan: true,
+        }
+    }
+}
+
+impl RelayConfig {
+    pub(crate) fn normalize(&mut self) {
+        self.mode = if self.mode.trim().eq_ignore_ascii_case("official") {
+            "official".to_owned()
+        } else {
+            "custom".to_owned()
+        };
+        self.control_addr = self.control_addr.trim().to_owned();
+        self.tls_sha256_pin = self.tls_sha256_pin.trim().to_ascii_lowercase();
+        self.node_name = self.node_name.trim().to_owned();
+    }
+
+    pub(crate) fn is_pin_valid(&self) -> bool {
+        let s = self.tls_sha256_pin.trim();
+        s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    pub(crate) fn is_control_addr_valid(&self) -> bool {
+        let s = self.control_addr.trim();
+        !s.is_empty() && s.contains(':') && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    }
+}
+
+/// Separate secret store for the relay account bearer token (`relay-secret.json`, mode `0600` on Unix).
+///
+/// The bearer token MUST NEVER be stored in `app-config.json`, emitted in snapshots, written to
+/// logs, or included in exported diagnostic bundles.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RelaySecretStore {
+    pub(crate) bearer_token: String,
+}
+
+impl std::fmt::Debug for RelaySecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelaySecretStore")
+            .field("has_token", &self.has_token())
+            .finish()
+    }
+}
+
+impl RelaySecretStore {
+    pub(crate) fn path() -> PathBuf {
+        Self::path_in(&data_dir())
+    }
+
+    pub(crate) fn path_in(dir: &Path) -> PathBuf {
+        dir.join("relay-secret.json")
+    }
+
+    pub(crate) fn has_token(&self) -> bool {
+        let s = self.bearer_token.trim();
+        !s.is_empty() && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    }
+
+    pub(crate) fn load() -> Result<Self, String> {
+        Self::load_from(&Self::path()).map_err(|err| format!("读取中继凭据失败，{err}"))
+    }
+
+    pub(crate) fn load_from(path: &Path) -> std::io::Result<Self> {
+        let raw = match fs::read(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err),
+        };
+        let mut store: Self = serde_json::from_slice(&raw)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        store.bearer_token = store.bearer_token.trim().to_owned();
+        Ok(store)
+    }
+
+    pub(crate) fn save(&self) -> Result<(), String> {
+        self.save_to(&Self::path())
+    }
+
+    pub(crate) fn save_to(&self, path: &Path) -> Result<(), String> {
+        let trimmed = self.bearer_token.trim();
+        if trimmed.is_empty() {
+            return match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(format!("清理中继凭据文件失败: {err}")),
+            };
+        }
+        let payload = Self {
+            bearer_token: trimmed.to_owned(),
+        };
+        let body =
+            serde_json::to_string_pretty(&payload).map_err(|e| format!("序列化中继凭据失败: {e}"))?;
+        write_atomic(path, body.as_bytes()).map_err(|e| format!("写入中继凭据失败: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("设置中继凭据文件权限失败: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Replaces any accidental occurrence of `token` in a log or error string with `[REDACTED]`.
+pub(crate) fn redact_secret(text: &str, token: &str) -> String {
+    let secret = token.trim();
+    if secret.len() < 4 || !text.contains(secret) {
+        return text.to_owned();
+    }
+    text.replace(secret, "[REDACTED]")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct AppConfig {
@@ -66,6 +204,8 @@ pub(crate) struct AppConfig {
     /// Peer keys (normalized peer fingerprint, falling back to device ID) configured for Stage 2
     /// virtual edge slide-in (`CrossingMode::SlideScreen`).
     pub(crate) slide_screen_peers: Vec<String>,
+    /// WAN relay connection settings (secret bearer token is stored separately in `relay-secret.json`).
+    pub(crate) relay: RelayConfig,
 }
 
 impl Default for AppConfig {
@@ -100,6 +240,7 @@ impl Default for AppConfig {
             skipped_update_version: None,
             win_elevated_input: false,
             slide_screen_peers: Vec::new(),
+            relay: RelayConfig::default(),
         }
     }
 }
@@ -169,9 +310,13 @@ impl AppConfig {
             ] {
                 changed |= fields.remove(key).is_some();
             }
+            if let Some(relay_obj) = fields.get_mut("relay").and_then(serde_json::Value::as_object_mut) {
+                changed |= relay_obj.remove("bearer_token").is_some();
+            }
         }
         let mut cfg: Self = serde_json::from_value(data)?;
         cfg.normalize_drawer();
+        cfg.relay.normalize();
         if cfg.device_id.trim().is_empty() {
             cfg.device_id = default_device_id();
         }
@@ -484,5 +629,117 @@ mod tests {
         assert!(reloaded.set_slide_screen_peer("mac-mini", Some("aa11-bb22-cc33"), false));
         assert!(reloaded.slide_screen_peers.is_empty());
         assert!(!reloaded.is_slide_screen_peer("mac-mini", Some("aa11-bb22-cc33")));
+    }
+
+    #[test]
+    fn relay_config_defaults_normalize_and_never_stores_bearer_token_in_app_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-config.json");
+        let space = dir.path().join("space.json");
+
+        // Even if an external editor injects `bearer_token` inside `relay`, load_from scrubs it.
+        let injected = serde_json::json!({
+            "device_id": "studio-mac",
+            "relay": {
+                "enabled": true,
+                "mode": "CUSTOM",
+                "control_addr": " 168.107.59.157:44781 ",
+                "tls_sha256_pin": " AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB ",
+                "node_name": " Oracle Tokyo ",
+                "bearer_token": "super-secret-do-not-store",
+                "on_demand_only": false,
+                "sync_clipboard_over_wan": false,
+                "auto_upgrade_lan": true
+            }
+        });
+        fs::write(&path, injected.to_string()).unwrap();
+
+        let cfg = AppConfig::load_from(&path, &space).unwrap();
+        assert!(cfg.relay.enabled);
+        assert_eq!(cfg.relay.mode, "custom");
+        assert_eq!(cfg.relay.control_addr, "168.107.59.157:44781");
+        assert_eq!(
+            cfg.relay.tls_sha256_pin,
+            "aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb"
+        );
+        assert!(cfg.relay.is_pin_valid());
+        assert_eq!(cfg.relay.node_name, "Oracle Tokyo");
+        assert!(!cfg.relay.on_demand_only);
+        assert!(!cfg.relay.sync_clipboard_over_wan);
+        assert!(cfg.relay.auto_upgrade_lan);
+
+        let disk_text = fs::read_to_string(&path).unwrap();
+        assert!(
+            !disk_text.contains("bearer_token") && !disk_text.contains("super-secret-do-not-store"),
+            "app-config.json must never contain bearer_token: {disk_text}"
+        );
+
+        let def = RelayConfig::default();
+        assert!(!def.enabled);
+        assert_eq!(def.mode, "custom");
+        assert!(def.on_demand_only);
+        assert!(def.sync_clipboard_over_wan);
+        assert!(def.auto_upgrade_lan);
+    }
+
+    #[test]
+    fn relay_secret_store_roundtrip_permissions_redaction_and_data_dir_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_path = RelaySecretStore::path_in(dir.path());
+        assert_eq!(RelaySecretStore::path(), data_dir().join("relay-secret.json"));
+        assert_eq!(RelaySecretStore::path().parent(), AppConfig::path().parent());
+
+        // Missing file loads cleanly as empty store.
+        let empty = RelaySecretStore::load_from(&secret_path).unwrap();
+        assert!(!empty.has_token());
+        assert_eq!(empty.bearer_token, "");
+
+        // Save atomically, verify 0600 permissions on Unix, and verify Debug redaction.
+        let token = "tok_live_9876543210abcdef";
+        let store = RelaySecretStore {
+            bearer_token: format!("  {token}  "),
+        };
+        let dbg = format!("{store:?}");
+        assert!(!dbg.contains(token), "Debug output leaked bearer token: {dbg}");
+        assert!(dbg.contains("has_token: true"));
+
+        store.save_to(&secret_path).unwrap();
+        assert!(secret_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "relay-secret.json must have 0600 permissions on Unix");
+        }
+
+        let loaded = RelaySecretStore::load_from(&secret_path).unwrap();
+        assert!(loaded.has_token());
+        assert_eq!(loaded.bearer_token, token);
+
+        // Redaction helper scrubs bearer token from arbitrary error strings.
+        assert_eq!(
+            redact_secret(&format!("auth failed for {token} at relay"), token),
+            "auth failed for [REDACTED] at relay"
+        );
+
+        // Saving empty token removes the secret file cleanly.
+        RelaySecretStore::default().save_to(&secret_path).unwrap();
+        assert!(!secret_path.exists());
+        assert!(!RelaySecretStore::load_from(&secret_path).unwrap().has_token());
+
+        // Verify isolation under custom data directory via child process UNBEZEL_HOME.
+        let isolated = tempfile::tempdir().unwrap();
+        let iso_path = RelaySecretStore::path_in(isolated.path());
+        assert_ne!(iso_path, secret_path);
+        RelaySecretStore {
+            bearer_token: "isolated_tok_abc123".to_owned(),
+        }
+        .save_to(&iso_path)
+        .unwrap();
+        assert_eq!(
+            RelaySecretStore::load_from(&iso_path).unwrap().bearer_token,
+            "isolated_tok_abc123"
+        );
+        assert!(!secret_path.exists());
     }
 }

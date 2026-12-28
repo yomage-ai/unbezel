@@ -220,6 +220,10 @@ impl PersonalSpace {
         self.state.borrow().failed
     }
 
+    pub(crate) fn local_fingerprint(&self) -> PeerFingerprint {
+        self.identity.fingerprint()
+    }
+
     pub fn joined(&self) -> bool {
         self.state.borrow().active(&self.owner)
     }

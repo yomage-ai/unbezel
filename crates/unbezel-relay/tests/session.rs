@@ -22,8 +22,8 @@ use unbezel_proto::{
 use unbezel_relay::{Binding, Grant, Stats};
 use unbezel_relay_proto::{MAX_PACKET, MTU, Ticket};
 use unbezel_runtime::{
-    DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig, UspStreamRequest,
-    personal::PersonalSpace, split_platform_bundle,
+    DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig, HubNotification, UspCaptureMode,
+    UspStreamMode, UspStreamRequest, personal::PersonalSpace, split_platform_bundle,
 };
 use unbezel_transport::{
     NodeIdentity, PeerSession, PersonalLink, QuicConfig, QuicNode, TransportError, TrustStore,
@@ -78,6 +78,7 @@ impl Device {
         cfg.personal_space = Some(self.space.clone());
         cfg.poll_local_clipboard = false;
         cfg.local_fingerprint = self.node.fingerprint().full_hex();
+        cfg.usp_capture_mode = UspCaptureMode::Synthetic;
         cfg.permission_policy.file_write = true;
         cfg.permission_policy.allowed_file_roots = vec![self.dir.path().display().to_string()];
         let hub =
@@ -170,6 +171,7 @@ impl Pair {
         (self.devices, [ab, ba])
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn exercise(
         self,
         relay: SocketAddr,
@@ -183,7 +185,7 @@ impl Pair {
         };
         left.send_datagram(&ping).unwrap();
         assert_eq!(right.recv_datagram().await.unwrap(), ping);
-        let (a, mac_mock) = devices[0].hub(left.clone());
+        let (mut a, mac_mock) = devices[0].hub(left.clone());
         let (b, win_mock) = devices[1].hub(right);
         let (mac, win) = (a.client(), b.client());
         let (remote, local) = tokio::try_join!(
@@ -245,12 +247,38 @@ impl Pair {
             .unwrap();
         assert_eq!((shot.width, shot.height), (160, 90));
         assert!(shot.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-        // A screenshot uses QUIC. Live video must wait for a separately authorized route.
-        let err = mac
-            .start_usp_stream(Some(DeviceId::new("win")), UspStreamRequest::default())
+        // Without a separate UBR3 media control endpoint, live USP video falls back cleanly to
+        // QUIC datagrams inside the authorized relayed session (zero raw UDP to the relay IP).
+        let stream_id = mac
+            .start_usp_stream(
+                Some(DeviceId::new("win")),
+                UspStreamRequest {
+                    request_id: u64::from(marker),
+                    mode: UspStreamMode::SharpDesktop,
+                    max_width: 320,
+                    target_fps: 30,
+                    display_index: 0,
+                    enable_audio: false,
+                },
+            )
             .await
-            .unwrap_err();
-        assert!(err.contains("platform_unsupported"));
+            .expect("relayed USP stream should use QuicDatagramFallback");
+        let frame = timeout(Duration::from_secs(6), async {
+            while let Some(note) = a.notifications.recv().await {
+                if let HubNotification::UspStreamFrame(frame) = note
+                    && frame.session_id == stream_id
+                {
+                    return frame;
+                }
+            }
+            panic!("hub notification channel closed before USP frame arrived");
+        })
+        .await
+        .expect("timed out waiting for relayed QUIC fallback USP frame");
+        assert!(frame.telemetry.quic_fallback, "{:?}", frame.telemetry);
+        assert!(!frame.telemetry.relay_active, "{:?}", frame.telemetry);
+        mac.stop_usp_stream(Some(stream_id), Some("done".to_owned()))
+            .unwrap();
         let src = devices[0].dir.path().join("input");
         let dst = devices[1].dir.path().join("output");
         let mut bytes = vec![0; 256 * 1024];

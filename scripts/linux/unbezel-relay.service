@@ -1,0 +1,39 @@
+[Unit]
+Description=Unbezel Production Multi-Core UDP Relay Server (UBR3 + TLS 1.3)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=unbezel-relay
+Group=unbezel-relay
+StateDirectory=unbezel-relay
+ConfigurationDirectory=unbezel-relay
+ExecStart=/usr/local/bin/unbezel-relay node \
+    --udp-listen 0.0.0.0:44780 \
+    --control-listen 0.0.0.0:44781 \
+    --metrics-listen 127.0.0.1:9100 \
+    --workers 1 \
+    --max-circuits 8192 \
+    --ttl-secs 3600 \
+    --pps 200000 \
+    --bps 250000000 \
+    --allowance-bytes 107374182400 \
+    --token-file /etc/unbezel-relay/tokens.conf \
+    --tls-self-signed-dir /var/lib/unbezel-relay/tls
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

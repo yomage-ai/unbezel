@@ -24,16 +24,16 @@ const UDP_SOCKET_BUFFER_TARGETS: [usize; 5] = [
 ];
 
 /// Maximum datagrams drained per batch when GRO or Windows requires 64 KiB buffers.
-const RX_BATCH_GRO: usize = 32;
+pub(crate) const RX_BATCH_GRO: usize = 32;
 
 /// Maximum coalesced payload per GSO/`sendmsg_x` transmit (stays under IPv4/UDP 64 KiB cap).
 const MAX_GSO_PAYLOAD_BYTES: usize = 60 * 1024;
 
 /// Maximum items processed per bitmask-grouped TX chunk.
-const TX_GROUP_CHUNK: usize = 64;
+pub(crate) const TX_GROUP_CHUNK: usize = 64;
 
 /// Idle poll slice when no wake pipe is attached (`run_blocking(&AtomicBool)` or Windows).
-const IDLE_POLL_SLICE: Duration = Duration::from_millis(20);
+pub(crate) const IDLE_POLL_SLICE: Duration = Duration::from_millis(20);
 
 /// Upper bound on any single `poll` timeout (matches `Config::ttl_secs` max of 3600 s).
 #[cfg(unix)]
@@ -42,14 +42,32 @@ const MAX_POLL_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Sample dispatch latency on the first forwarded batch/packet and every 32nd thereafter.
 const HISTOGRAM_SAMPLE_MASK: u64 = 31;
 
+/// Monomorphized accounting hook shared between static [`Router`] and production [`DynamicRouter`].
+pub(crate) trait SendRecorder {
+    fn record_ok(&mut self, payload_len: usize);
+    fn record_result(&mut self, budget_idx: usize, payload_len: usize, ok: bool);
+}
+
+impl SendRecorder for Router {
+    #[inline]
+    fn record_ok(&mut self, payload_len: usize) {
+        self.record_send_ok(payload_len);
+    }
+
+    #[inline]
+    fn record_result(&mut self, budget_idx: usize, payload_len: usize, ok: bool) {
+        self.record_send_result(budget_idx, payload_len, ok);
+    }
+}
+
 /// Compact zero-copy reference into the worker's RX buffer pool.
 #[derive(Clone, Copy)]
-struct PreparedPacket {
-    dest: SocketAddr,
-    buf_idx: u16,
-    offset: u32,
-    len: u16,
-    budget_idx: u16,
+pub(crate) struct PreparedPacket {
+    pub(crate) dest: SocketAddr,
+    pub(crate) buf_idx: u16,
+    pub(crate) offset: u32,
+    pub(crate) len: u16,
+    pub(crate) budget_idx: u16,
 }
 
 #[derive(Debug)]
@@ -431,8 +449,8 @@ impl Worker {
 }
 
 /// Pre-allocated per-worker scratch buffers reused across all RX/TX batches (0 hot allocs).
-struct BatchScratch {
-    prepared: Vec<PreparedPacket>,
+pub(crate) struct BatchScratch {
+    pub(crate) prepared: Vec<PreparedPacket>,
     tx_buf: Vec<u8>,
     run_indices: Vec<usize>,
     #[cfg(target_os = "linux")]
@@ -440,7 +458,7 @@ struct BatchScratch {
 }
 
 impl BatchScratch {
-    fn new(batch: usize, max_gso: usize) -> Self {
+    pub(crate) fn new(batch: usize, max_gso: usize) -> Self {
         Self {
             prepared: Vec::with_capacity(batch.max(TX_GROUP_CHUNK)),
             tx_buf: if max_gso > 1 {
@@ -502,7 +520,11 @@ fn poll_readable(
 }
 
 #[inline]
-fn record_sample_latency(started: Instant, histogram: &mut [u64; 1025], sampled: &mut u64) {
+pub(crate) fn record_sample_latency(
+    started: Instant,
+    histogram: &mut [u64; 1025],
+    sampled: &mut u64,
+) {
     let idx = *sampled;
     *sampled = idx.wrapping_add(1);
     if (idx & HISTOGRAM_SAMPLE_MASK) == 0 {
@@ -511,8 +533,23 @@ fn record_sample_latency(started: Instant, histogram: &mut [u64; 1025], sampled:
     }
 }
 
+pub(crate) fn compute_p99_us(histogram: &[u64; 1025]) -> Option<u64> {
+    let rank = (histogram.iter().sum::<u64>() * 99).div_ceil(100);
+    if rank == 0 {
+        return None;
+    }
+    let mut count = 0;
+    histogram
+        .iter()
+        .position(|n| {
+            count += n;
+            count >= rank
+        })
+        .map(|i| i as u64)
+}
+
 #[inline]
-fn send_single(socket: &UdpSocket, dest: SocketAddr, body: &[u8]) -> bool {
+pub(crate) fn send_single(socket: &UdpSocket, dest: SocketAddr, body: &[u8]) -> bool {
     socket.send_to(body, dest).is_ok_and(|sent| sent == body.len())
 }
 
@@ -523,20 +560,20 @@ fn item_payload<'a>(buffers: &'a [IoSliceMut<'_>], item: PreparedPacket) -> &'a 
     &buffers[usize::from(item.buf_idx)][start..end]
 }
 
-fn flush_prepared_batch(
+pub(crate) fn flush_prepared_batch<R: SendRecorder>(
     udp: &UdpSocketState,
     socket: &UdpSocket,
     buffers: &[IoSliceMut<'_>],
     max_gso: &mut usize,
     scratch: &mut BatchScratch,
-    router: &mut Router,
+    router: &mut R,
 ) {
     for chunk in scratch.prepared.chunks(TX_GROUP_CHUNK) {
         if chunk.len() == 1 {
             let item = chunk[0];
             let payload = item_payload(buffers, item);
             let ok = send_single(socket, item.dest, payload);
-            router.record_send_result(usize::from(item.budget_idx), payload.len(), ok);
+            router.record_result(usize::from(item.budget_idx), payload.len(), ok);
             continue;
         }
 
@@ -612,7 +649,7 @@ fn flush_prepared_batch(
                 }
                 let payload = item_payload(buffers, first_item);
                 let ok = send_single(socket, dest, payload);
-                router.record_send_result(usize::from(first_item.budget_idx), payload.len(), ok);
+                router.record_result(usize::from(first_item.budget_idx), payload.len(), ok);
                 continue;
             }
 
@@ -638,7 +675,7 @@ fn flush_prepared_batch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn send_coalesced_run(
+fn send_coalesced_run<R: SendRecorder>(
     udp: &UdpSocketState,
     socket: &UdpSocket,
     buffers: &[IoSliceMut<'_>],
@@ -648,7 +685,7 @@ fn send_coalesced_run(
     max_gso: &mut usize,
     run_indices: &[usize],
     tx_buf: &mut Vec<u8>,
-    router: &mut Router,
+    router: &mut R,
 ) {
     tx_buf.clear();
     for &idx in run_indices {
@@ -663,7 +700,7 @@ fn send_coalesced_run(
     };
     if udp.try_send(socket.into(), &transmit).is_ok() {
         for &idx in run_indices {
-            router.record_send_ok(usize::from(chunk[idx].len));
+            router.record_ok(usize::from(chunk[idx].len));
         }
     } else {
         // On Linux, `quinn-udp` dynamically drops `max_gso_segments()` to 1 on
@@ -675,7 +712,7 @@ fn send_coalesced_run(
             let item = chunk[idx];
             let payload = item_payload(buffers, item);
             let ok = send_single(socket, dest, payload);
-            router.record_send_result(usize::from(item.budget_idx), payload.len(), ok);
+            router.record_result(usize::from(item.budget_idx), payload.len(), ok);
         }
     }
 }
@@ -696,12 +733,12 @@ fn has_dest_remaining(chunk: &[PreparedPacket], mut mask: u64, dest: SocketAddr)
 /// Zero-copy Linux `sendmmsg` flush for heterogeneous-destination singletons.
 /// References the RX pool directly via `IoSlice` with zero payload copying or heap allocation.
 #[cfg(target_os = "linux")]
-fn flush_singletons_sendmmsg(
+fn flush_singletons_sendmmsg<R: SendRecorder>(
     socket: &UdpSocket,
     buffers: &[IoSliceMut<'_>],
     chunk: &[PreparedPacket],
     singletons: &[usize],
-    router: &mut Router,
+    router: &mut R,
 ) {
     use std::io::IoSlice;
 
@@ -711,7 +748,7 @@ fn flush_singletons_sendmmsg(
         let item = chunk[singletons[0]];
         let payload = item_payload(buffers, item);
         let ok = send_single(socket, item.dest, payload);
-        router.record_send_result(usize::from(item.budget_idx), payload.len(), ok);
+        router.record_result(usize::from(item.budget_idx), payload.len(), ok);
         return;
     }
 
@@ -753,11 +790,11 @@ fn flush_singletons_sendmmsg(
         let item = chunk[idx];
         let expected_len = usize::from(item.len);
         let ok = i < sent && hdrs[i].bytes_sent() == expected_len;
-        router.record_send_result(usize::from(item.budget_idx), expected_len, ok);
+        router.record_result(usize::from(item.budget_idx), expected_len, ok);
     }
 }
 
-fn tune_socket_buffers(udp: &UdpSocketState, socket: &UdpSocket) {
+pub(crate) fn tune_socket_buffers(udp: &UdpSocketState, socket: &UdpSocket) {
     for target in UDP_SOCKET_BUFFER_TARGETS {
         if udp.set_recv_buffer_size(socket.into(), target).is_ok() {
             break;

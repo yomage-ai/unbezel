@@ -3,8 +3,10 @@
 //! verified pairing approval, and remote AI control for `unbezel-app`.
 
 mod personal;
+mod relay;
 mod tea;
 mod updates;
+pub(crate) use relay::{SecretRelayToken, SecretRelayUri};
 use unbezel_runtime::personal::updates::UpdateTarget;
 use updates::Requester;
 
@@ -38,11 +40,11 @@ use unbezel_proto::{
     APP_VERSION, AgentAction, AgentKeyboardAction, AgentPointerAction, ButtonState, CallerIdentity,
     CallerKind, CirclePreset, CommandOutcome, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole,
     DeviceUpdateStatus, Edge, FocusReason, ImageFormat, KeyCode, MouseButton, PROTOCOL_VERSION,
-    PayloadId, PayloadKind, PeerAccessPolicy, PeerRelation, PermissionPolicy, Platform,
+    PayloadId, PayloadKind, PermissionPolicy, Platform,
     RemoteCommandRequest, ScreenCaptureRequest, ScreenRegion, UpdateStage, UpdateTriggerRequest,
 };
 use unbezel_runtime::{
-    AppIpcRequest, CrossingMode, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState,
+    AppIpcRequest, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState,
     DeskHubClient, DeskHubRuntime, DiagnosticBundleInput, DiagnosticsSnapshot, HubCommand,
     HubConfig, HubNotification, HubPeerSnapshot, IpcCommand, IpcServerGuard, PeerBundleSection,
     StreamTelemetrySnapshot, TraceStatus, UnbezelLogStore, UspStreamMode, UspStreamRequest,
@@ -271,6 +273,7 @@ pub(crate) enum UiPushEvent {
     OpenUpdateDialog,
     QuitForUpdate,
     OtpHud(OtpHudEvent),
+    CopyRelayUri(SecretRelayUri),
     EdgeApproach {
         device_id: String,
         edge: Edge,
@@ -616,6 +619,30 @@ pub(crate) enum UiCommand {
         allow_remote_update: Option<bool>,
         update_manifest_url: Option<String>,
     },
+    SaveRelayConfig {
+        enabled: Option<bool>,
+        mode: Option<String>,
+        control_addr: Option<String>,
+        tls_sha256_pin: Option<String>,
+        node_name: Option<String>,
+        bearer_token: Option<SecretRelayToken>,
+        on_demand_only: Option<bool>,
+        sync_clipboard_over_wan: Option<bool>,
+        auto_upgrade_lan: Option<bool>,
+    },
+    ImportRelayUri {
+        uri: SecretRelayUri,
+    },
+    CopyRelayUri,
+    TestRelayConnection {
+        control_addr: Option<String>,
+        tls_sha256_pin: Option<String>,
+        bearer_token: Option<SecretRelayToken>,
+    },
+    ConnectPeerViaRelay {
+        fingerprint: String,
+        open_viewer: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -808,6 +835,21 @@ enum InternalEvent {
         status: WindowsElevatedInputStatus,
         result: Result<(), String>,
     },
+    RelayPresence {
+        presence_gen: u64,
+        event: unbezel_transport::RelayPresenceEvent,
+    },
+    RelayDialFinished {
+        session_gen: u64,
+        fp: String,
+        manual: bool,
+        result: Result<PeerSession, String>,
+    },
+    RelayProbeFinished {
+        probe_presence_gen: u64,
+        matches_active: bool,
+        report: unbezel_transport::RelayProbeReport,
+    },
     Hub(HubNotification),
 }
 
@@ -876,6 +918,7 @@ struct BackendState {
     update_in_flight: bool,
     update_channel: String,
     keep_warm_deadline: Option<(u64, time::Instant)>,
+    relay: relay::RelayState,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 }
 
@@ -1068,6 +1111,7 @@ async fn run_backend(
         update_in_flight: false,
         update_channel: "stable".into(),
         keep_warm_deadline: None,
+        relay: relay::RelayState::load(),
         internal_tx,
     };
 
@@ -1083,6 +1127,7 @@ async fn run_backend(
     let mut update_tick = background_update_timer(time::Instant::now());
 
     st.refresh_personal();
+    st.reconcile_relay_client();
     st.push_diag_log(
         "info",
         "app",
@@ -1135,6 +1180,7 @@ async fn run_backend(
             }
             _ = reconnect_tick.tick() => {
                 st.drive_personal();
+                st.drive_relay().await;
                 st.drive_tables();
                 if reports != st.personal.report_revision() {
                     reports = st.personal.report_revision();
@@ -1201,6 +1247,7 @@ impl BackendState {
                     cfg.table_drawer_edge = self.tea.drawer_edge(&self.config);
                     cfg.engine_config.resistance.dwell_ms = self.edge_dwell_ms;
                     cfg.log_store = Some(Arc::clone(&self.log_store));
+                    cfg.wan_relay_control = self.build_relay_endpoint();
                     match DeskHubRuntime::spawn(self.local_device.clone(), services, rx, cfg) {
                         Ok(mut handle) => {
                             let client = handle.client();
@@ -1628,14 +1675,14 @@ impl BackendState {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| self.peer_fingerprint_for_device(device_id));
-        let mode = if self
-            .config
-            .is_slide_screen_peer(device_id, resolved_fp.as_deref())
-        {
-            CrossingMode::SlideScreen
-        } else {
-            CrossingMode::Physical
-        };
+        let via_relay = self.connected_peers.iter().any(|p| {
+            p.connected && p.device.id.as_str() == device_id && p.connection_path.is_relay()
+        }) || resolved_fp.as_deref().is_some_and(|f| {
+            self.relay
+                .relayed_fps
+                .contains(&f.to_ascii_lowercase())
+        });
+        let mode = self.effective_crossing_mode(device_id, resolved_fp.as_deref(), via_relay);
         let _ = hub.set_peer_crossing_mode(DeviceId::new(device_id), mode);
     }
 
@@ -1727,6 +1774,9 @@ impl BackendState {
             "skipped_update_version": self.config.skipped_update_version,
             "local_update": self.local_update,
             "updates": self.updates(),
+            "relay": self.relay_settings_snapshot(),
+            "relay_status": self.relay.status,
+            "wan_peers": self.relay.wan_peers,
             "win_elevated_input": self.config.win_elevated_input,
             "win_elevated_busy": self.win_elevated_active_op.is_some(),
             "windows_elevated": windows_elevated_input_status(),
@@ -1859,6 +1909,7 @@ impl BackendState {
         self.peer_fingerprints.clear();
         self.peer_listener_gen.clear();
         self.parked_shelf.clear();
+        self.clear_relay_transient_state();
         self.local_device
             .id
             .as_str()
@@ -1925,19 +1976,19 @@ impl BackendState {
             self.peer_listener_gen.remove(&peer_id);
         }
         if let Some(ref hub) = self.hub_client {
-            self.tea.engine.attach(session.clone());
-            let mut policy = PeerAccessPolicy::for_relation(PeerRelation::Personal);
-            // Signed peers synchronize their own tables on an authenticated
-            // stream. Do not extend legacy grants to newly paired devices.
-            policy.shared_table = false;
-            // Apply per-peer isolation/role policy BEFORE AddPeer so Pocket role and
-            // clipboard isolation are active from the very first frame.
-            let _ = hub.set_peer_policy(DeviceId::new(peer_id.as_str()), policy);
-            let mode = if self.config.is_slide_screen_peer(&peer_id, Some(&fp)) {
-                CrossingMode::SlideScreen
+            let via_relay = session.via_relay();
+            let fp_lower = fp.to_ascii_lowercase();
+            if via_relay {
+                self.relay.relayed_fps.insert(fp_lower);
             } else {
-                CrossingMode::Physical
-            };
+                self.relay.relayed_fps.remove(&fp_lower);
+            }
+            self.tea.engine.attach(session.clone());
+            let policy = self.build_personal_peer_policy(via_relay);
+            // Apply per-peer isolation/role policy BEFORE AddPeer so Pocket role and
+            // clipboard isolation (including sync_clipboard_over_wan) are active from frame 0.
+            let _ = hub.set_peer_policy(DeviceId::new(peer_id.as_str()), policy);
+            let mode = self.effective_crossing_mode(&peer_id, Some(&fp), via_relay);
             let _ = hub.set_peer_crossing_mode(DeviceId::new(peer_id.as_str()), mode);
             let _ = hub.send(HubCommand::AddPeer {
                 session,
@@ -2257,6 +2308,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             };
             let connected_count = st.connected_peers.len();
             let proxy = st.proxy.clone();
+            let relay_secret_for_scrub = st.relay.secret.bearer_token.clone();
             tokio::spawn(async move {
                 let emit_json = |kind: &str, payload: Value| {
                     let msg = json!({ "type": kind, "data": payload });
@@ -2275,7 +2327,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 };
                 let dest_path = handle.path().to_path_buf();
 
-                let (local_diagnostics, local_logs, trace_status, trace_samples) =
+                let (local_diagnostics, mut local_logs, trace_status, trace_samples) =
                     if let Some(ref hub) = hub_opt {
                         let mut diag = hub
                             .diagnostics()
@@ -2299,6 +2351,12 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                         diag.log_file_path = log_store.file_path().map(|p| p.display().to_string());
                         (diag, log_store.recent(500), TraceStatus::default(), Vec::new())
                     };
+                if !relay_secret_for_scrub.trim().is_empty() {
+                    for entry in &mut local_logs {
+                        entry.message =
+                            crate::config::redact_secret(&entry.message, &relay_secret_for_scrub);
+                    }
+                }
 
                 let mut peers = Vec::with_capacity(peer_ids.len());
                 if let Some(ref hub) = hub_opt {
@@ -3740,6 +3798,53 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 st.push_state();
             }
         }
+        UiCommand::SaveRelayConfig {
+            enabled,
+            mode,
+            control_addr,
+            tls_sha256_pin,
+            node_name,
+            bearer_token,
+            on_demand_only,
+            sync_clipboard_over_wan,
+            auto_upgrade_lan,
+        } => {
+            st.handle_save_relay_config(
+                enabled,
+                mode,
+                control_addr,
+                tls_sha256_pin,
+                node_name,
+                bearer_token,
+                on_demand_only,
+                sync_clipboard_over_wan,
+                auto_upgrade_lan,
+            );
+        }
+        UiCommand::ImportRelayUri { uri } => {
+            st.handle_import_relay_uri(&uri);
+        }
+        UiCommand::CopyRelayUri => {
+            st.handle_copy_relay_uri();
+        }
+        UiCommand::TestRelayConnection {
+            control_addr,
+            tls_sha256_pin,
+            bearer_token,
+        } => {
+            st.handle_test_relay_connection(
+                control_addr.as_deref(),
+                tls_sha256_pin.as_deref(),
+                bearer_token.as_ref(),
+            );
+        }
+        UiCommand::ConnectPeerViaRelay {
+            fingerprint,
+            open_viewer,
+        } => {
+            st.connect_peer_via_relay(fingerprint, open_viewer, true)
+                .await;
+        }
     }
 }
 
@@ -4731,6 +4836,51 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             st.push_state();
             st.push_permissions();
         }
+        InternalEvent::RelayPresence {
+            presence_gen,
+            event,
+        } => {
+            st.handle_relay_presence_event(presence_gen, event).await;
+        }
+        InternalEvent::RelayDialFinished {
+            session_gen,
+            fp,
+            manual,
+            result,
+        } => {
+            if session_gen != st.session_gen {
+                if let Ok(session) = result {
+                    session.close("stale relay session");
+                }
+                return;
+            }
+            match result {
+                Ok(session) => {
+                    st.finish_relay_dial_success(&fp);
+                    Box::pin(handle_internal_event(
+                        st,
+                        InternalEvent::PersonalReady {
+                            session_gen,
+                            listener_gen: None,
+                            manual: false,
+                            dial: None,
+                            result: Ok(session),
+                        },
+                    ))
+                    .await;
+                }
+                Err(err) => {
+                    st.finish_relay_dial_error(&fp, manual, &err);
+                }
+            }
+        }
+        InternalEvent::RelayProbeFinished {
+            probe_presence_gen,
+            matches_active,
+            report,
+        } => {
+            st.handle_relay_probe_finished(probe_presence_gen, matches_active, &report);
+        }
         InternalEvent::Hub(note) => match note {
             HubNotification::PeerConnected(snap) => {
                 if !snap.fingerprint.trim().is_empty() {
@@ -4795,6 +4945,12 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 }
                 st.peer_fingerprints = active_fps;
                 st.connected_peers = peers;
+                st.relay.relayed_fps.retain(|fp| {
+                    st.connected_peers
+                        .iter()
+                        .any(|p| p.connected && p.fingerprint.eq_ignore_ascii_case(fp))
+                });
+                st.sync_all_peer_policies();
                 st.sync_all_peer_slide_modes();
                 st.peer_listener_gen.retain(|id, _| {
                     st.connected_peers
@@ -4810,6 +4966,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     st.local_device.id.as_str().clone_into(&mut st.active_focus);
                 }
                 st.push_state();
+                st.flush_pending_open_viewer();
             }
             HubNotification::FocusChanged(f) => {
                 f.active_device.as_str().clone_into(&mut st.active_focus);
@@ -6111,6 +6268,7 @@ mod tests {
             origin_y_mm: 0.0,
             rtt_ms: 1.5,
             connected: true,
+            connection_path: unbezel_transport::ConnectionPath::default(),
         }
     }
 

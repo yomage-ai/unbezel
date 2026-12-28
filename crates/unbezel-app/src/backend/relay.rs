@@ -1,0 +1,1300 @@
+//! WAN relay presence, on-demand/auto connect, inbound auto-answer, LAN auto-upgrade,
+//! connectivity probing, and profile URI import/export for `unbezel-app`.
+//!
+//! Security invariants:
+//! - Only already-paired, non-paused `PersonalSpace` members can connect or auto-answer over WAN.
+//! - WAN online peers NEVER enter `discovered` ("附近设备").
+//! - `bearer_token` is persisted exclusively in `RelaySecretStore` (`relay-secret.json`, mode 0600)
+//!   and is NEVER written to `app-config.json`, UI snapshots, logs, or diagnostic bundles.
+
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+
+use serde_json::json;
+use tokio::time;
+use unbezel_proto::{ClipboardIsolation, PeerAccessPolicy, PeerRelation};
+use unbezel_runtime::{CrossingMode, HubCommand, HubPeerSnapshot};
+use unbezel_transport::{
+    PeerFingerprint, PersonalLink, RelayControlEndpoint, RelayPresenceClient, RelayPresenceEvent,
+    RelayPresenceHandle, RelayProbeReport, RelayProfileUri, probe_relay_endpoint,
+};
+
+use crate::{
+    config::{RelaySecretStore, redact_secret},
+    state::{RelaySettingsSnapshot, RelayStatusSnapshot, WanPeerState},
+};
+
+use super::{BackendState, InternalEvent, UiPushEvent};
+
+const RELAY_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const RELAY_LEASE_TTL_SECS: u32 = 3600;
+const PENDING_VIEWER_TTL: Duration = Duration::from_secs(30);
+
+/// Redacted wrapper for bearer tokens passed in UI commands so raw secrets never appear in `Debug`.
+#[derive(Clone, Default)]
+pub(crate) struct SecretRelayToken(pub(crate) String);
+
+impl std::fmt::Debug for SecretRelayToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.trim().is_empty() {
+            f.write_str("SecretRelayToken(<empty>)")
+        } else {
+            f.write_str("SecretRelayToken([REDACTED])")
+        }
+    }
+}
+
+/// Redacted wrapper for `unbezel-relay://...` profile URIs containing an embedded bearer token.
+#[derive(Clone, Default)]
+pub(crate) struct SecretRelayUri(pub(crate) String);
+
+impl std::fmt::Debug for SecretRelayUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretRelayUri([REDACTED])")
+    }
+}
+
+pub(super) struct RelayRetry {
+    next: Option<time::Instant>,
+    failures: u32,
+}
+
+pub(super) struct RelayState {
+    pub(super) secret: RelaySecretStore,
+    presence_handle: Option<RelayPresenceHandle>,
+    presence_gen: u64,
+    presence_connected: bool,
+    pub(super) status: RelayStatusSnapshot,
+    online_fps: HashSet<String>,
+    pub(super) wan_peers: HashMap<String, WanPeerState>,
+    in_flight_dials: HashSet<String>,
+    auto_dial_attempts: HashMap<String, RelayRetry>,
+    pub(super) lan_upgrade_attempts: HashMap<String, RelayRetry>,
+    pending_open_viewer: HashMap<String, time::Instant>,
+    pub(super) last_probe: Option<RelayProbeReport>,
+    /// Tracks active peer fingerprints connected via relay (normalized lowercase full hex).
+    /// Also synchronized with authoritative `HubPeerSnapshot::connection_path` once available.
+    pub(super) relayed_fps: HashSet<String>,
+}
+
+impl RelayState {
+    pub(super) fn load() -> Self {
+        let secret = RelaySecretStore::load().unwrap_or_default();
+        Self {
+            secret,
+            presence_handle: None,
+            presence_gen: 0,
+            presence_connected: false,
+            status: RelayStatusSnapshot::default(),
+            online_fps: HashSet::new(),
+            wan_peers: HashMap::new(),
+            in_flight_dials: HashSet::new(),
+            auto_dial_attempts: HashMap::new(),
+            lan_upgrade_attempts: HashMap::new(),
+            pending_open_viewer: HashMap::new(),
+            last_probe: None,
+            relayed_fps: HashSet::new(),
+        }
+    }
+}
+
+impl BackendState {
+    pub(super) fn relay_settings_snapshot(&self) -> RelaySettingsSnapshot {
+        RelaySettingsSnapshot {
+            enabled: self.config.relay.enabled,
+            mode: self.config.relay.mode.clone(),
+            control_addr: self.config.relay.control_addr.clone(),
+            tls_sha256_pin: self.config.relay.tls_sha256_pin.clone(),
+            node_name: self.config.relay.node_name.clone(),
+            has_token: self.relay.secret.has_token(),
+            on_demand_only: self.config.relay.on_demand_only,
+            sync_clipboard_over_wan: self.config.relay.sync_clipboard_over_wan,
+            auto_upgrade_lan: self.config.relay.auto_upgrade_lan,
+        }
+    }
+
+    pub(super) fn build_relay_endpoint(&self) -> Option<RelayControlEndpoint> {
+        if !self.config.relay.enabled || self.config.relay.mode != "custom" {
+            return None;
+        }
+        let addr = self.config.relay.control_addr.trim();
+        let pin = self.config.relay.tls_sha256_pin.trim();
+        let token = self.relay.secret.bearer_token.trim();
+        if !self.config.relay.is_control_addr_valid()
+            || !self.config.relay.is_pin_valid()
+            || !self.relay.secret.has_token()
+        {
+            return None;
+        }
+        Some(RelayControlEndpoint {
+            control_addr: addr.to_owned(),
+            bearer_token: token.to_owned(),
+            tls_sha256_pin: pin.to_ascii_lowercase(),
+        })
+    }
+
+    pub(super) fn build_relay_endpoint_for_probe(
+        &self,
+        control_addr: Option<&str>,
+        tls_sha256_pin: Option<&str>,
+        bearer_token: Option<&str>,
+    ) -> Result<RelayControlEndpoint, String> {
+        let addr = control_addr
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.config.relay.control_addr.trim());
+        if addr.is_empty() || !addr.contains(':') || addr.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err("请填写有效的中继控制地址（格式如 host:44781，不能含空白或换行）".to_owned());
+        }
+        let pin = tls_sha256_pin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.config.relay.tls_sha256_pin.trim());
+        if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("TLS 证书 SHA-256 指纹需为 64 位十六进制字符".to_owned());
+        }
+        let token = bearer_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.relay.secret.bearer_token.trim());
+        if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err("请填写有效的账号访问凭据（不能含空白或换行），或先导入 unbezel-relay:// 链接".to_owned());
+        }
+        Ok(RelayControlEndpoint {
+            control_addr: addr.to_owned(),
+            bearer_token: token.to_owned(),
+            tls_sha256_pin: pin.to_ascii_lowercase(),
+        })
+    }
+
+    /// Returns whether a currently connected peer is routed over the WAN relay.
+    pub(super) fn is_connected_peer_relayed(&self, peer: &HubPeerSnapshot) -> bool {
+        if peer.connection_path.is_relay() {
+            return true;
+        }
+        let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
+        !fp_lower.is_empty() && self.relay.relayed_fps.contains(&fp_lower)
+    }
+
+    /// Builds the effective `PeerAccessPolicy` for a Personal Space peer, honoring
+    /// `sync_clipboard_over_wan` for relayed sessions.
+    pub(super) fn build_personal_peer_policy(&self, via_relay: bool) -> PeerAccessPolicy {
+        let mut policy = PeerAccessPolicy::for_relation(PeerRelation::Personal);
+        // Signed peers synchronize their own tables on an authenticated stream.
+        policy.shared_table = false;
+        if via_relay && !self.config.relay.sync_clipboard_over_wan {
+            policy.clipboard = ClipboardIsolation::ManualOnly;
+        }
+        policy
+    }
+
+    /// Resolves effective crossing mode: relayed peers default to `SlideScreen` so users never
+    /// accidentally push their mouse cursor across a physical edge into an absent remote monitor.
+    pub(super) fn effective_crossing_mode(
+        &self,
+        device_id: &str,
+        fingerprint: Option<&str>,
+        via_relay: bool,
+    ) -> CrossingMode {
+        if via_relay || self.config.is_slide_screen_peer(device_id, fingerprint) {
+            CrossingMode::SlideScreen
+        } else {
+            CrossingMode::Physical
+        }
+    }
+
+    /// Re-applies per-peer clipboard policies on all connected personal peers (e.g. after toggling
+    /// `sync_clipboard_over_wan`).
+    pub(super) fn sync_all_peer_policies(&self) {
+        let Some(ref hub) = self.hub_client else {
+            return;
+        };
+        for peer in &self.connected_peers {
+            if !peer.connected {
+                continue;
+            }
+            if !self.personal.allows(&peer.fingerprint.to_ascii_lowercase()) {
+                continue;
+            }
+            let via_relay = self.is_connected_peer_relayed(peer);
+            let policy = self.build_personal_peer_policy(via_relay);
+            let _ = hub.set_peer_policy(peer.device.id.clone(), policy);
+        }
+    }
+
+    /// Synchronizes the live relay control endpoint into `DeskHubRuntime`.
+    pub(super) fn sync_hub_relay_endpoint(&self) {
+        if let Some(ref hub) = self.hub_client {
+            let _ = hub.send(HubCommand::UpdateRelayEndpoint(self.build_relay_endpoint()));
+        }
+    }
+
+    /// Starts, restarts, or stops the background `RelayPresenceClient` to match `self.config.relay`.
+    pub(super) fn reconcile_relay_client(&mut self) {
+        if let Some(handle) = self.relay.presence_handle.take() {
+            handle.stop();
+        }
+        self.relay.presence_gen = self.relay.presence_gen.saturating_add(1);
+        self.relay.presence_connected = false;
+        self.relay.online_fps.clear();
+        self.relay.in_flight_dials.clear();
+        self.relay.auto_dial_attempts.clear();
+
+        self.sync_hub_relay_endpoint();
+        self.sync_all_peer_policies();
+
+        if !self.config.relay.enabled {
+            self.relay.status = RelayStatusSnapshot {
+                state: "disabled".to_owned(),
+                tls_rtt_ms: None,
+                udp_rtt_ms: None,
+                error: None,
+                online_peer_count: 0,
+            };
+            self.relay.wan_peers.clear();
+            return;
+        }
+
+        if self.config.relay.mode == "official" {
+            self.relay.status = RelayStatusSnapshot {
+                state: "unconfigured".to_owned(),
+                tls_rtt_ms: None,
+                udp_rtt_ms: None,
+                error: Some("官方云服务即将开放，请先选择「自建中继节点」".to_owned()),
+                online_peer_count: 0,
+            };
+            self.relay.wan_peers.clear();
+            return;
+        }
+
+        let Some(endpoint) = self.build_relay_endpoint() else {
+            let reason = if self.config.relay.control_addr.trim().is_empty() {
+                "请填写中继控制地址（如 host:44781）"
+            } else if !self.config.relay.is_pin_valid() {
+                "TLS 证书 SHA-256 指纹需为 64 位十六进制字符"
+            } else {
+                "请填写账号访问凭据，或粘贴 unbezel-relay:// 链接一键导入"
+            };
+            self.relay.status = RelayStatusSnapshot {
+                state: "unconfigured".to_owned(),
+                tls_rtt_ms: None,
+                udp_rtt_ms: None,
+                error: Some(reason.to_owned()),
+                online_peer_count: 0,
+            };
+            self.relay.wan_peers.clear();
+            return;
+        };
+
+        let (handle, mut rx) = RelayPresenceClient::spawn(endpoint, self.identity.fingerprint());
+        self.relay.presence_handle = Some(handle);
+        let presence_gen = self.relay.presence_gen;
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                if tx
+                    .send(InternalEvent::RelayPresence {
+                        presence_gen,
+                        event,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.relay.status = RelayStatusSnapshot {
+            state: "connecting".to_owned(),
+            tls_rtt_ms: None,
+            udp_rtt_ms: None,
+            error: None,
+            online_peer_count: 0,
+        };
+        self.relay.wan_peers.clear();
+    }
+
+    /// Recomputes `wan_peers` strictly as the intersection of `online_fps` with non-paused local
+    /// `PersonalSpace` members. WAN peers NEVER enter `self.discovered`.
+    pub(super) fn recompute_wan_peers(&mut self) {
+        let allowed_fps: HashSet<String> = if self.personal.is_blocked() || !self.personal.joined()
+        {
+            HashSet::new()
+        } else {
+            self.personal
+                .devices()
+                .into_iter()
+                .filter(|d| !d.paused)
+                .map(|d| d.fingerprint.trim().to_ascii_lowercase())
+                .filter(|fp| !fp.is_empty())
+                .collect()
+        };
+
+        self.relay
+            .in_flight_dials
+            .retain(|fp| allowed_fps.contains(fp));
+        self.relay
+            .auto_dial_attempts
+            .retain(|fp, _| allowed_fps.contains(fp));
+        self.relay
+            .pending_open_viewer
+            .retain(|fp, _| allowed_fps.contains(fp));
+
+        let mut next: HashMap<String, WanPeerState> = HashMap::new();
+        let mut online_personal = 0usize;
+        for fp in &allowed_fps {
+            let is_online = self.relay.online_fps.contains(fp);
+            if is_online {
+                online_personal += 1;
+            }
+            if self.relay.in_flight_dials.contains(fp) {
+                next.insert(
+                    fp.clone(),
+                    WanPeerState {
+                        status: "connecting".to_owned(),
+                        detail: None,
+                    },
+                );
+            } else if is_online {
+                if let Some(prev) = self.relay.wan_peers.get(fp)
+                    && prev.status == "failed"
+                {
+                    next.insert(fp.clone(), prev.clone());
+                } else {
+                    next.insert(
+                        fp.clone(),
+                        WanPeerState {
+                            status: "reachable".to_owned(),
+                            detail: None,
+                        },
+                    );
+                }
+            }
+        }
+        self.relay.wan_peers = next;
+        self.relay.status.online_peer_count = online_personal;
+    }
+
+    pub(super) fn clear_relay_transient_state(&mut self) {
+        self.relay.in_flight_dials.clear();
+        self.relay.auto_dial_attempts.clear();
+        self.relay.lan_upgrade_attempts.clear();
+        self.relay.pending_open_viewer.clear();
+        self.relay.relayed_fps.clear();
+        self.recompute_wan_peers();
+    }
+
+    pub(super) fn is_peer_connected_by_fp(&self, fp_lower: &str) -> bool {
+        self.connected_peers
+            .iter()
+            .any(|p| p.connected && p.fingerprint.eq_ignore_ascii_case(fp_lower))
+            || self
+                .peer_fingerprints
+                .values()
+                .any(|k| k.eq_ignore_ascii_case(fp_lower))
+    }
+
+    pub(super) fn is_peer_connected_direct_lan(&self, fp_lower: &str) -> bool {
+        self.connected_peers.iter().any(|p| {
+            p.connected
+                && p.fingerprint.eq_ignore_ascii_case(fp_lower)
+                && !self.is_connected_peer_relayed(p)
+        })
+    }
+
+    fn lan_addresses_for_fp(&self, fp_lower: &str) -> Option<Vec<String>> {
+        let short = PeerFingerprint::from_hex(fp_lower)?.short_code();
+        for card in self.discovered.values() {
+            if card.fingerprint.eq_ignore_ascii_case(&short) {
+                let mut addrs = vec![card.addr.clone()];
+                addrs.extend(card.addrs.iter().filter(|a| **a != card.addr).cloned());
+                if !addrs.is_empty() {
+                    return Some(addrs);
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) async fn handle_relay_presence_event(
+        &mut self,
+        presence_gen: u64,
+        event: RelayPresenceEvent,
+    ) {
+        if presence_gen != self.relay.presence_gen {
+            return;
+        }
+        match event {
+            RelayPresenceEvent::Connected { tls_rtt } => {
+                let rtt_ms = tls_rtt.as_secs_f64() * 1000.0;
+                self.relay.presence_connected = true;
+                "ready".clone_into(&mut self.relay.status.state);
+                self.relay.status.tls_rtt_ms = Some(rtt_ms);
+                self.relay.status.error = None;
+                self.push_diag_log(
+                    "ok",
+                    "relay",
+                    &format!("跨网中继节点已连接（TLS {rtt_ms:.1} ms）"),
+                );
+                self.push_state();
+            }
+            RelayPresenceEvent::OnlinePeers(fps) => {
+                let local_hex = self.identity.fingerprint().full_hex();
+                self.relay.online_fps = fps
+                    .into_iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| s.len() == 64 && !s.eq_ignore_ascii_case(&local_hex))
+                    .collect();
+                self.recompute_wan_peers();
+                self.push_state();
+            }
+            RelayPresenceEvent::IncomingRendezvous {
+                peer_fp,
+                purpose,
+                lease,
+            } => {
+                if purpose != "control" {
+                    return;
+                }
+                if !self.config.relay.enabled || self.reconnect_paused {
+                    return;
+                }
+                let fp_lower = peer_fp.trim().to_ascii_lowercase();
+                if self.personal.is_blocked() || !self.personal.allows(&fp_lower) {
+                    self.push_diag_log(
+                        "warn",
+                        "relay",
+                        "已拦截非个人空间或已暂停设备的跨网连接通知",
+                    );
+                    return;
+                }
+                let not_paused = self
+                    .personal
+                    .devices()
+                    .into_iter()
+                    .any(|d| !d.paused && d.fingerprint.eq_ignore_ascii_case(&fp_lower));
+                if !not_paused {
+                    return;
+                }
+                if self.is_peer_connected_direct_lan(&fp_lower)
+                    || self.relay.in_flight_dials.contains(&fp_lower)
+                {
+                    return;
+                }
+                let Some(expected_fp) = PeerFingerprint::from_hex(&fp_lower) else {
+                    return;
+                };
+                if !self.platform_ready {
+                    self.try_init_platform().await;
+                }
+                if self.hub_client.is_none() {
+                    return;
+                }
+                self.trust_store.sync_approved_codes(self.approved_codes());
+                let node = match self.ensure_client_node() {
+                    Ok(node) => node,
+                    Err(err) => {
+                        self.push_diag_log("warn", "relay", &format!("应答跨网连接失败：{err}"));
+                        return;
+                    }
+                };
+
+                self.relay.in_flight_dials.insert(fp_lower.clone());
+                self.relay.wan_peers.insert(
+                    fp_lower.clone(),
+                    WanPeerState {
+                        status: "connecting".to_owned(),
+                        detail: None,
+                    },
+                );
+                self.push_state();
+
+                let space = self.personal.clone();
+                let device = self.local_device.clone();
+                let tx = self.internal_tx.clone();
+                let session_gen = self.session_gen;
+                let secret_token = self.relay.secret.bearer_token.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let (session, _info) = node
+                            .resume_via_relay_lease(&lease, expected_fp, RELAY_DIAL_TIMEOUT)
+                            .await
+                            .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+                        if session.remote_device().id == device.id {
+                            session.close("duplicate device name");
+                            return Err("两台设备同名，请先修改其中一台的设备名".into());
+                        }
+                        space.admit(&session, &device).await?;
+                        Ok(session)
+                    }
+                    .await;
+                    let _ = tx.send(InternalEvent::RelayDialFinished {
+                        session_gen,
+                        fp: fp_lower,
+                        manual: false,
+                        result,
+                    });
+                });
+            }
+            RelayPresenceEvent::Disconnected(reason) => {
+                let safe = redact_secret(&reason, &self.relay.secret.bearer_token);
+                let lower = safe.to_ascii_lowercase();
+                let (state, friendly) = if lower.contains("401")
+                    || lower.contains("403")
+                    || lower.contains("unauthorized")
+                    || lower.contains("forbidden")
+                {
+                    (
+                        "auth_failed",
+                        "账号认证失败（HTTP 401/403），请检查访问凭据".to_owned(),
+                    )
+                } else if lower.contains("udp") {
+                    ("udp_blocked", format!("UDP 路径受阻：{safe}"))
+                } else if lower.contains("badsignature")
+                    || lower.contains("certificate")
+                    || lower.contains("pin")
+                {
+                    (
+                        "error",
+                        "TLS 证书指纹校验未通过，请核对 64 位 SHA-256 指纹".to_owned(),
+                    )
+                } else {
+                    ("error", format!("与中继节点断开，正在重连…（{safe}）"))
+                };
+                self.relay.presence_connected = false;
+                state.clone_into(&mut self.relay.status.state);
+                self.relay.status.tls_rtt_ms = None;
+                self.relay.status.error = Some(friendly.clone());
+                self.relay.online_fps.clear();
+                self.recompute_wan_peers();
+                self.push_diag_log("warn", "relay", &friendly);
+                self.push_state();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) async fn connect_peer_via_relay(
+        &mut self,
+        fingerprint: String,
+        open_viewer: bool,
+        manual: bool,
+    ) {
+        let fp_lower = fingerprint.trim().to_ascii_lowercase();
+        if fp_lower.is_empty() {
+            return;
+        }
+        if self.personal.is_blocked() || !self.personal.allows(&fp_lower) {
+            if manual {
+                self.push_toast(
+                    "warn",
+                    "无法跨网连接",
+                    "该设备未在有效个人空间名册中或已暂停。",
+                    None,
+                );
+            }
+            return;
+        }
+        let not_paused = self
+            .personal
+            .devices()
+            .into_iter()
+            .any(|d| !d.paused && d.fingerprint.eq_ignore_ascii_case(&fp_lower));
+        if !not_paused {
+            if manual {
+                self.push_toast("warn", "设备已暂停", "请先恢复该设备后再连接。", None);
+            }
+            return;
+        }
+
+        // If already connected, immediately open the remote viewer if requested.
+        if let Some(peer) = self
+            .connected_peers
+            .iter()
+            .find(|p| p.connected && p.fingerprint.eq_ignore_ascii_case(&fp_lower))
+        {
+            if open_viewer {
+                self.push_event(
+                    "open_remote_viewer",
+                    &json!({ "device_id": peer.device.id.as_str() }),
+                );
+            }
+            return;
+        }
+
+        let Some(endpoint) = self.build_relay_endpoint() else {
+            if manual {
+                self.push_toast(
+                    "warn",
+                    "跨网连接未就绪",
+                    "请先在「设置 → 跨网连接」完成节点配置并开启服务。",
+                    Some("relay"),
+                );
+            }
+            return;
+        };
+        let Some(expected_fp) = PeerFingerprint::from_hex(&fp_lower) else {
+            if manual {
+                self.push_toast("error", "设备指纹无效", "无法识别目标设备指纹。", None);
+            }
+            return;
+        };
+
+        if !self.platform_ready {
+            self.try_init_platform().await;
+        }
+        if self.hub_client.is_none() {
+            if manual {
+                self.push_toast(
+                    "warn",
+                    "桌面引擎尚未就绪",
+                    "请先完成系统权限授权后再连接远端设备。",
+                    Some("perms"),
+                );
+            }
+            return;
+        }
+
+        if open_viewer {
+            self.relay
+                .pending_open_viewer
+                .insert(fp_lower.clone(), time::Instant::now());
+        }
+        if self.relay.in_flight_dials.contains(&fp_lower) {
+            return;
+        }
+
+        self.trust_store.sync_approved_codes(self.approved_codes());
+        let node = match self.ensure_client_node() {
+            Ok(node) => node,
+            Err(err) => {
+                self.relay.pending_open_viewer.remove(&fp_lower);
+                if manual {
+                    self.push_toast("error", "无法发起跨网连接", &err, None);
+                }
+                return;
+            }
+        };
+
+        self.relay.in_flight_dials.insert(fp_lower.clone());
+        self.relay.wan_peers.insert(
+            fp_lower.clone(),
+            WanPeerState {
+                status: "connecting".to_owned(),
+                detail: None,
+            },
+        );
+        self.push_state();
+
+        let space = self.personal.clone();
+        let device = self.local_device.clone();
+        let tx = self.internal_tx.clone();
+        let session_gen = self.session_gen;
+        let secret_token = self.relay.secret.bearer_token.clone();
+        // Manual clicks force a fresh circuit so stale circuits never stall 1-click viewer opens;
+        // background auto-connect uses replace=false so simultaneous dials coalesce cleanly.
+        let replace = manual;
+
+        tokio::spawn(async move {
+            let result = async {
+                let (session, _info) = node
+                    .resume_via_public_relay(
+                        &endpoint,
+                        expected_fp,
+                        Some(RELAY_LEASE_TTL_SECS),
+                        replace,
+                        RELAY_DIAL_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+                if session.remote_device().id == device.id {
+                    session.close("duplicate device name");
+                    return Err("两台设备同名，请先修改其中一台的设备名".into());
+                }
+                space.admit(&session, &device).await?;
+                Ok(session)
+            }
+            .await;
+            let _ = tx.send(InternalEvent::RelayDialFinished {
+                session_gen,
+                fp: fp_lower,
+                manual,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn finish_relay_dial_error(&mut self, fp: &str, manual: bool, err: &str) {
+        self.relay.in_flight_dials.remove(fp);
+        self.relay.pending_open_viewer.remove(fp);
+        let safe = redact_secret(err, &self.relay.secret.bearer_token);
+        let friendly = format_relay_error(&safe);
+
+        let entry = self
+            .relay
+            .auto_dial_attempts
+            .entry(fp.to_owned())
+            .or_insert(RelayRetry {
+                next: None,
+                failures: 0,
+            });
+        let delay = (2_u64 << entry.failures.min(4)).min(30);
+        entry.failures = entry.failures.saturating_add(1);
+        entry.next = Some(time::Instant::now() + Duration::from_secs(delay));
+
+        self.relay.wan_peers.insert(
+            fp.to_owned(),
+            WanPeerState {
+                status: "failed".to_owned(),
+                detail: Some(friendly.clone()),
+            },
+        );
+        self.push_diag_log("warn", "relay", &format!("跨网连接失败：{friendly}"));
+        if manual {
+            self.push_toast("error", "跨网连接失败", &friendly, None);
+        }
+        self.push_state();
+    }
+
+    pub(super) fn finish_relay_dial_success(&mut self, fp: &str) {
+        self.relay.in_flight_dials.remove(fp);
+        self.relay.auto_dial_attempts.remove(fp);
+        self.relay.relayed_fps.insert(fp.to_owned());
+        if let Some(entry) = self.relay.wan_peers.get_mut(fp) {
+            "reachable".clone_into(&mut entry.status);
+            entry.detail = None;
+        }
+    }
+
+    /// Emits `open_remote_viewer` for any newly connected peer that had a 1-click viewer request.
+    pub(super) fn flush_pending_open_viewer(&mut self) {
+        if self.relay.pending_open_viewer.is_empty() {
+            return;
+        }
+        let now = time::Instant::now();
+        self.relay
+            .pending_open_viewer
+            .retain(|_, ts| now.saturating_duration_since(*ts) <= PENDING_VIEWER_TTL);
+        let mut to_open = Vec::new();
+        for peer in &self.connected_peers {
+            if !peer.connected {
+                continue;
+            }
+            let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
+            if self.relay.pending_open_viewer.remove(&fp_lower).is_some() {
+                to_open.push(peer.device.id.as_str().to_owned());
+            }
+        }
+        for device_id in to_open {
+            self.push_event("open_remote_viewer", &json!({ "device_id": device_id }));
+        }
+    }
+
+    /// Periodic relay scheduler (called every 500ms from `reconnect_tick`):
+    /// 1. Expires stale 1-click viewer requests.
+    /// 2. Auto-connects reachable WAN members when `!config.relay.on_demand_only`.
+    /// 3. Seamlessly upgrades relayed peers back to direct LAN when `config.relay.auto_upgrade_lan`
+    ///    is enabled, the peer is discovered on LAN, and no active input focus is held on it.
+    pub(super) async fn drive_relay(&mut self) {
+        let now = time::Instant::now();
+        self.relay
+            .pending_open_viewer
+            .retain(|_, ts| now.saturating_duration_since(*ts) <= PENDING_VIEWER_TTL);
+
+        if self.reconnect_paused
+            || self.hub_client.is_none()
+            || !self.personal.joined()
+            || self.personal.is_blocked()
+        {
+            return;
+        }
+
+        // 1. Auto-connect reachable WAN personal members when on_demand_only is disabled.
+        if self.config.relay.enabled
+            && !self.config.relay.on_demand_only
+            && self.build_relay_endpoint().is_some()
+        {
+            let candidates: Vec<String> = self
+                .personal
+                .devices()
+                .into_iter()
+                .filter(|d| !d.paused)
+                .map(|d| d.fingerprint.trim().to_ascii_lowercase())
+                .filter(|fp| {
+                    !fp.is_empty()
+                        && self.relay.online_fps.contains(fp)
+                        && !self.is_peer_connected_by_fp(fp)
+                        && !self.relay.in_flight_dials.contains(fp)
+                        && self.lan_addresses_for_fp(fp).is_none()
+                        && self
+                            .relay
+                            .auto_dial_attempts
+                            .get(fp)
+                            .is_none_or(|r| r.next.is_some_and(|next| next <= now))
+                })
+                .collect();
+            for fp in candidates {
+                self.connect_peer_via_relay(fp, false, false).await;
+            }
+        }
+
+        // 2. Seamless LAN auto-upgrade for currently relayed peers that reappear on LAN mDNS.
+        if self.config.relay.auto_upgrade_lan {
+            let upgrades: Vec<(String, String, Vec<String>)> = self
+                .connected_peers
+                .iter()
+                .filter_map(|peer| {
+                    if !peer.connected || !self.is_connected_peer_relayed(peer) {
+                        return None;
+                    }
+                    let peer_id = peer.device.id.as_str();
+                    // Never disrupt an active input/control session.
+                    if self.active_focus == peer_id {
+                        return None;
+                    }
+                    if self
+                        .controlled_by
+                        .as_ref()
+                        .is_some_and(|c| c.peer_id == peer.device.id.as_str() && c.input_active)
+                    {
+                        return None;
+                    }
+                    let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
+                    if self
+                        .relay
+                        .lan_upgrade_attempts
+                        .get(&fp_lower)
+                        .is_some_and(|r| r.next.is_none_or(|next| next > now))
+                    {
+                        return None;
+                    }
+                    let addrs = self.lan_addresses_for_fp(&fp_lower)?;
+                    Some((peer_id.to_owned(), fp_lower, addrs))
+                })
+                .collect();
+            for (peer_id, fp_lower, addrs) in upgrades {
+                let entry = self
+                    .relay
+                    .lan_upgrade_attempts
+                    .entry(fp_lower.clone())
+                    .or_insert(RelayRetry {
+                        next: None,
+                        failures: 0,
+                    });
+                let cooldown = (10_u64 << entry.failures.min(2)).min(60);
+                entry.failures = entry.failures.saturating_add(1);
+                entry.next = Some(now + Duration::from_secs(cooldown));
+                self.push_diag_log(
+                    "info",
+                    "relay",
+                    &format!("检测到「{peer_id}」回到局域网，正在自动切回直连…"),
+                );
+                self.dial_personal(addrs, fp_lower, PersonalLink::Resume);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_save_relay_config(
+        &mut self,
+        enabled: Option<bool>,
+        mode: Option<String>,
+        control_addr: Option<String>,
+        tls_sha256_pin: Option<String>,
+        node_name: Option<String>,
+        bearer_token: Option<SecretRelayToken>,
+        on_demand_only: Option<bool>,
+        sync_clipboard_over_wan: Option<bool>,
+        auto_upgrade_lan: Option<bool>,
+    ) {
+        let saved_node_fields = control_addr.is_some()
+            || tls_sha256_pin.is_some()
+            || node_name.is_some()
+            || bearer_token.is_some();
+        let mut presence_dirty = false;
+        let mut policy_dirty = false;
+
+        if let Some(v) = enabled
+            && self.config.relay.enabled != v
+        {
+            self.config.relay.enabled = v;
+            presence_dirty = true;
+        }
+        if let Some(v) = mode {
+            let norm = if v.trim().eq_ignore_ascii_case("official") {
+                "official".to_owned()
+            } else {
+                "custom".to_owned()
+            };
+            if self.config.relay.mode != norm {
+                self.config.relay.mode = norm;
+                presence_dirty = true;
+            }
+        }
+        if let Some(v) = control_addr {
+            let trimmed = v.trim().to_owned();
+            if self.config.relay.control_addr != trimmed {
+                self.config.relay.control_addr = trimmed;
+                presence_dirty = true;
+            }
+        }
+        if let Some(v) = tls_sha256_pin {
+            let norm = v.trim().to_ascii_lowercase();
+            if self.config.relay.tls_sha256_pin != norm {
+                self.config.relay.tls_sha256_pin = norm;
+                presence_dirty = true;
+            }
+        }
+        if let Some(v) = node_name {
+            v.trim().clone_into(&mut self.config.relay.node_name);
+        }
+        if let Some(v) = on_demand_only {
+            self.config.relay.on_demand_only = v;
+        }
+        if let Some(v) = sync_clipboard_over_wan
+            && self.config.relay.sync_clipboard_over_wan != v
+        {
+            self.config.relay.sync_clipboard_over_wan = v;
+            policy_dirty = true;
+        }
+        if let Some(v) = auto_upgrade_lan {
+            self.config.relay.auto_upgrade_lan = v;
+        }
+        self.config.relay.normalize();
+
+        if let Some(SecretRelayToken(raw_token)) = bearer_token {
+            let trimmed = raw_token.trim().to_owned();
+            if !trimmed.is_empty() && trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                self.push_toast(
+                    "error",
+                    "访问凭据格式无效",
+                    "账号访问凭据不能包含空白或控制字符，未保存该凭据。",
+                    None,
+                );
+            } else {
+                if self.relay.secret.bearer_token != trimmed {
+                    self.relay.secret.bearer_token = trimmed;
+                    presence_dirty = true;
+                }
+                if let Err(err) = self.relay.secret.save() {
+                    self.push_toast("error", "保存中继凭据失败", &err, None);
+                }
+            }
+        }
+
+        let persisted = self.persist_config();
+
+        if presence_dirty {
+            self.reconcile_relay_client();
+        } else if policy_dirty {
+            self.sync_all_peer_policies();
+        }
+
+        if saved_node_fields && persisted {
+            let msg = if self.config.relay.enabled {
+                "中继节点参数已保存并生效。"
+            } else {
+                "中继节点参数已保存；开启「启用跨网连接」后立即生效。"
+            };
+            self.push_toast("ok", "已保存跨网节点配置", msg, None);
+        }
+
+        self.push_diag_log(
+            "info",
+            "relay",
+            &format!(
+                "已更新跨网连接配置（enabled={}, mode={}, on_demand_only={}, wan_clipboard={}, auto_upgrade_lan={}）",
+                self.config.relay.enabled,
+                self.config.relay.mode,
+                self.config.relay.on_demand_only,
+                self.config.relay.sync_clipboard_over_wan,
+                self.config.relay.auto_upgrade_lan
+            ),
+        );
+        self.push_state();
+    }
+
+    pub(super) fn handle_import_relay_uri(&mut self, uri: &SecretRelayUri) {
+        let parsed = match RelayProfileUri::parse(&uri.0) {
+            Ok(p) => p,
+            Err(err) => {
+                self.push_toast("error", "配置链接无效", &err, None);
+                return;
+            }
+        };
+        "custom".clone_into(&mut self.config.relay.mode);
+        self.config.relay.control_addr = parsed.control_addr;
+        self.config.relay.tls_sha256_pin = parsed.tls_sha256_pin;
+        self.config.relay.node_name = parsed.name.unwrap_or_default();
+        self.config.relay.normalize();
+
+        self.relay.secret.bearer_token = parsed.bearer_token;
+        if let Err(err) = self.relay.secret.save() {
+            self.push_toast("error", "保存中继凭据失败", &err, None);
+            return;
+        }
+        let _ = self.persist_config();
+        self.reconcile_relay_client();
+        self.push_diag_log("ok", "relay", "已通过配置链接导入自建中继节点参数");
+        self.push_event("relay_uri_imported", &json!({ "ok": true }));
+        let msg = if self.config.relay.enabled {
+            "节点参数与访问凭据已保存，正在连接中继节点。"
+        } else {
+            "节点参数与访问凭据已保存；开启上方「启用跨网连接」后立即生效。"
+        };
+        self.push_toast("ok", "已导入中继节点配置", msg, None);
+        self.push_state();
+    }
+
+    pub(super) fn handle_copy_relay_uri(&self) {
+        let addr = self.config.relay.control_addr.trim();
+        let pin = self.config.relay.tls_sha256_pin.trim();
+        let token = self.relay.secret.bearer_token.trim();
+        if addr.is_empty() || !self.config.relay.is_pin_valid() || token.is_empty() {
+            self.push_toast(
+                "warn",
+                "配置不完整",
+                "请先保存有效的控制地址、64 位证书指纹和访问凭据后再复制链接。",
+                None,
+            );
+            return;
+        }
+        let name = self.config.relay.node_name.trim();
+        let profile = RelayProfileUri {
+            control_addr: addr.to_owned(),
+            tls_sha256_pin: pin.to_ascii_lowercase(),
+            bearer_token: token.to_owned(),
+            name: (!name.is_empty()).then(|| name.to_owned()),
+        };
+        let uri = profile.to_uri();
+        let _ = self
+            .proxy
+            .send_event(UiPushEvent::CopyRelayUri(SecretRelayUri(uri)));
+    }
+
+    pub(super) fn handle_test_relay_connection(
+        &mut self,
+        control_addr: Option<&str>,
+        tls_sha256_pin: Option<&str>,
+        bearer_token: Option<&SecretRelayToken>,
+    ) {
+        let endpoint = match self.build_relay_endpoint_for_probe(
+            control_addr,
+            tls_sha256_pin,
+            bearer_token.map(|t| t.0.as_str()),
+        ) {
+            Ok(ep) => ep,
+            Err(err) => {
+                let rep = RelayProbeReport {
+                    error: Some(err.clone()),
+                    ..RelayProbeReport::default()
+                };
+                self.push_event(
+                    "relay_probe",
+                    &serde_json::to_value(&rep).unwrap_or_else(|_| json!({})),
+                );
+                self.push_toast("warn", "无法测试连通性", &err, None);
+                return;
+            }
+        };
+        let matches_active = self.build_relay_endpoint().as_ref() == Some(&endpoint);
+        let probe_presence_gen = self.relay.presence_gen;
+        let tx = self.internal_tx.clone();
+        let secret_token = endpoint.bearer_token.clone();
+        tokio::spawn(async move {
+            let mut report = probe_relay_endpoint(&endpoint, RELAY_PROBE_TIMEOUT).await;
+            if let Some(ref mut err) = report.error {
+                *err = redact_secret(err, &secret_token);
+            }
+            let _ = tx.send(InternalEvent::RelayProbeFinished {
+                probe_presence_gen,
+                matches_active,
+                report,
+            });
+        });
+    }
+
+    pub(super) fn handle_relay_probe_finished(
+        &mut self,
+        probe_presence_gen: u64,
+        matches_active: bool,
+        report: &RelayProbeReport,
+    ) {
+        self.relay.last_probe = Some(report.clone());
+        let affects_live = self.config.relay.enabled
+            && matches_active
+            && probe_presence_gen == self.relay.presence_gen;
+        apply_probe_to_relay_status(
+            &mut self.relay.status,
+            self.relay.presence_connected,
+            affects_live,
+            report,
+        );
+        self.push_event(
+            "relay_probe",
+            &serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+        );
+        if report.tls_ok && report.auth_ok && report.udp_ok {
+            let udp = report
+                .udp_rtt_ms
+                .map_or_else(|| "正常".to_owned(), |ms| format!("{ms:.1} ms"));
+            self.push_diag_log("ok", "relay", &format!("中继节点连通性探测通过（UDP {udp}）"));
+            self.push_toast(
+                "ok",
+                "中继节点连通正常",
+                &format!("TLS、鉴权与 UDP 转发均通过（UDP 延迟 {udp}）。"),
+                None,
+            );
+        } else {
+            let reason = report
+                .error
+                .as_deref()
+                .map_or_else(|| "探测未通过".to_owned(), format_relay_error);
+            self.push_diag_log("warn", "relay", &format!("中继节点连通性探测未通过：{reason}"));
+            self.push_toast("warn", "中继节点探测未通过", &reason, None);
+        }
+        self.push_state();
+    }
+}
+
+pub(super) fn apply_probe_to_relay_status(
+    status: &mut RelayStatusSnapshot,
+    presence_connected: bool,
+    affects_live: bool,
+    report: &RelayProbeReport,
+) {
+    if !affects_live {
+        return;
+    }
+    status.udp_rtt_ms = report.udp_ok.then_some(report.udp_rtt_ms).flatten();
+    if report.tls_ok && report.auth_ok && report.udp_ok {
+        if presence_connected {
+            "ready".clone_into(&mut status.state);
+            status.error = None;
+        } else if matches!(status.state.as_str(), "udp_blocked" | "auth_failed") {
+            "connecting".clone_into(&mut status.state);
+            status.error = None;
+        }
+    } else if report.tls_ok && !report.auth_ok {
+        "auth_failed".clone_into(&mut status.state);
+        status.error = Some("账号认证失败，请核对访问凭据".to_owned());
+    } else if report.tls_ok && report.auth_ok && !report.udp_ok {
+        "udp_blocked".clone_into(&mut status.state);
+        status.error = Some("控制面正常，但 UDP 转发探测失败".to_owned());
+    }
+}
+
+pub(super) fn format_relay_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") {
+        "账号凭据无效或已过期，请在「设置 → 跨网连接」核对".to_owned()
+    } else if lower.contains("waiting for peer") {
+        "对端未应答中继握手（可能已离线或未启用跨网连接）".to_owned()
+    } else if lower.contains("udp") && lower.contains("timed out") {
+        "UDP 路径验证超时，当前网络可能限制了 UDP 出站".to_owned()
+    } else if lower.contains("badsignature") || lower.contains("certificate") {
+        "中继节点 TLS 证书指纹不匹配".to_owned()
+    } else if lower.contains("timed out") {
+        "连接中继节点超时，请检查网络或节点地址".to_owned()
+    } else if lower.contains("trusted peer") {
+        "目标设备不在个人空间信任名册中".to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_wrappers_never_leak_token_in_debug() {
+        let tok = SecretRelayToken("tok_live_super_secret_12345".to_owned());
+        let uri = SecretRelayUri(
+            "unbezel-relay://168.107.59.157:44781?pin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&token=tok_live_super_secret_12345"
+                .to_owned(),
+        );
+        let tok_dbg = format!("{tok:?}");
+        let uri_dbg = format!("{uri:?}");
+        assert!(!tok_dbg.contains("tok_live_super_secret_12345"), "{tok_dbg}");
+        assert!(!uri_dbg.contains("tok_live_super_secret_12345"), "{uri_dbg}");
+        assert!(tok_dbg.contains("REDACTED"));
+        assert!(uri_dbg.contains("REDACTED"));
+    }
+
+    #[test]
+    fn format_relay_error_produces_clear_user_messages() {
+        assert!(format_relay_error("HTTP 401 unauthorized").contains("凭据"));
+        assert!(format_relay_error("timed out waiting for peer to bind on relay").contains("未应答"));
+        assert!(format_relay_error("relay UDP path validation timed out").contains("UDP"));
+        assert!(format_relay_error("InvalidCertificate(BadSignature)").contains("指纹"));
+        assert!(format_relay_error("relay requires a trusted peer").contains("名册"));
+    }
+
+    #[test]
+    fn probe_status_updates_only_active_endpoint_and_recovers_from_udp_blocked() {
+        let mut status = RelayStatusSnapshot {
+            state: "ready".to_owned(),
+            tls_rtt_ms: Some(18.0),
+            udp_rtt_ms: Some(25.0),
+            error: None,
+            online_peer_count: 1,
+        };
+
+        // 1. Probing an unsaved draft endpoint MUST NOT overwrite live status or RTT.
+        let draft_fail = RelayProbeReport {
+            tls_ok: true,
+            auth_ok: false,
+            udp_ok: false,
+            tls_rtt_ms: Some(90.0),
+            udp_rtt_ms: None,
+            udp_addr: None,
+            error: Some("HTTP 401".to_owned()),
+        };
+        apply_probe_to_relay_status(&mut status, true, false, &draft_fail);
+        assert_eq!(status.state, "ready");
+        assert_eq!(status.udp_rtt_ms, Some(25.0));
+        assert!(status.error.is_none());
+
+        // 2. Failing UDP probe against the active saved endpoint transitions to `udp_blocked`.
+        let active_udp_fail = RelayProbeReport {
+            tls_ok: true,
+            auth_ok: true,
+            udp_ok: false,
+            tls_rtt_ms: Some(20.0),
+            udp_rtt_ms: None,
+            udp_addr: Some("168.107.59.157:44780".to_owned()),
+            error: Some("UDP timeout".to_owned()),
+        };
+        apply_probe_to_relay_status(&mut status, true, true, &active_udp_fail);
+        assert_eq!(status.state, "udp_blocked");
+        assert_eq!(status.udp_rtt_ms, None);
+        assert!(status.error.is_some());
+
+        // 3. Re-probing after fixing UDP recovers `udp_blocked` -> `ready`, clears stale error, updates RTT.
+        let active_ok = RelayProbeReport {
+            tls_ok: true,
+            auth_ok: true,
+            udp_ok: true,
+            tls_rtt_ms: Some(19.0),
+            udp_rtt_ms: Some(34.5),
+            udp_addr: Some("168.107.59.157:44780".to_owned()),
+            error: None,
+        };
+        apply_probe_to_relay_status(&mut status, true, true, &active_ok);
+        assert_eq!(status.state, "ready");
+        assert_eq!(status.udp_rtt_ms, Some(34.5));
+        assert!(status.error.is_none());
+
+        // 4. When presence is not yet connected, a passing probe clears `udp_blocked` back to `connecting`.
+        apply_probe_to_relay_status(&mut status, false, true, &active_udp_fail);
+        assert_eq!(status.state, "udp_blocked");
+        apply_probe_to_relay_status(&mut status, false, true, &active_ok);
+        assert_eq!(status.state, "connecting");
+        assert_eq!(status.udp_rtt_ms, Some(34.5));
+        assert!(status.error.is_none());
+    }
+}

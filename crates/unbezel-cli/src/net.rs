@@ -8,8 +8,8 @@ use unbezel_proto::{
     DatagramFrame, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
 };
 use unbezel_transport::{
-    DiscoveryEvent, DiscoveryService, NodeIdentity, QuicConfig, QuicNode, TrustStore,
-    run_network_doctor,
+    DiscoveryEvent, DiscoveryService, NodeIdentity, PeerFingerprint, QuicConfig, QuicNode,
+    RelayControlEndpoint, TrustStore, run_network_doctor, storage::data_dir,
 };
 
 pub(crate) fn run_net_command(args: &[String]) {
@@ -27,6 +27,9 @@ pub(crate) fn run_net_command(args: &[String]) {
         "listen" => rt.block_on(cmd_listen(&args[1..])),
         "discover" => rt.block_on(cmd_discover(&args[1..])),
         "connect" => rt.block_on(cmd_connect(&args[1..])),
+        "relay-id" => cmd_relay_id(&args[1..]),
+        "relay-listen" => rt.block_on(cmd_relay_listen(&args[1..])),
+        "relay-connect" => rt.block_on(cmd_relay_connect(&args[1..])),
         _ => {
             print_net_help();
             Ok(())
@@ -46,7 +49,12 @@ fn print_net_help() {
          \x20 listen [--id <id>] [--port <port>]        Start QUIC listener + mDNS beacon (Win/Mac responder)\n\
          \x20 discover [--timeout <sec>]                Discover nearby unbezel peers via mDNS\n\
          \x20 connect <auto|ip:port> [--id <id>] [--pings <n>] [--bulk-mb <mb>]\n\
-         \x20                                           Connect to peer, measure Datagram RTT & optional bulk isolation"
+         \x20                                           Connect to peer, measure Datagram RTT & optional bulk isolation\n\
+         \x20 relay-id [--name <name>]                  Print or create persistent identity fingerprint for WAN relay test\n\
+         \x20 relay-listen --control <host:port> --tls-pin <sha256> --peer-fp <64-hex> [--token <t>|--token-file <f>] [--name <n>] [--wait-secs <n>]\n\
+         \x20                                           Bind via production relay (TLS 1.3 + UBRC) and accept mTLS QUIC peer\n\
+         \x20 relay-connect --control <host:port> --tls-pin <sha256> --peer-fp <64-hex> [--token <t>|--token-file <f>] [--name <n>] [--pings <n>] [--bulk-mb <mb>]\n\
+         \x20                                           Connect through production relay and measure WAN RTT & bulk throughput"
     );
 }
 
@@ -294,7 +302,7 @@ async fn measure_datagram_rtts(
             })
             .map_err(|e| e.to_string())?;
 
-        let matched = timeout(Duration::from_millis(500), async {
+        let matched = timeout(Duration::from_secs(3), async {
             loop {
                 match session.recv_datagram().await {
                     Ok(DatagramFrame::Pong {
@@ -332,6 +340,248 @@ fn print_rtt_summary(rtts_us: &[u64]) {
         p(99) as f64 / 1000.0,
         *sorted.last().unwrap_or(&0) as f64 / 1000.0
     );
+}
+
+fn relay_identity_path(name: &str) -> Result<std::path::PathBuf, String> {
+    let clean: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if clean.is_empty() {
+        return Err("invalid --name for relay identity".to_owned());
+    }
+    let dir = data_dir().join("relay-test");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join(format!("{clean}.json")))
+}
+
+fn load_relay_identity(args: &[String]) -> Result<(String, NodeIdentity), String> {
+    let name = parse_flag(args, "--name")
+        .or_else(|| parse_flag(args, "--id"))
+        .unwrap_or_else(default_device_id);
+    let path = match parse_flag(args, "--identity") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => relay_identity_path(&name)?,
+    };
+    let identity = NodeIdentity::load_or_create(&path, &name).map_err(|e| e.to_string())?;
+    Ok((name, identity))
+}
+
+fn parse_relay_endpoint(args: &[String]) -> Result<RelayControlEndpoint, String> {
+    let control_addr = parse_flag(args, "--control")
+        .ok_or_else(|| "missing --control <host:port>".to_owned())?;
+    let tls_sha256_pin = parse_flag(args, "--tls-pin")
+        .ok_or_else(|| "missing --tls-pin <64-hex-sha256>".to_owned())?;
+    let bearer_token = if let Some(tok) = parse_flag(args, "--token") {
+        tok
+    } else if let Some(path) = parse_flag(args, "--token-file") {
+        std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read --token-file `{path}`: {e}"))?
+            .trim()
+            .to_owned()
+    } else if let Ok(tok) = std::env::var("UNBEZEL_RELAY_TOKEN") {
+        tok.trim().to_owned()
+    } else {
+        return Err(
+            "missing relay token: pass --token <tok>, --token-file <path>, or set UNBEZEL_RELAY_TOKEN"
+                .to_owned(),
+        );
+    };
+    Ok(RelayControlEndpoint {
+        control_addr,
+        bearer_token,
+        tls_sha256_pin,
+    })
+}
+
+fn parse_peer_fingerprint(args: &[String]) -> Result<PeerFingerprint, String> {
+    let hex = parse_flag(args, "--peer-fp")
+        .ok_or_else(|| "missing --peer-fp <64-hex-fingerprint>".to_owned())?;
+    let s = hex.trim();
+    if s.len() != 64 {
+        return Err("invalid --peer-fp (expected 64 hex characters)".to_owned());
+    }
+    let mut bytes = [0u8; 32];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
+            .map_err(|_| "invalid hex in --peer-fp".to_owned())?;
+    }
+    Ok(PeerFingerprint(bytes))
+}
+
+fn cmd_relay_id(args: &[String]) -> Result<(), String> {
+    let (name, identity) = load_relay_identity(args)?;
+    let fp = identity.fingerprint();
+    println!("=== Unbezel WAN Relay Identity ===");
+    println!("  Name        : {name}");
+    println!("  Fingerprint : {}", fp.full_hex());
+    println!("  Short Code  : {}", fp.short_code());
+    Ok(())
+}
+
+async fn cmd_relay_listen(args: &[String]) -> Result<(), String> {
+    let endpoint = parse_relay_endpoint(args)?;
+    let peer_fp = parse_peer_fingerprint(args)?;
+    let wait_secs: u64 = parse_flag(args, "--wait-secs")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120);
+    let replace = args.iter().any(|a| a == "--replace");
+    let (name, identity) = load_relay_identity(args)?;
+    let local_fp = identity.fingerprint();
+    let device = local_device_info(&name);
+
+    let trust = TrustStore::pinned_only();
+    trust.trust(peer_fp);
+    let cfg = QuicConfig {
+        heartbeat_interval: Duration::from_millis(500),
+        idle_timeout: Duration::from_secs(15),
+        ..QuicConfig::app_listener()
+    };
+    let node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        device,
+        identity,
+        trust,
+        cfg,
+    )
+    .map_err(|e| e.to_string())?;
+
+    println!("=== Unbezel WAN Relay Responder ===");
+    println!("  Local Name  : {name}");
+    println!("  Local FP    : {}", local_fp.full_hex());
+    println!("  Peer FP     : {}", peer_fp.full_hex());
+    println!("  Relay Ctrl  : {}", endpoint.control_addr);
+    println!("Waiting up to {wait_secs}s for peer to rendezvous & bind...");
+
+    let started = Instant::now();
+    let (session, info) = node
+        .resume_via_public_relay(
+            &endpoint,
+            peer_fp,
+            Some(3600),
+            replace,
+            Duration::from_secs(wait_secs),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    println!(
+        "[+] Relay session established in {:.1}ms | circuit={}:{} side={} udp={} | rendezvous={:.1}ms bind={:.1}ms quic_rtt={:.2}ms",
+        started.elapsed().as_secs_f64() * 1000.0,
+        info.circuit.id,
+        info.circuit.generation,
+        info.side,
+        info.udp_addr,
+        info.rendezvous_rtt.as_secs_f64() * 1000.0,
+        info.bind_rtt.as_secs_f64() * 1000.0,
+        session.rtt().as_secs_f64() * 1000.0,
+    );
+    println!("Serving Ping/Pong datagrams and Bulk streams until peer disconnects...");
+
+    let responder = session.spawn_responder();
+    let _ = responder.await;
+    println!("[-] Peer disconnected.");
+    node.close("done");
+    Ok(())
+}
+
+async fn cmd_relay_connect(args: &[String]) -> Result<(), String> {
+    let endpoint = parse_relay_endpoint(args)?;
+    let peer_fp = parse_peer_fingerprint(args)?;
+    let wait_secs: u64 = parse_flag(args, "--wait-secs")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let pings: u32 = parse_flag(args, "--pings")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let bulk_mb: u64 = parse_flag(args, "--bulk-mb")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let replace = args.iter().any(|a| a == "--replace");
+    let (name, identity) = load_relay_identity(args)?;
+    let local_fp = identity.fingerprint();
+    let device = local_device_info(&name);
+
+    let trust = TrustStore::pinned_only();
+    trust.trust(peer_fp);
+    let cfg = QuicConfig {
+        heartbeat_interval: Duration::from_millis(500),
+        idle_timeout: Duration::from_secs(15),
+        ..QuicConfig::app_listener()
+    };
+    let node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        device,
+        identity,
+        trust,
+        cfg,
+    )
+    .map_err(|e| e.to_string())?;
+
+    println!("=== Unbezel WAN Relay Connector ===");
+    println!("  Local Name  : {name}");
+    println!("  Local FP    : {}", local_fp.full_hex());
+    println!("  Peer FP     : {}", peer_fp.full_hex());
+    println!("  Relay Ctrl  : {}", endpoint.control_addr);
+
+    let started = Instant::now();
+    let (session, info) = node
+        .resume_via_public_relay(
+            &endpoint,
+            peer_fp,
+            Some(3600),
+            replace,
+            Duration::from_secs(wait_secs),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    println!(
+        "[+] Connected to {} ({:?}) via {} in {:.1}ms | circuit={}:{} side={} | rendezvous={:.1}ms bind={:.1}ms quic_rtt={:.2}ms",
+        session.remote_device().id,
+        session.remote_device().platform,
+        info.udp_addr,
+        started.elapsed().as_secs_f64() * 1000.0,
+        info.circuit.id,
+        info.circuit.generation,
+        info.side,
+        info.rendezvous_rtt.as_secs_f64() * 1000.0,
+        info.bind_rtt.as_secs_f64() * 1000.0,
+        session.rtt().as_secs_f64() * 1000.0,
+    );
+
+    let bulk_handle = if bulk_mb > 0 {
+        println!("Starting concurrent Lane-3 Bulk transfer ({bulk_mb} MiB) during WAN Datagram RTT probes...");
+        let bulk_session = session.clone();
+        let bytes = bulk_mb * 1024 * 1024;
+        Some(tokio::spawn(async move {
+            bulk_session.send_bulk_stream(1, bytes, 64 * 1024).await
+        }))
+    } else {
+        None
+    };
+
+    let rtts = measure_datagram_rtts(&session, pings).await?;
+    print_rtt_summary(&rtts);
+
+    if let Some(handle) = bulk_handle {
+        let stats = handle
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let mbps = stats.mib_per_sec() * 8.388_608;
+        println!(
+            "Bulk transfer finished: {:.2} MiB in {:.2}s ({:.2} MiB/s / {:.1} Mbps)",
+            stats.bytes_transferred as f64 / (1024.0 * 1024.0),
+            stats.elapsed.as_secs_f64(),
+            stats.mib_per_sec(),
+            mbps
+        );
+    }
+
+    session.close("wan relay test complete");
+    node.close("done");
+    Ok(())
 }
 
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {

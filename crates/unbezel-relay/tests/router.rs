@@ -392,6 +392,98 @@ fn bounded_state_and_no_hot_path_allocations() {
     }
 }
 
+#[test]
+fn dynamic_router_hot_path_and_control_zero_allocations() {
+    use std::net::SocketAddr;
+    use unbezel_relay::{DynamicConfig, DynamicGrant, DynamicPeer, DynamicRouter};
+    use unbezel_relay_proto::{CONTROL_PACKET, ControlFrame, ControlOp, ControlPacket, TAG};
+
+    let now = Instant::now();
+    let mut router = DynamicRouter::new(DynamicConfig::default(), now).unwrap();
+    let g = DynamicGrant {
+        id: 1001,
+        generation: 1,
+        account: 7,
+        ttl_secs: 60,
+        peers: [
+            DynamicPeer {
+                fingerprint: [1; 32],
+                secret: [0x11; 32],
+                prebound: None,
+            },
+            DynamicPeer {
+                fingerprint: [2; 32],
+                secret: [0x22; 32],
+                prebound: None,
+            },
+        ],
+        quota: None,
+    };
+    let ticket_a = Ticket::new(g.circuit(), &g.peers[0].secret);
+    let ticket_b = Ticket::new(g.circuit(), &g.peers[1].secret);
+    router.install_grant(&g, 0).unwrap();
+
+    let addr_a: SocketAddr = "203.0.113.1:50001".parse().unwrap();
+    let addr_b: SocketAddr = "[2001:db8::2]:50002".parse().unwrap();
+    let mut req_buf = [0_u8; CONTROL_PACKET];
+    let mut reply_buf = [0_u8; CONTROL_PACKET];
+    let mut wire = [0_u8; MAX_PACKET];
+
+    let ((), stats) = measure_allocations(|| {
+        // Complete full 1-RTT return-routability bind for both IPv4 & IPv6 with 0 allocs.
+        for (src, ticket, side) in [(addr_a, &ticket_a, 0_u8), (addr_b, &ticket_b, 1_u8)] {
+            let req = ControlFrame {
+                op: ControlOp::BindRequest,
+                side,
+                flags: 0,
+                circuit: ticket.circuit(),
+                seq: 1,
+                token: [0x55; TAG],
+            }
+            .encode(ticket, &mut req_buf)
+            .unwrap();
+            assert_eq!(
+                router.handle_control(10, src, req, &mut reply_buf),
+                Some(CONTROL_PACKET)
+            );
+            let chal = ControlPacket::parse(&reply_buf)
+                .unwrap()
+                .verify(ticket, side)
+                .unwrap();
+            let conf = ControlFrame {
+                op: ControlOp::BindConfirm,
+                side,
+                flags: 0,
+                circuit: ticket.circuit(),
+                seq: 2,
+                token: chal.token,
+            }
+            .encode(ticket, &mut req_buf)
+            .unwrap();
+            assert_eq!(
+                router.handle_control(20, src, conf, &mut reply_buf),
+                Some(CONTROL_PACKET)
+            );
+        }
+
+        // Steady-state data forwarding + replay drop + malformed drop with 0 allocs.
+        for seq in 1..=256_u64 {
+            let pkt = ticket_a.encode(seq, &[7; MTU], &mut wire).unwrap();
+            let fwd = router.prepare_forward_ns(30 + seq, addr_a, pkt).unwrap();
+            assert_eq!(fwd.dest, addr_b);
+            let len = fwd.payload.len();
+            router.record_send_ok(len);
+            assert!(router.prepare_forward_ns(30 + seq, addr_a, pkt).is_none());
+            assert!(router.prepare_forward_ns(30 + seq, addr_a, b"bad").is_none());
+        }
+    });
+    assert_eq!(stats.alloc_count, 0, "dynamic hot path allocated: {stats:?}");
+    assert_eq!(router.stats().bindings_completed, 2);
+    assert_eq!(router.stats().forwarded, 256);
+    assert_eq!(router.stats().replayed, 256);
+    assert_eq!(router.stats().malformed, 256);
+}
+
 fn build_bench_grants(n_grants: usize, sparse: bool) -> Vec<Grant> {
     (1..=n_grants as u64)
         .map(|idx_id| {

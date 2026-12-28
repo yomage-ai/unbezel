@@ -42,6 +42,7 @@ impl Desk {
             rtt_ms: 2.4,
             remote_addr: String::new(),
             connected: true,
+            connection_path: unbezel_transport::ConnectionPath::default(),
         };
         app.active_tab = NavTab::Desk;
         app.apply_snapshot(AppSnapshot {
@@ -1403,4 +1404,170 @@ fn monitor_panels_share_one_device_and_leave_the_gap_empty() {
         assert!(desk.commands.try_recv().is_err());
         desk.click(desk.center("取消"));
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn offline_member_wan_states_support_one_click_viewer_retry_and_pause_isolation() {
+    use crate::state::WanPeerState;
+
+    let mut desk = Desk::new();
+    desk.surface = cpui::Offscreen::new(920., 620., 1.).unwrap();
+    desk.app.snap.connected_peers.clear();
+    desk.app.snap.discovered_peers.clear();
+    desk.app.snap.personal_devices = vec![
+        unbezel_runtime::personal::PersonalDevice {
+            name: "HomePC".into(),
+            fingerprint: "1111111111111111111111111111111111111111111111111111111111111111".into(),
+            platform: Platform::Windows,
+            paused: false,
+        },
+        unbezel_runtime::personal::PersonalDevice {
+            name: "OfficeMac".into(),
+            fingerprint: "2222222222222222222222222222222222222222222222222222222222222222".into(),
+            platform: Platform::MacOs,
+            paused: false,
+        },
+        unbezel_runtime::personal::PersonalDevice {
+            name: "StudioBox".into(),
+            fingerprint: "3333333333333333333333333333333333333333333333333333333333333333".into(),
+            platform: Platform::Linux,
+            paused: false,
+        },
+        unbezel_runtime::personal::PersonalDevice {
+            name: "PausedTab".into(),
+            fingerprint: "4444444444444444444444444444444444444444444444444444444444444444".into(),
+            platform: Platform::Android,
+            paused: true,
+        },
+    ];
+    desk.app.snap.wan_peers.insert(
+        "1111111111111111111111111111111111111111111111111111111111111111".into(),
+        WanPeerState {
+            status: "reachable".into(),
+            detail: None,
+        },
+    );
+    desk.app.snap.wan_peers.insert(
+        "2222222222222222222222222222222222222222222222222222222222222222".into(),
+        WanPeerState {
+            status: "connecting".into(),
+            detail: None,
+        },
+    );
+    desk.app.snap.wan_peers.insert(
+        "3333333333333333333333333333333333333333333333333333333333333333".into(),
+        WanPeerState {
+            status: "failed".into(),
+            detail: Some("UDP 路径验证超时".into()),
+        },
+    );
+    // Even if a paused fingerprint were present, UI MUST enforce paused isolation.
+    desk.app.snap.wan_peers.insert(
+        "4444444444444444444444444444444444444444444444444444444444444444".into(),
+        WanPeerState {
+            status: "reachable".into(),
+            detail: None,
+        },
+    );
+    desk.render();
+
+    // Verify badges, failure subtitle, and WAN-never-in-nearby invariant.
+    let texts: Vec<String> = desk
+        .ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .flat_map(|(_, n)| [n.label(), n.value()])
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    assert!(texts.iter().any(|l| l == "可跨网连接"), "texts={texts:?}");
+    assert!(texts.iter().any(|l| l == "中继连接中…"), "texts={texts:?}");
+    assert!(texts.iter().any(|l| l == "跨网连接失败"), "texts={texts:?}");
+    assert!(
+        texts.iter().any(|l| l.contains("UDP 路径验证超时")),
+        "failure reason missing: {texts:?}"
+    );
+    assert!(texts.iter().any(|l| l == "已暂停"), "texts={texts:?}");
+    assert!(
+        !texts.iter().any(|l| l == "手机小窗"),
+        "paused Android member must never show WAN connect/viewer button: {texts:?}"
+    );
+
+    // 1-click 「远程画面」 sends ConnectPeerViaRelay { open_viewer: true }
+    desk.click(desk.center("远程画面"));
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::ConnectPeerViaRelay {
+            ref fingerprint,
+            open_viewer: true,
+        }) if fingerprint == "1111111111111111111111111111111111111111111111111111111111111111"
+    ));
+
+    // 「连接」 sends ConnectPeerViaRelay { open_viewer: false }
+    desk.click(desk.center("连接"));
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::ConnectPeerViaRelay {
+            ref fingerprint,
+            open_viewer: false,
+        }) if fingerprint == "1111111111111111111111111111111111111111111111111111111111111111"
+    ));
+
+    // 「重试」 on failed member sends ConnectPeerViaRelay { open_viewer: false }
+    desk.click(desk.center("重试"));
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::ConnectPeerViaRelay {
+            ref fingerprint,
+            open_viewer: false,
+        }) if fingerprint == "3333333333333333333333333333333333333333333333333333333333333333"
+    ));
+
+    // Connected relayed peer shows 「中继」 pill and 「中继转发 · 42 ms」 + defaults to 「滑入本屏」
+    desk.app.snap.connected_peers.push(HubPeerSnapshot {
+        generation: 1,
+        layout_conflict: false,
+        screen_off: false,
+        monitors: Vec::new(),
+        device: DeviceInfo::new(
+            DeviceId::new("HomePC"),
+            "HomePC",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        ),
+        fingerprint: "1111111111111111111111111111111111111111111111111111111111111111".into(),
+        origin_x_mm: 344.0,
+        origin_y_mm: 0.0,
+        rtt_ms: 42.0,
+        remote_addr: "168.107.59.157:44780".into(),
+        connected: true,
+        connection_path: unbezel_transport::ConnectionPath::Relay {
+            udp_addr: "168.107.59.157:44780".parse().unwrap(),
+            circuit_id: 7,
+        },
+    });
+    desk.render();
+    let conn_texts: Vec<String> = desk
+        .ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .flat_map(|(_, n)| [n.label(), n.value()])
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        conn_texts.iter().any(|l| l == "中继"),
+        "conn_texts={conn_texts:?}"
+    );
+    assert!(
+        conn_texts
+            .iter()
+            .any(|l| l.contains("中继转发 · 42 ms") && l.contains("滑入本屏")),
+        "relayed row must display path, RTT, and SlideScreen default: {conn_texts:?}"
+    );
 }

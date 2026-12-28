@@ -1,6 +1,14 @@
 #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
 mod ios_udp;
 mod relay;
+mod relay_client;
+
+pub use relay_client::{
+    RelayConnectionInfo, RelayControlEndpoint, RelayLease, RelayPathStatus, RelayPresenceClient,
+    RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport, RelayProfileUri,
+    probe_relay_endpoint, rendezvous_via_relay, rendezvous_via_relay_purpose, revoke_relay_circuit,
+    validate_relay_path,
+};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -24,6 +32,7 @@ use rustls::{
     pki_types::CertificateDer,
     server::{ServerSessionMemoryCache, StoresServerSessions},
 };
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex, Notify, mpsc, oneshot},
     task::{JoinHandle, JoinSet},
@@ -82,6 +91,53 @@ const TABLE_ONLY: u8 = 0x1b;
 pub enum PersonalLink {
     Pair,
     Resume,
+}
+
+/// Network path taken by an established [`PeerSession`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConnectionPath {
+    #[default]
+    DirectLan,
+    DirectWan,
+    Relay {
+        udp_addr: SocketAddr,
+        circuit_id: u64,
+    },
+}
+
+impl ConnectionPath {
+    pub fn is_relay(&self) -> bool {
+        matches!(self, Self::Relay { .. })
+    }
+
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::DirectLan => "局域网直连",
+            Self::DirectWan => "跨网直连",
+            Self::Relay { .. } => "中继转发",
+        }
+    }
+}
+
+fn direct_connection_path(remote_addr: SocketAddr) -> ConnectionPath {
+    let is_lan = match remote_addr.ip() {
+        std::net::IpAddr::V4(ip) => {
+            let oct = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+    };
+    if is_lan {
+        ConnectionPath::DirectLan
+    } else {
+        ConnectionPath::DirectWan
+    }
 }
 
 /// Initial 17-byte uni-stream header on `unbezel-bulk/1` carrying `[0x10, token[0..16]]`.
@@ -1990,7 +2046,7 @@ async fn accept_any_lane_uni(lanes: &[Connection]) -> (usize, Result<RecvStream,
 /// never contend with interactive pointer datagrams or keystroke control frames.
 #[derive(Debug, Clone)]
 pub struct PeerSession {
-    via_relay: bool,
+    connection_path: ConnectionPath,
     personal_link: Option<PersonalLink>,
     table_only: bool,
     connection: Connection,
@@ -2031,8 +2087,9 @@ impl PeerSession {
         if let Some(bc) = bulk_connection {
             lanes.push(bc);
         }
+        let connection_path = direct_connection_path(connection.remote_address());
         Self {
-            via_relay: false,
+            connection_path,
             personal_link: None,
             table_only: false,
             connection,
@@ -2125,9 +2182,14 @@ impl PeerSession {
         })
     }
 
+    /// Returns the active network path (direct LAN/WAN or relayed circuit).
+    pub fn connection_path(&self) -> ConnectionPath {
+        self.connection_path.clone()
+    }
+
     /// A relayed connection's address belongs to the relay, not a direct media peer.
     pub fn via_relay(&self) -> bool {
-        self.via_relay
+        self.connection_path.is_relay()
     }
 
     pub fn remote_addr(&self) -> SocketAddr {
@@ -2326,6 +2388,22 @@ impl PeerSession {
     pub async fn recv_datagram(&self) -> Result<DatagramFrame, TransportError> {
         let raw = self.connection.read_datagram().await?;
         decode_datagram_bytes(&raw)
+    }
+
+    /// Lane 1 (raw): Sends an opaque unreliable QUIC datagram (e.g. USP fallback media packet).
+    pub fn send_raw_datagram(&self, data: bytes::Bytes) -> Result<(), TransportError> {
+        self.connection.send_datagram(data)?;
+        Ok(())
+    }
+
+    /// Lane 1 (raw): Receives the next opaque unreliable QUIC datagram for caller-side demuxing.
+    pub async fn recv_raw_datagram(&self) -> Result<bytes::Bytes, TransportError> {
+        Ok(self.connection.read_datagram().await?)
+    }
+
+    /// Lane 1: Returns the current maximum QUIC datagram payload size advertised by the connection.
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.connection.max_datagram_size()
     }
 
     /// Lane 2: Sends a high-priority reliable control message on the interactive connection.

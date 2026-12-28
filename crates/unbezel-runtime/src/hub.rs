@@ -44,7 +44,10 @@ use unbezel_proto::{
     SharedTableItem, SharedTableKind, ShelfItem, SpaceSyncMessage, UiTreeRequest, UiTreeResponse,
     UnbezelLogEntry, UpdateTriggerRequest, is_modifier_in_mask,
 };
-use unbezel_transport::{PeerSession, ReceivedBulkPayload};
+use unbezel_stream_transport::{USP_HEADER_LEN, USP_VERSION};
+use unbezel_transport::{
+    ConnectionPath, PeerFingerprint, PeerSession, ReceivedBulkPayload, RelayControlEndpoint,
+};
 
 use crate::{
     agent_exec::execute_agent_action,
@@ -65,9 +68,11 @@ use crate::{
         TraceSample, TraceStatus,
     },
     usp_stream::{
-        IncomingOfferParams, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE, PreparedRemoteOffer,
-        RemoteOfferParams, StartedLocalStream, StreamTelemetrySnapshot, UspCaptureMode,
-        UspCursorUpdate, UspDecodedFrame, UspStreamManager, UspStreamMode, UspStreamRequest,
+        IncomingOfferParams, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE, PeerQuicMediaInbox,
+        PreboundUbr3Relay, PreparedRemoteOffer, RemoteOfferParams, StartedLocalStream,
+        StreamTelemetrySnapshot, USP_RELAY_QUIC_FALLBACK_PREFIX, UspCaptureMode, UspCursorUpdate,
+        UspDecodedFrame, UspStreamManager, UspStreamMode, UspStreamRequest,
+        build_peer_quic_fallback, prepare_ubr3_media_socket, usp_quic_fallback_hint,
     },
 };
 
@@ -144,6 +149,15 @@ pub struct HubPeerSnapshot {
     pub rtt_ms: f64,
     pub remote_addr: String,
     pub connected: bool,
+    #[serde(default)]
+    pub connection_path: ConnectionPath,
+}
+
+impl HubPeerSnapshot {
+    /// Returns `true` when this peer is connected through a WAN relay circuit.
+    pub fn via_relay(&self) -> bool {
+        self.connection_path.is_relay()
+    }
 }
 
 /// Summary of a remote peer actively streaming or controlling this host device.
@@ -186,6 +200,9 @@ pub struct HubConfig {
     pub wan_stun_server: Option<std::net::SocketAddr>,
     /// Optional zero-trust E2E-encrypted UDP relay (`UBRL`) for cross-WAN symmetric NAT fallback.
     pub wan_relay_server: Option<std::net::SocketAddr>,
+    /// Optional production `unbezel-relay node` TLS 1.3 control plane endpoint for
+    /// authenticated `"media"` (`UBR3`) USP streaming circuits.
+    pub wan_relay_control: Option<RelayControlEndpoint>,
 }
 
 impl HubConfig {
@@ -218,6 +235,7 @@ impl HubConfig {
             usp_capture_mode: UspCaptureMode::Native,
             wan_stun_server: None,
             wan_relay_server: None,
+            wan_relay_control: None,
         }
     }
 }
@@ -575,6 +593,8 @@ pub enum HubCommand {
         modifiers: Vec<KeyCode>,
         key: KeyCode,
     },
+    /// Updates the live production `unbezel-relay node` control endpoint without restarting the hub.
+    UpdateRelayEndpoint(Option<RelayControlEndpoint>),
     Shutdown,
 }
 
@@ -941,6 +961,13 @@ impl DeskHubClient {
         mode: CrossingMode,
     ) -> Result<(), String> {
         self.send(HubCommand::SetPeerCrossingMode { device_id, mode })
+    }
+
+    pub fn update_relay_endpoint(
+        &self,
+        endpoint: Option<RelayControlEndpoint>,
+    ) -> Result<(), String> {
+        self.send(HubCommand::UpdateRelayEndpoint(endpoint))
     }
 
     pub fn set_remote_window_relative_lock(
@@ -1470,6 +1497,24 @@ enum PeerWireEvent {
         conn_gen: u64,
         reason: String,
     },
+    RelayedViewerOfferPrepared {
+        nonce: u64,
+        peer_id: DeviceId,
+        conn_gen: u64,
+        request: UspStreamRequest,
+        reply: oneshot::Sender<Result<u64, String>>,
+        prebound_ubr3: Option<PreboundUbr3Relay>,
+        ubr3_error: Option<String>,
+    },
+    RelayedSenderMediaReady {
+        peer_id: DeviceId,
+        conn_gen: u64,
+        session_id: u64,
+        udp_port: u16,
+        offer_bytes: Vec<u8>,
+        prebound_ubr3: Option<PreboundUbr3Relay>,
+        ubr3_error: Option<String>,
+    },
 }
 
 struct ConnectedPeer {
@@ -1491,6 +1536,9 @@ struct ConnectedPeer {
     is_outbound: bool,
     session: PeerSession,
     control: PeerControlTx,
+    quic_media_inbox: PeerQuicMediaInbox,
+    quic_fallback_offer_sessions: HashSet<u64>,
+    stopped_incoming_offers: HashSet<u64>,
     entry_warp: EntryWarpTracker,
     last_pointer_rx_at: Option<Instant>,
     last_activity: Instant,
@@ -1634,6 +1682,7 @@ pub struct DeskHubRuntime {
     effects_buf: Vec<EngineEffect>,
     peers: HashMap<DeviceId, ConnectedPeer>,
     peer_policies: HashMap<DeviceId, PeerAccessPolicy>,
+    explicit_crossing_modes: HashMap<DeviceId, CrossingMode>,
     controlling_peer: Option<DeviceId>,
     controlling_peer_label: Option<String>,
     controlling_lease_acquired_ms: u64,
@@ -1710,6 +1759,7 @@ pub struct DeskHubRuntime {
     usp_streams: UspStreamManager,
     last_local_cursor_px: Option<(f32, f32)>,
     active_usp_viewer: Option<(DeviceId, u64)>,
+    relayed_offer_nonce: u64,
     usp_prewarm_session: Option<(DeviceId, u64)>,
     usp_prewarm_retreat_deadline: Option<(DeviceId, u64, Instant)>,
     last_host_control_status: Option<HostControlStatus>,
@@ -1843,6 +1893,7 @@ impl DeskHubRuntime {
             effects_buf: Vec::with_capacity(32),
             peers: HashMap::new(),
             peer_policies: HashMap::new(),
+            explicit_crossing_modes: HashMap::new(),
             controlling_peer: None,
             controlling_peer_label: None,
             controlling_lease_acquired_ms: 0,
@@ -1920,6 +1971,7 @@ impl DeskHubRuntime {
             },
             last_local_cursor_px: None,
             active_usp_viewer: None,
+            relayed_offer_nonce: 0,
             usp_prewarm_session: None,
             usp_prewarm_retreat_deadline: None,
             last_host_control_status: None,
@@ -2148,12 +2200,14 @@ impl DeskHubRuntime {
         let conn_gen = self.next_conn_gen;
 
         let table_drops = TableDrops::default();
+        let quic_media_inbox = PeerQuicMediaInbox::new();
         let [dg_task, ctrl_task, bulk_task] = spawn_peer_readers(
             peer_id.clone(),
             conn_gen,
             session.clone(),
             Arc::clone(&self.shared_inbox_dir),
             table_drops.clone(),
+            quic_media_inbox.clone(),
             self.wire_tx.clone(),
         );
         let (control, writer_task) = spawn_peer_control_writer(session.clone(), {
@@ -2171,6 +2225,8 @@ impl DeskHubRuntime {
         let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
         let remote_addr_str = session.remote_addr().to_string();
         let used_0rtt = session.used_zero_rtt();
+        let connection_path = session.connection_path();
+        let is_relayed = connection_path.is_relay();
         let mut snap = HubPeerSnapshot {
             generation: conn_gen,
             layout_conflict: false,
@@ -2183,6 +2239,7 @@ impl DeskHubRuntime {
             rtt_ms,
             remote_addr: remote_addr_str.clone(),
             connected: true,
+            connection_path,
         };
 
         self.flight.observe_peer_rtt(peer_id.as_str(), rtt_ms);
@@ -2226,6 +2283,9 @@ impl DeskHubRuntime {
                 is_outbound: incoming_is_outbound,
                 session,
                 control,
+                quic_media_inbox,
+                quic_fallback_offer_sessions: HashSet::new(),
+                stopped_incoming_offers: HashSet::new(),
                 entry_warp: EntryWarpTracker::default(),
                 last_pointer_rx_at: None,
                 last_activity: now,
@@ -2235,6 +2295,22 @@ impl DeskHubRuntime {
 
         // The new connection reports a dark screen again if it still is.
         self.engine.set_screen_asleep(&peer_id, false);
+        // Relayed WAN peers default to `SlideScreen` so users never accidentally push the cursor
+        // across a physical monitor edge onto an absent remote screen; direct LAN peers default to
+        // seamless `Physical` crossing unless the user explicitly chose otherwise.
+        let default_crossing_mode = self
+            .explicit_crossing_modes
+            .get(&peer_id)
+            .copied()
+            .unwrap_or(if is_relayed {
+                CrossingMode::SlideScreen
+            } else {
+                CrossingMode::Physical
+            });
+        self.dispatch_engine(EngineInput::SetPeerCrossingMode {
+            device: peer_id.clone(),
+            mode: default_crossing_mode,
+        });
         self.project_screens(true);
         if let Some(placed) = self.engine.layout().get(&peer_id) {
             snap.origin_x_mm = placed.origin_x_mm;
@@ -2298,14 +2374,12 @@ impl DeskHubRuntime {
                 circle_id: SCREEN_STATE_CAP_PROBE.to_owned(),
             },
         );
-        if !self.peers[&peer_id].session.via_relay() {
-            let _ = self.enqueue_control(
-                &peer_id,
-                ControlMessage::TableSyncRequest {
-                    circle_id: USP_STREAM_CAP_PROBE.to_owned(),
-                },
-            );
-        }
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: USP_STREAM_CAP_PROBE.to_owned(),
+            },
+        );
         if self.peers[&peer_id].session.personal_link().is_some() {
             let _ = self.enqueue_control(&peer_id, ControlMessage::TableSyncRequest {
                 circle_id: screens::MONITOR_PROBE.to_owned(),
@@ -2610,6 +2684,7 @@ impl DeskHubRuntime {
 
     fn remove_peer_internal(&mut self, peer_id: &DeviceId, reason: &str, close_quic: bool) {
         if let Some(entry) = self.peers.remove(peer_id) {
+            entry.quic_media_inbox.close_permanently();
             entry.abort_all();
             if close_quic {
                 entry.session.close(reason);
@@ -2617,6 +2692,7 @@ impl DeskHubRuntime {
         } else {
             return;
         }
+        self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
 
         // A bystander disconnect must not release another peer's held keys.
         self.last_busy_sent_at.remove(peer_id);
@@ -2934,6 +3010,44 @@ impl DeskHubRuntime {
                 {
                     self.remove_peer_internal(&peer_id, &reason, false);
                 }
+            }
+            PeerWireEvent::RelayedViewerOfferPrepared {
+                nonce,
+                peer_id,
+                conn_gen,
+                request,
+                reply,
+                prebound_ubr3,
+                ubr3_error,
+            } => {
+                self.finish_relayed_viewer_offer(
+                    nonce,
+                    peer_id,
+                    conn_gen,
+                    request,
+                    reply,
+                    prebound_ubr3,
+                    ubr3_error,
+                );
+            }
+            PeerWireEvent::RelayedSenderMediaReady {
+                peer_id,
+                conn_gen,
+                session_id,
+                udp_port,
+                offer_bytes,
+                prebound_ubr3,
+                ubr3_error,
+            } => {
+                self.finish_relayed_sender_offer(
+                    &peer_id,
+                    conn_gen,
+                    session_id,
+                    udp_port,
+                    offer_bytes,
+                    prebound_ubr3,
+                    ubr3_error,
+                );
             }
         }
     }
@@ -3501,6 +3615,7 @@ impl DeskHubRuntime {
                 self.engine.set_edge_dwell_ms(dwell_ms);
             }
             HubCommand::SetPeerCrossingMode { device_id, mode } => {
+                self.explicit_crossing_modes.insert(device_id.clone(), mode);
                 self.dispatch_engine(EngineInput::SetPeerCrossingMode {
                     device: device_id,
                     mode,
@@ -4202,6 +4317,7 @@ impl DeskHubRuntime {
                 self.handle_start_usp_stream(target, request, reply);
             }
             HubCommand::StopUspStream { session_id, reason } => {
+                self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
                 let msg = reason.unwrap_or_else(|| "viewer stopped stream".to_owned());
                 self.clear_usp_viewer_matching(None, session_id);
                 if let Some((peer_id, sid)) = self.usp_streams.stop_viewer_stream(session_id, &msg)
@@ -4330,6 +4446,18 @@ impl DeskHubRuntime {
                         key,
                     });
                 }
+            }
+            HubCommand::UpdateRelayEndpoint(endpoint) => {
+                let state = endpoint.as_ref().map_or_else(
+                    || "disabled".to_owned(),
+                    |ep| format!("enabled ({})", ep.control_addr),
+                );
+                self.config.wan_relay_control = endpoint;
+                self.log_store.record(
+                    "info",
+                    "hub",
+                    format!("relay media control endpoint updated: {state}"),
+                );
             }
             HubCommand::Shutdown => return true,
         }
@@ -4772,6 +4900,12 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::StreamStop { session_id, reason } => {
+                if let Some(peer) = self.peers.get_mut(peer_id) {
+                    if peer.stopped_incoming_offers.len() >= 16 {
+                        peer.stopped_incoming_offers.clear();
+                    }
+                    peer.stopped_incoming_offers.insert(session_id);
+                }
                 self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
                 self.usp_streams
                     .handle_incoming_stop(peer_id, session_id, reason);
@@ -4838,8 +4972,20 @@ impl DeskHubRuntime {
                 }
                 if circle_id == USP_STREAM_CAP_PROBE {
                     if let Some(peer) = self.peers.get_mut(peer_id) {
-                        // A relay address cannot be used for the peer's raw media socket.
-                        peer.supports_usp_stream = !peer.session.via_relay();
+                        peer.supports_usp_stream = true;
+                    }
+                    return;
+                }
+                if let Some(sid_str) = circle_id.strip_prefix(USP_RELAY_QUIC_FALLBACK_PREFIX)
+                    && let Ok(sid) = sid_str.parse::<u64>()
+                {
+                    self.usp_streams
+                        .switch_pending_viewer_to_quic_backup(peer_id, sid);
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        if peer.quic_fallback_offer_sessions.len() >= 16 {
+                            peer.quic_fallback_offer_sessions.clear();
+                        }
+                        peer.quic_fallback_offer_sessions.insert(sid);
                     }
                     return;
                 }
@@ -5321,6 +5467,7 @@ impl DeskHubRuntime {
                 rtt_ms: entry.session.rtt().as_secs_f64() * 1000.0,
                 remote_addr: entry.session.remote_addr().to_string(),
                 connected: true,
+                connection_path: entry.session.connection_path(),
             });
         }
         out.sort_by(|a, b| a.device.id.cmp(&b.device.id));
@@ -5382,6 +5529,15 @@ impl DeskHubRuntime {
         }
     }
 
+    fn local_full_fingerprint(&self) -> Option<PeerFingerprint> {
+        PeerFingerprint::from_hex(&self.config.local_fingerprint).or_else(|| {
+            self.config
+                .personal_space
+                .as_ref()
+                .map(crate::personal::PersonalSpace::local_fingerprint)
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
     fn handle_start_usp_stream(
         &mut self,
@@ -5389,6 +5545,8 @@ impl DeskHubRuntime {
         request: UspStreamRequest,
         reply: oneshot::Sender<Result<u64, String>>,
     ) {
+        self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
+        let offer_nonce = self.relayed_offer_nonce;
         let Some(peer_id) = target else {
             self.active_usp_viewer = None;
             self.usp_prewarm_session = None;
@@ -5462,6 +5620,51 @@ impl DeskHubRuntime {
             let _ = reply.send(Err(err));
             return;
         }
+        if peer.session.via_relay() {
+            let conn_gen = peer.conn_gen;
+            let remote_cert_fp = peer.session.remote_fingerprint();
+            let local_fp = self.local_full_fingerprint();
+            let wan_relay_control = self.config.wan_relay_control.clone();
+            if let (Some(endpoint), Some(local_fp)) = (wan_relay_control, local_fp) {
+                let wire_tx = self.wire_tx.clone();
+                let peer_id_task = peer_id.clone();
+                tokio::spawn(async move {
+                    let res = prepare_ubr3_media_socket(
+                        &endpoint,
+                        local_fp,
+                        remote_cert_fp,
+                        true,
+                        false,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                    let (prebound_ubr3, ubr3_error) = match res {
+                        Ok(prebound) => (Some(prebound), None),
+                        Err(err) => (None, Some(err)),
+                    };
+                    let _ = wire_tx.send(PeerWireEvent::RelayedViewerOfferPrepared {
+                        nonce: offer_nonce,
+                        peer_id: peer_id_task,
+                        conn_gen,
+                        request,
+                        reply,
+                        prebound_ubr3,
+                        ubr3_error,
+                    });
+                });
+            } else {
+                self.finish_relayed_viewer_offer(
+                    offer_nonce,
+                    peer_id,
+                    conn_gen,
+                    request,
+                    reply,
+                    None,
+                    None,
+                );
+            }
+            return;
+        }
         let target_display = peer.session.remote_device().display;
         let target_is_phone = matches!(
             peer.session.remote_device().platform,
@@ -5494,6 +5697,7 @@ impl DeskHubRuntime {
                 udp_port,
                 offer_bytes,
                 prev_remote_stop,
+                ..
             }) => {
                 if let Some((prev_peer, prev_sid)) = prev_remote_stop {
                     let _ = self.enqueue_control(
@@ -5501,6 +5705,134 @@ impl DeskHubRuntime {
                         ControlMessage::StreamStop {
                             session_id: prev_sid,
                             reason: Some("replaced by new stream".to_owned()),
+                        },
+                    );
+                }
+                if let Err(e) = self.enqueue_control(
+                    &peer_id,
+                    ControlMessage::StreamOffer {
+                        session_id,
+                        udp_port,
+                        offer_bytes,
+                    },
+                ) {
+                    self.active_usp_viewer = None;
+                    self.usp_prewarm_session = None;
+                    self.usp_prewarm_retreat_deadline = None;
+                    self.usp_streams
+                        .abort_pending_offer(session_id, format!("send stream offer failed: {e}"));
+                } else {
+                    self.active_usp_viewer = Some((peer_id, session_id));
+                    self.usp_prewarm_session = None;
+                    self.usp_prewarm_retreat_deadline = None;
+                }
+            }
+            Err(err) => {
+                let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                    request_id,
+                    session_id: 0,
+                    target: Some(peer_id),
+                    reason: err,
+                    is_error: true,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn finish_relayed_viewer_offer(
+        &mut self,
+        nonce: u64,
+        peer_id: DeviceId,
+        conn_gen: u64,
+        request: UspStreamRequest,
+        reply: oneshot::Sender<Result<u64, String>>,
+        prebound_ubr3: Option<PreboundUbr3Relay>,
+        ubr3_error: Option<String>,
+    ) {
+        if nonce != self.relayed_offer_nonce {
+            let _ = reply.send(Err("stream request superseded".to_owned()));
+            return;
+        }
+        let Some(peer) = self
+            .peers
+            .get(&peer_id)
+            .filter(|p| p.conn_gen == conn_gen)
+        else {
+            let err = format!("peer `{peer_id}` disconnected during relay media setup");
+            let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                request_id: request.request_id,
+                session_id: 0,
+                target: Some(peer_id),
+                reason: err.clone(),
+                is_error: true,
+            });
+            let _ = reply.send(Err(err));
+            return;
+        };
+        if let Some(err) = ubr3_error {
+            self.log_store.record(
+                "warn",
+                "usp",
+                format!(
+                    "UBR3 media setup failed for relayed peer `{peer_id}` ({err}); falling back to QUIC datagrams"
+                ),
+            );
+        }
+        let target_display = peer.session.remote_device().display;
+        let target_is_phone = matches!(
+            peer.session.remote_device().platform,
+            unbezel_proto::Platform::Android | unbezel_proto::Platform::Ios
+        );
+        let target_monitors = self
+            .engine
+            .layout()
+            .get(&peer_id)
+            .map_or_default(|p| p.monitors().to_vec());
+        let remote_addr = peer.session.remote_addr();
+        let remote_cert_fp = peer.session.remote_fingerprint();
+        let initial_rtt_us = u64::try_from(peer.session.rtt().as_micros()).unwrap_or(1_000);
+        let quic_backup =
+            build_peer_quic_fallback(peer.session.clone(), peer.quic_media_inbox.clone());
+        let request_id = request.request_id;
+
+        match self.usp_streams.start_remote_offer_for_relayed_peer(
+            RemoteOfferParams {
+                viewer_id: self.local_device.id.clone(),
+                target_peer: peer_id.clone(),
+                target_display,
+                target_monitors,
+                target_is_phone,
+                remote_addr,
+                remote_cert_fp,
+                initial_rtt_us,
+                request,
+                reply,
+            },
+            prebound_ubr3,
+            quic_backup,
+        ) {
+            Ok(PreparedRemoteOffer {
+                session_id,
+                udp_port,
+                offer_bytes,
+                prev_remote_stop,
+                quic_fallback_only,
+            }) => {
+                if let Some((prev_peer, prev_sid)) = prev_remote_stop {
+                    let _ = self.enqueue_control(
+                        &prev_peer,
+                        ControlMessage::StreamStop {
+                            session_id: prev_sid,
+                            reason: Some("replaced by new stream".to_owned()),
+                        },
+                    );
+                }
+                if quic_fallback_only {
+                    let _ = self.enqueue_control(
+                        &peer_id,
+                        ControlMessage::TableSyncRequest {
+                            circle_id: usp_quic_fallback_hint(session_id),
                         },
                     );
                 }
@@ -5559,13 +5891,65 @@ impl DeskHubRuntime {
             return;
         }
         if peer.session.via_relay() {
-            let _ = self.enqueue_control(
-                peer_id,
-                ControlMessage::StreamRejected {
+            let conn_gen = peer.conn_gen;
+            let viewer_fp = peer.session.remote_fingerprint();
+            let viewer_forced_quic = self
+                .peers
+                .get_mut(peer_id)
+                .is_some_and(|p| p.quic_fallback_offer_sessions.remove(&session_id));
+            if let Some(p) = self.peers.get_mut(peer_id) {
+                p.stopped_incoming_offers.remove(&session_id);
+            }
+            let local_fp = self.local_full_fingerprint();
+            let wan_relay_control = self.config.wan_relay_control.clone();
+            if !viewer_forced_quic
+                && let (Some(endpoint), Some(local_fp)) = (wan_relay_control, local_fp)
+            {
+                let wire_tx = self.wire_tx.clone();
+                let peer_id_task = peer_id.clone();
+                tokio::spawn(async move {
+                    let res = prepare_ubr3_media_socket(
+                        &endpoint,
+                        local_fp,
+                        viewer_fp,
+                        false,
+                        true,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                    let (prebound_ubr3, ubr3_error) = match res {
+                        Ok(prebound) => (Some(prebound), None),
+                        Err(err) => (None, Some(err)),
+                    };
+                    let _ = wire_tx.send(PeerWireEvent::RelayedSenderMediaReady {
+                        peer_id: peer_id_task,
+                        conn_gen,
+                        session_id,
+                        udp_port,
+                        offer_bytes,
+                        prebound_ubr3,
+                        ubr3_error,
+                    });
+                });
+            } else {
+                if !viewer_forced_quic {
+                    let _ = self.enqueue_control(
+                        peer_id,
+                        ControlMessage::TableSyncRequest {
+                            circle_id: usp_quic_fallback_hint(session_id),
+                        },
+                    );
+                }
+                self.finish_relayed_sender_offer(
+                    peer_id,
+                    conn_gen,
                     session_id,
-                    reason: "relay media path unavailable".to_owned(),
-                },
-            );
+                    udp_port,
+                    offer_bytes,
+                    None,
+                    None,
+                );
+            }
             return;
         }
         let viewer_ip = peer.session.remote_addr().ip();
@@ -5589,6 +5973,88 @@ impl DeskHubRuntime {
             screen_capture: Arc::clone(&self.screen_capture),
             control,
         });
+        self.sync_host_control_status();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_relayed_sender_offer(
+        &mut self,
+        peer_id: &DeviceId,
+        conn_gen: u64,
+        session_id: u64,
+        udp_port: u16,
+        offer_bytes: Vec<u8>,
+        prebound_ubr3: Option<PreboundUbr3Relay>,
+        ubr3_error: Option<String>,
+    ) {
+        let Some(peer) = self
+            .peers
+            .get_mut(peer_id)
+            .filter(|p| p.conn_gen == conn_gen)
+        else {
+            return;
+        };
+        if peer.stopped_incoming_offers.remove(&session_id) {
+            return;
+        }
+        // Re-verify permissions in case they were revoked while async relay setup was in flight.
+        let effective_policy = self.effective_agent_policy_for(peer_id);
+        if !self.config.allow_agent || !effective_policy.screenshot {
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::StreamRejected {
+                    session_id,
+                    reason: "user_denied: remote screen viewing is disabled on this peer"
+                        .to_owned(),
+                },
+            );
+            return;
+        }
+        if let Some(err) = ubr3_error {
+            self.log_store.record(
+                "warn",
+                "usp",
+                format!(
+                    "sender UBR3 media setup failed for relayed peer `{peer_id}` ({err}); falling back to QUIC datagrams"
+                ),
+            );
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: usp_quic_fallback_hint(session_id),
+                },
+            );
+        }
+        let Some(peer) = self.peers.get(peer_id) else {
+            return;
+        };
+        let viewer_ip = peer.session.remote_addr().ip();
+        let control = peer.control.clone();
+        let quic_fallback =
+            build_peer_quic_fallback(peer.session.clone(), peer.quic_media_inbox.clone());
+        let local_monitors = self
+            .engine
+            .layout()
+            .get(&self.local_device.id)
+            .map_or_default(|p| p.monitors().to_vec());
+        self.usp_streams.handle_incoming_offer_for_relayed_peer(
+            IncomingOfferParams {
+                viewer_peer: peer_id.clone(),
+                viewer_ip,
+                viewer_udp_port: udp_port,
+                session_id,
+                offer_bytes,
+                local_device_id: self.local_device.id.clone(),
+                local_display: self.local_device.display,
+                local_monitors,
+                local_fingerprint: self.config.local_fingerprint.clone(),
+                capture_mode: self.config.usp_capture_mode,
+                screen_capture: Arc::clone(&self.screen_capture),
+                control,
+            },
+            prebound_ubr3,
+            quic_fallback,
+        );
         self.sync_host_control_status();
     }
 
@@ -8149,6 +8615,7 @@ fn spawn_peer_readers(
     session: PeerSession,
     inbox_dir: Arc<Mutex<PathBuf>>,
     table_drops: TableDrops,
+    quic_media_inbox: PeerQuicMediaInbox,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
 ) -> [JoinHandle<()>; 3] {
     let dg_session = session.clone();
@@ -8156,8 +8623,17 @@ fn spawn_peer_readers(
     let dg_tx = wire_tx.clone();
     let dg_task = tokio::spawn(async move {
         loop {
-            match dg_session.recv_datagram().await {
-                Ok(frame) => {
+            match dg_session.recv_raw_datagram().await {
+                Ok(raw) => {
+                    // USP v1 datagrams start with upper nibble `USP_VERSION` (1), strictly
+                    // disjoint from postcard `DatagramFrame` discriminants (`0..=4`).
+                    if raw.len() >= USP_HEADER_LEN && (raw[0] >> 4) == USP_VERSION {
+                        quic_media_inbox.push(raw);
+                        continue;
+                    }
+                    let Ok(frame) = unbezel_transport::framing::decode_datagram_bytes(&raw) else {
+                        continue;
+                    };
                     if dg_tx
                         .send(PeerWireEvent::Datagram {
                             peer_id: dg_id.clone(),
@@ -8170,6 +8646,7 @@ fn spawn_peer_readers(
                     }
                 }
                 Err(e) => {
+                    quic_media_inbox.close_permanently();
                     let _ = dg_tx.send(PeerWireEvent::Disconnected {
                         peer_id: dg_id,
                         conn_gen,

@@ -13,12 +13,12 @@ use quinn::{
     udp::{RecvMeta, Transmit, UdpSocketState},
 };
 use tokio::io::Interest;
-use unbezel_relay_proto::{MAX_PACKET, MTU, Ticket};
+use unbezel_relay_proto::{ControlPacket, MAX_PACKET, MTU, Ticket};
 
 use super::{
-    Arc, ControlMessage, Endpoint, EndpointConfig, InitialHandshakePayload, Ordering,
-    PROTOCOL_VERSION, PeerFingerprint, PeerSession, PersonalLink, QuicNode, RESUME, SocketAddr,
-    TransportConfig, TransportError, TrustStore, UDP_SOCKET_BUFFER_TARGETS,
+    Arc, ConnectionPath, ControlMessage, Endpoint, EndpointConfig, InitialHandshakePayload,
+    Ordering, PROTOCOL_VERSION, PeerFingerprint, PeerSession, PersonalLink, QuicNode, RESUME,
+    SocketAddr, TransportConfig, TransportError, TrustStore, UDP_SOCKET_BUFFER_TARGETS,
     build_interactive_client_config, build_server_config, extract_peer_fingerprint,
     read_control_frame, validate_hello, write_control_frame,
 };
@@ -120,11 +120,33 @@ impl AsyncUdpSocket for RelaySocket {
                     .recv((&self.io).into(), &mut bufs[..cap], &mut meta[..cap])
             }) {
                 Ok(n) => {
-                    // UDP connect pins the source to this relay. Quinn checks the device ciphertext.
-                    for m in &mut meta[..n] {
-                        m.addr = self.relay;
+                    // UDP connect pins the source to this relay. Filter out any late
+                    // cryptographically authenticated `UBRC` control frames (2^-128 false-positive
+                    // probability) before handing opaque device ciphertext to Quinn.
+                    let mut out = 0_usize;
+                    for i in 0..n {
+                        let len = meta[i].len;
+                        let stride = meta[i].stride;
+                        if stride == len
+                            && len <= bufs[i].len()
+                            && ControlPacket::is_control(&bufs[i][..len])
+                            && ControlPacket::parse(&bufs[i][..len])
+                                .and_then(|p| p.verify(&self.ticket, p.side()))
+                                .is_some()
+                        {
+                            continue;
+                        }
+                        if out != i {
+                            let (left, right) = bufs.split_at_mut(i);
+                            left[out][..len].copy_from_slice(&right[0][..len]);
+                            meta[out] = meta[i];
+                        }
+                        meta[out].addr = self.relay;
+                        out += 1;
                     }
-                    return Poll::Ready(Ok(n));
+                    if out > 0 {
+                        return Poll::Ready(Ok(out));
+                    }
                 }
                 // Ignore transient errors on connected UDP sockets (Linux delivers ICMP Port
                 // Unreachable as `ConnectionRefused`; Windows delivers `ConnectionReset`) so
@@ -244,6 +266,7 @@ impl QuicNode {
         let mut ec = EndpointConfig::default();
         ec.max_udp_payload_size(MTU as u16)
             .map_err(|e| TransportError::Tls(e.to_string()))?;
+        let circuit_id = ticket.circuit().id;
         let socket = RelaySocket::new(socket, relay, ticket)?;
         let ep = Endpoint::new_with_abstract_socket(
             ec,
@@ -271,7 +294,10 @@ impl QuicNode {
                 "relay peer identity changed".into(),
             ));
         }
-        session.via_relay = true;
+        session.connection_path = ConnectionPath::Relay {
+            udp_addr: relay,
+            circuit_id,
+        };
         Ok(session)
     }
 
