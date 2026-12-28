@@ -375,8 +375,15 @@ fn e2e_synthetic_multi_slice_video_and_vsync_pll_over_encrypted_udp() {
             .expect("send VsyncPhase");
     }
 
-    std::thread::sleep(Duration::from_millis(5));
-    let _ = sender.poll_feedback();
+    let fb_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < fb_deadline {
+        let _ = sender.poll_feedback();
+        let st = sender.stats();
+        if st.feedback_acks_received > 0 && st.control_syncs_received > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let s_stats = sender.stats();
     let r_stats = receiver.stats();
     assert_eq!(r_stats.video_frames_decoded, 20);
@@ -2488,7 +2495,14 @@ fn e2e_usp_full_pipeline_over_wan_encrypted_relay() {
     assert_eq!(host_transport.kind(), TransportKind::EncryptedRelay);
     assert_eq!(client_transport.kind(), TransportKind::EncryptedRelay);
 
-    std::thread::sleep(Duration::from_millis(30));
+    let reg_deadline = Instant::now() + Duration::from_secs(2);
+    while relay_server.stats().registrations < 2 && Instant::now() < reg_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        relay_server.stats().registrations >= 2,
+        "both relay peers must register before streaming"
+    );
 
     let sender_cfg = SenderConfig::new(width, height, fps, StreamMode::SharpDesktop);
     let recv_cfg = ReceiverConfig::new(width, height, fps, StreamMode::SharpDesktop);

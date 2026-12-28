@@ -564,10 +564,14 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     assert!(engine.remote_window_held_keys().is_empty());
     assert!(!engine.remote_window_keyboard_capture());
     assert!(eff_return.contains(&EngineEffect::SetKeyboardPassthrough { enabled: false }));
-    assert!(eff_return.contains(&EngineEffect::SlideFocusExited {
-        target: DeviceId::new("mac"),
-        edge: Edge::Right,
-    }));
+    assert!(eff_return.iter().any(|e| matches!(
+        e,
+        EngineEffect::SlideFocusExited {
+            target,
+            edge: Edge::Right,
+            ..
+        } if *target == DeviceId::new("mac")
+    )));
 
     // 5. Explicit FocusDevice while touching seam emits SlideFocusEntered; EmergencyEscape releases
     //    held remote-window keys and emits SlideFocusExited.
@@ -600,6 +604,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     assert!(eff_esc.contains(&EngineEffect::SlideFocusExited {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
+        warp_px: None,
     }));
 
     // 6. Heartbeat timeout while in SlideScreen releases held keys and emits SlideFocusExited.
@@ -628,6 +633,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     assert!(eff_timeout.contains(&EngineEffect::SlideFocusExited {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
+        warp_px: None,
     }));
 
     // 7. PeerDisconnected while in SlideScreen releases held keys and emits SlideFocusExited.
@@ -658,6 +664,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     assert!(eff_disc.contains(&EngineEffect::SlideFocusExited {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
+        warp_px: None,
     }));
 
     // 8. Detached peer (not touching a seam) does NOT emit SlideFocusEntered on explicit FocusDevice.

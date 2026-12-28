@@ -8241,7 +8241,17 @@ impl DeskHubRuntime {
                     cursor_anchor_frac,
                 });
             }
-            EngineEffect::SlideFocusExited { target, edge } => {
+            EngineEffect::SlideFocusExited {
+                target,
+                edge,
+                warp_px,
+            } => {
+                if let Some((wx, wy)) = warp_px {
+                    let _ = self.injector.warp_absolute(
+                        wx - self.primary_offset.0,
+                        wy - self.primary_offset.1,
+                    );
+                }
                 let _ = self.notify_tx.send(HubNotification::SlideFocusExited {
                     device_id: target,
                     edge,

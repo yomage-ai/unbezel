@@ -992,6 +992,21 @@ impl UspSender {
             return Ok(video_rep);
         }
 
+        // Apply WAN backpressure BEFORE `hybrid.encode_frame()` mutates `prev_frame` and tile
+        // hashes, so deferring a frame never causes sender/receiver reference-canvas drift.
+        if !self.pending_hybrid_keyframe {
+            let maybe_settle_only = self
+                .hybrid
+                .as_ref()
+                .is_some_and(|h| h.has_pending_settle() && h.is_frame_identical_to_prev(frame));
+            if self.should_defer_wan_non_keyframe(maybe_settle_only) {
+                return Ok(SendFrameReport {
+                    is_idle: true,
+                    ..SendFrameReport::default()
+                });
+            }
+        }
+
         let start = Instant::now();
         let Some(hybrid) = self.hybrid.as_mut() else {
             return Err(StreamError::InvalidConfig("hybrid encoder not initialized"));
@@ -1037,10 +1052,27 @@ impl UspSender {
                     if let Some(hybrid) = self.hybrid.as_mut() {
                         hybrid.rollback_last_frame_history();
                     }
-                    let mut video_rep = match captured_gpu {
-                        Some(c) => self.send_video_captured_frame(c)?,
-                        None => self.send_view_as_video(frame, capture_ts_us)?,
+                    let video_res = match captured_gpu {
+                        Some(c) => self.send_video_captured_frame(c),
+                        None => self.send_view_as_video(frame, capture_ts_us),
                     };
+                    let mut video_rep = match video_res {
+                        Ok(rep) => rep,
+                        Err(err) => {
+                            // `hybrid.encode_frame()` already updated `prev_frame`/hashes; force a
+                            // clean keyframe resync so sender and receiver never drift.
+                            self.request_keyframe();
+                            return Err(err);
+                        }
+                    };
+                    if video_rep.is_idle {
+                        // Video fallback was deferred (nothing transmitted), while `hybrid` already
+                        // advanced `prev_frame`; force a full keyframe on the next frame instead of
+                        // sending deltas against an unsent canvas.
+                        self.request_keyframe();
+                        video_rep.encode_us = video_rep.encode_us.saturating_add(encode_us);
+                        return Ok(video_rep);
+                    }
                     self.pending_hybrid_keyframe = false;
                     if captured_gpu.is_some_and(|c| c.surface.is_zero_copy_gpu()) {
                         // Engage the zero-copy GPU fast path on subsequent moving frames so high
@@ -1060,17 +1092,6 @@ impl UspSender {
                     return Ok(video_rep);
                 }
 
-                if self.should_defer_wan_non_keyframe(is_settle_frame) {
-                    if let Some(hybrid) = self.hybrid.as_mut() {
-                        hybrid.rollback_last_frame_history();
-                    }
-                    return Ok(SendFrameReport {
-                        is_idle: true,
-                        encode_us,
-                        ..SendFrameReport::default()
-                    });
-                }
-
                 let mut report = SendFrameReport {
                     blit_count,
                     damage_tile_count,
@@ -1078,9 +1099,10 @@ impl UspSender {
                     ..SendFrameReport::default()
                 };
                 if let Err(err) = self.transmit_staged_hybrid_buffers(capture_ts_us, &mut report) {
-                    if let Some(hybrid) = self.hybrid.as_mut() {
-                        hybrid.rollback_last_frame_history();
-                    }
+                    // `hybrid.encode_frame()` already mutated `prev_frame`/hashes (and a BlitOp
+                    // may have been partially sent); reset hybrid state and force a keyframe resync
+                    // so subsequent scrolls never copy misaligned pixels.
+                    self.request_keyframe();
                     return Err(err);
                 }
 
@@ -1116,7 +1138,12 @@ impl UspSender {
             } else {
                 PacketFlags::END_OF_FRAME
             };
-            let parity_m = self.select_parity_m(self.blit_payload_buf.len());
+            let mut parity_m = self.select_parity_m(self.blit_payload_buf.len());
+            // Scroll `BlitOp` payloads are tiny (typically 16–64 B, 1 packet), yet losing one
+            // breaks the entire scroll frame. Protect them with >= 1 parity symbol on WAN relay.
+            if self.config.cc.profile == LinkProfile::WanRelay && self.config.max_fec_parity_m > 0 {
+                parity_m = parity_m.max(1);
+            }
             let summary = self.packetizer.packetize_and_send(
                 self.transport.as_ref(),
                 self.config.stream_id,
@@ -1235,6 +1262,11 @@ impl UspSender {
         }
 
         let video_rep = self.send_video_captured_frame(frame)?;
+        if video_rep.is_idle {
+            // Frame was deferred under WAN backpressure: never clear pending keyframe state or
+            // sync `HybridEncoder::prev_frame` against an unsent frame.
+            return Ok(Some(video_rep));
+        }
         self.pending_hybrid_keyframe = false;
         self.settle_idle_ticks = 0;
 
@@ -1445,6 +1477,11 @@ impl UspSender {
         if is_keyframe {
             base_flags |= PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE;
             self.pending_hybrid_keyframe = false;
+            if let Some(hybrid) = self.hybrid.as_mut() {
+                // Keep sender & receiver tile history caches lock-step synchronized across
+                // Video IDR resets in `HybridAdaptive` mode.
+                hybrid.reset_tile_history();
+            }
         } else if mark_ltr_slot.is_some() && !is_ltr {
             // Encoder did not mark this non-keyframe as an LTR reference (e.g., Media Foundation
             // fallback); clear the candidate bit so the receiver does not overwrite its confirmed
@@ -2498,5 +2535,174 @@ mod tests {
         let r2 = sender.send_captured_frame(&make_frame(2)).unwrap();
         assert!(!r2.is_idle);
         assert_eq!(sender.stats().video_frames_sent, 2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wan_relay_hybrid_backpressure_defer_preserves_prev_frame_and_scroll_parity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use unbezel_stream_transport::{
+            PacketBuf, PacketPool, ReceivedPacket, TelemetrySnapshot, TransportError, TransportKind,
+        };
+
+        #[derive(Debug)]
+        struct BackpressureWrapperTransport {
+            inner: Arc<dyn MediaDatagramTransport>,
+            queued: AtomicUsize,
+            capacity: usize,
+        }
+
+        impl MediaDatagramTransport for BackpressureWrapperTransport {
+            fn kind(&self) -> TransportKind {
+                TransportKind::EncryptedRelay
+            }
+            fn pool(&self) -> &PacketPool {
+                self.inner.pool()
+            }
+            fn max_datagram_payload(&self) -> usize {
+                self.inner.max_datagram_payload()
+            }
+            fn active_mtu(&self) -> usize {
+                self.inner.active_mtu()
+            }
+            fn send_packet(&self, packet: PacketBuf) -> Result<(), TransportError> {
+                self.inner.send_packet(packet)
+            }
+            fn tx_queue_len(&self) -> usize {
+                self.queued.load(Ordering::Relaxed)
+            }
+            fn tx_queue_capacity(&self) -> usize {
+                self.capacity
+            }
+            fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError> {
+                self.inner.try_recv_packet()
+            }
+            fn recv_packet_timeout(
+                &self,
+                timeout: std::time::Duration,
+            ) -> Result<Option<ReceivedPacket>, TransportError> {
+                self.inner.recv_packet_timeout(timeout)
+            }
+            fn try_recv_batch(
+                &self,
+                out: &mut Vec<ReceivedPacket>,
+                max: usize,
+            ) -> Result<usize, TransportError> {
+                self.inner.try_recv_batch(out, max)
+            }
+            fn telemetry(&self) -> TelemetrySnapshot {
+                self.inner.telemetry()
+            }
+            fn shutdown(&self) {
+                self.inner.shutdown();
+            }
+        }
+
+        let (tx_backend, rx_backend) = InMemoryQuicDatagramPair::connected(256, 1500);
+        let tx_inner = Arc::new(QuicDatagramFallback::new(
+            tx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let tx_transport = Arc::new(BackpressureWrapperTransport {
+            inner: tx_inner,
+            queued: AtomicUsize::new(0),
+            capacity: 2048,
+        });
+        let rx_transport = Arc::new(QuicDatagramFallback::new(
+            rx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+
+        let (w, h) = (256u32, 256u32);
+        let mut s_cfg = SenderConfig::new(w, h, 30, StreamMode::SharpDesktop);
+        s_cfg.cc.profile = LinkProfile::WanRelay;
+        let mut r_cfg = crate::ReceiverConfig::new(w, h, 30, StreamMode::SharpDesktop);
+        r_cfg.cc.profile = LinkProfile::WanRelay;
+
+        let mut sender = UspSender::with_transport(
+            s_cfg,
+            Arc::clone(&tx_transport) as Arc<dyn MediaDatagramTransport>,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut receiver = crate::UspReceiver::with_transport(
+            r_cfg,
+            rx_transport as Arc<dyn MediaDatagramTransport>,
+            None,
+        )
+        .unwrap();
+
+        let render_scrolled = |scroll_y: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let row_id = y + scroll_y;
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    // Distinct per-row high-contrast pattern so ScrollDetector emits a real BlitOp.
+                    let stripe = if ((x / 8) ^ (row_id / 4)) & 1 == 0 {
+                        0xD0u8
+                    } else {
+                        0x20u8
+                    };
+                    buf[off] = (row_id.wrapping_mul(7) & 0xFF) as u8;
+                    buf[off + 1] = stripe;
+                    buf[off + 2] = (row_id.wrapping_mul(13) & 0xFF) as u8;
+                    buf[off + 3] = 0xFF;
+                }
+            }
+            buf
+        };
+
+        // Frame 0: initial full desktop frame.
+        let f0 = render_scrolled(0);
+        let v0 = HybridFrameView::new(&f0, w, h, HybridPixelFormat::Bgra8).unwrap();
+        let rep0 = sender.send_desktop_frame(v0, &[], 1_000).unwrap();
+        assert!(!rep0.is_idle);
+        let rx0 = receiver
+            .poll_frame(std::time::Duration::from_millis(500))
+            .unwrap();
+        assert!(rx0.is_some());
+        assert_eq!(receiver.compositor().unwrap().framebuffer(), f0.as_slice());
+
+        // Frame 1: scroll by 32 px while WAN TX queue is deeply backlogged (>= 192 packets).
+        // Must defer BEFORE mutating `HybridEncoder::prev_frame`!
+        tx_transport.queued.store(250, Ordering::Relaxed);
+        let f1 = render_scrolled(32);
+        let v1 = HybridFrameView::new(&f1, w, h, HybridPixelFormat::Bgra8).unwrap();
+        let rep1 = sender.send_desktop_frame(v1, &[], 34_000).unwrap();
+        assert!(
+            rep1.is_idle,
+            "hybrid frame must defer cleanly under deep WAN TX queue"
+        );
+
+        // Frame 2: queue drains; scroll another 32 px (64 px cumulative from Frame 0).
+        // Because Frame 1 did NOT corrupt `prev_frame`, Frame 2 diffs directly against Frame 0
+        // and reconstructs bit-identically with >= 1 FEC parity packet protecting the BlitOp!
+        tx_transport.queued.store(0, Ordering::Relaxed);
+        let f2 = render_scrolled(64);
+        let v2 = HybridFrameView::new(&f2, w, h, HybridPixelFormat::Bgra8).unwrap();
+        let rep2 = sender.send_desktop_frame(v2, &[], 67_000).unwrap();
+        assert!(!rep2.is_idle);
+        assert!(
+            rep2.blit_count >= 1,
+            "cumulative scroll after deferred frame should emit a BlitOp"
+        );
+        assert!(
+            rep2.parity_packets_sent >= 1,
+            "WanRelay BlitOp scroll must carry >= 1 FEC parity symbol"
+        );
+
+        let rx2 = receiver
+            .poll_frame(std::time::Duration::from_millis(500))
+            .unwrap();
+        assert!(rx2.is_some());
+        assert_eq!(
+            receiver.compositor().unwrap().framebuffer(),
+            f2.as_slice(),
+            "receiver compositor must match Frame 2 bit-identically after a WAN-deferred scroll"
+        );
     }
 }

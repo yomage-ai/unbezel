@@ -165,7 +165,7 @@ impl World {
                     );
                     self.active_slide = Some((target.to_string(), *edge));
                 }
-                EngineEffect::SlideFocusExited { target, edge } => {
+                EngineEffect::SlideFocusExited { target, edge, .. } => {
                     assert_eq!(
                         self.active_slide,
                         Some((target.to_string(), *edge)),

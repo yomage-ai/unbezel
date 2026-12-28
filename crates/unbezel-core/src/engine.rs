@@ -271,6 +271,11 @@ pub enum EngineEffect {
     SlideFocusExited {
         target: DeviceId,
         edge: Edge,
+        /// Optional local-union pixel coordinate to warp the OS cursor back to on return-edge exit
+        /// (e.g. exiting a left-edge desktop slide via the right return edge warps back near the
+        /// local left edge so 3-screen layouts return cleanly to the center host instead of
+        /// immediately crossing into a right-side peer).
+        warp_px: Option<(f32, f32)>,
     },
     FetchClipboardPayload {
         from: DeviceId,
@@ -685,6 +690,9 @@ impl DeskEngine {
                 self.handle_set_peer_crossing_mode(device, mode, effects);
             }
             EngineInput::EmergencyEscape { now_ms } => {
+                if self.active_slide.is_some() {
+                    self.resistance.record_manual_cross(now_ms);
+                }
                 self.exit_active_slide(effects);
                 self.release_remote_window_control(effects);
                 self.reclaim_local_focus(FocusReason::EmergencyEscape, now_ms, effects);
@@ -1215,6 +1223,9 @@ impl DeskEngine {
         }
 
         if self.check_emergency_escape_key(code, state, now_ms) {
+            if self.active_slide.is_some() {
+                self.resistance.record_manual_cross(now_ms);
+            }
             self.exit_active_slide(effects);
             if self.remote_window_kb_capture || self.remote_window_target.is_some() {
                 self.release_remote_window_control(effects);
@@ -1376,7 +1387,10 @@ impl DeskEngine {
         }
         let (center_x, center_y) = placed.primary_center();
         if *target == self.local_device {
-            self.exit_active_slide(effects);
+            if self.active_slide.is_some() {
+                self.resistance.record_manual_cross(now_ms);
+                self.exit_active_slide_inner(true, effects);
+            }
             if !self.focus.is_remote() {
                 return;
             }
@@ -1631,7 +1645,76 @@ impl DeskEngine {
         effects.push(EngineEffect::SlideFocusEntered { target, edge });
     }
 
+    /// Computes the seamless return coordinate on the local monitor when exiting a full-screen
+    /// desktop `SlideScreen` via its return edge (`edge.opposite()`):
+    /// - Entering a left-side desktop peer warped the local cursor to the right edge (`edge.opposite()`).
+    /// - Returning rightward across the remote desktop's right edge corresponds spatially to entering
+    ///   the local monitor from `edge` (the left edge), so we warp just inside `edge` (`32 px` inset).
+    /// - This keeps cursor motion physically continuous AND prevents immediately crossing into an
+    ///   adjacent peer docked on `edge.opposite()` in 3+ device layouts (`Left <-> Local <-> Right`).
+    /// - Returns `None` for compact `PhoneDrawer` peers (which never warp to `edge.opposite()`) or
+    ///   when exiting away from the return edge (e.g. HUD button or `Esc × 2` in the middle of the screen).
+    fn compute_slide_exit_cursor(&self, target: &DeviceId, edge: Edge) -> Option<(f32, f32)> {
+        let is_phone_drawer = self
+            .layout
+            .get(target)
+            .is_some_and(|n| matches!(n.info.platform, Platform::Android | Platform::Ios));
+        if is_phone_drawer {
+            return None;
+        }
+        let local = self.layout.get(&self.local_device)?;
+        let display = local.info.display;
+        let (mx, my, mw, mh) = if let Some(m) = local
+            .monitors()
+            .iter()
+            .find(|m| {
+                self.cursor_x_px >= m.x as f32
+                    && self.cursor_x_px < (m.x + m.width) as f32
+                    && self.cursor_y_px >= m.y as f32
+                    && self.cursor_y_px < (m.y + m.height) as f32
+            })
+            .or_else(|| local.monitors().first())
+        {
+            (m.x as f32, m.y as f32, m.width as f32, m.height as f32)
+        } else {
+            (0.0, 0.0, display.pixel_width as f32, display.pixel_height as f32)
+        };
+        if mw <= 1.0 || mh <= 1.0 {
+            return None;
+        }
+        let max_x = (mx + mw - 1.0).max(mx);
+        let max_y = (my + mh - 1.0).max(my);
+        let dist_from_return = match edge.opposite() {
+            Edge::Left => (self.cursor_x_px - mx).max(0.0),
+            Edge::Right => (max_x - self.cursor_x_px).max(0.0),
+            Edge::Top => (self.cursor_y_px - my).max(0.0),
+            Edge::Bottom => (max_y - self.cursor_y_px).max(0.0),
+        };
+        let return_band = 48.0_f32.min(mw * 0.15).min(mh * 0.15);
+        if dist_from_return > return_band {
+            return None;
+        }
+        let inset = 32.0_f32.min(mw * 0.25).min(mh * 0.25);
+        let clamped_x = self.cursor_x_px.clamp(mx + inset, (max_x - inset).max(mx));
+        let clamped_y = self.cursor_y_px.clamp(my + inset, (max_y - inset).max(my));
+        let pos = match edge {
+            Edge::Left => ((mx + inset).min(max_x), clamped_y),
+            Edge::Right => ((max_x - inset).max(mx), clamped_y),
+            Edge::Top => (clamped_x, (my + inset).min(max_y)),
+            Edge::Bottom => (clamped_x, (max_y - inset).max(my)),
+        };
+        Some(pos)
+    }
+
     fn exit_active_slide(&mut self, effects: &mut Vec<EngineEffect>) {
+        self.exit_active_slide_inner(false, effects);
+    }
+
+    fn exit_active_slide_inner(
+        &mut self,
+        warp_from_return_edge: bool,
+        effects: &mut Vec<EngineEffect>,
+    ) {
         if let Some((target, edge)) = self.active_slide.take() {
             if self.remote_window_target.as_ref() == Some(&target)
                 || self.remote_window_kb_capture
@@ -1639,7 +1722,20 @@ impl DeskEngine {
             {
                 self.release_remote_window_control(effects);
             }
-            effects.push(EngineEffect::SlideFocusExited { target, edge });
+            let warp_px = if warp_from_return_edge {
+                self.compute_slide_exit_cursor(&target, edge)
+            } else {
+                None
+            };
+            if let Some((wx, wy)) = warp_px {
+                self.cursor_x_px = wx;
+                self.cursor_y_px = wy;
+            }
+            effects.push(EngineEffect::SlideFocusExited {
+                target,
+                edge,
+                warp_px,
+            });
         }
     }
 
@@ -2917,5 +3013,148 @@ mod clamped_edge_tests {
             "relayed active_timeout_ms=8000 must still trigger SlideFocusExited after 8.5s silence: {eff_9500:?}"
         );
         assert!(engine.active_slide().is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn three_device_slide_return_warps_to_entry_edge_and_stays_on_center_host() {
+        let make_dev = |id: &str, platform: Platform| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                id,
+                platform,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let macbook = make_dev("macbook", Platform::MacOs);
+        let windows = make_dev("windows", Platform::Windows);
+        let macmini = make_dev("macmini", Platform::MacOs);
+
+        let mut layout = SpaceLayout::new();
+        layout
+            .add_device(PlacedDevice::new(macbook.clone(), 0.0, 0.0))
+            .expect("macbook placed");
+        layout
+            .place_relative(windows.clone(), &macbook.id, Edge::Left, Alignment::Center)
+            .expect("windows placed left");
+        layout
+            .place_relative(macmini.clone(), &macbook.id, Edge::Right, Alignment::Center)
+            .expect("macmini placed right");
+
+        // Zero dwell on physical crossing to stress the worst-case accidental overshoot into macmini.
+        let mut engine = DeskEngine::new(
+            macbook.id.clone(),
+            layout,
+            EngineConfig {
+                resistance: EdgeResistanceConfig {
+                    dwell_ms: 0,
+                    reentry_cooldown_ms: 180,
+                    ..EdgeResistanceConfig::default()
+                },
+                ..EngineConfig::default()
+            },
+        )
+        .expect("engine init");
+
+        for peer in [&windows.id, &macmini.id] {
+            let _ = engine.handle(EngineInput::PeerConnected {
+                device: peer.clone(),
+                now_ms: 1_000,
+            });
+        }
+        let _ = engine.handle(EngineInput::SetPeerCrossingMode {
+            device: windows.id.clone(),
+            mode: CrossingMode::SlideScreen,
+        });
+
+        // 1. Slide left from MacBook into Windows -> cursor warps to right edge of MacBook.
+        let mut enter_effects = Vec::new();
+        engine.enter_slide_screen(windows.id.clone(), Edge::Left, 1_100, &mut enter_effects);
+        assert!(engine.cursor_px().0 > 1900.0);
+        assert_eq!(engine.active_slide(), Some((&windows.id, Edge::Left)));
+
+        // 2. Move inside Windows then push to the right return edge (x = 1919, y = 540).
+        let _ = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 12.0,
+            dy_px: 0.0,
+            now_ms: 2_000,
+        });
+
+        // 3. Return-edge dwell triggers FocusDevice(macbook): must warp back near MacBook's LEFT
+        //    edge (x ~= 32) AND start reentry cooldown so continued rightward motion stays on MacBook!
+        let exit_effects = engine.handle(EngineInput::FocusDevice {
+            target: macbook.id.clone(),
+            now_ms: 2_120,
+        });
+        let warp_px = exit_effects.iter().find_map(|e| match e {
+            EngineEffect::SlideFocusExited {
+                target,
+                edge,
+                warp_px,
+            } if target == &windows.id && *edge == Edge::Left => *warp_px,
+            _ => None,
+        });
+        let (wx, wy) = warp_px.expect("return-edge desktop slide exit must emit warp_px");
+        assert!(
+            (16.0..=64.0).contains(&wx),
+            "exiting left desktop slide via right return edge must warp near local left edge: {wx}"
+        );
+        assert!((wy - 540.0).abs() < 1.0);
+        assert_eq!(engine.cursor_px(), (wx, wy));
+        assert!(engine.active_slide().is_none());
+        assert_eq!(engine.focus().active_device, macbook.id);
+
+        // 4. Even if a queued stale pre-warp pointer move at x = 1919 arrives 10 ms later pushing
+        //    right, reentry cooldown must keep focus on MacBook instead of jumping to Mac mini!
+        let stale_eff = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 15.0,
+            dy_px: 0.0,
+            now_ms: 2_130,
+        });
+        assert_eq!(
+            engine.focus().active_device,
+            macbook.id,
+            "stale pre-warp rightward move must never jump into right-side Mac mini: {stale_eff:?}"
+        );
+
+        // 5. Normal rightward movement from the warped left edge stays cleanly on MacBook.
+        let _ = engine.handle(EngineInput::LocalPointerMove {
+            x_px: wx + 40.0,
+            y_px: wy,
+            dx_px: 40.0,
+            dy_px: 0.0,
+            now_ms: 2_400,
+        });
+        assert_eq!(engine.focus().active_device, macbook.id);
+
+        // 6. Exiting via HUD/Esc while cursor is in the middle of the screen must NOT yank cursor.
+        engine.enter_slide_screen(windows.id.clone(), Edge::Left, 3_000, &mut Vec::new());
+        let _ = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 960.0,
+            y_px: 540.0,
+            dx_px: -20.0,
+            dy_px: 0.0,
+            now_ms: 3_200,
+        });
+        let mid_exit = engine.handle(EngineInput::FocusDevice {
+            target: macbook.id.clone(),
+            now_ms: 3_300,
+        });
+        assert!(
+            mid_exit.iter().any(|e| matches!(
+                e,
+                EngineEffect::SlideFocusExited {
+                    warp_px: None,
+                    ..
+                }
+            )),
+            "exiting slide away from return edge must not warp cursor: {mid_exit:?}"
+        );
     }
 }

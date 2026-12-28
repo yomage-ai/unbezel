@@ -137,12 +137,12 @@ struct RelayServerCounters {
 impl RelayServerCounters {
     fn snapshot(&self) -> RelayServerStats {
         RelayServerStats {
-            packets_forwarded: self.packets_forwarded.load(Ordering::Relaxed),
-            bytes_forwarded: self.bytes_forwarded.load(Ordering::Relaxed),
-            registrations: self.registrations.load(Ordering::Relaxed),
-            packets_dropped_unpaired: self.packets_dropped_unpaired.load(Ordering::Relaxed),
-            packets_rejected_malformed: self.packets_rejected_malformed.load(Ordering::Relaxed),
-            active_sessions: self.active_sessions.load(Ordering::Relaxed),
+            packets_forwarded: self.packets_forwarded.load(Ordering::Acquire),
+            bytes_forwarded: self.bytes_forwarded.load(Ordering::Acquire),
+            registrations: self.registrations.load(Ordering::Acquire),
+            packets_dropped_unpaired: self.packets_dropped_unpaired.load(Ordering::Acquire),
+            packets_rejected_malformed: self.packets_rejected_malformed.load(Ordering::Acquire),
+            active_sessions: self.active_sessions.load(Ordering::Acquire),
         }
     }
 }
@@ -301,7 +301,7 @@ fn run_relay_server_loop(
 
         match op {
             RELAY_OP_REGISTER => {
-                counters.registrations.fetch_add(1, Ordering::Relaxed);
+                counters.registrations.fetch_add(1, Ordering::Release);
                 write_relay_header(
                     &mut ack_buf[..RELAY_HEADER_LEN],
                     RELAY_OP_REGISTER_ACK,
@@ -318,11 +318,11 @@ fn run_relay_server_loop(
                         .fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
-                if socket.send_to(&buf[..n], peer.addr).is_ok() {
-                    counters.packets_forwarded.fetch_add(1, Ordering::Relaxed);
-                    counters
-                        .bytes_forwarded
-                        .fetch_add(n as u64, Ordering::Relaxed);
+                counters.packets_forwarded.fetch_add(1, Ordering::Release);
+                counters.bytes_forwarded.fetch_add(n as u64, Ordering::Release);
+                if socket.send_to(&buf[..n], peer.addr).is_err() {
+                    counters.packets_forwarded.fetch_sub(1, Ordering::Release);
+                    counters.bytes_forwarded.fetch_sub(n as u64, Ordering::Release);
                 }
             }
             _ => {
@@ -763,8 +763,16 @@ mod tests {
         assert_eq!(client.kind(), TransportKind::EncryptedRelay);
         assert_eq!(host.kind(), TransportKind::EncryptedRelay);
 
-        // Give initial 0-RTT registration packets a brief moment to register both slots.
-        thread::sleep(Duration::from_millis(30));
+        // Wait deterministically for both endpoints' initial 0-RTT registrations instead of
+        // assuming a fixed sleep completes on loaded CI runners.
+        let reg_deadline = Instant::now() + Duration::from_secs(2);
+        while server.stats().registrations < 2 && Instant::now() < reg_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            server.stats().registrations >= 2,
+            "both relay slots must register before sending media"
+        );
 
         let secret_plaintext = b"TOP-SECRET-SCREEN-PIXEL-PAYLOAD-NEVER-VISIBLE-TO-RELAY";
         for seq in 1u16..=8 {

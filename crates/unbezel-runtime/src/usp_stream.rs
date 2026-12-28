@@ -96,12 +96,12 @@ const MAX_NEGOTIATION_PAYLOAD_BYTES: usize = 64 * 1024;
 /// native 2560×1440 QHD / 2560×1654 Retina pixels without blurry 1920 downscaling).
 pub(crate) const WAN_RELAY_DEFAULT_MAX_WIDTH: u32 = 2560;
 /// RTT threshold above which WAN relay streams default to 30 fps to prevent proxy/NAT queue bloat.
-const WAN_RELAY_HIGH_RTT_THRESHOLD_US: u64 = 150_000;
+const WAN_RELAY_HIGH_RTT_THRESHOLD_US: u64 = 80_000;
 const WAN_RELAY_HIGH_RTT_MAX_FPS: u32 = 30;
-/// WAN relay congestion-control envelope tuned for sharp 2K desktop text and smooth 600 ms WAN links.
-const WAN_RELAY_INITIAL_BITRATE_BPS: u64 = 8_000_000;
+/// WAN relay congestion-control envelope tuned for sharp 2K desktop text without UDP burst cliffs.
+const WAN_RELAY_INITIAL_BITRATE_BPS: u64 = 6_000_000;
 const WAN_RELAY_MIN_BITRATE_BPS: u64 = 2_000_000;
-const WAN_RELAY_MAX_BITRATE_BPS: u64 = 20_000_000;
+const WAN_RELAY_MAX_BITRATE_BPS: u64 = 12_000_000;
 /// Microsecond pacer burst allowance on WAN relay (`20 ms`) so coarse Windows OS timer ticks
 /// (`15.6 ms`) never discard earned pacing credits or throttle throughput to 1 packet per tick.
 const WAN_RELAY_PACER_BURST_US: u64 = 20_000;

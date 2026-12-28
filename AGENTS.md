@@ -21,3 +21,5 @@
 | 任何事件顺序下，失去焦点的设备都不残留按键 | [focus_properties.rs](crates/unbezel-core/tests/focus_properties.rs) |
 | 只有系统拖放能唤出茶几，按住鼠标选文字不能 | [hub.rs](crates/unbezel-runtime/src/hub.rs) 的手势测试，[drag.rs](crates/unbezel-platform/src/win/drag.rs) 用真实的 `DoDragDrop` 核对系统窗口类名 |
 | clippy 和测试在 Windows、macOS 上通过后才能发版 | [release.yml](.github/workflows/release.yml) 的 Windows 与 macOS 检查门禁 |
+| 后台 UDP 响应/中继线程计数必须在 `send_to` 前以 `Release` 递增（失败回滚）并以 `Acquire` 读取，测试等待就绪用有界轮询而非固定短 sleep | [nat.rs](crates/unbezel-stream-transport/src/nat.rs)、[relay.rs](crates/unbezel-stream-transport/src/relay.rs)、[ubr3_relay.rs](crates/unbezel-stream-transport/src/ubr3_relay.rs) |
+| WAN 拥塞退避必须在 `HybridEncoder::encode_frame` 修改 `prev_frame` 之前执行；混合帧缺失或乱序越界时必须冻结干净画布并请求 `REQUEST_KEYFRAME`，严禁在失步画布上继续叠 `BlitOp` | [sender.rs](crates/unbezel-stream/src/sender.rs) 与 [receiver.rs](crates/unbezel-stream/src/receiver.rs) 回归测试 |

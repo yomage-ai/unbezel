@@ -398,6 +398,13 @@ impl HybridEncoder {
         self.history_cache.rollback_frame();
     }
 
+    /// Clears all entries in the sender's synchronized tile history cache (zero heap allocations).
+    /// Call whenever a Video IDR resets the receiver's compositor tile history in `HybridAdaptive`.
+    #[inline]
+    pub fn reset_tile_history(&mut self) {
+        self.history_cache.reset();
+    }
+
     /// Read-only access to the sender's synchronized 1024-slot tile history cache mirror.
     #[inline]
     pub const fn history_cache(&self) -> &SenderTileHistoryCache {

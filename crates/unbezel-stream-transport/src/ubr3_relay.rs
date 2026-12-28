@@ -761,9 +761,11 @@ mod tests {
                         continue;
                     }
                     if let Some((_seq, inner)) = Packet::parse(data).and_then(|p| p.verify(ticket))
-                        && sock.send_to(inner, peer_addr).is_ok()
                     {
-                        fwd_bg.fetch_add(1, Ordering::Relaxed);
+                        fwd_bg.fetch_add(1, Ordering::Release);
+                        if sock.send_to(inner, peer_addr).is_err() {
+                            fwd_bg.fetch_sub(1, Ordering::Release);
+                        }
                     }
                 }
             });
@@ -910,8 +912,8 @@ mod tests {
         assert!(viewer.keepalives_sent() >= 1);
         assert!(sender.control_frames_ignored() >= 1);
         assert!(viewer.control_frames_ignored() >= 1);
-        assert!(relay.keepalives_received.load(Ordering::Relaxed) >= 2);
-        assert_eq!(relay.forwarded_packets.load(Ordering::Relaxed), 9);
+        assert!(relay.keepalives_received.load(Ordering::Acquire) >= 2);
+        assert_eq!(relay.forwarded_packets.load(Ordering::Acquire), 9);
 
         // Spoofed packet from an unrelated source must be silently ignored.
         let rogue = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

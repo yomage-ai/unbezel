@@ -429,8 +429,9 @@ impl StunResponder {
                                 let mut tx_id = [0u8; 12];
                                 tx_id.copy_from_slice(&buf[8..20]);
                                 let resp = encode_stun_binding_response(tx_id, peer);
-                                if socket.send_to(&resp, peer).is_ok() {
-                                    served_bg.fetch_add(1, Ordering::Relaxed);
+                                served_bg.fetch_add(1, Ordering::Release);
+                                if socket.send_to(&resp, peer).is_err() {
+                                    served_bg.fetch_sub(1, Ordering::Release);
                                 }
                             }
                         }
@@ -460,7 +461,7 @@ impl StunResponder {
 
     /// Total STUN Binding Responses successfully served.
     pub fn requests_served(&self) -> u64 {
-        self.requests_served.load(Ordering::Relaxed)
+        self.requests_served.load(Ordering::Acquire)
     }
 
     /// Gracefully stops the background responder thread.
