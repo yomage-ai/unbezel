@@ -494,7 +494,7 @@ impl BackendState {
                     return;
                 }
                 self.trust_store.sync_approved_codes(self.approved_codes());
-                let node = match self.ensure_client_node() {
+                let node = match self.ensure_relay_node() {
                     Ok(node) => node,
                     Err(err) => {
                         self.push_diag_log("warn", "relay", &format!("应答跨网连接失败：{err}"));
@@ -668,7 +668,7 @@ impl BackendState {
         }
 
         self.trust_store.sync_approved_codes(self.approved_codes());
-        let node = match self.ensure_client_node() {
+        let node = match self.ensure_relay_node() {
             Ok(node) => node,
             Err(err) => {
                 self.relay.pending_open_viewer.remove(&fp_lower);
@@ -1296,5 +1296,147 @@ mod tests {
         assert_eq!(status.state, "connecting");
         assert_eq!(status.udp_rtt_ms, Some(34.5));
         assert!(status.error.is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn relay_node_config_completes_public_relay_and_sse_lease_handshake() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
+        };
+        use unbezel_relay::{DynamicConfig, RelayServer, ServerConfig, TlsMode};
+        use unbezel_transport::{NodeIdentity, QuicNode, TrustStore};
+
+        let token = "app_relay_node_regression_tok_1";
+        let server = RelayServer::start(ServerConfig {
+            udp_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            public_host: Some("127.0.0.1".to_owned()),
+            control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            metrics_listen: None,
+            workers: 1,
+            dynamic: DynamicConfig::default(),
+            default_ttl_secs: 300,
+            admin_token: Some("admin_regression_tok".to_owned()),
+            account_tokens: vec![(1, token.to_owned())],
+            tls: TlsMode::SelfSignedEphemeral {
+                sans: vec!["127.0.0.1".to_owned(), "localhost".to_owned()],
+            },
+        })
+        .await
+        .expect("start local relay server");
+
+        let endpoint = RelayControlEndpoint {
+            control_addr: server.control_addr().to_string(),
+            bearer_token: token.to_owned(),
+            tls_sha256_pin: server.tls_sha256_hex().to_owned(),
+        };
+
+        let id_a = NodeIdentity::generate("relay-node-a").expect("id a");
+        let id_b = NodeIdentity::generate("relay-node-b").expect("id b");
+        let fp_a = id_a.fingerprint();
+        let fp_b = id_b.fingerprint();
+
+        // Mirror BackendState's exact TrustStore + sync_approved_codes + relay_node_quic_config.
+        let trust_a = TrustStore::allow_pairing_tofu();
+        trust_a.sync_approved_codes([fp_b.full_hex()]);
+        let trust_b = TrustStore::allow_pairing_tofu();
+        trust_b.sync_approved_codes([fp_a.full_hex()]);
+
+        let dev = |name: &str| {
+            DeviceInfo::new(
+                DeviceId::new(name),
+                name,
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let cfg = BackendState::relay_node_quic_config();
+        assert!(cfg.accept_personal_links);
+        assert!(cfg.require_signed_links);
+        assert!(!cfg.accept_table_links);
+
+        let node_a = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev("relay-node-a"),
+            id_a,
+            trust_a,
+            cfg.clone(),
+        )
+        .expect("bind node a");
+        let node_b = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev("relay-node-b"),
+            id_b,
+            trust_b,
+            cfg,
+        )
+        .expect("bind node b");
+
+        let (handle_b, mut rx_b) = RelayPresenceClient::spawn(endpoint.clone(), fp_b);
+        // Wait until B is subscribed to /v1/events before A dials.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = rx_b.recv().await {
+                if matches!(ev, RelayPresenceEvent::Connected { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("B SSE connected");
+
+        let dial_a = tokio::spawn({
+            let node_a = node_a.clone();
+            let endpoint = endpoint.clone();
+            async move {
+                node_a
+                    .resume_via_public_relay(&endpoint, fp_b, Some(60), true, Duration::from_secs(10))
+                    .await
+            }
+        });
+
+        let lease_b = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx_b.recv().await {
+                    Some(RelayPresenceEvent::IncomingRendezvous {
+                        peer_fp,
+                        purpose,
+                        lease,
+                    }) if peer_fp.eq_ignore_ascii_case(&fp_a.full_hex())
+                        && purpose == "control" =>
+                    {
+                        break lease;
+                    }
+                    Some(_) => {}
+                    None => panic!("B presence stream closed before incoming_rendezvous"),
+                }
+            }
+        })
+        .await
+        .expect("B received incoming_rendezvous");
+
+        let (res_a, res_b) = tokio::join!(
+            dial_a,
+            node_b.resume_via_relay_lease(&lease_b, fp_a, Duration::from_secs(10)),
+        );
+        let (sess_a, _) = res_a.expect("join a").expect("A relay handshake succeeded");
+        let (sess_b, _) = res_b.expect("B relay handshake succeeded");
+
+        assert!(sess_a.via_relay());
+        assert!(sess_b.via_relay());
+        assert_eq!(sess_a.personal_link(), Some(PersonalLink::Resume));
+        assert_eq!(sess_b.personal_link(), Some(PersonalLink::Resume));
+        assert_eq!(sess_a.remote_fingerprint(), fp_b);
+        assert_eq!(sess_b.remote_fingerprint(), fp_a);
+
+        sess_a.close("test done");
+        sess_b.close("test done");
+        node_a.close("test done");
+        node_b.close("test done");
+        handle_b.stop();
+        server.shutdown().await;
     }
 }

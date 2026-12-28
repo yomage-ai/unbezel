@@ -4437,6 +4437,23 @@ impl UnbezelApp {
                                 bearer_token: draft_token,
                             });
                         }
+                        if !cfg.enabled && cfg.has_token && !cfg.control_addr.trim().is_empty() {
+                            ui.spacer();
+                            if ui.button("立即启用跨网连接").primary().small().clicked() {
+                                self.snap.relay.enabled = true;
+                                self.send(UiCommand::SaveRelayConfig {
+                                    enabled: Some(true),
+                                    mode: None,
+                                    control_addr: None,
+                                    tls_sha256_pin: None,
+                                    node_name: None,
+                                    bearer_token: None,
+                                    on_demand_only: None,
+                                    sync_clipboard_over_wan: None,
+                                    auto_upgrade_lan: None,
+                                });
+                            }
+                        }
                     });
 
                     // Inline probe results (TLS / Auth / UDP RTT capsules)

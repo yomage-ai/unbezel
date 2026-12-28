@@ -879,6 +879,7 @@ struct BackendState {
     hub_client: Option<DeskHubClient>,
     hub_task: Option<JoinHandle<()>>,
     client_node: Option<QuicNode>,
+    relay_node: Option<QuicNode>,
     reconnect_paused: bool,
     listener: Option<ListenerHandle>,
     retired_listener_nodes: Vec<(u64, QuicNode)>,
@@ -1055,6 +1056,7 @@ async fn run_backend(
         hub_client: None,
         hub_task: None,
         client_node: None,
+        relay_node: None,
         reconnect_paused: false,
         listener: None,
         retired_listener_nodes: Vec::new(),
@@ -1888,6 +1890,35 @@ impl BackendState {
         Ok(node)
     }
 
+    /// Dedicated QUIC configuration for WAN relay sessions.
+    ///
+    /// Relay handshakes assign client/server roles deterministically by fingerprint ordering,
+    /// so `accept_personal_links` must be enabled on both ends while keeping table links disabled.
+    pub(super) fn relay_node_quic_config() -> QuicConfig {
+        QuicConfig {
+            require_signed_links: true,
+            accept_personal_links: true,
+            accept_table_links: false,
+            ..QuicConfig::mesh()
+        }
+    }
+
+    pub(super) fn ensure_relay_node(&mut self) -> Result<QuicNode, String> {
+        if let Some(ref node) = self.relay_node {
+            return Ok(node.clone());
+        }
+        let node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            self.local_device.clone(),
+            self.identity.clone(),
+            self.trust_store.clone(),
+            Self::relay_node_quic_config(),
+        )
+        .map_err(|e| format!("创建跨网中继端点失败: {e}"))?;
+        self.relay_node = Some(node.clone());
+        Ok(node)
+    }
+
     fn disconnect_all_peers(&mut self) {
         self.personal_attempts.clear();
         self.session_gen = self.session_gen.saturating_add(1);
@@ -2525,6 +2556,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 // Drop cached client handle (without closing existing connections) so future
                 // outbound connects advertise the updated local DeviceInfo.
                 st.client_node = None;
+                st.relay_node = None;
                 *st.daemon_state.local_device.write().await = st.local_device.clone();
                 st.config.device_id.clone_from(&trimmed);
                 config_dirty = true;

@@ -32,5 +32,8 @@ zip.workspace = true
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
+[dev-dependencies]
+unbezel-relay = { path = "../unbezel-relay" }
+
 [lints]
 workspace = true
