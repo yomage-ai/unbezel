@@ -13,6 +13,8 @@ tokio.workspace = true
 unbezel-core.workspace = true
 unbezel-platform.workspace = true
 unbezel-proto.workspace = true
+unbezel-relay = { path = "../unbezel-relay" }
+unbezel-relay-proto.workspace = true
 unbezel-runtime.workspace = true
 unbezel-stream.workspace = true
 unbezel-stream-core.workspace = true

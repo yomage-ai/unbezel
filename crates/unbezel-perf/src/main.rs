@@ -6,6 +6,7 @@ use unbezel_perf::{
     gates::{run_timing_and_throughput_gates, run_wire_size_gates, run_zero_alloc_gates},
     m1_gates::run_m1_transport_gates,
     m2_m3_gates::run_m2_m3_gates,
+    relay_gates::{run_relay_deterministic_gates, run_relay_release_gates},
     stability_gates::run_stability_and_platform_gates,
     usp_gates::{run_usp_deterministic_gates, run_usp_release_gates},
     wave2_gates::run_wave2_gates,
@@ -42,6 +43,8 @@ fn main() -> ExitCode {
     checks.extend(run_wave2_gates(&budget, allow_debug));
     checks.extend(run_usp_deterministic_gates(&budget));
     checks.extend(run_usp_release_gates(&budget, allow_debug));
+    checks.extend(run_relay_deterministic_gates(&budget));
+    checks.extend(run_relay_release_gates(&budget, allow_debug));
 
     let profile = if cfg!(debug_assertions) {
         "debug"

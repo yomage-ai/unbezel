@@ -10,25 +10,54 @@ use std::{
 
 use quinn::{
     AsyncUdpSocket, UdpPoller,
-    udp::{RecvMeta, Transmit},
+    udp::{RecvMeta, Transmit, UdpSocketState},
 };
-use tokio::io::ReadBuf;
+use tokio::io::Interest;
 use unbezel_relay_proto::{MAX_PACKET, MTU, Ticket};
 
 use super::{
     Arc, ControlMessage, Endpoint, EndpointConfig, InitialHandshakePayload, Ordering,
     PROTOCOL_VERSION, PeerFingerprint, PeerSession, PersonalLink, QuicNode, RESUME, SocketAddr,
-    TransportConfig, TransportError, TrustStore, build_interactive_client_config,
-    build_server_config, extract_peer_fingerprint, read_control_frame, validate_hello,
-    write_control_frame,
+    TransportConfig, TransportError, TrustStore, UDP_SOCKET_BUFFER_TARGETS,
+    build_interactive_client_config, build_server_config, extract_peer_fingerprint,
+    read_control_frame, validate_hello, write_control_frame,
 };
+
+/// Maximum QUIC datagrams Quinn may pack into a single `Transmit` for `RelaySocket::try_send`.
+const MAX_RELAY_TRANSMIT_SEGMENTS: usize = 16;
 
 #[derive(Debug)]
 struct RelaySocket {
     io: tokio::net::UdpSocket,
+    udp: UdpSocketState,
     relay: SocketAddr,
     ticket: Ticket,
     seq: AtomicU64,
+}
+
+impl RelaySocket {
+    fn new(socket: UdpSocket, relay: SocketAddr, ticket: Ticket) -> io::Result<Self> {
+        socket.connect(relay)?;
+        socket.set_nonblocking(true)?;
+        let udp = UdpSocketState::new((&socket).into())?;
+        for target in UDP_SOCKET_BUFFER_TARGETS {
+            if udp.set_recv_buffer_size((&socket).into(), target).is_ok() {
+                break;
+            }
+        }
+        for target in UDP_SOCKET_BUFFER_TARGETS {
+            if udp.set_send_buffer_size((&socket).into(), target).is_ok() {
+                break;
+            }
+        }
+        Ok(Self {
+            io: tokio::net::UdpSocket::from_std(socket)?,
+            udp,
+            relay,
+            ticket,
+            seq: AtomicU64::new(0),
+        })
+    }
 }
 
 impl AsyncUdpSocket for RelaySocket {
@@ -40,21 +69,35 @@ impl AsyncUdpSocket for RelaySocket {
     }
 
     fn try_send(&self, tx: &Transmit<'_>) -> io::Result<()> {
-        if tx.destination != self.relay || tx.segment_size.is_some() {
-            return Err(io::Error::other(
-                "invalid relay destination or segmentation",
-            ));
+        if tx.destination != self.relay {
+            return Err(io::Error::other("invalid relay destination"));
         }
-        let mut buf = [0; MAX_PACKET];
-        let seq = self
-            .seq
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| io::Error::other("exhausted relay ticket"))?;
-        let wire = self
-            .ticket
-            .encode(seq, tx.contents, &mut buf)
-            .ok_or_else(|| io::Error::other("invalid relay payload size"))?;
-        self.io.try_send(wire).map(|_| ())
+        let seg = tx.segment_size.unwrap_or(tx.contents.len());
+        if tx.contents.is_empty() || seg == 0 || seg > MTU {
+            return Err(io::Error::other("invalid relay payload size"));
+        }
+        let mut buf = [0_u8; MAX_PACKET];
+        let mut sent = 0_usize;
+        for chunk in tx.contents.chunks(seg) {
+            let seq = self
+                .seq
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| io::Error::other("exhausted relay ticket"))?;
+            let wire = self
+                .ticket
+                .encode_into(seq, chunk, &mut buf)
+                .ok_or_else(|| io::Error::other("invalid relay payload size"))?;
+            match self.io.try_send(wire) {
+                Ok(_) => sent += 1,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Only report WouldBlock if nothing left the socket yet; otherwise let
+                    // QUIC recover any dropped tail without duplicating already-sent packets.
+                    return if sent == 0 { Err(e) } else { Ok(()) };
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     fn poll_recv(
@@ -63,21 +106,43 @@ impl AsyncUdpSocket for RelaySocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        // UDP connect pins the source to this relay. Quinn checks the device ciphertext.
-        let mut buf = ReadBuf::new(&mut bufs[0]);
-        ready!(self.io.poll_recv(cx, &mut buf))?;
-        let len = buf.filled().len();
-        meta[0] = RecvMeta {
-            addr: self.relay,
-            len,
-            stride: len,
-            ..RecvMeta::default()
-        };
-        Poll::Ready(Ok(1))
+        let cap = bufs.len().min(meta.len());
+        if cap == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        loop {
+            ready!(self.io.poll_recv_ready(cx))?;
+            match self.io.try_io(Interest::READABLE, || {
+                self.udp
+                    .recv((&self.io).into(), &mut bufs[..cap], &mut meta[..cap])
+            }) {
+                Ok(n) => {
+                    // UDP connect pins the source to this relay. Quinn checks the device ciphertext.
+                    for m in &mut meta[..n] {
+                        m.addr = self.relay;
+                    }
+                    return Poll::Ready(Ok(n));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.io.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        MAX_RELAY_TRANSMIT_SEGMENTS
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.udp.gro_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.udp.may_fragment()
     }
 }
 
@@ -166,14 +231,7 @@ impl QuicNode {
         let mut ec = EndpointConfig::default();
         ec.max_udp_payload_size(MTU as u16)
             .map_err(|e| TransportError::Tls(e.to_string()))?;
-        socket.connect(relay)?;
-        socket.set_nonblocking(true)?;
-        let socket = RelaySocket {
-            io: tokio::net::UdpSocket::from_std(socket)?,
-            relay,
-            ticket,
-            seq: AtomicU64::new(0),
-        };
+        let socket = RelaySocket::new(socket, relay, ticket)?;
         let ep = Endpoint::new_with_abstract_socket(
             ec,
             server,
@@ -246,5 +304,153 @@ impl QuicNode {
         );
         session.personal_link = Some(PersonalLink::Resume);
         Ok(session)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use unbezel_relay_proto::{Circuit, Packet};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn relay_socket_splits_gso_transmits_and_validates_inputs() {
+        let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        relay
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let client_std = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let circuit = Circuit {
+            id: 77,
+            generation: 3,
+        };
+        let secret = [0xAB; 32];
+        let verify_ticket = Ticket::new(circuit, &secret);
+        let sock = Arc::new(
+            RelaySocket::new(client_std, relay_addr, Ticket::new(circuit, &secret)).unwrap(),
+        );
+        let mut poller = Arc::clone(&sock).create_io_poller();
+        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+            .await
+            .unwrap();
+
+        // Reject invalid destination, empty body, zero segment, and oversized segment.
+        let wrong_dest = SocketAddr::from((Ipv4Addr::LOCALHOST, relay_addr.port().wrapping_add(1)));
+        assert!(
+            sock.try_send(&Transmit {
+                destination: wrong_dest,
+                ecn: None,
+                contents: b"hi",
+                segment_size: None,
+                src_ip: None,
+            })
+            .is_err()
+        );
+        assert!(
+            sock.try_send(&Transmit {
+                destination: relay_addr,
+                ecn: None,
+                contents: b"",
+                segment_size: None,
+                src_ip: None,
+            })
+            .is_err()
+        );
+        assert!(
+            sock.try_send(&Transmit {
+                destination: relay_addr,
+                ecn: None,
+                contents: b"abcd",
+                segment_size: Some(0),
+                src_ip: None,
+            })
+            .is_err()
+        );
+        let oversized = vec![0x55; MTU + 1];
+        assert!(
+            sock.try_send(&Transmit {
+                destination: relay_addr,
+                ecn: None,
+                contents: &oversized,
+                segment_size: Some(MTU + 1),
+                src_ip: None,
+            })
+            .is_err()
+        );
+
+        // Multi-segment GSO transmit: two full 12-byte segments + one trailing 5-byte segment.
+        let mut combined = Vec::new();
+        combined.extend_from_slice(b"segment-0001");
+        combined.extend_from_slice(b"segment-0002");
+        combined.extend_from_slice(b"tail!");
+        sock.try_send(&Transmit {
+            destination: relay_addr,
+            ecn: None,
+            contents: &combined,
+            segment_size: Some(12),
+            src_ip: None,
+        })
+        .unwrap();
+
+        let expected: [&[u8]; 3] = [b"segment-0001", b"segment-0002", b"tail!"];
+        let mut wire = [0_u8; MAX_PACKET];
+        for (expected_seq, expected_body) in expected.iter().enumerate() {
+            let n = relay.recv(&mut wire).unwrap();
+            let parsed = Packet::parse(&wire[..n]).unwrap();
+            assert_eq!(parsed.circuit(), circuit);
+            let (seq, body) = parsed.verify(&verify_ticket).unwrap();
+            assert_eq!(seq, expected_seq as u64);
+            assert_eq!(body, *expected_body);
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_socket_poll_recv_delivers_batched_datagrams() {
+        let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let client_std = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client_addr = client_std.local_addr().unwrap();
+        let ticket = Ticket::new(
+            Circuit {
+                id: 9,
+                generation: 1,
+            },
+            &[0xCD; 32],
+        );
+        let sock = RelaySocket::new(client_std, relay_addr, ticket).unwrap();
+
+        let sent = [b"pkt-zero", b"pkt-one!", b"pkt-two!"];
+        for payload in sent {
+            relay.send_to(payload, client_addr).unwrap();
+        }
+
+        let mut received = Vec::new();
+        let mut pool = vec![0_u8; 8 * MAX_PACKET];
+        while received.len() < sent.len() {
+            let mut bufs: Vec<_> = pool
+                .as_chunks_mut::<MAX_PACKET>()
+                .0
+                .iter_mut()
+                .map(|slot| IoSliceMut::new(slot))
+                .collect();
+            let mut meta = [RecvMeta::default(); 8];
+            let n = std::future::poll_fn(|cx| sock.poll_recv(cx, &mut bufs, &mut meta))
+                .await
+                .unwrap();
+            assert!(n >= 1);
+            for (buf, m) in bufs[..n].iter().zip(&meta[..n]) {
+                assert_eq!(m.addr, relay_addr);
+                for seg in buf[..m.len].chunks(m.stride.max(1)) {
+                    received.push(seg.to_vec());
+                }
+            }
+        }
+        assert_eq!(received.len(), sent.len());
+        for (got, want) in received.iter().zip(sent) {
+            assert_eq!(got.as_slice(), want);
+        }
     }
 }

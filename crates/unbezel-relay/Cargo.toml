@@ -12,6 +12,19 @@ serde_json.workspace = true
 tokio.workspace = true
 unbezel-relay-proto.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+quinn-udp = { version = "0.5", default-features = false, features = ["fast-apple-datapath"] }
+rustix = { version = "1", features = ["event", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["event", "net", "time"] }
+
+[target.'cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))'.dependencies]
+rustix = { version = "1", features = ["event"] }
+
+[target.'cfg(windows)'.dependencies]
+rustix = { version = "1", features = ["event"] }
+
 [dev-dependencies]
 ring.workspace = true
 socket2 = "0.6"
@@ -21,9 +34,6 @@ unbezel-platform.workspace = true
 unbezel-proto.workspace = true
 unbezel-runtime.workspace = true
 unbezel-transport.workspace = true
-
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
-rustix = { version = "1", features = ["time"] }
 
 [lints]
 workspace = true

@@ -10,6 +10,7 @@ use unbezel_perf::{
     alloc_counter::{CountingAlloc, measure_allocations},
     budget::{GateCategory, GateCheckResult, GateReport, GateStatus, GateValue, M0Budget},
     gates::{run_wire_size_gates, run_zero_alloc_gates},
+    relay_gates::run_relay_deterministic_gates,
     usp_gates::run_usp_deterministic_gates,
 };
 
@@ -104,9 +105,59 @@ fn usp_release_gates_skip_gracefully_in_debug_profile() {
 }
 
 #[test]
+fn relay_deterministic_wire_memory_and_zero_allocation_gates() {
+    let budget = M0Budget::default();
+    let results = run_relay_deterministic_gates(&budget);
+    for required in [
+        "relay.wire_overhead_bytes",
+        "relay.route_struct_bytes",
+        "relay.zero_alloc_hot_path",
+        "relay.full_table_bytes_per_grant",
+    ] {
+        assert!(
+            results.iter().any(|r| r.name == required),
+            "missing {required} deterministic gate"
+        );
+    }
+    for r in results {
+        assert!(
+            !r.status.is_failure(),
+            "Relay deterministic gate failed for `{}`: measured={} {} (hard gate <= {} {}, detail: {})",
+            r.name,
+            r.measured,
+            r.unit,
+            r.hard_gate,
+            r.unit,
+            r.detail
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn relay_release_gates_skip_gracefully_in_debug_profile() {
+    let budget = M0Budget::default();
+    let results = unbezel_perf::relay_gates::run_relay_release_gates(&budget, false);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, GateStatus::SkippedDebug);
+}
+
+#[test]
 fn gate_report_json_roundtrip_preserves_int_and_float_values() {
     let budget = M0Budget::default();
     let mut checks = run_usp_deterministic_gates(&budget);
+    checks.extend(run_relay_deterministic_gates(&budget));
+    checks.push(GateCheckResult {
+        name: "relay.router_forward_1200b_mpps".to_owned(),
+        category: GateCategory::Relay,
+        measured: GateValue::Float(2.21),
+        unit: "Mpps".to_owned(),
+        target: GateValue::Float(2.1),
+        hard_gate: GateValue::Float(1.4),
+        lower_is_better: false,
+        detail: "synthetic relay json roundtrip sample".to_owned(),
+        status: GateStatus::PassTarget,
+    });
     checks.push(GateCheckResult {
         name: "usp.fec_cauchy_k16_m4_gbps".to_owned(),
         category: GateCategory::StreamUsp,

@@ -127,9 +127,27 @@ pub struct M0Budget {
     pub min_usp_hybrid_tab_switch_cache_hit_pct: f64,
     pub target_usp_gpu_metal_hybrid_cas_compose_p50_us: f64,
     pub max_usp_gpu_metal_hybrid_cas_compose_p50_us: f64,
+
+    // Relay deterministic & release gates (synced with docs/perf-budget.md)
+    pub target_relay_wire_overhead_bytes: usize,
+    pub max_relay_wire_overhead_bytes: usize,
+    pub target_relay_route_struct_bytes: usize,
+    pub max_relay_route_struct_bytes: usize,
+    pub max_relay_hot_path_allocs: usize,
+    pub target_relay_full_table_bytes_per_grant: usize,
+    pub max_relay_full_table_bytes_per_grant: usize,
+    pub target_relay_router_forward_1200b_mpps: f64,
+    pub min_relay_router_forward_1200b_mpps: f64,
+    pub target_relay_router_forward_64b_mpps: f64,
+    pub min_relay_router_forward_64b_mpps: f64,
+    pub target_relay_worker_loopback_1200b_kpps: f64,
+    pub min_relay_worker_loopback_1200b_kpps: f64,
+    pub target_relay_worker_probe_p99_us: u64,
+    pub max_relay_worker_probe_p99_us: u64,
 }
 
 impl Default for M0Budget {
+    #[allow(clippy::too_many_lines)]
     fn default() -> Self {
         Self {
             max_pointer_delta_wire_bytes: 16,
@@ -240,6 +258,22 @@ impl Default for M0Budget {
             min_usp_hybrid_tab_switch_cache_hit_pct: 80.0,
             target_usp_gpu_metal_hybrid_cas_compose_p50_us: 600.0,
             max_usp_gpu_metal_hybrid_cas_compose_p50_us: 1_500.0,
+
+            target_relay_wire_overhead_bytes: 40,
+            max_relay_wire_overhead_bytes: 40,
+            target_relay_route_struct_bytes: 432,
+            max_relay_route_struct_bytes: 448,
+            max_relay_hot_path_allocs: 0,
+            target_relay_full_table_bytes_per_grant: 640,
+            max_relay_full_table_bytes_per_grant: 1_024,
+            target_relay_router_forward_1200b_mpps: 2.1,
+            min_relay_router_forward_1200b_mpps: 1.4,
+            target_relay_router_forward_64b_mpps: 9.0,
+            min_relay_router_forward_64b_mpps: 5.0,
+            target_relay_worker_loopback_1200b_kpps: 160.0,
+            min_relay_worker_loopback_1200b_kpps: 110.0,
+            target_relay_worker_probe_p99_us: 500,
+            max_relay_worker_probe_p99_us: 1_500,
         }
     }
 }
@@ -255,6 +289,7 @@ pub enum GateCategory {
     PayloadM3,
     Stability,
     StreamUsp,
+    Relay,
 }
 
 /// Numeric metric value supporting exact integer counts/bytes/microseconds and

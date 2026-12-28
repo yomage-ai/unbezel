@@ -134,6 +134,42 @@ USP（Unbezel Stream Protocol v1/v2，见 [usp-protocol-rfc.md](usp-protocol-rfc
 | **并发大流量串流下的键鼠隔离** | 独立 UDP 媒体面 + mTLS QUIC 键鼠面：**500 Mbps 并发下 `PointerDelta` p99 = `93–94 µs`** | 大图走 Lane-3 Bulk，与 Datagram 隔离 | DataChannel 与媒体共享拥塞/ICE 通道时更易受抖动影响 | 仅限远程单会话内部输入通道，非多机桌面无感漫游架构 |
 | **当前边界与诚实限制** | Windows DXGI/MF 硬件门控需在真机 Windows GPU 上实测；浏览器/强 NAT 穿透场景不如 WebRTC 成熟 | 适合 CLI / MCP / 单帧离线留证，继续保留作为回退路径 | 浏览器零安装与复杂 NAT/TURN 穿透生态最成熟 | 跨平台游戏/远程桌面客户端生态与手柄支持极成熟 |
 
+### Relay：官方受控 UDP 中继性能预算与门控（4 项确定性门控 + 4 项 Release 门控）
+
+官方受控 UDP 中继（`crates/unbezel-relay-proto` + `crates/unbezel-relay`，见 [relay-plan.md](relay-plan.md)）承担无法直连场景下的低开销密文转发。以下 8 项门控已接入 `crates/unbezel-perf`：4 项确定性门控随 `cargo test --workspace` 自动阻断，4 项 Release 吞吐与多租户隔离门控随 `cargo perf-gate` 考核。已完成两轮协议、路由表与同步 UDP I/O 引擎优化并收紧全部门控阈值：
+
+| 指标项（Metric） | 单位 | Target（目标） | Hard Gate（阻断阈值） | 门控类型 | Apple M4 Pro BEFORE → AFTER | 防回归覆盖范围与设计依据 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `relay.wire_overhead_bytes` | `B` | `<= 40` | **`<= 40`** | Deterministic | `56 B` → **`40 B`**（`-28.6%`） | `UBR3` 固定 `24 B` 帧头 + `16 B` 截断 HMAC-SHA256-128 标签（`MAX_PACKET=1240B`，BoringSSL `CRYPTO_memcmp` 常量时间校验），覆盖 `encode`/`encode_into`/`encode_into_parts`、篡改包头与标签拒收及空包/超长包边界 |
+| `relay.route_struct_bytes` | `B` | `<= 432` | **`<= 448`** | Deterministic | `528 B` → **`432 B`**（`-18.2%`） | `Router::route_bytes()`：6B `CompactAddrV4`（拒绝 IPv6 `[::1]`）+ 24B 紧凑重放窗口 + 热字段前置 + 内联双向硬件加速 `HMAC-SHA256` 预计算密钥（避免拆分 SoA 或回退至软件 MAC 导致 1200B 跌破 2 Mpps） |
+| `relay.zero_alloc_hot_path` | `allocs` | `<= 0` | **`<= 0`** | Deterministic | `0` → **`0 allocs`**（`0 B`） | `CountingAlloc`（配正例分配金丝雀）全路径审计：覆盖 `Router::forward` 及 Wave 2 零拷贝批量接口（`now_ns` / `is_expired_ns` / `prepare_forward_ns` / `record_send_ok` / `record_send_err` / `encode_into` / `encode_into_parts`）的转发、重放、限流、发包失败退额、拒收与畸形包路径 |
+| `relay.full_table_bytes_per_grant` | `B/g` | `<= 640` | **`<= 1024`** | Deterministic | `1593 B/g` → **`534 B/g`**（`-66.5%` / `2.98×`） | 满额 `MAX_GRANTS = 4096` 条非连续 64-bit ID 通道建表总堆申请（`6,520,872 B` → **`2,187,264 B`**，`7 allocs`；紧凑连续 ID 时 `2,179,072 B` = `532.0 B/g`），采用栈端口位图、排序去重校验与扁平 `u16` 开放寻址/直索引表 |
+| `relay.router_forward_1200b_mpps` | `Mpps` | `>= 2.1` | **`>= 1.4`** | Release Gate | `2.04` → **`2.21 Mpps`**（`452 ns/pkt`，`21.26 Gbps`，`+8.3%`） | 1024 条非连续 64-bit ID 通道表（256 账号×4 通道），预编码 65,536 个唯一序号 `1200 B` 报文（步长交错、每 64 包推进时钟），实测纯单核 `Router::forward_at` 服务端 CPU 吞吐（3 轮中位数） |
+| `relay.router_forward_64b_mpps` | `Mpps` | `>= 9.0` | **`>= 5.0`** | Release Gate | `7.82` → **`10.18 Mpps`**（`98 ns/pkt`，`5.21 Gbps`，`+30.2%`） | 同 1024 通道表，预编码 131,072 个唯一序号 `64 B` 小包（3 轮中位数），非 MAC 路由固定开销从 `~35 ns` 压缩至 `~4–5 ns` |
+| `relay.worker_loopback_1200b_kpps` | `kpps` | `>= 160.0` | **`>= 110.0`** | Release Gate | `133.5` → **`174.5 kpps`**（峰值 `180.4 kpps`，`1675–1732 Mbps`，`0` 丢包，`+30.7%`） | 真实单核 `Worker::run_blocking_with_wake` UDP 回环 ~1.8s 稳态实测：账号 1 双通道闭环窗口（总在途 48 包）`1200 B` 大流量 + 账号 2 并发 1 kHz 探测，收端实收无损坏计数 |
+| `relay.worker_probe_p99_us` | `us` | `<= 500` | **`<= 1500`** | Release Gate | `884 µs` → **`812 µs`**（`p50=567–594 µs`，`1803/1803`，`-8.1%`） | 175+ kpps（`~1.7 Gbps`）大流量负载下独立账号 2 的 1 kHz 往返探测 `p99`（强制 `>= 95%` 送达率），同时吞吐提升 31%+ 且跨账号探测尾延迟继续下降 |
+
+#### Relay 单核实测对比（BEFORE vs AFTER）与硬件瓶颈说明
+
+> **测试环境：** Apple M4 Pro（14 核，ARMv8.2-A 硬件 SHA-256），macOS 27.2.0/27.2.1（Darwin 27.2 ARM64），Rust 1.100.1，`--release` 优化构建。
+> - **BEFORE**：`UBR2`（`56 B` 开销，HMAC-SHA256-256）+ `HashMap<u64, Route>`（`528 B/route`）+ Tokio `Worker` + `quinn-udp` macOS 默认单包路径（`BATCH_SIZE = 1`）。
+> - **AFTER（Wave 1 + Wave 2）**：`UBR3`（`40 B` 开销，HMAC-SHA256-128 + `CRYPTO_memcmp`）+ 2-step 密钥乘移开放寻址/直索引扁平表（`432 B/route`，`532–534 B/grant`）+ 无 Tokio 同步 `Worker`（`rustix::event::poll` + 唤醒管道，空闲 `0.0%` CPU / `2.12 MiB` RSS）+ macOS `quinn-udp/fast-apple-datapath`（`recvmsg_x` + 按目的地址分组 `sendmsg_x`）及 Linux `recvmmsg`/GRO + UDP GSO + 零拷贝 `rustix::net::sendmmsg`。
+
+| 测试场景 | BEFORE 基线 | AFTER（Wave 2）实测 | 提升幅度 |
+| :--- | :---: | :---: | :---: |
+| 协议封装开销（`MAX_PACKET - MTU`） | `56 B` | **`40 B`** | **`-28.6%`** |
+| 单路由结构大小（`Router::route_bytes()`） | `528 B` | **`432 B`** | **`-18.2%`** |
+| 4096 通道满表构造内存（稀疏 / 紧凑 ID） | `6.52 MB`（`1592.0 B/g`） | **`2.19 MB`（`534.0 B/g`） / `2.18 MB`（`532.0 B/g`）** | **`-66.5%`（`3.0×` 压缩）** |
+| `unbezel-perf` `Router::forward`（1024 通道，`1200 B`） | `2.04 Mpps`（`490 ns/pkt`，`19.59 Gbps`） | **`2.21 Mpps`（`452 ns/pkt`，`21.26 Gbps`）** | **`+8.3%`** |
+| `unbezel-perf` `Router::forward`（1024 通道，`64 B`） | `7.82 Mpps`（`128 ns/pkt`，`4.00 Gbps`） | **`10.18 Mpps`（`98 ns/pkt`，`5.21 Gbps`）** | **`+30.2%`** |
+| `unbezel-perf` 闭环单核 `Worker`（`1200 B`，0 丢包） | `133.5 kpps`（`1281.9 Mbps`） / 探测 `p99=884 µs` | **`174.5 kpps`（峰 `180.4 kpps`，`1675–1732 Mbps`） / 探测 `p99=783–831 µs`** | **`+30.7%–35.1%` 吞吐，`-8%` 延迟** |
+| `examples/throughput 1200 100000 3`（0 丢包） | `99.2 kpps`，`0.855` 核（`116 kpps/核`），探测 `p99=1034 µs` | **`99.5 kpps`，`0.670` 核（`148.6 kpps/核`），探测 `p99=262 µs`** | **`-22%` CPU，`-75%` 探测 p99** |
+| `examples/throughput 64 100000 3`（0 丢包） | `99.7 kpps`，`0.810` 核（`123 kpps/核`），探测 `p99=125 µs` | **`99.7 kpps`，`0.537` 核（`185.5 kpps/核`），探测 `p99=171 µs`** | **`-34%` CPU（`+51%` 核效）** |
+| `examples/throughput` 过载峰值（`1200 B` / `64 B`） | `133.0 kpps` / `155.0 kpps`（1.00 核打满） | **`149.2 kpps` / `188.7 kpps`**（1.00 核打满） | **`+12%` / `+22%`** |
+| 空闲常驻进程 `unbezel-relay serve` | `2.5 MiB` RSS | **`2.12 MiB`（`2,176 KiB`）RSS，`0.0%` CPU** | **`-15%` 内存，零空转** |
+
+> **诚实硬件边界（macOS XNU 回环 vs Linux 生产节点）：** 在 Apple M4 Pro `1200 B` 满载 `sample` 剖析中，**92%** 的单核时间消耗在 macOS XNU 内核态（`sendmsg_x` 同步 `lo0` 协议栈占 **66%**、`recvmsg_x` 含 `IP_RECVDSTADDR`/`IP_RECVTOS` 控制消息占 **26%**；XNU 不支持内核态 UDP GSO），`ring` 硬件 HMAC-SHA256 占 **7.6%**，全部 Rust `worker.rs` + `Router` 用户态代码合计 **`< 1%`**（`< 60 ns/pkt`）。因此 macOS 单套接字本机回环的物理上限约在 `175–190 kpps`；部署到真实 Linux 主机并启用内核 UDP GRO + UDP GSO + 零拷贝 `sendmmsg` 后，内核系统调用成本可进一步下降数倍，向纯用户态 `2.2+ Mpps`（1200B）/ `10+ Mpps`（64B）极限逼近。上线前仍须在独立 Linux 网卡实机复测公网混流与多核扩展性。
+
 ---
 
 ## 三、运行性能门控
