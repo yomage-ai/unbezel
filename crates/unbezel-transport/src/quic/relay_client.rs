@@ -1690,7 +1690,9 @@ mod tests {
         assert!(!ConnectionPath::DirectLan.is_relay());
         assert_eq!(ConnectionPath::DirectLan.label_zh(), "局域网直连");
         assert!(!ConnectionPath::DirectWan.is_relay());
-        assert_eq!(ConnectionPath::DirectWan.label_zh(), "跨网直连");
+        assert!(ConnectionPath::DirectWan.is_p2p_wan());
+        assert!(ConnectionPath::DirectWan.is_wan());
+        assert_eq!(ConnectionPath::DirectWan.label_zh(), "P2P 直连");
 
         let relay = ConnectionPath::Relay {
             udp_addr: "168.107.59.157:44780".parse().unwrap(),

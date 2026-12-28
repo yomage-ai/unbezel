@@ -76,5 +76,6 @@ pub use unbezel_stream_transport::{
 };
 pub use unbezel_core::{
     Alignment, CrossingMode, ExtractedOtp, SEAM_EPSILON_MM, default_alignment_for_edge,
-    extract_sms_otp, screens_can_cross,
+    extract_sms_otp, find_adjacent_monitor, monitor_edge_to_desktop_px, screens_can_cross,
+    select_entry_monitor_index,
 };

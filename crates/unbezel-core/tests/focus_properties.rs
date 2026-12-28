@@ -157,7 +157,7 @@ impl World {
                         self.approach_active = Some((target.to_string(), *edge));
                     }
                 }
-                EngineEffect::SlideFocusEntered { target, edge } => {
+                EngineEffect::SlideFocusEntered { target, edge, .. } => {
                     assert!(
                         self.active_slide.is_none(),
                         "SlideFocusEntered({target}, {edge:?}) while {:?} still active",

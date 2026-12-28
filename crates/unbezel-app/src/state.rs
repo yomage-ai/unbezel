@@ -286,6 +286,7 @@ pub(crate) struct RelaySettingsSnapshot {
     pub(crate) on_demand_only: bool,
     pub(crate) sync_clipboard_over_wan: bool,
     pub(crate) auto_upgrade_lan: bool,
+    pub(crate) enable_p2p: bool,
 }
 
 impl Default for RelaySettingsSnapshot {
@@ -300,6 +301,7 @@ impl Default for RelaySettingsSnapshot {
             on_demand_only: true,
             sync_clipboard_over_wan: true,
             auto_upgrade_lan: true,
+            enable_p2p: true,
         }
     }
 }
@@ -655,7 +657,7 @@ impl AppSnapshot {
         if self
             .connected_peers
             .iter()
-            .any(|p| p.connected && p.device.id.as_str() == dev && Self::peer_path_info(p).1)
+            .any(|p| p.connected && p.device.id.as_str() == dev && p.connection_path.is_wan())
         {
             return true;
         }
@@ -1122,6 +1124,12 @@ mod tests {
             },
         };
         assert_eq!(AppSnapshot::peer_path_info(&relayed_peer), ("中继转发", true));
+        let mut p2p_peer = relayed_peer.clone();
+        p2p_peer.connection_path = unbezel_transport::ConnectionPath::DirectWan;
+        assert_eq!(AppSnapshot::peer_path_info(&p2p_peer), ("P2P 直连", false));
+        let mut p2p_snap = AppSnapshot::default();
+        p2p_snap.connected_peers.push(p2p_peer);
+        assert!(p2p_snap.is_slide_screen("wan-win"));
         snap.connected_peers.push(relayed_peer);
         assert!(snap.is_slide_screen("wan-win"));
     }

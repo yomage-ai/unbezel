@@ -42,7 +42,7 @@ pub use input::{
     ALL_MODIFIER_KEYS, ButtonState, ControlMessage, DatagramFrame, KeyCode, KeyState,
     MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT, MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT,
     MODIFIER_META_LEFT, MODIFIER_META_RIGHT, MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT,
-    MouseButton, is_modifier_in_mask, modifier_mask_from_keys,
+    MouseButton, WanP2pSignal, is_modifier_in_mask, modifier_mask_from_keys,
 };
 pub use ops::{
     ActivityRecord, CallerIdentity, CallerKind, CapabilityKind, CapabilityStatus, CommandOutcome,

@@ -62,12 +62,24 @@ const EDGE_GLOW_CORE_PX: f32 = 4.0;
 const HUD_CAPSULE_H: f32 = 46.0;
 /// Top inset of the revealed floating HUD capsule.
 const HUD_CAPSULE_TOP: f32 = 12.0;
-/// Distance from the return edge (`edge.opposite()`) within which dwell accumulates (logical px).
+/// Distance from a viewport edge within which crossing dwell accumulates (logical px).
 const RETURN_EDGE_BAND_PX: f32 = 3.0;
-/// Inward travel required away from `edge.opposite()` before return-edge exit arms (anti-bounce).
-const RETURN_EDGE_ARM_INWARD_PX: f32 = 24.0;
-/// Dwell duration at `edge.opposite()` required to smoothly slide back to local (matches core 110 ms).
-const RETURN_EDGE_DWELL: Duration = Duration::from_millis(110);
+/// Inward travel required away from `entry_edge` before outer-edge re-crossing arms (anti-bounce).
+const RETURN_EDGE_ARM_INWARD_PX: f32 = 80.0;
+/// Dwell duration at an outer edge required to return or chain to an adjacent slide peer.
+const RETURN_EDGE_DWELL: Duration = Duration::from_millis(220);
+/// Post-entry adaptation grace period before any outer-edge exit/chaining can trigger,
+/// eliminating accidental reverse bounce-back immediately after crossing screens.
+const POST_ENTRY_OUTER_EDGE_GRACE: Duration = Duration::from_millis(750);
+/// Snappy dwell duration for crossing an internal monitor seam inside a multi-monitor remote host.
+const INTERNAL_MONITOR_DWELL: Duration = Duration::from_millis(75);
+/// Brief anti-bounce grace right after switching between two monitors on the same remote host.
+const INTERNAL_MONITOR_SWITCH_GRACE: Duration = Duration::from_millis(320);
+/// Inward travel required away from `entry_edge` after an internal remote monitor switch.
+const INTERNAL_MONITOR_ARM_INWARD_PX: f32 = 40.0;
+/// Corner guard (logical px) on outer slide edges so clicking top-right `X` close buttons,
+/// notification trays, or top-left window icons never triggers accidental slide-out or chaining.
+const OUTER_EDGE_CORNER_GUARD_PX: f32 = 56.0;
 /// Compact Phone Drawer light top bar height (logical px).
 pub(crate) const PHONE_DRAWER_HEADER_H: f32 = 42.0;
 /// Soft shadow breathing inset around the floating Phone Drawer card inside its transparent window.
@@ -381,13 +393,34 @@ pub(crate) struct SlideViewportActions {
     pub(crate) return_to_local: bool,
 }
 
+/// Spatial edge-crossing action detected while inside an active full-display `SlideScreen`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SlideEdgeAction {
+    /// Cross an internal monitor seam inside the same multi-monitor remote host (e.g. Windows Display 1 <-> 2).
+    SwitchMonitor {
+        next_index: u32,
+        push_edge: Edge,
+        mapped_frac: f32,
+    },
+    /// Push an outer boundary of the active remote host (either stepping back along the slide stack
+    /// toward a chained parent/local host, or chaining forward into another same-side `SlideScreen` peer).
+    CrossOuterEdge { push_edge: Edge, cursor_frac: f32 },
+}
+
 /// State for the borderless Edge Slide-In Viewport (`FullDisplay` or `PhoneDrawer`).
 #[derive(Debug)]
 pub(crate) struct SlideViewportState {
     pub(crate) phase: SlidePhase,
     pub(crate) presentation: SlidePresentation,
     pub(crate) target: Option<UiTarget>,
+    /// Active slide animation direction (`travel_edge`: pane enters from `edge`).
     pub(crate) edge: Edge,
+    /// Outer edge that steps back along the slide stack (`dock_edge.opposite()`).
+    pub(crate) return_edge: Edge,
+    /// Viewport edge where the local cursor arrived on the most recent entry or monitor switch.
+    pub(crate) entry_edge: Edge,
+    /// `true` when stepping back via `return_edge` returns to a chained parent peer instead of local.
+    pub(crate) has_chained_parent: bool,
     pub(crate) monitor_bounds: Rect,
     pub(crate) monitor_index: usize,
     pub(crate) phone_pinned: bool,
@@ -399,6 +432,8 @@ pub(crate) struct SlideViewportState {
     pub(crate) drawer_leave_since: Option<Instant>,
     pub(crate) anim_t: f32,
     pub(crate) last_frame_at: Instant,
+    pub(crate) entered_at: Option<Instant>,
+    pub(crate) monitor_switched_at: Option<Instant>,
     pub(crate) local_snapshot: Option<Bitmap>,
     pub(crate) hud_revealed: bool,
     pub(crate) hud_reveal_t: f32,
@@ -409,7 +444,10 @@ pub(crate) struct SlideViewportState {
     pub(crate) esc_last_pressed_at: Option<Instant>,
     pub(crate) return_edge_armed: bool,
     pub(crate) return_edge_dwell_since: Option<Instant>,
+    pub(crate) pending_edge_push: Option<(Edge, Instant)>,
+    pub(crate) pending_edge_progress: f32,
     pub(crate) placed: bool,
+    pub(crate) mac_elevated: bool,
     pub(crate) viewer: RemoteViewerState,
 }
 
@@ -421,6 +459,9 @@ impl Default for SlideViewportState {
             presentation: SlidePresentation::FullDisplay,
             target: None,
             edge: Edge::Right,
+            return_edge: Edge::Left,
+            entry_edge: Edge::Left,
+            has_chained_parent: false,
             monitor_bounds,
             monitor_index: 0,
             phone_pinned: false,
@@ -437,6 +478,8 @@ impl Default for SlideViewportState {
             drawer_leave_since: None,
             anim_t: 0.0,
             last_frame_at: Instant::now(),
+            entered_at: None,
+            monitor_switched_at: None,
             local_snapshot: None,
             hud_revealed: false,
             hud_reveal_t: 0.0,
@@ -447,7 +490,10 @@ impl Default for SlideViewportState {
             esc_last_pressed_at: None,
             return_edge_armed: false,
             return_edge_dwell_since: None,
+            pending_edge_push: None,
+            pending_edge_progress: 0.0,
             placed: false,
+            mac_elevated: false,
             viewer: RemoteViewerState::default(),
         }
     }
@@ -569,6 +615,7 @@ impl SlideViewportState {
     /// adopting either an already-active stream (pre-warmed or handed off from the standalone
     /// viewer) or the hub-initiated `USP_PREWARM_REQUEST_ID` stream without sending a duplicate
     /// `StartUspStream` command.
+    #[cfg(test)]
     pub(crate) fn begin_slide_in_with_hub_stream(
         &mut self,
         target: UiTarget,
@@ -577,18 +624,55 @@ impl SlideViewportState {
         monitor_index: usize,
         now: Instant,
     ) -> Vec<UiCommand> {
+        self.begin_slide_in_with_hub_stream_ex(
+            target,
+            edge,
+            edge,
+            0,
+            false,
+            monitor_bounds,
+            monitor_index,
+            now,
+        )
+    }
+
+    /// Extended hub-driven slide-in supporting multi-monitor entry display selection and chained
+    /// peer-to-peer slide transitions where `travel_edge` may differ from the dock `edge`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_slide_in_with_hub_stream_ex(
+        &mut self,
+        target: UiTarget,
+        dock_edge: Edge,
+        travel_edge: Edge,
+        entry_display_index: u32,
+        has_chained_parent: bool,
+        monitor_bounds: Rect,
+        monitor_index: usize,
+        now: Instant,
+    ) -> Vec<UiCommand> {
         let mut cmds = Vec::new();
         let same_target = self.target.as_ref() == Some(&target);
+        let display_changed = self.viewer.display_index != entry_display_index;
         if !same_target {
+            if self.is_visible()
+                && let Some(ref outgoing) = self.viewer.last_frame
+            {
+                self.local_snapshot = Some(outgoing.bitmap.clone());
+            }
             cmds.extend(self.viewer.release_all_control_now());
             self.viewer.target = Some(target.clone());
-            self.viewer.display_index = 0;
+            self.viewer.display_index = entry_display_index;
             self.viewer.control_enabled = matches!(target, UiTarget::Peer(_));
             self.viewer.auto_stream_pending = false;
             self.viewer.clear_frame_state();
             self.viewer.stream_status = UspStreamStatus::Idle;
             self.viewer.active_stream_session_id = None;
             self.target = Some(target);
+        } else if display_changed {
+            self.viewer.display_index = entry_display_index;
+            self.viewer.stream_status = UspStreamStatus::Idle;
+            self.viewer.active_stream_session_id = None;
+            self.viewer.clear_frame_state();
         }
         if !self.viewer.is_usp_active() {
             self.viewer.active_stream_request_id = unbezel_runtime::USP_PREWARM_REQUEST_ID;
@@ -597,13 +681,20 @@ impl SlideViewportState {
             self.viewer.last_error = None;
             self.viewer.auto_stream_pending = false;
         }
-        self.edge = edge;
+        self.edge = travel_edge;
+        self.return_edge = dock_edge.opposite();
+        self.entry_edge = travel_edge.opposite();
+        self.has_chained_parent = has_chained_parent;
         self.monitor_bounds = monitor_bounds;
         self.monitor_index = monitor_index;
         self.last_frame_at = now;
-        if self.phase == SlidePhase::Hidden {
+        self.entered_at = Some(now);
+        self.monitor_switched_at = None;
+        if self.phase == SlidePhase::Hidden || !same_target {
             self.anim_t = 0.0;
-            self.placed = false;
+            if self.phase == SlidePhase::Hidden {
+                self.placed = false;
+            }
         }
         self.phase = SlidePhase::SlidingIn;
         self.hud_revealed = false;
@@ -617,12 +708,14 @@ impl SlideViewportState {
         self.esc_last_pressed_at = None;
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
+        self.pending_edge_push = None;
+        self.pending_edge_progress = 0.0;
         self.drawer_opened_at = Some(now);
         self.drawer_pointer_seen = false;
         self.drawer_leave_since = None;
         if self.presentation == SlidePresentation::PhoneDrawer {
             self.drawer_window_bounds = compute_phone_drawer_window_bounds(
-                edge,
+                dock_edge,
                 monitor_bounds,
                 self.drawer_aspect,
                 self.drawer_anchor_frac,
@@ -656,12 +749,18 @@ impl SlideViewportState {
             cmds.push(start_cmd);
         }
         self.edge = edge;
+        self.return_edge = edge.opposite();
+        self.entry_edge = edge.opposite();
+        self.has_chained_parent = false;
         self.monitor_bounds = monitor_bounds;
         self.monitor_index = monitor_index;
         self.last_frame_at = now;
+        self.entered_at = Some(now);
+        self.monitor_switched_at = None;
         if self.phase == SlidePhase::Hidden {
             self.anim_t = 0.0;
             self.placed = false;
+            self.mac_elevated = false;
         }
         self.phase = SlidePhase::SlidingIn;
         self.hud_revealed = false;
@@ -675,6 +774,8 @@ impl SlideViewportState {
         self.esc_last_pressed_at = None;
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
+        self.pending_edge_push = None;
+        self.pending_edge_progress = 0.0;
         self.drawer_opened_at = Some(now);
         self.drawer_pointer_seen = false;
         self.drawer_leave_since = None;
@@ -723,6 +824,8 @@ impl SlideViewportState {
         self.esc_last_pressed_at = None;
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
+        self.pending_edge_push = None;
+        self.pending_edge_progress = 0.0;
         self.drawer_leave_since = None;
         if self.phase != SlidePhase::Hidden {
             self.phase = SlidePhase::SlidingOut;
@@ -758,7 +861,13 @@ impl SlideViewportState {
         self.esc_last_pressed_at = None;
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
+        self.pending_edge_push = None;
+        self.pending_edge_progress = 0.0;
+        self.entered_at = None;
+        self.monitor_switched_at = None;
+        self.has_chained_parent = false;
         self.placed = false;
+        self.mac_elevated = false;
         cmds
     }
 
@@ -788,7 +897,13 @@ impl SlideViewportState {
         self.esc_last_pressed_at = None;
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
+        self.pending_edge_push = None;
+        self.pending_edge_progress = 0.0;
+        self.entered_at = None;
+        self.monitor_switched_at = None;
+        self.has_chained_parent = false;
         self.placed = false;
+        self.mac_elevated = false;
         cmds
     }
 
@@ -818,7 +933,13 @@ impl SlideViewportState {
         self.esc_last_pressed_at = None;
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
+        self.pending_edge_push = None;
+        self.pending_edge_progress = 0.0;
+        self.entered_at = None;
+        self.monitor_switched_at = None;
+        self.has_chained_parent = false;
         self.placed = false;
+        self.mac_elevated = false;
         cmds
     }
 
@@ -961,12 +1082,198 @@ impl SlideViewportState {
         None
     }
 
-    /// Evaluates return-edge dwell at `self.edge.opposite()` while `SlidePhase::Active` and
-    /// relative pointer lock is inactive.
-    ///
-    /// Anti-bounce: suppresses return until the pointer first moves `> 24 px` inward away from
-    /// `edge.opposite()`. Once armed, dwelling within `<= 3 px` of `edge.opposite()` for
-    /// `>= 110 ms` triggers `(true, None)` to slide smoothly back to local.
+    /// Evaluates full-display edge crossings while `SlidePhase::Active`:
+    /// 1. **Internal remote multi-monitor seams**: if the controlled peer reports `>= 2` monitors
+    ///    and `push_edge` touches another monitor on the same host (per Windows/macOS arrangement),
+    ///    switches `display_index` seamlessly after a snappy `75 ms` dwell (with `320 ms` post-switch
+    ///    anti-bounce).
+    /// 2. **Outer boundaries** (no sibling monitor on `push_edge`): either steps back along the
+    ///    slide stack (`return_edge`) or chains forward into an adjacent connected `SlideScreen` peer,
+    ///    guarded by:
+    ///    - `750 ms` post-entry settle grace (prevents unconscious reverse bounce-back after crossing)
+    ///    - `80 px` inward arming distance from `entry_edge`
+    ///    - `56 px` corner dead-zone (protects top-right `X` close buttons & taskbar corners)
+    ///    - `220 ms` deliberate edge dwell (with live `pending_edge_progress` cobalt glow)
+    ///    - suppressed while dragging, holding relative lock, or interacting with HUD/IME overlays.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn update_slide_edge_crossing(
+        &mut self,
+        now: Instant,
+        pointer: Option<(f32, f32)>,
+        win_w: f32,
+        win_h: f32,
+        snap: &AppSnapshot,
+    ) -> (Option<SlideEdgeAction>, Option<Duration>) {
+        if self.phase != SlidePhase::Active
+            || self.viewer.relative_pointer_lock
+            || self.viewer.ime_open
+            || self.viewer.drag_left_down
+            || self.viewer.drag_middle_down
+            || self.popover_open
+            || self.hotkeys_open
+            || win_w < 64.0
+            || win_h < 64.0
+        {
+            self.pending_edge_push = None;
+            self.pending_edge_progress = 0.0;
+            self.return_edge_dwell_since = None;
+            return (None, None);
+        }
+        let Some((px, py)) = pointer else {
+            self.pending_edge_push = None;
+            self.pending_edge_progress = 0.0;
+            self.return_edge_dwell_since = None;
+            return (None, None);
+        };
+
+        let dist_from_entry = edge_distance(self.entry_edge, px, py, win_w, win_h);
+        if !self.return_edge_armed {
+            let arm_px = if self.monitor_switched_at.is_some() {
+                INTERNAL_MONITOR_ARM_INWARD_PX
+            } else {
+                RETURN_EDGE_ARM_INWARD_PX
+            };
+            if dist_from_entry > arm_px {
+                self.return_edge_armed = true;
+            }
+        }
+
+        let Some((push_edge, cursor_frac)) = detect_viewport_edge_band(px, py, win_w, win_h) else {
+            self.pending_edge_push = None;
+            self.pending_edge_progress = 0.0;
+            self.return_edge_dwell_since = None;
+            return (None, None);
+        };
+
+        let monitors = target_monitors_for(snap, self.target.as_ref());
+
+        // Priority 1: Internal multi-monitor seam inside the controlled peer (respects OS layout).
+        if monitors.len() >= 2
+            && let Some((next_idx, mapped_frac)) = unbezel_runtime::find_adjacent_monitor(
+                monitors,
+                self.viewer.display_index as usize,
+                push_edge,
+                cursor_frac,
+            )
+        {
+            if push_edge == self.entry_edge && !self.return_edge_armed {
+                self.pending_edge_push = None;
+                self.pending_edge_progress = 0.0;
+                return (None, None);
+            }
+            if let Some(ref_time) = self.monitor_switched_at.or(self.entered_at) {
+                let since = now.saturating_duration_since(ref_time);
+                if since < INTERNAL_MONITOR_SWITCH_GRACE {
+                    self.pending_edge_push = None;
+                    self.pending_edge_progress = 0.0;
+                    return (None, Some(INTERNAL_MONITOR_SWITCH_GRACE.saturating_sub(since)));
+                }
+            }
+            let started = match self.pending_edge_push {
+                Some((e, at)) if e == push_edge => at,
+                _ => {
+                    self.pending_edge_push = Some((push_edge, now));
+                    now
+                }
+            };
+            let elapsed = now.saturating_duration_since(started);
+            self.pending_edge_progress =
+                (elapsed.as_secs_f32() / INTERNAL_MONITOR_DWELL.as_secs_f32()).clamp(0.0, 1.0);
+            if elapsed >= INTERNAL_MONITOR_DWELL {
+                self.pending_edge_push = None;
+                self.pending_edge_progress = 0.0;
+                self.return_edge_armed = false;
+                return (
+                    Some(SlideEdgeAction::SwitchMonitor {
+                        next_index: next_idx as u32,
+                        push_edge,
+                        mapped_frac,
+                    }),
+                    None,
+                );
+            }
+            return (None, Some(INTERNAL_MONITOR_DWELL.saturating_sub(elapsed)));
+        }
+
+        // Priority 2: Outer boundary of the remote peer (return to parent/local, or chain forward).
+        let is_return = push_edge == self.return_edge;
+        let can_chain = !is_return
+            && self.active_peer_id().is_some_and(|peer_id| {
+                has_chained_slide_neighbor(
+                    snap,
+                    peer_id,
+                    self.viewer.display_index as usize,
+                    push_edge,
+                    cursor_frac,
+                )
+            });
+        if !is_return && !can_chain {
+            self.pending_edge_push = None;
+            self.pending_edge_progress = 0.0;
+            self.return_edge_dwell_since = None;
+            return (None, None);
+        }
+
+        // Corner guard protects window close buttons (top-right `X`) & taskbar corners.
+        if is_in_outer_edge_corner_guard(push_edge, px, py, win_w, win_h) {
+            self.pending_edge_push = None;
+            self.pending_edge_progress = 0.0;
+            self.return_edge_dwell_since = None;
+            return (None, None);
+        }
+
+        // Anti-bounce 1: must first move > 80 px inward from the edge we just arrived on.
+        if push_edge == self.entry_edge && !self.return_edge_armed {
+            self.pending_edge_push = None;
+            self.pending_edge_progress = 0.0;
+            self.return_edge_dwell_since = None;
+            return (None, None);
+        }
+
+        // Anti-bounce 2: post-entry settle grace (750 ms) stops immediate reverse disorientation bounce.
+        if let Some(entered_at) = self.entered_at {
+            let since_enter = now.saturating_duration_since(entered_at);
+            if since_enter < POST_ENTRY_OUTER_EDGE_GRACE {
+                self.pending_edge_push = None;
+                self.pending_edge_progress = 0.0;
+                self.return_edge_dwell_since = None;
+                return (
+                    None,
+                    Some(POST_ENTRY_OUTER_EDGE_GRACE.saturating_sub(since_enter)),
+                );
+            }
+        }
+
+        let started = match self.pending_edge_push {
+            Some((e, at)) if e == push_edge => at,
+            _ => {
+                self.pending_edge_push = Some((push_edge, now));
+                self.return_edge_dwell_since = Some(now);
+                now
+            }
+        };
+        let elapsed = now.saturating_duration_since(started);
+        self.pending_edge_progress =
+            (elapsed.as_secs_f32() / RETURN_EDGE_DWELL.as_secs_f32()).clamp(0.0, 1.0);
+        if elapsed >= RETURN_EDGE_DWELL {
+            self.pending_edge_push = None;
+            self.pending_edge_progress = 0.0;
+            self.return_edge_dwell_since = None;
+            self.return_edge_armed = false;
+            (
+                Some(SlideEdgeAction::CrossOuterEdge {
+                    push_edge,
+                    cursor_frac,
+                }),
+                None,
+            )
+        } else {
+            (None, Some(RETURN_EDGE_DWELL.saturating_sub(elapsed)))
+        }
+    }
+
+    /// Backwards-compatible wrapper used by focused return-edge unit tests.
+    #[cfg(test)]
     pub(crate) fn update_return_edge_dwell(
         &mut self,
         now: Instant,
@@ -974,46 +1281,13 @@ impl SlideViewportState {
         win_w: f32,
         win_h: f32,
     ) -> (bool, Option<Duration>) {
-        if self.phase != SlidePhase::Active
-            || self.viewer.relative_pointer_lock
-            || self.viewer.ime_open
-            || self.popover_open
-            || self.hotkeys_open
-            || win_w < 64.0
-            || win_h < 64.0
-        {
-            self.return_edge_dwell_since = None;
-            return (false, None);
-        }
-        let Some((px, py)) = pointer else {
-            self.return_edge_dwell_since = None;
-            return (false, None);
-        };
-        let dist_from_return = match self.edge.opposite() {
-            Edge::Left => px.max(0.0),
-            Edge::Right => (win_w - 1.0 - px).max(0.0),
-            Edge::Top => py.max(0.0),
-            Edge::Bottom => (win_h - 1.0 - py).max(0.0),
-        };
-        if !self.return_edge_armed {
-            if dist_from_return > RETURN_EDGE_ARM_INWARD_PX {
-                self.return_edge_armed = true;
-            }
-            self.return_edge_dwell_since = None;
-            return (false, None);
-        }
-        if dist_from_return <= RETURN_EDGE_BAND_PX {
-            let since = *self.return_edge_dwell_since.get_or_insert(now);
-            let elapsed = now.saturating_duration_since(since);
-            if elapsed >= RETURN_EDGE_DWELL {
-                self.return_edge_dwell_since = None;
-                self.return_edge_armed = false;
-                return (true, None);
-            }
-            return (false, Some(RETURN_EDGE_DWELL.saturating_sub(elapsed)));
-        }
-        self.return_edge_dwell_since = None;
-        (false, None)
+        let empty = AppSnapshot::default();
+        let (action, delay) = self.update_slide_edge_crossing(now, pointer, win_w, win_h, &empty);
+        let triggered = matches!(
+            action,
+            Some(SlideEdgeAction::CrossOuterEdge { push_edge, .. }) if push_edge == self.return_edge
+        );
+        (triggered, delay)
     }
 
     /// Pure auto-collapse timer for an unpinned `PhoneDrawer` when the pointer moves back out onto
@@ -1069,6 +1343,182 @@ impl SlideViewportState {
             }
         }
     }
+}
+
+fn edge_distance(edge: Edge, px: f32, py: f32, win_w: f32, win_h: f32) -> f32 {
+    match edge {
+        Edge::Left => px.max(0.0),
+        Edge::Right => (win_w - 1.0 - px).max(0.0),
+        Edge::Top => py.max(0.0),
+        Edge::Bottom => (win_h - 1.0 - py).max(0.0),
+    }
+}
+
+fn detect_viewport_edge_band(px: f32, py: f32, win_w: f32, win_h: f32) -> Option<(Edge, f32)> {
+    let candidates = [
+        (Edge::Left, edge_distance(Edge::Left, px, py, win_w, win_h)),
+        (Edge::Right, edge_distance(Edge::Right, px, py, win_w, win_h)),
+        (Edge::Top, edge_distance(Edge::Top, px, py, win_w, win_h)),
+        (
+            Edge::Bottom,
+            edge_distance(Edge::Bottom, px, py, win_w, win_h),
+        ),
+    ];
+    let (edge, dist) = candidates
+        .into_iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    if dist > RETURN_EDGE_BAND_PX {
+        return None;
+    }
+    let frac = if edge.is_horizontal_crossing() {
+        (py / (win_h - 1.0).max(1.0)).clamp(0.0, 1.0)
+    } else {
+        (px / (win_w - 1.0).max(1.0)).clamp(0.0, 1.0)
+    };
+    Some((edge, frac))
+}
+
+fn is_in_outer_edge_corner_guard(edge: Edge, px: f32, py: f32, win_w: f32, win_h: f32) -> bool {
+    let (pos, span) = if edge.is_horizontal_crossing() {
+        (py, win_h)
+    } else {
+        (px, win_w)
+    };
+    if span < 300.0 {
+        return false;
+    }
+    let guard = OUTER_EDGE_CORNER_GUARD_PX.min(span * 0.14);
+    pos < guard || pos > span - guard
+}
+
+/// Checks whether the active `SlideScreen` peer (`active_peer_id`) has another connected
+/// `SlideScreen` peer touching `push_edge` in the 2D millimeter Desk Space topology.
+fn has_chained_slide_neighbor(
+    snap: &AppSnapshot,
+    active_peer_id: &str,
+    display_index: usize,
+    push_edge: Edge,
+    cursor_frac: f32,
+) -> bool {
+    let Some(cur) = snap
+        .connected_peers
+        .iter()
+        .find(|p| p.connected && p.device.id.as_str() == active_peer_id)
+    else {
+        return false;
+    };
+    let display = cur.device.display;
+    let (_px, _py) = unbezel_runtime::monitor_edge_to_desktop_px(
+        &cur.monitors,
+        display,
+        display_index,
+        push_edge,
+        cursor_frac,
+    );
+    let ax0 = cur.origin_x_mm;
+    let ay0 = cur.origin_y_mm;
+    let ax1 = ax0 + display.physical_width_mm;
+    let ay1 = ay0 + display.physical_height_mm;
+
+    snap.connected_peers.iter().any(|cand| {
+        let cid = cand.device.id.as_str();
+        if !cand.connected
+            || cid == active_peer_id
+            || cid == snap.local_id()
+            || !cand.device.role.accepts_edge_crossing()
+            || !snap.is_slide_screen(cid)
+        {
+            return false;
+        }
+        let bx0 = cand.origin_x_mm;
+        let by0 = cand.origin_y_mm;
+        let bx1 = bx0 + cand.device.display.physical_width_mm;
+        let by1 = by0 + cand.device.display.physical_height_mm;
+        let seam_gap = match push_edge {
+            Edge::Right => (bx0 - ax1).abs(),
+            Edge::Left => (ax0 - bx1).abs(),
+            Edge::Bottom => (by0 - ay1).abs(),
+            Edge::Top => (ay0 - by1).abs(),
+        };
+        if seam_gap > unbezel_runtime::SEAM_EPSILON_MM {
+            return false;
+        }
+        if push_edge.is_horizontal_crossing() {
+            ay1.min(by1) - ay0.max(by0) >= -unbezel_runtime::SEAM_EPSILON_MM
+        } else {
+            ax1.min(bx1) - ax0.max(bx0) >= -unbezel_runtime::SEAM_EPSILON_MM
+        }
+    })
+}
+
+/// Resolves the edge-crossing pointer in monitor-local coordinates `(px, py)` together with
+/// effective monitor span `(edge_w, edge_h)` for a `FullDisplay` `SlideViewport`.
+///
+/// Defense-in-depth against OS system surfaces (such as the macOS Dock at the bottom edge or
+/// Menu Bar at the top edge) that can steal `mouseMoved` hover (`ui_pointer == None`) or
+/// constrain the window frame inside `visibleFrame`:
+/// - When `global_pointer` is available and falls inside `monitor_bounds` (with a 2 px edge
+///   tolerance), uses `(gx - mon.x, gy - mon.y)` whenever `ui_pointer` is `None` OR the global
+///   cursor is closer to a physical monitor edge than the window-local cursor.
+/// - Never fires when `global_pointer` belongs to a different local monitor.
+pub(crate) fn resolve_full_display_edge_pointer(
+    ui_pointer: Option<(f32, f32)>,
+    global_pointer: Option<(f32, f32)>,
+    win_origin: Option<(f32, f32)>,
+    win_w: f32,
+    win_h: f32,
+    monitor_bounds: Rect,
+) -> (Option<(f32, f32)>, f32, f32) {
+    let use_monitor_span = monitor_bounds.w >= 320.0 && monitor_bounds.h >= 240.0;
+    let (edge_w, edge_h) = if use_monitor_span {
+        (monitor_bounds.w, monitor_bounds.h)
+    } else {
+        (win_w, win_h)
+    };
+
+    let global_local = if use_monitor_span {
+        global_pointer.and_then(|(gx, gy)| {
+            let tol = 2.0;
+            if gx >= monitor_bounds.x - tol
+                && gx <= monitor_bounds.x + monitor_bounds.w + tol
+                && gy >= monitor_bounds.y - tol
+                && gy <= monitor_bounds.y + monitor_bounds.h + tol
+            {
+                let lx = (gx - monitor_bounds.x).clamp(0.0, (monitor_bounds.w - 1.0).max(0.0));
+                let ly = (gy - monitor_bounds.y).clamp(0.0, (monitor_bounds.h - 1.0).max(0.0));
+                Some((lx, ly))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let ui_local = ui_pointer.map(|(px, py)| {
+        if use_monitor_span && let Some((wx, wy)) = win_origin {
+            (
+                (wx - monitor_bounds.x + px).clamp(0.0, (monitor_bounds.w - 1.0).max(0.0)),
+                (wy - monitor_bounds.y + py).clamp(0.0, (monitor_bounds.h - 1.0).max(0.0)),
+            )
+        } else {
+            (px, py)
+        }
+    });
+
+    let chosen = match (ui_local, global_local) {
+        (None, Some(gl)) => Some(gl),
+        (Some(ul), Some(gl)) => {
+            // If OS global pointer is right on a physical monitor edge (e.g. cursor moved down
+            // into a visible macOS Dock strip below a constrained window), trust the OS pointer.
+            let gl_at_edge = detect_viewport_edge_band(gl.0, gl.1, edge_w, edge_h).is_some();
+            if gl_at_edge { Some(gl) } else { Some(ul) }
+        }
+        (Some(ul), None) => Some(ul),
+        (None, None) => None,
+    };
+
+    (chosen, edge_w, edge_h)
 }
 
 /// Resolves signed logical OS monitor bounds for `monitor_index` from live `cpui` monitor bounds
@@ -1782,13 +2232,31 @@ pub(crate) fn render_slide_viewport_window(
     let os_monitors: Vec<Rect> = ui.monitors().iter().map(|m| m.bounds).collect();
     let resolved_bounds =
         resolve_logical_monitor_bounds(&os_monitors, state.monitor_index, state.monitor_bounds);
-    if !state.placed || (!os_monitors.is_empty() && resolved_bounds != state.monitor_bounds) {
+    let bounds_changed = !os_monitors.is_empty() && resolved_bounds != state.monitor_bounds;
+    if !state.placed || bounds_changed {
         state.monitor_bounds = resolved_bounds;
         if resolved_bounds.w >= 320.0 && resolved_bounds.h >= 240.0 {
             ui.set_window_size(resolved_bounds.w, resolved_bounds.h);
             ui.set_window_position(resolved_bounds.x, resolved_bounds.y);
         }
         state.placed = true;
+        state.mac_elevated = false;
+    }
+    #[cfg(all(target_os = "macos", not(test)))]
+    if !state.mac_elevated
+        && state.monitor_bounds.w >= 320.0
+        && state.monitor_bounds.h >= 240.0
+        && unbezel_platform::mac::elevate_window_above_dock(
+            "Unbezel 虚拟滑屏",
+            (
+                state.monitor_bounds.x,
+                state.monitor_bounds.y,
+                state.monitor_bounds.w,
+                state.monitor_bounds.h,
+            ),
+        )
+    {
+        state.mac_elevated = true;
     }
 
     // Local double-Esc quick return when IME pill isn't consuming Esc.
@@ -1807,13 +2275,108 @@ pub(crate) fn render_slide_viewport_window(
 
     let (win_w, win_h) = ui.window_size();
     let pointer = ui.pointer();
-    let (return_edge_triggered, return_dwell_delay) =
-        state.update_return_edge_dwell(now, pointer, win_w, win_h);
-    if return_edge_triggered {
-        commands.extend(state.begin_slide_out(now));
-        actions.return_to_local = true;
-    } else if let Some(delay) = return_dwell_delay {
-        ui.request_repaint_after(delay);
+    #[cfg(not(test))]
+    let global_pointer = phone_drawer_global_pointer(ui);
+    #[cfg(test)]
+    let global_pointer: Option<(f32, f32)> = None;
+    let (edge_pointer, edge_w, edge_h) = resolve_full_display_edge_pointer(
+        pointer,
+        global_pointer,
+        ui.window_position(),
+        win_w,
+        win_h,
+        state.monitor_bounds,
+    );
+    let (edge_action, edge_dwell_delay) =
+        state.update_slide_edge_crossing(now, edge_pointer, edge_w, edge_h, snap);
+    match edge_action {
+        Some(SlideEdgeAction::SwitchMonitor {
+            next_index,
+            push_edge,
+            mapped_frac,
+        }) => {
+            if let Some(ref outgoing) = state.viewer.last_frame {
+                state.local_snapshot = Some(outgoing.bitmap.clone());
+            }
+            state.viewer.display_index = next_index;
+            state.edge = push_edge;
+            state.entry_edge = push_edge.opposite();
+            state.return_edge_armed = false;
+            state.monitor_switched_at = Some(now);
+            state.anim_t = 0.0;
+            state.last_frame_at = now;
+            state.phase = SlidePhase::SlidingIn;
+            if let Some(cmd) = state.viewer.start_stream() {
+                commands.push(cmd);
+            }
+            commands.push(UiCommand::WarpLocalSlideMonitorCursor {
+                monitor_index: state.monitor_index,
+                entry_edge: push_edge.opposite(),
+                cursor_frac: mapped_frac,
+            });
+            // Immediately warp the remote Windows/macOS cursor onto the newly selected monitor
+            // along its aligned entry seam so cursor motion stays 100% continuous.
+            if let Some(ref target) = state.target {
+                let monitors = target_monitors_for(snap, Some(target));
+                if let Some(m) = monitors.get(next_index as usize) {
+                    let inset = 16.0_f32.min(m.width as f32 * 0.25).min(m.height as f32 * 0.25);
+                    let max_x = (m.x + m.width).saturating_sub(1) as f32;
+                    let max_y = (m.y + m.height).saturating_sub(1) as f32;
+                    let rx = match push_edge.opposite() {
+                        Edge::Left => (m.x as f32 + inset).min(max_x),
+                        Edge::Right => (max_x - inset).max(m.x as f32),
+                        Edge::Top | Edge::Bottom => {
+                            (m.x as f32 + mapped_frac * m.width.saturating_sub(1) as f32)
+                                .clamp(m.x as f32, max_x)
+                        }
+                    };
+                    let ry = match push_edge.opposite() {
+                        Edge::Top => (m.y as f32 + inset).min(max_y),
+                        Edge::Bottom => (max_y - inset).max(m.y as f32),
+                        Edge::Left | Edge::Right => {
+                            (m.y as f32 + mapped_frac * m.height.saturating_sub(1) as f32)
+                                .clamp(m.y as f32, max_y)
+                        }
+                    };
+                    commands.push(UiCommand::RemotePointerMove {
+                        target: target.clone(),
+                        x_px: rx,
+                        y_px: ry,
+                    });
+                }
+            }
+            ui.request_repaint();
+        }
+        Some(SlideEdgeAction::CrossOuterEdge {
+            push_edge,
+            cursor_frac,
+        }) => {
+            if push_edge == state.return_edge && !state.has_chained_parent {
+                state.edge = state.return_edge.opposite();
+                commands.extend(state.begin_slide_out(now));
+            } else if let Some(ref outgoing) = state.viewer.last_frame {
+                state.local_snapshot = Some(outgoing.bitmap.clone());
+            }
+            commands.push(UiCommand::SlideCrossOuterEdge {
+                edge: push_edge,
+                display_index: state.viewer.display_index,
+                cursor_frac,
+            });
+            ui.request_repaint();
+        }
+        None => {
+            if let Some(delay) = edge_dwell_delay {
+                ui.request_repaint_after(delay);
+            } else {
+                #[cfg(not(test))]
+                if state.phase == SlidePhase::Active && pointer.is_none() {
+                    // When an OS system surface (e.g. macOS Dock / Menu Bar) takes pointer hover
+                    // and stops window MouseMoved events, poll global pointer smoothly so edge
+                    // return crossing still completes reliably.
+                    ui.request_repaint_after(Duration::from_millis(32));
+                }
+            }
+        }
     }
     if let Some(delay) = state.update_hud_reveal(now, pointer, win_w) {
         ui.request_repaint_after(delay);
@@ -1830,9 +2393,17 @@ pub(crate) fn render_slide_viewport_window(
     let layout = compute_slide_pane_layout(state.edge, win_w, win_h, state.anim_t);
     let is_animating = layout.eased < 0.999;
 
+    let uipi_banner_visible = state.viewer.peer_uipi_warning.as_ref().is_some_and(|(pid, _, _)| {
+        state
+            .viewer
+            .peer_uipi_dismissed
+            .as_ref()
+            .is_none_or(|(did, _)| did != pid)
+    });
     let overlays_blocking = state.popover_open
         || state.hotkeys_open
         || (state.hud_revealed && pointer_in_hud_hotzone(pointer, win_w, true))
+        || (uipi_banner_visible && pointer_in_hud_hotzone(pointer, win_w, true))
         || (state.viewer.ime_open && pointer.is_some_and(|(_, py)| py >= win_h - 86.0));
     let pointer_blocked = is_animating || overlays_blocking;
 
@@ -1930,6 +2501,26 @@ pub(crate) fn render_slide_viewport_window(
                         paint_slide_seam(p, edge, seam_alpha);
                     });
                 });
+            } else if !is_animating
+                && state.pending_edge_progress > 0.05
+                && let Some((push_edge, _)) = state.pending_edge_push
+            {
+                let progress = state.pending_edge_progress;
+                let bar = Rect::new(0.0, 0.0, win_w, win_h);
+                let strip = compute_edge_glow_window_bounds(push_edge, bar);
+                ui.container(
+                    Style::column()
+                        .absolute()
+                        .left(strip.x)
+                        .top(strip.y)
+                        .w(strip.w)
+                        .h(strip.h),
+                )
+                .children(|ui| {
+                    ui.canvas(strip.w, strip.h).paint(move |p| {
+                        paint_edge_glow(p, push_edge, progress);
+                    });
+                });
             }
         });
 
@@ -1984,77 +2575,81 @@ pub(crate) fn render_edge_glow_window(
         ui.set_window_position(r.x, r.y);
         state.placed = true;
     }
-    let eased = ease_out_cubic(progress);
     let edge = state.edge;
     let (win_w, win_h) = ui.window_size();
 
     ui.canvas(win_w, win_h).paint(move |p| {
-        let (w, h) = p.size();
-        if w <= 0.5 || h <= 0.5 {
-            return;
-        }
-        let cobalt = Color::hex(0x284EF5);
-        let sky = Color::hex(0x60A5FA);
-        let alpha = (0.28 + 0.72 * eased).clamp(0.0, 1.0);
-        let span_ratio = 0.24 + 0.64 * eased;
-
-        match edge {
-            Edge::Left | Edge::Right => {
-                let is_left = edge == Edge::Left;
-                let bar_h = (h * span_ratio).max(48.0_f32.min(h)).min(h);
-                let top = (h - bar_h) * 0.5;
-                let aura_rect = Rect::new(0.0, top, w, bar_h);
-                let angle = if is_left { 90.0 } else { 270.0 };
-                p.fill_gradient(
-                    aura_rect,
-                    2.0,
-                    GradientShape::Linear(angle),
-                    &[
-                        ColorStop::new(cobalt.alpha(0.55 * alpha), 0.0),
-                        ColorStop::new(sky.alpha(0.24 * alpha), 0.45),
-                        ColorStop::new(cobalt.alpha(0.0), 1.0),
-                    ],
-                );
-                let core_x = if is_left {
-                    0.0
-                } else {
-                    (w - EDGE_GLOW_CORE_PX).max(0.0)
-                };
-                p.rounded(
-                    Rect::new(core_x, top, EDGE_GLOW_CORE_PX, bar_h),
-                    2.0,
-                    cobalt.alpha(alpha),
-                );
-            }
-            Edge::Top | Edge::Bottom => {
-                let is_top = edge == Edge::Top;
-                let bar_w = (w * span_ratio).max(48.0_f32.min(w)).min(w);
-                let left = (w - bar_w) * 0.5;
-                let aura_rect = Rect::new(left, 0.0, bar_w, h);
-                let angle = if is_top { 180.0 } else { 0.0 };
-                p.fill_gradient(
-                    aura_rect,
-                    2.0,
-                    GradientShape::Linear(angle),
-                    &[
-                        ColorStop::new(cobalt.alpha(0.55 * alpha), 0.0),
-                        ColorStop::new(sky.alpha(0.24 * alpha), 0.45),
-                        ColorStop::new(cobalt.alpha(0.0), 1.0),
-                    ],
-                );
-                let core_y = if is_top {
-                    0.0
-                } else {
-                    (h - EDGE_GLOW_CORE_PX).max(0.0)
-                };
-                p.rounded(
-                    Rect::new(left, core_y, bar_w, EDGE_GLOW_CORE_PX),
-                    2.0,
-                    cobalt.alpha(alpha),
-                );
-            }
-        }
+        paint_edge_glow(p, edge, progress);
     });
+}
+
+fn paint_edge_glow(p: &mut Painter<'_>, edge: Edge, progress: f32) {
+    let (w, h) = p.size();
+    if w <= 0.5 || h <= 0.5 {
+        return;
+    }
+    let eased = ease_out_cubic(progress.clamp(0.0, 1.0));
+    let cobalt = Color::hex(0x284EF5);
+    let sky = Color::hex(0x60A5FA);
+    let alpha = (0.28 + 0.72 * eased).clamp(0.0, 1.0);
+    let span_ratio = 0.24 + 0.64 * eased;
+
+    match edge {
+        Edge::Left | Edge::Right => {
+            let is_left = edge == Edge::Left;
+            let bar_h = (h * span_ratio).max(48.0_f32.min(h)).min(h);
+            let top = (h - bar_h) * 0.5;
+            let aura_rect = Rect::new(0.0, top, w, bar_h);
+            let angle = if is_left { 90.0 } else { 270.0 };
+            p.fill_gradient(
+                aura_rect,
+                2.0,
+                GradientShape::Linear(angle),
+                &[
+                    ColorStop::new(cobalt.alpha(0.55 * alpha), 0.0),
+                    ColorStop::new(sky.alpha(0.24 * alpha), 0.45),
+                    ColorStop::new(cobalt.alpha(0.0), 1.0),
+                ],
+            );
+            let core_x = if is_left {
+                0.0
+            } else {
+                (w - EDGE_GLOW_CORE_PX).max(0.0)
+            };
+            p.rounded(
+                Rect::new(core_x, top, EDGE_GLOW_CORE_PX, bar_h),
+                2.0,
+                cobalt.alpha(alpha),
+            );
+        }
+        Edge::Top | Edge::Bottom => {
+            let is_top = edge == Edge::Top;
+            let bar_w = (w * span_ratio).max(48.0_f32.min(w)).min(w);
+            let left = (w - bar_w) * 0.5;
+            let aura_rect = Rect::new(left, 0.0, bar_w, h);
+            let angle = if is_top { 180.0 } else { 0.0 };
+            p.fill_gradient(
+                aura_rect,
+                2.0,
+                GradientShape::Linear(angle),
+                &[
+                    ColorStop::new(cobalt.alpha(0.55 * alpha), 0.0),
+                    ColorStop::new(sky.alpha(0.24 * alpha), 0.45),
+                    ColorStop::new(cobalt.alpha(0.0), 1.0),
+                ],
+            );
+            let core_y = if is_top {
+                0.0
+            } else {
+                (h - EDGE_GLOW_CORE_PX).max(0.0)
+            };
+            p.rounded(
+                Rect::new(left, core_y, bar_w, EDGE_GLOW_CORE_PX),
+                2.0,
+                cobalt.alpha(alpha),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2507,7 +3102,7 @@ mod tests {
     }
 
     #[test]
-    fn return_edge_dwell_enforces_anti_bounce_and_respects_relative_lock() {
+    fn return_edge_dwell_enforces_anti_bounce_grace_corner_guard_and_relative_lock() {
         let peer = UiTarget::Peer("win-pc".into());
         let bounds = Rect::new(-1920.0, 0.0, 1920.0, 1080.0);
         let t0 = Instant::now();
@@ -2516,8 +3111,8 @@ mod tests {
         st.phase = SlidePhase::Active;
         st.anim_t = 1.0;
 
-        // 1. Immediately after entry near Left (return edge = Right.opposite()), dwelling at x=1
-        //    must NOT trigger return until pointer first moves > 24 px inward (anti-bounce).
+        // 1. Immediately after entry near Left (entry_edge = Right.opposite()), dwelling at x=1
+        //    must NOT trigger return until pointer moves > 80 px inward (anti-bounce).
         assert!(!st.return_edge_armed);
         assert_eq!(
             st.update_return_edge_dwell(t0 + Duration::from_millis(200), Some((1.0, 500.0)), 1920.0, 1080.0),
@@ -2525,21 +3120,49 @@ mod tests {
         );
         assert!(!st.return_edge_armed);
 
-        // 2. Moving > 24 px inward arms return-edge detection cleanly.
+        // Moving only 40 px inward is still below RETURN_EDGE_ARM_INWARD_PX (80 px).
         assert_eq!(
             st.update_return_edge_dwell(t0 + Duration::from_millis(220), Some((40.0, 500.0)), 1920.0, 1080.0),
             (false, None)
         );
+        assert!(!st.return_edge_armed);
+
+        // 2. Moving > 80 px inward arms return-edge detection cleanly.
+        assert_eq!(
+            st.update_return_edge_dwell(t0 + Duration::from_millis(240), Some((100.0, 500.0)), 1920.0, 1080.0),
+            (false, None)
+        );
         assert!(st.return_edge_armed);
 
-        // 3. Returning within <= 3 px of Left starts dwell timer; < 110 ms returns remaining delay.
-        let t_dwell = t0 + Duration::from_millis(300);
+        // 3. Even after arming, post-entry settle grace (750 ms) blocks immediate bounce-back.
+        let (trig_grace, rem_grace) = st.update_return_edge_dwell(
+            t0 + Duration::from_millis(400),
+            Some((1.0, 500.0)),
+            1920.0,
+            1080.0,
+        );
+        assert!(!trig_grace);
+        assert!(rem_grace.is_some());
+
+        // 4. Corner guard (< 56 px from top/bottom) suppresses return even past grace.
+        assert_eq!(
+            st.update_return_edge_dwell(
+                t0 + Duration::from_millis(900),
+                Some((1.0, 20.0)),
+                1920.0,
+                1080.0,
+            ),
+            (false, None)
+        );
+
+        // 5. Past post-entry grace (750 ms), returning within <= 3 px starts 220 ms dwell timer.
+        let t_dwell = t0 + Duration::from_millis(900);
         let (trig1, rem1) = st.update_return_edge_dwell(t_dwell, Some((2.0, 500.0)), 1920.0, 1080.0);
         assert!(!trig1);
         assert!(rem1.is_some());
 
         let (trig2, rem2) = st.update_return_edge_dwell(
-            t_dwell + Duration::from_millis(70),
+            t_dwell + Duration::from_millis(120),
             Some((1.0, 500.0)),
             1920.0,
             1080.0,
@@ -2547,11 +3170,11 @@ mod tests {
         assert!(!trig2);
         assert!(rem2.is_some());
 
-        // 4. Relative pointer lock suppresses return-edge dwell completely.
+        // 6. Relative pointer lock or active mouse drag suppresses return-edge dwell completely.
         st.viewer.relative_pointer_lock = true;
         assert_eq!(
             st.update_return_edge_dwell(
-                t_dwell + Duration::from_millis(150),
+                t_dwell + Duration::from_millis(300),
                 Some((0.0, 500.0)),
                 1920.0,
                 1080.0,
@@ -2559,19 +3182,227 @@ mod tests {
             (false, None)
         );
         st.viewer.relative_pointer_lock = false;
+        st.viewer.drag_left_down = true;
+        assert_eq!(
+            st.update_return_edge_dwell(
+                t_dwell + Duration::from_millis(320),
+                Some((0.0, 500.0)),
+                1920.0,
+                1080.0,
+            ),
+            (false, None)
+        );
+        st.viewer.drag_left_down = false;
 
-        // 5. After unlocking, fresh dwell of >= 110 ms at <= 3 px triggers return_to_local.
-        let t_dwell2 = t0 + Duration::from_millis(500);
+        // 7. After unlocking, fresh dwell of >= 220 ms at <= 3 px triggers return.
+        let t_dwell2 = t0 + Duration::from_millis(1_300);
         let (trig3, _) = st.update_return_edge_dwell(t_dwell2, Some((0.0, 500.0)), 1920.0, 1080.0);
         assert!(!trig3);
         let (trig4, rem4) = st.update_return_edge_dwell(
-            t_dwell2 + Duration::from_millis(115),
+            t_dwell2 + Duration::from_millis(225),
             Some((0.0, 500.0)),
             1920.0,
             1080.0,
         );
-        assert!(trig4, "110ms dwell at edge.opposite() after arming must trigger return");
+        assert!(trig4, "220ms dwell at return_edge after grace & arming must trigger return");
         assert!(rem4.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dual_monitor_windows_slide_crosses_internal_seam_before_outer_return_or_chain() {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, MonitorRect,
+            Platform,
+        };
+        use unbezel_runtime::HubPeerSnapshot;
+        use unbezel_transport::ConnectionPath;
+
+        let dual_display = DisplaySpec {
+            pixel_width: 5120,
+            pixel_height: 1440,
+            physical_width_mm: 1200.0,
+            physical_height_mm: 336.0,
+            scale_factor: 1.0,
+        };
+        let monitors = vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            MonitorRect {
+                x: 2560,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+        ];
+        let win2_display = DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0);
+        let snap = AppSnapshot {
+            local_device: Some(DeviceInfo::new(
+                DeviceId::new("mac"),
+                "Mac",
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 16.0, 2.0),
+                DeviceCapabilities::desktop_full(),
+            )),
+            connected_peers: vec![
+                HubPeerSnapshot {
+                    monitors: monitors.clone(),
+                    device: DeviceInfo::new(
+                        DeviceId::new("win1"),
+                        "Win1",
+                        Platform::Windows,
+                        DeviceRole::Control,
+                        dual_display,
+                        DeviceCapabilities::desktop_full(),
+                    ),
+                    fingerprint: "fp-win1".to_owned(),
+                    origin_x_mm: -1200.0,
+                    origin_y_mm: 0.0,
+                    rtt_ms: 8.0,
+                    remote_addr: "192.168.1.2:443".to_owned(),
+                    connected: true,
+                    generation: 1,
+                    layout_conflict: false,
+                    screen_off: false,
+                    connection_path: ConnectionPath::default(),
+                },
+                HubPeerSnapshot {
+                    monitors: Vec::new(),
+                    device: DeviceInfo::new(
+                        DeviceId::new("win2"),
+                        "Win2",
+                        Platform::Windows,
+                        DeviceRole::Control,
+                        win2_display,
+                        DeviceCapabilities::desktop_full(),
+                    ),
+                    fingerprint: "fp-win2".to_owned(),
+                    origin_x_mm: -1200.0 - win2_display.physical_width_mm,
+                    origin_y_mm: 0.0,
+                    rtt_ms: 8.0,
+                    remote_addr: "192.168.1.3:443".to_owned(),
+                    connected: true,
+                    generation: 1,
+                    layout_conflict: false,
+                    screen_off: false,
+                    connection_path: ConnectionPath::default(),
+                },
+            ],
+            slide_screen_peers: vec!["fp-win1".to_owned(), "fp-win2".to_owned()],
+            ..AppSnapshot::default()
+        };
+
+        let t0 = Instant::now();
+        let mut st = SlideViewportState::default();
+        // Slide Left into Win1 -> starts on rightmost monitor (index 1).
+        let _ = st.begin_slide_in_with_hub_stream_ex(
+            UiTarget::Peer("win1".into()),
+            Edge::Left,
+            Edge::Left,
+            1,
+            false,
+            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            0,
+            t0,
+        );
+        st.phase = SlidePhase::Active;
+        st.anim_t = 1.0;
+
+        // Move inward, then push Left from Win1 monitor 1 -> crosses internally to Win1 monitor 0 (75 ms)!
+        let _ = st.update_slide_edge_crossing(
+            t0 + Duration::from_millis(350),
+            Some((1200.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        let (a0, rem0) = st.update_slide_edge_crossing(
+            t0 + Duration::from_millis(360),
+            Some((1.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        assert_eq!(a0, None);
+        assert!(rem0.is_some());
+        let (a1, _) = st.update_slide_edge_crossing(
+            t0 + Duration::from_millis(440),
+            Some((1.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        assert_eq!(
+            a1,
+            Some(SlideEdgeAction::SwitchMonitor {
+                next_index: 0,
+                push_edge: Edge::Left,
+                mapped_frac: 540.0 / 1079.0,
+            })
+        );
+
+        // Now on Win1 monitor 0 (leftmost), pushing Right crosses back to Win1 monitor 1 (NOT exiting to Mac!).
+        st.viewer.display_index = 0;
+        st.entry_edge = Edge::Right;
+        st.return_edge_armed = false;
+        st.monitor_switched_at = Some(t0 + Duration::from_millis(440));
+        let _ = st.update_slide_edge_crossing(
+            t0 + Duration::from_millis(800),
+            Some((900.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        let _ = st.update_slide_edge_crossing(
+            t0 + Duration::from_millis(810),
+            Some((1918.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        let (a_back_mon, _) = st.update_slide_edge_crossing(
+            t0 + Duration::from_millis(890),
+            Some((1918.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        assert!(matches!(
+            a_back_mon,
+            Some(SlideEdgeAction::SwitchMonitor {
+                next_index: 1,
+                push_edge: Edge::Right,
+                ..
+            })
+        ));
+
+        // On Win1 monitor 0 (leftmost), pushing Left (outer edge touching chained Win2!) triggers CrossOuterEdge!
+        let _ = st.update_slide_edge_crossing(
+            t0 + Duration::from_millis(1_000),
+            Some((1.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        let (a_chain, _) = st.update_slide_edge_crossing(
+            t0 + Duration::from_millis(1_230),
+            Some((1.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        assert!(matches!(
+            a_chain,
+            Some(SlideEdgeAction::CrossOuterEdge {
+                push_edge: Edge::Left,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -2855,5 +3686,71 @@ mod tests {
         assert_eq!(st.viewer.active_stream_session_id, Some(91));
         assert!(st.viewer.last_frame.is_some());
         assert!(!reopen_cmds.iter().any(|c| matches!(c, UiCommand::StartUspStream { .. })));
+    }
+
+    #[test]
+    fn bottom_return_edge_succeeds_over_macos_dock_region_via_global_pointer_fallback() {
+        let peer = UiTarget::Peer("win-top".into());
+        let monitor = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let t0 = Instant::now();
+        let mut st = SlideViewportState::default();
+
+        // Windows placed ABOVE MacBook -> dock_edge = Edge::Top, return_edge = Edge::Bottom.
+        let _ = st.begin_slide_in_with_hub_stream(peer, Edge::Top, monitor, 0, t0);
+        st.phase = SlidePhase::Active;
+        st.anim_t = 1.0;
+
+        // Move inward into the middle of the Windows desktop (> 80 px above bottom entry edge)
+        // after post-entry settle grace.
+        let t1 = t0 + POST_ENTRY_OUTER_EDGE_GRACE + Duration::from_millis(50);
+        let (arm_pt, ew, eh) = resolve_full_display_edge_pointer(
+            Some((720.0, 450.0)),
+            Some((720.0, 450.0)),
+            Some((0.0, 0.0)),
+            1440.0,
+            830.0, // simulated Dock-constrained window height
+            monitor,
+        );
+        assert_eq!((ew, eh), (1440.0, 900.0));
+        let (triggered, _) = st.update_return_edge_dwell(t1, arm_pt, ew, eh);
+        assert!(!triggered);
+        assert!(st.return_edge_armed);
+
+        // User moves cursor down into the center macOS Dock region (x = 720, y = 899):
+        // AppKit stops sending window mouseMoved (`ui_pointer = None`), but OS global pointer
+        // tracks the cursor all the way to the physical bottom edge of the monitor.
+        let t2 = t1 + Duration::from_millis(20);
+        let (dock_pt, ew, eh) = resolve_full_display_edge_pointer(
+            None,
+            Some((720.0, 899.0)),
+            Some((0.0, 0.0)),
+            1440.0,
+            830.0,
+            monitor,
+        );
+        assert_eq!(dock_pt, Some((720.0, 899.0)));
+        let (triggered, delay) = st.update_return_edge_dwell(t2, dock_pt, ew, eh);
+        assert!(!triggered);
+        assert!(delay.is_some(), "should start return-edge dwell over Dock");
+
+        // After 220 ms dwell at bottom center (directly over Dock), return triggers cleanly!
+        let t3 = t2 + RETURN_EDGE_DWELL;
+        let (triggered, _) = st.update_return_edge_dwell(t3, dock_pt, ew, eh);
+        assert!(
+            triggered,
+            "moving down into macOS Dock center must cleanly return from top-docked SlideScreen"
+        );
+
+        // Multi-monitor safety: global pointer on a different monitor (x = 1600) must NOT map
+        // onto this monitor (0..1440).
+        let (other_mon_pt, _, _) = resolve_full_display_edge_pointer(
+            None,
+            Some((1600.0, 899.0)),
+            Some((0.0, 0.0)),
+            1440.0,
+            900.0,
+            monitor,
+        );
+        assert_eq!(other_mon_pt, None);
     }
 }

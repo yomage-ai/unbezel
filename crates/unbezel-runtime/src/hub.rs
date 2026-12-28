@@ -42,7 +42,7 @@ use unbezel_proto::{
     PayloadId, PayloadKind, PayloadOffer, PeerAccessPolicy, PermissionPolicy, Platform,
     RemoteCommandRequest, RemoteCommandResult, RemoteDiagnosticsResponse, ScreenCaptureRequest,
     SharedTableItem, SharedTableKind, ShelfItem, SpaceSyncMessage, UiTreeRequest, UiTreeResponse,
-    UnbezelLogEntry, UpdateTriggerRequest, is_modifier_in_mask,
+    UnbezelLogEntry, UpdateTriggerRequest, WanP2pSignal, is_modifier_in_mask,
 };
 use unbezel_stream_transport::{USP_HEADER_LEN, USP_VERSION};
 use unbezel_transport::{
@@ -70,8 +70,8 @@ use crate::{
     usp_stream::{
         IncomingOfferParams, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE, PeerQuicMediaInbox,
         PreboundUbr3Relay, PreparedRemoteOffer, RemoteOfferParams, StartedLocalStream,
-        StreamTelemetrySnapshot, USP_RELAY_QUIC_FALLBACK_PREFIX, UspCaptureMode, UspCursorUpdate,
-        UspDecodedFrame, UspStreamManager, UspStreamMode, UspStreamRequest,
+        StreamTelemetrySnapshot, USP_RELAY_QUIC_FALLBACK_PREFIX, UdpBindPolicy, UspCaptureMode,
+        UspCursorUpdate, UspDecodedFrame, UspStreamManager, UspStreamMode, UspStreamRequest,
         WAN_RELAY_DEFAULT_MAX_WIDTH, build_peer_quic_fallback, prepare_ubr3_media_socket,
         usp_quic_fallback_hint,
     },
@@ -120,6 +120,7 @@ pub const USP_PREWARM_REQUEST_ID: u64 = u64::MAX;
 
 /// Peers without this capability would drop the connection on `StreamOffer` / `StreamAccept`.
 const USP_STREAM_CAP_PROBE: &str = "__unbezel_cap_usp_v1__";
+const WAN_P2P_CAP_PROBE: &str = "__unbezel_cap_wan_p2p_v1__";
 /// Backward-compatible v3 capability probe indicating support for `ControlMessage::ClipboardInline`.
 pub(crate) const CLIPBOARD_INLINE_CAP_PROBE: &str = "__unbezel_cap_clip_inline_v1__";
 /// Backward-compatible v3 application-level acknowledgment prefix correlated to `InlineClipboard.id`
@@ -604,8 +605,27 @@ pub enum HubCommand {
         modifiers: Vec<KeyCode>,
         key: KeyCode,
     },
+    /// Triggers an outer-edge crossing from the active `SlideScreen` viewport (stepping back to
+    /// a chained parent / local host, or chaining into an adjacent `SlideScreen` peer).
+    SlideCrossOuterEdge {
+        edge: Edge,
+        display_index: u32,
+        cursor_frac: f32,
+    },
+    /// Warps the local OS cursor to `entry_edge` of `monitor_index` at `cursor_frac` (`0.0..=1.0`)
+    /// after seamlessly crossing an internal remote monitor seam inside `SlideScreen`.
+    WarpLocalSlideMonitorCursor {
+        monitor_index: usize,
+        entry_edge: Edge,
+        cursor_frac: f32,
+    },
     /// Updates the live production `unbezel-relay node` control endpoint without restarting the hub.
     UpdateRelayEndpoint(Option<RelayControlEndpoint>),
+    /// Sends an authenticated cross-WAN P2P NAT hole-punching signal to a capable personal peer.
+    SendWanP2pSignal {
+        target: DeviceId,
+        signal: Box<WanP2pSignal>,
+    },
     Shutdown,
 }
 
@@ -641,7 +661,15 @@ pub enum HubNotification {
     /// Emitted alongside [`Self::FocusChanged`] when focus enters a `SlideScreen` peer.
     SlideFocusEntered {
         device_id: DeviceId,
+        /// Docked slide edge relative to the previous host (`return_edge == edge.opposite()`).
         edge: Edge,
+        /// Direction of cursor travel into `device_id` (`== edge` on forward slide-in;
+        /// `== edge.opposite()` when stepping back from a deeper chained slide peer).
+        travel_edge: Edge,
+        /// Zero-based remote monitor index selected to match `travel_edge` & entry cursor.
+        entry_display_index: u32,
+        /// `true` when stepping back via `edge.opposite()` returns to a chained parent peer.
+        has_chained_parent: bool,
         monitor_index: usize,
         /// Cursor position fraction (`0.0..=1.0`) along the docked edge on the active monitor so
         /// a Phone Drawer slides out right where the pointer pushed instead of far away.
@@ -763,6 +791,18 @@ pub enum HubNotification {
     DeskLayoutSyncReceived {
         from: DeviceId,
         payload: Box<DeskLayoutSync>,
+    },
+    /// Peer advertised `WAN_P2P_CAP_PROBE`; caller may now exchange `WanP2pSignal` messages.
+    WanP2pReady {
+        peer_id: DeviceId,
+        full_fingerprint_hex: String,
+    },
+    /// Peer delivered an authenticated cross-WAN P2P NAT hole-punching signal over mTLS QUIC.
+    WanP2pSignalReceived {
+        from: DeviceId,
+        full_fingerprint_hex: String,
+        relay_udp_addr: Option<std::net::SocketAddr>,
+        signal: Box<WanP2pSignal>,
     },
     /// Emitted (throttled) when Windows UIPI blocks injected input (`SendInput == 0`) while the
     /// elevated input helper is not connected.
@@ -974,11 +1014,48 @@ impl DeskHubClient {
         self.send(HubCommand::SetPeerCrossingMode { device_id, mode })
     }
 
+    pub fn slide_cross_outer_edge(
+        &self,
+        edge: Edge,
+        display_index: u32,
+        cursor_frac: f32,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SlideCrossOuterEdge {
+            edge,
+            display_index,
+            cursor_frac,
+        })
+    }
+
+    pub fn warp_local_slide_monitor_cursor(
+        &self,
+        monitor_index: usize,
+        entry_edge: Edge,
+        cursor_frac: f32,
+    ) -> Result<(), String> {
+        self.send(HubCommand::WarpLocalSlideMonitorCursor {
+            monitor_index,
+            entry_edge,
+            cursor_frac,
+        })
+    }
+
     pub fn update_relay_endpoint(
         &self,
         endpoint: Option<RelayControlEndpoint>,
     ) -> Result<(), String> {
         self.send(HubCommand::UpdateRelayEndpoint(endpoint))
+    }
+
+    pub fn send_wan_p2p_signal(
+        &self,
+        target: DeviceId,
+        signal: WanP2pSignal,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SendWanP2pSignal {
+            target,
+            signal: Box::new(signal),
+        })
     }
 
     pub fn set_remote_window_relative_lock(
@@ -1541,6 +1618,7 @@ struct ConnectedPeer {
     supports_screen_state: bool,
     supports_monitors: bool,
     supports_usp_stream: bool,
+    supports_wan_p2p: bool,
     table_drops: TableDrops,
     conn_gen: u64,
     connected_at: Instant,
@@ -1770,6 +1848,7 @@ pub struct DeskHubRuntime {
     usp_streams: UspStreamManager,
     last_local_cursor_px: Option<(f32, f32)>,
     active_usp_viewer: Option<(DeviceId, u64)>,
+    active_usp_viewer_display_index: u32,
     relayed_offer_nonce: u64,
     in_flight_relayed_offer: Option<(DeviceId, u64)>,
     usp_prewarm_pending_nonce: Option<(DeviceId, u64)>,
@@ -1984,6 +2063,7 @@ impl DeskHubRuntime {
             },
             last_local_cursor_px: None,
             active_usp_viewer: None,
+            active_usp_viewer_display_index: 0,
             relayed_offer_nonce: 0,
             in_flight_relayed_offer: None,
             usp_prewarm_pending_nonce: None,
@@ -2242,7 +2322,7 @@ impl DeskHubRuntime {
         let remote_addr_str = session.remote_addr().to_string();
         let used_0rtt = session.used_zero_rtt();
         let connection_path = session.connection_path();
-        let is_relayed = connection_path.is_relay();
+        let is_wan = connection_path.is_wan();
         let mut snap = HubPeerSnapshot {
             generation: conn_gen,
             layout_conflict: false,
@@ -2293,6 +2373,7 @@ impl DeskHubRuntime {
                 supports_screen_state: false,
                 supports_monitors: false,
                 supports_usp_stream: false,
+                supports_wan_p2p: false,
                 table_drops,
                 conn_gen,
                 connected_at: now,
@@ -2313,16 +2394,16 @@ impl DeskHubRuntime {
         self.engine.set_screen_asleep(&peer_id, false);
         self.engine.set_active_timeout(
             &peer_id,
-            is_relayed.then(|| relayed_active_heartbeat_timeout_ms(initial_rtt)),
+            is_wan.then(|| relayed_active_heartbeat_timeout_ms(initial_rtt)),
         );
-        // Relayed WAN peers default to `SlideScreen` so users never accidentally push the cursor
-        // across a physical monitor edge onto an absent remote screen; direct LAN peers default to
-        // seamless `Physical` crossing unless the user explicitly chose otherwise.
+        // WAN peers (both Relay and P2P DirectWan) default to `SlideScreen` so users never
+        // accidentally push the cursor across a physical monitor edge onto a remote screen;
+        // direct LAN peers default to seamless `Physical` crossing unless configured otherwise.
         let default_crossing_mode = self
             .explicit_crossing_modes
             .get(&peer_id)
             .copied()
-            .unwrap_or(if is_relayed {
+            .unwrap_or(if is_wan {
                 CrossingMode::SlideScreen
             } else {
                 CrossingMode::Physical
@@ -2404,6 +2485,12 @@ impl DeskHubRuntime {
             let _ = self.enqueue_control(&peer_id, ControlMessage::TableSyncRequest {
                 circle_id: screens::MONITOR_PROBE.to_owned(),
             });
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: WAN_P2P_CAP_PROBE.to_owned(),
+                },
+            );
         }
         // The handshake repeats the metrics the endpoint was opened with.
         if self.local_device.display != self.hello_display {
@@ -2450,7 +2537,26 @@ impl DeskHubRuntime {
             return false;
         };
 
+        let path_rank = |path: ConnectionPath| -> u8 {
+            match path {
+                ConnectionPath::DirectLan => 3,
+                ConnectionPath::DirectWan => 2,
+                ConnectionPath::Relay { .. } => 1,
+            }
+        };
+        let existing_rank = path_rank(existing.session.connection_path());
+        let incoming_rank = path_rank(incoming.connection_path());
+        if incoming_rank > existing_rank {
+            // Seamless path upgrade (Relay -> DirectWan P2P, or WAN -> DirectLan): always win
+            // cleanly without firing spurious disconnect or releasing remote inputs.
+            self.replace_existing_peer(peer_id, now_ms, "upgraded connection path", false);
+            return false;
+        }
         let within_glare_window = now.saturating_duration_since(existing.connected_at) < GLARE_WINDOW;
+        if within_glare_window && incoming_rank < existing_rank {
+            incoming.close("inferior path glare loser");
+            return true;
+        }
         if within_glare_window && existing.is_outbound != incoming_is_outbound {
             // Canonical deterministic tie-breaker: the connection initiated by the
             // lexicographically smaller DeviceId wins on BOTH endpoints.
@@ -4477,6 +4583,26 @@ impl DeskHubRuntime {
                     });
                 }
             }
+            HubCommand::SlideCrossOuterEdge {
+                edge,
+                display_index,
+                cursor_frac,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_engine(EngineInput::SlideCrossOuterEdge {
+                    edge,
+                    display_index,
+                    cursor_frac,
+                    now_ms,
+                });
+            }
+            HubCommand::WarpLocalSlideMonitorCursor {
+                monitor_index,
+                entry_edge,
+                cursor_frac,
+            } => {
+                self.warp_local_slide_monitor_cursor(monitor_index, entry_edge, cursor_frac);
+            }
             HubCommand::UpdateRelayEndpoint(endpoint) => {
                 let state = endpoint.as_ref().map_or_else(
                     || "disabled".to_owned(),
@@ -4488,6 +4614,15 @@ impl DeskHubRuntime {
                     "hub",
                     format!("relay media control endpoint updated: {state}"),
                 );
+            }
+            HubCommand::SendWanP2pSignal { target, signal } => {
+                let can_send = self
+                    .peers
+                    .get(&target)
+                    .is_some_and(|p| p.supports_wan_p2p && p.session.personal_link().is_some());
+                if can_send {
+                    let _ = self.enqueue_control(&target, ControlMessage::WanP2pSignal(signal));
+                }
             }
             HubCommand::Shutdown => return true,
         }
@@ -4600,14 +4735,27 @@ impl DeskHubRuntime {
                 {
                     return;
                 }
-                let decision = {
+                let (decision, allows_motion) = {
                     let Some(peer) = self.peers.get_mut(peer_id) else {
                         return;
                     };
-                    peer.entry_warp.observe_entry(generation as u32)
+                    let decision = peer.entry_warp.observe_entry(generation as u32);
+                    (decision, peer.entry_warp.allows_motion())
                 };
-                if decision == WarpDecision::Accept && self.authorize_remote_input(peer_id, true) {
-                    self.warp_desktop(entry_x_px, entry_y_px);
+                match decision {
+                    WarpDecision::Accept => {
+                        if self.authorize_remote_input(peer_id, true) {
+                            self.warp_desktop(entry_x_px, entry_y_px);
+                        }
+                    }
+                    WarpDecision::Duplicate | WarpDecision::Stale if allows_motion => {
+                        // A matching or newer Lane-1 PointerWarp arrived ahead of this reliable
+                        // Lane-0 FocusEnter (common over WAN relay links). Keep the newer cursor
+                        // position, and ensure the control lease is held so any immediately
+                        // following Lane-0 MouseButton/Key event is never dropped.
+                        let _ = self.authorize_remote_input(peer_id, true);
+                    }
+                    WarpDecision::Duplicate | WarpDecision::Stale => {}
                 }
             }
             ControlMessage::FocusLeave { generation, .. } => {
@@ -4803,6 +4951,23 @@ impl DeskHubRuntime {
                     && let Some(entry) = self.pending_tasks.remove(&request_id)
                 {
                     let _ = entry.reply.send(result);
+                }
+            }
+            ControlMessage::WanP2pSignal(signal) => {
+                if let Some(peer) = self.peers.get(peer_id)
+                    && peer.session.personal_link().is_some()
+                {
+                    let full_fingerprint_hex = peer.session.remote_fingerprint().full_hex();
+                    let relay_udp_addr = match peer.session.connection_path() {
+                        ConnectionPath::Relay { udp_addr, .. } => Some(udp_addr),
+                        _ => None,
+                    };
+                    let _ = self.notify_tx.send(HubNotification::WanP2pSignalReceived {
+                        from: peer_id.clone(),
+                        full_fingerprint_hex,
+                        relay_udp_addr,
+                        signal,
+                    });
                 }
             }
             ControlMessage::RemoteCommandExec(req) => {
@@ -5019,6 +5184,22 @@ impl DeskHubRuntime {
                 if circle_id == USP_STREAM_CAP_PROBE {
                     if let Some(peer) = self.peers.get_mut(peer_id) {
                         peer.supports_usp_stream = true;
+                    }
+                    return;
+                }
+                if circle_id == WAN_P2P_CAP_PROBE {
+                    let newly_ready = self.peers.get_mut(peer_id).and_then(|peer| {
+                        if peer.session.personal_link().is_none() || peer.supports_wan_p2p {
+                            return None;
+                        }
+                        peer.supports_wan_p2p = true;
+                        Some(peer.session.remote_fingerprint().full_hex())
+                    });
+                    if let Some(full_fingerprint_hex) = newly_ready {
+                        let _ = self.notify_tx.send(HubNotification::WanP2pReady {
+                            peer_id: peer_id.clone(),
+                            full_fingerprint_hex,
+                        });
                     }
                     return;
                 }
@@ -5595,6 +5776,7 @@ impl DeskHubRuntime {
         let offer_nonce = self.relayed_offer_nonce;
         self.in_flight_relayed_offer = None;
         self.usp_prewarm_pending_nonce = None;
+        self.active_usp_viewer_display_index = request.display_index;
         let Some(peer_id) = target else {
             self.active_usp_viewer = None;
             self.usp_prewarm_session = None;
@@ -5738,19 +5920,45 @@ impl DeskHubRuntime {
         let remote_cert_fp = peer.session.remote_fingerprint();
         let initial_rtt_us = u64::try_from(peer.session.rtt().as_micros()).unwrap_or(1_000);
         let request_id = request.request_id;
+        let is_p2p_wan = peer.session.connection_path().is_p2p_wan();
+        let p2p_quic_transport = is_p2p_wan
+            .then(|| build_peer_quic_fallback(peer.session.clone(), peer.quic_media_inbox.clone()));
 
-        match self.usp_streams.start_remote_offer(RemoteOfferParams {
-            viewer_id: self.local_device.id.clone(),
-            target_peer: peer_id.clone(),
-            target_display,
-            target_monitors,
-            target_is_phone,
-            remote_addr,
-            remote_cert_fp,
-            initial_rtt_us,
-            request,
-            reply,
-        }) {
+        let offer_res = if let Some(quic_transport) = p2p_quic_transport {
+            // DirectWan P2P runs USP directly over RFC 9221 unreliable QUIC datagrams on the
+            // already hole-punched P2P UDP socket: 0-RTT startup, zero relay hop, no extra NAT punch.
+            self.usp_streams.start_remote_offer_with_transport(
+                RemoteOfferParams {
+                    viewer_id: self.local_device.id.clone(),
+                    target_peer: peer_id.clone(),
+                    target_display,
+                    target_monitors,
+                    target_is_phone,
+                    remote_addr,
+                    remote_cert_fp,
+                    initial_rtt_us,
+                    request,
+                    reply,
+                },
+                UdpBindPolicy::QuicFallbackOnly,
+                Some(quic_transport),
+            )
+        } else {
+            self.usp_streams.start_remote_offer(RemoteOfferParams {
+                viewer_id: self.local_device.id.clone(),
+                target_peer: peer_id.clone(),
+                target_display,
+                target_monitors,
+                target_is_phone,
+                remote_addr,
+                remote_cert_fp,
+                initial_rtt_us,
+                request,
+                reply,
+            })
+        };
+
+        match offer_res {
             Ok(PreparedRemoteOffer {
                 session_id,
                 udp_port,
@@ -5956,6 +6164,7 @@ impl DeskHubRuntime {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn serve_usp_stream_offer(
         &mut self,
         peer_id: &DeviceId,
@@ -6043,12 +6252,15 @@ impl DeskHubRuntime {
         }
         let viewer_ip = peer.session.remote_addr().ip();
         let control = peer.control.clone();
+        let is_p2p_wan = peer.session.connection_path().is_p2p_wan();
+        let p2p_quic_transport = is_p2p_wan
+            .then(|| build_peer_quic_fallback(peer.session.clone(), peer.quic_media_inbox.clone()));
         let local_monitors = self
             .engine
             .layout()
             .get(&self.local_device.id)
             .map_or_default(|p| p.monitors().to_vec());
-        self.usp_streams.handle_incoming_offer(IncomingOfferParams {
+        let incoming_params = IncomingOfferParams {
             viewer_peer: peer_id.clone(),
             viewer_ip,
             viewer_udp_port: udp_port,
@@ -6061,7 +6273,16 @@ impl DeskHubRuntime {
             capture_mode: self.config.usp_capture_mode,
             screen_capture: Arc::clone(&self.screen_capture),
             control,
-        });
+        };
+        if let Some(quic_transport) = p2p_quic_transport {
+            self.usp_streams.handle_incoming_offer_with_transport(
+                incoming_params,
+                UdpBindPolicy::QuicFallbackOnly,
+                Some(quic_transport),
+            );
+        } else {
+            self.usp_streams.handle_incoming_offer(incoming_params);
+        }
         self.sync_host_control_status();
     }
 
@@ -6395,7 +6616,7 @@ impl DeskHubRuntime {
                     .observe_peer_rtt(peer_id.as_str(), rtt.as_secs_f64() * 1000.0);
                 self.usp_streams
                     .observe_peer_rtt(peer_id, u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX));
-                if peer.session.via_relay() {
+                if peer.session.connection_path().is_wan() {
                     relayed_timeouts
                         .push((peer_id.clone(), relayed_active_heartbeat_timeout_ms(rtt)));
                 }
@@ -8163,7 +8384,16 @@ impl DeskHubRuntime {
             } => {
                 if progress >= 0.25 {
                     self.usp_prewarm_retreat_deadline = None;
-                    self.maybe_prewarm_usp_stream(&target, true);
+                    let (cx, cy) = self.engine.cursor_px();
+                    let mon_idx = self.local_monitor_index();
+                    let frac = self
+                        .local_cursor_edge_anchor_frac(mon_idx, edge, cx, cy)
+                        .unwrap_or(0.5);
+                    let entry_display_index =
+                        self.engine.layout().get(&target).map_or(0, |placed| {
+                            unbezel_core::select_entry_monitor_index(placed.monitors(), edge, frac)
+                        });
+                    self.maybe_prewarm_usp_stream(&target, true, entry_display_index);
                 } else if progress == 0.0
                     && self.engine.focus().active_device != target
                     && self
@@ -8204,7 +8434,13 @@ impl DeskHubRuntime {
                     monitor_index,
                 });
             }
-            EngineEffect::SlideFocusEntered { target, edge } => {
+            EngineEffect::SlideFocusEntered {
+                target,
+                edge,
+                travel_edge,
+                entry_display_index,
+                has_chained_parent,
+            } => {
                 self.usp_prewarm_retreat_deadline = None;
                 if self
                     .usp_prewarm_session
@@ -8227,16 +8463,20 @@ impl DeskHubRuntime {
                         ControlMessage::Heartbeat { sent_at_ms: now_ms },
                     );
                 }
-                self.maybe_prewarm_usp_stream(&target, false);
+                self.maybe_prewarm_usp_stream(&target, false, entry_display_index);
                 let (wx, wy) = self.engine.cursor_px();
                 let monitor_index = self.local_monitor_index();
-                let cursor_anchor_frac = self.local_cursor_edge_anchor_frac(monitor_index, edge, wx, wy);
+                let cursor_anchor_frac =
+                    self.local_cursor_edge_anchor_frac(monitor_index, travel_edge, wx, wy);
                 let _ = self
                     .injector
                     .warp_absolute(wx - self.primary_offset.0, wy - self.primary_offset.1);
                 let _ = self.notify_tx.send(HubNotification::SlideFocusEntered {
                     device_id: target,
                     edge,
+                    travel_edge,
+                    entry_display_index,
+                    has_chained_parent,
                     monitor_index,
                     cursor_anchor_frac,
                 });
@@ -8460,15 +8700,61 @@ impl DeskHubRuntime {
         }
     }
 
-    fn maybe_prewarm_usp_stream(&mut self, target: &DeviceId, is_prewarm: bool) {
-        if self
-            .active_usp_viewer
-            .as_ref()
-            .is_some_and(|(id, _)| id == target)
-            || self
-                .in_flight_relayed_offer
+    fn warp_local_slide_monitor_cursor(
+        &self,
+        monitor_index: usize,
+        entry_edge: Edge,
+        cursor_frac: f32,
+    ) {
+        let Some(local) = self.engine.layout().get(&self.local_device.id) else {
+            return;
+        };
+        let display = local.info.display;
+        let (mx, my, mw, mh) = local
+            .monitors()
+            .get(monitor_index)
+            .or_else(|| local.monitors().first())
+            .map_or(
+                (0.0, 0.0, display.pixel_width as f32, display.pixel_height as f32),
+                |m| (m.x as f32, m.y as f32, m.width as f32, m.height as f32),
+            );
+        if mw <= 1.0 || mh <= 1.0 {
+            return;
+        }
+        let frac = if cursor_frac.is_finite() {
+            cursor_frac.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let inset = 16.0_f32.min(mw * 0.25).min(mh * 0.25);
+        let max_x = (mx + mw - 1.0).max(mx);
+        let max_y = (my + mh - 1.0).max(my);
+        let desired_x = (mx + frac * (mw - 1.0)).clamp(mx + inset, (max_x - inset).max(mx));
+        let desired_y = (my + frac * (mh - 1.0)).clamp(my + inset, (max_y - inset).max(my));
+        let (wx, wy) = match entry_edge {
+            Edge::Left => ((mx + inset).min(max_x), desired_y),
+            Edge::Right => ((max_x - inset).max(mx), desired_y),
+            Edge::Top => (desired_x, (my + inset).min(max_y)),
+            Edge::Bottom => (desired_x, (max_y - inset).max(my)),
+        };
+        self.warp_desktop(wx, wy);
+    }
+
+    fn maybe_prewarm_usp_stream(
+        &mut self,
+        target: &DeviceId,
+        is_prewarm: bool,
+        display_index: u32,
+    ) {
+        if self.active_usp_viewer_display_index == display_index
+            && (self
+                .active_usp_viewer
                 .as_ref()
                 .is_some_and(|(id, _)| id == target)
+                || self
+                    .in_flight_relayed_offer
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == target))
         {
             return;
         }
@@ -8497,6 +8783,7 @@ impl DeskHubRuntime {
         let (reply_tx, _reply_rx) = oneshot::channel();
         let req = UspStreamRequest {
             request_id: USP_PREWARM_REQUEST_ID,
+            display_index,
             max_width: if is_phone {
                 PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE
             } else if is_relayed {
@@ -11417,22 +11704,22 @@ mod tests {
             y_px: 540.0,
             dx_px: 4.0,
             dy_px: 0.0,
-            now_ms: 1040,
+            now_ms: 1065,
         });
-        mock_a.emit_event(PlatformEvent::PointerMove {
-            x_px: 3839.0,
-            y_px: 540.0,
-            dx_px: 4.0,
-            dy_px: 0.0,
-            now_ms: 1070,
-        });
-        // 2. Break through at >= 110ms dwell -> SlideFocusEntered on monitor_index == 1.
         mock_a.emit_event(PlatformEvent::PointerMove {
             x_px: 3839.0,
             y_px: 540.0,
             dx_px: 4.0,
             dy_px: 0.0,
             now_ms: 1120,
+        });
+        // 2. Break through at >= 200ms dwell -> SlideFocusEntered on monitor_index == 1.
+        mock_a.emit_event(PlatformEvent::PointerMove {
+            x_px: 3839.0,
+            y_px: 540.0,
+            dx_px: 4.0,
+            dy_px: 0.0,
+            now_ms: 1210,
         });
 
         let mut saw_prewarm_approach = false;

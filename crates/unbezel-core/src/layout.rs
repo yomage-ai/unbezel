@@ -7,6 +7,214 @@ use crate::error::CoreError;
 /// Maximum millimeter gap tolerated between two adjacent screen seams.
 pub const SEAM_EPSILON_MM: f32 = 2.0;
 
+/// Maximum pixel gap tolerated between two adjacent monitors inside a single multi-monitor OS desktop.
+const MONITOR_SEAM_EPSILON_PX: f32 = 4.0;
+
+/// Selects the best zero-based monitor index on a multi-monitor remote peer when sliding into it
+/// moving along `travel_edge` (e.g. moving `Edge::Left` enters the peer's `Edge::Right` boundary)
+/// at normalized perpendicular position `cursor_frac` (`0.0..=1.0`).
+///
+/// Returns `0` for single-monitor peers (`monitors.len() < 2`).
+pub fn select_entry_monitor_index(
+    monitors: &[unbezel_proto::MonitorRect],
+    travel_edge: Edge,
+    cursor_frac: f32,
+) -> u32 {
+    if monitors.len() < 2 {
+        return 0;
+    }
+    let frac = if cursor_frac.is_finite() {
+        cursor_frac.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let union_left = monitors.iter().map(|m| m.x).min().unwrap_or(0) as f32;
+    let union_top = monitors.iter().map(|m| m.y).min().unwrap_or(0) as f32;
+    let union_right = monitors
+        .iter()
+        .map(|m| m.x.saturating_add(m.width))
+        .max()
+        .unwrap_or(1) as f32;
+    let union_bottom = monitors
+        .iter()
+        .map(|m| m.y.saturating_add(m.height))
+        .max()
+        .unwrap_or(1) as f32;
+    let union_w = (union_right - union_left).max(1.0);
+    let union_h = (union_bottom - union_top).max(1.0);
+
+    // Moving along `travel_edge` enters the peer across `travel_edge.opposite()`.
+    let entry_side = travel_edge.opposite();
+    let target_perp = if travel_edge.is_horizontal_crossing() {
+        union_top + frac * union_h
+    } else {
+        union_left + frac * union_w
+    };
+
+    let mut best: Option<(f32, f32, usize)> = None;
+    for (idx, m) in monitors.iter().enumerate() {
+        if m.width == 0 || m.height == 0 {
+            continue;
+        }
+        let mx0 = m.x as f32;
+        let my0 = m.y as f32;
+        let mx1 = m.x.saturating_add(m.width) as f32;
+        let my1 = m.y.saturating_add(m.height) as f32;
+
+        // Distance from this monitor's outer face to the union boundary on `entry_side`.
+        let edge_dist = match entry_side {
+            Edge::Left => (mx0 - union_left).abs(),
+            Edge::Right => (union_right - mx1).abs(),
+            Edge::Top => (my0 - union_top).abs(),
+            Edge::Bottom => (union_bottom - my1).abs(),
+        };
+        // Distance along the perpendicular axis to `target_perp` (0 when inside span).
+        let (p0, p1) = if travel_edge.is_horizontal_crossing() {
+            (my0, my1)
+        } else {
+            (mx0, mx1)
+        };
+        let perp_dist = if target_perp < p0 {
+            p0 - target_perp
+        } else if target_perp > p1 {
+            target_perp - p1
+        } else {
+            0.0
+        };
+
+        let better = best.is_none_or(|(b_edge, b_perp, _)| {
+            edge_dist < b_edge - MONITOR_SEAM_EPSILON_PX
+                || ((edge_dist - b_edge).abs() <= MONITOR_SEAM_EPSILON_PX && perp_dist < b_perp)
+        });
+        if better {
+            best = Some((edge_dist, perp_dist, idx));
+        }
+    }
+
+    best.map_or(0, |(_, _, idx)| idx as u32)
+}
+
+/// Finds an adjacent monitor inside the same peer's OS multi-monitor layout (`monitors`) when
+/// pushing `push_edge` of `monitors[current_idx]` at normalized perpendicular coordinate
+/// `cursor_frac` (`0.0..=1.0`).
+///
+/// Returns `Some((next_monitor_idx, mapped_entry_frac))` where `mapped_entry_frac` (`0.0..=1.0`)
+/// preserves physical alignment across different resolutions or vertical/horizontal offsets
+/// configured in Windows/macOS display settings. Returns `None` when `push_edge` is an outer
+/// boundary of the peer's desktop.
+pub fn find_adjacent_monitor(
+    monitors: &[unbezel_proto::MonitorRect],
+    current_idx: usize,
+    push_edge: Edge,
+    cursor_frac: f32,
+) -> Option<(usize, f32)> {
+    let cur = monitors.get(current_idx)?;
+    if cur.width == 0 || cur.height == 0 || monitors.len() < 2 {
+        return None;
+    }
+    let frac = if cursor_frac.is_finite() {
+        cursor_frac.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let cx0 = cur.x as f32;
+    let cy0 = cur.y as f32;
+    let cx1 = cur.x.saturating_add(cur.width) as f32;
+    let cy1 = cur.y.saturating_add(cur.height) as f32;
+    let cursor_perp = if push_edge.is_horizontal_crossing() {
+        cy0 + frac * (cy1 - cy0)
+    } else {
+        cx0 + frac * (cx1 - cx0)
+    };
+
+    let mut best: Option<(f32, f32, usize, f32)> = None;
+    for (idx, cand) in monitors.iter().enumerate() {
+        if idx == current_idx || cand.width == 0 || cand.height == 0 {
+            continue;
+        }
+        let mx0 = cand.x as f32;
+        let my0 = cand.y as f32;
+        let mx1 = cand.x.saturating_add(cand.width) as f32;
+        let my1 = cand.y.saturating_add(cand.height) as f32;
+
+        let seam_gap = match push_edge {
+            Edge::Right => (mx0 - cx1).abs(),
+            Edge::Left => (cx0 - mx1).abs(),
+            Edge::Bottom => (my0 - cy1).abs(),
+            Edge::Top => (cy0 - my1).abs(),
+        };
+        if seam_gap > MONITOR_SEAM_EPSILON_PX {
+            continue;
+        }
+
+        let (p0, p1) = if push_edge.is_horizontal_crossing() {
+            (my0, my1)
+        } else {
+            (mx0, mx1)
+        };
+        let (cp0, cp1) = if push_edge.is_horizontal_crossing() {
+            (cy0, cy1)
+        } else {
+            (cx0, cx1)
+        };
+        // Require the two monitors to genuinely share a seam span on the perpendicular axis.
+        if cp1.min(p1) - cp0.max(p0) < -MONITOR_SEAM_EPSILON_PX {
+            continue;
+        }
+        // Require cursor_perp to fall on (or within a tiny corner margin of) the neighbor's span.
+        if cursor_perp < p0 - MONITOR_SEAM_EPSILON_PX || cursor_perp > p1 + MONITOR_SEAM_EPSILON_PX {
+            continue;
+        }
+        let perp_dist = if cursor_perp < p0 {
+            p0 - cursor_perp
+        } else if cursor_perp > p1 {
+            cursor_perp - p1
+        } else {
+            0.0
+        };
+        let span = (p1 - p0).max(1.0);
+        let mapped_frac = ((cursor_perp - p0) / span).clamp(0.0, 1.0);
+
+        let better = best.is_none_or(|(b_perp, b_gap, _, _)| {
+            perp_dist < b_perp - f32::EPSILON
+                || ((perp_dist - b_perp).abs() <= f32::EPSILON && seam_gap < b_gap)
+        });
+        if better {
+            best = Some((perp_dist, seam_gap, idx, mapped_frac));
+        }
+    }
+
+    best.map(|(_, _, idx, mapped_frac)| (idx, mapped_frac))
+}
+
+/// Converts a pushed `(edge, cursor_frac)` on `monitors[display_index]` (or the full `display`
+/// when `monitors` is empty) into virtual-desktop pixel coordinates inside that peer.
+pub fn monitor_edge_to_desktop_px(
+    monitors: &[unbezel_proto::MonitorRect],
+    display: DisplaySpec,
+    display_index: usize,
+    edge: Edge,
+    cursor_frac: f32,
+) -> (f32, f32) {
+    let frac = if cursor_frac.is_finite() {
+        cursor_frac.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let (mx, my, mw, mh) = monitors.get(display_index).map_or_else(
+        || (0.0, 0.0, display.pixel_width as f32, display.pixel_height as f32),
+        |m| (m.x as f32, m.y as f32, m.width as f32, m.height as f32),
+    );
+    let max_x = (mx + mw - 1.0).max(mx);
+    let max_y = (my + mh - 1.0).max(my);
+    match edge {
+        Edge::Left => (mx, (my + frac * (mh - 1.0).max(0.0)).clamp(my, max_y)),
+        Edge::Right => (max_x, (my + frac * (mh - 1.0).max(0.0)).clamp(my, max_y)),
+        Edge::Top => ((mx + frac * (mw - 1.0).max(0.0)).clamp(mx, max_x), my),
+        Edge::Bottom => ((mx + frac * (mw - 1.0).max(0.0)).clamp(mx, max_x), max_y),
+    }
+}
+
 /// Returns whether two physical millimeter screen boxes share a crossable seam according to
 /// [`SpaceLayout::find_crossing`] (`seam_gap <= SEAM_EPSILON_MM` and perpendicular span overlap
 /// within `SEAM_EPSILON_MM`, including near-corner crossings).
@@ -795,5 +1003,46 @@ mod tests {
             layout.update_device_display(&DeviceId::new("ghost"), new_mac_display),
             Err(CoreError::DeviceNotFound(DeviceId::new("ghost")))
         );
+    }
+
+    #[test]
+    fn multi_monitor_entry_selection_and_adjacent_seam_crossing_respect_os_layout() {
+        // Dual-monitor Windows: Primary (0) on left 2560x1440, Secondary (1) on right 1920x1080 bottom-aligned.
+        let monitors = vec![
+            unbezel_proto::MonitorRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            unbezel_proto::MonitorRect {
+                x: 2560,
+                y: 360,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+
+        // Moving Left into Windows enters Windows's Right outer edge -> selects monitor 1 (rightmost).
+        assert_eq!(select_entry_monitor_index(&monitors, Edge::Left, 0.5), 1);
+        // Moving Right into Windows enters Windows's Left outer edge -> selects monitor 0 (leftmost).
+        assert_eq!(select_entry_monitor_index(&monitors, Edge::Right, 0.5), 0);
+
+        // From monitor 1 (right), pushing Left crosses internally to monitor 0 with aligned vertical fraction:
+        // top of monitor 1 (y=360) maps to 360/1440 = 0.25 on monitor 0!
+        let (idx, frac) = find_adjacent_monitor(&monitors, 1, Edge::Left, 0.0).unwrap();
+        assert_eq!(idx, 0);
+        assert!((frac - 0.25).abs() < 0.01, "frac={frac}");
+
+        // From monitor 0 (left), pushing Right at y=0.75 (y=1080) crosses into monitor 1 at (1080-360)/1080 = 0.667.
+        let (idx, frac) = find_adjacent_monitor(&monitors, 0, Edge::Right, 0.75).unwrap();
+        assert_eq!(idx, 1);
+        assert!((frac - (720.0 / 1080.0)).abs() < 0.01, "frac={frac}");
+
+        // Pushing Right at top-right of monitor 0 (y=100, above monitor 1's top y=360) has no neighbor.
+        assert_eq!(find_adjacent_monitor(&monitors, 0, Edge::Right, 0.05), None);
+        // Outer boundaries return None.
+        assert_eq!(find_adjacent_monitor(&monitors, 0, Edge::Left, 0.5), None);
+        assert_eq!(find_adjacent_monitor(&monitors, 1, Edge::Right, 0.5), None);
     }
 }

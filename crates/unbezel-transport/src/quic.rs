@@ -1,8 +1,15 @@
 #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
 mod ios_udp;
+mod p2p;
 mod relay;
 mod relay_client;
 
+pub use p2p::{
+    MAX_P2P_CANDIDATES, PUNCH_MAGIC, PUNCH_OP_ACK, PUNCH_OP_PROBE, PUNCH_PACKET_LEN,
+    WanP2pCandidates, bind_p2p_udp_socket, decode_p2p_punch_packet, discover_wan_udp_candidates,
+    encode_p2p_punch_packet, generate_p2p_punch_token, punch_udp_hole_async,
+    sanitize_p2p_candidates,
+};
 pub use relay_client::{
     RelayConnectionInfo, RelayControlEndpoint, RelayLease, RelayPathStatus, RelayPresenceClient,
     RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport, RelayProfileUri,
@@ -111,10 +118,18 @@ impl ConnectionPath {
         matches!(self, Self::Relay { .. })
     }
 
+    pub fn is_p2p_wan(&self) -> bool {
+        matches!(self, Self::DirectWan)
+    }
+
+    pub fn is_wan(&self) -> bool {
+        !matches!(self, Self::DirectLan)
+    }
+
     pub fn label_zh(&self) -> &'static str {
         match self {
             Self::DirectLan => "局域网直连",
-            Self::DirectWan => "跨网直连",
+            Self::DirectWan => "P2P 直连",
             Self::Relay { .. } => "中继转发",
         }
     }

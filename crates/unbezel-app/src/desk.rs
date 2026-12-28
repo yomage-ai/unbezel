@@ -27,6 +27,7 @@ struct DeskRow<'a> {
     viewing: bool,
     slide_screen: bool,
     relayed: bool,
+    p2p_wan: bool,
 }
 
 pub(super) fn focus_ink(theme: &Theme) -> Color {
@@ -77,6 +78,27 @@ impl DeskRow<'_> {
                                 .text_sm()
                                 .font_semibold()
                                 .text_color(theme.muted_foreground);
+                        });
+                } else if self.p2p_wan {
+                    ui.row()
+                        .px(7)
+                        .py(2)
+                        .gap(4)
+                        .rounded(10)
+                        .bg(if theme.is_dark() {
+                            Color::hex(0x097449).alpha(0.22)
+                        } else {
+                            Color::hex(0xECFDF3)
+                        })
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Globe)
+                                .size(12)
+                                .text_color(focus_ink(&theme));
+                            ui.text("P2P")
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(focus_ink(&theme));
                         });
                 }
                 if self.focused {
@@ -424,7 +446,7 @@ impl UnbezelApp {
                 if (has_screens || self.snap.personal_joined)
                     && let Some(local) = self.snap.local_device.clone()
                 {
-                    reveal |= self.desk_row(ui, &local, "本机".into(), false);
+                    reveal |= self.desk_row(ui, &local, "本机".into(), false, false);
                 }
                 if self.snap.personal_joined {
                     for member in self.snap.personal_devices.clone() {
@@ -441,6 +463,7 @@ impl UnbezelApp {
                         {
                             let (path_label, relayed) =
                                 crate::state::AppSnapshot::peer_path_info(&peer);
+                            let p2p_wan = peer.connection_path.is_p2p_wan();
                             let path_with_rtt = if peer.rtt_ms > 0.0 {
                                 format!(
                                     "{path_label} · {}",
@@ -454,7 +477,7 @@ impl UnbezelApp {
                             } else {
                                 path_with_rtt
                             };
-                            reveal |= self.desk_row(ui, &peer.device, state, relayed);
+                            reveal |= self.desk_row(ui, &peer.device, state, relayed, p2p_wan);
                         } else {
                             self.offline_member(ui, &member);
                         }
@@ -619,6 +642,7 @@ impl UnbezelApp {
         device: &DeviceInfo,
         detail: String,
         relayed: bool,
+        p2p_wan: bool,
     ) -> bool {
         let id = device.id.as_str();
         let theme = ui.theme();
@@ -632,7 +656,7 @@ impl UnbezelApp {
             self.selected_peer_id.as_deref() == Some(id)
         };
         let viewing = remote && self.active_remote_screen_id() == Some(id);
-        let slide_screen = remote && (relayed || self.snap.is_slide_screen(id));
+        let slide_screen = remote && (relayed || p2p_wan || self.snap.is_slide_screen(id));
         let row = DeskRow {
             device,
             detail,
@@ -642,6 +666,7 @@ impl UnbezelApp {
             viewing,
             slide_screen,
             relayed,
+            p2p_wan,
         };
         ui.key(id, |ui| {
             let bg = if selected {

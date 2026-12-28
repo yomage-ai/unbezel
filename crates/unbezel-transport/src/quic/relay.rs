@@ -301,7 +301,7 @@ impl QuicNode {
         Ok(session)
     }
 
-    async fn accept_relay(
+    pub(super) async fn accept_relay(
         &self,
         ep: &Endpoint,
         expected: PeerFingerprint,

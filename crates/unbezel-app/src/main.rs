@@ -203,6 +203,7 @@ struct UnbezelApp {
     close_viewer_requested: bool,
     slide_viewport: SlideViewportState,
     slide_viewport_open_presentation: Option<SlidePresentation>,
+    slide_focus_requested: bool,
     edge_glow: EdgeGlowState,
     edge_glow_open_key: Option<(Edge, usize, Rect)>,
     local_os_monitors: Vec<Rect>,
@@ -330,6 +331,7 @@ impl UnbezelApp {
             close_viewer_requested: false,
             slide_viewport: SlideViewportState::default(),
             slide_viewport_open_presentation: None,
+            slide_focus_requested: false,
             edge_glow: EdgeGlowState::default(),
             edge_glow_open_key: None,
             local_os_monitors: Vec::new(),
@@ -614,6 +616,9 @@ impl UnbezelApp {
                 UiPushEvent::SlideFocusEntered {
                     device_id,
                     edge,
+                    travel_edge,
+                    entry_display_index,
+                    has_chained_parent,
                     monitor_index,
                     cursor_anchor_frac,
                 } => {
@@ -621,7 +626,10 @@ impl UnbezelApp {
                     let bounds = self.local_monitor_bounds(monitor_index);
                     let target = UiTarget::Peer(device_id.clone());
                     let is_phone = is_phone_target(&self.snap, Some(&target));
-                    if !is_phone {
+                    let chaining_from_peer = self.slide_viewport.is_visible()
+                        && self.slide_viewport.target.as_ref() != Some(&target)
+                        && self.slide_viewport.viewer.last_frame.is_some();
+                    if !is_phone && !chaining_from_peer {
                         self.local_snapshot_req_id = self.local_snapshot_req_id.saturating_add(1);
                         self.send(UiCommand::GrabLocalMonitorSnapshot {
                             monitor_index,
@@ -661,15 +669,19 @@ impl UnbezelApp {
                         u64::try_from(now.saturating_duration_since(t0).as_millis())
                             .unwrap_or(u64::MAX)
                     });
-                    for cmd in self.slide_viewport.begin_slide_in_with_hub_stream(
+                    for cmd in self.slide_viewport.begin_slide_in_with_hub_stream_ex(
                         target.clone(),
                         edge,
+                        travel_edge,
+                        entry_display_index,
+                        has_chained_parent,
                         bounds,
                         monitor_index,
                         now,
                     ) {
                         self.send(cmd);
                     }
+                    self.slide_focus_requested = !is_phone;
                     let had_prewarm_frame = self.slide_viewport.viewer.last_frame.is_some();
                     if had_prewarm_frame {
                         self.slide_viewport.viewer.last_slide_startup_ms =
@@ -720,6 +732,28 @@ impl UnbezelApp {
                             self.send(cmd);
                         }
                     }
+                }
+                UiPushEvent::PeerElevatedInputStatus {
+                    device_id,
+                    supported,
+                    helper_connected,
+                    process_elevated,
+                    uipi_blocked_count,
+                } => {
+                    self.viewer.on_peer_elevated_input_status(
+                        &device_id,
+                        supported,
+                        helper_connected,
+                        process_elevated,
+                        uipi_blocked_count,
+                    );
+                    self.slide_viewport.viewer.on_peer_elevated_input_status(
+                        &device_id,
+                        supported,
+                        helper_connected,
+                        process_elevated,
+                        uipi_blocked_count,
+                    );
                 }
                 UiPushEvent::LocalMonitorSnapshot {
                     request_id,
@@ -4173,6 +4207,7 @@ impl UnbezelApp {
                         on_demand_only: None,
                         sync_clipboard_over_wan: None,
                         auto_upgrade_lan: None,
+                        enable_p2p: None,
                     });
                 }
 
@@ -4265,6 +4300,7 @@ impl UnbezelApp {
                                 on_demand_only: None,
                                 sync_clipboard_over_wan: None,
                                 auto_upgrade_lan: None,
+                                enable_p2p: None,
                             });
                         }
                     });
@@ -4300,6 +4336,7 @@ impl UnbezelApp {
                                     on_demand_only: None,
                                     sync_clipboard_over_wan: None,
                                     auto_upgrade_lan: None,
+                                    enable_p2p: None,
                                 });
                             }
                         });
@@ -4423,6 +4460,7 @@ impl UnbezelApp {
                                 on_demand_only: None,
                                 sync_clipboard_over_wan: None,
                                 auto_upgrade_lan: None,
+                                enable_p2p: None,
                             });
                             self.relay_token_input.clear();
                         }
@@ -4461,6 +4499,7 @@ impl UnbezelApp {
                                     on_demand_only: None,
                                     sync_clipboard_over_wan: None,
                                     auto_upgrade_lan: None,
+                                    enable_p2p: None,
                                 });
                             }
                         }
@@ -4541,6 +4580,30 @@ impl UnbezelApp {
                     ui.text("跨网行为与隐私").text_size(16).font_semibold();
                 });
 
+                let mut enable_p2p = cfg.enable_p2p;
+                if render_pref_switch(
+                    ui,
+                    "优先尝试 P2P 跨网直连（NAT 打洞）",
+                    "跨网建连后自动借助中继节点完成 UDP 打洞，打通后键鼠、画面与文件直连传输以降低延迟；若处于对称型 NAT 则无感保持中继转发。",
+                    &mut enable_p2p,
+                ) {
+                    self.snap.relay.enable_p2p = enable_p2p;
+                    self.send(UiCommand::SaveRelayConfig {
+                        enabled: None,
+                        mode: None,
+                        control_addr: None,
+                        tls_sha256_pin: None,
+                        node_name: None,
+                        bearer_token: None,
+                        on_demand_only: None,
+                        sync_clipboard_over_wan: None,
+                        auto_upgrade_lan: None,
+                        enable_p2p: Some(enable_p2p),
+                    });
+                }
+
+                ui.separator();
+
                 let mut on_demand = cfg.on_demand_only;
                 if render_pref_switch(
                     ui,
@@ -4559,6 +4622,7 @@ impl UnbezelApp {
                         on_demand_only: Some(on_demand),
                         sync_clipboard_over_wan: None,
                         auto_upgrade_lan: None,
+                        enable_p2p: None,
                     });
                 }
 
@@ -4568,7 +4632,7 @@ impl UnbezelApp {
                 if render_pref_switch(
                     ui,
                     "跨网时允许自动同步剪贴板",
-                    "关闭后，经中继连接的设备不再自动同步剪贴板（保留手动拉取）；不影响局域网直连设备。",
+                    "关闭后，经跨网连接的设备不再自动同步剪贴板（保留手动拉取）；不影响局域网直连设备。",
                     &mut wan_clip,
                 ) {
                     self.snap.relay.sync_clipboard_over_wan = wan_clip;
@@ -4582,6 +4646,7 @@ impl UnbezelApp {
                         on_demand_only: None,
                         sync_clipboard_over_wan: Some(wan_clip),
                         auto_upgrade_lan: None,
+                        enable_p2p: None,
                     });
                 }
 
@@ -4591,7 +4656,7 @@ impl UnbezelApp {
                 if render_pref_switch(
                     ui,
                     "回到局域网时自动切回直连",
-                    "当中继连接的设备重新在局域网被发现且当前未在远端输入时，自动无感切回低延迟局域网直连并保留屏幕布局。",
+                    "当跨网连接的设备重新在局域网被发现且当前未在远端输入时，自动无感切回低延迟局域网直连并保留屏幕布局。",
                     &mut auto_upgrade,
                 ) {
                     self.snap.relay.auto_upgrade_lan = auto_upgrade;
@@ -4605,6 +4670,7 @@ impl UnbezelApp {
                         on_demand_only: None,
                         sync_clipboard_over_wan: None,
                         auto_upgrade_lan: Some(auto_upgrade),
+                        enable_p2p: None,
                     });
                 }
             });
@@ -4626,7 +4692,7 @@ impl UnbezelApp {
                         ui.text("• 凭据安全：账号访问凭据单独保存在隔离数据目录的 relay-secret.json（仅本机当前用户可读），绝不写入 app-config.json、运行日志或导出的诊断包。")
                             .text_sm()
                             .muted();
-                        ui.text("• 自建节点：在公网服务器运行 unbezel-relay node（开放 TCP 44781 控制面与 UDP 44780 数据面），将生成的 unbezel-relay:// 链接粘贴到各设备导入即可。")
+                        ui.text("• 自建节点：在公网服务器运行 unbezel-relay node（开放 TCP 44781 控制面与 UDP 44780 数据面/STUN），将生成的 unbezel-relay:// 链接粘贴到各设备导入即可；开启 P2P 打洞后无需额外开放端口。")
                             .text_sm()
                             .muted();
                     });
@@ -6303,13 +6369,20 @@ impl UnbezelApp {
                         presentation,
                     ),
                 );
+                if presentation == SlidePresentation::FullDisplay {
+                    app.focus_window(slide_win);
+                }
                 self.slide_viewport_open_presentation = Some(presentation);
+                self.slide_focus_requested = false;
+            } else if std::mem::take(&mut self.slide_focus_requested) {
+                app.focus_window(slide_win);
             }
         } else {
             if slide_open {
                 app.close_window(slide_win);
             }
             self.slide_viewport_open_presentation = None;
+            self.slide_focus_requested = false;
         }
     }
 
@@ -8629,6 +8702,9 @@ mod tests {
         sink.send_event(UiPushEvent::SlideFocusEntered {
             device_id: "win-peer".into(),
             edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 0,
+            has_chained_parent: false,
             monitor_index: 1,
             cursor_anchor_frac: None,
         })
@@ -8856,6 +8932,9 @@ mod tests {
         sink.send_event(UiPushEvent::SlideFocusEntered {
             device_id: "pixel-9".into(),
             edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 0,
+            has_chained_parent: false,
             monitor_index: 0,
             cursor_anchor_frac: None,
         })
@@ -8925,6 +9004,9 @@ mod tests {
         sink.send_event(UiPushEvent::SlideFocusEntered {
             device_id: "pixel-9".into(),
             edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 0,
+            has_chained_parent: false,
             monitor_index: 0,
             cursor_anchor_frac: None,
         })

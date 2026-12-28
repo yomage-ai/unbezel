@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 use ring::hmac;
-use std::fmt;
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
 
 /// Fixed inner MTU for the prototype. Never truncate a larger datagram.
 pub const MTU: usize = 1200;
@@ -25,8 +28,25 @@ pub const CONTROL_PACKET: usize = CONTROL_HEADER + TAG;
 /// Flag set on `BindChallenge` / `BindAck` when the paired peer direction has already validated its address.
 pub const CONTROL_FLAG_PEER_BOUND: u16 = 1 << 0;
 
+/// RFC 5389 STUN fixed 20-byte header size.
+pub const STUN_HEADER_LEN: usize = 20;
+/// RFC 5389 STUN Binding Request message type (`0x0001`).
+pub const STUN_BINDING_REQUEST: u16 = 0x0001;
+/// RFC 5389 STUN Binding Success Response message type (`0x0101`).
+pub const STUN_BINDING_SUCCESS: u16 = 0x0101;
+/// RFC 5389 STUN magic cookie (`0x2112A442`).
+pub const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+/// RFC 5389 STUN `MAPPED-ADDRESS` attribute type.
+pub const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001;
+/// RFC 5389 STUN `XOR-MAPPED-ADDRESS` attribute type.
+pub const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+/// Maximum byte length of a minimal STUN Binding Success Response (`20B header + 4B attr + 20B IPv6 = 44B`).
+pub const STUN_MAX_RESPONSE_LEN: usize = 44;
+
 const _: () = assert!(TAG == 16);
 const _: () = assert!(CONTROL_PACKET == 60);
+const _: () = assert!(STUN_HEADER_LEN == 20);
+const _: () = assert!(STUN_MAX_RESPONSE_LEN == 44);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Circuit {
@@ -426,6 +446,179 @@ impl<'a> Packet<'a> {
     }
 }
 
+/// Fast check whether `bytes` is a minimal RFC 5389 STUN Binding Request (`20B` header with
+/// magic cookie `0x2112A442` and zero-length body). Completely disjoint from `UBR3` and `UBRC`.
+#[inline]
+pub fn is_stun_binding_request(bytes: &[u8]) -> bool {
+    parse_stun_binding_request(bytes).is_some()
+}
+
+/// Parses a minimal RFC 5389 STUN Binding Request, returning its 12-byte transaction ID.
+///
+/// Rejects packets with trailing/oversized attributes (`body_len != 0`) to guarantee strict
+/// bounded processing and prevent reflection abuse on relay UDP shards.
+#[inline]
+pub fn parse_stun_binding_request(bytes: &[u8]) -> Option<[u8; 12]> {
+    if bytes.len() != STUN_HEADER_LEN {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let msg_len = u16::from_be_bytes([bytes[2], bytes[3]]);
+    let cookie = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if msg_type != STUN_BINDING_REQUEST || msg_len != 0 || cookie != STUN_MAGIC_COOKIE {
+        return None;
+    }
+    let mut tx_id = [0u8; 12];
+    tx_id.copy_from_slice(&bytes[8..20]);
+    Some(tx_id)
+}
+
+/// Encodes a minimal 20-byte RFC 5389 STUN Binding Request with zero heap allocation.
+#[inline]
+pub fn encode_stun_binding_request(tx_id: [u8; 12]) -> [u8; STUN_HEADER_LEN] {
+    let mut buf = [0u8; STUN_HEADER_LEN];
+    buf[0..2].copy_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
+    buf[2..4].copy_from_slice(&0u16.to_be_bytes());
+    buf[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    buf[8..20].copy_from_slice(&tx_id);
+    buf
+}
+
+/// Encodes a minimal RFC 5389 STUN Binding Success Response carrying `XOR-MAPPED-ADDRESS` into
+/// `out` with zero heap allocation (`32B` for IPv4, `44B` for IPv6).
+#[inline]
+pub fn encode_stun_binding_response_into(
+    tx_id: [u8; 12],
+    mapped: SocketAddr,
+    out: &mut [u8; STUN_MAX_RESPONSE_LEN],
+) -> usize {
+    let cookie_bytes = STUN_MAGIC_COOKIE.to_be_bytes();
+    let xport = mapped.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+
+    let (attr_len, total_len) = match mapped.ip() {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            out[24] = 0;
+            out[25] = 0x01;
+            out[26..28].copy_from_slice(&xport.to_be_bytes());
+            for i in 0..4 {
+                out[28 + i] = octets[i] ^ cookie_bytes[i];
+            }
+            (8u16, 32usize)
+        }
+        IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            out[24] = 0;
+            out[25] = 0x02;
+            out[26..28].copy_from_slice(&xport.to_be_bytes());
+            for i in 0..4 {
+                out[28 + i] = octets[i] ^ cookie_bytes[i];
+            }
+            for i in 0..12 {
+                out[32 + i] = octets[4 + i] ^ tx_id[i];
+            }
+            (20u16, 44usize)
+        }
+    };
+
+    let msg_len = 4u16 + attr_len;
+    out[0..2].copy_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+    out[2..4].copy_from_slice(&msg_len.to_be_bytes());
+    out[4..8].copy_from_slice(&cookie_bytes);
+    out[8..20].copy_from_slice(&tx_id);
+    out[20..22].copy_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+    out[22..24].copy_from_slice(&attr_len.to_be_bytes());
+    total_len
+}
+
+/// Decodes an RFC 5389 STUN Binding Success Response, preferring `XOR-MAPPED-ADDRESS` over
+/// legacy `MAPPED-ADDRESS` and validating magic cookie and transaction ID.
+pub fn decode_stun_binding_response(packet: &[u8], expected_tx_id: [u8; 12]) -> Option<SocketAddr> {
+    if packet.len() < STUN_HEADER_LEN {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([packet[0], packet[1]]);
+    let msg_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    let cookie = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
+    if msg_type != STUN_BINDING_SUCCESS
+        || cookie != STUN_MAGIC_COOKIE
+        || packet[8..20] != expected_tx_id
+    {
+        return None;
+    }
+    let body_end = STUN_HEADER_LEN
+        .checked_add(msg_len)
+        .filter(|&end| end <= packet.len())?;
+
+    let mut xor_mapped = None;
+    let mut legacy_mapped = None;
+    let mut off = STUN_HEADER_LEN;
+    while off + 4 <= body_end {
+        let attr_type = u16::from_be_bytes([packet[off], packet[off + 1]]);
+        let attr_len = usize::from(u16::from_be_bytes([packet[off + 2], packet[off + 3]]));
+        let val_start = off + 4;
+        let Some(val_end) = val_start.checked_add(attr_len) else {
+            break;
+        };
+        if val_end > body_end {
+            break;
+        }
+        let val = &packet[val_start..val_end];
+        match attr_type {
+            STUN_ATTR_XOR_MAPPED_ADDRESS => {
+                xor_mapped = parse_stun_addr_attr(val, Some(expected_tx_id));
+            }
+            STUN_ATTR_MAPPED_ADDRESS => {
+                legacy_mapped = parse_stun_addr_attr(val, None);
+            }
+            _ => {}
+        }
+        let padded = (attr_len + 3) & !3;
+        off = val_start.saturating_add(padded);
+    }
+
+    xor_mapped.or(legacy_mapped)
+}
+
+fn parse_stun_addr_attr(val: &[u8], xor_tx_id: Option<[u8; 12]>) -> Option<SocketAddr> {
+    if val.len() < 4 {
+        return None;
+    }
+    let family = val[1];
+    let raw_port = u16::from_be_bytes([val[2], val[3]]);
+    let port = if xor_tx_id.is_some() {
+        raw_port ^ ((STUN_MAGIC_COOKIE >> 16) as u16)
+    } else {
+        raw_port
+    };
+    let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
+    match family {
+        0x01 if val.len() >= 8 => {
+            let mut ip = [val[4], val[5], val[6], val[7]];
+            if xor_tx_id.is_some() {
+                for i in 0..4 {
+                    ip[i] ^= cookie[i];
+                }
+            }
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port))
+        }
+        0x02 if val.len() >= 20 => {
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&val[4..20]);
+            if let Some(tx_id) = xor_tx_id {
+                for i in 0..4 {
+                    ip[i] ^= cookie[i];
+                }
+                for i in 0..12 {
+                    ip[4 + i] ^= tx_id[i];
+                }
+            }
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), port))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,5 +732,31 @@ mod tests {
         let mut bad_side = frame;
         bad_side.side = 2;
         assert!(bad_side.encode(&ticket, &mut buf).is_none());
+    }
+
+    #[test]
+    fn stun_binding_roundtrip_ipv4_and_ipv6_is_disjoint_from_ubr3_and_ubrc() {
+        let tx_id = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let req = encode_stun_binding_request(tx_id);
+        assert_eq!(req.len(), STUN_HEADER_LEN);
+        assert!(is_stun_binding_request(&req));
+        assert_eq!(parse_stun_binding_request(&req), Some(tx_id));
+        assert!(!ControlPacket::is_control(&req));
+        assert!(Packet::parse(&req).is_none());
+
+        let mut resp = [0u8; STUN_MAX_RESPONSE_LEN];
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), 54321);
+        let n4 = encode_stun_binding_response_into(tx_id, v4, &mut resp);
+        assert_eq!(n4, 32);
+        assert_eq!(decode_stun_binding_response(&resp[..n4], tx_id), Some(v4));
+        assert_eq!(decode_stun_binding_response(&resp[..n4], [0; 12]), None);
+
+        let v6 = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x1234)),
+            61234,
+        );
+        let n6 = encode_stun_binding_response_into(tx_id, v6, &mut resp);
+        assert_eq!(n6, 44);
+        assert_eq!(decode_stun_binding_response(&resp[..n6], tx_id), Some(v6));
     }
 }

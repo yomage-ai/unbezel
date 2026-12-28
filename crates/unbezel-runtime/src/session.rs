@@ -1477,7 +1477,8 @@ impl LivePeerRuntime {
             | ControlMessage::DeskLayoutSync(_)
             | ControlMessage::ClipboardInline(_)
             | ControlMessage::UiTreeRequest(_)
-            | ControlMessage::UiTreeResponse(_) => {}
+            | ControlMessage::UiTreeResponse(_)
+            | ControlMessage::WanP2pSignal(_) => {}
         }
     }
 

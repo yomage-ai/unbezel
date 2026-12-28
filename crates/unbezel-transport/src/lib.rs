@@ -35,10 +35,12 @@ pub use identity::{
     NodeIdentity, PeerFingerprint, TrustMode, TrustStore, default_identity_path,
 };
 pub use quic::{
-    ConnectionPath, PeerSession, PersonalLink, QuicConfig, QuicNode, RelayConnectionInfo,
-    RelayControlEndpoint, RelayLease, RelayPathStatus, RelayPresenceClient, RelayPresenceEvent,
-    RelayPresenceHandle, RelayProbeReport, RelayProfileUri, UNBEZEL_ALPN, UNBEZEL_BULK_ALPN,
-    probe_relay_endpoint, rendezvous_via_relay, rendezvous_via_relay_purpose, revoke_relay_circuit,
+    ConnectionPath, MAX_P2P_CANDIDATES, PeerSession, PersonalLink, QuicConfig, QuicNode,
+    RelayConnectionInfo, RelayControlEndpoint, RelayLease, RelayPathStatus, RelayPresenceClient,
+    RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport, RelayProfileUri, UNBEZEL_ALPN,
+    UNBEZEL_BULK_ALPN, WanP2pCandidates, bind_p2p_udp_socket, discover_wan_udp_candidates,
+    generate_p2p_punch_token, probe_relay_endpoint, punch_udp_hole_async, rendezvous_via_relay,
+    rendezvous_via_relay_purpose, revoke_relay_circuit, sanitize_p2p_candidates,
     validate_relay_path,
 };
 pub use reconnect::{LinkEvent, ManagedPeerLink, ReconnectPolicy};

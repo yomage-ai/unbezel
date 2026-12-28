@@ -35,6 +35,7 @@ pub(crate) struct RelayConfig {
     pub(crate) on_demand_only: bool,
     pub(crate) sync_clipboard_over_wan: bool,
     pub(crate) auto_upgrade_lan: bool,
+    pub(crate) enable_p2p: bool,
 }
 
 impl Default for RelayConfig {
@@ -48,6 +49,7 @@ impl Default for RelayConfig {
             on_demand_only: true,
             sync_clipboard_over_wan: true,
             auto_upgrade_lan: true,
+            enable_p2p: true,
         }
     }
 }
@@ -680,6 +682,7 @@ mod tests {
         assert!(def.on_demand_only);
         assert!(def.sync_clipboard_over_wan);
         assert!(def.auto_upgrade_lan);
+        assert!(def.enable_p2p);
     }
 
     #[test]

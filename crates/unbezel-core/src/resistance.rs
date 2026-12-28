@@ -2,9 +2,15 @@ use unbezel_proto::{Edge, KeyCode};
 
 /// Minimum dwell time (ms) applied when pushing into or out of a `SlideScreen` peer,
 /// preventing incidental scrollbar hits from triggering a full-screen slide transition.
-pub const SLIDE_SCREEN_MIN_DWELL_MS: u64 = 110;
+pub const SLIDE_SCREEN_MIN_DWELL_MS: u64 = 200;
 /// Minimum deliberate push-through distance (mm) applied for `SlideScreen` edge crossings.
-pub const SLIDE_SCREEN_MIN_PUSH_THROUGH_MM: f32 = 28.0;
+pub const SLIDE_SCREEN_MIN_PUSH_THROUGH_MM: f32 = 55.0;
+/// Minimum sustained push duration (ms) required before `SLIDE_SCREEN_MIN_PUSH_THROUGH_MM`
+/// can break through early, preventing fast 20–40 ms wrist flicks from accidentally sliding in.
+pub const SLIDE_SCREEN_MIN_PUSH_DURATION_MS: u64 = 80;
+/// Asymmetric cooldown (ms) on the opposite/reverse edge right after crossing a seam,
+/// preventing unconscious reverse nudges while adapting to the newly entered screen.
+pub const DEFAULT_REVERSE_REENTRY_COOLDOWN_MS: u64 = 550;
 
 /// Configuration controlling screen-edge resistance to avoid accidental crossing
 /// (e.g., Windows Aero Snap, fullscreen games, video timeline scrubbing).
@@ -14,8 +20,11 @@ pub struct EdgeResistanceConfig {
     pub dwell_ms: u64,
     /// Deliberate push distance (in millimeters) that immediately breaks through the edge.
     pub push_through_mm: f32,
-    /// Cooldown after a crossing so small hand jitter does not bounce back across the seam.
+    /// Cooldown after a crossing so small hand jitter does not bounce across any seam.
     pub reentry_cooldown_ms: u64,
+    /// Longer cooldown specifically on the reverse edge (`last_cross_edge.opposite()`) right
+    /// after entering a screen so brief disorientation never bounces back immediately.
+    pub reverse_reentry_cooldown_ms: u64,
     /// Prevent crossing while the active screen is running a fullscreen application.
     pub lock_on_fullscreen: bool,
     /// Holding this modifier bypasses dwell resistance and fullscreen edge lock.
@@ -27,7 +36,8 @@ impl Default for EdgeResistanceConfig {
         Self {
             dwell_ms: 120,
             push_through_mm: 18.0,
-            reentry_cooldown_ms: 180,
+            reentry_cooldown_ms: 200,
+            reverse_reentry_cooldown_ms: DEFAULT_REVERSE_REENTRY_COOLDOWN_MS,
             lock_on_fullscreen: true,
             bypass_modifier: Some(KeyCode::AltLeft),
         }
@@ -55,6 +65,7 @@ pub struct EdgeResistanceTracker {
     config: EdgeResistanceConfig,
     pushing: Option<EdgePushState>,
     last_cross_at_ms: Option<u64>,
+    last_cross_edge: Option<Edge>,
 }
 
 impl EdgeResistanceTracker {
@@ -63,6 +74,7 @@ impl EdgeResistanceTracker {
             config,
             pushing: None,
             last_cross_at_ms: None,
+            last_cross_edge: None,
         }
     }
 
@@ -96,6 +108,15 @@ impl EdgeResistanceTracker {
     pub fn record_manual_cross(&mut self, now_ms: u64) {
         self.pushing = None;
         self.last_cross_at_ms = Some(now_ms);
+        self.last_cross_edge = None;
+    }
+
+    /// Records a directional crossing along `edge` so immediate reverse pushes along
+    /// `edge.opposite()` receive [`EdgeResistanceConfig::reverse_reentry_cooldown_ms`].
+    pub fn record_manual_cross_edge(&mut self, edge: Edge, now_ms: u64) {
+        self.pushing = None;
+        self.last_cross_at_ms = Some(now_ms);
+        self.last_cross_edge = Some(edge);
     }
 
     pub fn evaluate(
@@ -114,12 +135,14 @@ impl EdgeResistanceTracker {
             bypass_held,
             self.config.dwell_ms,
             self.config.push_through_mm,
+            0,
         )
     }
 
     /// Evaluates edge resistance using the firmer `SlideScreen` profile (at least
-    /// [`SLIDE_SCREEN_MIN_DWELL_MS`] dwell and [`SLIDE_SCREEN_MIN_PUSH_THROUGH_MM`] push-through)
-    /// and returns `(decision, approach_progress)` where `approach_progress` is in `0.0..=1.0`.
+    /// [`SLIDE_SCREEN_MIN_DWELL_MS`] dwell, [`SLIDE_SCREEN_MIN_PUSH_THROUGH_MM`] push-through,
+    /// and [`SLIDE_SCREEN_MIN_PUSH_DURATION_MS`] sustained push guard) and returns
+    /// `(decision, approach_progress)` where `approach_progress` is in `0.0..=1.0`.
     pub fn evaluate_slide(
         &mut self,
         edge: Edge,
@@ -141,6 +164,7 @@ impl EdgeResistanceTracker {
             bypass_held,
             dwell_ms,
             push_through_mm,
+            SLIDE_SCREEN_MIN_PUSH_DURATION_MS,
         );
         let progress = match decision {
             EdgeDecision::Holding {
@@ -153,11 +177,16 @@ impl EdgeResistanceTracker {
                     0.0
                 };
                 let push_p = if push_through_mm > 0.0 {
-                    accumulated_mm / push_through_mm
+                    let raw = accumulated_mm / push_through_mm;
+                    if elapsed_ms < SLIDE_SCREEN_MIN_PUSH_DURATION_MS {
+                        raw.min(0.95)
+                    } else {
+                        raw
+                    }
                 } else {
                     0.0
                 };
-                time_p.max(push_p).clamp(0.0, 1.0)
+                time_p.max(push_p).clamp(0.0, 0.99)
             }
             EdgeDecision::Cross => 1.0,
             EdgeDecision::Cooldown | EdgeDecision::LockedByFullscreen => 0.0,
@@ -175,9 +204,17 @@ impl EdgeResistanceTracker {
         bypass_held: bool,
         dwell_ms: u64,
         push_through_mm: f32,
+        min_push_duration_ms: u64,
     ) -> EdgeDecision {
+        let effective_cooldown = if self.last_cross_edge == Some(edge.opposite()) {
+            self.config
+                .reentry_cooldown_ms
+                .max(self.config.reverse_reentry_cooldown_ms)
+        } else {
+            self.config.reentry_cooldown_ms
+        };
         if let Some(last) = self.last_cross_at_ms
-            && now_ms.saturating_sub(last) < self.config.reentry_cooldown_ms
+            && now_ms.saturating_sub(last) < effective_cooldown
             && !bypass_held
         {
             self.pushing = None;
@@ -192,6 +229,7 @@ impl EdgeResistanceTracker {
         if bypass_held || dwell_ms == 0 {
             self.pushing = None;
             self.last_cross_at_ms = Some(now_ms);
+            self.last_cross_edge = Some(edge);
             return EdgeDecision::Cross;
         }
 
@@ -209,9 +247,12 @@ impl EdgeResistanceTracker {
         };
 
         let elapsed_ms = now_ms.saturating_sub(state.started_at_ms);
-        if elapsed_ms >= dwell_ms || state.accumulated_mm >= push_through_mm {
+        let push_breakthrough =
+            state.accumulated_mm >= push_through_mm && elapsed_ms >= min_push_duration_ms;
+        if elapsed_ms >= dwell_ms || push_breakthrough {
             self.pushing = None;
             self.last_cross_at_ms = Some(now_ms);
+            self.last_cross_edge = Some(edge);
             EdgeDecision::Cross
         } else {
             self.pushing = Some(state);
@@ -246,14 +287,24 @@ mod tests {
             tracker.evaluate(Edge::Right, 1.0, 1120, false, false),
             EdgeDecision::Cross
         );
-        // Immediate bounce back at t=1150ms is blocked by reentry cooldown.
+        // Immediate bounce back on the reverse edge at t=1150ms and t=1500ms is blocked by
+        // asymmetric reverse-edge cooldown (550ms).
         assert_eq!(
             tracker.evaluate(Edge::Left, 5.0, 1150, false, false),
             EdgeDecision::Cooldown
         );
-        // Deliberate fast push after cooldown (>18mm) breaks through immediately.
         assert_eq!(
-            tracker.evaluate(Edge::Left, 22.0, 1400, false, false),
+            tracker.evaluate(Edge::Left, 25.0, 1500, false, false),
+            EdgeDecision::Cooldown
+        );
+        // Continuing forward on the same (non-reverse) edge only waits the shorter general cooldown (200ms).
+        assert_eq!(
+            tracker.evaluate(Edge::Right, 22.0, 1340, false, false),
+            EdgeDecision::Cross
+        );
+        // Deliberate fast push on reverse edge after reverse cooldown (>550ms) breaks through immediately.
+        assert_eq!(
+            tracker.evaluate(Edge::Left, 22.0, 1950, false, false),
             EdgeDecision::Cross
         );
     }
@@ -272,26 +323,39 @@ mod tests {
     }
 
     #[test]
-    fn slide_profile_enforces_firmer_dwell_even_when_physical_dwell_is_zero() {
+    fn slide_profile_enforces_firmer_dwell_and_rejects_fast_flicks() {
         let cfg = EdgeResistanceConfig {
             dwell_ms: 0,
             ..EdgeResistanceConfig::default()
         };
         let mut tracker = EdgeResistanceTracker::new(cfg);
 
-        // Even with global 0ms dwell, slide mode holds on gentle edge touch and reports progress.
-        let (dec, p1) = tracker.evaluate_slide(Edge::Right, 3.0, 1000, false, false);
+        // Even with global 0ms dwell and a massive 70mm 20ms wrist flick, slide mode holds
+        // until sustained duration reaches SLIDE_SCREEN_MIN_PUSH_DURATION_MS (80ms).
+        let (dec, p1) = tracker.evaluate_slide(Edge::Right, 10.0, 1000, false, false);
         assert!(matches!(dec, EdgeDecision::Holding { elapsed_ms: 0, .. }));
         assert!(p1 > 0.0 && p1 < 0.25, "p1={p1}");
 
-        // Continued push reaches >= 0.25 pre-warm threshold while still holding.
-        let (dec, p2) = tracker.evaluate_slide(Edge::Right, 5.0, 1040, false, false);
-        assert!(matches!(dec, EdgeDecision::Holding { elapsed_ms: 40, .. }));
-        assert!((0.25..1.0).contains(&p2), "p2={p2}");
+        let (dec, p_flick) = tracker.evaluate_slide(Edge::Right, 60.0, 1030, false, false);
+        assert!(matches!(dec, EdgeDecision::Holding { elapsed_ms: 30, .. }));
+        assert!((0.25..1.0).contains(&p_flick), "p_flick={p_flick}");
 
-        // Reaching SLIDE_SCREEN_MIN_DWELL_MS (110ms) breaks through cleanly.
-        let (dec, p3) = tracker.evaluate_slide(Edge::Right, 1.0, 1110, false, false);
+        // Holding a deliberate heavy push past SLIDE_SCREEN_MIN_PUSH_DURATION_MS (80ms) crosses.
+        let (dec, p_break) = tracker.evaluate_slide(Edge::Right, 5.0, 1085, false, false);
         assert_eq!(dec, EdgeDecision::Cross);
-        assert!((p3 - 1.0).abs() < f32::EPSILON);
+        assert!((p_break - 1.0).abs() < f32::EPSILON);
+
+        // Gentle stationary push (under 55mm) still requires full SLIDE_SCREEN_MIN_DWELL_MS (200ms).
+        let mut gentle = EdgeResistanceTracker::new(EdgeResistanceConfig {
+            dwell_ms: 0,
+            ..EdgeResistanceConfig::default()
+        });
+        let (d0, _) = gentle.evaluate_slide(Edge::Right, 3.0, 2000, false, false);
+        assert!(matches!(d0, EdgeDecision::Holding { .. }));
+        let (d1, _) = gentle.evaluate_slide(Edge::Right, 3.0, 2150, false, false);
+        assert!(matches!(d1, EdgeDecision::Holding { elapsed_ms: 150, .. }));
+        let (d2, p2) = gentle.evaluate_slide(Edge::Right, 1.0, 2200, false, false);
+        assert_eq!(d2, EdgeDecision::Cross);
+        assert!((p2 - 1.0).abs() < f32::EPSILON);
     }
 }

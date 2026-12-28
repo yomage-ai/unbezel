@@ -1576,4 +1576,29 @@ fn offline_member_wan_states_support_one_click_viewer_retry_and_pause_isolation(
             .any(|l| l.contains("中继转发 · 42 ms") && l.contains("滑入本屏")),
         "relayed row must display path, RTT, and SlideScreen default: {conn_texts:?}"
     );
+
+    // After seamless P2P NAT hole-punching upgrade to DirectWan, the row switches to 「P2P」
+    // + 「P2P 直连 · 18 ms」 while retaining the 「滑入本屏」 WAN crossing default.
+    desk.app.snap.connected_peers[0].connection_path = unbezel_transport::ConnectionPath::DirectWan;
+    desk.app.snap.connected_peers[0].rtt_ms = 18.0;
+    desk.render();
+    let p2p_texts: Vec<String> = desk
+        .ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .flat_map(|(_, n)| [n.label(), n.value()])
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        p2p_texts.iter().any(|l| l == "P2P") && !p2p_texts.iter().any(|l| l == "中继"),
+        "p2p_texts={p2p_texts:?}"
+    );
+    assert!(
+        p2p_texts
+            .iter()
+            .any(|l| l.contains("P2P 直连 · 18 ms") && l.contains("滑入本屏")),
+        "DirectWan P2P row must display path, RTT, and SlideScreen default: {p2p_texts:?}"
+    );
 }

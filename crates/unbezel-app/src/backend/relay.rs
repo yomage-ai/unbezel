@@ -9,16 +9,19 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    net::{SocketAddr, UdpSocket},
     time::Duration,
 };
 
 use serde_json::json;
 use tokio::time;
-use unbezel_proto::{ClipboardIsolation, PeerAccessPolicy, PeerRelation};
+use unbezel_proto::{ClipboardIsolation, DeviceId, PeerAccessPolicy, PeerRelation, WanP2pSignal};
 use unbezel_runtime::{CrossingMode, HubCommand, HubPeerSnapshot};
 use unbezel_transport::{
-    PeerFingerprint, PersonalLink, RelayControlEndpoint, RelayPresenceClient, RelayPresenceEvent,
-    RelayPresenceHandle, RelayProbeReport, RelayProfileUri, probe_relay_endpoint,
+    ConnectionPath, PeerFingerprint, PersonalLink, RelayControlEndpoint, RelayPresenceClient,
+    RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport, RelayProfileUri,
+    bind_p2p_udp_socket, discover_wan_udp_candidates, generate_p2p_punch_token,
+    probe_relay_endpoint, punch_udp_hole_async,
 };
 
 use crate::{
@@ -32,6 +35,11 @@ const RELAY_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const RELAY_LEASE_TTL_SECS: u32 = 3600;
 const PENDING_VIEWER_TTL: Duration = Duration::from_secs(30);
+const P2P_STUN_TIMEOUT: Duration = Duration::from_millis(1800);
+const P2P_PUNCH_TIMEOUT: Duration = Duration::from_secs(3);
+const P2P_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
+const P2P_PENDING_OFFER_TTL: Duration = Duration::from_secs(6);
+const P2P_MAX_AUTO_FAILURES: u32 = 3;
 
 /// Redacted wrapper for bearer tokens passed in UI commands so raw secrets never appear in `Debug`.
 #[derive(Clone, Default)]
@@ -62,6 +70,14 @@ pub(super) struct RelayRetry {
     failures: u32,
 }
 
+pub(super) struct PendingP2pOffer {
+    pub(super) attempt_id: u64,
+    pub(super) peer_id: DeviceId,
+    pub(super) socket: UdpSocket,
+    pub(super) punch_token: [u8; 16],
+    pub(super) created_at: time::Instant,
+}
+
 pub(super) struct RelayState {
     pub(super) secret: RelaySecretStore,
     presence_handle: Option<RelayPresenceHandle>,
@@ -78,6 +94,15 @@ pub(super) struct RelayState {
     /// Tracks active peer fingerprints connected via relay (normalized lowercase full hex).
     /// Also synchronized with authoritative `HubPeerSnapshot::connection_path` once available.
     pub(super) relayed_fps: HashSet<String>,
+    /// Currently connected personal peers that advertised `WAN_P2P_CAP_PROBE` (lowercase 64-hex).
+    pub(super) p2p_capable_fps: HashSet<String>,
+    /// Fingerprints with an active P2P STUN / UDP hole-punch / QUIC upgrade task in flight.
+    pub(super) p2p_in_flight: HashSet<String>,
+    /// Initiator sockets waiting for `WanP2pSignal::Answer` from the paired peer.
+    pub(super) p2p_pending_offers: HashMap<String, PendingP2pOffer>,
+    /// Per-peer P2P upgrade retry/backoff tracker (prevents repeated punching on symmetric NATs).
+    pub(super) p2p_attempts: HashMap<String, RelayRetry>,
+    next_p2p_attempt_id: u64,
 }
 
 impl RelayState {
@@ -97,6 +122,11 @@ impl RelayState {
             pending_open_viewer: HashMap::new(),
             last_probe: None,
             relayed_fps: HashSet::new(),
+            p2p_capable_fps: HashSet::new(),
+            p2p_in_flight: HashSet::new(),
+            p2p_pending_offers: HashMap::new(),
+            p2p_attempts: HashMap::new(),
+            next_p2p_attempt_id: 1,
         }
     }
 }
@@ -113,6 +143,7 @@ impl BackendState {
             on_demand_only: self.config.relay.on_demand_only,
             sync_clipboard_over_wan: self.config.relay.sync_clipboard_over_wan,
             auto_upgrade_lan: self.config.relay.auto_upgrade_lan,
+            enable_p2p: self.config.relay.enable_p2p,
         }
     }
 
@@ -170,9 +201,9 @@ impl BackendState {
         })
     }
 
-    /// Returns whether a currently connected peer is routed over the WAN relay.
-    pub(super) fn is_connected_peer_relayed(&self, peer: &HubPeerSnapshot) -> bool {
-        if peer.connection_path.is_relay() {
+    /// Returns whether a currently connected peer is routed over WAN (either Relay or P2P `DirectWan`).
+    pub(super) fn is_connected_peer_wan(&self, peer: &HubPeerSnapshot) -> bool {
+        if peer.connection_path.is_wan() {
             return true;
         }
         let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
@@ -219,8 +250,8 @@ impl BackendState {
             if !self.personal.allows(&peer.fingerprint.to_ascii_lowercase()) {
                 continue;
             }
-            let via_relay = self.is_connected_peer_relayed(peer);
-            let policy = self.build_personal_peer_policy(via_relay);
+            let via_wan = self.is_connected_peer_wan(peer);
+            let policy = self.build_personal_peer_policy(via_wan);
             let _ = hub.set_peer_policy(peer.device.id.clone(), policy);
         }
     }
@@ -383,6 +414,10 @@ impl BackendState {
         self.relay.lan_upgrade_attempts.clear();
         self.relay.pending_open_viewer.clear();
         self.relay.relayed_fps.clear();
+        self.relay.p2p_capable_fps.clear();
+        self.relay.p2p_in_flight.clear();
+        self.relay.p2p_pending_offers.clear();
+        self.relay.p2p_attempts.clear();
         self.recompute_wan_peers();
     }
 
@@ -400,7 +435,7 @@ impl BackendState {
         self.connected_peers.iter().any(|p| {
             p.connected
                 && p.fingerprint.eq_ignore_ascii_case(fp_lower)
-                && !self.is_connected_peer_relayed(p)
+                && !self.is_connected_peer_wan(p)
         })
     }
 
@@ -798,6 +833,7 @@ impl BackendState {
     /// 2. Auto-connects reachable WAN members when `!config.relay.on_demand_only`.
     /// 3. Seamlessly upgrades relayed peers back to direct LAN when `config.relay.auto_upgrade_lan`
     ///    is enabled, the peer is discovered on LAN, and no active input focus is held on it.
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn drive_relay(&mut self) {
         let now = time::Instant::now();
         self.relay
@@ -841,13 +877,80 @@ impl BackendState {
             }
         }
 
-        // 2. Seamless LAN auto-upgrade for currently relayed peers that reappear on LAN mDNS.
+        // 2. Seamless WAN Relay -> P2P Direct (`DirectWan`) NAT hole-punching upgrade.
+        // Expire any pending P2P offers whose peer never answered in time.
+        let expired_offers: Vec<String> = self
+            .relay
+            .p2p_pending_offers
+            .iter()
+            .filter(|(_, o)| now.saturating_duration_since(o.created_at) > P2P_PENDING_OFFER_TTL)
+            .map(|(fp, _)| fp.clone())
+            .collect();
+        for fp in expired_offers {
+            self.relay.p2p_pending_offers.remove(&fp);
+            self.relay.p2p_in_flight.remove(&fp);
+            self.record_p2p_failure(&fp, now);
+        }
+
+        if self.config.relay.enabled && self.config.relay.enable_p2p {
+            let local_fp = self.identity.fingerprint();
+            let p2p_targets: Vec<(DeviceId, String, SocketAddr)> = self
+                .connected_peers
+                .iter()
+                .filter_map(|peer| {
+                    if !peer.connected {
+                        return None;
+                    }
+                    let ConnectionPath::Relay { udp_addr, .. } = peer.connection_path else {
+                        return None;
+                    };
+                    let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
+                    if fp_lower.is_empty()
+                        || !self.relay.p2p_capable_fps.contains(&fp_lower)
+                        || self.relay.p2p_in_flight.contains(&fp_lower)
+                        || self.lan_addresses_for_fp(&fp_lower).is_some()
+                    {
+                        return None;
+                    }
+                    let remote_fp = PeerFingerprint::from_hex(&fp_lower)?;
+                    // Deterministic initiator (`local_fp < remote_fp`) avoids simultaneous glare.
+                    if local_fp.0 >= remote_fp.0 {
+                        return None;
+                    }
+                    let peer_id = peer.device.id.as_str();
+                    // Never disrupt an active input/control session.
+                    if self.active_focus == peer_id {
+                        return None;
+                    }
+                    if self
+                        .controlled_by
+                        .as_ref()
+                        .is_some_and(|c| c.peer_id == peer_id && c.input_active)
+                    {
+                        return None;
+                    }
+                    if let Some(retry) = self.relay.p2p_attempts.get(&fp_lower)
+                        && (retry.failures >= P2P_MAX_AUTO_FAILURES
+                            || retry.next.is_none_or(|next| next > now))
+                    {
+                        return None;
+                    }
+                    Some((peer.device.id.clone(), fp_lower, udp_addr))
+                })
+                .collect();
+            for (peer_id, fp_lower, relay_udp_addr) in p2p_targets {
+                self.start_p2p_upgrade_offer(peer_id, fp_lower, relay_udp_addr);
+            }
+        }
+
+        // 3. Seamless LAN auto-upgrade for currently WAN-connected peers (Relay or P2P) that
+        // reappear on LAN mDNS.
         if self.config.relay.auto_upgrade_lan {
             let upgrades: Vec<(String, String, Vec<String>)> = self
                 .connected_peers
                 .iter()
                 .filter_map(|peer| {
-                    if !peer.connected || !self.is_connected_peer_relayed(peer) {
+                    if !peer.connected || !self.is_connected_peer_wan(peer) {
                         return None;
                     }
                     let peer_id = peer.device.id.as_str();
@@ -897,7 +1000,7 @@ impl BackendState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn handle_save_relay_config(
         &mut self,
         enabled: Option<bool>,
@@ -909,6 +1012,7 @@ impl BackendState {
         on_demand_only: Option<bool>,
         sync_clipboard_over_wan: Option<bool>,
         auto_upgrade_lan: Option<bool>,
+        enable_p2p: Option<bool>,
     ) {
         let saved_node_fields = control_addr.is_some()
             || tls_sha256_pin.is_some()
@@ -963,6 +1067,13 @@ impl BackendState {
         if let Some(v) = auto_upgrade_lan {
             self.config.relay.auto_upgrade_lan = v;
         }
+        if let Some(v) = enable_p2p {
+            let reenabled = v && !self.config.relay.enable_p2p;
+            self.config.relay.enable_p2p = v;
+            if reenabled {
+                self.relay.p2p_attempts.clear();
+            }
+        }
         self.config.relay.normalize();
 
         if let Some(SecretRelayToken(raw_token)) = bearer_token {
@@ -1006,12 +1117,13 @@ impl BackendState {
             "info",
             "relay",
             &format!(
-                "已更新跨网连接配置（enabled={}, mode={}, on_demand_only={}, wan_clipboard={}, auto_upgrade_lan={}）",
+                "已更新跨网连接配置（enabled={}, mode={}, on_demand_only={}, wan_clipboard={}, auto_upgrade_lan={}, enable_p2p={}）",
                 self.config.relay.enabled,
                 self.config.relay.mode,
                 self.config.relay.on_demand_only,
                 self.config.relay.sync_clipboard_over_wan,
-                self.config.relay.auto_upgrade_lan
+                self.config.relay.auto_upgrade_lan,
+                self.config.relay.enable_p2p
             ),
         );
         self.push_state();
@@ -1157,6 +1269,396 @@ impl BackendState {
             self.push_toast("warn", "中继节点探测未通过", &reason, None);
         }
         self.push_state();
+    }
+
+    pub(super) fn on_peer_wan_p2p_ready(&mut self, full_fingerprint_hex: &str) {
+        let fp_lower = full_fingerprint_hex.trim().to_ascii_lowercase();
+        if fp_lower.len() == 64 {
+            self.relay.p2p_capable_fps.insert(fp_lower.clone());
+            // Allow immediate first P2P attempt after a fresh Relay connection completes.
+            self.relay.p2p_attempts.remove(&fp_lower);
+        }
+    }
+
+    fn record_p2p_failure(&mut self, fp_lower: &str, now: time::Instant) {
+        let entry = self
+            .relay
+            .p2p_attempts
+            .entry(fp_lower.to_owned())
+            .or_insert(RelayRetry {
+                next: None,
+                failures: 0,
+            });
+        let delay = match entry.failures {
+            0 => 45,
+            1 => 120,
+            _ => 300,
+        };
+        entry.failures = entry.failures.saturating_add(1);
+        entry.next = Some(now + Duration::from_secs(delay));
+    }
+
+    fn start_p2p_upgrade_offer(
+        &mut self,
+        peer_id: DeviceId,
+        fp_lower: String,
+        relay_udp_addr: SocketAddr,
+    ) {
+        let attempt_id = self.relay.next_p2p_attempt_id;
+        self.relay.next_p2p_attempt_id = self.relay.next_p2p_attempt_id.wrapping_add(1).max(1);
+        self.relay.p2p_in_flight.insert(fp_lower.clone());
+        let tx = self.internal_tx.clone();
+        let session_gen = self.session_gen;
+
+        tokio::spawn(async move {
+            let result = async {
+                let socket = bind_p2p_udp_socket(relay_udp_addr)
+                    .map_err(|e| format!("绑定本地 P2P UDP 端口失败：{e}"))?;
+                let discovered =
+                    discover_wan_udp_candidates(&socket, relay_udp_addr, P2P_STUN_TIMEOUT)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                let punch_token = generate_p2p_punch_token().map_err(|e| e.to_string())?;
+                Ok::<_, String>((socket, punch_token, discovered.candidates))
+            }
+            .await;
+
+            let _ = tx.send(InternalEvent::P2pOfferReady {
+                session_gen,
+                fp: fp_lower,
+                peer_id,
+                attempt_id,
+                stun_addr: relay_udp_addr,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn handle_p2p_offer_ready(
+        &mut self,
+        session_gen: u64,
+        fp_lower: &str,
+        peer_id: DeviceId,
+        attempt_id: u64,
+        stun_addr: SocketAddr,
+        result: Result<(UdpSocket, [u8; 16], Vec<SocketAddr>), String>,
+    ) {
+        if session_gen != self.session_gen {
+            return;
+        }
+        let (socket, punch_token, candidates) = match result {
+            Ok(parts) => parts,
+            Err(err) => {
+                self.relay.p2p_in_flight.remove(fp_lower);
+                self.record_p2p_failure(fp_lower, time::Instant::now());
+                self.push_diag_log(
+                    "info",
+                    "p2p",
+                    &format!("「{peer_id}」P2P STUN 探测未就绪（{err}），继续保持中继转发"),
+                );
+                return;
+            }
+        };
+        let still_relayed = self.connected_peers.iter().any(|p| {
+            p.connected
+                && p.device.id == peer_id
+                && p.connection_path.is_relay()
+                && p.fingerprint.eq_ignore_ascii_case(fp_lower)
+        });
+        let Some(ref hub) = self.hub_client else {
+            self.relay.p2p_in_flight.remove(fp_lower);
+            return;
+        };
+        if !still_relayed || !self.config.relay.enabled || !self.config.relay.enable_p2p {
+            self.relay.p2p_in_flight.remove(fp_lower);
+            return;
+        }
+
+        self.relay.p2p_pending_offers.insert(
+            fp_lower.to_owned(),
+            PendingP2pOffer {
+                attempt_id,
+                peer_id: peer_id.clone(),
+                socket,
+                punch_token,
+                created_at: time::Instant::now(),
+            },
+        );
+        let _ = hub.send_wan_p2p_signal(
+            peer_id,
+            WanP2pSignal::Offer {
+                attempt_id,
+                stun_addr,
+                candidates,
+                punch_token,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn handle_wan_p2p_signal(
+        &mut self,
+        from: DeviceId,
+        full_fingerprint_hex: &str,
+        relay_udp_addr: Option<SocketAddr>,
+        signal: WanP2pSignal,
+    ) {
+        let fp_lower = full_fingerprint_hex.trim().to_ascii_lowercase();
+        if fp_lower.len() != 64
+            || self.personal.is_blocked()
+            || !self.personal.allows(&fp_lower)
+            || !self.config.relay.enabled
+            || !self.config.relay.enable_p2p
+            || self.reconnect_paused
+        {
+            if let WanP2pSignal::Offer { attempt_id, .. } = signal
+                && let Some(ref hub) = self.hub_client
+            {
+                let _ = hub.send_wan_p2p_signal(
+                    from,
+                    WanP2pSignal::Reject {
+                        attempt_id,
+                        reason: "P2P disabled or peer not permitted".to_owned(),
+                    },
+                );
+            }
+            return;
+        }
+        let not_paused = self
+            .personal
+            .devices()
+            .into_iter()
+            .any(|d| !d.paused && d.fingerprint.eq_ignore_ascii_case(&fp_lower));
+        let Some(expected_fp) = PeerFingerprint::from_hex(&fp_lower) else {
+            return;
+        };
+        if !not_paused {
+            return;
+        }
+
+        match signal {
+            WanP2pSignal::Offer {
+                attempt_id,
+                stun_addr,
+                candidates,
+                punch_token,
+            } => {
+                // Enforce deterministic Responder role (`peer_fp < local_fp`) and active Relay session.
+                let Some(own_relay_udp) = relay_udp_addr else {
+                    return;
+                };
+                if expected_fp.0 >= self.identity.fingerprint().0 {
+                    return;
+                }
+                let busy = self.relay.p2p_in_flight.contains(&fp_lower)
+                    || self.active_focus == from.as_str()
+                    || self
+                        .controlled_by
+                        .as_ref()
+                        .is_some_and(|c| c.peer_id == from.as_str() && c.input_active);
+                if busy {
+                    if let Some(ref hub) = self.hub_client {
+                        let _ = hub.send_wan_p2p_signal(
+                            from,
+                            WanP2pSignal::Reject {
+                                attempt_id,
+                                reason: "peer busy".to_owned(),
+                            },
+                        );
+                    }
+                    return;
+                }
+                // Never trust an arbitrary third-party STUN IP from a peer: pin strictly to our
+                // active Relay UDP endpoint (or same IP if shard port matches).
+                let effective_stun = if stun_addr.ip() == own_relay_udp.ip() {
+                    stun_addr
+                } else {
+                    own_relay_udp
+                };
+                self.trust_store.sync_approved_codes(self.approved_codes());
+                let node = match self.ensure_relay_node() {
+                    Ok(n) => n,
+                    Err(err) => {
+                        self.push_diag_log("warn", "p2p", &format!("应答 P2P 打洞失败：{err}"));
+                        return;
+                    }
+                };
+                let Some(hub) = self.hub_client.clone() else {
+                    return;
+                };
+                self.relay.p2p_in_flight.insert(fp_lower.clone());
+                let space = self.personal.clone();
+                let local_device = self.local_device.clone();
+                let tx = self.internal_tx.clone();
+                let session_gen = self.session_gen;
+                let secret_token = self.relay.secret.bearer_token.clone();
+
+                tokio::spawn(async move {
+                    let result = async {
+                        let socket = bind_p2p_udp_socket(effective_stun)
+                            .map_err(|e| format!("绑定 P2P UDP 端口失败：{e}"))?;
+                        let discovered = discover_wan_udp_candidates(
+                            &socket,
+                            effective_stun,
+                            P2P_STUN_TIMEOUT,
+                        )
+                        .await
+                        .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+
+                        let _ = hub.send_wan_p2p_signal(
+                            from.clone(),
+                            WanP2pSignal::Answer {
+                                attempt_id,
+                                candidates: discovered.candidates,
+                            },
+                        );
+
+                        let peer_addr = punch_udp_hole_async(
+                            &socket,
+                            &candidates,
+                            punch_token,
+                            P2P_PUNCH_TIMEOUT,
+                        )
+                        .await
+                        .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+
+                        let session = node
+                            .resume_via_punched_udp(
+                                socket,
+                                peer_addr,
+                                punch_token,
+                                expected_fp,
+                                P2P_HANDSHAKE_TIMEOUT,
+                            )
+                            .await
+                            .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+                        if session.remote_device().id == local_device.id {
+                            session.close("duplicate device name");
+                            return Err("两台设备同名".to_owned());
+                        }
+                        space.admit(&session, &local_device).await?;
+                        Ok(session)
+                    }
+                    .await;
+                    let _ = tx.send(InternalEvent::P2pUpgradeFinished {
+                        session_gen,
+                        fp: fp_lower,
+                        peer_id: from,
+                        result,
+                    });
+                });
+            }
+            WanP2pSignal::Answer {
+                attempt_id,
+                candidates,
+            } => {
+                let Some(offer) = self.relay.p2p_pending_offers.remove(&fp_lower) else {
+                    return;
+                };
+                if offer.attempt_id != attempt_id || offer.peer_id != from {
+                    self.relay.p2p_in_flight.remove(&fp_lower);
+                    return;
+                }
+                self.trust_store.sync_approved_codes(self.approved_codes());
+                let node = match self.ensure_relay_node() {
+                    Ok(n) => n,
+                    Err(err) => {
+                        self.relay.p2p_in_flight.remove(&fp_lower);
+                        self.push_diag_log("warn", "p2p", &format!("发起 P2P 打洞失败：{err}"));
+                        return;
+                    }
+                };
+                let space = self.personal.clone();
+                let local_device = self.local_device.clone();
+                let tx = self.internal_tx.clone();
+                let session_gen = self.session_gen;
+                let secret_token = self.relay.secret.bearer_token.clone();
+
+                tokio::spawn(async move {
+                    let result = async {
+                        let peer_addr = punch_udp_hole_async(
+                            &offer.socket,
+                            &candidates,
+                            offer.punch_token,
+                            P2P_PUNCH_TIMEOUT,
+                        )
+                        .await
+                        .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+
+                        let session = node
+                            .resume_via_punched_udp(
+                                offer.socket,
+                                peer_addr,
+                                offer.punch_token,
+                                expected_fp,
+                                P2P_HANDSHAKE_TIMEOUT,
+                            )
+                            .await
+                            .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+                        if session.remote_device().id == local_device.id {
+                            session.close("duplicate device name");
+                            return Err("两台设备同名".to_owned());
+                        }
+                        space.admit(&session, &local_device).await?;
+                        Ok(session)
+                    }
+                    .await;
+                    let _ = tx.send(InternalEvent::P2pUpgradeFinished {
+                        session_gen,
+                        fp: fp_lower,
+                        peer_id: from,
+                        result,
+                    });
+                });
+            }
+            WanP2pSignal::Reject { attempt_id, reason } => {
+                if self
+                    .relay
+                    .p2p_pending_offers
+                    .get(&fp_lower)
+                    .is_some_and(|o| o.attempt_id == attempt_id)
+                {
+                    self.relay.p2p_pending_offers.remove(&fp_lower);
+                    self.relay.p2p_in_flight.remove(&fp_lower);
+                    self.record_p2p_failure(&fp_lower, time::Instant::now());
+                    self.push_diag_log(
+                        "info",
+                        "p2p",
+                        &format!("「{from}」暂未接受 P2P 升级（{reason}），继续保持中继转发"),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_p2p_upgrade_finished(
+        &mut self,
+        fp_lower: &str,
+        peer_id: &DeviceId,
+        ok: bool,
+        rtt_ms: Option<f64>,
+        err: Option<&str>,
+    ) {
+        self.relay.p2p_in_flight.remove(fp_lower);
+        self.relay.p2p_pending_offers.remove(fp_lower);
+        if ok {
+            self.relay.relayed_fps.remove(fp_lower);
+            self.relay.p2p_attempts.remove(fp_lower);
+            let rtt_str = rtt_ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} ms"));
+            self.push_diag_log(
+                "ok",
+                "p2p",
+                &format!("已将「{peer_id}」无感升级为跨网 P2P 直连（延迟 {rtt_str}）"),
+            );
+        } else {
+            self.record_p2p_failure(fp_lower, time::Instant::now());
+            let reason = err.unwrap_or("打洞超时");
+            self.push_diag_log(
+                "info",
+                "p2p",
+                &format!("「{peer_id}」P2P 直连未打通（{reason}），继续保持中继转发"),
+            );
+        }
     }
 }
 
@@ -1438,5 +1940,101 @@ mod tests {
         node_b.close("test done");
         handle_b.stop();
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn relay_server_shared_udp_stun_enables_p2p_direct_wan_upgrade() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
+        };
+        use unbezel_relay::{DynamicConfig, RelayServer, ServerConfig, TlsMode};
+        use unbezel_transport::{NodeIdentity, QuicNode, TrustStore};
+
+        let server = RelayServer::start(ServerConfig {
+            udp_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            public_host: Some("127.0.0.1".to_owned()),
+            control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            metrics_listen: None,
+            workers: 1,
+            dynamic: DynamicConfig::default(),
+            default_ttl_secs: 300,
+            admin_token: Some("admin_p2p_test_tok".to_owned()),
+            account_tokens: vec![(1, "p2p_account_test_tok_1".to_owned())],
+            tls: TlsMode::SelfSignedEphemeral {
+                sans: vec!["127.0.0.1".to_owned()],
+            },
+        })
+        .await
+        .expect("start relay server with STUN");
+        let relay_udp = server.udp_addrs()[0];
+
+        let id_a = NodeIdentity::generate("p2p-app-a").unwrap();
+        let id_b = NodeIdentity::generate("p2p-app-b").unwrap();
+        let fp_a = id_a.fingerprint();
+        let fp_b = id_b.fingerprint();
+        let trust_a = TrustStore::allow_pairing_tofu();
+        trust_a.sync_approved_codes([fp_b.full_hex()]);
+        let trust_b = TrustStore::allow_pairing_tofu();
+        trust_b.sync_approved_codes([fp_a.full_hex()]);
+        let dev = |name: &str| {
+            DeviceInfo::new(
+                DeviceId::new(name),
+                name,
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let cfg = BackendState::relay_node_quic_config();
+        let node_a = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev("p2p-app-a"),
+            id_a,
+            trust_a,
+            cfg.clone(),
+        )
+        .unwrap();
+        let node_b = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev("p2p-app-b"),
+            id_b,
+            trust_b,
+            cfg,
+        )
+        .unwrap();
+
+        let sock_a = bind_p2p_udp_socket(relay_udp).unwrap();
+        let sock_b = bind_p2p_udp_socket(relay_udp).unwrap();
+        let (cand_a, cand_b) = tokio::join!(
+            discover_wan_udp_candidates(&sock_a, relay_udp, P2P_STUN_TIMEOUT),
+            discover_wan_udp_candidates(&sock_b, relay_udp, P2P_STUN_TIMEOUT),
+        );
+        let cand_a = cand_a.expect("STUN A via relay UDP");
+        let cand_b = cand_b.expect("STUN B via relay UDP");
+        let token = generate_p2p_punch_token().unwrap();
+        let (peer_a, peer_b) = tokio::join!(
+            punch_udp_hole_async(&sock_a, &cand_b.candidates, token, P2P_PUNCH_TIMEOUT),
+            punch_udp_hole_async(&sock_b, &cand_a.candidates, token, P2P_PUNCH_TIMEOUT),
+        );
+        let (sess_a, sess_b) = tokio::join!(
+            node_a.resume_via_punched_udp(sock_a, peer_a.unwrap(), token, fp_b, P2P_HANDSHAKE_TIMEOUT),
+            node_b.resume_via_punched_udp(sock_b, peer_b.unwrap(), token, fp_a, P2P_HANDSHAKE_TIMEOUT),
+        );
+        let sess_a = sess_a.expect("P2P QUIC A");
+        let sess_b = sess_b.expect("P2P QUIC B");
+        assert_eq!(sess_a.connection_path(), ConnectionPath::DirectWan);
+        assert_eq!(sess_b.connection_path(), ConnectionPath::DirectWan);
+        assert!(!sess_a.via_relay());
+        assert!(sess_a.connection_path().is_p2p_wan());
+
+        let stats = server.shutdown().await;
+        assert!(stats.total.stun_requests >= 2);
+        sess_a.close("test done");
+        sess_b.close("test done");
+        node_a.close("test done");
+        node_b.close("test done");
     }
 }

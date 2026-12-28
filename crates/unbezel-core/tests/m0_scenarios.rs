@@ -103,12 +103,21 @@ fn m0_edge_resistance_and_roundtrip_crossing_win_to_mac_and_back() {
         } if target == &DeviceId::new("mac") && (*dx - 40.0).abs() < 0.01 && (*dy + 10.0).abs() < 0.01
     )));
 
-    // 4. Pushing back left after reentry cooldown (>180ms) returns smoothly to Win.
-    // Move to left edge first, then deliberate push >18mm (~18 * 10 = 180px on 14" Retina).
-    let effects = engine.handle(EngineInput::RemotePointerDelta {
+    // 4. Reverse push right after crossing (280ms < 550ms reverse cooldown) stays on Mac
+    //    so post-crossing disorientation does not bounce back immediately.
+    let _ = engine.handle(EngineInput::RemotePointerDelta {
         dx_px: -260.0,
         dy_px: 0.0,
         now_ms: 500,
+    });
+    assert_eq!(engine.focus().active_device, DeviceId::new("mac"));
+
+    // 5. Pushing back left after reverse reentry cooldown (>550ms) returns smoothly to Win.
+    //    Deliberate push >18mm (~18 * 10 = 180px on 14" Retina).
+    let effects = engine.handle(EngineInput::RemotePointerDelta {
+        dx_px: -260.0,
+        dy_px: 0.0,
+        now_ms: 820,
     });
     assert_eq!(engine.focus().active_device, DeviceId::new("win"));
     assert_eq!(engine.focus().reason, FocusReason::EdgeCross(Edge::Left));
@@ -482,7 +491,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         progress: 0.0,
     }));
 
-    // 3. Sustained push reaches >= 0.25 approach and crosses at >= 110ms dwell -> SlideFocusEntered.
+    // 3. Sustained push reaches >= 0.25 approach and crosses at >= 200ms dwell -> SlideFocusEntered.
     let _ = engine.handle(EngineInput::LocalPointerMove {
         x_px: 3839.0,
         y_px: 1800.0,
@@ -495,7 +504,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         y_px: 1800.0,
         dx_px: 4.0,
         dy_px: 0.0,
-        now_ms: 245,
+        now_ms: 260,
     });
     assert!(eff_mid.iter().any(|e| matches!(
         e,
@@ -507,7 +516,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         y_px: 1800.0,
         dx_px: 2.0,
         dy_px: 0.0,
-        now_ms: 315,
+        now_ms: 410,
     });
     // Option B: SlideScreen keeps edge focus local without CaptureLocalInput cursor lock so the
     // borderless viewport can natively receive HUD hover, pointer mapping, IME, and file drops.
@@ -530,6 +539,9 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     assert!(eff_enter.contains(&EngineEffect::SlideFocusEntered {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
+        travel_edge: Edge::Right,
+        entry_display_index: 0,
+        has_chained_parent: false,
     }));
     // Entry cursor warps cleanly onto the entry side (Left = Right.opposite()) of the monitor.
     assert!(
@@ -582,6 +594,9 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     assert!(eff_explicit.contains(&EngineEffect::SlideFocusEntered {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
+        travel_edge: Edge::Right,
+        entry_display_index: 0,
+        has_chained_parent: false,
     }));
     assert!(
         !eff_explicit

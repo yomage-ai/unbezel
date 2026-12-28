@@ -736,6 +736,7 @@ impl ControlState {
             total.forwarded += s.forwarded;
             total.bytes += s.bytes;
             total.control_handled += s.control_handled;
+            total.stun_requests += s.stun_requests;
             total.bindings_completed += s.bindings_completed;
             total.rebindings += s.rebindings;
             total.unpaired += s.unpaired;
@@ -797,6 +798,12 @@ impl ControlState {
             out,
             "unbezel_relay_bindings_completed_total {}",
             ns.total.bindings_completed
+        );
+        let _ = writeln!(out, "# TYPE unbezel_relay_stun_requests_total counter");
+        let _ = writeln!(
+            out,
+            "unbezel_relay_stun_requests_total {}",
+            ns.total.stun_requests
         );
         let _ = writeln!(out, "# TYPE unbezel_relay_rebindings_total counter");
         let _ = writeln!(

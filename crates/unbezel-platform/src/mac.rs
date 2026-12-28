@@ -897,6 +897,93 @@ pub fn global_pointer_position() -> Option<(f32, f32)> {
     }
 }
 
+/// Elevates the borderless full-display `SlideScreen` window above macOS Dock (`NSDockWindowLevel`
+/// = 20) and Menu Bar (`NSMainMenuWindowLevel` = 24) using `NSStatusWindowLevel` (25), then
+/// applies the exact edge-to-edge `CoreGraphics` monitor frame in Cocoa coordinates so `AppKit`'s
+/// `constrainFrameRect` never clips the bottom/top strips behind the Dock or Menu Bar.
+///
+/// Must be called from the macOS main thread. Returns `true` when the matching `NSWindow` was
+/// located and elevated.
+pub fn elevate_window_above_dock(title: &str, bounds: (f32, f32, f32, f32)) -> bool {
+    const NS_STATUS_WINDOW_LEVEL: isize = 25;
+    // NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0) | FullScreenAuxiliary (1 << 8)
+    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 8);
+
+    let (x, y, w, h) = bounds;
+    if title.is_empty() || w < 320.0 || h < 240.0 {
+        return false;
+    }
+    let _pool = AutoreleasePool::push();
+    // SAFETY: Main-thread AppKit window level and frame configuration using validated selectors.
+    unsafe {
+        let cls_thread = objc_getClass(c"NSThread".as_ptr());
+        let sel_is_main = sel_registerName(c"isMainThread".as_ptr());
+        if !cls_thread.is_null() && !objc_send_bool(cls_thread, sel_is_main) {
+            return false;
+        }
+        let cls_app = objc_getClass(c"NSApplication".as_ptr());
+        if cls_app.is_null() {
+            return false;
+        }
+        let app = objc_send_id(cls_app, sel_registerName(c"sharedApplication".as_ptr()));
+        if app.is_null() {
+            return false;
+        }
+        let windows = objc_send_id(app, sel_registerName(c"windows".as_ptr()));
+        if windows.is_null() {
+            return false;
+        }
+
+        let sel_count = sel_registerName(c"count".as_ptr());
+        let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
+        let sel_title = sel_registerName(c"title".as_ptr());
+        let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
+        let sel_set_level = sel_registerName(c"setLevel:".as_ptr());
+        let sel_set_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
+        let sel_set_frame = sel_registerName(c"setFrame:display:".as_ptr());
+
+        let count = objc_send_usize(windows, sel_count);
+        let main_h = CGDisplayBounds(CGMainDisplayID()).size.height;
+        let cocoa_frame = CGRect {
+            origin: CGPoint {
+                x: f64::from(x),
+                y: main_h - (f64::from(y) + f64::from(h)),
+            },
+            size: CGSize {
+                width: f64::from(w),
+                height: f64::from(h),
+            },
+        };
+
+        let mut elevated = false;
+        for i in 0..count {
+            let win = objc_send_id_usize(windows, sel_obj_at, i);
+            if win.is_null() {
+                continue;
+            }
+            let title_ns = objc_send_id(win, sel_title);
+            if title_ns.is_null() {
+                continue;
+            }
+            let raw = objc_send_bytes_ptr(title_ns, sel_utf8);
+            if raw.is_null() {
+                continue;
+            }
+            let Ok(win_title) = std::ffi::CStr::from_ptr(raw.cast::<c_char>()).to_str() else {
+                continue;
+            };
+            if win_title != title {
+                continue;
+            }
+            objc_send_void_isize(win, sel_set_level, NS_STATUS_WINDOW_LEVEL);
+            objc_send_void_usize(win, sel_set_behavior, COLLECTION_BEHAVIOR);
+            objc_send_void_rect_bool(win, sel_set_frame, cocoa_frame, 1);
+            elevated = true;
+        }
+        elevated
+    }
+}
+
 pub(crate) fn desktop_geometry(primary: DisplaySpec) -> Option<crate::DesktopGeometry> {
     let mut ids = [0; unbezel_proto::MonitorRect::LIMIT + 1];
     let mut count = 0;
@@ -2561,6 +2648,24 @@ unsafe fn objc_send_void_isize(receiver: ObjcId, sel: ObjcSel, arg1: isize) {
         let f: unsafe extern "C" fn(ObjcId, ObjcSel, isize) =
             mem::transmute(objc_msgSend as *const ());
         f(receiver, sel, arg1);
+    }
+}
+
+unsafe fn objc_send_void_usize(receiver: ObjcId, sel: ObjcSel, arg1: usize) {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSUInteger) -> void`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1);
+    }
+}
+
+unsafe fn objc_send_void_rect_bool(receiver: ObjcId, sel: ObjcSel, arg1: CGRect, arg2: ObjcBool) {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSRect, BOOL) -> void`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, CGRect, ObjcBool) =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1, arg2);
     }
 }
 

@@ -20,7 +20,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use unbezel_relay_proto::{
     CONTROL_FLAG_PEER_BOUND, CONTROL_PACKET, Circuit, ControlFrame, ControlOp, ControlPacket, Key,
-    MTU, Packet, TAG, ct_eq_16,
+    MTU, Packet, STUN_MAX_RESPONSE_LEN, TAG, ct_eq_16, encode_stun_binding_response_into,
+    parse_stun_binding_request,
 };
 
 use super::{Budget, EMPTY_SLOT, Forwarded, SECOND, Window};
@@ -33,6 +34,10 @@ const DEFAULT_CHALLENGE_BUCKET_SECS: u64 = 10;
 const COOKIE_ROTATE_INTERVAL_NS: u64 = 30 * SECOND;
 /// Domain separation prefix for stateless return-routability challenge cookies.
 const COOKIE_DOMAIN: &[u8] = b"unbezel-ubrc-cookie-v1";
+/// Per-worker STUN Binding response rate limit (requests/sec) to prevent UDP reflection abuse.
+const STUN_RATE_PER_SEC: u64 = 2_000;
+/// Per-worker STUN token bucket burst capacity.
+const STUN_BURST: u64 = 512;
 
 /// Canonical 20-byte IPv4 / IPv6 / Unbound endpoint address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +205,8 @@ pub struct DynamicStats {
     pub forwarded: u64,
     pub bytes: u64,
     pub control_handled: u64,
+    #[serde(default)]
+    pub stun_requests: u64,
     pub bindings_completed: u64,
     pub rebindings: u64,
     pub unpaired: u64,
@@ -349,6 +356,8 @@ pub struct DynamicRouter {
     cookie_keys: [Key; 2],
     cookie_rotated_ns: u64,
     gc_cursor: usize,
+    stun_last_ns: u64,
+    stun_tokens_ns: u64,
     pub(crate) stats: DynamicStats,
 }
 
@@ -380,6 +389,8 @@ impl DynamicRouter {
             cookie_keys: [k0, k1],
             cookie_rotated_ns: 0,
             gc_cursor: 0,
+            stun_last_ns: 0,
+            stun_tokens_ns: STUN_BURST * SECOND,
             stats: DynamicStats::default(),
         })
     }
@@ -615,6 +626,38 @@ impl DynamicRouter {
             self.cookie_keys[0] = fresh;
             self.cookie_rotated_ns = now_ns;
         }
+    }
+
+    /// Handles an incoming 20-byte RFC 5389 STUN Binding Request with zero heap allocation and
+    /// bounded per-worker rate limiting so clients can discover their reflexive NAT endpoint
+    /// directly on the relay's existing UDP port without opening any additional firewall ports.
+    #[inline]
+    pub fn handle_stun(
+        &mut self,
+        now_ns: u64,
+        source: SocketAddr,
+        packet: &[u8],
+        out: &mut [u8; STUN_MAX_RESPONSE_LEN],
+    ) -> Option<usize> {
+        let tx_id = parse_stun_binding_request(packet)?;
+        if CompactAddr::from_socket_addr(source).is_none() {
+            self.stats.malformed += 1;
+            return None;
+        }
+        let elapsed = now_ns.saturating_sub(self.stun_last_ns);
+        self.stun_last_ns = now_ns;
+        let max_tokens = STUN_BURST.saturating_mul(SECOND);
+        self.stun_tokens_ns = self
+            .stun_tokens_ns
+            .saturating_add(elapsed.saturating_mul(STUN_RATE_PER_SEC))
+            .min(max_tokens);
+        if self.stun_tokens_ns < SECOND {
+            self.stats.limited += 1;
+            return None;
+        }
+        self.stun_tokens_ns -= SECOND;
+        self.stats.stun_requests += 1;
+        Some(encode_stun_binding_response_into(tx_id, source, out))
     }
 
     /// Handles an incoming 60-byte `UBRC` control packet (return-routability bind / keepalive).

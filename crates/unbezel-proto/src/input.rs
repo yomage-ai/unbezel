@@ -227,6 +227,34 @@ pub enum DatagramFrame {
     Pong { seq: u32, sent_at_us: u32 },
 }
 
+/// Authenticated cross-WAN P2P NAT hole-punching signaling messages exchanged strictly over
+/// an already-authenticated mTLS 1.3 `PersonalLink` QUIC control channel (negotiated via
+/// capability probe so older peers never receive this variant).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WanP2pSignal {
+    /// Initiator (`local_fp < peer_fp`) proposes a simultaneous UDP hole-punch attempt.
+    Offer {
+        attempt_id: u64,
+        /// Relay UDP socket address used for RFC 5389 STUN reflexive discovery.
+        stun_addr: std::net::SocketAddr,
+        /// Ranked candidate peer UDP addresses (reflexive first, then same-family local shortcuts).
+        candidates: Vec<std::net::SocketAddr>,
+        /// Secret 128-bit `UBHP` authentication token (protected in transit by mTLS 1.3).
+        punch_token: [u8; 16],
+    },
+    /// Responder (`local_fp > peer_fp`) replies with its own STUN reflexive & local candidates
+    /// and immediately begins simultaneous `UBHP` hole-punching.
+    Answer {
+        attempt_id: u64,
+        candidates: Vec<std::net::SocketAddr>,
+    },
+    /// Responder declines or aborts the P2P attempt; the existing Relay session stays active.
+    Reject {
+        attempt_id: u64,
+        reason: String,
+    },
+}
+
 /// Reliable high-priority control plane message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
@@ -431,4 +459,6 @@ pub enum ControlMessage {
         request_id: u64,
         result: Result<String, String>,
     },
+    /// Cross-WAN P2P NAT hole-punching offer/answer/reject signaling (gated by capability probe).
+    WanP2pSignal(Box<WanP2pSignal>),
 }

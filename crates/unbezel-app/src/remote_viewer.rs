@@ -565,6 +565,12 @@ pub(crate) struct RemoteViewerState {
     pub(crate) hover_local_pos: Option<(f32, f32)>,
     pub(crate) last_click_feedback: Option<(f32, f32, Instant)>,
     pub(crate) measured_fps: f32,
+    /// `(peer_id, notice_message, uipi_blocked_count)` when controlling a Windows peer whose
+    /// elevated input helper is not active (so clicks on Administrator windows are dropped by UIPI).
+    pub(crate) peer_uipi_warning: Option<(String, String, u64)>,
+    /// `(peer_id, dismissed_at_count)` so dismissing the banner stays quiet unless new UIPI blocks occur.
+    pub(crate) peer_uipi_dismissed: Option<(String, u64)>,
+    pub(crate) peer_uipi_last_probe: Option<(String, Instant)>,
 }
 
 impl Default for RemoteViewerState {
@@ -619,6 +625,9 @@ impl Default for RemoteViewerState {
             hover_local_pos: None,
             last_click_feedback: None,
             measured_fps: 0.0,
+            peer_uipi_warning: None,
+            peer_uipi_dismissed: None,
+            peer_uipi_last_probe: None,
         }
     }
 }
@@ -695,6 +704,9 @@ impl RemoteViewerState {
         dst.last_frame = self.last_frame.take();
         dst.last_error = self.last_error.take();
         dst.measured_fps = self.measured_fps;
+        dst.peer_uipi_warning = self.peer_uipi_warning.take();
+        dst.peer_uipi_dismissed = self.peer_uipi_dismissed.take();
+        dst.peer_uipi_last_probe = self.peer_uipi_last_probe.take();
         dst.auto_stream_pending = false;
         dst.ime_open = false;
         dst.ime_just_opened = false;
@@ -789,6 +801,74 @@ impl RemoteViewerState {
         self.measured_fps = 0.0;
         self.pending_action_refresh_at = None;
         self.stream_telemetry = None;
+        self.peer_uipi_warning = None;
+        self.peer_uipi_last_probe = None;
+    }
+
+    /// Periodically probes a controlled Windows peer's elevated input status (read-only) so we can
+    /// warn the viewer proactively if Windows UIPI is blocking clicks on Administrator windows.
+    pub(crate) fn maybe_probe_windows_elevated(
+        &mut self,
+        snap: &AppSnapshot,
+        now: Instant,
+    ) -> Option<UiCommand> {
+        if !self.is_live_control_active() {
+            return None;
+        }
+        let Some(UiTarget::Peer(peer_id)) = self.target.as_ref() else {
+            return None;
+        };
+        let is_windows = snap
+            .connected_peers
+            .iter()
+            .any(|p| p.connected && p.device.id.as_str() == peer_id && p.device.platform == Platform::Windows);
+        if !is_windows {
+            self.peer_uipi_warning = None;
+            return None;
+        }
+        let due = self.peer_uipi_last_probe.as_ref().is_none_or(|(id, at)| {
+            id != peer_id || now.saturating_duration_since(*at) >= Duration::from_secs(15)
+        });
+        if !due {
+            return None;
+        }
+        self.peer_uipi_last_probe = Some((peer_id.clone(), now));
+        Some(UiCommand::ProbePeerElevatedInput {
+            device_id: peer_id.clone(),
+        })
+    }
+
+    pub(crate) fn on_peer_elevated_input_status(
+        &mut self,
+        device_id: &str,
+        supported: bool,
+        helper_connected: bool,
+        process_elevated: bool,
+        uipi_blocked_count: u64,
+    ) {
+        let matches_target = matches!(self.target.as_ref(), Some(UiTarget::Peer(id)) if id == device_id);
+        if !matches_target {
+            return;
+        }
+        if !supported || helper_connected || process_elevated {
+            self.peer_uipi_warning = None;
+            return;
+        }
+        let msg = if uipi_blocked_count > 0 {
+            format!(
+                "对方 Windows 管理员窗口拦截了点击（{uipi_blocked_count} 次），请在对方「设置 → 系统权限」开启管理员窗口控制"
+            )
+        } else {
+            "对方 Windows 未开启管理员窗口控制，遇到管理员/系统窗口时可能无法点击（请在对方「设置 → 系统权限」开启）"
+                .to_owned()
+        };
+        if let Some((ref dismissed_id, dismissed_count)) = self.peer_uipi_dismissed
+            && dismissed_id == device_id
+            && uipi_blocked_count > dismissed_count
+        {
+            self.peer_uipi_dismissed = None;
+        }
+        self.peer_uipi_warning = Some((device_id.to_owned(), msg, uipi_blocked_count));
     }
 
     /// Starts a 0-RTT USP live stream to the current target in `self.stream_mode` with
@@ -2331,10 +2411,16 @@ pub(crate) fn sync_remote_window_keyboard_passthrough(
         && viewer.is_live_control_active()
         && !viewer.bottom_input_focused
         && !viewer.ime_open;
-    let desired_target = if want_kb { viewer.target.clone() } else { None };
-    if want_kb != viewer.kb_passthrough_active
-        || (want_kb && viewer.kb_passthrough_target != desired_target)
-    {
+    // Keep the remote-window pointer target alive (without sending `FocusLeave`) while live
+    // control is enabled so temporary focus changes (e.g. borderless slide window activation on
+    // macOS or opening the IME pill) only pause physical keyboard passthrough and never race-drop
+    // subsequent mouse clicks on signed personal links.
+    let desired_target = if viewer.is_live_control_active() {
+        viewer.target.clone()
+    } else {
+        None
+    };
+    if want_kb != viewer.kb_passthrough_active || viewer.kb_passthrough_target != desired_target {
         viewer.kb_passthrough_active = want_kb;
         viewer.kb_passthrough_target.clone_from(&desired_target);
         commands.push(UiCommand::SetRemoteWindowControl {
@@ -2354,6 +2440,10 @@ pub(crate) fn render_stage_top_banners(
     overlay_rects: &mut Vec<Rect>,
     commands: &mut Vec<UiCommand>,
 ) {
+    if let Some(probe_cmd) = viewer.maybe_probe_windows_elevated(snap, Instant::now()) {
+        commands.push(probe_cmd);
+    }
+
     let theme = ui.theme();
     let (win_w, _) = ui.window_size();
     let banner_w = (win_w - 32.0).clamp(240.0, 560.0);
@@ -2450,6 +2540,44 @@ pub(crate) fn render_stage_top_banners(
         overlay_rects.push(resp.rect());
         if retry_clicked && let Some(cmd) = viewer.start_stream() {
             commands.push(cmd);
+        }
+    } else if let Some((ref peer_id, ref uipi_msg, blocked_count)) = viewer.peer_uipi_warning.clone()
+        && viewer
+            .peer_uipi_dismissed
+            .as_ref()
+            .is_none_or(|(id, _)| id != peer_id)
+    {
+        let mut dismiss_clicked = false;
+        let ((), resp) = ui
+            .row()
+            .absolute()
+            .top(12)
+            .left(left)
+            .w(banner_w)
+            .px(12)
+            .py(8)
+            .gap(8)
+            .rounded(12)
+            .bg(Color::hex(0x451A03).alpha(0.95))
+            .border(1, Color::hex(0xD97706).alpha(0.85))
+            .items_center()
+            .children_with_response(|ui| {
+                ui.icon(IconName::Warning)
+                    .size(16)
+                    .text_color(Color::hex(0xFCD34D));
+                ui.text(uipi_msg)
+                    .text_sm()
+                    .text_color(Color::hex(0xFEF3C7))
+                    .tooltip(uipi_msg)
+                    .w(Sizing::FILL)
+                    .truncate();
+                if ui.button("知道了").outline().small().clicked() {
+                    dismiss_clicked = true;
+                }
+            });
+        overlay_rects.push(resp.rect());
+        if dismiss_clicked {
+            viewer.peer_uipi_dismissed = Some((peer_id.clone(), blocked_count));
         }
     }
 
@@ -4690,5 +4818,79 @@ mod tests {
             "expired trace_status must not stay stuck active in UI"
         );
         assert_eq!(trace_remaining_secs(&expired), 0);
+    }
+
+    #[test]
+    fn ime_open_pauses_keyboard_passthrough_without_clearing_remote_pointer_target() {
+        let snap = make_remote_peer_snapshot("win-uipi", Platform::Windows, Vec::new());
+        let mut app = RemoteControlTestApp {
+            snap,
+            viewer: RemoteViewerState::default(),
+            commands: Vec::new(),
+        };
+        app.viewer.select_target(UiTarget::Peer("win-uipi".into()));
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut surface = cpui::Offscreen::new(960.0, 640.0, 1.0).unwrap();
+
+        // 1. Focused live control enables keyboard passthrough on target.
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::SetRemoteWindowControl {
+                target: Some(UiTarget::Peer(id)),
+                keyboard_capture: true,
+            } if id == "win-uipi"
+        )));
+
+        // 2. Opening IME pauses keyboard_capture while keeping target = Some("win-uipi") so no
+        //    spurious FocusLeave races with subsequent clicks.
+        app.commands.clear();
+        app.viewer.ime_open = true;
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::SetRemoteWindowControl {
+                target: Some(UiTarget::Peer(id)),
+                keyboard_capture: false,
+            } if id == "win-uipi"
+        )));
+        assert!(!app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::SetRemoteWindowControl { target: None, .. }
+        )));
+    }
+
+    #[test]
+    fn windows_uipi_probe_notice_surfaces_dismisses_and_reappears_on_new_blocks() {
+        let mut viewer = RemoteViewerState::default();
+        viewer.select_target(UiTarget::Peer("qianding".into()));
+
+        // Helper not active, 0 blocks yet -> proactive warning notice.
+        viewer.on_peer_elevated_input_status("qianding", true, false, false, 0);
+        assert!(
+            viewer
+                .peer_uipi_warning
+                .as_ref()
+                .is_some_and(|(id, msg, count)| id == "qianding" && *count == 0 && msg.contains("管理员窗口控制"))
+        );
+
+        // User dismisses at count 0 -> stays dismissed until count grows.
+        viewer.peer_uipi_dismissed = Some(("qianding".to_owned(), 0));
+        viewer.on_peer_elevated_input_status("qianding", true, false, false, 0);
+        assert_eq!(viewer.peer_uipi_dismissed, Some(("qianding".to_owned(), 0)));
+
+        // New UIPI block arrives (count = 3) -> clears dismissal and surfaces exact block count.
+        viewer.on_peer_elevated_input_status("qianding", true, false, false, 3);
+        assert!(viewer.peer_uipi_dismissed.is_none());
+        assert!(
+            viewer
+                .peer_uipi_warning
+                .as_ref()
+                .is_some_and(|(_, msg, count)| *count == 3 && msg.contains("3 次"))
+        );
+
+        // Enabling elevated helper clears warning immediately.
+        viewer.on_peer_elevated_input_status("qianding", true, true, false, 3);
+        assert!(viewer.peer_uipi_warning.is_none());
     }
 }

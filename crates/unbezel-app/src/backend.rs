@@ -287,12 +287,22 @@ pub(crate) enum UiPushEvent {
     SlideFocusEntered {
         device_id: String,
         edge: Edge,
+        travel_edge: Edge,
+        entry_display_index: u32,
+        has_chained_parent: bool,
         monitor_index: usize,
         cursor_anchor_frac: Option<f32>,
     },
     SlideFocusExited {
         device_id: String,
         edge: Edge,
+    },
+    PeerElevatedInputStatus {
+        device_id: String,
+        supported: bool,
+        helper_connected: bool,
+        process_elevated: bool,
+        uipi_blocked_count: u64,
     },
     LocalMonitorSnapshot {
         request_id: u64,
@@ -561,6 +571,19 @@ pub(crate) enum UiCommand {
         modifiers: Vec<KeyCode>,
         key: KeyCode,
     },
+    SlideCrossOuterEdge {
+        edge: Edge,
+        display_index: u32,
+        cursor_frac: f32,
+    },
+    WarpLocalSlideMonitorCursor {
+        monitor_index: usize,
+        entry_edge: Edge,
+        cursor_frac: f32,
+    },
+    ProbePeerElevatedInput {
+        device_id: String,
+    },
     RemoteClick {
         target: UiTarget,
         x_px: f32,
@@ -633,6 +656,7 @@ pub(crate) enum UiCommand {
         on_demand_only: Option<bool>,
         sync_clipboard_over_wan: Option<bool>,
         auto_upgrade_lan: Option<bool>,
+        enable_p2p: Option<bool>,
     },
     ImportRelayUri {
         uri: SecretRelayUri,
@@ -853,6 +877,20 @@ enum InternalEvent {
         probe_presence_gen: u64,
         matches_active: bool,
         report: unbezel_transport::RelayProbeReport,
+    },
+    P2pOfferReady {
+        session_gen: u64,
+        fp: String,
+        peer_id: DeviceId,
+        attempt_id: u64,
+        stun_addr: std::net::SocketAddr,
+        result: Result<(std::net::UdpSocket, [u8; 16], Vec<std::net::SocketAddr>), String>,
+    },
+    P2pUpgradeFinished {
+        session_gen: u64,
+        fp: String,
+        peer_id: DeviceId,
+        result: Result<PeerSession, String>,
     },
     Hub(HubNotification),
 }
@@ -1683,14 +1721,14 @@ impl BackendState {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| self.peer_fingerprint_for_device(device_id));
-        let via_relay = self.connected_peers.iter().any(|p| {
-            p.connected && p.device.id.as_str() == device_id && p.connection_path.is_relay()
+        let via_wan = self.connected_peers.iter().any(|p| {
+            p.connected && p.device.id.as_str() == device_id && p.connection_path.is_wan()
         }) || resolved_fp.as_deref().is_some_and(|f| {
             self.relay
                 .relayed_fps
                 .contains(&f.to_ascii_lowercase())
         });
-        let mode = self.effective_crossing_mode(device_id, resolved_fp.as_deref(), via_relay);
+        let mode = self.effective_crossing_mode(device_id, resolved_fp.as_deref(), via_wan);
         let _ = hub.set_peer_crossing_mode(DeviceId::new(device_id), mode);
     }
 
@@ -2014,6 +2052,7 @@ impl BackendState {
         }
         if let Some(ref hub) = self.hub_client {
             let via_relay = session.via_relay();
+            let via_wan = session.connection_path().is_wan();
             let fp_lower = fp.to_ascii_lowercase();
             if via_relay {
                 self.relay.relayed_fps.insert(fp_lower);
@@ -2021,11 +2060,11 @@ impl BackendState {
                 self.relay.relayed_fps.remove(&fp_lower);
             }
             self.tea.engine.attach(session.clone());
-            let policy = self.build_personal_peer_policy(via_relay);
+            let policy = self.build_personal_peer_policy(via_wan);
             // Apply per-peer isolation/role policy BEFORE AddPeer so Pocket role and
             // clipboard isolation (including sync_clipboard_over_wan) are active from frame 0.
             let _ = hub.set_peer_policy(DeviceId::new(peer_id.as_str()), policy);
-            let mode = self.effective_crossing_mode(&peer_id, Some(&fp), via_relay);
+            let mode = self.effective_crossing_mode(&peer_id, Some(&fp), via_wan);
             let _ = hub.set_peer_crossing_mode(DeviceId::new(peer_id.as_str()), mode);
             let _ = hub.send(HubCommand::AddPeer {
                 session,
@@ -3524,6 +3563,66 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 let _ = hub.remote_window_hotkey(peer_id, modifiers, key);
             }
         }
+        UiCommand::SlideCrossOuterEdge {
+            edge,
+            display_index,
+            cursor_frac,
+        } => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.slide_cross_outer_edge(edge, display_index, cursor_frac);
+            }
+        }
+        UiCommand::WarpLocalSlideMonitorCursor {
+            monitor_index,
+            entry_edge,
+            cursor_frac,
+        } => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.warp_local_slide_monitor_cursor(
+                    monitor_index,
+                    entry_edge,
+                    cursor_frac,
+                );
+            }
+        }
+        UiCommand::ProbePeerElevatedInput { device_id } => {
+            if let Some(hub) = st.hub_client.clone() {
+                let proxy = st.proxy.clone();
+                let target_id = DeviceId::new(device_id.clone());
+                tokio::spawn(async move {
+                    if let Ok(resp) = hub.remote_diagnostics(target_id, false, 0).await
+                        && resp.ok
+                        && let Some(raw) = resp.diagnostics_json
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                        && let Some(elev) = val.get("windows_elevated")
+                    {
+                        let supported = elev
+                            .get("supported")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let helper_connected = elev
+                            .get("helper_connected")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let process_elevated = elev
+                            .get("process_elevated")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let uipi_blocked_count = elev
+                            .get("uipi_blocked_count")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        let _ = proxy.send_event(UiPushEvent::PeerElevatedInputStatus {
+                            device_id,
+                            supported,
+                            helper_connected,
+                            process_elevated,
+                            uipi_blocked_count,
+                        });
+                    }
+                });
+            }
+        }
         UiCommand::RemoteClick {
             target,
             x_px,
@@ -3909,6 +4008,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             on_demand_only,
             sync_clipboard_over_wan,
             auto_upgrade_lan,
+            enable_p2p,
         } => {
             st.handle_save_relay_config(
                 enabled,
@@ -3920,6 +4020,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 on_demand_only,
                 sync_clipboard_over_wan,
                 auto_upgrade_lan,
+                enable_p2p,
             );
         }
         UiCommand::ImportRelayUri { uri } => {
@@ -4982,6 +5083,49 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
         } => {
             st.handle_relay_probe_finished(probe_presence_gen, matches_active, &report);
         }
+        InternalEvent::P2pOfferReady {
+            session_gen,
+            fp,
+            peer_id,
+            attempt_id,
+            stun_addr,
+            result,
+        } => {
+            st.handle_p2p_offer_ready(session_gen, &fp, peer_id, attempt_id, stun_addr, result);
+        }
+        InternalEvent::P2pUpgradeFinished {
+            session_gen,
+            fp,
+            peer_id,
+            result,
+        } => {
+            if session_gen != st.session_gen {
+                if let Ok(session) = result {
+                    session.close("stale p2p session");
+                }
+                return;
+            }
+            match result {
+                Ok(session) => {
+                    let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
+                    st.handle_p2p_upgrade_finished(&fp, &peer_id, true, Some(rtt_ms), None);
+                    Box::pin(handle_internal_event(
+                        st,
+                        InternalEvent::PersonalReady {
+                            session_gen,
+                            listener_gen: None,
+                            manual: false,
+                            dial: None,
+                            result: Ok(session),
+                        },
+                    ))
+                    .await;
+                }
+                Err(err) => {
+                    st.handle_p2p_upgrade_finished(&fp, &peer_id, false, None, Some(&err));
+                }
+            }
+        }
         InternalEvent::Hub(note) => match note {
             HubNotification::PeerConnected(snap) => {
                 if !snap.fingerprint.trim().is_empty() {
@@ -5047,6 +5191,13 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 st.peer_fingerprints = active_fps;
                 st.connected_peers = peers;
                 st.relay.relayed_fps.retain(|fp| {
+                    st.connected_peers.iter().any(|p| {
+                        p.connected
+                            && p.connection_path.is_relay()
+                            && p.fingerprint.eq_ignore_ascii_case(fp)
+                    })
+                });
+                st.relay.p2p_capable_fps.retain(|fp| {
                     st.connected_peers
                         .iter()
                         .any(|p| p.connected && p.fingerprint.eq_ignore_ascii_case(fp))
@@ -5094,6 +5245,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             HubNotification::SlideFocusEntered {
                 device_id,
                 edge,
+                travel_edge,
+                entry_display_index,
+                has_chained_parent,
                 monitor_index,
                 cursor_anchor_frac,
             } => {
@@ -5101,6 +5255,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 let _ = st.proxy.send_event(UiPushEvent::SlideFocusEntered {
                     device_id: device_id.as_str().to_owned(),
                     edge,
+                    travel_edge,
+                    entry_display_index,
+                    has_chained_parent,
                     monitor_index,
                     cursor_anchor_frac,
                 });
@@ -5425,6 +5582,20 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             | HubNotification::DeskLayoutSyncReceived { .. }
             | HubNotification::BulkReceiveFailed { .. }
             | HubNotification::ShelfReceiveProgress { .. } => {}
+            HubNotification::WanP2pReady {
+                full_fingerprint_hex,
+                ..
+            } => {
+                st.on_peer_wan_p2p_ready(&full_fingerprint_hex);
+            }
+            HubNotification::WanP2pSignalReceived {
+                from,
+                full_fingerprint_hex,
+                relay_udp_addr,
+                signal,
+            } => {
+                st.handle_wan_p2p_signal(from, &full_fingerprint_hex, relay_udp_addr, *signal);
+            }
             HubNotification::UipiBlocked { count } => {
                 st.push_diag_log(
                     "warn",

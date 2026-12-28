@@ -19,7 +19,10 @@ use std::{
 
 use quinn_udp::{RecvMeta, UdpSocketState};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use unbezel_relay_proto::{CONTROL_PACKET, ControlPacket, HEADER, MAX_PACKET};
+use unbezel_relay_proto::{
+    CONTROL_PACKET, ControlPacket, HEADER, MAX_PACKET, STUN_MAX_RESPONSE_LEN,
+    is_stun_binding_request,
+};
 
 use crate::{
     SECOND,
@@ -248,6 +251,7 @@ fn run_dynamic_worker(
     let mut sampled = 0_u64;
     let mut last_maintenance_ns = 0_u64;
     let mut control_reply = [0_u8; CONTROL_PACKET];
+    let mut stun_reply = [0_u8; STUN_MAX_RESPONSE_LEN];
 
     let mut pool = vec![0_u8; batch * capacity];
     let mut buffers: Vec<_> = pool
@@ -282,6 +286,7 @@ fn run_dynamic_worker(
                 &mut scratch,
                 &mut router,
                 &mut control_reply,
+                &mut stun_reply,
                 &mut histogram,
                 &mut sampled,
             )?
@@ -291,6 +296,7 @@ fn run_dynamic_worker(
                 &mut buffers[0],
                 &mut router,
                 &mut control_reply,
+                &mut stun_reply,
                 &mut histogram,
                 &mut sampled,
             )?
@@ -397,6 +403,7 @@ fn process_dynamic_batched(
     scratch: &mut BatchScratch,
     router: &mut DynamicRouter,
     control_reply: &mut [u8; CONTROL_PACKET],
+    stun_reply: &mut [u8; STUN_MAX_RESPONSE_LEN],
     histogram: &mut [u64; 1025],
     sampled: &mut u64,
 ) -> io::Result<bool> {
@@ -455,6 +462,10 @@ fn process_dynamic_batched(
                 {
                     let _ = send_single(socket, m.addr, &control_reply[..reply_len]);
                 }
+            } else if is_stun_binding_request(packet) {
+                if let Some(reply_len) = router.handle_stun(now_ns, m.addr, packet, stun_reply) {
+                    let _ = send_single(socket, m.addr, &stun_reply[..reply_len]);
+                }
             } else if let Some(fwd) = router.prepare_forward_ns(now_ns, m.addr, packet) {
                 scratch.prepared.push(PreparedPacket {
                     dest: fwd.dest,
@@ -486,6 +497,7 @@ fn process_dynamic_direct(
     buf: &mut [u8],
     router: &mut DynamicRouter,
     control_reply: &mut [u8; CONTROL_PACKET],
+    stun_reply: &mut [u8; STUN_MAX_RESPONSE_LEN],
     histogram: &mut [u64; 1025],
     sampled: &mut u64,
 ) -> io::Result<bool> {
@@ -517,6 +529,10 @@ fn process_dynamic_direct(
         if ControlPacket::is_control(packet) {
             if let Some(reply_len) = router.handle_control(now_ns, src, packet, control_reply) {
                 let _ = send_single(socket, src, &control_reply[..reply_len]);
+            }
+        } else if is_stun_binding_request(packet) {
+            if let Some(reply_len) = router.handle_stun(now_ns, src, packet, stun_reply) {
+                let _ = send_single(socket, src, &stun_reply[..reply_len]);
             }
         } else if let Some(fwd) = router.prepare_forward_ns(now_ns, src, packet) {
             let ok = send_single(socket, fwd.dest, fwd.payload);
@@ -678,5 +694,36 @@ mod tests {
         assert_eq!(stats.bindings_completed, 2);
         assert_eq!(stats.circuits_revoked, 1);
         assert!(stats.denied >= 1);
+    }
+
+    #[test]
+    fn dynamic_worker_answers_rfc5389_stun_on_shared_udp_port() {
+        let handle = DynamicWorker::spawn(
+            0,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            DynamicConfig::default(),
+        )
+        .unwrap();
+        let relay_addr = handle.local_addr();
+
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        let tx_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC];
+        let req = unbezel_relay_proto::encode_stun_binding_request(tx_id);
+        client.send_to(&req, relay_addr).unwrap();
+
+        let mut rx = [0_u8; 64];
+        let (n, from) = client.recv_from(&mut rx).unwrap();
+        assert_eq!(from, relay_addr);
+        let mapped = unbezel_relay_proto::decode_stun_binding_response(&rx[..n], tx_id).unwrap();
+        assert_eq!(mapped, client_addr);
+
+        let stats = handle.shutdown().unwrap();
+        assert_eq!(stats.stun_requests, 1);
+        assert_eq!(stats.malformed, 0);
     }
 }

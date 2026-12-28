@@ -1562,9 +1562,9 @@ impl WinInputInjector {
         false
     }
 
-    fn send_inputs_local(inputs: &[INPUT]) {
+    fn send_inputs_local(inputs: &[INPUT]) -> bool {
         if inputs.is_empty() {
-            return;
+            return false;
         }
         // SAFETY: Valid contiguous slice of `INPUT` structs passed to Win32 `SendInput`.
         let sent = unsafe {
@@ -1576,6 +1576,72 @@ impl WinInputInjector {
         };
         if sent == 0 {
             UIPI_BLOCKED_COUNT.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Best-effort detection for silent Windows UIPI click drops where `SendInput` returns `1`
+    /// even though the window under the cursor runs at a higher integrity level than this
+    /// unelevated process.
+    fn is_mouse_target_elevated_uipi() -> bool {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+            System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+            UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint},
+        };
+
+        const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
+
+        if is_process_elevated() {
+            return false;
+        }
+        // SAFETY: Read-only Win32 queries against cursor point, HWND PID, and process token.
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            let hwnd = if GetCursorPos(&raw mut pt) != 0 {
+                let under = WindowFromPoint(pt);
+                if under.is_null() {
+                    GetForegroundWindow()
+                } else {
+                    under
+                }
+            } else {
+                GetForegroundWindow()
+            };
+            if hwnd.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, &raw mut pid);
+            if pid == 0 || pid == std::process::id() {
+                return false;
+            }
+            let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc_handle.is_null() {
+                return std::io::Error::last_os_error().raw_os_error()
+                    == Some(WIN32_ERROR_ACCESS_DENIED);
+            }
+            let mut token: HANDLE = ptr::null_mut();
+            let opened = OpenProcessToken(proc_handle, TOKEN_QUERY, &raw mut token);
+            let elevated = if opened == 0 {
+                std::io::Error::last_os_error().raw_os_error() == Some(WIN32_ERROR_ACCESS_DENIED)
+            } else {
+                let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+                let mut ret_len = 0u32;
+                let ok = GetTokenInformation(
+                    token,
+                    TokenElevation,
+                    (&raw mut elev).cast(),
+                    size_of::<TOKEN_ELEVATION>() as u32,
+                    &raw mut ret_len,
+                );
+                CloseHandle(token);
+                ok != 0 && elev.TokenIsElevated != 0
+            };
+            CloseHandle(proc_handle);
+            elevated
         }
     }
 
@@ -1653,7 +1719,12 @@ impl WinInputInjector {
                 },
             },
         };
-        Self::send_inputs_local(&[input]);
+        if Self::send_inputs_local(&[input])
+            && state == ButtonState::Down
+            && Self::is_mouse_target_elevated_uipi()
+        {
+            UIPI_BLOCKED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
