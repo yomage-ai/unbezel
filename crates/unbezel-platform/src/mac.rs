@@ -289,29 +289,17 @@ pub fn drag_pasteboard_token() -> Option<u64> {
     }
 }
 
-/// Returns `true` if macOS `NSPasteboardNameDrag` currently carries file URLs or promised files.
+const NS_PASTEBOARD_CONTENTS_CURRENT_HOST_ONLY: usize = 1 << 0;
+
+/// Returns `true` if an `NSPasteboard`'s `types` array carries file URLs, legacy filenames,
+/// or promised files.
 ///
-/// Used right after `drag_pasteboard_token()` changes so dragging files/folders/images anywhere
-/// on screen opens the Coffee Table drawer while dragging plain text or browser tabs does not.
-pub fn drag_pasteboard_has_files() -> bool {
-    let Ok(objc) = PasteboardObjc::get() else {
-        return false;
-    };
-    let _pool = AutoreleasePool::push();
-    // SAFETY: Standard read-only NSPasteboard lookup and NSArray containsObject: checks.
+/// Shared by drag-pasteboard detection (so only real file drags open the Coffee Table) and
+/// general clipboard inspection (so Finder `Cmd+C` file copies—which also populate
+/// `NSPasteboardTypeString` with the filename—are never published as plain-text clipboard offers).
+unsafe fn pasteboard_types_has_files(objc: &PasteboardObjc, types: ObjcId) -> bool {
+    // SAFETY: Caller holds an active autorelease pool and a non-null `NSArray` of type strings.
     unsafe {
-        let sel_with_name = sel_registerName(c"pasteboardWithName:".as_ptr());
-        if sel_with_name.is_null() || NSPasteboardNameDrag.is_null() {
-            return false;
-        }
-        let pb = objc_send_id_id(objc.cls_pasteboard.0, sel_with_name, NSPasteboardNameDrag);
-        if pb.is_null() {
-            return false;
-        }
-        let types = objc_send_id(pb, objc.sel_types.0);
-        if types.is_null() {
-            return false;
-        }
         if !NSPasteboardTypeFileURL.is_null()
             && objc_send_bool_id(types, objc.sel_contains_object.0, NSPasteboardTypeFileURL)
         {
@@ -342,6 +330,33 @@ pub fn drag_pasteboard_has_files() -> bool {
             }
         }
         false
+    }
+}
+
+/// Returns `true` if macOS `NSPasteboardNameDrag` currently carries file URLs or promised files.
+///
+/// Used right after `drag_pasteboard_token()` changes so dragging files/folders/images anywhere
+/// on screen opens the Coffee Table drawer while dragging plain text or browser tabs does not.
+pub fn drag_pasteboard_has_files() -> bool {
+    let Ok(objc) = PasteboardObjc::get() else {
+        return false;
+    };
+    let _pool = AutoreleasePool::push();
+    // SAFETY: Standard read-only NSPasteboard lookup and NSArray containsObject: checks.
+    unsafe {
+        let sel_with_name = sel_registerName(c"pasteboardWithName:".as_ptr());
+        if sel_with_name.is_null() || NSPasteboardNameDrag.is_null() {
+            return false;
+        }
+        let pb = objc_send_id_id(objc.cls_pasteboard.0, sel_with_name, NSPasteboardNameDrag);
+        if pb.is_null() {
+            return false;
+        }
+        let types = objc_send_id(pb, objc.sel_types.0);
+        if types.is_null() {
+            return false;
+        }
+        pasteboard_types_has_files(objc, types)
     }
 }
 
@@ -2172,6 +2187,7 @@ struct PasteboardObjc {
     sel_types: SendObjcPtr,
     sel_contains_object: SendObjcPtr,
     sel_clear_contents: SendObjcPtr,
+    sel_prepare_for_new_contents_with_options: SendObjcPtr,
     sel_data_for_type: SendObjcPtr,
     sel_string_for_type: SendObjcPtr,
     sel_set_data_for_type: SendObjcPtr,
@@ -2217,6 +2233,7 @@ impl PasteboardObjc {
             let sel_types = sel_registerName(c"types".as_ptr());
             let sel_contains_object = sel_registerName(c"containsObject:".as_ptr());
             let sel_clear_contents = sel_registerName(c"clearContents".as_ptr());
+            let sel_prepare_local = sel_registerName(c"prepareForNewContentsWithOptions:".as_ptr());
             let sel_data_for_type = sel_registerName(c"dataForType:".as_ptr());
             let sel_string_for_type = sel_registerName(c"stringForType:".as_ptr());
             let sel_set_data_for_type = sel_registerName(c"setData:forType:".as_ptr());
@@ -2281,6 +2298,7 @@ impl PasteboardObjc {
                 sel_types: SendObjcPtr(sel_types),
                 sel_contains_object: SendObjcPtr(sel_contains_object),
                 sel_clear_contents: SendObjcPtr(sel_clear_contents),
+                sel_prepare_for_new_contents_with_options: SendObjcPtr(sel_prepare_local),
                 sel_data_for_type: SendObjcPtr(sel_data_for_type),
                 sel_string_for_type: SendObjcPtr(sel_string_for_type),
                 sel_set_data_for_type: SendObjcPtr(sel_set_data_for_type),
@@ -2324,6 +2342,15 @@ unsafe fn objc_send_isize(receiver: ObjcId, sel: ObjcSel) -> isize {
         let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> isize =
             mem::transmute(objc_msgSend as *const ());
         f(receiver, sel)
+    }
+}
+
+unsafe fn objc_send_isize_usize(receiver: ObjcId, sel: ObjcSel, arg1: usize) -> isize {
+    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSUInteger) -> NSInteger`.
+    unsafe {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) -> isize =
+            mem::transmute(objc_msgSend as *const ());
+        f(receiver, sel, arg1)
     }
 }
 
@@ -2718,6 +2745,21 @@ impl Drop for MacClipboardBackend {
     }
 }
 
+unsafe fn prepare_local_only_pasteboard(pb: ObjcId, objc: &PasteboardObjc) {
+    // SAFETY: Caller holds an active autorelease pool and a validated `NSPasteboard` pointer.
+    unsafe {
+        if objc.sel_prepare_for_new_contents_with_options.0.is_null() {
+            let _ = objc_send_isize(pb, objc.sel_clear_contents.0);
+        } else {
+            let _ = objc_send_isize_usize(
+                pb,
+                objc.sel_prepare_for_new_contents_with_options.0,
+                NS_PASTEBOARD_CONTENTS_CURRENT_HOST_ONLY,
+            );
+        }
+    }
+}
+
 impl ClipboardBackend for MacClipboardBackend {
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
         let objc = PasteboardObjc::get()?;
@@ -2740,6 +2782,14 @@ impl ClipboardBackend for MacClipboardBackend {
 
             let types = objc_send_id(pb, objc.sel_types.0);
             if types.is_null() {
+                return Ok(None);
+            }
+
+            // Finder file copies (`Cmd+C`) populate `NSPasteboardTypeString` with the filename
+            // alongside `public.file-url`. Skip file pasteboards so Unbezel never broadcasts a
+            // filename string as `text/plain` (which can also bounce back via Universal Clipboard
+            // and overwrite the local file pasteboard).
+            if pasteboard_types_has_files(objc, types) {
                 return Ok(None);
             }
 
@@ -2875,7 +2925,9 @@ impl ClipboardBackend for MacClipboardBackend {
         // all `objc_msgSend` calls use exact C ABI signatures, and `_pool` drains autoreleased objects.
         unsafe {
             let pb = self.pasteboard_handle(objc)?;
-            let _ = objc_send_isize(pb, objc.sel_clear_contents.0);
+            // Restrict Unbezel-written pasteboard entries to this host so Apple Universal Clipboard
+            // (Handoff) never rebroadcasts them back to other iCloud-linked Apple devices.
+            prepare_local_only_pasteboard(pb, objc);
 
             let write_result = if mime_type == "image/png" {
                 let ptr = if bytes.is_empty() {
@@ -2961,7 +3013,7 @@ impl ClipboardBackend for MacClipboardBackend {
         // SAFETY: Validated AppKit NSPasteboard Objective-C runtime selectors inside an autorelease pool.
         unsafe {
             let pb = self.pasteboard_handle(objc)?;
-            let _ = objc_send_isize(pb, objc.sel_clear_contents.0);
+            prepare_local_only_pasteboard(pb, objc);
 
             let raw = text.as_bytes();
             let alloc_str = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
@@ -3474,6 +3526,101 @@ mod tests {
                 assert!(present, "expected pasteboard marker {marker}");
             }
         }
+    }
+
+    #[test]
+    fn clipboard_skips_file_url_and_promised_file_pasteboards_with_filename_string() {
+        let writer = MacClipboardBackend::new_unique_for_test().expect("unique pasteboard");
+        let reader = writer.attach_test_peer().expect("attach reader");
+        let objc = PasteboardObjc::get().expect("objc");
+
+        let write_file_and_filename = |file_uti: &str, payload: &[u8], filename: &str| {
+            let _pool = AutoreleasePool::push();
+            unsafe {
+                let pb = writer.pasteboard_handle(objc).expect("pb");
+                let _ = objc_send_isize(pb, objc.sel_clear_contents.0);
+
+                let alloc_name = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
+                let ns_name = objc_send_id_ptr_usize_usize(
+                    alloc_name,
+                    objc.sel_init_with_bytes_length_encoding.0,
+                    filename.as_ptr().cast::<c_void>(),
+                    filename.len(),
+                    NS_UTF8_STRING_ENCODING,
+                );
+                assert!(objc_send_bool_id_id(
+                    pb,
+                    objc.sel_set_string_for_type.0,
+                    ns_name,
+                    NSPasteboardTypeString,
+                ));
+                objc_send_void(ns_name, objc.sel_release.0);
+
+                let cls_array = objc_getClass(c"NSArray".as_ptr());
+                let sel_array_with_obj = sel_registerName(c"arrayWithObject:".as_ptr());
+                let sel_add_types = sel_registerName(c"addTypes:owner:".as_ptr());
+                let alloc_uti = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
+                let ns_uti = objc_send_id_ptr_usize_usize(
+                    alloc_uti,
+                    objc.sel_init_with_bytes_length_encoding.0,
+                    file_uti.as_ptr().cast::<c_void>(),
+                    file_uti.len(),
+                    NS_UTF8_STRING_ENCODING,
+                );
+                let arr = objc_send_id_id(cls_array, sel_array_with_obj, ns_uti);
+                let _ = objc_send_isize_id_id(pb, sel_add_types, arr, ptr::null_mut());
+
+                let ns_data = objc_send_id_ptr_usize(
+                    objc.cls_data.0,
+                    objc.sel_data_with_bytes_length.0,
+                    payload.as_ptr().cast::<c_void>(),
+                    payload.len(),
+                );
+                assert!(objc_send_bool_id_id(
+                    pb,
+                    objc.sel_set_data_for_type.0,
+                    ns_data,
+                    ns_uti,
+                ));
+                objc_send_void(ns_uti, objc.sel_release.0);
+            }
+        };
+
+        let filenames_plist = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\
+            <plist version=\"1.0\"><array><string>/tmp/archive.zip</string></array></plist>";
+        for (uti, payload, filename) in [
+            ("public.file-url", b"file:///tmp/demo.pdf".as_slice(), "demo.pdf"),
+            ("NSFilenamesPboardType", filenames_plist.as_slice(), "archive.zip"),
+            (
+                "com.apple.pasteboard.promised-file-url",
+                b"file:///tmp/promised.png".as_slice(),
+                "promised.png",
+            ),
+        ] {
+            write_file_and_filename(uti, payload, filename);
+            assert_eq!(
+                reader.read_local_meta().expect("file pasteboard meta"),
+                None,
+                "file pasteboard carrying `{uti}` + filename string must not publish as text/plain"
+            );
+        }
+
+        // Subsequent plain text copy must still publish normally.
+        writer
+            .write_local_bytes("text/plain", b"plain text after file copy")
+            .expect("write plain text");
+        let meta = reader
+            .read_local_meta()
+            .expect("plain text meta")
+            .expect("plain text should still be observed");
+        assert_eq!(meta.mime_types, vec!["text/plain".to_owned()]);
+        assert_eq!(
+            reader
+                .read_local_bytes("text/plain")
+                .expect("read plain text"),
+            b"plain text after file copy"
+        );
     }
 
     #[test]

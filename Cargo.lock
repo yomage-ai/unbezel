@@ -3732,6 +3732,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbezel-relay"
+version = "0.2.27"
+dependencies = [
+ "quinn-udp",
+ "ring",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "socket2 0.6.7",
+ "tempfile",
+ "tokio",
+ "unbezel-perf",
+ "unbezel-platform",
+ "unbezel-proto",
+ "unbezel-relay-proto",
+ "unbezel-runtime",
+ "unbezel-transport",
+]
+
+[[package]]
+name = "unbezel-relay-proto"
+version = "0.2.27"
+dependencies = [
+ "ring",
+]
+
+[[package]]
 name = "unbezel-runtime"
 version = "0.2.27"
 dependencies = [
@@ -3843,6 +3870,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "unbezel-proto",
+ "unbezel-relay-proto",
 ]
 
 [[package]]

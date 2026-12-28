@@ -357,41 +357,66 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("invalid utf8: {e}")))
 }
 
-/// Connects directly to Android `UnbezelShellDaemon`'s Linux abstract Unix domain socket
-/// (`LocalServerSocket(socket_name)`) with zero JNI overhead per video frame.
-#[cfg(any(target_os = "android", target_os = "linux"))]
+fn parse_loopback_tcp_endpoint(endpoint: &str) -> Option<std::net::SocketAddr> {
+    let trimmed = endpoint.trim();
+    let host_port = trimmed
+        .strip_prefix("tcp://")
+        .or_else(|| trimmed.strip_prefix("TCP://"))
+        .unwrap_or(trimmed);
+    let addr: std::net::SocketAddr = host_port.parse().ok()?;
+    if addr.ip().is_loopback() && addr.port() > 0 {
+        Some(addr)
+    } else {
+        None
+    }
+}
+
+/// Connects directly to Android `UnbezelShellDaemon` with zero JNI overhead per video frame.
+///
+/// Prefers loopback TCP (`tcp://127.0.0.1:<port>`, which works under strict Android `SELinux`
+/// `untrusted_app` -> `shell` isolation) and retains abstract Unix domain socket fallback on
+/// Android/Linux for legacy endpoints.
 pub(crate) fn connect_abstract_daemon_stream(
     socket_name: &str,
     token: &str,
     config: EncodedVideoStreamConfig,
 ) -> Result<Box<dyn EncodedVideoStreamHandle>, PlatformError> {
-    #[cfg(target_os = "android")]
-    use std::os::android::net::SocketAddrExt;
-    #[cfg(target_os = "linux")]
-    use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::net::{SocketAddr, UnixStream};
+    if let Some(addr) = parse_loopback_tcp_endpoint(socket_name) {
+        let stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+            .map_err(|e| PlatformError::Os(format!("connect enhanced daemon {addr} failed: {e}")))?;
+        let _ = stream.set_nodelay(true);
+        let writer = stream
+            .try_clone()
+            .map_err(|e| PlatformError::Os(format!("clone daemon stream socket failed: {e}")))?;
+        let handle = DaemonVideoStream::handshake(stream, writer, token, config)?;
+        return Ok(Box::new(handle));
+    }
 
-    let addr = SocketAddr::from_abstract_name(socket_name.as_bytes())
-        .map_err(|e| PlatformError::Os(format!("invalid abstract socket name: {e}")))?;
-    let stream = UnixStream::connect_addr(&addr)
-        .map_err(|e| PlatformError::Os(format!("connect enhanced daemon socket failed: {e}")))?;
-    let writer = stream
-        .try_clone()
-        .map_err(|e| PlatformError::Os(format!("clone daemon stream socket failed: {e}")))?;
-    let handle = DaemonVideoStream::handshake(stream, writer, token, config)?;
-    Ok(Box::new(handle))
-}
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        #[cfg(target_os = "android")]
+        use std::os::android::net::SocketAddrExt;
+        #[cfg(target_os = "linux")]
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixStream};
 
-#[cfg(not(any(target_os = "android", target_os = "linux")))]
-#[allow(dead_code)]
-pub(crate) fn connect_abstract_daemon_stream(
-    _socket_name: &str,
-    _token: &str,
-    _config: EncodedVideoStreamConfig,
-) -> Result<Box<dyn EncodedVideoStreamHandle>, PlatformError> {
-    Err(PlatformError::Unsupported(
-        "abstract Unix socket daemon video stream is only supported on Android/Linux".to_owned(),
-    ))
+        let addr = SocketAddr::from_abstract_name(socket_name.as_bytes())
+            .map_err(|e| PlatformError::Os(format!("invalid abstract socket name: {e}")))?;
+        let stream = UnixStream::connect_addr(&addr)
+            .map_err(|e| PlatformError::Os(format!("connect enhanced daemon socket failed: {e}")))?;
+        let writer = stream
+            .try_clone()
+            .map_err(|e| PlatformError::Os(format!("clone daemon stream socket failed: {e}")))?;
+        let handle = DaemonVideoStream::handshake(stream, writer, token, config)?;
+        Ok(Box::new(handle))
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        Err(PlatformError::Unsupported(format!(
+            "unsupported daemon endpoint `{socket_name}` on this platform"
+        )))
+    }
 }
 
 #[cfg(test)]

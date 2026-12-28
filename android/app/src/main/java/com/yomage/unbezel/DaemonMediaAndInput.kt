@@ -9,7 +9,6 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
-import android.net.LocalSocket
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -32,6 +31,7 @@ import java.io.InputStreamReader
 import java.io.OutputStream
 import java.io.OutputStreamWriter
 import java.lang.reflect.Method
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -297,7 +297,7 @@ internal object DaemonVideoStreamer {
     }
 
     fun handleStreamRequest(
-        client: LocalSocket,
+        client: Socket,
         req: JSONObject,
         writer: BufferedWriter,
     ) {
@@ -632,7 +632,7 @@ internal object DaemonInputInjector {
     }
 
     fun handleInputSession(
-        client: LocalSocket,
+        client: Socket,
         reader: BufferedReader,
         writer: BufferedWriter,
     ) {

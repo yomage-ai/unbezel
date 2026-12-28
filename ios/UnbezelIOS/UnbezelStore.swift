@@ -434,7 +434,14 @@ final class PasteboardCoordinator {
                 ]
             )
         } else {
-            UIPasteboard.general.string = text
+            // Keep Unbezel-written entries local to this iOS device so Apple Universal Clipboard
+            // (Handoff) never rebroadcasts synced plain text back onto a linked Mac.
+            UIPasteboard.general.setItems(
+                [[UTType.plainText.identifier: text]],
+                options: [
+                    .localOnly: true,
+                ]
+            )
         }
         lastObservedChangeCount = UIPasteboard.general.changeCount
         isWriting = false

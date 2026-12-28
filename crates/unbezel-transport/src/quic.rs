@@ -1,5 +1,6 @@
 #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
 mod ios_udp;
+mod relay;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -455,7 +456,7 @@ impl QuicNode {
         trust: TrustStore,
         config: QuicConfig,
     ) -> Result<Self, TransportError> {
-        let server_cfg = build_server_config(&identity, trust.clone(), &config)?;
+        let server_cfg = build_server_config(&identity, trust.clone(), &config, false)?;
         let interactive_client_cfg =
             build_interactive_client_config(&identity, trust.clone(), &config, false)?;
         let table_client =
@@ -1989,6 +1990,7 @@ async fn accept_any_lane_uni(lanes: &[Connection]) -> (usize, Result<RecvStream,
 /// never contend with interactive pointer datagrams or keystroke control frames.
 #[derive(Debug, Clone)]
 pub struct PeerSession {
+    via_relay: bool,
     personal_link: Option<PersonalLink>,
     table_only: bool,
     connection: Connection,
@@ -2030,6 +2032,7 @@ impl PeerSession {
             lanes.push(bc);
         }
         Self {
+            via_relay: false,
             personal_link: None,
             table_only: false,
             connection,
@@ -2120,6 +2123,11 @@ impl PeerSession {
         } else {
             self.connection.accept_bi().await?
         })
+    }
+
+    /// A relayed connection's address belongs to the relay, not a direct media peer.
+    pub fn via_relay(&self) -> bool {
+        self.via_relay
     }
 
     pub fn remote_addr(&self) -> SocketAddr {
@@ -2741,6 +2749,7 @@ fn build_server_config(
     identity: &NodeIdentity,
     trust: TrustStore,
     cfg: &QuicConfig,
+    relay_only: bool,
 ) -> Result<ServerConfig, TransportError> {
     let verifier = Arc::new(FingerprintVerifier::new(trust, cfg.accept_table_links));
     let mut tls = rustls::ServerConfig::builder_with_provider(ring_provider())
@@ -2749,10 +2758,15 @@ fn build_server_config(
         .with_client_cert_verifier(verifier)
         .with_single_cert(identity.cert_chain(), identity.private_key())
         .map_err(|e| TransportError::Tls(e.to_string()))?;
-    tls.alpn_protocols = vec![UNBEZEL_ALPN.to_vec(), UNBEZEL_BULK_ALPN.to_vec()];
-    tls.max_early_data_size = u32::MAX;
-    tls.send_tls13_tickets = SERVER_SEND_TLS13_TICKETS;
-    tls.session_storage = server_session_storage_for(identity.fingerprint());
+    tls.alpn_protocols = vec![UNBEZEL_ALPN.to_vec()];
+    if relay_only {
+        tls.send_tls13_tickets = 0;
+    } else {
+        tls.alpn_protocols.push(UNBEZEL_BULK_ALPN.to_vec());
+        tls.max_early_data_size = u32::MAX;
+        tls.send_tls13_tickets = SERVER_SEND_TLS13_TICKETS;
+        tls.session_storage = server_session_storage_for(identity.fingerprint());
+    }
 
     let quic_crypto = QuicServerConfig::try_from(tls)
         .map_err(|e| TransportError::Tls(format!("quic server tls error: {e}")))?;

@@ -2,8 +2,6 @@ package com.yomage.unbezel
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.net.LocalServerSocket
-import android.net.LocalSocket
 import android.os.Process
 import android.util.Base64
 import org.json.JSONObject
@@ -14,6 +12,10 @@ import java.io.File
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -25,8 +27,9 @@ import kotlin.system.exitProcess
  * Self-contained privileged helper daemon launched via `app_process` in Android `shell` (UID 2000)
  * or `root` (UID 0).
  *
- * Listens on an abstract Unix domain socket (`LocalServerSocket`) authenticated by a per-launch
- * random 256-bit hex token known only to Unbezel's private app storage.
+ * Listens strictly on loopback TCP (`127.0.0.1:<port>`) — avoiding Android SELinux `neverallow`
+ * blocks on `untrusted_app -> shell:unix_stream_socket connectto` — and authenticates every
+ * connection with a per-launch random 192-bit hex token stored only in Unbezel's private storage.
  */
 object UnbezelShellDaemon {
     private const val MAX_CAPTURE_BYTES = 512 * 1024
@@ -40,13 +43,18 @@ object UnbezelShellDaemon {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        var socketName = ""
+        var listenPort = 0
         var token = ""
         var i = 0
         while (i < args.size) {
             when (args[i]) {
+                "--port" -> {
+                    listenPort = args.getOrNull(i + 1)?.toIntOrNull() ?: 0
+                    i += 2
+                }
                 "--socket" -> {
-                    socketName = args.getOrNull(i + 1).orEmpty()
+                    val raw = args.getOrNull(i + 1).orEmpty()
+                    listenPort = raw.substringAfterLast(':').toIntOrNull() ?: listenPort
                     i += 2
                 }
                 "--token" -> {
@@ -56,8 +64,8 @@ object UnbezelShellDaemon {
                 else -> i++
             }
         }
-        if (socketName.isBlank() || token.length < 16) {
-            System.err.println("UnbezelShellDaemon: missing --socket or --token")
+        if (listenPort !in 1..65535 || token.length < 16) {
+            System.err.println("UnbezelShellDaemon: missing valid --port or --token")
             exitProcess(2)
         }
 
@@ -65,11 +73,15 @@ object UnbezelShellDaemon {
         DaemonProcessBootstrap.prepareMainLooperAndActivityThread()
 
         val server = try {
-            LocalServerSocket(socketName)
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), listenPort), 16)
+            }
         } catch (t: Throwable) {
-            System.err.println("UnbezelShellDaemon: bind failed: ${t.message}")
+            System.err.println("UnbezelShellDaemon: bind 127.0.0.1:$listenPort failed: ${t.message}")
             exitProcess(3)
         }
+        System.err.println("UnbezelShellDaemon: listening on 127.0.0.1:$listenPort (uid=${Process.myUid()}, pid=${Process.myPid()})")
 
         val tokenBytes = token.toByteArray(Charsets.UTF_8)
         val acceptThread = Thread({
@@ -80,6 +92,7 @@ object UnbezelShellDaemon {
                     if (!running.get()) break
                     continue
                 }
+                runCatching { client.tcpNoDelay = true }
                 pool.execute {
                     handleClient(client, tokenBytes, server)
                 }
@@ -101,9 +114,9 @@ object UnbezelShellDaemon {
     }
 
     private fun handleClient(
-        client: LocalSocket,
+        client: Socket,
         expectedToken: ByteArray,
-        server: LocalServerSocket,
+        server: ServerSocket,
     ) {
         try {
             client.soTimeout = 310_000

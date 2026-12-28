@@ -146,13 +146,16 @@ class AndroidRemoteControlModeTest {
 
         val launch = EnhancedShellManager.buildDaemonLaunchCommand(
             apkPath = "/data/app/unbezel/base.apk",
-            socketName = "unbezel_shell_deadbeef",
+            endpoint = "tcp://127.0.0.1:41234",
             token = "0123456789abcdef0123456789abcdef",
         )
         assertTrue(launch.contains("CLASSPATH='/data/app/unbezel/base.apk'"))
         assertTrue(launch.contains("com.yomage.unbezel.UnbezelShellDaemon"))
-        assertTrue(launch.contains("--socket 'unbezel_shell_deadbeef'"))
+        assertTrue(launch.contains("--port 41234"))
         assertTrue(launch.contains("--token '0123456789abcdef0123456789abcdef'"))
+        assertEquals(41234, EnhancedShellManager.parseLoopbackTcpPort("tcp://127.0.0.1:41234"))
+        assertEquals(41234, EnhancedShellManager.parseLoopbackTcpPort("127.0.0.1:41234"))
+        assertNull(EnhancedShellManager.parseLoopbackTcpPort("unbezel_shell_deadbeef"))
     }
 
     @Test

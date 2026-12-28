@@ -417,6 +417,15 @@ impl TrustStore {
     }
 
     pub fn is_trusted(&self, fp: PeerFingerprint) -> bool {
+        self.matches_trust(fp, true)
+    }
+
+    /// A short discovery or pairing code cannot authorize a relay connection.
+    pub(crate) fn is_pinned(&self, fp: PeerFingerprint) -> bool {
+        self.matches_trust(fp, false)
+    }
+
+    fn matches_trust(&self, fp: PeerFingerprint, allow_short: bool) -> bool {
         self.inner.read().is_ok_and(|guard| {
             let short = normalize_fp_code(&fp.short_code());
             let full = normalize_fp_code(&fp.full_hex());
@@ -424,7 +433,7 @@ impl TrustStore {
                 return false;
             }
             guard.trusted.contains(&fp)
-                || guard.trusted_codes.contains(&short)
+                || (allow_short && guard.trusted_codes.contains(&short))
                 || guard.trusted_codes.contains(&full)
         })
     }

@@ -2234,12 +2234,14 @@ impl DeskHubRuntime {
                 circle_id: SCREEN_STATE_CAP_PROBE.to_owned(),
             },
         );
-        let _ = self.enqueue_control(
-            &peer_id,
-            ControlMessage::TableSyncRequest {
-                circle_id: USP_STREAM_CAP_PROBE.to_owned(),
-            },
-        );
+        if !self.peers[&peer_id].session.via_relay() {
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: USP_STREAM_CAP_PROBE.to_owned(),
+                },
+            );
+        }
         if self.peers[&peer_id].session.personal_link().is_some() {
             let _ = self.enqueue_control(&peer_id, ControlMessage::TableSyncRequest {
                 circle_id: screens::MONITOR_PROBE.to_owned(),
@@ -4730,7 +4732,8 @@ impl DeskHubRuntime {
                 }
                 if circle_id == USP_STREAM_CAP_PROBE {
                     if let Some(peer) = self.peers.get_mut(peer_id) {
-                        peer.supports_usp_stream = true;
+                        // A relay address cannot be used for the peer's raw media socket.
+                        peer.supports_usp_stream = !peer.session.via_relay();
                     }
                     return;
                 }
@@ -5435,6 +5438,16 @@ impl DeskHubRuntime {
                     session_id,
                     reason: "user_denied: remote screen viewing is disabled on this peer"
                         .to_owned(),
+                },
+            );
+            return;
+        }
+        if peer.session.via_relay() {
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::StreamRejected {
+                    session_id,
+                    reason: "relay media path unavailable".to_owned(),
                 },
             );
             return;

@@ -23,6 +23,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 unbezel-proto.workspace = true
+unbezel-relay-proto.workspace = true
 
 [lints]
 workspace = true

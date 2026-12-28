@@ -2,8 +2,6 @@ package com.yomage.unbezel
 
 import android.content.Context
 import android.content.Intent
-import android.net.LocalSocket
-import android.net.LocalSocketAddress
 import android.os.Build
 import android.provider.Settings
 import android.util.Base64
@@ -17,6 +15,10 @@ import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -98,8 +100,11 @@ object EnhancedShellManager {
         Thread(r, "unbezel-enhanced-input").apply { isDaemon = true }
     }
     private val inputLock = Any()
-    private var inputSocket: LocalSocket? = null
+    private var inputSocket: Socket? = null
     private var inputWriter: BufferedWriter? = null
+
+    @Volatile
+    private var lastDaemonConnectError: String? = null
     private var modShift = false
     private var modCtrl = false
     private var modAlt = false
@@ -500,29 +505,53 @@ object EnhancedShellManager {
             return true to "增强模式已就绪（${if (uid == 0) "root" else "shell"} UID $uid），无线调试可关闭"
         }
 
-        val msg = "已发送启动命令但守护进程未响应，请重试"
+        val lastConnErr = lastDaemonConnectError?.takeIf { it.isNotBlank() }
+        val msg = if (lastConnErr != null) {
+            "已发送启动命令但守护进程未响应（$lastConnErr），请重试"
+        } else {
+            "已发送启动命令但守护进程未响应，请重试"
+        }
         UnbezelState.appendLog("warn", msg)
         updateStatus(true, EnhancedShellStage.WAITING_WIRELESS_DEBUG, -1, discovery?.pairingPort?.value, connectPort, msg)
         return false to msg
     }
 
-    internal fun buildDaemonLaunchCommand(apkPath: String, socketName: String, token: String): String {
+    internal fun buildDaemonLaunchCommand(apkPath: String, endpoint: String, token: String): String {
         val safeApk = shellQuote(apkPath)
-        val safeSocket = shellQuote(socketName)
         val safeToken = shellQuote(token)
+        val port = parseLoopbackTcpPort(endpoint)
+        val targetArgs = if (port != null) {
+            "--port $port"
+        } else {
+            "--socket ${shellQuote(endpoint)}"
+        }
         return "CLASSPATH=$safeApk nohup app_process /system/bin com.yomage.unbezel.UnbezelShellDaemon " +
-            "--socket $safeSocket --token $safeToken >/dev/null 2>&1 </dev/null & sleep 0.2"
+            "$targetArgs --token $safeToken >/data/local/tmp/unbezel_daemon.log 2>&1 </dev/null & sleep 0.3"
+    }
+
+    internal fun parseLoopbackTcpPort(endpoint: String): Int? {
+        val trimmed = endpoint.trim()
+        val rawPort = when {
+            trimmed.startsWith("tcp://", ignoreCase = true) -> trimmed.substringAfterLast(':')
+            trimmed.startsWith("127.0.0.1:") -> trimmed.substringAfterLast(':')
+            else -> return null
+        }
+        return rawPort.toIntOrNull()?.takeIf { it in 1..65535 }
     }
 
     private fun allocateFreshSocketSession(ctx: Context): Pair<String, String> {
-        val suffix = randomHex(8)
+        val port = runCatching {
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        }.getOrElse {
+            39000 + rng.nextInt(10000)
+        }
         val token = randomHex(24)
-        val socketName = "unbezel_shell_$suffix"
+        val endpoint = "tcp://127.0.0.1:$port"
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
-            putString(KEY_SOCKET_NAME, socketName)
+            putString(KEY_SOCKET_NAME, endpoint)
             putString(KEY_SOCKET_TOKEN, token)
         }
-        return socketName to token
+        return endpoint to token
     }
 
     private fun currentSocketSession(ctx: Context): Pair<String, String>? {
@@ -554,13 +583,30 @@ object EnhancedShellManager {
         callDaemon(ctx, JSONObject().apply { put("op", "shutdown") }, timeoutMs = 1_500)
     }
 
-    private fun callDaemon(ctx: Context, payload: JSONObject, timeoutMs: Int): JSONObject? {
-        val (socketName, token) = currentSocketSession(ctx) ?: return null
-        payload.put("token", token)
-        val sock = LocalSocket()
+    private fun openDaemonSocket(endpoint: String, timeoutMs: Int): Socket? {
+        val port = parseLoopbackTcpPort(endpoint) ?: run {
+            lastDaemonConnectError = "invalid daemon endpoint `$endpoint`"
+            return null
+        }
+        val sock = Socket()
         return try {
-            sock.connect(LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT))
+            sock.tcpNoDelay = true
+            sock.connect(InetSocketAddress("127.0.0.1", port), 1_500)
             sock.soTimeout = timeoutMs
+            lastDaemonConnectError = null
+            sock
+        } catch (t: Throwable) {
+            lastDaemonConnectError = "${t.javaClass.simpleName}: ${t.message}"
+            runCatching { sock.close() }
+            null
+        }
+    }
+
+    private fun callDaemon(ctx: Context, payload: JSONObject, timeoutMs: Int): JSONObject? {
+        val (endpoint, token) = currentSocketSession(ctx) ?: return null
+        payload.put("token", token)
+        val sock = openDaemonSocket(endpoint, timeoutMs) ?: return null
+        return try {
             val writer = BufferedWriter(OutputStreamWriter(sock.outputStream, Charsets.UTF_8))
             val reader = BufferedReader(InputStreamReader(sock.inputStream, Charsets.UTF_8))
             writer.write(payload.toString())
@@ -568,7 +614,8 @@ object EnhancedShellManager {
             writer.flush()
             val line = reader.readLine() ?: return null
             JSONObject(line)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            lastDaemonConnectError = "${t.javaClass.simpleName}: ${t.message}"
             null
         } finally {
             runCatching { sock.close() }
@@ -906,11 +953,9 @@ object EnhancedShellManager {
 
     private fun ensureInputSessionLocked(ctx: Context): BufferedWriter? {
         inputWriter?.let { return it }
-        val (socketName, token) = currentSocketSession(ctx) ?: return null
-        val sock = LocalSocket()
+        val (endpoint, token) = currentSocketSession(ctx) ?: return null
+        val sock = openDaemonSocket(endpoint, timeoutMs = 3_000) ?: return null
         return try {
-            sock.connect(LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT))
-            sock.soTimeout = 3_000
             val writer = BufferedWriter(OutputStreamWriter(sock.outputStream, Charsets.UTF_8))
             val reader = BufferedReader(InputStreamReader(sock.inputStream, Charsets.UTF_8))
             writer.write(

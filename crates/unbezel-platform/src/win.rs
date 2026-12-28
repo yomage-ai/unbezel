@@ -98,6 +98,7 @@ use crate::{
 };
 
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 const EDGE_STRIP_PX: i32 = 4;
 
 static ELEVATED_CLIENT: OnceLock<Mutex<Option<Arc<ElevatedPipeClient>>>> = OnceLock::new();
@@ -2050,6 +2051,11 @@ impl ClipboardBackend for WinClipboardBackend {
             }
             if cache.last_seen_seq == Some(seq) {
                 return Ok(cache.last_meta.clone());
+            }
+            if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+                cache.last_seen_seq = Some(seq);
+                cache.last_meta = None;
+                return Ok(None);
             }
             let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
             let has_png = self.png_format != 0 && IsClipboardFormatAvailable(self.png_format) != 0;
