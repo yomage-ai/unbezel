@@ -620,6 +620,38 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeAdbWirelessEx
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeRecordLog(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    level: JString<'_>,
+    subsystem: JString<'_>,
+    message: JString<'_>,
+) {
+    let level_s: String = if level.is_null() {
+        "info".to_owned()
+    } else {
+        env.get_string(&level).map_or_else(|_| "info".to_owned(), Into::into)
+    };
+    let subsystem_s: String = if subsystem.is_null() {
+        "android".to_owned()
+    } else {
+        env.get_string(&subsystem)
+            .map_or_else(|_| "android".to_owned(), Into::into)
+    };
+    let msg_s: String = if message.is_null() {
+        String::new()
+    } else {
+        env.get_string(&message).map_or_default(Into::into)
+    };
+    if msg_s.is_empty() {
+        return;
+    }
+    if let Ok(eng) = current_engine() {
+        eng.record_host_log(&level_s, &subsystem_s, &msg_s);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeShutdown(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,

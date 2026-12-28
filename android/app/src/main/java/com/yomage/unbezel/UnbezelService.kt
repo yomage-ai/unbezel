@@ -664,7 +664,7 @@ class UnbezelService : Service(), UnbezelCallback {
     }
 
     override fun onLog(level: String, message: String) {
-        UnbezelState.appendLog(level, message)
+        UnbezelState.appendLog(level, message, mirrorToNative = false)
         if (level == "error") {
             UnbezelState.emitNotice("error", message)
         }

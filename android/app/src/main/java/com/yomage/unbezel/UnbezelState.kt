@@ -245,7 +245,7 @@ object UnbezelState {
         _notices.tryEmit(notice)
     }
 
-    fun appendLog(level: String, msg: String) {
+    fun appendLog(level: String, msg: String, mirrorToNative: Boolean = true) {
         val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
         val entry = LogEntryItem(ts, level, msg)
         Log.i("Unbezel", "[$ts] [${level.uppercase(Locale.US)}] $msg")
@@ -255,6 +255,9 @@ object UnbezelState {
             logBuffer.toList()
         }
         _logs.value = updated
+        if (mirrorToNative) {
+            runCatching { UnbezelNative.nativeRecordLog(level, "android", msg) }
+        }
         notifyChanged()
     }
 

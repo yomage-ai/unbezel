@@ -166,6 +166,7 @@ pub struct MobileSpace {
     identity: NodeIdentity,
     space: PersonalSpace,
     live_targets: LiveTargets,
+    logs: Arc<UnbezelLogStore>,
     tx: mpsc::UnboundedSender<ActorCmd>,
     port: Arc<AtomicU16>,
 }
@@ -259,7 +260,7 @@ impl MobileSpace {
             node,
             identity: identity.clone(),
             port: port.clone(),
-            logs,
+            logs: Arc::clone(&logs),
             retry_listener: None,
             admissions: JoinSet::new(),
             hub,
@@ -297,9 +298,14 @@ impl MobileSpace {
             identity,
             space,
             live_targets,
+            logs,
             tx,
             port,
         })
+    }
+
+    pub fn record_log(&self, level: &str, subsystem: &str, message: impl Into<String>) {
+        self.logs.record(level, subsystem, message);
     }
 
     pub fn space(&self) -> PersonalSpace {

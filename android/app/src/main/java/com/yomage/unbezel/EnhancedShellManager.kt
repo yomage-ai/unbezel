@@ -58,16 +58,20 @@ data class EnhancedShellStatus(
             stage == EnhancedShellStage.UNSUPPORTED_API ->
                 "本机低于 Android 11，无线调试自启动需 Android 11+（支持 Root 一键启动）"
             stage == EnhancedShellStage.NEEDS_PAIRING ->
-                if (pairingPort != null) {
-                    "已发现配对端口 $pairingPort · 请在通知栏或下方输入 6 位配对码"
-                } else {
-                    "尚未配对 · 点击「去配对」在系统无线调试中配对一次即可"
+                when {
+                    !error.isNullOrBlank() -> error
+                    pairingPort != null ->
+                        "已发现配对端口 $pairingPort · 请保持系统弹窗打开并在通知栏输入 6 位配对码"
+                    else ->
+                        "尚未配对 · 点击「去配对」后在通知栏直接输入配对码（无需切换回本应用）"
                 }
             stage == EnhancedShellStage.WAITING_WIRELESS_DEBUG ->
-                if (connectPort != null) {
-                    "已配对 · 检测到无线调试端口 $connectPort，点击「一键启动」"
-                } else {
-                    "已配对 · 重启后打开一次系统「无线调试」即可自动拉起"
+                when {
+                    !error.isNullOrBlank() -> error
+                    connectPort != null ->
+                        "已配对 · 检测到无线调试端口 $connectPort，点击「一键启动」"
+                    else ->
+                        "已配对 · 重启后打开一次系统「无线调试」即可自动拉起"
                 }
             else -> error ?: "增强模式未就绪"
         }
@@ -294,18 +298,34 @@ object EnhancedShellManager {
                 return@execute
             }
 
-            val rawPair = UnbezelNative.nativeAdbWirelessPair(
-                host = "127.0.0.1",
-                port = port,
-                pairingCode = pairingCode.trim(),
-                pkcs8Der = keys.pkcs8Der,
-                certDer = keys.certDer,
-                adbPubKey = keys.adbPubKey,
+            val candidateHosts = buildCandidateHosts(
+                discoveredHost = discovery?.pairingHost?.value,
+                lanIp = runCatching { UnbezelNative.nativeDetectLanIp() }.getOrNull(),
             )
-            val pairObj = runCatching { JSONObject(rawPair) }.getOrNull()
-            if (pairObj == null || !pairObj.optBoolean("ok", false)) {
-                val err = pairObj?.optString("error").orEmpty().ifBlank { "配对失败，请核对端口与 6 位配对码" }
-                UnbezelState.appendLog("warn", "内置无线调试配对失败: $err")
+            var pairedOk = false
+            var lastRawErr = ""
+            for (host in candidateHosts) {
+                val rawPair = UnbezelNative.nativeAdbWirelessPair(
+                    host = host,
+                    port = port,
+                    pairingCode = pairingCode.trim(),
+                    pkcs8Der = keys.pkcs8Der,
+                    certDer = keys.certDer,
+                    adbPubKey = keys.adbPubKey,
+                )
+                val pairObj = runCatching { JSONObject(rawPair) }.getOrNull()
+                if (pairObj != null && pairObj.optBoolean("ok", false)) {
+                    pairedOk = true
+                    break
+                }
+                lastRawErr = pairObj?.optString("error").orEmpty().ifBlank { "配对失败，请核对端口与 6 位配对码" }
+                if (!isTcpConnectError(lastRawErr)) {
+                    break
+                }
+            }
+            if (!pairedOk) {
+                val err = formatWirelessPairError(port, lastRawErr)
+                UnbezelState.appendLog("warn", "内置无线调试配对失败(port=$port, hosts=$candidateHosts): $lastRawErr")
                 updateStatus(false, EnhancedShellStage.NEEDS_PAIRING, -1, discovery?.pairingPort?.value, discovery?.connectPort?.value, err)
                 onComplete(false, err)
                 return@execute
@@ -437,17 +457,33 @@ object EnhancedShellManager {
         val (socketName, token) = allocateFreshSocketSession(ctx)
         val launchCmd = buildDaemonLaunchCommand(ctx.applicationInfo.sourceDir, socketName, token)
 
-        val rawExec = UnbezelNative.nativeAdbWirelessExec(
-            host = "127.0.0.1",
-            port = connectPort,
-            pkcs8Der = keys.pkcs8Der,
-            certDer = keys.certDer,
-            command = launchCmd,
+        val candidateHosts = buildCandidateHosts(
+            discoveredHost = discovery?.connectHost?.value,
+            lanIp = runCatching { UnbezelNative.nativeDetectLanIp() }.getOrNull(),
         )
-        val execObj = runCatching { JSONObject(rawExec) }.getOrNull()
-        if (execObj == null || !execObj.optBoolean("ok", false)) {
-            val err = execObj?.optString("error").orEmpty().ifBlank { "连接无线调试端口失败" }
-            UnbezelState.appendLog("warn", "内置无线调试拉起守护进程失败: $err")
+        var execOk = false
+        var lastErr = ""
+        for (host in candidateHosts) {
+            val rawExec = UnbezelNative.nativeAdbWirelessExec(
+                host = host,
+                port = connectPort,
+                pkcs8Der = keys.pkcs8Der,
+                certDer = keys.certDer,
+                command = launchCmd,
+            )
+            val execObj = runCatching { JSONObject(rawExec) }.getOrNull()
+            if (execObj != null && execObj.optBoolean("ok", false)) {
+                execOk = true
+                break
+            }
+            lastErr = execObj?.optString("error").orEmpty().ifBlank { "连接无线调试端口失败" }
+            if (!isTcpConnectError(lastErr)) {
+                break
+            }
+        }
+        if (!execOk) {
+            val err = lastErr.ifBlank { "连接无线调试端口失败" }
+            UnbezelState.appendLog("warn", "内置无线调试拉起守护进程失败(port=$connectPort, hosts=$candidateHosts): $err")
             if (err.contains("鉴权失败") || err.contains("尚未配对")) {
                 setPaired(ctx, false)
                 updateStatus(false, EnhancedShellStage.NEEDS_PAIRING, -1, discovery?.pairingPort?.value, connectPort, err)
@@ -935,6 +971,32 @@ object EnhancedShellManager {
         val ok = obj.optString("outcome") == "completed" && obj.optInt("exit_code", -1) == 0
         val err = obj.optString("error").ifBlank { obj.optString("stderr") }
         return ok to if (ok) "" else err.ifBlank { "command exited with ${obj.optInt("exit_code", -1)}" }
+    }
+
+    internal fun buildCandidateHosts(discoveredHost: String?, lanIp: String?): List<String> {
+        val ordered = LinkedHashSet<String>()
+        LocalAdbDiscovery.normalizeIp(discoveredHost)?.let { ordered.add(it) }
+        ordered.add("127.0.0.1")
+        LocalAdbDiscovery.normalizeIp(lanIp)?.let { ordered.add(it) }
+        ordered.add("::1")
+        return ordered.toList()
+    }
+
+    internal fun isTcpConnectError(err: String): Boolean =
+        err.contains("Connection refused", ignoreCase = true) ||
+            err.contains("os error 111", ignoreCase = true) ||
+            err.contains("ECONNREFUSED", ignoreCase = true) ||
+            err.contains("连接无线调试配对端口") ||
+            err.contains("连接无线调试端口")
+
+    internal fun formatWirelessPairError(port: Int, rawError: String): String {
+        if (rawError.contains("Connection refused", ignoreCase = true) ||
+            rawError.contains("os error 111", ignoreCase = true) ||
+            rawError.contains("ECONNREFUSED", ignoreCase = true)
+        ) {
+            return "连接端口 $port 被拒绝：切换回本应用时系统会自动关闭配对弹窗并回收端口。请保持系统「使用配对码配对设备」弹窗打开，直接下拉通知栏输入（或用分屏/小窗）"
+        }
+        return rawError
     }
 
     internal fun shellQuote(raw: String): String =

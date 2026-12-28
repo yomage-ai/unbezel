@@ -281,4 +281,49 @@ class AndroidRemoteControlModeTest {
         // Null or empty config passes through untouched.
         assertArrayEquals(idr, DaemonVideoStreamer.prependConfigIfNeeded(null, idr))
     }
+
+    @Test
+    fun pairingNotificationReplyParsesCodeOnlyAndPortPlusCodeFormats() {
+        assertEquals(37891 to "123456", AdbPairingNotificationReceiver.parsePairingReplyInput("123456", 37891))
+        assertNull(AdbPairingNotificationReceiver.parsePairingReplyInput("123456", null))
+        assertEquals(37891 to "654321", AdbPairingNotificationReceiver.parsePairingReplyInput("37891 654321", null))
+        assertEquals(37891 to "654321", AdbPairingNotificationReceiver.parsePairingReplyInput("37891:654321", null))
+        assertEquals(37891 to "654321", AdbPairingNotificationReceiver.parsePairingReplyInput("192.168.2.162:37891 654321", null))
+        assertEquals(41234 to "987654", AdbPairingNotificationReceiver.parsePairingReplyInput("41234 987654", 37891))
+    }
+
+    @Test
+    fun localAdbDiscoveryMatchesIpv4AndIpv6AndPrefersIpv4() {
+        val localIps = setOf("127.0.0.1", "::1", "192.168.2.162", "fe80::1234")
+        assertEquals(
+            "192.168.2.162",
+            LocalAdbDiscovery.pickLocalHost(listOf("fe80::1234%wlan0", "192.168.2.162"), localIps),
+        )
+        assertEquals(
+            "fe80::1234",
+            LocalAdbDiscovery.pickLocalHost(listOf("fe80::1234%wlan0"), localIps),
+        )
+        assertNull(LocalAdbDiscovery.pickLocalHost(listOf("192.168.2.99"), localIps))
+    }
+
+    @Test
+    fun enhancedShellCandidateHostsAndConnectionRefusedErrorAreActionable() {
+        val hosts = EnhancedShellManager.buildCandidateHosts("192.168.2.162", "192.168.2.162")
+        assertEquals(listOf("192.168.2.162", "127.0.0.1", "::1"), hosts)
+
+        val formatted = EnhancedShellManager.formatWirelessPairError(
+            37891,
+            "连接无线调试配对端口 127.0.0.1:37891 失败: Connection refused (os error 111)",
+        )
+        assertTrue(formatted.contains("37891"))
+        assertTrue(formatted.contains("通知栏"))
+
+        val withErr = EnhancedShellStatus(
+            enabledByUser = true,
+            paired = false,
+            stage = EnhancedShellStage.NEEDS_PAIRING,
+            error = formatted,
+        )
+        assertEquals(formatted, withErr.summaryText)
+    }
 }

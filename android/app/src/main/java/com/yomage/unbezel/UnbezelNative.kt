@@ -100,4 +100,5 @@ object UnbezelNative {
         command: String
     ): String
     external fun nativeDetectLanIp(): String
+    external fun nativeRecordLog(level: String, subsystem: String, message: String)
 }

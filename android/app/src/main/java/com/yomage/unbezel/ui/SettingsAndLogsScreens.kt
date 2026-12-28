@@ -10,6 +10,9 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import android.content.pm.PackageManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -122,6 +125,15 @@ fun SettingsScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (!granted) {
+            onShowMessage("未授予通知权限：请开启通知权限（否则配对弹窗内无法从通知栏直接输入配对码），或使用分屏/小窗手动输入")
+        }
+        onEnhancedPrimaryAction()
     }
 
     val smsPermLauncher = rememberLauncherForActivityResult(
@@ -283,7 +295,21 @@ fun SettingsScreen(
                     }
                     if (enhancedMode) {
                         OutlinedButton(
-                            onClick = onEnhancedPrimaryAction,
+                            onClick = {
+                                if (enhancedStatus.stage == EnhancedShellStage.NEEDS_PAIRING &&
+                                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    if (enhancedStatus.stage == EnhancedShellStage.NEEDS_PAIRING &&
+                                        !NotificationManagerCompat.from(context).areNotificationsEnabled()
+                                    ) {
+                                        onShowMessage("检测到系统通知已关闭，建议开启通知权限以便直接在通知栏输入配对码")
+                                    }
+                                    onEnhancedPrimaryAction()
+                                }
+                            },
                             enabled = enhancedStatus.stage != EnhancedShellStage.STARTING,
                             shape = RoundedCornerShape(10.dp),
                         ) { Text(primaryLabel) }
@@ -540,16 +566,17 @@ fun SettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "在系统「开发者选项 → 无线调试 → 使用配对码配对设备」中查看本机端口与 6 位配对码，填入后即可自动配对并启动内置守护进程。",
+                        "注意：Android 离开系统「使用配对码配对设备」弹窗会立刻关闭该端口（报 Connection refused）。请优先点「去配对」后直接在通知栏输入；如需手动填写，请用分屏或悬浮小窗保持系统配对码弹窗打开。",
                         style = MaterialTheme.typography.bodySmall,
-                        color = UnbezelColors.muted,
+                        color = UnbezelColors.warnText,
                     )
                     OutlinedTextField(
                         value = manualPortInput,
                         onValueChange = { input ->
-                            manualPortInput = input.filter { it.isDigit() }.take(5)
+                            val afterColon = input.substringAfterLast(':', missingDelimiterValue = input)
+                            manualPortInput = afterColon.filter { it.isDigit() }.take(5)
                         },
-                        label = { Text("配对端口（例如 37891）") },
+                        label = { Text("配对端口（支持直接粘贴 IP:端口）") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )

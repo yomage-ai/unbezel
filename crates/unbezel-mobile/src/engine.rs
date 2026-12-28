@@ -408,6 +408,13 @@ impl MobileEngine {
         self.bridge.set_enhanced_mode_ready(ready);
     }
 
+    /// Mirrors a privacy-safe host-side operational log (e.g. Android pairing/accessibility status)
+    /// into the runtime's bounded [`UnbezelLogStore`] so remote `unbezel_logs` / `ctl logs` can
+    /// diagnose mobile-side issues directly.
+    pub fn record_host_log(&self, level: &str, subsystem: &str, message: &str) {
+        self.personal.record_log(level, subsystem, message);
+    }
+
     /// Reports the screen as it is now, after the device was turned, folded, or its
     /// screen went on or off.
     pub fn set_screen(&self, display: DisplaySpec, active: bool) -> Result<(), String> {
