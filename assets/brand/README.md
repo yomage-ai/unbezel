@@ -1,5 +1,7 @@
 # Unbezel · Leap
 
+品牌图形及其平台副本单独授权。使用前请阅读[素材许可](BRAND-LICENSE.txt)与[品牌政策](../../TRADEMARK.md)。生成脚本仍适用[项目许可](../../LICENSE)。
+
 [打开离线预览](index.html) · [横排标志](logo/horizontal.svg) · [图形标志](logo/symbol.svg) · [GitHub 封面](social/github.png)
 
 ![Unbezel](social/github.png)

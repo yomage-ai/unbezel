@@ -67,6 +67,7 @@ echo "[2/3] Assembling ${APP_DIR}..."
 cp "${BIN_DIR}/unbezel-app" "${APP_DIR}/Contents/MacOS/Unbezel"
 cp "${BIN_DIR}/unbezel-cli" "${APP_DIR}/Contents/MacOS/unbezel-cli"
 strip "${APP_DIR}/Contents/MacOS/Unbezel" "${APP_DIR}/Contents/MacOS/unbezel-cli"
+cp LICENSE NOTICE assets/brand/BRAND-LICENSE.txt "${APP_DIR}/Contents/Resources/"
 cp assets/brand/desktop/unbezel.icns "${APP_DIR}/Contents/Resources/unbezel.icns"
 
 cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
@@ -98,6 +99,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright © 2026 Shanghai Yomage Intelligent Technology Co., Ltd.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Unbezel uses the local network (mDNS + QUIC) to discover and connect your nearby computers.</string>
   <key>NSBonjourServices</key>

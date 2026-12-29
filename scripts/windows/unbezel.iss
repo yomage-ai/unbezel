@@ -59,6 +59,9 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Name: "addtopath"; Description: "Add Unbezel CLI (unbezel-cli) to system PATH"; GroupDescription: "Additional options:"
 
 [Files]
+Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\BRAND-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\unbezel-app.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\unbezel-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 

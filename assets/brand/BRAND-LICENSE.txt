@@ -1,0 +1,30 @@
+Unbezel Leap Artwork License
+Copyright 2026 Shanghai Yomage Intelligent Technology Co., Ltd.
+
+This license covers the Unbezel Leap symbol, wordmark, logo lockups,
+app and tray icons, favicons, avatars and social graphics in assets/brand,
+including their embedded, exported and platform-specific copies. It covers
+the artwork in Android's drawable/unbezel_logo.xml, drawable/unbezel_foreground.xml
+and mipmap*/unbezel.* resources and the iOS AppIcon and UnbezelLogo asset sets.
+It does not cover build scripts, general UI code or unrelated illustrations.
+
+The artwork is excluded from the project's MPL-2.0 license. Shanghai Yomage
+Intelligent Technology Co., Ltd. grants permission, free of charge, to reproduce
+and display it:
+
+* in copies and forks of the source tree, including public development forks,
+  when retained as upstream assets with this license;
+* in local, internal and CI builds for use, testing or contribution;
+* in unmodified official releases redistributed with their original notices;
+* in accurate reporting, reviews, tutorials, documentation and screenshots
+  identifying Unbezel, including commercial publications.
+
+Proportional scaling and format conversion are permitted for those purposes.
+Do not imply official sponsorship or endorsement. To distribute a modified
+product under this permission, replace the artwork with your own branding.
+Other uses of the artwork as product or service branding require separate
+permission. All other rights in the artwork are reserved.
+
+This license does not restrict rights under applicable law, rights already
+granted, or use of the separately licensed code. For permission requests,
+contact the maintainers via https://github.com/yomage-ai/unbezel/issues.

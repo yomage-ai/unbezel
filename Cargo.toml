@@ -27,8 +27,8 @@ members = [
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/unbezel/unbezel"
+license = "MPL-2.0"
+repository = "https://github.com/yomage-ai/unbezel"
 
 [workspace.dependencies]
 base64 = "0.22"

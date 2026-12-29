@@ -14,6 +14,9 @@
 		B10000020000000000000005 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000005 /* ContentView.swift */; };
 		B10000020000000000000008 /* SmsOtpIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000008 /* SmsOtpIntent.swift */; };
 		B10000020000000000000006 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000006 /* Assets.xcassets */; };
+		B1CE00000000000000000000 /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = A1CE00000000000000000000 /* LICENSE */; };
+		B1CE00000000000000000001 /* NOTICE in Resources */ = {isa = PBXBuildFile; fileRef = A1CE00000000000000000001 /* NOTICE */; };
+		B1CE00000000000000000002 /* BRAND-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = A1CE00000000000000000002 /* BRAND-LICENSE.txt */; };
 		B10000030000000000000001 /* UnbezelCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000030000000000000001 /* UnbezelCore.xcframework */; };
 		B10000020000000000000009 /* ShareOutbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000009 /* ShareOutbox.swift */; };
 		B10000020000000000000010 /* TableUploads.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000010 /* TableUploads.swift */; };
@@ -63,6 +66,9 @@
 		A10000020000000000000005 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		A10000020000000000000008 /* SmsOtpIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmsOtpIntent.swift; sourceTree = "<group>"; };
 		A10000020000000000000006 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A1CE00000000000000000000 /* LICENSE */ = {isa = PBXFileReference; lastKnownFileType = text; path = "../../LICENSE"; sourceTree = "<group>"; };
+		A1CE00000000000000000001 /* NOTICE */ = {isa = PBXFileReference; lastKnownFileType = text; path = "../../NOTICE"; sourceTree = "<group>"; };
+		A1CE00000000000000000002 /* BRAND-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "../../assets/brand/BRAND-LICENSE.txt"; sourceTree = "<group>"; };
 		A10000020000000000000007 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A10000030000000000000001 /* UnbezelCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = UnbezelCore.xcframework; path = Frameworks/UnbezelCore.xcframework; sourceTree = "<group>"; };
 		A10000020000000000000009 /* ShareOutbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareOutbox.swift; sourceTree = "<group>"; };
@@ -121,6 +127,9 @@
 				A10000020000000000000005 /* ContentView.swift */,
 				A10000020000000000000008 /* SmsOtpIntent.swift */,
 				A10000020000000000000006 /* Assets.xcassets */,
+				A1CE00000000000000000000 /* LICENSE */,
+				A1CE00000000000000000001 /* NOTICE */,
+				A1CE00000000000000000002 /* BRAND-LICENSE.txt */,
 				A10000020000000000000007 /* Info.plist */,
 				A10000020000000000000009 /* ShareOutbox.swift */,
 				A10000020000000000000010 /* TableUploads.swift */,
@@ -246,6 +255,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				B10000020000000000000006 /* Assets.xcassets in Resources */,
+				B1CE00000000000000000000 /* LICENSE in Resources */,
+				B1CE00000000000000000001 /* NOTICE in Resources */,
+				B1CE00000000000000000002 /* BRAND-LICENSE.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

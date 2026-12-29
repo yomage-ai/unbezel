@@ -45,7 +45,18 @@ val resolvedVersionCode = resolveVersionCode(resolvedVersionName)
 val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
 val hasReleaseKeystore = releaseKeystorePath.isNotEmpty() && File(releaseKeystorePath).isFile
 
+val syncUnbezelLicenses by tasks.registering(Sync::class) {
+    from(rootProject.file("..")) {
+        include("LICENSE", "NOTICE")
+    }
+    from(rootProject.file("../assets/brand/BRAND-LICENSE.txt"))
+    into(layout.buildDirectory.dir("generated/unbezelLicenses"))
+}
+
+tasks.named("preBuild") { dependsOn(syncUnbezelLicenses) }
+
 android {
+    sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/unbezelLicenses"))
     namespace = "com.yomage.unbezel"
     compileSdk = 36
 

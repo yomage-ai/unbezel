@@ -1,5 +1,7 @@
 # Unbezel
 
+[MPL-2.0](LICENSE) · [品牌使用](TRADEMARK.md) · [参与贡献](CONTRIBUTING.md) · [CLA](CLA.md) · [安全政策](SECURITY.md)
+
 **One device. Control them all.** 从一台设备，操作你的所有设备。
 
 用一套键鼠操作 Mac 和 Windows，在电脑和手机之间复制文字、传文件。想让几个人自己来拿文件，可以放到「共享茶几」。Unbezel 开源，设备通过局域网直连，无需账号。
@@ -133,3 +135,11 @@ unbezel/
 在 macOS 或 Linux 上运行 `bash scripts/gate.sh`，在 Windows 上运行 `.\scripts\gate.ps1`。先准备 Rust、Python 3 和 Java（CI 使用 Java 21）。脚本依次运行 USP 形式化验证、Clippy、工作区测试和发布性能检查。首次运行会下载并校验 TLC，离线配置见[验证说明](formal/usp/README.md)。
 
 PR、合入 `main` 和发布流程都会运行 [USP 验证工作流](.github/workflows/usp.yml)。发布构建和单独的 TestFlight 上传依赖验证成功。
+
+## 许可、商业边界与品牌
+
+除另有标注外，本仓库中的 Unbezel 代码与文档按 [Mozilla Public License 2.0（MPL-2.0）](LICENSE) 发布，允许商用、修改、再分发和自建中继；对外分发对受许可源文件的修改时，须按 MPL-2.0 条款提供对应文件的源码并保留适用的[归属声明](NOTICE)。历史版本请以对应版本的许可为准。
+
+**开源与商业边界（Open-Core）**：本仓库按 MPL-2.0 开放个人跨端客户端、统一工作空间、USP 串流、共享茶几、CLI/MCP 及基础可自建中继；未来由 Shanghai Yomage Intelligent Technology Co., Ltd. 提供的官方 **Unbezel Cloud** 托管与调度控制面，以及面向团队与企业的 **Unbezel Pro / Enterprise**（集中管控台、设备池调度、SSO/RBAC、AI Agent 审计与合规、商业双授权等）将作为独立闭源商业产品提供，开源本地能力不受此限制。
+
+外部贡献者提交 PR 须签署 [CLA](CLA.md)；如发现安全漏洞，请按 [安全政策](SECURITY.md) 私密披露。Leap 标志、应用图标及其平台副本适用[独立的素材许可](assets/brand/BRAND-LICENSE.txt)。发布衍生产品前请阅读[品牌政策](TRADEMARK.md)并核对[第三方许可](THIRD_PARTY_NOTICES.md)。

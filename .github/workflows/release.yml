@@ -205,6 +205,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target\release\unbezel-app.exe "$stage\unbezel-app.exe"
           Copy-Item target\release\unbezel-cli.exe "$stage\unbezel-cli.exe"
+          Copy-Item -Path LICENSE, NOTICE, assets/brand/BRAND-LICENSE.txt -Destination $stage
           $zip = Join-Path $outDir "Unbezel-$version-windows-x86_64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
