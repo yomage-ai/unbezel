@@ -29,6 +29,9 @@ pub struct EdgeResistanceConfig {
     pub lock_on_fullscreen: bool,
     /// Holding this modifier bypasses dwell resistance and fullscreen edge lock.
     pub bypass_modifier: Option<KeyCode>,
+    /// Optional modifier key that temporarily resolves a `Physical` peer edge push as
+    /// `CrossingMode::SlideScreen` in `Desk` mode without mutating saved peer settings.
+    pub slide_override_modifier: Option<KeyCode>,
 }
 
 impl Default for EdgeResistanceConfig {
@@ -40,6 +43,7 @@ impl Default for EdgeResistanceConfig {
             reverse_reentry_cooldown_ms: DEFAULT_REVERSE_REENTRY_COOLDOWN_MS,
             lock_on_fullscreen: true,
             bypass_modifier: Some(KeyCode::AltLeft),
+            slide_override_modifier: None,
         }
     }
 }
@@ -85,6 +89,10 @@ impl EdgeResistanceTracker {
     pub fn set_dwell_ms(&mut self, dwell_ms: u64) {
         self.config.dwell_ms = dwell_ms;
         self.pushing = None;
+    }
+
+    pub fn set_slide_override_modifier(&mut self, modifier: Option<KeyCode>) {
+        self.config.slide_override_modifier = modifier;
     }
 
     pub fn reset_push(&mut self) {

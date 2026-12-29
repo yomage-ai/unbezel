@@ -11,4 +11,6 @@ pub enum CoreError {
     InvalidDisplay(DeviceId),
     #[error("device `{0}` cannot receive input focus because it is offline or non-control")]
     DeviceNotFocusable(DeviceId),
+    #[error("device `{0}` has an invalid proportional edge portal slot")]
+    InvalidPortalSlot(DeviceId),
 }

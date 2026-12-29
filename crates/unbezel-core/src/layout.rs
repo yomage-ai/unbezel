@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
 
-use unbezel_proto::{DeviceId, DeviceInfo, DisplaySpec, Edge};
+use unbezel_proto::{DeviceId, DeviceInfo, DisplaySpec, Edge, EdgePortalSlot};
 
 use crate::error::CoreError;
+
+/// Proportional edge portal segment `[start_ratio, end_ratio]` (`0.0..=1.0`, non-empty)
+/// binding a `SlideScreen` peer to a sub-segment of a host's edge.
+pub type PortalSlot = EdgePortalSlot;
 
 /// Maximum millimeter gap tolerated between two adjacent screen seams.
 pub const SEAM_EPSILON_MM: f32 = 2.0;
@@ -366,12 +370,13 @@ pub struct CrossingMatch {
     pub entry_y_px: f32,
 }
 
-/// Physical millimeter topology of all devices on the desk.
+/// Physical millimeter topology of all devices on the desk, plus proportional edge portal slots.
 #[derive(Debug, Clone, Default)]
 pub struct SpaceLayout {
     devices: BTreeMap<DeviceId, PlacedDevice>,
     blocked: std::collections::BTreeSet<DeviceId>,
     asleep: std::collections::BTreeSet<DeviceId>,
+    portal_slots: BTreeMap<(DeviceId, DeviceId), PortalSlot>,
 }
 
 impl SpaceLayout {
@@ -401,6 +406,106 @@ impl SpaceLayout {
 
     pub fn is_asleep(&self, id: &DeviceId) -> bool {
         !self.asleep.is_empty() && self.asleep.contains(id)
+    }
+
+    /// Binds `target_id` to a proportional sub-segment `[start_ratio, end_ratio]` along one of
+    /// `host_id`'s four edges without requiring physical millimeter adjacency or triggering
+    /// millimeter overlap conflicts.
+    pub fn set_portal_slot(
+        &mut self,
+        host_id: &DeviceId,
+        target_id: &DeviceId,
+        slot: PortalSlot,
+    ) -> Result<PortalSlot, CoreError> {
+        if !self.devices.contains_key(host_id) {
+            return Err(CoreError::DeviceNotFound(host_id.clone()));
+        }
+        if !self.devices.contains_key(target_id) {
+            return Err(CoreError::DeviceNotFound(target_id.clone()));
+        }
+        if host_id == target_id {
+            return Err(CoreError::InvalidPortalSlot(target_id.clone()));
+        }
+        let normalized = slot
+            .normalized()
+            .ok_or_else(|| CoreError::InvalidPortalSlot(target_id.clone()))?;
+        self.portal_slots
+            .insert((host_id.clone(), target_id.clone()), normalized);
+        Ok(normalized)
+    }
+
+    /// Removes any proportional portal slot binding between `host_id` and `target_id`.
+    pub fn remove_portal_slot(
+        &mut self,
+        host_id: &DeviceId,
+        target_id: &DeviceId,
+    ) -> Option<PortalSlot> {
+        if self.portal_slots.is_empty() {
+            return None;
+        }
+        self.portal_slots.remove(&(host_id.clone(), target_id.clone()))
+    }
+
+    /// Returns the proportional edge portal slot binding `(host_id, target_id)`, if configured.
+    pub fn portal_slot(&self, host_id: &DeviceId, target_id: &DeviceId) -> Option<PortalSlot> {
+        if self.portal_slots.is_empty() {
+            return None;
+        }
+        self.portal_slots
+            .get(&(host_id.clone(), target_id.clone()))
+            .copied()
+    }
+
+    /// Returns `true` when `target_id` is bound to a proportional edge portal slot on `host_id`.
+    pub fn has_portal_slot(&self, host_id: &DeviceId, target_id: &DeviceId) -> bool {
+        self.portal_slot(host_id, target_id).is_some()
+    }
+
+    /// Returns all proportional edge portal slots registered on `host_id`.
+    pub fn portal_slots_for_host(&self, host_id: &DeviceId) -> Vec<(DeviceId, PortalSlot)> {
+        self.portal_slots
+            .iter()
+            .filter(|((h, _), _)| h == host_id)
+            .map(|((_, t), slot)| (t.clone(), *slot))
+            .collect()
+    }
+
+    /// Returns all proportional edge portal slots on `(host_id, edge)`, sorted by `(start_ratio, target)`.
+    pub fn portal_slots_on_edge(
+        &self,
+        host_id: &DeviceId,
+        edge: Edge,
+    ) -> Vec<(DeviceId, PortalSlot)> {
+        let mut list: Vec<(DeviceId, PortalSlot)> = self
+            .portal_slots
+            .iter()
+            .filter(|((h, _), slot)| h == host_id && slot.edge == edge)
+            .map(|((_, t), slot)| (t.clone(), *slot))
+            .collect();
+        list.sort_by(|(id_a, a), (id_b, b)| {
+            a.start_ratio
+                .total_cmp(&b.start_ratio)
+                .then_with(|| a.end_ratio.total_cmp(&b.end_ratio))
+                .then_with(|| id_a.cmp(id_b))
+        });
+        list
+    }
+
+    /// Evenly redistributes all existing portal slots bound on `(host_id, edge)` across `[0.0, 1.0]`.
+    pub fn redistribute_portal_slots_evenly(
+        &mut self,
+        host_id: &DeviceId,
+        edge: Edge,
+    ) -> Vec<(DeviceId, PortalSlot)> {
+        let existing = self.portal_slots_on_edge(host_id, edge);
+        let new_slots = PortalSlot::split_even(edge, existing.len());
+        let mut updated = Vec::with_capacity(existing.len());
+        for ((target_id, _), slot) in existing.into_iter().zip(new_slots) {
+            self.portal_slots
+                .insert((host_id.clone(), target_id.clone()), slot);
+            updated.push((target_id, slot));
+        }
+        updated
     }
 
     pub fn add_device(&mut self, placed: PlacedDevice) -> Result<(), CoreError> {
@@ -518,6 +623,8 @@ impl SpaceLayout {
     pub fn remove_device(&mut self, id: &DeviceId) -> Option<PlacedDevice> {
         self.blocked.remove(id);
         self.asleep.remove(id);
+        self.portal_slots
+            .retain(|(host, target), _| host != id && target != id);
         self.devices.remove(id)
     }
 
@@ -580,7 +687,8 @@ impl SpaceLayout {
     }
 
     /// Resolves whether crossing `exit_edge` of `from_id` at `(cursor_x_px, cursor_y_px)`
-    /// physically hits an adjacent `Control` device.
+    /// hits an adjacent `Control` device, transparently bridging across asleep, blocked, or
+    /// absent intermediate nodes in chained topologies (`local <-> A <-> B`).
     pub fn find_crossing(
         &self,
         from_id: &DeviceId,
@@ -588,114 +696,315 @@ impl SpaceLayout {
         cursor_x_px: f32,
         cursor_y_px: f32,
     ) -> Option<CrossingMatch> {
-        if self.is_blocked(from_id) { return None; }
+        self.find_crossing_with_bridge(from_id, exit_edge, cursor_x_px, cursor_y_px, |_| true)
+    }
+
+    /// Resolves a screen-edge crossing along `exit_edge` from `from_id`, consulting
+    /// `is_available` for target eligibility and transparently bridging across offline, asleep,
+    /// blocked, or absent intermediate devices in chained topologies (`local <-> A <-> B`).
+    pub fn find_crossing_with_bridge(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+        is_available: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<CrossingMatch> {
+        self.find_crossing_inner(from_id, exit_edge, cursor_x_px, cursor_y_px, false, is_available)
+    }
+
+    /// Variant of [`Self::find_crossing_with_bridge`] that also considers asleep peers (used for
+    /// deliberate slide-in / wake-on-slide triggers, never passive physical cursor crossings).
+    pub fn find_crossing_including_asleep(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+        is_available: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<CrossingMatch> {
+        self.find_crossing_inner(from_id, exit_edge, cursor_x_px, cursor_y_px, true, is_available)
+    }
+
+    fn find_crossing_inner(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+        allow_asleep: bool,
+        mut is_available: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<CrossingMatch> {
+        if self.is_blocked(from_id) {
+            return None;
+        }
         let from = self.devices.get(from_id)?;
         if !from.contains_pixel(cursor_x_px, cursor_y_px) {
             return None;
         }
         let (gx_mm, gy_mm) = from.pixel_to_global_mm(cursor_x_px, cursor_y_px);
 
-        let mut best: Option<(f32, CrossingMatch)> = None;
+        // Phase 1: Direct adjacent neighbor touching `from` on `exit_edge`.
+        if let Some(direct) = self.find_direct_available_crossing(
+            from,
+            from_id,
+            exit_edge,
+            gx_mm,
+            gy_mm,
+            allow_asleep,
+            &mut is_available,
+        ) {
+            return Some(direct);
+        }
 
-        for candidate in self.devices.values() {
-            if candidate.info.id == *from_id || !candidate.info.role.accepts_edge_crossing()
-                || self.is_blocked(&candidate.info.id)
-                || self.is_asleep(&candidate.info.id)
+        // Phase 2: Chain bridge across unavailable (offline/asleep/blocked/non-control) placed
+        // intermediate nodes along `exit_edge`. Strictly monotonic progress prevents cycles with
+        // zero heap allocations.
+        let mut cur = from;
+        for _ in 0..self.devices.len() {
+            let mut next_mid: Option<(f32, &PlacedDevice)> = None;
+            for cand in self.devices.values() {
+                if cand.info.id == cur.info.id
+                    || cand.info.id == *from_id
+                    || self.is_candidate_open(cand, allow_asleep, &mut is_available)
+                {
+                    continue;
+                }
+                let gap = seam_gap_mm(cur, cand, exit_edge);
+                if gap > SEAM_EPSILON_MM
+                    || !advances_along_edge(cur, cand, exit_edge)
+                    || !covers_perp_coord(cand, exit_edge, gx_mm, gy_mm)
+                {
+                    continue;
+                }
+                if next_mid.is_none_or(|(best_gap, _)| gap < best_gap) {
+                    next_mid = Some((gap, cand));
+                }
+            }
+            let Some((_, mid)) = next_mid else {
+                break;
+            };
+            cur = mid;
+            if let Some(bridged) = self.find_direct_available_crossing(
+                cur,
+                from_id,
+                exit_edge,
+                gx_mm,
+                gy_mm,
+                allow_asleep,
+                &mut is_available,
+            ) {
+                return Some(bridged);
+            }
+        }
+
+        // Phase 3: Absent intermediate node bridge-collapse — when an intermediate node was
+        // removed or never registered in `SpaceLayout`, bridge to the nearest available device
+        // strictly beyond `exit_edge` covering `(gx_mm, gy_mm)`, without leapfrogging any
+        // available direct neighbor whose perpendicular span already covers the candidate.
+        let mut best_gap_match: Option<(f32, CrossingMatch)> = None;
+        for cand in self.devices.values() {
+            if cand.info.id == *from_id
+                || !self.is_candidate_open(cand, allow_asleep, &mut is_available)
             {
                 continue;
             }
-
-            let seam_gap = match exit_edge {
-                Edge::Right => (candidate.left_mm() - from.right_mm()).abs(),
-                Edge::Left => (from.left_mm() - candidate.right_mm()).abs(),
-                Edge::Bottom => (candidate.top_mm() - from.bottom_mm()).abs(),
-                Edge::Top => (from.top_mm() - candidate.bottom_mm()).abs(),
-            };
-
-            if seam_gap > SEAM_EPSILON_MM {
+            let gap = directed_gap_mm(from, cand, exit_edge);
+            if gap <= SEAM_EPSILON_MM || !covers_perp_coord(cand, exit_edge, gx_mm, gy_mm) {
                 continue;
             }
-
-            let overlaps_span = if exit_edge.is_horizontal_crossing() {
-                gy_mm >= candidate.top_mm() - SEAM_EPSILON_MM
-                    && gy_mm <= candidate.bottom_mm() + SEAM_EPSILON_MM
-            } else {
-                gx_mm >= candidate.left_mm() - SEAM_EPSILON_MM
-                    && gx_mm <= candidate.right_mm() + SEAM_EPSILON_MM
-            };
-
-            if !overlaps_span {
+            // Do not leapfrog over an available direct neighbor that already sits in front of `cand`.
+            let shadowed_by_direct = self.devices.values().any(|direct| {
+                direct.info.id != *from_id
+                    && direct.info.id != cand.info.id
+                    && seam_gap_mm(from, direct, exit_edge) <= SEAM_EPSILON_MM
+                    && self.is_candidate_open(direct, allow_asleep, &mut is_available)
+                    && perp_spans_overlap(direct, cand, exit_edge)
+            });
+            if shadowed_by_direct {
                 continue;
             }
-
-            let entry_edge = exit_edge.opposite();
-            let (entry_x_mm, entry_y_mm) = match exit_edge {
-                Edge::Right => (
-                    candidate.left_mm(),
-                    gy_mm.clamp(candidate.top_mm(), candidate.bottom_mm()),
-                ),
-                Edge::Left => (
-                    candidate.right_mm(),
-                    gy_mm.clamp(candidate.top_mm(), candidate.bottom_mm()),
-                ),
-                Edge::Bottom => (
-                    gx_mm.clamp(candidate.left_mm(), candidate.right_mm()),
-                    candidate.top_mm(),
-                ),
-                Edge::Top => (
-                    gx_mm.clamp(candidate.left_mm(), candidate.right_mm()),
-                    candidate.bottom_mm(),
-                ),
+            let Some(matched) = build_crossing_match(cand, exit_edge, gx_mm, gy_mm) else {
+                continue;
             };
+            if best_gap_match
+                .as_ref()
+                .is_none_or(|(best_gap, _)| gap < *best_gap)
+            {
+                best_gap_match = Some((gap, matched));
+            }
+        }
+        best_gap_match.map(|(_, m)| m)
+    }
 
-            let (mut entry_x_px, mut entry_y_px) =
-                candidate.global_mm_to_pixel(entry_x_mm, entry_y_mm);
-
-            if !candidate.contains_pixel(entry_x_px, entry_y_px) {
+    #[allow(clippy::too_many_arguments)]
+    fn find_direct_available_crossing(
+        &self,
+        anchor: &PlacedDevice,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        gx_mm: f32,
+        gy_mm: f32,
+        allow_asleep: bool,
+        is_available: &mut impl FnMut(&DeviceId) -> bool,
+    ) -> Option<CrossingMatch> {
+        let mut best: Option<(f32, CrossingMatch)> = None;
+        for candidate in self.devices.values() {
+            if candidate.info.id == anchor.info.id
+                || candidate.info.id == *from_id
+                || !self.is_candidate_open(candidate, allow_asleep, is_available)
+            {
                 continue;
             }
-            let max_x = (candidate.info.display.pixel_width.saturating_sub(1)) as f32;
-            let max_y = (candidate.info.display.pixel_height.saturating_sub(1)) as f32;
-            match entry_edge {
-                Edge::Left => entry_x_px = ENTRY_INSET_PX.min(max_x),
-                Edge::Right => entry_x_px = (max_x - ENTRY_INSET_PX).max(0.0),
-                Edge::Top => entry_y_px = ENTRY_INSET_PX.min(max_y),
-                Edge::Bottom => entry_y_px = (max_y - ENTRY_INSET_PX).max(0.0),
-            }
-
-            if !candidate.contains_pixel(entry_x_px, entry_y_px) {
+            let seam_gap = seam_gap_mm(anchor, candidate, exit_edge);
+            if seam_gap > SEAM_EPSILON_MM
+                || !covers_perp_coord(candidate, exit_edge, gx_mm, gy_mm)
+            {
                 continue;
             }
-            let matched = CrossingMatch {
-                target_device: candidate.info.id.clone(),
-                entry_edge,
-                entry_x_mm,
-                entry_y_mm,
-                entry_x_px,
-                entry_y_px,
+            let Some(matched) = build_crossing_match(candidate, exit_edge, gx_mm, gy_mm) else {
+                continue;
             };
-
             if best.as_ref().is_none_or(|(gap, _)| seam_gap < *gap) {
                 best = Some((seam_gap, matched));
             }
         }
-
         best.map(|(_, m)| m)
     }
 
+    fn is_candidate_open(
+        &self,
+        candidate: &PlacedDevice,
+        allow_asleep: bool,
+        is_available: &mut impl FnMut(&DeviceId) -> bool,
+    ) -> bool {
+        candidate.info.role.accepts_edge_crossing()
+            && !self.is_blocked(&candidate.info.id)
+            && (allow_asleep || !self.is_asleep(&candidate.info.id))
+            && is_available(&candidate.info.id)
+    }
+
+    /// Resolves a proportional edge portal slot crossing on `(from_id, exit_edge)` at
+    /// `(cursor_x_px, cursor_y_px)` for awake peers matching `predicate`.
+    pub fn find_portal_crossing(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+        predicate: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<(CrossingMatch, PortalSlot)> {
+        self.find_portal_crossing_inner(from_id, exit_edge, cursor_x_px, cursor_y_px, false, predicate)
+    }
+
+    /// Variant of [`Self::find_portal_crossing`] that also considers asleep peers (for wake-on-slide).
+    pub fn find_portal_crossing_including_asleep(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+        predicate: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<(CrossingMatch, PortalSlot)> {
+        self.find_portal_crossing_inner(from_id, exit_edge, cursor_x_px, cursor_y_px, true, predicate)
+    }
+
+    fn find_portal_crossing_inner(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+        allow_asleep: bool,
+        mut predicate: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<(CrossingMatch, PortalSlot)> {
+        if self.portal_slots.is_empty() || self.is_blocked(from_id) {
+            return None;
+        }
+        let from = self.devices.get(from_id)?;
+        if !from.contains_pixel(cursor_x_px, cursor_y_px) {
+            return None;
+        }
+        let (mx, my, mw, mh) = monitor_rect_containing(from, cursor_x_px, cursor_y_px);
+        let ratio = if exit_edge.is_horizontal_crossing() {
+            ((cursor_y_px - my) / (mh - 1.0).max(1.0)).clamp(0.0, 1.0)
+        } else {
+            ((cursor_x_px - mx) / (mw - 1.0).max(1.0)).clamp(0.0, 1.0)
+        };
+
+        // Rank: (partition_tier: 0 = half-open exact, 1 = closed boundary fallback;
+        //        dist_to_midpoint; slot_span; target_id)
+        let mut best: Option<(u8, f32, f32, CrossingMatch, PortalSlot)> = None;
+        for ((host, target), &slot) in &self.portal_slots {
+            if host != from_id || slot.edge != exit_edge || target == from_id {
+                continue;
+            }
+            let tier = if slot.contains_ratio_partition(ratio) {
+                0_u8
+            } else if slot.contains_ratio(ratio) {
+                1_u8
+            } else {
+                continue;
+            };
+            let Some(cand) = self.devices.get(target) else {
+                continue;
+            };
+            if !self.is_candidate_open(cand, allow_asleep, &mut predicate) {
+                continue;
+            }
+            let local_frac = ((ratio - slot.start_ratio) / slot.span().max(f32::EPSILON)).clamp(0.0, 1.0);
+            let matched = build_portal_crossing_match(cand, exit_edge, local_frac);
+            let dist = (ratio - slot.midpoint()).abs();
+            let span = slot.span();
+            let better = best.as_ref().is_none_or(|(b_tier, b_dist, b_span, b_match, _)| {
+                tier < *b_tier
+                    || (tier == *b_tier
+                        && (dist < *b_dist - f32::EPSILON
+                            || ((dist - *b_dist).abs() <= f32::EPSILON
+                                && (span < *b_span - f32::EPSILON
+                                    || ((span - *b_span).abs() <= f32::EPSILON
+                                        && matched.target_device < b_match.target_device)))))
+            });
+            if better {
+                best = Some((tier, dist, span, matched, slot));
+            }
+        }
+        best.map(|(_, _, _, matched, slot)| (matched, slot))
+    }
+
     /// Fallback edge-crossing lookup for `SlideScreen` peers (such as compact phones docked along
-    /// a wide or tall desktop monitor).
-    ///
-    /// When [`Self::find_crossing`] finds no exact physical-span hit at `(cursor_x_px, cursor_y_px)`,
-    /// this matches the nearest adjacent candidate along `exit_edge` whose `predicate` returns
-    /// `true`, allowing pushing anywhere along the docked screen edge to reveal a slide drawer
-    /// while preserving exact physical spans whenever multiple peers share an edge.
+    /// a wide or tall desktop monitor), including transparent bridge-collapse across offline or
+    /// absent intermediate nodes.
     pub fn find_slide_edge_fallback(
         &self,
         from_id: &DeviceId,
         exit_edge: Edge,
         cursor_x_px: f32,
         cursor_y_px: f32,
+        predicate: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<CrossingMatch> {
+        self.find_slide_edge_fallback_inner(from_id, exit_edge, cursor_x_px, cursor_y_px, false, predicate)
+    }
+
+    /// Variant of [`Self::find_slide_edge_fallback`] that also considers asleep peers (for wake-on-slide).
+    pub fn find_slide_edge_fallback_including_asleep(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+        predicate: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<CrossingMatch> {
+        self.find_slide_edge_fallback_inner(from_id, exit_edge, cursor_x_px, cursor_y_px, true, predicate)
+    }
+
+    fn find_slide_edge_fallback_inner(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+        allow_asleep: bool,
         mut predicate: impl FnMut(&DeviceId) -> bool,
     ) -> Option<CrossingMatch> {
         if self.is_blocked(from_id) {
@@ -707,63 +1016,22 @@ impl SpaceLayout {
         }
         let (gx_mm, gy_mm) = from.pixel_to_global_mm(cursor_x_px, cursor_y_px);
 
+        // First try direct touching candidates along `exit_edge`.
         let mut best: Option<(f32, f32, CrossingMatch)> = None;
-
         for candidate in self.devices.values() {
             if candidate.info.id == *from_id
-                || !candidate.info.role.accepts_edge_crossing()
-                || self.is_blocked(&candidate.info.id)
-                || self.is_asleep(&candidate.info.id)
-                || !predicate(&candidate.info.id)
+                || !self.is_candidate_open(candidate, allow_asleep, &mut predicate)
             {
                 continue;
             }
-
-            let seam_gap = match exit_edge {
-                Edge::Right => (candidate.left_mm() - from.right_mm()).abs(),
-                Edge::Left => (from.left_mm() - candidate.right_mm()).abs(),
-                Edge::Bottom => (candidate.top_mm() - from.bottom_mm()).abs(),
-                Edge::Top => (from.top_mm() - candidate.bottom_mm()).abs(),
-            };
-            if seam_gap > SEAM_EPSILON_MM {
+            let seam_gap = seam_gap_mm(from, candidate, exit_edge);
+            if seam_gap > SEAM_EPSILON_MM || !perp_spans_overlap(from, candidate, exit_edge) {
                 continue;
             }
-
-            // Require the candidate to overlap at least part of the source device's edge span
-            // (not detached in outer space) so it genuinely shares this docked edge.
-            let shares_edge = if exit_edge.is_horizontal_crossing() {
-                from.bottom_mm().min(candidate.bottom_mm())
-                    - from.top_mm().max(candidate.top_mm())
-                    >= -SEAM_EPSILON_MM
-            } else {
-                from.right_mm().min(candidate.right_mm())
-                    - from.left_mm().max(candidate.left_mm())
-                    >= -SEAM_EPSILON_MM
-            };
-            if !shares_edge {
-                continue;
-            }
-
-            let span_dist = if exit_edge.is_horizontal_crossing() {
-                if gy_mm < candidate.top_mm() {
-                    candidate.top_mm() - gy_mm
-                } else if gy_mm > candidate.bottom_mm() {
-                    gy_mm - candidate.bottom_mm()
-                } else {
-                    0.0
-                }
-            } else if gx_mm < candidate.left_mm() {
-                candidate.left_mm() - gx_mm
-            } else if gx_mm > candidate.right_mm() {
-                gx_mm - candidate.right_mm()
-            } else {
-                0.0
-            };
-
+            let span_dist = perp_span_distance(candidate, exit_edge, gx_mm, gy_mm);
             let Some(matched) = build_crossing_match(candidate, exit_edge, gx_mm, gy_mm) else {
                 continue;
             };
-
             let better = best.as_ref().is_none_or(|(best_dist, best_gap, _)| {
                 span_dist < *best_dist - f32::EPSILON
                     || ((span_dist - *best_dist).abs() <= f32::EPSILON && seam_gap < *best_gap)
@@ -772,8 +1040,210 @@ impl SpaceLayout {
                 best = Some((span_dist, seam_gap, matched));
             }
         }
+        if let Some((_, _, m)) = best {
+            return Some(m);
+        }
 
-        best.map(|(_, _, m)| m)
+        // Otherwise bridge across offline/asleep/absent intermediate nodes on `exit_edge` to reach
+        // the nearest available `SlideScreen` peer sharing perpendicular span with `from`.
+        let mut best_bridged: Option<(f32, f32, CrossingMatch)> = None;
+        for candidate in self.devices.values() {
+            if candidate.info.id == *from_id
+                || !self.is_candidate_open(candidate, allow_asleep, &mut predicate)
+            {
+                continue;
+            }
+            let gap = directed_gap_mm(from, candidate, exit_edge);
+            if gap <= SEAM_EPSILON_MM || !perp_spans_overlap(from, candidate, exit_edge) {
+                continue;
+            }
+            let shadowed_by_direct = self.devices.values().any(|direct| {
+                direct.info.id != *from_id
+                    && direct.info.id != candidate.info.id
+                    && seam_gap_mm(from, direct, exit_edge) <= SEAM_EPSILON_MM
+                    && self.is_candidate_open(direct, allow_asleep, &mut predicate)
+                    && perp_spans_overlap(direct, candidate, exit_edge)
+            });
+            if shadowed_by_direct {
+                continue;
+            }
+            let span_dist = perp_span_distance(candidate, exit_edge, gx_mm, gy_mm);
+            let Some(matched) = build_crossing_match(candidate, exit_edge, gx_mm, gy_mm) else {
+                continue;
+            };
+            let better = best_bridged.as_ref().is_none_or(|(best_gap, best_dist, _)| {
+                gap < *best_gap - f32::EPSILON
+                    || ((gap - *best_gap).abs() <= f32::EPSILON && span_dist < *best_dist)
+            });
+            if better {
+                best_bridged = Some((gap, span_dist, matched));
+            }
+        }
+        best_bridged.map(|(_, _, m)| m)
+    }
+
+    /// Returns the edge of `from_id` along which `target_id` is reachable directly or via
+    /// chain offline bridge-collapse (ignoring `is_asleep` so explicit focus / wake can locate
+    /// asleep peers too).
+    pub fn bridged_seam_edge(
+        &self,
+        from_id: &DeviceId,
+        target_id: &DeviceId,
+        mut is_available: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<Edge> {
+        if let Some(slot) = self.portal_slot(from_id, target_id) {
+            return Some(slot.edge);
+        }
+        let from = self.devices.get(from_id)?;
+        let target = self.devices.get(target_id)?;
+        if !target.info.role.accepts_edge_crossing()
+            || self.is_blocked(from_id)
+            || self.is_blocked(target_id)
+        {
+            return None;
+        }
+        // Direct seam check first.
+        let direct = [Edge::Right, Edge::Left, Edge::Bottom, Edge::Top]
+            .into_iter()
+            .filter_map(|edge| {
+                let gap = seam_gap_mm(from, target, edge);
+                (gap <= SEAM_EPSILON_MM && perp_spans_overlap(from, target, edge))
+                    .then_some((edge, gap))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((edge, _)) = direct {
+            return Some(edge);
+        }
+        // Bridged check across offline/absent intermediate nodes (must share perpendicular span
+        // with `from` and not be shadowed by an available direct neighbor).
+        [Edge::Right, Edge::Left, Edge::Bottom, Edge::Top]
+            .into_iter()
+            .filter_map(|edge| {
+                let gap = directed_gap_mm(from, target, edge);
+                if gap <= SEAM_EPSILON_MM || !perp_spans_overlap(from, target, edge) {
+                    return None;
+                }
+                let shadowed = self.devices.values().any(|direct| {
+                    direct.info.id != *from_id
+                        && direct.info.id != *target_id
+                        && seam_gap_mm(from, direct, edge) <= SEAM_EPSILON_MM
+                        && self.is_candidate_open(direct, false, &mut is_available)
+                        && perp_spans_overlap(direct, target, edge)
+                });
+                (!shadowed).then_some((edge, gap))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(edge, _)| edge)
+    }
+}
+
+fn seam_gap_mm(a: &PlacedDevice, b: &PlacedDevice, exit_edge: Edge) -> f32 {
+    match exit_edge {
+        Edge::Right => (b.left_mm() - a.right_mm()).abs(),
+        Edge::Left => (a.left_mm() - b.right_mm()).abs(),
+        Edge::Bottom => (b.top_mm() - a.bottom_mm()).abs(),
+        Edge::Top => (a.top_mm() - b.bottom_mm()).abs(),
+    }
+}
+
+/// Signed gap strictly beyond `a`'s `exit_edge` toward `b` (positive when `b` sits beyond `a`).
+fn directed_gap_mm(a: &PlacedDevice, b: &PlacedDevice, exit_edge: Edge) -> f32 {
+    match exit_edge {
+        Edge::Right => b.left_mm() - a.right_mm(),
+        Edge::Left => a.left_mm() - b.right_mm(),
+        Edge::Bottom => b.top_mm() - a.bottom_mm(),
+        Edge::Top => a.top_mm() - b.bottom_mm(),
+    }
+}
+
+fn advances_along_edge(cur: &PlacedDevice, next: &PlacedDevice, exit_edge: Edge) -> bool {
+    match exit_edge {
+        Edge::Right => next.right_mm() > cur.right_mm() + f32::EPSILON,
+        Edge::Left => next.left_mm() < cur.left_mm() - f32::EPSILON,
+        Edge::Bottom => next.bottom_mm() > cur.bottom_mm() + f32::EPSILON,
+        Edge::Top => next.top_mm() < cur.top_mm() - f32::EPSILON,
+    }
+}
+
+fn covers_perp_coord(candidate: &PlacedDevice, exit_edge: Edge, gx_mm: f32, gy_mm: f32) -> bool {
+    if exit_edge.is_horizontal_crossing() {
+        gy_mm >= candidate.top_mm() - SEAM_EPSILON_MM
+            && gy_mm <= candidate.bottom_mm() + SEAM_EPSILON_MM
+    } else {
+        gx_mm >= candidate.left_mm() - SEAM_EPSILON_MM
+            && gx_mm <= candidate.right_mm() + SEAM_EPSILON_MM
+    }
+}
+
+fn perp_spans_overlap(a: &PlacedDevice, b: &PlacedDevice, exit_edge: Edge) -> bool {
+    if exit_edge.is_horizontal_crossing() {
+        a.bottom_mm().min(b.bottom_mm()) - a.top_mm().max(b.top_mm()) >= -SEAM_EPSILON_MM
+    } else {
+        a.right_mm().min(b.right_mm()) - a.left_mm().max(b.left_mm()) >= -SEAM_EPSILON_MM
+    }
+}
+
+fn perp_span_distance(candidate: &PlacedDevice, exit_edge: Edge, gx_mm: f32, gy_mm: f32) -> f32 {
+    if exit_edge.is_horizontal_crossing() {
+        if gy_mm < candidate.top_mm() {
+            candidate.top_mm() - gy_mm
+        } else if gy_mm > candidate.bottom_mm() {
+            gy_mm - candidate.bottom_mm()
+        } else {
+            0.0
+        }
+    } else if gx_mm < candidate.left_mm() {
+        candidate.left_mm() - gx_mm
+    } else if gx_mm > candidate.right_mm() {
+        gx_mm - candidate.right_mm()
+    } else {
+        0.0
+    }
+}
+
+fn monitor_rect_containing(device: &PlacedDevice, x_px: f32, y_px: f32) -> (f32, f32, f32, f32) {
+    if let Some(m) = device
+        .monitors()
+        .iter()
+        .find(|m| m.contains(x_px, y_px))
+        .or_else(|| device.monitors().first())
+    {
+        (m.x as f32, m.y as f32, m.width as f32, m.height as f32)
+    } else {
+        (
+            0.0,
+            0.0,
+            device.info.display.pixel_width as f32,
+            device.info.display.pixel_height as f32,
+        )
+    }
+}
+
+fn build_portal_crossing_match(
+    candidate: &PlacedDevice,
+    exit_edge: Edge,
+    local_frac: f32,
+) -> CrossingMatch {
+    let frac = if local_frac.is_finite() {
+        local_frac.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let gx_mm = candidate.left_mm() + frac * candidate.info.display.physical_width_mm;
+    let gy_mm = candidate.top_mm() + frac * candidate.info.display.physical_height_mm;
+    if let Some(matched) = build_crossing_match(candidate, exit_edge, gx_mm, gy_mm) {
+        return matched;
+    }
+    // Fallback for multi-monitor cutouts: land safely at primary center.
+    let (cx, cy) = candidate.primary_center();
+    let (mx, my) = candidate.pixel_to_global_mm(cx, cy);
+    CrossingMatch {
+        target_device: candidate.info.id.clone(),
+        entry_edge: exit_edge.opposite(),
+        entry_x_mm: mx,
+        entry_y_mm: my,
+        entry_x_px: cx,
+        entry_y_px: cy,
     }
 }
 
@@ -1044,5 +1514,146 @@ mod tests {
         // Outer boundaries return None.
         assert_eq!(find_adjacent_monitor(&monitors, 0, Edge::Left, 0.5), None);
         assert_eq!(find_adjacent_monitor(&monitors, 1, Edge::Right, 0.5), None);
+    }
+
+    #[test]
+    fn proportional_edge_portal_slots_split_shared_edge_without_mm_overlap_rejection() {
+        let mut layout = SpaceLayout::new();
+        let local = win_27_4k();
+        let peer_b = mac_14_retina();
+        let peer_c = DeviceInfo::new(
+            DeviceId::new("mini"),
+            "Mac mini",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        // Intentionally give peer_b and peer_c identical overlapping physical coords — portal slots
+        // must still bind and route accurately without overlap rejection.
+        layout.add_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
+        layout.add_device(PlacedDevice::new(peer_b.clone(), -400.0, 0.0)).unwrap();
+        layout.add_device(PlacedDevice::new(peer_c.clone(), -400.0, 0.0)).unwrap();
+
+        // Invalid slots (empty / NaN / self-binding) are rejected.
+        assert_eq!(
+            layout.set_portal_slot(&local.id, &peer_b.id, PortalSlot { edge: Edge::Left, start_ratio: 0.5, end_ratio: 0.5 }),
+            Err(CoreError::InvalidPortalSlot(peer_b.id.clone()))
+        );
+        assert_eq!(
+            layout.set_portal_slot(&local.id, &local.id, PortalSlot::full(Edge::Left)),
+            Err(CoreError::InvalidPortalSlot(local.id.clone()))
+        );
+
+        // Out-of-range finite ratios clamp cleanly to 0.0..=1.0.
+        let top = layout
+            .set_portal_slot(&local.id, &peer_b.id, PortalSlot { edge: Edge::Left, start_ratio: -0.25, end_ratio: 0.5 })
+            .unwrap();
+        assert_eq!(top, PortalSlot { edge: Edge::Left, start_ratio: 0.0, end_ratio: 0.5 });
+        let bottom = layout
+            .set_portal_slot(&local.id, &peer_c.id, PortalSlot { edge: Edge::Left, start_ratio: 0.5, end_ratio: 1.4 })
+            .unwrap();
+        assert_eq!(bottom, PortalSlot { edge: Edge::Left, start_ratio: 0.5, end_ratio: 1.0 });
+
+        // Top half (y = 25% of 2160 = 540) routes to peer_b with [0.0, 0.5].
+        let (m_top, slot_top) = layout
+            .find_portal_crossing(&local.id, Edge::Left, 0.0, 540.0, |_| true)
+            .expect("top segment matches peer_b");
+        assert_eq!(m_top.target_device, peer_b.id);
+        assert_eq!(slot_top, top);
+
+        // Bottom half (y = 75% of 2160 = 1620) routes to peer_c with [0.5, 1.0].
+        let (m_bot, slot_bot) = layout
+            .find_portal_crossing(&local.id, Edge::Left, 0.0, 1620.0, |_| true)
+            .expect("bottom segment matches peer_c");
+        assert_eq!(m_bot.target_device, peer_c.id);
+        assert_eq!(slot_bot, bottom);
+
+        // Opposite edge (Right) has no portal slots -> None.
+        assert!(layout.find_portal_crossing(&local.id, Edge::Right, 3839.0, 540.0, |_| true).is_none());
+
+        // Gap between [0.0, 0.4] and [0.6, 1.0]: hitting 0.5 returns None.
+        layout.set_portal_slot(&local.id, &peer_b.id, PortalSlot { edge: Edge::Left, start_ratio: 0.0, end_ratio: 0.4 }).unwrap();
+        layout.set_portal_slot(&local.id, &peer_c.id, PortalSlot { edge: Edge::Left, start_ratio: 0.6, end_ratio: 1.0 }).unwrap();
+        assert!(layout.find_portal_crossing(&local.id, Edge::Left, 0.0, 1080.0, |_| true).is_none());
+
+        // Even redistribution restores contiguous [0.0, 0.5] and [0.5, 1.0].
+        let redistributed = layout.redistribute_portal_slots_evenly(&local.id, Edge::Left);
+        assert_eq!(redistributed.len(), 2);
+        assert_eq!(redistributed[0].1.start_ratio, 0.0);
+        assert_eq!(redistributed[0].1.end_ratio, 0.5);
+        assert_eq!(redistributed[1].1.start_ratio, 0.5);
+        assert_eq!(redistributed[1].1.end_ratio, 1.0);
+    }
+
+    #[test]
+    fn chain_offline_and_absent_bridge_collapse_keeps_far_peer_reachable() {
+        let make_dev = |id: &str| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                id,
+                Platform::Windows,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let local = make_dev("local");
+        let a = make_dev("a");
+        let b = make_dev("b");
+        let c = make_dev("c");
+
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
+        layout.place_relative(a.clone(), &local.id, Edge::Right, Alignment::Center).unwrap();
+        layout.place_relative(b.clone(), &a.id, Edge::Right, Alignment::Center).unwrap();
+        layout.place_relative(c.clone(), &b.id, Edge::Right, Alignment::Center).unwrap();
+
+        // 1. All online: local -> a directly (never skips online a).
+        let hit_a = layout
+            .find_crossing_with_bridge(&local.id, Edge::Right, 1919.0, 540.0, |_| true)
+            .expect("hits a");
+        assert_eq!(hit_a.target_device, a.id);
+
+        // 2. Intermediate node `a` offline: local transparently bridges across `a` to `b`!
+        let hit_b = layout
+            .find_crossing_with_bridge(&local.id, Edge::Right, 1919.0, 540.0, |id| *id != a.id)
+            .expect("bridges across offline a to b");
+        assert_eq!(hit_b.target_device, b.id);
+        assert_eq!(hit_b.entry_edge, Edge::Left);
+
+        // Reverse direction from `b` bridges back across offline `a` to `local`!
+        let back_local = layout
+            .find_crossing_with_bridge(&b.id, Edge::Left, 0.0, 540.0, |id| *id != a.id)
+            .expect("b bridges back across offline a to local");
+        assert_eq!(back_local.target_device, local.id);
+        assert_eq!(back_local.entry_edge, Edge::Right);
+
+        // 3. Multi-hop: BOTH `a` and `b` offline -> bridges all the way to `c`!
+        let hit_c = layout
+            .find_crossing_with_bridge(&local.id, Edge::Right, 1919.0, 540.0, |id| {
+                *id != a.id && *id != b.id
+            })
+            .expect("bridges across offline a & b to c");
+        assert_eq!(hit_c.target_device, c.id);
+
+        // 4. Intermediate node `a` asleep -> standard `find_crossing` bridges to `b`!
+        layout.set_screen_asleep(&a.id, true);
+        let hit_b_asleep = layout
+            .find_crossing(&local.id, Edge::Right, 1919.0, 540.0)
+            .expect("bridges across asleep a to b");
+        assert_eq!(hit_b_asleep.target_device, b.id);
+        layout.set_screen_asleep(&a.id, false);
+
+        // 5. Intermediate node `a` completely removed (absent from layout) -> gap collapse bridges to `b`!
+        layout.remove_device(&a.id);
+        let hit_b_absent = layout
+            .find_crossing(&local.id, Edge::Right, 1919.0, 540.0)
+            .expect("bridges across absent a to b");
+        assert_eq!(hit_b_absent.target_device, b.id);
+        let back_from_b_absent = layout
+            .find_crossing(&b.id, Edge::Left, 0.0, 540.0)
+            .expect("b bridges back across absent a to local");
+        assert_eq!(back_from_b_absent.target_device, local.id);
     }
 }

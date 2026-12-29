@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::prelude::*;
 use unbezel_core::{
     Alignment, CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice,
-    SpaceLayout,
+    PortalSlot, SpaceLayout, WorkspaceMode,
 };
 use unbezel_proto::{
     ButtonState, ControlMessage, DatagramFrame, DeviceCapabilities, DeviceId, DeviceInfo,
-    DeviceRole, DisplaySpec, Edge, KeyCode, KeyState, MouseButton, Platform,
+    DeviceRole, DisplaySpec, Edge, KeyCode, KeyState, MouseButton, Platform, WakeDisplayResult,
 };
 
 const LOCAL: &str = "win";
@@ -141,10 +141,16 @@ impl World {
                     target,
                     edge,
                     progress,
+                    start_ratio,
+                    end_ratio,
                 } => {
                     assert!(
                         (0.0..=1.0).contains(progress),
                         "EdgeApproach progress out of bounds: {progress}"
+                    );
+                    assert!(
+                        *start_ratio >= 0.0 && *end_ratio <= 1.0 && *end_ratio > *start_ratio,
+                        "EdgeApproach segment out of bounds: [{start_ratio}, {end_ratio}]"
                     );
                     if *progress == 0.0 {
                         assert_eq!(
@@ -770,4 +776,505 @@ proptest! {
         prop_assert!(!engine.remote_window_keyboard_capture());
         prop_assert!(!engine.remote_window_relative_lock());
     }
+}
+
+#[derive(Debug, Clone)]
+enum UnifiedStep {
+    Wait(u64),
+    Connect(usize),
+    Heartbeat(usize),
+    Disconnect(usize),
+    SetReachable(usize, bool),
+    SetAsleep(usize, bool),
+    WakeResult(usize, bool),
+    Focus(usize),
+    FocusLocal,
+    Escape,
+    SetWorkspaceMode(bool),
+    SetCrossingMode(usize, bool),
+    SetSlideOverrideFlag(bool),
+    TogglePortalSlot(usize, bool),
+    PromoteToSlide,
+    DemoteToPhysical,
+    SetControl(Option<usize>, bool),
+    SetRelativeLock(Option<usize>, bool),
+    Push(Edge, f32),
+    RemoteDelta(f32, f32),
+    Key(usize, bool),
+    AltRight(bool),
+    Button(usize, bool),
+    RemoteButton(usize, usize, bool),
+}
+
+fn unified_step() -> impl Strategy<Value = UnifiedStep> {
+    let peer = 0..PEERS.len();
+    let edge = prop_oneof![
+        3 => Just(Edge::Left),
+        3 => Just(Edge::Right),
+        1 => Just(Edge::Top),
+        1 => Just(Edge::Bottom),
+    ];
+    prop_oneof![
+        2 => (1..350u64).prop_map(UnifiedStep::Wait),
+        2 => peer.clone().prop_map(UnifiedStep::Connect),
+        2 => peer.clone().prop_map(UnifiedStep::Heartbeat),
+        1 => peer.clone().prop_map(UnifiedStep::Disconnect),
+        2 => (peer.clone(), any::<bool>()).prop_map(|(p, r)| UnifiedStep::SetReachable(p, r)),
+        1 => (peer.clone(), any::<bool>()).prop_map(|(p, a)| UnifiedStep::SetAsleep(p, a)),
+        1 => (peer.clone(), any::<bool>()).prop_map(|(p, ok)| UnifiedStep::WakeResult(p, ok)),
+        2 => peer.clone().prop_map(UnifiedStep::Focus),
+        1 => Just(UnifiedStep::FocusLocal),
+        1 => Just(UnifiedStep::Escape),
+        2 => any::<bool>().prop_map(UnifiedStep::SetWorkspaceMode),
+        2 => (peer.clone(), any::<bool>()).prop_map(|(p, s)| UnifiedStep::SetCrossingMode(p, s)),
+        2 => any::<bool>().prop_map(UnifiedStep::SetSlideOverrideFlag),
+        3 => (peer.clone(), any::<bool>()).prop_map(|(p, on)| UnifiedStep::TogglePortalSlot(p, on)),
+        3 => Just(UnifiedStep::PromoteToSlide),
+        3 => Just(UnifiedStep::DemoteToPhysical),
+        3 => (prop::option::of(peer.clone()), any::<bool>())
+            .prop_map(|(p, kb)| UnifiedStep::SetControl(p, kb)),
+        2 => (prop::option::of(peer.clone()), any::<bool>())
+            .prop_map(|(p, lock)| UnifiedStep::SetRelativeLock(p, lock)),
+        5 => (edge, 0.1..0.9f32).prop_map(|(e, frac)| UnifiedStep::Push(e, frac)),
+        2 => (-300.0..300.0f32, -300.0..300.0f32).prop_map(|(dx, dy)| UnifiedStep::RemoteDelta(dx, dy)),
+        5 => (0..KEYS.len(), any::<bool>()).prop_map(|(k, d)| UnifiedStep::Key(k, d)),
+        3 => any::<bool>().prop_map(UnifiedStep::AltRight),
+        2 => (0..BUTTONS.len(), any::<bool>()).prop_map(|(b, d)| UnifiedStep::Button(b, d)),
+        2 => (peer, 0..BUTTONS.len(), any::<bool>())
+            .prop_map(|(p, b, d)| UnifiedStep::RemoteButton(p, b, d)),
+    ]
+}
+
+#[derive(Debug, Default)]
+struct UnifiedWorld {
+    rw: RemoteWindowWorld,
+    active_slide: Option<(String, Edge)>,
+    approach_active: Option<(String, Edge, f32, f32)>,
+    saved_modes: BTreeMap<String, CrossingMode>,
+}
+
+impl UnifiedWorld {
+    fn apply(&mut self, effects: &[EngineEffect]) {
+        self.rw.apply(effects);
+        for effect in effects {
+            match effect {
+                EngineEffect::EdgeApproach {
+                    target,
+                    edge,
+                    progress,
+                    start_ratio,
+                    end_ratio,
+                } => {
+                    assert!((0.0..=1.0).contains(progress));
+                    assert!(*start_ratio >= 0.0 && *end_ratio <= 1.0 && *end_ratio > *start_ratio);
+                    if *progress == 0.0 {
+                        assert_eq!(
+                            self.approach_active,
+                            Some((target.to_string(), *edge, *start_ratio, *end_ratio)),
+                            "cleared EdgeApproach mismatch"
+                        );
+                        self.approach_active = None;
+                    } else {
+                        self.approach_active =
+                            Some((target.to_string(), *edge, *start_ratio, *end_ratio));
+                    }
+                }
+                EngineEffect::SlideFocusEntered { target, edge, .. } => {
+                    assert!(
+                        self.active_slide.is_none(),
+                        "SlideFocusEntered({target}, {edge:?}) while {:?} active",
+                        self.active_slide
+                    );
+                    self.active_slide = Some((target.to_string(), *edge));
+                }
+                EngineEffect::SlideFocusExited { target, edge, .. } => {
+                    assert_eq!(
+                        self.active_slide,
+                        Some((target.to_string(), *edge)),
+                        "SlideFocusExited mismatch"
+                    );
+                    self.active_slide = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check(&self, engine: &DeskEngine) {
+        self.rw.check(engine);
+        let engine_slide = engine.active_slide().map(|(id, e)| (id.to_string(), e));
+        assert_eq!(self.active_slide, engine_slide, "active slide mismatch");
+        if let Some((ref slide_id, _)) = self.active_slide {
+            assert_eq!(engine.focus().active_device.as_str(), LOCAL);
+            let peer = engine.peer_state(&DeviceId::new(slide_id.as_str()));
+            assert!(
+                peer.is_some_and(|p| p.connected || p.reachable),
+                "slide active for completely offline peer {slide_id}"
+            );
+        }
+        // Saved per-peer crossing modes must NEVER be mutated by Portable mode, modifier override,
+        // portal slots, or view-mode handoffs!
+        for &p in &PEERS {
+            let expected = self
+                .saved_modes
+                .get(p)
+                .copied()
+                .unwrap_or(CrossingMode::Physical);
+            assert_eq!(
+                engine.configured_peer_crossing_mode(&DeviceId::new(p)),
+                expected,
+                "saved crossing mode for {p} was mutated unexpectedly"
+            );
+        }
+    }
+}
+
+struct UnifiedSim {
+    engine: DeskEngine,
+    world: UnifiedWorld,
+    now_ms: u64,
+}
+
+impl UnifiedSim {
+    fn new() -> Self {
+        let mut layout = SpaceLayout::new();
+        layout
+            .add_device(PlacedDevice::new(device(LOCAL, Platform::Windows), 0.0, 0.0))
+            .unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.resistance.slide_override_modifier = Some(KeyCode::AltRight);
+        let mut engine = DeskEngine::new(DeviceId::new(LOCAL), layout, cfg).unwrap();
+        let mut world = UnifiedWorld::default();
+        let now_ms = 0u64;
+
+        // Place chained topology: local <-> mac (Right) <-> side (Right of mac) to exercise
+        // bridge-collapse, portal splits, dormant peers, modifier overrides, and handoffs!
+        let mac_info = device(PEERS[0], Platform::MacOs);
+        let side_info = device(PEERS[1], Platform::Windows);
+        engine
+            .place_or_move_peer_relative(mac_info, Edge::Right, Alignment::Center, now_ms)
+            .unwrap();
+        let mac_right_x = engine
+            .layout()
+            .get(&DeviceId::new(PEERS[0]))
+            .unwrap()
+            .right_mm();
+        engine
+            .upsert_peer_device(PlacedDevice::new(side_info, mac_right_x, 0.0), now_ms)
+            .unwrap();
+        for &p in &PEERS {
+            let fx = engine.handle(EngineInput::PeerConnected {
+                device: DeviceId::new(p),
+                now_ms,
+            });
+            world.apply(&fx);
+            world.check(&engine);
+        }
+        Self {
+            engine,
+            world,
+            now_ms,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run(&mut self, step: &UnifiedStep) -> Vec<EngineEffect> {
+        let id = |p: usize| DeviceId::new(PEERS[p]);
+        let fx = match step {
+            UnifiedStep::Wait(ms) => {
+                self.now_ms += ms;
+                self.engine.handle(EngineInput::Tick {
+                    now_ms: self.now_ms,
+                })
+            }
+            UnifiedStep::Connect(p) => self.engine.handle(EngineInput::PeerConnected {
+                device: id(*p),
+                now_ms: self.now_ms,
+            }),
+            UnifiedStep::Heartbeat(p) => self.engine.handle(EngineInput::HeartbeatReceived {
+                device: id(*p),
+                now_ms: self.now_ms,
+            }),
+            UnifiedStep::Disconnect(p) => self.engine.handle(EngineInput::PeerDisconnected {
+                device: id(*p),
+                now_ms: self.now_ms,
+            }),
+            UnifiedStep::SetReachable(p, r) => self.engine.handle(EngineInput::SetPeerReachable {
+                device: id(*p),
+                reachable: *r,
+            }),
+            UnifiedStep::SetAsleep(p, a) => {
+                self.engine.set_screen_asleep(&id(*p), *a);
+                Vec::new()
+            }
+            UnifiedStep::WakeResult(p, awake) => {
+                self.engine.handle(EngineInput::WakeDisplayResult {
+                    device: id(*p),
+                    result: WakeDisplayResult {
+                        request_id: 1,
+                        awake: *awake,
+                        screen_locked: *awake,
+                        error: (!*awake).then(|| "busy".to_owned()),
+                    },
+                    now_ms: self.now_ms,
+                })
+            }
+            UnifiedStep::Focus(p) => self.engine.handle(EngineInput::FocusDevice {
+                target: id(*p),
+                now_ms: self.now_ms,
+            }),
+            UnifiedStep::FocusLocal => self.engine.handle(EngineInput::FocusDevice {
+                target: DeviceId::new(LOCAL),
+                now_ms: self.now_ms,
+            }),
+            UnifiedStep::Escape => self.engine.handle(EngineInput::EmergencyEscape {
+                now_ms: self.now_ms,
+            }),
+            UnifiedStep::SetWorkspaceMode(portable) => {
+                self.engine
+                    .handle(EngineInput::SetWorkspaceMode(if *portable {
+                        WorkspaceMode::Portable
+                    } else {
+                        WorkspaceMode::Desk
+                    }))
+            }
+            UnifiedStep::SetCrossingMode(p, slide) => {
+                let mode = if *slide {
+                    CrossingMode::SlideScreen
+                } else {
+                    CrossingMode::Physical
+                };
+                self.world.saved_modes.insert(PEERS[*p].to_owned(), mode);
+                self.engine.handle(EngineInput::SetPeerCrossingMode {
+                    device: id(*p),
+                    mode,
+                })
+            }
+            UnifiedStep::SetSlideOverrideFlag(active) => self
+                .engine
+                .handle(EngineInput::SetSlideOverrideActive { active: *active }),
+            UnifiedStep::TogglePortalSlot(p, on) => {
+                let slot = if *on {
+                    let (start_ratio, end_ratio) = if *p == 0 { (0.0, 0.5) } else { (0.5, 1.0) };
+                    Some(PortalSlot {
+                        edge: Edge::Left,
+                        start_ratio,
+                        end_ratio,
+                    })
+                } else {
+                    None
+                };
+                self.engine.handle(EngineInput::SetPeerPortalSlot {
+                    device: id(*p),
+                    slot,
+                })
+            }
+            UnifiedStep::PromoteToSlide => self.engine.handle(EngineInput::PromotePhysicalToSlide {
+                edge: None,
+                now_ms: self.now_ms,
+            }),
+            UnifiedStep::DemoteToPhysical => {
+                self.engine.handle(EngineInput::DemoteSlideToPhysical {
+                    entry_x_px: None,
+                    entry_y_px: None,
+                    now_ms: self.now_ms,
+                })
+            }
+            UnifiedStep::SetControl(p, kb) => {
+                self.engine.handle(EngineInput::SetRemoteWindowControl {
+                    target: p.map(id),
+                    keyboard_capture: *kb,
+                    now_ms: self.now_ms,
+                })
+            }
+            UnifiedStep::SetRelativeLock(p, locked) => {
+                self.engine
+                    .handle(EngineInput::SetRemoteWindowRelativeLock {
+                        target: p.map(id),
+                        locked: *locked,
+                        now_ms: self.now_ms,
+                    })
+            }
+            UnifiedStep::Push(edge, frac) => {
+                let (x_px, y_px, dx_px, dy_px) = match edge {
+                    Edge::Left => (0.0, 1080.0 * frac, -250.0, 0.0),
+                    Edge::Right => (1919.0, 1080.0 * frac, 250.0, 0.0),
+                    Edge::Top => (1920.0 * frac, 0.0, 0.0, -250.0),
+                    Edge::Bottom => (1920.0 * frac, 1079.0, 0.0, 250.0),
+                };
+                self.engine.handle(EngineInput::LocalPointerMove {
+                    x_px,
+                    y_px,
+                    dx_px,
+                    dy_px,
+                    now_ms: self.now_ms,
+                })
+            }
+            UnifiedStep::RemoteDelta(dx, dy) => self.engine.handle(EngineInput::RemotePointerDelta {
+                dx_px: *dx,
+                dy_px: *dy,
+                now_ms: self.now_ms,
+            }),
+            UnifiedStep::Key(k, down) => self.engine.handle(EngineInput::LocalKey {
+                code: KEYS[*k],
+                state: if *down { KeyState::Down } else { KeyState::Up },
+                now_ms: self.now_ms,
+            }),
+            UnifiedStep::AltRight(down) => self.engine.handle(EngineInput::LocalKey {
+                code: KeyCode::AltRight,
+                state: if *down { KeyState::Down } else { KeyState::Up },
+                now_ms: self.now_ms,
+            }),
+            UnifiedStep::Button(b, down) => self.engine.handle(EngineInput::LocalMouseButton {
+                button: BUTTONS[*b],
+                state: if *down {
+                    ButtonState::Down
+                } else {
+                    ButtonState::Up
+                },
+            }),
+            UnifiedStep::RemoteButton(p, b, down) => {
+                self.engine.handle(EngineInput::RemoteWindowMouseButton {
+                    target: id(*p),
+                    x_px: 300.0,
+                    y_px: 200.0,
+                    button: BUTTONS[*b],
+                    state: if *down {
+                        ButtonState::Down
+                    } else {
+                        ButtonState::Up
+                    },
+                })
+            }
+        };
+        self.world.apply(&fx);
+        self.world.check(&self.engine);
+        fx
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 1_500, ..ProptestConfig::default() })]
+
+    #[test]
+    fn unified_workspace_modes_handoffs_overrides_and_dormant_peers_never_strand_keys(
+        steps in prop::collection::vec(unified_step(), 1..80)
+    ) {
+        let mut sim = UnifiedSim::new();
+        for step in &steps {
+            let _ = sim.run(step);
+        }
+
+        // Emergency escape + heartbeat silence must always reclaim local focus with zero stuck keys.
+        let _ = sim.run(&UnifiedStep::Escape);
+        let _ = sim.run(&UnifiedStep::Wait(
+            EngineConfig::default().heartbeat_timeout_ms + 1,
+        ));
+        prop_assert_eq!(sim.engine.focus().active_device.as_str(), LOCAL);
+        prop_assert!(sim.engine.active_slide().is_none());
+        prop_assert!(sim.engine.remote_window_target().is_none());
+        prop_assert!(sim.engine.remote_held_keys().is_empty());
+        prop_assert!(sim.engine.remote_window_held_keys().is_empty());
+        prop_assert!(sim.engine.remote_held_buttons().is_empty());
+        prop_assert!(sim.engine.remote_window_held_buttons().is_empty());
+    }
+}
+
+/// Guards `unified_step()` generator coverage so the unified proptest genuinely hits handoffs,
+/// modifier overrides, portal splits, dormant WAN peers, remote wake, and offline bridge-collapse.
+#[test]
+fn unified_random_steps_reach_all_new_workspace_states() {
+    use proptest::{strategy::ValueTree, test_runner::TestRunner};
+
+    let mut runner = TestRunner::deterministic();
+    let mut promotions = 0u32;
+    let mut demotions = 0u32;
+    let mut dormant_slides = 0u32;
+    let mut wakes = 0u32;
+    let mut portal_approaches = 0u32;
+    let mut modifier_override_slides = 0u32;
+    let mut bridged_crossings = 0u32;
+
+    for _ in 0..500 {
+        let steps = prop::collection::vec(unified_step(), 1..80)
+            .new_tree(&mut runner)
+            .unwrap()
+            .current();
+        let mut sim = UnifiedSim::new();
+        for step in &steps {
+            let mac_offline_before = !sim
+                .engine
+                .peer_state(&DeviceId::new(PEERS[0]))
+                .is_some_and(|p| p.connected);
+            let override_active = sim.engine.is_slide_override_active();
+            let desk_mode = sim.engine.workspace_mode() == WorkspaceMode::Desk;
+            let fx = sim.run(step);
+            for eff in &fx {
+                match eff {
+                    EngineEffect::ViewModeHandoff {
+                        from: CrossingMode::Physical,
+                        to: CrossingMode::SlideScreen,
+                        ..
+                    } => promotions += 1,
+                    EngineEffect::ViewModeHandoff {
+                        from: CrossingMode::SlideScreen,
+                        to: CrossingMode::Physical,
+                        ..
+                    } => demotions += 1,
+                    EngineEffect::SlideFocusEntered {
+                        target,
+                        edge,
+                        needs_connect,
+                        ..
+                    } => {
+                        if *needs_connect {
+                            dormant_slides += 1;
+                        }
+                        if mac_offline_before
+                            && *edge == Edge::Right
+                            && target.as_str() == PEERS[1]
+                        {
+                            bridged_crossings += 1;
+                        }
+                        if desk_mode
+                            && override_active
+                            && sim.engine.configured_peer_crossing_mode(target)
+                                == CrossingMode::Physical
+                            && sim.engine.peer_portal_slot(target).is_none()
+                            && !*needs_connect
+                        {
+                            modifier_override_slides += 1;
+                        }
+                    }
+                    EngineEffect::RequestDisplayWake { .. } => wakes += 1,
+                    EngineEffect::EdgeApproach {
+                        start_ratio,
+                        end_ratio,
+                        progress,
+                        ..
+                    } if *progress > 0.0 && (*end_ratio - *start_ratio) < 0.9 => {
+                        portal_approaches += 1;
+                    }
+                    EngineEffect::FocusChanged(state)
+                        if mac_offline_before
+                            && matches!(step, UnifiedStep::Push(Edge::Right, _))
+                            && state.active_device.as_str() == PEERS[1] =>
+                    {
+                        bridged_crossings += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(promotions > 20, "promotions={promotions}");
+    assert!(demotions > 20, "demotions={demotions}");
+    assert!(dormant_slides > 20, "dormant_slides={dormant_slides}");
+    assert!(wakes > 20, "wakes={wakes}");
+    assert!(portal_approaches > 20, "portal_approaches={portal_approaches}");
+    assert!(
+        modifier_override_slides > 5,
+        "modifier_override_slides={modifier_override_slides}"
+    );
+    assert!(bridged_crossings > 5, "bridged_crossings={bridged_crossings}");
 }

@@ -15,11 +15,14 @@ pub mod otp;
 pub mod resistance;
 
 pub use clipboard::{ClipboardCoordinator, SpatialShelf};
-pub use engine::{CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, PeerState};
+pub use engine::{
+    CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, PeerAvailability, PeerState,
+    WorkspaceMode,
+};
 pub use error::CoreError;
 pub use keymap::{KeyTranslator, KeymapConfig};
 pub use layout::{
-    Alignment, CrossingMatch, PlacedDevice, SEAM_EPSILON_MM, SpaceLayout,
+    Alignment, CrossingMatch, PlacedDevice, PortalSlot, SEAM_EPSILON_MM, SpaceLayout,
     default_alignment_for_edge, find_adjacent_monitor, monitor_edge_to_desktop_px,
     screens_can_cross, select_entry_monitor_index,
 };

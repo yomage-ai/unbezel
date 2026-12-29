@@ -20,6 +20,7 @@ pub mod ops;
 pub mod payload;
 pub mod stream;
 pub mod update;
+pub mod workspace;
 
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -52,6 +53,10 @@ pub use ops::{
 pub use payload::{FileEntry, InlineClipboard, PayloadId, PayloadKind, PayloadOffer, ShelfItem};
 pub use stream::{ChannelClass, StreamKind, StreamRoute};
 pub use update::{DeviceUpdateStatus, UpdateStage, UpdateTriggerRequest};
+pub use workspace::{
+    DisplayProfileAck, DisplayProfileRequest, EdgePortalSlot, PortalLayoutSync,
+    PrivacyCurtainConfig, PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
+};
 
 /// Wire protocol version negotiated during `Hello` and advertised on LAN discovery.
 ///
@@ -422,5 +427,262 @@ mod tests {
             decode_frame::<AgentAction>(&action_bytes).expect("decode AgentAction::UiAction"),
             ui_action
         );
+    }
+
+    fn decode_empty_map<T: DeserializeOwned>() -> T {
+        struct EmptyMap;
+        impl<'de> serde::de::MapAccess<'de> for EmptyMap {
+            type Error = serde::de::value::Error;
+            fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                _: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                Ok(None)
+            }
+            fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                _: V,
+            ) -> Result<V::Value, Self::Error> {
+                unreachable!()
+            }
+        }
+        struct EmptyMapDe;
+        impl<'de> serde::Deserializer<'de> for EmptyMapDe {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_map(EmptyMap)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+        T::deserialize(EmptyMapDe).expect("struct with #[serde(default)] must accept empty map")
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn unified_workspace_p1_p3_variants_append_only_roundtrip_and_serde_default() {
+        // Verify tag 61 (WanP2pSignal) did not shift and new variants occupy 62..=68.
+        let p2p_bytes = encode_frame(&ControlMessage::WanP2pSignal(Box::new(
+            WanP2pSignal::Reject {
+                attempt_id: 1,
+                reason: "test".to_owned(),
+            },
+        )))
+        .expect("encode WanP2pSignal");
+        assert_eq!(p2p_bytes[0], 61, "WanP2pSignal discriminant must remain 61");
+
+        let slot_top = EdgePortalSlot::new(Edge::Left, 0.0, 0.5).expect("valid top slot");
+        let slot_bottom = EdgePortalSlot::new(Edge::Left, 0.5, 1.0).expect("valid bottom slot");
+        assert!(!slot_top.overlaps(&slot_bottom));
+        assert!(slot_top.contains_ratio_partition(0.0));
+        assert!(slot_top.contains_ratio_partition(0.499));
+        assert!(!slot_top.contains_ratio_partition(0.5));
+        assert!(slot_bottom.contains_ratio_partition(0.5));
+        assert!(slot_bottom.contains_ratio_partition(1.0));
+        assert!(EdgePortalSlot::new(Edge::Left, 0.5, 0.5).is_none());
+        assert!(EdgePortalSlot::new(Edge::Left, f32::NAN, 1.0).is_none());
+        let clamped = EdgePortalSlot::new(Edge::Top, -0.5, 1.5).expect("clamped");
+        assert_eq!(clamped, EdgePortalSlot::full(Edge::Top));
+        let thirds = EdgePortalSlot::split_even(Edge::Right, 3);
+        assert_eq!(thirds.len(), 3);
+        assert_eq!(thirds[0].start_ratio, 0.0);
+        assert_eq!(thirds[2].end_ratio, 1.0);
+        assert!(!thirds[0].overlaps(&thirds[1]));
+        assert!(!thirds[1].overlaps(&thirds[2]));
+
+        let new_msgs: [(u8, ControlMessage); 7] = [
+            (
+                62,
+                ControlMessage::WakeDisplay(Box::new(WakeDisplay {
+                    request_id: 101,
+                    reason: Some("slide_in".to_owned()),
+                })),
+            ),
+            (
+                63,
+                ControlMessage::WakeDisplayResult(Box::new(WakeDisplayResult {
+                    request_id: 101,
+                    awake: true,
+                    screen_locked: true,
+                    error: None,
+                })),
+            ),
+            (
+                64,
+                ControlMessage::DisplayProfileRequest(Box::new(DisplayProfileRequest::adapt(
+                    202, 0, 2560, 1440, 2.0,
+                ))),
+            ),
+            (
+                65,
+                ControlMessage::DisplayProfileAck(Box::new(DisplayProfileAck {
+                    request_id: 202,
+                    display_index: 0,
+                    applied: true,
+                    restored: false,
+                    actual_width: 2560,
+                    actual_height: 1440,
+                    actual_scale_factor: 2.0,
+                    error: None,
+                })),
+            ),
+            (
+                66,
+                ControlMessage::PrivacyCurtainRequest(PrivacyCurtainConfig {
+                    mask_display: true,
+                    lock_on_disconnect: true,
+                }),
+            ),
+            (
+                67,
+                ControlMessage::PrivacyCurtainState(Box::new(PrivacyCurtainState {
+                    curtain_active: true,
+                    lock_on_disconnect_armed: true,
+                    locally_dismissed: false,
+                    supported: true,
+                    error: None,
+                })),
+            ),
+            (
+                68,
+                ControlMessage::PortalLayoutSync(Box::new(PortalLayoutSync {
+                    updated_at_ms: 99_999,
+                    slots: vec![
+                        (DeviceId::new("mac"), DeviceId::new("win"), slot_top),
+                        (DeviceId::new("mac"), DeviceId::new("mini"), slot_bottom),
+                    ],
+                })),
+            ),
+        ];
+
+        for (expected_tag, msg) in new_msgs {
+            let bytes = encode_frame(&msg).expect("encode workspace msg");
+            assert_eq!(
+                bytes[0], expected_tag,
+                "append-only discriminant shifted for {msg:?}"
+            );
+            let decoded: ControlMessage = decode_frame(&bytes).expect("decode workspace msg");
+            assert_eq!(decoded, msg);
+        }
+
+        // Verify hot-path wire sizes & DatagramFrame struct size stay strictly within M0 budget.
+        assert!(std::mem::size_of::<DatagramFrame>() <= 16);
+        assert!(
+            encode_frame(&DatagramFrame::PointerDelta {
+                seq: 1_000_000,
+                dx: 12.5,
+                dy: -8.25,
+            })
+            .unwrap()
+            .len()
+                <= 16
+        );
+        assert!(
+            encode_frame(&DatagramFrame::Scroll {
+                seq: 1_000_000,
+                dx: 0.0,
+                dy: -120.0,
+            })
+            .unwrap()
+            .len()
+                <= 16
+        );
+        assert!(
+            encode_frame(&ControlMessage::Key {
+                code: KeyCode::ControlLeft,
+                state: KeyState::Down,
+            })
+            .unwrap()
+            .len()
+                <= 6
+        );
+        assert!(
+            encode_frame(&ControlMessage::MouseButton {
+                button: MouseButton::Left,
+                state: ButtonState::Down,
+            })
+            .unwrap()
+            .len()
+                <= 6
+        );
+        assert!(
+            encode_frame(&ControlMessage::Heartbeat {
+                sent_at_ms: 1_765_000_000_000,
+            })
+            .unwrap()
+            .len()
+                <= 10
+        );
+        assert!(
+            encode_frame(&ControlMessage::ClipboardOffer(PayloadOffer {
+                id: PayloadId(42),
+                source: DeviceId::new("win-workstation"),
+                generation: 12,
+                kind: PayloadKind::Clipboard {
+                    mime_types: vec![
+                        "image/png".to_owned(),
+                        "text/plain".to_owned(),
+                        "text/html".to_owned(),
+                    ],
+                },
+                total_bytes: 25 * 1024 * 1024,
+                lazy: true,
+            }))
+            .unwrap()
+            .len()
+                <= 96
+        );
+        assert!(
+            encode_frame(&ControlMessage::PrivacyCurtainRequest(
+                PrivacyCurtainConfig {
+                    mask_display: true,
+                    lock_on_disconnect: false,
+                }
+            ))
+            .unwrap()
+            .len()
+                <= 4
+        );
+
+        // Verify #[serde(default)] backward compatibility when self-describing decoders omit fields.
+        assert_eq!(decode_empty_map::<WakeDisplay>(), WakeDisplay::default());
+        assert_eq!(
+            decode_empty_map::<WakeDisplayResult>(),
+            WakeDisplayResult::default()
+        );
+        assert_eq!(
+            decode_empty_map::<DisplayProfileRequest>(),
+            DisplayProfileRequest::default()
+        );
+        assert_eq!(
+            decode_empty_map::<DisplayProfileAck>(),
+            DisplayProfileAck::default()
+        );
+        assert_eq!(
+            decode_empty_map::<PrivacyCurtainConfig>(),
+            PrivacyCurtainConfig::default()
+        );
+        assert_eq!(
+            decode_empty_map::<PrivacyCurtainState>(),
+            PrivacyCurtainState::default()
+        );
+        assert_eq!(
+            decode_empty_map::<EdgePortalSlot>(),
+            EdgePortalSlot::default()
+        );
+        assert_eq!(
+            decode_empty_map::<PortalLayoutSync>(),
+            PortalLayoutSync::default()
+        );
+        let req = DisplayProfileRequest::adapt(1, 0, 1920, 1080, 1.5);
+        assert!(req.is_valid());
+        assert!(DisplayProfileRequest::restore(2, 0).is_valid());
+        assert!(!DisplayProfileRequest::adapt(3, 0, 0, 1080, 1.0).is_valid());
     }
 }

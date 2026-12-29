@@ -461,4 +461,22 @@ pub enum ControlMessage {
     },
     /// Cross-WAN P2P NAT hole-punching offer/answer/reject signaling (gated by capability probe).
     WanP2pSignal(Box<WanP2pSignal>),
+    /// P1: Request a sleeping peer to wake its display so its lock screen can be streamed
+    /// (append-only, gated by capability probe).
+    WakeDisplay(Box<crate::WakeDisplay>),
+    /// P1: Peer acknowledgement after handling [`ControlMessage::WakeDisplay`].
+    WakeDisplayResult(Box<crate::WakeDisplayResult>),
+    /// P3: Request adaptive display resolution/DPI negotiation or native-mode restoration
+    /// (append-only, gated by capability probe).
+    DisplayProfileRequest(Box<crate::DisplayProfileRequest>),
+    /// P3: Peer acknowledgement reporting the effective display mode after negotiation.
+    DisplayProfileAck(Box<crate::DisplayProfileAck>),
+    /// P3: Request controlled-side display privacy curtain and/or lock-on-disconnect
+    /// (append-only, gated by capability probe).
+    PrivacyCurtainRequest(crate::PrivacyCurtainConfig),
+    /// P3: Controlled-side privacy curtain status update.
+    PrivacyCurtainState(Box<crate::PrivacyCurtainState>),
+    /// P2: Synchronized proportional edge portal slots across Personal devices
+    /// (append-only, gated by capability probe).
+    PortalLayoutSync(Box<crate::PortalLayoutSync>),
 }

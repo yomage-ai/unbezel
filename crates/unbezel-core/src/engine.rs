@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use unbezel_proto::{
-    ButtonState, ControlMessage, DatagramFrame, DeviceId, DeviceInfo, DisplaySpec, Edge, FileEntry,
-    FocusReason, FocusState, KeyCode, KeyState, MouseButton, PayloadId, PayloadOffer, Platform,
-    StreamRoute, modifier_mask_from_keys,
+    ButtonState, ControlMessage, DatagramFrame, DeviceId, DeviceInfo, DisplaySpec, Edge,
+    EdgePortalSlot, FileEntry, FocusReason, FocusState, KeyCode, KeyState, MouseButton, PayloadId,
+    PayloadOffer, Platform, StreamRoute, WakeDisplay, WakeDisplayResult, modifier_mask_from_keys,
 };
 
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
     error::CoreError,
     keymap::{KeyTranslator, KeymapConfig},
     layout::{
-        Alignment, PlacedDevice, SEAM_EPSILON_MM, SpaceLayout, monitor_edge_to_desktop_px,
+        Alignment, PlacedDevice, PortalSlot, SpaceLayout, monitor_edge_to_desktop_px,
         select_entry_monitor_index,
     },
     resistance::{EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker},
@@ -30,6 +30,30 @@ pub enum CrossingMode {
     /// Virtual slide-in neighbor: pushing past the seam smoothly slides the remote screen onto
     /// the local display with firmer anti-accidental-crossing resistance and edge approach feedback.
     SlideScreen,
+}
+
+/// Host-level spatial operating mode controlling how edge crossings resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WorkspaceMode {
+    /// Standard multi-screen desk mode: each peer follows its configured [`CrossingMode`].
+    #[default]
+    Desk,
+    /// Portable / mobile-host mode: all edge-crossable peers automatically resolve to
+    /// [`CrossingMode::SlideScreen`] regardless of LAN/physical config without mutating saved modes.
+    Portable,
+}
+
+/// Effective reachability and display power status of a peer in the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeerAvailability {
+    /// Live session established and display is awake.
+    Online,
+    /// Reachable on demand (e.g. WAN relay/P2P) without an active session yet.
+    Dormant,
+    /// Connected or reachable, but display is asleep and accepts remote wake requests.
+    AsleepWakeable,
+    /// Truly offline, blocked, or cannot be woken.
+    Offline,
 }
 
 /// Preallocated small sorted set keeping zero heap allocations on steady-state input paths.
@@ -102,9 +126,15 @@ impl Default for EngineConfig {
 }
 
 /// Dynamic liveness and foreground context tracked per peer device.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerState {
     pub connected: bool,
+    /// `true` when this peer is reachable on demand (e.g. WAN relay/P2P) even while disconnected.
+    pub reachable: bool,
+    /// `true` when this peer supports `CrossingMode::Physical` (LAN adjacent screen control).
+    pub physical_capable: bool,
+    /// `true` when this peer accepts remote display wake requests while its screen is asleep.
+    pub wakeable: bool,
     pub last_heartbeat_ms: u64,
     /// Negotiated per connection. Never extends the watchdog on a focused screen.
     pub idle_timeout_ms: Option<u64>,
@@ -112,6 +142,22 @@ pub struct PeerState {
     pub active_timeout_ms: Option<u64>,
     pub foreground_app: Option<String>,
     pub fullscreen_active: bool,
+}
+
+impl Default for PeerState {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            reachable: false,
+            physical_capable: true,
+            wakeable: true,
+            last_heartbeat_ms: 0,
+            idle_timeout_ms: None,
+            active_timeout_ms: None,
+            foreground_app: None,
+            fullscreen_active: false,
+        }
+    }
 }
 
 /// Input events fed into [`DeskEngine::handle`].
@@ -170,6 +216,45 @@ pub enum EngineInput {
     SetPeerCrossingMode {
         device: DeviceId,
         mode: CrossingMode,
+    },
+    /// Switches the host-level workspace mode (`Desk` vs `Portable`) without mutating saved
+    /// per-peer crossing modes.
+    SetWorkspaceMode(WorkspaceMode),
+    /// Explicitly toggles the temporary modifier-key `SlideScreen` override state (e.g. driven
+    /// from OS pointer modifier flags in addition to `EdgeResistanceConfig::slide_override_modifier`).
+    SetSlideOverrideActive {
+        active: bool,
+    },
+    /// Binds or clears a proportional edge portal slot (`[start_ratio, end_ratio]`) for `device`
+    /// on one of the local host's four edges.
+    SetPeerPortalSlot {
+        device: DeviceId,
+        slot: Option<EdgePortalSlot>,
+    },
+    /// Updates whether `device` is reachable on demand (e.g. WAN relay/P2P presence) even before
+    /// an active session is established.
+    SetPeerReachable {
+        device: DeviceId,
+        reachable: bool,
+    },
+    /// Promotes an active `Physical` control session in-place to `SlideScreen` ("拉入画面"),
+    /// keeping remote control focus/lease on the peer while unlocking the local cursor.
+    PromotePhysicalToSlide {
+        edge: Option<Edge>,
+        now_ms: u64,
+    },
+    /// Demotes an active `SlideScreen` session on a physical-capable peer in-place back to
+    /// `Physical` ("放回原屏"), keeping focus on the peer and restoring physical cursor tracking.
+    DemoteSlideToPhysical {
+        entry_x_px: Option<f32>,
+        entry_y_px: Option<f32>,
+        now_ms: u64,
+    },
+    /// Delivers a peer's acknowledgement to a remote display wake request.
+    WakeDisplayResult {
+        device: DeviceId,
+        result: WakeDisplayResult,
+        now_ms: u64,
     },
     EmergencyEscape {
         now_ms: u64,
@@ -272,11 +357,14 @@ pub enum EngineEffect {
     },
     FocusChanged(FocusState),
     /// Emitted while pushing against a `SlideScreen` seam (`0.0..=1.0`), and with `0.0` when
-    /// retreating or cleared.
+    /// retreating or cleared. Carries normalized perpendicular segment bounds `[start_ratio, end_ratio]`
+    /// (`0.0..=1.0`) for the UI edge glow band and target-device badge.
     EdgeApproach {
         target: DeviceId,
         edge: Edge,
         progress: f32,
+        start_ratio: f32,
+        end_ratio: f32,
     },
     /// Emitted alongside [`Self::FocusChanged`] when focus enters a `SlideScreen` peer across a seam.
     SlideFocusEntered {
@@ -291,6 +379,9 @@ pub enum EngineEffect {
         /// `true` when stepping back via `edge.opposite()` returns to a chained parent peer
         /// instead of returning all the way to the local desktop.
         has_chained_parent: bool,
+        /// `true` when `target` is currently reachable/dormant (e.g. WAN on-demand) and requires
+        /// establishing a live session before streaming frames.
+        needs_connect: bool,
     },
     /// Emitted alongside [`Self::FocusChanged`] when focus exits an active `SlideScreen` peer.
     SlideFocusExited {
@@ -301,6 +392,22 @@ pub enum EngineEffect {
         /// local left edge so 3-screen layouts return cleanly to the center host instead of
         /// immediately crossing into a right-side peer).
         warp_px: Option<(f32, f32)>,
+    },
+    /// Emitted when an active control session transitions in-place between `Physical` and
+    /// `SlideScreen` without dropping the remote control lease.
+    ViewModeHandoff {
+        target: DeviceId,
+        from: CrossingMode,
+        to: CrossingMode,
+    },
+    /// Emitted when an explicit focus or deliberate slide-in targets an asleep-but-wakeable peer.
+    RequestDisplayWake {
+        target: DeviceId,
+        request_id: u64,
+        /// `true` when the trigger intends to open `SlideScreen` to stream the lock screen.
+        slide_in: bool,
+        /// `true` when `target` is dormant (WAN on-demand) and must connect before waking.
+        needs_connect: bool,
     },
     FetchClipboardPayload {
         from: DeviceId,
@@ -314,22 +421,34 @@ pub enum EngineEffect {
     DiagnosticWarning(String),
 }
 
+#[derive(Debug, Clone)]
+struct PendingEdgeCrossing {
+    crossing: crate::layout::CrossingMatch,
+    edge: Edge,
+    target_is_slide: bool,
+    segment: (f32, f32),
+    target_is_asleep: bool,
+}
+
 /// Pure, deterministic Desk Space engine unifying all four first-class citizens.
 #[derive(Debug, Clone)]
 pub struct DeskEngine {
     local_device: DeviceId,
     config: EngineConfig,
+    workspace_mode: WorkspaceMode,
+    slide_override_active: bool,
     layout: SpaceLayout,
     peers: BTreeMap<DeviceId, PeerState>,
     crossing_modes: BTreeMap<DeviceId, CrossingMode>,
-    active_approach: Option<(DeviceId, Edge)>,
+    active_approach: Option<(DeviceId, Edge, f32, f32)>,
     active_approach_progress: f32,
-    pending_edge_crossing: Option<(crate::layout::CrossingMatch, Edge, bool)>,
+    pending_edge_crossing: Option<PendingEdgeCrossing>,
     slide_stack: Vec<(DeviceId, Edge)>,
     focus: FocusState,
     cursor_x_px: f32,
     cursor_y_px: f32,
     datagram_seq: u32,
+    wake_request_seq: u64,
     resistance: EdgeResistanceTracker,
     keymap: KeyTranslator,
     physical_held_keys: SmallSortedSet<KeyCode>,
@@ -366,11 +485,8 @@ impl DeskEngine {
                 placed.info.id.clone(),
                 PeerState {
                     connected: is_local,
-                    last_heartbeat_ms: 0,
-                    idle_timeout_ms: None,
-                    active_timeout_ms: None,
-                    foreground_app: None,
-                    fullscreen_active: false,
+                    reachable: is_local,
+                    ..PeerState::default()
                 },
             );
         }
@@ -382,6 +498,8 @@ impl DeskEngine {
             focus: FocusState::initial(local_device.clone()),
             local_device,
             config,
+            workspace_mode: WorkspaceMode::Desk,
+            slide_override_active: false,
             layout,
             peers,
             crossing_modes: BTreeMap::new(),
@@ -392,6 +510,7 @@ impl DeskEngine {
             cursor_x_px: center_x,
             cursor_y_px: center_y,
             datagram_seq: 0,
+            wake_request_seq: 0,
             resistance,
             keymap,
             physical_held_keys: SmallSortedSet::with_capacity(16),
@@ -438,7 +557,34 @@ impl DeskEngine {
         self.peers.get(id)
     }
 
-    pub fn peer_crossing_mode(&self, id: &DeviceId) -> CrossingMode {
+    pub const fn workspace_mode(&self) -> WorkspaceMode {
+        self.workspace_mode
+    }
+
+    /// Switches `WorkspaceMode` (`Desk` vs `Portable`), clearing any stale pending edge dwell.
+    pub fn set_workspace_mode(&mut self, mode: WorkspaceMode) -> Vec<EngineEffect> {
+        self.handle(EngineInput::SetWorkspaceMode(mode))
+    }
+
+    /// Updates the optional modifier key that temporarily forces `SlideScreen` on edge push in `Desk` mode.
+    pub fn set_slide_override_modifier(&mut self, modifier: Option<KeyCode>) {
+        self.config.resistance.slide_override_modifier = modifier;
+        self.resistance.set_slide_override_modifier(modifier);
+    }
+
+    /// Returns `true` when the temporary modifier-key `SlideScreen` override is currently held.
+    pub fn is_slide_override_active(&self) -> bool {
+        self.slide_override_active
+            || self
+                .resistance
+                .config()
+                .slide_override_modifier
+                .is_some_and(|m| self.physical_held_keys.contains(&m))
+    }
+
+    /// Returns the raw saved per-peer [`CrossingMode`] ignoring `WorkspaceMode::Portable` and
+    /// transient modifier overrides.
+    pub fn configured_peer_crossing_mode(&self, id: &DeviceId) -> CrossingMode {
         if *id == self.local_device {
             return CrossingMode::Physical;
         }
@@ -446,6 +592,168 @@ impl DeskEngine {
             .get(id)
             .copied()
             .unwrap_or(CrossingMode::Physical)
+    }
+
+    /// Returns the effective [`CrossingMode`] for `id` under the active [`WorkspaceMode`]
+    /// (in [`WorkspaceMode::Portable`], every remote peer resolves to [`CrossingMode::SlideScreen`]).
+    pub fn peer_crossing_mode(&self, id: &DeviceId) -> CrossingMode {
+        if *id == self.local_device {
+            return CrossingMode::Physical;
+        }
+        if self.workspace_mode == WorkspaceMode::Portable {
+            return CrossingMode::SlideScreen;
+        }
+        self.crossing_modes
+            .get(id)
+            .copied()
+            .unwrap_or(CrossingMode::Physical)
+    }
+
+    /// Binds `device` to a proportional edge portal slot on one of the local host's four edges.
+    pub fn set_peer_portal_slot(
+        &mut self,
+        device: &DeviceId,
+        slot: PortalSlot,
+    ) -> Result<PortalSlot, CoreError> {
+        self.layout.set_portal_slot(&self.local_device, device, slot)
+    }
+
+    /// Removes any proportional edge portal slot for `device` on the local host.
+    pub fn remove_peer_portal_slot(&mut self, device: &DeviceId) -> Option<PortalSlot> {
+        self.layout.remove_portal_slot(&self.local_device, device)
+    }
+
+    /// Returns the proportional edge portal slot bound to `device` on the local host, if any.
+    pub fn peer_portal_slot(&self, device: &DeviceId) -> Option<PortalSlot> {
+        self.layout.portal_slot(&self.local_device, device)
+    }
+
+    /// Registers or updates a reachable-but-not-yet-connected (e.g. WAN on-demand) peer with its
+    /// last-known geometry and optional proportional edge portal slot so edge pushes pre-warm and
+    /// slide in with `needs_connect: true`.
+    pub fn upsert_reachable_peer(
+        &mut self,
+        placed: PlacedDevice,
+        slot: Option<PortalSlot>,
+    ) -> Result<(), CoreError> {
+        let id = placed.info.id.clone();
+        self.layout.upsert_device(placed)?;
+        if let Some(portal_slot) = slot {
+            self.layout
+                .set_portal_slot(&self.local_device, &id, portal_slot)?;
+        }
+        let is_new = !self.peers.contains_key(&id);
+        let entry = self.peers.entry(id).or_default();
+        entry.reachable = true;
+        if is_new {
+            entry.connected = false;
+            entry.physical_capable = false;
+        }
+        Ok(())
+    }
+
+    /// Updates whether `id` is reachable on demand (e.g. WAN relay/P2P presence).
+    pub fn set_peer_reachable(&mut self, id: &DeviceId, reachable: bool) -> Vec<EngineEffect> {
+        self.handle(EngineInput::SetPeerReachable {
+            device: id.clone(),
+            reachable,
+        })
+    }
+
+    /// Configures whether `id` supports in-place `Physical` desk crossing / demotion.
+    pub fn set_peer_physical_capable(&mut self, id: &DeviceId, capable: bool) {
+        if let Some(peer) = self.peers.get_mut(id) {
+            peer.physical_capable = capable;
+        }
+    }
+
+    /// Configures whether `id` can accept remote display wake requests while asleep.
+    pub fn set_peer_wakeable(&mut self, id: &DeviceId, wakeable: bool) {
+        if let Some(peer) = self.peers.get_mut(id) {
+            peer.wakeable = wakeable;
+        }
+    }
+
+    /// Returns `true` when `id` is either actively connected or reachable on demand.
+    pub fn is_peer_reachable(&self, id: &DeviceId) -> bool {
+        *id == self.local_device
+            || self
+                .peers
+                .get(id)
+                .is_some_and(|p| p.connected || p.reachable)
+    }
+
+    /// Returns `true` when `id` is reachable on demand (e.g. WAN) without an active session yet.
+    pub fn is_peer_dormant(&self, id: &DeviceId) -> bool {
+        *id != self.local_device
+            && self
+                .peers
+                .get(id)
+                .is_some_and(|p| !p.connected && p.reachable)
+    }
+
+    /// Classifies `id`'s current availability (online, dormant WAN, asleep-but-wakeable, or offline).
+    pub fn peer_availability(&self, id: &DeviceId) -> PeerAvailability {
+        if *id == self.local_device {
+            return PeerAvailability::Online;
+        }
+        let Some(placed) = self.layout.get(id) else {
+            return PeerAvailability::Offline;
+        };
+        if !placed.info.role.accepts_edge_crossing() || self.layout.is_blocked(id) {
+            return PeerAvailability::Offline;
+        }
+        let Some(peer) = self.peers.get(id) else {
+            return PeerAvailability::Offline;
+        };
+        if !peer.connected && !peer.reachable {
+            return PeerAvailability::Offline;
+        }
+        if self.layout.is_asleep(id) {
+            if peer.wakeable {
+                PeerAvailability::AsleepWakeable
+            } else {
+                PeerAvailability::Offline
+            }
+        } else if peer.connected {
+            PeerAvailability::Online
+        } else {
+            PeerAvailability::Dormant
+        }
+    }
+
+    /// Returns `true` when `target` can be demoted in-place from `SlideScreen` back to `Physical`.
+    pub fn can_demote_slide_to_physical(&self, target: &DeviceId) -> bool {
+        self.workspace_mode == WorkspaceMode::Desk
+            && *target != self.local_device
+            && self.is_peer_connected(target)
+            && self.peers.get(target).is_some_and(|p| p.physical_capable)
+            && !self.layout.is_asleep(target)
+            && !self.layout.is_blocked(target)
+            && !self.layout.is_blocked(&self.local_device)
+            && self
+                .layout
+                .get(target)
+                .is_some_and(|p| p.info.role.accepts_edge_crossing())
+    }
+
+    /// Promotes an active `Physical` control session in-place to `SlideScreen` ("拉入画面").
+    pub fn promote_physical_to_slide(
+        &mut self,
+        edge: Option<Edge>,
+        now_ms: u64,
+    ) -> Vec<EngineEffect> {
+        self.handle(EngineInput::PromotePhysicalToSlide { edge, now_ms })
+    }
+
+    /// Demotes an active `SlideScreen` session on a physical-capable peer in-place back to
+    /// `Physical` ("放回原屏").
+    pub fn demote_slide_to_physical(&mut self, now_ms: u64) -> Vec<EngineEffect> {
+        self.handle(EngineInput::DemoteSlideToPhysical {
+            entry_x_px: None,
+            entry_y_px: None,
+            now_ms,
+        })
     }
 
     pub fn active_slide(&self) -> Option<(&DeviceId, Edge)> {
@@ -622,19 +930,29 @@ impl DeskEngine {
         if self.focus.is_remote() || !self.slide_stack.is_empty() {
             return None;
         }
-        let (crossing, edge, target_is_slide) = self.pending_edge_crossing.as_ref()?;
-        if !self.is_peer_connected(&crossing.target_device) {
+        let pending = self.pending_edge_crossing.as_ref()?;
+        let eligible = if pending.target_is_slide {
+            if pending.target_is_asleep {
+                self.is_peer_wakeable(&pending.crossing.target_device)
+            } else {
+                self.is_peer_slide_eligible(&pending.crossing.target_device)
+            }
+        } else {
+            self.is_peer_connected(&pending.crossing.target_device)
+                && !self.layout.is_asleep(&pending.crossing.target_device)
+        };
+        if !eligible {
             return None;
         }
         let (push_edge, started_at_ms) = self.resistance.pending_push()?;
-        if push_edge != *edge {
+        if push_edge != pending.edge {
             return None;
         }
-        let dwell_ms = self.resistance.effective_dwell_ms(*target_is_slide);
+        let dwell_ms = self.resistance.effective_dwell_ms(pending.target_is_slide);
         if dwell_ms == 0 {
             return Some(started_at_ms);
         }
-        if *target_is_slide && self.active_approach_progress < 0.25 {
+        if pending.target_is_slide && self.active_approach_progress < 0.25 {
             // Wake once around ~30% dwell to light the edge pre-warm glow & start 0-RTT stream.
             let prewarm_offset = ((dwell_ms * 3) / 10).clamp(20, dwell_ms.saturating_sub(1).max(1));
             return Some(started_at_ms.saturating_add(prewarm_offset));
@@ -718,6 +1036,35 @@ impl DeskEngine {
             }
             EngineInput::SetPeerCrossingMode { device, mode } => {
                 self.handle_set_peer_crossing_mode(device, mode, effects);
+            }
+            EngineInput::SetWorkspaceMode(mode) => {
+                self.handle_set_workspace_mode(mode, effects);
+            }
+            EngineInput::SetSlideOverrideActive { active } => {
+                self.handle_set_slide_override_active(active, effects);
+            }
+            EngineInput::SetPeerPortalSlot { device, slot } => {
+                self.handle_set_peer_portal_slot(&device, slot, effects);
+            }
+            EngineInput::SetPeerReachable { device, reachable } => {
+                self.handle_set_peer_reachable(&device, reachable, effects);
+            }
+            EngineInput::PromotePhysicalToSlide { edge, now_ms } => {
+                self.handle_promote_physical_to_slide(edge, now_ms, effects);
+            }
+            EngineInput::DemoteSlideToPhysical {
+                entry_x_px,
+                entry_y_px,
+                now_ms,
+            } => {
+                self.handle_demote_slide_to_physical(entry_x_px, entry_y_px, now_ms, effects);
+            }
+            EngineInput::WakeDisplayResult {
+                device,
+                result,
+                now_ms: _,
+            } => {
+                self.handle_wake_display_result(&device, result, effects);
             }
             EngineInput::EmergencyEscape { now_ms } => {
                 if let Some((_, edge)) = self.active_slide() {
@@ -882,7 +1229,7 @@ impl DeskEngine {
             self.pending_edge_crossing = None;
             return;
         }
-        let Some((crossing, edge, target_is_slide)) = self.pending_edge_crossing.clone() else {
+        let Some(pending) = self.pending_edge_crossing.clone() else {
             return;
         };
         let Some((push_edge, started_at_ms)) = self.resistance.pending_push() else {
@@ -890,14 +1237,29 @@ impl DeskEngine {
             self.clear_edge_approach(effects);
             return;
         };
-        let dwell_ms = self.resistance.effective_dwell_ms(target_is_slide);
+        let target = &pending.crossing.target_device;
+        let dwell_ms = self.resistance.effective_dwell_ms(pending.target_is_slide);
         // Cancel stale stationary dwells after a long silence/sleep jump (never past the active
         // heartbeat watchdog) so a delayed Tick cannot surprise-cross into a silent peer.
         let stale_after_ms = dwell_ms
             .saturating_add(500)
             .min(self.config.heartbeat_timeout_ms);
-        if !self.is_peer_connected(&crossing.target_device)
-            || push_edge != edge
+        let effective_is_slide =
+            self.effective_crossing_mode(target, true) == CrossingMode::SlideScreen;
+        let target_still_valid = if pending.target_is_slide {
+            effective_is_slide
+                && if pending.target_is_asleep || self.layout.is_asleep(target) {
+                    self.is_peer_wakeable(target)
+                } else {
+                    self.is_peer_slide_eligible(target)
+                }
+        } else {
+            !effective_is_slide
+                && self.is_peer_connected(target)
+                && !self.layout.is_asleep(target)
+        };
+        if !target_still_valid
+            || push_edge != pending.edge
             || now_ms.saturating_sub(started_at_ms) >= stale_after_ms
         {
             self.pending_edge_crossing = None;
@@ -909,13 +1271,16 @@ impl DeskEngine {
             .peers
             .get(&self.local_device)
             .is_some_and(|p| p.fullscreen_active);
+        let target_is_asleep = self.layout.is_asleep(target);
         let _ = self.evaluate_crossing_attempt(
-            crossing,
-            edge,
+            pending.crossing,
+            pending.edge,
             0.0,
             now_ms,
             fullscreen,
             false,
+            pending.segment,
+            target_is_asleep,
             effects,
         );
     }
@@ -940,12 +1305,16 @@ impl DeskEngine {
         if self
             .pending_edge_crossing
             .as_ref()
-            .is_some_and(|(m, _, _)| m.target_device == *device)
+            .is_some_and(|p| p.crossing.target_device == *device)
         {
             self.pending_edge_crossing = None;
             self.resistance.reset_push();
         }
-        if self.active_approach.as_ref().is_some_and(|(id, _)| id == device) {
+        if self
+            .active_approach
+            .as_ref()
+            .is_some_and(|(id, _, _, _)| id == device)
+        {
             self.clear_edge_approach(effects);
         }
         if self.slide_stack.last().is_some_and(|(id, _)| id == device) {
@@ -1029,36 +1398,33 @@ impl DeskEngine {
             return;
         };
 
-        let exact = self
-            .layout
-            .find_crossing(&self.local_device, edge, self.cursor_x_px, self.cursor_y_px)
-            .filter(|m| self.is_peer_connected(&m.target_device));
-        let crossing = exact.or_else(|| {
-            self.layout.find_slide_edge_fallback(
-                &self.local_device,
-                edge,
-                self.cursor_x_px,
-                self.cursor_y_px,
-                |id| {
-                    self.peer_crossing_mode(id) == CrossingMode::SlideScreen
-                        && self.is_peer_connected(id)
-                },
-            )
-        });
-        let Some(crossing) = crossing else {
+        let resolved = self.resolve_local_edge_crossing(edge);
+        let Some((crossing, segment, target_is_asleep)) = resolved else {
             self.resistance.reset_push();
             self.pending_edge_crossing = None;
             self.clear_edge_approach(effects);
             return;
         };
 
-        if self.peer_crossing_mode(&crossing.target_device) == CrossingMode::SlideScreen
+        let target_is_slide =
+            self.effective_crossing_mode(&crossing.target_device, true) == CrossingMode::SlideScreen;
+        if target_is_slide
+            && !self.is_slide_override_active()
             && self.is_in_local_slide_corner_guard(edge)
         {
             self.resistance.reset_push();
             self.pending_edge_crossing = None;
             self.clear_edge_approach(effects);
             return;
+        }
+
+        // Switching between different portal segments / targets along the same edge starts a fresh dwell.
+        if self
+            .pending_edge_crossing
+            .as_ref()
+            .is_some_and(|p| p.crossing.target_device != crossing.target_device)
+        {
+            self.resistance.reset_push();
         }
 
         let fullscreen = self
@@ -1072,8 +1438,78 @@ impl DeskEngine {
             now_ms,
             fullscreen,
             false,
+            segment,
+            target_is_asleep,
             effects,
         );
+    }
+
+    fn resolve_local_edge_crossing(
+        &self,
+        edge: Edge,
+    ) -> Option<(crate::layout::CrossingMatch, (f32, f32), bool)> {
+        let local_id = &self.local_device;
+        let cx = self.cursor_x_px;
+        let cy = self.cursor_y_px;
+
+        // Pass 1a: Awake peers bound to a proportional edge portal slot on `local_device`.
+        if let Some((crossing, slot)) = self
+            .layout
+            .find_portal_crossing(local_id, edge, cx, cy, |id| self.is_peer_slide_eligible(id))
+        {
+            return Some((crossing, (slot.start_ratio, slot.end_ratio), false));
+        }
+
+        // Pass 1b: Awake exact or chain-bridged neighbors (excluding peers explicitly bound to a portal slot).
+        if let Some(crossing) =
+            self.layout.find_crossing_with_bridge(local_id, edge, cx, cy, |id| {
+                !self.layout.has_portal_slot(local_id, id) && self.is_peer_slide_eligible(id)
+            })
+        {
+            return Some((crossing, (0.0, 1.0), false));
+        }
+
+        // Pass 1c: Awake full-edge `SlideScreen` fallback (including bridged & dormant WAN peers).
+        if let Some(crossing) = self.layout.find_slide_edge_fallback(local_id, edge, cx, cy, |id| {
+            !self.layout.has_portal_slot(local_id, id)
+                && self.is_peer_slide_eligible(id)
+                && self.effective_crossing_mode(id, true) == CrossingMode::SlideScreen
+        }) {
+            return Some((crossing, (0.0, 1.0), false));
+        }
+
+        // Pass 2: Asleep-but-wakeable `SlideScreen` peers ONLY (never passive physical wander!).
+        if let Some((crossing, slot)) =
+            self.layout
+                .find_portal_crossing_including_asleep(local_id, edge, cx, cy, |id| {
+                    self.layout.is_asleep(id) && self.is_peer_wakeable(id)
+                })
+        {
+            return Some((crossing, (slot.start_ratio, slot.end_ratio), true));
+        }
+        if let Some(crossing) =
+            self.layout
+                .find_crossing_including_asleep(local_id, edge, cx, cy, |id| {
+                    !self.layout.has_portal_slot(local_id, id)
+                        && self.layout.is_asleep(id)
+                        && self.is_peer_wakeable(id)
+                        && self.effective_crossing_mode(id, true) == CrossingMode::SlideScreen
+                })
+        {
+            return Some((crossing, (0.0, 1.0), true));
+        }
+        if let Some(crossing) =
+            self.layout
+                .find_slide_edge_fallback_including_asleep(local_id, edge, cx, cy, |id| {
+                    !self.layout.has_portal_slot(local_id, id)
+                        && self.layout.is_asleep(id)
+                        && self.is_peer_wakeable(id)
+                        && self.effective_crossing_mode(id, true) == CrossingMode::SlideScreen
+                })
+        {
+            return Some((crossing, (0.0, 1.0), true));
+        }
+        None
     }
 
     fn handle_remote_pointer_delta(
@@ -1137,10 +1573,13 @@ impl DeskEngine {
 
         if clipped == to
             && let Some((edge, push_mm)) = overshot
-            && let Some(crossing) =
-                self.layout
-                    .find_crossing(&active_id, edge, self.cursor_x_px, self.cursor_y_px)
-            && self.is_peer_connected(&crossing.target_device)
+            && let Some(crossing) = self.layout.find_crossing_with_bridge(
+                &active_id,
+                edge,
+                self.cursor_x_px,
+                self.cursor_y_px,
+                |id| self.is_peer_slide_eligible(id),
+            )
         {
             let fullscreen = self
                 .peers
@@ -1154,6 +1593,8 @@ impl DeskEngine {
                 now_ms,
                 fullscreen,
                 leaving_slide,
+                (0.0, 1.0),
+                false,
                 effects,
             ) {
                 return;
@@ -1183,11 +1624,13 @@ impl DeskEngine {
         now_ms: u64,
         fullscreen: bool,
         leaving_slide: bool,
+        segment: (f32, f32),
+        target_is_asleep: bool,
         effects: &mut Vec<EngineEffect>,
     ) -> bool {
         let bypass_held = self.is_bypass_modifier_held();
         let target_is_slide =
-            self.peer_crossing_mode(&crossing.target_device) == CrossingMode::SlideScreen;
+            self.effective_crossing_mode(&crossing.target_device, true) == CrossingMode::SlideScreen;
 
         if target_is_slide {
             let (decision, progress) =
@@ -1202,15 +1645,26 @@ impl DeskEngine {
                     } else {
                         edge
                     };
-                    self.enter_slide_screen(crossing.target_device, slide_edge, now_ms, effects);
+                    let target_id = crossing.target_device;
+                    if target_is_asleep || self.layout.is_asleep(&target_id) {
+                        let needs_connect = self.is_peer_dormant(&target_id);
+                        self.emit_wake_display_request(&target_id, true, needs_connect, effects);
+                    }
+                    self.enter_slide_screen(target_id, slide_edge, now_ms, effects);
                     true
                 }
                 EdgeDecision::Holding { .. } => {
                     let target = crossing.target_device.clone();
                     if !self.focus.is_remote() {
-                        self.pending_edge_crossing = Some((crossing, edge, true));
+                        self.pending_edge_crossing = Some(PendingEdgeCrossing {
+                            crossing,
+                            edge,
+                            target_is_slide: true,
+                            segment,
+                            target_is_asleep,
+                        });
                     }
-                    self.update_edge_approach(target, edge, progress, effects);
+                    self.update_edge_approach(target, edge, progress, segment, effects);
                     false
                 }
                 EdgeDecision::Cooldown | EdgeDecision::LockedByFullscreen => {
@@ -1244,7 +1698,13 @@ impl DeskEngine {
                 }
                 EdgeDecision::Holding { .. } => {
                     if !self.focus.is_remote() {
-                        self.pending_edge_crossing = Some((crossing, edge, false));
+                        self.pending_edge_crossing = Some(PendingEdgeCrossing {
+                            crossing,
+                            edge,
+                            target_is_slide: false,
+                            segment: (0.0, 1.0),
+                            target_is_asleep: false,
+                        });
                     }
                     false
                 }
@@ -1269,6 +1729,18 @@ impl DeskEngine {
             }
             KeyState::Up => {
                 self.physical_held_keys.remove(&code);
+                // If releasing the temporary slide-override modifier while holding an edge dwell,
+                // immediately cancel the temporary slide approach so a delayed Tick cannot fire.
+                if !self.focus.is_remote()
+                    && let Some(ref pending) = self.pending_edge_crossing
+                    && pending.target_is_slide
+                    && self.effective_crossing_mode(&pending.crossing.target_device, true)
+                        != CrossingMode::SlideScreen
+                {
+                    self.pending_edge_crossing = None;
+                    self.resistance.reset_push();
+                    self.clear_edge_approach(effects);
+                }
             }
         }
 
@@ -1419,24 +1891,8 @@ impl DeskEngine {
             )));
             return;
         };
-        if *target != self.local_device && self.layout.is_asleep(target) {
-            effects.push(EngineEffect::DiagnosticWarning(format!(
-                "cannot focus device `{target}` (screen is off)"
-            )));
-            return;
-        }
-        if *target != self.local_device
-            && (!placed.info.role.accepts_edge_crossing()
-                || self.layout.is_blocked(target)
-                || self.layout.is_blocked(&self.local_device)
-                || !self.is_peer_connected(target))
-        {
-            effects.push(EngineEffect::DiagnosticWarning(format!(
-                "cannot focus device `{target}` (offline or non-control role)"
-            )));
-            return;
-        }
         let (center_x, center_y) = placed.primary_center();
+        let accepts_crossing = placed.info.role.accepts_edge_crossing();
         if *target == self.local_device {
             if let Some((_, edge)) = self.active_slide() {
                 self.resistance
@@ -1446,12 +1902,67 @@ impl DeskEngine {
             if !self.focus.is_remote() {
                 return;
             }
-        } else if self.peer_crossing_mode(target) == CrossingMode::SlideScreen
-            && let Some(edge) = self.seam_edge_between_local(target)
-        {
-            self.resistance.record_manual_cross_edge(edge, now_ms);
-            self.enter_slide_screen(target.clone(), edge, now_ms, effects);
+            self.resistance.record_manual_cross(now_ms);
+            self.transition_focus(
+                target,
+                center_x,
+                center_y,
+                FocusReason::ExplicitCommand,
+                now_ms,
+                effects,
+            );
             return;
+        }
+        if !accepts_crossing
+            || self.layout.is_blocked(target)
+            || self.layout.is_blocked(&self.local_device)
+        {
+            effects.push(EngineEffect::DiagnosticWarning(format!(
+                "cannot focus device `{target}` (blocked or non-control role)"
+            )));
+            return;
+        }
+        // Asleep remote peer: distinguish asleep-but-wakeable vs truly offline.
+        if self.layout.is_asleep(target) {
+            if !self.is_peer_wakeable(target) {
+                effects.push(EngineEffect::DiagnosticWarning(format!(
+                    "cannot focus device `{target}` (offline or screen cannot be woken)"
+                )));
+                return;
+            }
+            let wants_slide = self.effective_crossing_mode(target, false) == CrossingMode::SlideScreen;
+            let needs_connect = self.is_peer_dormant(target);
+            self.emit_wake_display_request(target, wants_slide, needs_connect, effects);
+            if wants_slide {
+                let edge = self.slide_edge_for_peer(target);
+                self.resistance.record_manual_cross_edge(edge, now_ms);
+                self.enter_slide_screen(target.clone(), edge, now_ms, effects);
+            }
+            return;
+        }
+        // Reachable-but-not-yet-connected (WAN on-demand) peer: slide in with needs_connect = true.
+        if !self.is_peer_connected(target) {
+            if self.is_peer_dormant(target) {
+                let edge = self.slide_edge_for_peer(target);
+                self.resistance.record_manual_cross_edge(edge, now_ms);
+                self.enter_slide_screen(target.clone(), edge, now_ms, effects);
+                return;
+            }
+            effects.push(EngineEffect::DiagnosticWarning(format!(
+                "cannot focus device `{target}` (offline or non-control role)"
+            )));
+            return;
+        }
+        if self.effective_crossing_mode(target, false) == CrossingMode::SlideScreen {
+            let slide_edge = self.seam_edge_between_local(target).or_else(|| {
+                (self.workspace_mode == WorkspaceMode::Portable)
+                    .then(|| self.inferred_edge_from_local(target))
+            });
+            if let Some(edge) = slide_edge {
+                self.resistance.record_manual_cross_edge(edge, now_ms);
+                self.enter_slide_screen(target.clone(), edge, now_ms, effects);
+                return;
+            }
         }
         self.resistance.record_manual_cross(now_ms);
         self.transition_focus(
@@ -1742,6 +2253,7 @@ impl DeskEngine {
             self.cursor_y_px = wy;
         }
 
+        let needs_connect = self.is_peer_dormant(&target);
         self.slide_stack.push((target.clone(), edge));
         self.pending_edge_crossing = None;
         self.clear_edge_approach(effects);
@@ -1751,6 +2263,7 @@ impl DeskEngine {
             travel_edge: edge,
             entry_display_index,
             has_chained_parent: false,
+            needs_connect,
         });
     }
 
@@ -1810,6 +2323,7 @@ impl DeskEngine {
                     travel_edge: push_edge,
                     entry_display_index,
                     has_chained_parent: self.slide_stack.len() > 1,
+                    needs_connect: false,
                 });
                 return;
             }
@@ -1844,14 +2358,13 @@ impl DeskEngine {
         );
         let eligible = |id: &DeviceId| {
             *id != self.local_device
-                && self.is_peer_connected(id)
-                && self.peer_crossing_mode(id) == CrossingMode::SlideScreen
+                && self.is_peer_slide_eligible(id)
+                && self.effective_crossing_mode(id, false) == CrossingMode::SlideScreen
                 && !self.slide_stack.iter().any(|(sid, _)| sid == id)
         };
         let crossing = self
             .layout
-            .find_crossing(&cur_target, push_edge, px, py)
-            .filter(|m| eligible(&m.target_device))
+            .find_crossing_with_bridge(&cur_target, push_edge, px, py, eligible)
             .or_else(|| {
                 self.layout
                     .find_slide_edge_fallback(&cur_target, push_edge, px, py, eligible)
@@ -1860,6 +2373,7 @@ impl DeskEngine {
             return;
         };
         let next_target = crossing.target_device;
+        let next_needs_connect = self.is_peer_dormant(&next_target);
         if self.remote_window_target.as_ref() == Some(&cur_target)
             || self.remote_window_kb_capture
             || self.remote_window_relative_lock
@@ -1893,6 +2407,7 @@ impl DeskEngine {
             travel_edge: push_edge,
             entry_display_index,
             has_chained_parent: self.slide_stack.len() > 1,
+            needs_connect: next_needs_connect,
         });
     }
 
@@ -2004,21 +2519,31 @@ impl DeskEngine {
         match mode {
             CrossingMode::Physical => {
                 self.crossing_modes.remove(&device);
-                if self
-                    .active_approach
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == device)
-                {
-                    self.clear_edge_approach(effects);
-                }
-                if self
-                    .slide_stack
-                    .last()
-                    .is_some_and(|(id, _)| *id == device)
-                {
-                    self.exit_all_slides(false, effects);
-                } else {
-                    self.slide_stack.retain(|(id, _)| *id != device);
+                if self.effective_crossing_mode(&device, true) == CrossingMode::Physical {
+                    if self
+                        .pending_edge_crossing
+                        .as_ref()
+                        .is_some_and(|p| p.crossing.target_device == device && p.target_is_slide)
+                    {
+                        self.pending_edge_crossing = None;
+                        self.resistance.reset_push();
+                    }
+                    if self
+                        .active_approach
+                        .as_ref()
+                        .is_some_and(|(id, _, _, _)| *id == device)
+                    {
+                        self.clear_edge_approach(effects);
+                    }
+                    if self
+                        .slide_stack
+                        .last()
+                        .is_some_and(|(id, _)| *id == device)
+                    {
+                        self.exit_all_slides(false, effects);
+                    } else {
+                        self.slide_stack.retain(|(id, _)| *id != device);
+                    }
                 }
             }
             CrossingMode::SlideScreen => {
@@ -2027,87 +2552,480 @@ impl DeskEngine {
         }
     }
 
+    fn handle_set_workspace_mode(
+        &mut self,
+        mode: WorkspaceMode,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if self.workspace_mode == mode {
+            return;
+        }
+        self.workspace_mode = mode;
+        self.pending_edge_crossing = None;
+        self.resistance.reset_push();
+        self.clear_edge_approach(effects);
+    }
+
+    fn handle_set_slide_override_active(&mut self, active: bool, effects: &mut Vec<EngineEffect>) {
+        if self.slide_override_active == active {
+            return;
+        }
+        self.slide_override_active = active;
+        if !active
+            && !self.focus.is_remote()
+            && let Some(ref pending) = self.pending_edge_crossing
+            && pending.target_is_slide
+            && self.effective_crossing_mode(&pending.crossing.target_device, true)
+                != CrossingMode::SlideScreen
+        {
+            self.pending_edge_crossing = None;
+            self.resistance.reset_push();
+            self.clear_edge_approach(effects);
+        }
+    }
+
+    fn handle_set_peer_portal_slot(
+        &mut self,
+        device: &DeviceId,
+        slot: Option<EdgePortalSlot>,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if *device == self.local_device {
+            return;
+        }
+        match slot {
+            Some(s) => {
+                if let Err(err) = self.layout.set_portal_slot(&self.local_device, device, s) {
+                    effects.push(EngineEffect::DiagnosticWarning(err.to_string()));
+                    return;
+                }
+            }
+            None => {
+                let _ = self.layout.remove_portal_slot(&self.local_device, device);
+            }
+        }
+        if self
+            .pending_edge_crossing
+            .as_ref()
+            .is_some_and(|p| p.crossing.target_device == *device)
+        {
+            self.pending_edge_crossing = None;
+            self.resistance.reset_push();
+        }
+        if self
+            .active_approach
+            .as_ref()
+            .is_some_and(|(id, _, _, _)| id == device)
+        {
+            self.clear_edge_approach(effects);
+        }
+    }
+
+    fn handle_set_peer_reachable(
+        &mut self,
+        device: &DeviceId,
+        reachable: bool,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if *device == self.local_device {
+            return;
+        }
+        let Some(peer) = self.peers.get_mut(device) else {
+            return;
+        };
+        peer.reachable = reachable;
+        if !reachable && !peer.connected {
+            if self
+                .pending_edge_crossing
+                .as_ref()
+                .is_some_and(|p| p.crossing.target_device == *device)
+            {
+                self.pending_edge_crossing = None;
+                self.resistance.reset_push();
+            }
+            if self
+                .active_approach
+                .as_ref()
+                .is_some_and(|(id, _, _, _)| id == device)
+            {
+                self.clear_edge_approach(effects);
+            }
+            if self.slide_stack.last().is_some_and(|(id, _)| id == device) {
+                self.exit_all_slides(false, effects);
+            } else {
+                self.slide_stack.retain(|(id, _)| id != device);
+            }
+        }
+    }
+
+    /// Promotes an active `Physical` control session on peer `X` in-place to `SlideScreen`
+    /// ("拉入画面"): releases any physically held remote keys/buttons cleanly, unlocks the local
+    /// OS cursor, keeps remote focus/lease continuously on `X` via `remote_window_target`, and
+    /// opens the `SlideScreen` viewport on the monitor that currently held the cursor.
+    fn handle_promote_physical_to_slide(
+        &mut self,
+        edge_override: Option<Edge>,
+        now_ms: u64,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if !self.focus.is_remote() {
+            effects.push(EngineEffect::DiagnosticWarning(
+                "cannot promote to SlideScreen: no active physical remote session".to_owned(),
+            ));
+            return;
+        }
+        let target = self.focus.active_device.clone();
+        let (prev_x, prev_y) = (self.cursor_x_px, self.cursor_y_px);
+
+        let target_valid = self.is_peer_connected(&target)
+            && !self.layout.is_blocked(&target)
+            && !self.layout.is_blocked(&self.local_device)
+            && self.layout.get(&target).is_some();
+        if !target_valid {
+            effects.push(EngineEffect::DiagnosticWarning(format!(
+                "cannot promote `{target}` to SlideScreen (peer unavailable); reclaiming local focus"
+            )));
+            self.reclaim_local_focus(FocusReason::PeerDisconnected, now_ms, effects);
+            return;
+        }
+
+        let slide_edge = edge_override.unwrap_or_else(|| self.slide_edge_for_peer(&target));
+        let entry_display_index = self.layout.get(&target).map_or(0, |placed| {
+            placed
+                .monitors()
+                .iter()
+                .position(|m| m.contains(prev_x, prev_y))
+                .map_or_else(
+                    || select_entry_monitor_index(placed.monitors(), slide_edge, 0.5),
+                    |idx| idx as u32,
+                )
+        });
+        let (local_x, local_y) = self
+            .layout
+            .get(&self.local_device)
+            .map_or((0.0, 0.0), PlacedDevice::primary_center);
+
+        self.pending_edge_crossing = None;
+        self.clear_edge_approach(effects);
+
+        // Guaranteed key/button release before unlocking local cursor and switching to slide input.
+        self.release_remote_inputs(&target, effects);
+
+        // Transition edge focus back to local (unlocking OS cursor) WITHOUT sending `FocusLeave`
+        // to `target`, preserving its active control lease seamlessly across the handoff.
+        self.focus.generation += 1;
+        self.focus.active_device = self.local_device.clone();
+        self.focus.reason = FocusReason::ExplicitCommand;
+        self.focus.foreground_app = self
+            .peers
+            .get(&self.local_device)
+            .and_then(|p| p.foreground_app.clone());
+        self.cursor_x_px = local_x;
+        self.cursor_y_px = local_y;
+        self.last_escape_down_ms = None;
+
+        effects.push(EngineEffect::ReleaseLocalInput {
+            warp_x_px: local_x,
+            warp_y_px: local_y,
+        });
+        effects.push(EngineEffect::FocusChanged(self.focus.clone()));
+
+        if let Some(peer) = self.peers.get_mut(&target)
+            && peer.idle_timeout_ms.is_some()
+        {
+            peer.last_heartbeat_ms = now_ms;
+        }
+
+        // Bind remote-window control directly onto `target` at `(prev_x, prev_y)` so the remote
+        // peer keeps its lease and cursor position with strictly monotonic focus generation.
+        self.remote_window_target = Some(target.clone());
+        self.emit_remote_window_reliable_warp(&target, prev_x, prev_y, effects);
+
+        self.slide_stack.push((target.clone(), slide_edge));
+        self.resistance.record_manual_cross_edge(slide_edge, now_ms);
+        effects.push(EngineEffect::SlideFocusEntered {
+            target: target.clone(),
+            edge: slide_edge,
+            travel_edge: slide_edge,
+            entry_display_index,
+            has_chained_parent: false,
+            needs_connect: false,
+        });
+        effects.push(EngineEffect::ViewModeHandoff {
+            target,
+            from: CrossingMode::Physical,
+            to: CrossingMode::SlideScreen,
+        });
+    }
+
+    /// Demotes an active `SlideScreen` session on a physical-capable peer `X` in-place back to
+    /// `Physical` ("放回原屏"): releases any held slide/remote-window keys/buttons safely, keeps
+    /// focus on `X` without dropping its lease, and restores physical cursor boundary tracking.
+    #[allow(clippy::too_many_lines)]
+    fn handle_demote_slide_to_physical(
+        &mut self,
+        entry_x_px: Option<f32>,
+        entry_y_px: Option<f32>,
+        now_ms: u64,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        let Some((target, dock_edge)) = self.slide_stack.last().cloned() else {
+            effects.push(EngineEffect::DiagnosticWarning(
+                "cannot demote to Physical: no active SlideScreen session".to_owned(),
+            ));
+            return;
+        };
+
+        self.pending_edge_crossing = None;
+        self.clear_edge_approach(effects);
+
+        if !self.can_demote_slide_to_physical(&target) {
+            // Guaranteed key/button release safety on any failed handoff.
+            if self.remote_window_target.as_ref() == Some(&target) {
+                self.release_remote_window_inputs(&target, effects);
+            }
+            if !self.is_peer_connected(&target)
+                || self.layout.is_asleep(&target)
+                || self.layout.is_blocked(&target)
+                || self.layout.is_blocked(&self.local_device)
+            {
+                self.exit_all_slides(false, effects);
+            }
+            effects.push(EngineEffect::DiagnosticWarning(format!(
+                "cannot demote `{target}` from SlideScreen to Physical (unavailable or portable mode)"
+            )));
+            return;
+        }
+
+        let Some(placed) = self.layout.get(&target) else {
+            self.exit_all_slides(false, effects);
+            return;
+        };
+        let (rx, ry) = match (entry_x_px, entry_y_px) {
+            (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
+                let (cx, cy) = self.clamp_remote_coords(&target, x, y).unwrap_or_else(|| placed.primary_center());
+                if placed.contains_pixel(cx, cy) {
+                    (cx, cy)
+                } else {
+                    placed.primary_center()
+                }
+            }
+            _ => match self.remote_window_last_reliable_warp {
+                Some((ref prev_id, px, py)) if prev_id == &target && placed.contains_pixel(px, py) => {
+                    (px, py)
+                }
+                _ => placed.primary_center(),
+            },
+        };
+
+        // If a different remote window somehow held control, release it cleanly first.
+        if self
+            .remote_window_target
+            .as_ref()
+            .is_some_and(|rw| rw != &target)
+        {
+            self.release_remote_window_control(effects);
+        }
+
+        // Release any held keys/buttons on `target` WITHOUT sending `FocusLeave`, keeping the
+        // remote control lease continuous across the demotion.
+        let was_relative_locked = self.remote_window_relative_lock;
+        let had_kb = self.remote_window_kb_capture;
+        if self.remote_window_target.as_ref() == Some(&target) {
+            self.release_remote_window_inputs(&target, effects);
+        }
+        self.remote_window_target = None;
+        self.remote_window_kb_capture = false;
+        self.remote_window_relative_lock = false;
+        self.remote_window_last_reliable_warp = None;
+        self.last_escape_down_ms = None;
+        if had_kb {
+            effects.push(EngineEffect::SetKeyboardPassthrough { enabled: false });
+        }
+
+        self.slide_stack.clear();
+        effects.push(EngineEffect::SlideFocusExited {
+            target: target.clone(),
+            edge: dock_edge,
+            warp_px: None,
+        });
+
+        if let Some(peer) = self.peers.get_mut(&target)
+            && peer.idle_timeout_ms.is_some()
+        {
+            peer.last_heartbeat_ms = now_ms;
+        }
+
+        self.focus.generation += 1;
+        self.focus.active_device = target.clone();
+        self.focus.reason = FocusReason::ExplicitCommand;
+        self.focus.foreground_app = self
+            .peers
+            .get(&target)
+            .and_then(|p| p.foreground_app.clone());
+        self.cursor_x_px = rx;
+        self.cursor_y_px = ry;
+        self.resistance.record_manual_cross(now_ms);
+
+        // Reuse the existing cursor lock if relative-lock was already active; otherwise acquire it.
+        if !was_relative_locked {
+            effects.push(EngineEffect::CaptureLocalInput { lock_cursor: true });
+        }
+        effects.push(EngineEffect::SendControl {
+            target: target.clone(),
+            message: ControlMessage::FocusEnter {
+                target: target.clone(),
+                entry_x_px: rx,
+                entry_y_px: ry,
+                generation: self.focus.generation,
+            },
+        });
+        effects.push(EngineEffect::SendDatagram {
+            target: target.clone(),
+            frame: DatagramFrame::PointerWarp {
+                seq: self.focus.generation as u32,
+                x_px: rx,
+                y_px: ry,
+            },
+        });
+        effects.push(EngineEffect::FocusChanged(self.focus.clone()));
+        effects.push(EngineEffect::ViewModeHandoff {
+            target,
+            from: CrossingMode::SlideScreen,
+            to: CrossingMode::Physical,
+        });
+    }
+
+    fn handle_wake_display_result(
+        &mut self,
+        device: &DeviceId,
+        result: WakeDisplayResult,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if result.awake {
+            self.layout.set_screen_asleep(device, false);
+        } else {
+            let detail = result
+                .error
+                .unwrap_or_else(|| "remote display failed to wake".to_owned());
+            effects.push(EngineEffect::DiagnosticWarning(format!(
+                "wake display failed for `{device}`: {detail}"
+            )));
+        }
+    }
+
+    fn emit_wake_display_request(
+        &mut self,
+        target: &DeviceId,
+        slide_in: bool,
+        needs_connect: bool,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        self.wake_request_seq = self.wake_request_seq.wrapping_add(1);
+        let request_id = self.wake_request_seq;
+        effects.push(EngineEffect::RequestDisplayWake {
+            target: target.clone(),
+            request_id,
+            slide_in,
+            needs_connect,
+        });
+        if !needs_connect && self.is_peer_connected(target) {
+            effects.push(EngineEffect::SendControl {
+                target: target.clone(),
+                message: ControlMessage::WakeDisplay(Box::new(WakeDisplay {
+                    request_id,
+                    reason: Some(
+                        if slide_in { "slide_in" } else { "explicit_focus" }.to_owned(),
+                    ),
+                })),
+            });
+        }
+    }
+
     fn update_edge_approach(
         &mut self,
         target: DeviceId,
         edge: Edge,
         progress: f32,
+        segment: (f32, f32),
         effects: &mut Vec<EngineEffect>,
     ) {
-        if let Some((ref prev_target, prev_edge)) = self.active_approach
-            && (prev_target != &target || prev_edge != edge)
+        let (start_ratio, end_ratio) = segment;
+        if let Some((ref prev_target, prev_edge, prev_start, prev_end)) = self.active_approach
+            && (prev_target != &target
+                || prev_edge != edge
+                || (prev_start - start_ratio).abs() > f32::EPSILON
+                || (prev_end - end_ratio).abs() > f32::EPSILON)
         {
             let prev_target = prev_target.clone();
             effects.push(EngineEffect::EdgeApproach {
                 target: prev_target,
                 edge: prev_edge,
                 progress: 0.0,
+                start_ratio: prev_start,
+                end_ratio: prev_end,
             });
         }
         let clamped = progress.clamp(0.0, 1.0);
-        self.active_approach = Some((target.clone(), edge));
+        self.active_approach = Some((target.clone(), edge, start_ratio, end_ratio));
         self.active_approach_progress = clamped;
         effects.push(EngineEffect::EdgeApproach {
             target,
             edge,
             progress: clamped,
+            start_ratio,
+            end_ratio,
         });
     }
 
     fn clear_edge_approach(&mut self, effects: &mut Vec<EngineEffect>) {
         self.active_approach_progress = 0.0;
-        if let Some((target, edge)) = self.active_approach.take() {
+        if let Some((target, edge, start_ratio, end_ratio)) = self.active_approach.take() {
             effects.push(EngineEffect::EdgeApproach {
                 target,
                 edge,
                 progress: 0.0,
+                start_ratio,
+                end_ratio,
             });
         }
     }
 
-    /// Returns the local display edge along which `target` shares a crossable physical seam.
+    /// Returns the local display edge along which `target` is reachable via a portal slot,
+    /// direct physical seam, or chain offline bridge-collapse.
     fn seam_edge_between_local(&self, target: &DeviceId) -> Option<Edge> {
-        let local = self.layout.get(&self.local_device)?;
-        let peer = self.layout.get(target)?;
-        if !peer.info.role.accepts_edge_crossing()
-            || self.layout.is_blocked(&self.local_device)
-            || self.layout.is_blocked(target)
-        {
-            return None;
+        self.layout
+            .bridged_seam_edge(&self.local_device, target, |id| {
+                self.is_peer_slide_eligible(id)
+            })
+    }
+
+    /// Infers a sensible slide edge from the relative millimeter centers of `local` and `target`
+    /// when `target` is detached (e.g. WAN peer or `Portable` explicit focus).
+    fn inferred_edge_from_local(&self, target: &DeviceId) -> Edge {
+        let (Some(local), Some(peer)) =
+            (self.layout.get(&self.local_device), self.layout.get(target))
+        else {
+            return Edge::Right;
+        };
+        let lcx = f32::midpoint(local.left_mm(), local.right_mm());
+        let lcy = f32::midpoint(local.top_mm(), local.bottom_mm());
+        let pcx = f32::midpoint(peer.left_mm(), peer.right_mm());
+        let pcy = f32::midpoint(peer.top_mm(), peer.bottom_mm());
+        let dx = pcx - lcx;
+        let dy = pcy - lcy;
+        if dx.abs() >= dy.abs() {
+            if dx < 0.0 { Edge::Left } else { Edge::Right }
+        } else if dy < 0.0 {
+            Edge::Top
+        } else {
+            Edge::Bottom
         }
-        let vert_overlap =
-            local.bottom_mm().min(peer.bottom_mm()) - local.top_mm().max(peer.top_mm());
-        let horiz_overlap =
-            local.right_mm().min(peer.right_mm()) - local.left_mm().max(peer.left_mm());
+    }
 
-        let candidates = [
-            (
-                Edge::Right,
-                (peer.left_mm() - local.right_mm()).abs(),
-                vert_overlap >= -SEAM_EPSILON_MM,
-            ),
-            (
-                Edge::Left,
-                (local.left_mm() - peer.right_mm()).abs(),
-                vert_overlap >= -SEAM_EPSILON_MM,
-            ),
-            (
-                Edge::Bottom,
-                (peer.top_mm() - local.bottom_mm()).abs(),
-                horiz_overlap >= -SEAM_EPSILON_MM,
-            ),
-            (
-                Edge::Top,
-                (local.top_mm() - peer.bottom_mm()).abs(),
-                horiz_overlap >= -SEAM_EPSILON_MM,
-            ),
-        ];
-
-        candidates
-            .into_iter()
-            .filter(|&(_, gap, span_ok)| span_ok && gap <= SEAM_EPSILON_MM)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(edge, _, _)| edge)
+    fn slide_edge_for_peer(&self, target: &DeviceId) -> Edge {
+        self.seam_edge_between_local(target)
+            .unwrap_or_else(|| self.inferred_edge_from_local(target))
     }
 
     fn release_remote_inputs(&mut self, target: &DeviceId, effects: &mut Vec<EngineEffect>) {
@@ -2599,8 +3517,48 @@ impl DeskEngine {
         false
     }
 
+    fn effective_crossing_mode(
+        &self,
+        id: &DeviceId,
+        allow_modifier_override: bool,
+    ) -> CrossingMode {
+        if *id == self.local_device {
+            return CrossingMode::Physical;
+        }
+        if self.workspace_mode == WorkspaceMode::Portable
+            || (allow_modifier_override && self.is_slide_override_active())
+            || self.is_peer_dormant(id)
+            || self.peers.get(id).is_some_and(|p| !p.physical_capable)
+            || self.layout.has_portal_slot(&self.local_device, id)
+        {
+            return CrossingMode::SlideScreen;
+        }
+        self.crossing_modes
+            .get(id)
+            .copied()
+            .unwrap_or(CrossingMode::Physical)
+    }
+
     fn is_peer_connected(&self, id: &DeviceId) -> bool {
         *id == self.local_device || self.peers.get(id).is_some_and(|p| p.connected)
+    }
+
+    fn is_peer_slide_eligible(&self, id: &DeviceId) -> bool {
+        *id == self.local_device || self.is_peer_connected(id) || self.is_peer_dormant(id)
+    }
+
+    fn is_peer_wakeable(&self, id: &DeviceId) -> bool {
+        *id != self.local_device
+            && !self.layout.is_blocked(id)
+            && !self.layout.is_blocked(&self.local_device)
+            && self
+                .layout
+                .get(id)
+                .is_some_and(|p| p.info.role.accepts_edge_crossing())
+            && self
+                .peers
+                .get(id)
+                .is_some_and(|p| (p.connected || p.reachable) && p.wakeable)
     }
 
     fn is_bypass_modifier_held(&self) -> bool {
@@ -2909,6 +3867,7 @@ mod clamped_edge_tests {
             travel_edge: Edge::Right,
             entry_display_index: 0,
             has_chained_parent: false,
+            needs_connect: false,
         }));
         let (px, py) = engine.cursor_px();
         assert!(px > 1650.0 && px < 1727.0, "phone drawer entry cursor must stay near right edge: {px}");
@@ -2933,6 +3892,7 @@ mod clamped_edge_tests {
             travel_edge: Edge::Left,
             entry_display_index: 0,
             has_chained_parent: false,
+            needs_connect: false,
         }));
         let (wx, _) = engine.cursor_px();
         assert!(wx > 1700.0, "desktop full-screen slide entry must still enter from opposite edge: {wx}");
@@ -2999,7 +3959,7 @@ mod clamped_edge_tests {
         assert!(
             eff_hit.iter().any(|e| matches!(
                 e,
-                EngineEffect::EdgeApproach { target, edge: Edge::Right, progress }
+                EngineEffect::EdgeApproach { target, edge: Edge::Right, progress, .. }
                     if target == &DeviceId::new("android-1") && *progress > 0.0
             )),
             "full-edge slide fallback must start approach even far outside phone physical span: {eff_hit:?}"
@@ -3047,6 +4007,7 @@ mod clamped_edge_tests {
                 travel_edge: Edge::Right,
                 entry_display_index: 0,
                 has_chained_parent: false,
+                needs_connect: false,
             }),
             "stationary edge dwell must enter SlideScreen on tick: {eff_cross:?}"
         );
@@ -3533,6 +4494,7 @@ mod clamped_edge_tests {
                 travel_edge: Edge::Left,
                 entry_display_index: 1,
                 has_chained_parent: false,
+                needs_connect: false,
             }),
             "sliding Left into dual-monitor Win1 must enter rightmost monitor (1): {enter_win1:?}"
         );
@@ -3557,6 +4519,7 @@ mod clamped_edge_tests {
             travel_edge: Edge::Left,
             entry_display_index: 1,
             has_chained_parent: true,
+            needs_connect: false,
         }));
         assert_eq!(engine.slide_stack_depth(), 2);
         assert!(engine.cursor_px().0 > 1900.0, "chained Left entry warps cursor to right edge");
@@ -3580,6 +4543,7 @@ mod clamped_edge_tests {
             travel_edge: Edge::Right,
             entry_display_index: 0,
             has_chained_parent: false,
+            needs_connect: false,
         }));
         assert_eq!(engine.slide_stack_depth(), 1);
         assert!(engine.cursor_px().0 <= 16.0, "stepping back Right enters Win1 from Left edge");
@@ -3605,5 +4569,778 @@ mod clamped_edge_tests {
         )));
         assert_eq!(engine.slide_stack_depth(), 0);
         assert!(engine.active_slide().is_none());
+    }
+
+    fn make_desktop_dev(id: &str, platform: Platform) -> DeviceInfo {
+        DeviceInfo::new(
+            DeviceId::new(id),
+            id,
+            platform,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        )
+    }
+
+    #[test]
+    fn workspace_mode_portable_resolves_all_peers_to_slide_without_mutating_saved_config() {
+        let local = make_desktop_dev("laptop", Platform::MacOs);
+        let desk_pc = make_desktop_dev("desk-pc", Platform::Windows);
+        let detached = make_desktop_dev("studio", Platform::MacOs);
+
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
+        layout
+            .place_relative(desk_pc.clone(), &local.id, Edge::Right, Alignment::Center)
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(detached.clone(), 2000.0, 2000.0))
+            .unwrap();
+
+        let mut cfg = EngineConfig {
+            heartbeat_timeout_ms: 10_000,
+            ..EngineConfig::default()
+        };
+        cfg.resistance.dwell_ms = 0;
+        let mut engine = DeskEngine::new(local.id.clone(), layout, cfg).unwrap();
+        assert_eq!(engine.workspace_mode(), WorkspaceMode::Desk);
+        for peer in [&desk_pc.id, &detached.id] {
+            let _ = engine.handle(EngineInput::PeerConnected {
+                device: peer.clone(),
+                now_ms: 0,
+            });
+        }
+
+        // Desk mode: saved Physical peer crosses physically.
+        assert_eq!(engine.peer_crossing_mode(&desk_pc.id), CrossingMode::Physical);
+        let _ = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 10.0,
+            dy_px: 0.0,
+            now_ms: 100,
+        });
+        assert_eq!(engine.focus().active_device, desk_pc.id);
+        let _ = engine.handle(EngineInput::FocusDevice {
+            target: local.id.clone(),
+            now_ms: 150,
+        });
+
+        // Switch to Portable mode: all remote peers resolve to SlideScreen while saved config stays Physical.
+        let _ = engine.set_workspace_mode(WorkspaceMode::Portable);
+        assert_eq!(engine.workspace_mode(), WorkspaceMode::Portable);
+        assert_eq!(engine.peer_crossing_mode(&desk_pc.id), CrossingMode::SlideScreen);
+        assert_eq!(
+            engine.configured_peer_crossing_mode(&desk_pc.id),
+            CrossingMode::Physical
+        );
+
+        let approach = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 8.0,
+            dy_px: 0.0,
+            now_ms: 900,
+        });
+        assert!(approach.iter().any(|e| matches!(
+            e,
+            EngineEffect::EdgeApproach { target, edge: Edge::Right, progress, .. }
+                if *target == desk_pc.id && *progress > 0.0
+        )));
+        let entered = engine.handle(EngineInput::Tick { now_ms: 1_110 });
+        assert!(entered.contains(&EngineEffect::SlideFocusEntered {
+            target: desk_pc.id.clone(),
+            edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 0,
+            has_chained_parent: false,
+            needs_connect: false,
+        }));
+        assert_eq!(engine.focus().active_device, local.id);
+
+        // Even detached peers resolve to SlideScreen on explicit focus in Portable mode.
+        let _ = engine.handle(EngineInput::EmergencyEscape { now_ms: 1_200 });
+        let detached_eff = engine.handle(EngineInput::FocusDevice {
+            target: detached.id.clone(),
+            now_ms: 1_300,
+        });
+        assert!(detached_eff.iter().any(|e| matches!(
+            e,
+            EngineEffect::SlideFocusEntered { target, needs_connect: false, .. }
+                if *target == detached.id
+        )));
+
+        // Switching back to Desk restores Physical mode without mutating saved per-peer config.
+        let _ = engine.handle(EngineInput::EmergencyEscape { now_ms: 1_400 });
+        let _ = engine.set_workspace_mode(WorkspaceMode::Desk);
+        assert_eq!(engine.peer_crossing_mode(&desk_pc.id), CrossingMode::Physical);
+        let _ = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 10.0,
+            dy_px: 0.0,
+            now_ms: 2_100,
+        });
+        assert_eq!(engine.focus().active_device, desk_pc.id);
+    }
+
+    #[test]
+    fn modifier_override_temporarily_slides_without_mutating_mode_or_sticking_keys() {
+        let win = make_desktop_dev("win", Platform::Windows);
+        let mac = make_desktop_dev("mac", Platform::MacOs);
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(win.clone(), 0.0, 0.0)).unwrap();
+        layout
+            .place_relative(mac.clone(), &win.id, Edge::Right, Alignment::Center)
+            .unwrap();
+
+        let mut cfg = EngineConfig {
+            heartbeat_timeout_ms: 10_000,
+            ..EngineConfig::default()
+        };
+        cfg.resistance.dwell_ms = 0;
+        cfg.resistance.slide_override_modifier = Some(KeyCode::AltRight);
+        let mut engine = DeskEngine::new(win.id.clone(), layout, cfg).unwrap();
+        let _ = engine.handle(EngineInput::PeerConnected {
+            device: mac.id.clone(),
+            now_ms: 0,
+        });
+
+        // 1. Holding AltRight while pushing a Physical peer starts SlideScreen approach;
+        //    releasing AltRight mid-dwell cancels the pending slide so Tick never fires it.
+        let _ = engine.handle(EngineInput::LocalKey {
+            code: KeyCode::AltRight,
+            state: KeyState::Down,
+            now_ms: 100,
+        });
+        assert!(engine.is_slide_override_active());
+        let app = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 8.0,
+            dy_px: 0.0,
+            now_ms: 110,
+        });
+        assert!(app.iter().any(|e| matches!(
+            e,
+            EngineEffect::EdgeApproach { target, progress, .. }
+                if *target == mac.id && *progress > 0.0
+        )));
+        let rel = engine.handle(EngineInput::LocalKey {
+            code: KeyCode::AltRight,
+            state: KeyState::Up,
+            now_ms: 150,
+        });
+        assert!(rel.iter().any(|e| matches!(
+            e,
+            EngineEffect::EdgeApproach { target, progress, .. }
+                if *target == mac.id && *progress == 0.0
+        )));
+        let stale_tick = engine.handle(EngineInput::Tick { now_ms: 400 });
+        assert!(engine.active_slide().is_none(), "stale tick must not slide: {stale_tick:?}");
+
+        // 2. Holding AltRight through dwell triggers SlideScreen WITHOUT mutating saved mode.
+        let _ = engine.handle(EngineInput::LocalKey {
+            code: KeyCode::AltRight,
+            state: KeyState::Down,
+            now_ms: 500,
+        });
+        let _ = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 8.0,
+            dy_px: 0.0,
+            now_ms: 510,
+        });
+        let entered = engine.handle(EngineInput::Tick { now_ms: 720 });
+        assert!(entered.iter().any(|e| matches!(
+            e,
+            EngineEffect::SlideFocusEntered { target, edge: Edge::Right, needs_connect: false, .. }
+                if *target == mac.id
+        )));
+        assert_eq!(engine.configured_peer_crossing_mode(&mac.id), CrossingMode::Physical);
+        assert_eq!(engine.peer_crossing_mode(&mac.id), CrossingMode::Physical);
+
+        // Attach remote-window keyboard capture while AltRight is still held, then release AltRight:
+        // zero stuck keys on remote!
+        let _ = engine.handle(EngineInput::SetRemoteWindowControl {
+            target: Some(mac.id.clone()),
+            keyboard_capture: true,
+            now_ms: 725,
+        });
+        let up_eff = engine.handle(EngineInput::LocalKey {
+            code: KeyCode::AltRight,
+            state: KeyState::Up,
+            now_ms: 730,
+        });
+        assert!(engine.remote_window_held_keys().is_empty());
+        assert!(up_eff.contains(&EngineEffect::SendControl {
+            target: mac.id.clone(),
+            message: ControlMessage::ModifierSync { mask: 0 },
+        }));
+
+        // 3. Exit slide; next edge push without modifier crosses normally in Physical mode.
+        let _ = engine.handle(EngineInput::EmergencyEscape { now_ms: 740 });
+        let _ = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 10.0,
+            dy_px: 0.0,
+            now_ms: 1_500,
+        });
+        assert_eq!(engine.focus().active_device, mac.id);
+        assert!(engine.active_slide().is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn seamless_physical_slide_promotion_and_demotion_preserve_lease_and_release_keys() {
+        let local = make_desktop_dev("win", Platform::Windows);
+        let dual_display = DisplaySpec {
+            pixel_width: 3840,
+            pixel_height: 1080,
+            physical_width_mm: 1000.0,
+            physical_height_mm: 300.0,
+            scale_factor: 1.0,
+        };
+        let dual_monitors = vec![
+            unbezel_proto::MonitorRect { x: 0, y: 0, width: 1920, height: 1080 },
+            unbezel_proto::MonitorRect { x: 1920, y: 0, width: 1920, height: 1080 },
+        ];
+        let mac = DeviceInfo::new(
+            DeviceId::new("mac"),
+            "Mac Dual",
+            Platform::MacOs,
+            DeviceRole::Control,
+            dual_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
+        layout
+            .place_relative(mac.clone(), &local.id, Edge::Right, Alignment::Center)
+            .unwrap();
+        layout
+            .update_desktop(&mac.id, dual_display, dual_monitors)
+            .unwrap();
+
+        let mut engine = DeskEngine::new(local.id.clone(), layout, EngineConfig::default()).unwrap();
+        let _ = engine.handle(EngineInput::PeerConnected {
+            device: mac.id.clone(),
+            now_ms: 0,
+        });
+
+        // 1. Enter Physical control on mac, move cursor onto monitor 1 (x > 1920), hold keys & mouse button.
+        let _ = engine.handle(EngineInput::FocusDevice {
+            target: mac.id.clone(),
+            now_ms: 50,
+        });
+        let _ = engine.handle(EngineInput::RemotePointerDelta {
+            dx_px: 1500.0,
+            dy_px: 0.0,
+            now_ms: 60,
+        });
+        assert!(engine.cursor_px().0 >= 1920.0);
+        let _ = engine.handle(EngineInput::LocalKey {
+            code: KeyCode::ShiftLeft,
+            state: KeyState::Down,
+            now_ms: 65,
+        });
+        let _ = engine.handle(EngineInput::LocalMouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Down,
+        });
+
+        // 2. Promote Physical -> SlideScreen ("拉入画面"):
+        //    releases held keys/buttons, unlocks local cursor, keeps lease (no FocusLeave!),
+        //    preserves Monitor 1 as entry_display_index.
+        let promo = engine.promote_physical_to_slide(None, 70);
+        assert!(promo.contains(&EngineEffect::SendControl {
+            target: mac.id.clone(),
+            message: ControlMessage::Key {
+                code: KeyCode::ShiftLeft,
+                state: KeyState::Up,
+            },
+        }));
+        assert!(promo.contains(&EngineEffect::SendControl {
+            target: mac.id.clone(),
+            message: ControlMessage::MouseButton {
+                button: MouseButton::Left,
+                state: ButtonState::Up,
+            },
+        }));
+        assert!(
+            !promo.iter().any(|e| matches!(
+                e,
+                EngineEffect::SendControl { message: ControlMessage::FocusLeave { .. }, .. }
+            )),
+            "in-place promotion must not drop remote control lease via FocusLeave: {promo:?}"
+        );
+        assert!(promo.iter().any(|e| matches!(e, EngineEffect::ReleaseLocalInput { .. })));
+        assert!(promo.contains(&EngineEffect::SlideFocusEntered {
+            target: mac.id.clone(),
+            edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 1,
+            has_chained_parent: false,
+            needs_connect: false,
+        }));
+        assert!(promo.contains(&EngineEffect::ViewModeHandoff {
+            target: mac.id.clone(),
+            from: CrossingMode::Physical,
+            to: CrossingMode::SlideScreen,
+        }));
+        assert_eq!(engine.focus().active_device, local.id);
+        assert_eq!(engine.remote_window_target(), Some(&mac.id));
+        assert!(engine.remote_held_keys().is_empty());
+        assert!(engine.remote_held_buttons().is_empty());
+        assert!(engine.can_demote_slide_to_physical(&mac.id));
+
+        // 3. Hold keys/button while in SlideScreen viewport, then demote back to Physical ("放回原屏").
+        let _ = engine.handle(EngineInput::SetRemoteWindowControl {
+            target: Some(mac.id.clone()),
+            keyboard_capture: true,
+            now_ms: 80,
+        });
+        let _ = engine.handle(EngineInput::LocalKey {
+            code: KeyCode::ControlLeft,
+            state: KeyState::Down,
+            now_ms: 85,
+        });
+        let _ = engine.handle(EngineInput::RemoteWindowMouseButton {
+            target: mac.id.clone(),
+            x_px: 2500.0,
+            y_px: 400.0,
+            button: MouseButton::Right,
+            state: ButtonState::Down,
+        });
+        let demote = engine.demote_slide_to_physical(90);
+        assert!(demote.contains(&EngineEffect::SendControl {
+            target: mac.id.clone(),
+            message: ControlMessage::Key {
+                code: KeyCode::MetaLeft,
+                state: KeyState::Up,
+            },
+        }));
+        assert!(demote.contains(&EngineEffect::SendControl {
+            target: mac.id.clone(),
+            message: ControlMessage::MouseButton {
+                button: MouseButton::Right,
+                state: ButtonState::Up,
+            },
+        }));
+        assert!(demote.contains(&EngineEffect::SetKeyboardPassthrough { enabled: false }));
+        assert!(demote.contains(&EngineEffect::CaptureLocalInput { lock_cursor: true }));
+        assert!(
+            !demote.iter().any(|e| matches!(
+                e,
+                EngineEffect::SendControl { message: ControlMessage::FocusLeave { .. }, .. }
+            )),
+            "in-place demotion must keep remote focus lease without FocusLeave: {demote:?}"
+        );
+        assert!(demote.contains(&EngineEffect::SlideFocusExited {
+            target: mac.id.clone(),
+            edge: Edge::Right,
+            warp_px: None,
+        }));
+        assert!(demote.contains(&EngineEffect::ViewModeHandoff {
+            target: mac.id.clone(),
+            from: CrossingMode::SlideScreen,
+            to: CrossingMode::Physical,
+        }));
+        assert_eq!(engine.focus().active_device, mac.id);
+        assert!(engine.active_slide().is_none());
+        assert!(engine.remote_window_target().is_none());
+        assert!(engine.remote_window_held_keys().is_empty());
+        assert!(engine.remote_window_held_buttons().is_empty());
+        assert!((engine.cursor_px().0 - 2500.0).abs() < 1.0);
+
+        // 4. Failed demotion in Portable mode still guarantees zero stuck keys!
+        let _ = engine.promote_physical_to_slide(None, 100);
+        let _ = engine.handle(EngineInput::SetRemoteWindowControl {
+            target: Some(mac.id.clone()),
+            keyboard_capture: true,
+            now_ms: 105,
+        });
+        let _ = engine.handle(EngineInput::LocalKey {
+            code: KeyCode::KeyA,
+            state: KeyState::Down,
+            now_ms: 110,
+        });
+        let _ = engine.set_workspace_mode(WorkspaceMode::Portable);
+        assert!(!engine.can_demote_slide_to_physical(&mac.id));
+        let fail_demote = engine.demote_slide_to_physical(115);
+        assert!(fail_demote.contains(&EngineEffect::SendControl {
+            target: mac.id.clone(),
+            message: ControlMessage::Key {
+                code: KeyCode::KeyA,
+                state: KeyState::Up,
+            },
+        }));
+        assert!(engine.remote_window_held_keys().is_empty());
+    }
+
+    #[test]
+    fn proportional_edge_portal_slots_emit_segment_bounds_and_switch_cleanly() {
+        let local = make_desktop_dev("laptop", Platform::MacOs);
+        let peer_b = make_desktop_dev("home-pc", Platform::Windows);
+        let peer_c = make_desktop_dev("mac-mini", Platform::MacOs);
+
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
+        layout.add_device(PlacedDevice::new(peer_b.clone(), -600.0, 0.0)).unwrap();
+        layout.add_device(PlacedDevice::new(peer_c.clone(), -600.0, 0.0)).unwrap();
+
+        let mut engine = DeskEngine::new(
+            local.id.clone(),
+            layout,
+            EngineConfig {
+                heartbeat_timeout_ms: 10_000,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        for peer in [&peer_b.id, &peer_c.id] {
+            let _ = engine.handle(EngineInput::PeerConnected {
+                device: peer.clone(),
+                now_ms: 0,
+            });
+        }
+        engine
+            .set_peer_portal_slot(
+                &peer_b.id,
+                PortalSlot {
+                    edge: Edge::Left,
+                    start_ratio: 0.0,
+                    end_ratio: 0.5,
+                },
+            )
+            .unwrap();
+        engine
+            .set_peer_portal_slot(
+                &peer_c.id,
+                PortalSlot {
+                    edge: Edge::Left,
+                    start_ratio: 0.5,
+                    end_ratio: 1.0,
+                },
+            )
+            .unwrap();
+
+        // Push upper-left segment (y=25% = 270px) -> approaches peer_b with [0.0, 0.5].
+        let app_b = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 0.0,
+            y_px: 270.0,
+            dx_px: -8.0,
+            dy_px: 0.0,
+            now_ms: 100,
+        });
+        assert!(app_b.iter().any(|e| matches!(
+            e,
+            EngineEffect::EdgeApproach { target, edge: Edge::Left, progress, start_ratio, end_ratio }
+                if *target == peer_b.id
+                    && *progress > 0.0
+                    && (*start_ratio - 0.0).abs() < f32::EPSILON
+                    && (*end_ratio - 0.5).abs() < f32::EPSILON
+        )));
+
+        // Slide down into lower-left segment (y=75% = 810px) at t=260ms:
+        // must clear peer_b, reset dwell (NOT instantly cross using peer_b's elapsed time!),
+        // and approach peer_c with [0.5, 1.0].
+        let switch_c = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 0.0,
+            y_px: 810.0,
+            dx_px: -4.0,
+            dy_px: 0.0,
+            now_ms: 260,
+        });
+        assert!(switch_c.contains(&EngineEffect::EdgeApproach {
+            target: peer_b.id.clone(),
+            edge: Edge::Left,
+            progress: 0.0,
+            start_ratio: 0.0,
+            end_ratio: 0.5,
+        }));
+        assert!(switch_c.iter().any(|e| matches!(
+            e,
+            EngineEffect::EdgeApproach { target, edge: Edge::Left, progress, start_ratio, end_ratio }
+                if *target == peer_c.id
+                    && *progress > 0.0
+                    && *progress < 1.0
+                    && (*start_ratio - 0.5).abs() < f32::EPSILON
+                    && (*end_ratio - 1.0).abs() < f32::EPSILON
+        )));
+        assert!(engine.active_slide().is_none());
+
+        // Complete dwell on peer_c via Tick -> enters peer_c!
+        let cross_at = engine.next_edge_dwell_wakeup_ms().unwrap();
+        let _ = engine.handle(EngineInput::Tick { now_ms: cross_at });
+        let finish_at = engine.next_edge_dwell_wakeup_ms().unwrap();
+        let entered_c = engine.handle(EngineInput::Tick { now_ms: finish_at });
+        assert!(entered_c.contains(&EngineEffect::SlideFocusEntered {
+            target: peer_c.id.clone(),
+            edge: Edge::Left,
+            travel_edge: Edge::Left,
+            entry_display_index: 0,
+            has_chained_parent: false,
+            needs_connect: false,
+        }));
+    }
+
+    #[test]
+    fn dormant_wan_peer_approaches_slides_with_needs_connect_and_connects_cleanly() {
+        let local = make_desktop_dev("laptop", Platform::MacOs);
+        let wan_pc = make_desktop_dev("home-wan", Platform::Windows);
+
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
+        let mut engine = DeskEngine::new(local.id.clone(), layout, EngineConfig::default()).unwrap();
+
+        engine
+            .upsert_reachable_peer(
+                PlacedDevice::new(wan_pc.clone(), 600.0, 0.0),
+                Some(PortalSlot {
+                    edge: Edge::Right,
+                    start_ratio: 0.0,
+                    end_ratio: 0.5,
+                }),
+            )
+            .unwrap();
+        assert_eq!(engine.peer_availability(&wan_pc.id), PeerAvailability::Dormant);
+        assert!(engine.is_peer_dormant(&wan_pc.id));
+
+        // Edge push on [0.0, 0.5] emits EdgeApproach, then SlideFocusEntered with needs_connect = true!
+        let app = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 270.0,
+            dx_px: 8.0,
+            dy_px: 0.0,
+            now_ms: 100,
+        });
+        assert!(app.iter().any(|e| matches!(
+            e,
+            EngineEffect::EdgeApproach { target, edge: Edge::Right, start_ratio, end_ratio, progress }
+                if *target == wan_pc.id
+                    && *progress > 0.0
+                    && (*start_ratio - 0.0).abs() < f32::EPSILON
+                    && (*end_ratio - 0.5).abs() < f32::EPSILON
+        )));
+        let entered = engine.handle(EngineInput::Tick { now_ms: 310 });
+        assert!(entered.contains(&EngineEffect::SlideFocusEntered {
+            target: wan_pc.id.clone(),
+            edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 0,
+            has_chained_parent: false,
+            needs_connect: true,
+        }));
+        assert_eq!(engine.active_slide(), Some((&wan_pc.id, Edge::Right)));
+
+        // Heartbeat watchdog must NOT prematurely close a dormant slide while connecting.
+        let wait_tick = engine.handle(EngineInput::Tick { now_ms: 1_500 });
+        assert!(wait_tick.is_empty());
+        assert_eq!(engine.active_slide(), Some((&wan_pc.id, Edge::Right)));
+
+        // Once WAN QUIC session establishes, PeerConnected promotes it to Online seamlessly.
+        let _ = engine.handle(EngineInput::PeerConnected {
+            device: wan_pc.id.clone(),
+            now_ms: 1_600,
+        });
+        assert_eq!(engine.peer_availability(&wan_pc.id), PeerAvailability::Online);
+        assert!(!engine.is_peer_dormant(&wan_pc.id));
+        assert_eq!(engine.active_slide(), Some((&wan_pc.id, Edge::Right)));
+
+        // Dropping reachability while dormant cancels any connecting slide cleanly.
+        let _ = engine.handle(EngineInput::PeerDisconnected {
+            device: wan_pc.id.clone(),
+            now_ms: 1_700,
+        });
+        assert!(engine.active_slide().is_none());
+        let focus_dormant = engine.handle(EngineInput::FocusDevice {
+            target: wan_pc.id.clone(),
+            now_ms: 1_800,
+        });
+        assert!(focus_dormant.iter().any(|e| matches!(
+            e,
+            EngineEffect::SlideFocusEntered { target, needs_connect: true, .. }
+                if *target == wan_pc.id
+        )));
+        let lost_reach = engine.set_peer_reachable(&wan_pc.id, false);
+        assert!(lost_reach.iter().any(|e| matches!(
+            e,
+            EngineEffect::SlideFocusExited { target, .. } if *target == wan_pc.id
+        )));
+        assert_eq!(engine.peer_availability(&wan_pc.id), PeerAvailability::Offline);
+    }
+
+    #[test]
+    fn chain_offline_bridge_collapse_crosses_and_returns_in_desk_engine() {
+        let local = make_desktop_dev("local", Platform::Windows);
+        let a = make_desktop_dev("a", Platform::MacOs);
+        let b = make_desktop_dev("b", Platform::Windows);
+
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
+        layout.place_relative(a.clone(), &local.id, Edge::Right, Alignment::Center).unwrap();
+        layout.place_relative(b.clone(), &a.id, Edge::Right, Alignment::Center).unwrap();
+
+        let mut cfg = EngineConfig {
+            heartbeat_timeout_ms: 10_000,
+            ..EngineConfig::default()
+        };
+        cfg.resistance.dwell_ms = 0;
+        let mut engine = DeskEngine::new(local.id.clone(), layout, cfg).unwrap();
+        for peer in [&a.id, &b.id] {
+            let _ = engine.handle(EngineInput::PeerConnected {
+                device: peer.clone(),
+                now_ms: 0,
+            });
+        }
+
+        // Disconnect intermediate peer `a` -> local bridges directly to `b` and back!
+        let _ = engine.handle(EngineInput::PeerDisconnected {
+            device: a.id.clone(),
+            now_ms: 50,
+        });
+        let _ = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 10.0,
+            dy_px: 0.0,
+            now_ms: 100,
+        });
+        assert_eq!(engine.focus().active_device, b.id);
+
+        // Return across offline `a` from `b` back to `local` after reverse cooldown.
+        let _ = engine.handle(EngineInput::HeartbeatReceived {
+            device: b.id.clone(),
+            now_ms: 600,
+        });
+        let _ = engine.handle(EngineInput::RemotePointerDelta {
+            dx_px: -200.0,
+            dy_px: 0.0,
+            now_ms: 700,
+        });
+        assert_eq!(engine.focus().active_device, local.id);
+
+        // Remove intermediate peer `a` completely -> absent-node bridge collapse still works!
+        let _ = engine.remove_peer_device(&a.id, 750);
+        let _ = engine.handle(EngineInput::HeartbeatReceived {
+            device: b.id.clone(),
+            now_ms: 1_300,
+        });
+        let _ = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 10.0,
+            dy_px: 0.0,
+            now_ms: 1_400,
+        });
+        assert_eq!(engine.focus().active_device, b.id);
+    }
+
+    #[test]
+    fn remote_wake_blocks_passive_physical_wander_but_wakes_on_explicit_or_slide() {
+        let local = make_desktop_dev("local", Platform::Windows);
+        let mac = make_desktop_dev("mac", Platform::MacOs);
+
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
+        layout.place_relative(mac.clone(), &local.id, Edge::Right, Alignment::Center).unwrap();
+
+        let mut cfg = EngineConfig {
+            heartbeat_timeout_ms: 10_000,
+            ..EngineConfig::default()
+        };
+        cfg.resistance.dwell_ms = 0;
+        let mut engine = DeskEngine::new(local.id.clone(), layout, cfg).unwrap();
+        let _ = engine.handle(EngineInput::PeerConnected {
+            device: mac.id.clone(),
+            now_ms: 0,
+        });
+        engine.set_screen_asleep(&mac.id, true);
+        assert_eq!(
+            engine.peer_availability(&mac.id),
+            PeerAvailability::AsleepWakeable
+        );
+
+        // 1. Passive cursor push into asleep Physical screen does NOT wake and does NOT cross!
+        let passive = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 50.0,
+            dy_px: 0.0,
+            now_ms: 100,
+        });
+        assert!(passive.is_empty(), "passive cursor must never wake asleep physical screen: {passive:?}");
+        assert_eq!(engine.focus().active_device, local.id);
+
+        // 2. Explicit FocusDevice on asleep-but-wakeable Physical peer emits RequestDisplayWake + WakeDisplay.
+        let explicit_wake = engine.handle(EngineInput::FocusDevice {
+            target: mac.id.clone(),
+            now_ms: 150,
+        });
+        assert!(explicit_wake.iter().any(|e| matches!(
+            e,
+            EngineEffect::RequestDisplayWake { target, slide_in: false, needs_connect: false, .. }
+                if *target == mac.id
+        )));
+        assert!(explicit_wake.iter().any(|e| matches!(
+            e,
+            EngineEffect::SendControl { target, message: ControlMessage::WakeDisplay(_) }
+                if *target == mac.id
+        )));
+        assert_eq!(engine.focus().active_device, local.id);
+
+        // WakeDisplayResult { awake: true } marks display awake so subsequent focus succeeds.
+        let _ = engine.handle(EngineInput::WakeDisplayResult {
+            device: mac.id.clone(),
+            result: WakeDisplayResult {
+                request_id: 1,
+                awake: true,
+                screen_locked: true,
+                error: None,
+            },
+            now_ms: 200,
+        });
+        assert_eq!(engine.peer_availability(&mac.id), PeerAvailability::Online);
+
+        // 3. Deliberate SlideScreen push into an asleep-but-wakeable peer emits wake + SlideFocusEntered.
+        engine.set_screen_asleep(&mac.id, true);
+        let _ = engine.handle(EngineInput::SetPeerCrossingMode {
+            device: mac.id.clone(),
+            mode: CrossingMode::SlideScreen,
+        });
+        let _ = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 8.0,
+            dy_px: 0.0,
+            now_ms: 220,
+        });
+        let slide_wake = engine.handle(EngineInput::Tick { now_ms: 430 });
+        assert!(slide_wake.iter().any(|e| matches!(
+            e,
+            EngineEffect::RequestDisplayWake { target, slide_in: true, needs_connect: false, .. }
+                if *target == mac.id
+        )));
+        assert!(slide_wake.iter().any(|e| matches!(
+            e,
+            EngineEffect::SlideFocusEntered { target, edge: Edge::Right, needs_connect: false, .. }
+                if *target == mac.id
+        )));
+
+        // 4. Truly offline asleep peer is hard-blocked (no RequestDisplayWake emitted!).
+        let _ = engine.handle(EngineInput::PeerDisconnected {
+            device: mac.id.clone(),
+            now_ms: 500,
+        });
+        assert_eq!(engine.peer_availability(&mac.id), PeerAvailability::Offline);
+        let blocked = engine.handle(EngineInput::FocusDevice {
+            target: mac.id.clone(),
+            now_ms: 550,
+        });
+        assert!(!blocked.iter().any(|e| matches!(e, EngineEffect::RequestDisplayWake { .. })));
+        assert!(blocked.iter().any(|e| matches!(e, EngineEffect::DiagnosticWarning(_))));
     }
 }

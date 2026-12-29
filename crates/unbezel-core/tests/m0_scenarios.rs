@@ -473,8 +473,12 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     assert_eq!(engine.focus().active_device, DeviceId::new("win"));
     assert!(eff1.iter().any(|e| matches!(
         e,
-        EngineEffect::EdgeApproach { target, edge: Edge::Right, progress }
-            if target == &DeviceId::new("mac") && *progress > 0.0 && *progress < 1.0
+        EngineEffect::EdgeApproach { target, edge: Edge::Right, progress, start_ratio, end_ratio }
+            if target == &DeviceId::new("mac")
+                && *progress > 0.0
+                && *progress < 1.0
+                && (*start_ratio - 0.0).abs() < f32::EPSILON
+                && (*end_ratio - 1.0).abs() < f32::EPSILON
     )));
 
     // 2. Retreating from edge emits EdgeApproach { progress: 0.0 }.
@@ -489,6 +493,8 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
         progress: 0.0,
+        start_ratio: 0.0,
+        end_ratio: 1.0,
     }));
 
     // 3. Sustained push reaches >= 0.25 approach and crosses at >= 200ms dwell -> SlideFocusEntered.
@@ -508,7 +514,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     });
     assert!(eff_mid.iter().any(|e| matches!(
         e,
-        EngineEffect::EdgeApproach { target, edge: Edge::Right, progress }
+        EngineEffect::EdgeApproach { target, edge: Edge::Right, progress, .. }
             if target == &DeviceId::new("mac") && *progress >= 0.25 && *progress < 1.0
     )));
     let eff_enter = engine.handle(EngineInput::LocalPointerMove {
@@ -535,6 +541,8 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
         progress: 0.0,
+        start_ratio: 0.0,
+        end_ratio: 1.0,
     }));
     assert!(eff_enter.contains(&EngineEffect::SlideFocusEntered {
         target: DeviceId::new("mac"),
@@ -542,6 +550,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         travel_edge: Edge::Right,
         entry_display_index: 0,
         has_chained_parent: false,
+        needs_connect: false,
     }));
     // Entry cursor warps cleanly onto the entry side (Left = Right.opposite()) of the monitor.
     assert!(
@@ -597,6 +606,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         travel_edge: Edge::Right,
         entry_display_index: 0,
         has_chained_parent: false,
+        needs_connect: false,
     }));
     assert!(
         !eff_explicit
