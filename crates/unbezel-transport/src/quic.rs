@@ -6,9 +6,9 @@ mod relay_client;
 
 pub use p2p::{
     MAX_P2P_CANDIDATES, PUNCH_MAGIC, PUNCH_OP_ACK, PUNCH_OP_PROBE, PUNCH_PACKET_LEN,
-    WanP2pCandidates, bind_p2p_udp_socket, decode_p2p_punch_packet, discover_wan_udp_candidates,
-    encode_p2p_punch_packet, generate_p2p_punch_token, punch_udp_hole_async,
-    sanitize_p2p_candidates,
+    WanP2pCandidates, bind_and_discover_wan_udp_candidates, bind_p2p_udp_socket,
+    decode_p2p_punch_packet, discover_wan_udp_candidates, encode_p2p_punch_packet,
+    generate_p2p_punch_token, punch_udp_hole_async, sanitize_p2p_candidates,
 };
 pub use relay_client::{
     RelayConnectionInfo, RelayControlEndpoint, RelayLease, RelayPathStatus, RelayPresenceClient,

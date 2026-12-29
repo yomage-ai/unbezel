@@ -22,6 +22,7 @@ use std::{
 
 use quinn::{
     AsyncUdpSocket, Endpoint, EndpointConfig, MtuDiscoveryConfig, TransportConfig, UdpPoller,
+    congestion::CubicConfig,
     udp::{RecvMeta, Transmit, UdpSocketState},
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -49,21 +50,45 @@ pub const PUNCH_OP_ACK: u8 = 2;
 /// Fixed wire length of a `UBHP` hole-punch packet (`4B magic + 1B op + 3B rsv + 16B token`).
 pub const PUNCH_PACKET_LEN: usize = 24;
 /// Maximum candidate addresses accepted/probed per P2P attempt (anti-amplification bound).
-pub const MAX_P2P_CANDIDATES: usize = 6;
+pub const MAX_P2P_CANDIDATES: usize = 8;
 /// Maximum QUIC datagrams Quinn may pack into a single `Transmit` for `PunchedUdpSocket`.
 const MAX_PUNCHED_TRANSMIT_SEGMENTS: usize = 16;
 const STUN_RETRY_INTERVAL: Duration = Duration::from_millis(150);
 const PUNCH_BLAST_INTERVAL: Duration = Duration::from_millis(25);
+/// Brief grace window after the primary relay STUN answers to collect a direct-path auxiliary STUN
+/// reflexive mapping (handles overseas-relay split-routing / Clash `GeoIP` proxies).
+const AUX_STUN_GRACE: Duration = Duration::from_millis(250);
+const AUX_DNS_TIMEOUT: Duration = Duration::from_millis(300);
+const P2P_QUIC_INITIAL_RTT: Duration = Duration::from_millis(30);
+const P2P_QUIC_INITIAL_CWND_BYTES: u64 = 128 * 1024;
+/// Public direct-path RFC 5389 STUN reflectors queried strictly in parallel with the configured
+/// relay STUN (carrying only a random 12-byte transaction ID — zero user/peer metadata) to detect
+/// split-routed domestic NAT ports and open direct-WAN cone pinholes when the relay is overseas.
+const AUX_DIRECT_STUN_HOSTS: &[(&str, u16)] = &[
+    ("stun.chat.bilibili.com", 3478),
+    ("stun.hitv.com", 3478),
+    ("stun.miwifi.com", 3478),
+];
+/// Fallback public anycast DNS resolvers queried ONLY when OS DNS returns a Fake-IP (`198.18.0.0/15`).
+const FAKE_IP_BYPASS_DNS_SERVERS: &[SocketAddr] = &[
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53),
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(119, 29, 29, 29)), 53),
+];
 
 /// Result of RFC 5389 STUN reflexive discovery and local candidate gathering on a bound UDP socket.
 #[derive(Debug, Clone)]
 pub struct WanP2pCandidates {
-    /// Public NAT-mapped reflexive address reported by the STUN responder.
+    /// Public NAT-mapped reflexive address reported by the primary relay STUN responder.
     pub reflexive: SocketAddr,
-    /// Ranked unique candidate addresses (reflexive first, followed by same-family local shortcuts).
+    /// Optional direct-path reflexive address when split-routing / proxy exit differs from relay STUN.
+    pub direct_reflexive: Option<SocketAddr>,
+    /// Ranked unique candidate addresses (direct reflexive first when present, then relay reflexive,
+    /// local-port split-route fallback, and same-family local interface shortcuts).
     pub candidates: Vec<SocketAddr>,
-    /// Round-trip time of the STUN Binding query.
+    /// Round-trip time of the primary STUN Binding query.
     pub stun_rtt: Duration,
+    /// Whether the socket was bound to a physical LAN NIC to bypass a local proxy TUN adapter.
+    pub bypassed_tun: bool,
 }
 
 /// Generates a cryptographically secure 128-bit `UBHP` hole-punch authentication token.
@@ -108,6 +133,216 @@ pub fn bind_p2p_udp_socket(stun_server: SocketAddr) -> io::Result<UdpSocket> {
     UdpSocket::bind(bind_addr)
 }
 
+/// Binds a P2P UDP socket and performs STUN candidate discovery, automatically bypassing active
+/// local proxy TUN adapters (`198.18.0.0/15`, e.g. Clash/Mihomo TUN) by binding the physical LAN
+/// NIC first and seamlessly falling back to `0.0.0.0:0` if the physical NIC cannot reach the relay.
+pub async fn bind_and_discover_wan_udp_candidates(
+    stun_server: SocketAddr,
+    overall_timeout: Duration,
+) -> Result<(UdpSocket, WanP2pCandidates), TransportError> {
+    let started = Instant::now();
+    let is_public_v4 = matches!(stun_server.ip(), IpAddr::V4(v4) if is_public_ipv4(v4));
+    if is_public_v4
+        && let Some(phys_ip) = crate::discovery::detect_physical_wan_ipv4_if_tun_active()
+        && let Ok(phys_sock) = UdpSocket::bind(SocketAddr::from((phys_ip, 0)))
+    {
+        let probe_timeout = overall_timeout.min(Duration::from_millis(1200));
+        if let Ok(mut discovered) =
+            discover_wan_udp_candidates(&phys_sock, stun_server, probe_timeout).await
+        {
+            discovered.bypassed_tun = true;
+            return Ok((phys_sock, discovered));
+        }
+    }
+
+    let remaining = overall_timeout
+        .saturating_sub(started.elapsed())
+        .max(Duration::from_millis(800));
+    let socket = bind_p2p_udp_socket(stun_server)?;
+    let discovered = discover_wan_udp_candidates(&socket, stun_server, remaining).await?;
+    Ok((socket, discovered))
+}
+
+const fn is_tun_fake_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 198 && (b == 18 || b == 19)
+}
+
+const fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_documentation()
+        && !is_tun_fake_ipv4(ip)
+        && !(a == 100 && (b & 0xC0) == 64)
+}
+
+fn encode_dns_a_query(host: &str, tx_id: u16) -> Option<Vec<u8>> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00]); // standard recursive query
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // QDCOUNT=1
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 || !label.is_ascii() {
+            return None;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+    Some(pkt)
+}
+
+fn skip_dns_name(buf: &[u8], mut offset: usize) -> Option<usize> {
+    let mut steps = 0_usize;
+    loop {
+        if offset >= buf.len() || steps >= 64 {
+            return None;
+        }
+        steps += 1;
+        let len = buf[offset];
+        if len == 0 {
+            return Some(offset + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            return (offset + 2 <= buf.len()).then_some(offset + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        offset = offset.checked_add(1 + usize::from(len))?;
+    }
+}
+
+fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> Vec<Ipv4Addr> {
+    if buf.len() < 12 {
+        return Vec::new();
+    }
+    let tx_id = u16::from_be_bytes([buf[0], buf[1]]);
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    if tx_id != expected_tx_id || (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]);
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]);
+    let mut off = 12_usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(buf, off) else {
+            return Vec::new();
+        };
+        off = match next.checked_add(4) {
+            Some(v) if v <= buf.len() => v,
+            _ => return Vec::new(),
+        };
+    }
+    let mut ips = Vec::new();
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(buf, off) else {
+            break;
+        };
+        let Some(hdr_end) = next.checked_add(10) else {
+            break;
+        };
+        if hdr_end > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[next], buf[next + 1]]);
+        let rclass = u16::from_be_bytes([buf[next + 2], buf[next + 3]]);
+        let rdlen = usize::from(u16::from_be_bytes([buf[next + 8], buf[next + 9]]));
+        let Some(rdata_end) = hdr_end.checked_add(rdlen) else {
+            break;
+        };
+        if rdata_end > buf.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let ip = Ipv4Addr::new(
+                buf[hdr_end],
+                buf[hdr_end + 1],
+                buf[hdr_end + 2],
+                buf[hdr_end + 3],
+            );
+            if is_public_ipv4(ip) && !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        off = rdata_end;
+    }
+    ips
+}
+
+async fn resolve_dns_a_direct(host: &str, bind_ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    let mut id_bytes = [0u8; 2];
+    SystemRandom::new().fill(&mut id_bytes).ok()?;
+    let tx_id = u16::from_be_bytes(id_bytes);
+    let query = encode_dns_a_query(host, tx_id)?;
+    let sock = TokioUdpSocket::bind(SocketAddr::from((bind_ip, 0))).await.ok()?;
+    for &server in FAKE_IP_BYPASS_DNS_SERVERS {
+        let _ = sock.send_to(&query, server).await;
+    }
+    let deadline = TokioInstant::now() + AUX_DNS_TIMEOUT;
+    let mut buf = [0u8; 512];
+    while TokioInstant::now() < deadline {
+        let rem = deadline.saturating_duration_since(TokioInstant::now());
+        match timeout(rem, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, src))) if FAKE_IP_BYPASS_DNS_SERVERS.contains(&src) => {
+                if let Some(ip) = parse_dns_a_response(&buf[..n], tx_id).into_iter().next() {
+                    return Some(ip);
+                }
+            }
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+    }
+    None
+}
+
+async fn resolve_aux_direct_stun_addrs(bind_ip: Ipv4Addr) -> Vec<SocketAddr> {
+    let mut resolved = Vec::with_capacity(2);
+    let mut saw_fake_ip = false;
+    for &(host, port) in AUX_DIRECT_STUN_HOSTS {
+        if resolved.len() >= 2 {
+            break;
+        }
+        if let Ok(Ok(addrs)) = timeout(AUX_DNS_TIMEOUT, tokio::net::lookup_host((host, port))).await
+        {
+            for addr in addrs {
+                if let IpAddr::V4(v4) = addr.ip() {
+                    if is_tun_fake_ipv4(v4) {
+                        saw_fake_ip = true;
+                        continue;
+                    }
+                    if is_public_ipv4(v4) {
+                        let sa = SocketAddr::new(IpAddr::V4(v4), port);
+                        if !resolved.contains(&sa) {
+                            resolved.push(sa);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // If Clash/Mihomo Fake-IP hijacked OS DNS (`198.18.0.0/15`), resolve directly over UDP DNS
+    // from the same bind interface so physical-NIC sockets learn real direct-path STUN IPs.
+    if resolved.is_empty() && saw_fake_ip {
+        for &(host, port) in AUX_DIRECT_STUN_HOSTS.iter().take(2) {
+            if let Some(ip) = resolve_dns_a_direct(host, bind_ip).await {
+                let sa = SocketAddr::new(IpAddr::V4(ip), port);
+                if !resolved.contains(&sa) {
+                    resolved.push(sa);
+                }
+            }
+        }
+    }
+    resolved
+}
+
 fn is_valid_candidate(addr: SocketAddr, is_v4: bool) -> bool {
     if addr.port() == 0 {
         return false;
@@ -137,10 +372,31 @@ pub fn sanitize_p2p_candidates(candidates: &[SocketAddr], is_v4: bool) -> Vec<So
 /// Discovers this UDP socket's public reflexive address via RFC 5389 STUN against `stun_server`
 /// and appends ranked same-family local interface shortcuts (for NAT hairpinning / shared CGNAT).
 ///
+/// When `stun_server` is a public IPv4 relay, also probes direct-path public RFC 5389 STUN
+/// reflectors concurrently on the exact same UDP socket so overseas-relay split-routing or proxy
+/// setups discover their real direct WAN IP/port and open the direct-path NAT cone mapping before
+/// simultaneous hole-punching begins.
+///
 /// The caller retains ownership of `socket` so hole-punching and QUIC reuse the exact NAT mapping.
 pub async fn discover_wan_udp_candidates(
     socket: &UdpSocket,
     stun_server: SocketAddr,
+    overall_timeout: Duration,
+) -> Result<WanP2pCandidates, TransportError> {
+    let aux_servers = match (stun_server.ip(), socket.local_addr()?.ip()) {
+        (IpAddr::V4(stun_v4), IpAddr::V4(local_v4)) if is_public_ipv4(stun_v4) => {
+            resolve_aux_direct_stun_addrs(local_v4).await
+        }
+        _ => Vec::new(),
+    };
+    discover_wan_udp_candidates_with_aux(socket, stun_server, &aux_servers, overall_timeout).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn discover_wan_udp_candidates_with_aux(
+    socket: &UdpSocket,
+    stun_server: SocketAddr,
+    aux_stun_servers: &[SocketAddr],
     overall_timeout: Duration,
 ) -> Result<WanP2pCandidates, TransportError> {
     let local_port = socket.local_addr()?.port();
@@ -148,37 +404,78 @@ pub async fn discover_wan_udp_candidates(
     cloned.set_nonblocking(true)?;
     let sock = TokioUdpSocket::from_std(cloned)?;
 
-    let mut tx_id = [0u8; 12];
-    SystemRandom::new()
-        .fill(&mut tx_id)
+    let rng = SystemRandom::new();
+    let mut primary_tx_id = [0u8; 12];
+    rng.fill(&mut primary_tx_id)
         .map_err(|_| TransportError::Handshake("system entropy unavailable".into()))?;
-    let req = encode_stun_binding_request(tx_id);
+    let primary_req = encode_stun_binding_request(primary_tx_id);
+
+    let mut aux_queries: Vec<(SocketAddr, [u8; 12], [u8; 20])> = Vec::new();
+    for &aux in aux_stun_servers {
+        if aux != stun_server && aux.is_ipv4() == stun_server.is_ipv4() {
+            let mut tx_id = [0u8; 12];
+            if rng.fill(&mut tx_id).is_ok() {
+                aux_queries.push((aux, tx_id, encode_stun_binding_request(tx_id)));
+            }
+        }
+    }
 
     let started = Instant::now();
-    let deadline = TokioInstant::now() + overall_timeout.max(Duration::from_millis(100));
+    let overall_deadline = TokioInstant::now() + overall_timeout.max(Duration::from_millis(100));
     let mut rx_buf = [0u8; 256];
+    let mut primary_reflexive: Option<SocketAddr> = None;
+    let mut primary_rtt: Option<Duration> = None;
+    let mut aux_reflexive: Option<SocketAddr> = None;
+    let mut aux_grace_deadline: Option<TokioInstant> = None;
 
-    let reflexive = loop {
+    loop {
         let now = TokioInstant::now();
-        if now >= deadline {
-            return Err(TransportError::Handshake(
-                "STUN reflexive discovery timed out".into(),
-            ));
+        let active_deadline = aux_grace_deadline.map_or(overall_deadline, |g| g.min(overall_deadline));
+        if now >= active_deadline {
+            break;
         }
-        let _ = sock.send_to(&req, stun_server).await;
+        if primary_reflexive.is_none() {
+            let _ = sock.send_to(&primary_req, stun_server).await;
+        }
+        if aux_reflexive.is_none() {
+            for (aux_addr, _, req) in &aux_queries {
+                let _ = sock.send_to(req, *aux_addr).await;
+            }
+        }
 
-        let wait_until = (now + STUN_RETRY_INTERVAL).min(deadline);
-        let mut found = None;
+        let wait_until = (now + STUN_RETRY_INTERVAL).min(active_deadline);
         while TokioInstant::now() < wait_until {
             let rem = wait_until.saturating_duration_since(TokioInstant::now());
             match timeout(rem, sock.recv_from(&mut rx_buf)).await {
-                Ok(Ok((n, src))) if src == stun_server => {
-                    if let Some(mapped) = decode_stun_binding_response(&rx_buf[..n], tx_id) {
-                        found = Some(mapped);
+                Ok(Ok((n, src))) => {
+                    if primary_reflexive.is_none()
+                        && src == stun_server
+                        && let Some(mapped) =
+                            decode_stun_binding_response(&rx_buf[..n], primary_tx_id)
+                    {
+                        primary_reflexive = Some(mapped);
+                        primary_rtt = Some(started.elapsed());
+                        if aux_queries.is_empty() || aux_reflexive.is_some() {
+                            break;
+                        }
+                        aux_grace_deadline = Some(TokioInstant::now() + AUX_STUN_GRACE);
                         break;
                     }
+                    if aux_reflexive.is_none() {
+                        for (aux_addr, tx_id, _) in &aux_queries {
+                            if src == *aux_addr
+                                && let Some(mapped) =
+                                    decode_stun_binding_response(&rx_buf[..n], *tx_id)
+                            {
+                                aux_reflexive = Some(mapped);
+                                break;
+                            }
+                        }
+                        if primary_reflexive.is_some() && aux_reflexive.is_some() {
+                            break;
+                        }
+                    }
                 }
-                Ok(Ok(_)) => {}
                 Ok(Err(e))
                     if matches!(
                         e.kind(),
@@ -190,15 +487,32 @@ pub async fn discover_wan_udp_candidates(
                 Err(_) => break,
             }
         }
-        if let Some(addr) = found {
-            break addr;
+        if primary_reflexive.is_some() && (aux_queries.is_empty() || aux_reflexive.is_some()) {
+            break;
         }
+    }
+
+    let Some(reflexive) = primary_reflexive else {
+        return Err(TransportError::Handshake(
+            "STUN reflexive discovery timed out".into(),
+        ));
     };
-    let stun_rtt = started.elapsed();
+    let stun_rtt = primary_rtt.unwrap_or_else(|| started.elapsed());
+    let direct_reflexive = aux_reflexive.filter(|&a| a != reflexive);
 
     let is_v4 = stun_server.is_ipv4();
     let mut raw_candidates = Vec::with_capacity(MAX_P2P_CANDIDATES);
+    // Prioritize direct-path reflexive mapping first when split-routing / proxy exit differs
+    // from the relay STUN port (its direct-WAN NAT pinhole is already open on this socket).
+    if let Some(direct) = direct_reflexive {
+        raw_candidates.push(direct);
+    }
     raw_candidates.push(reflexive);
+    // Also include `(reflexive.ip(), local_port)` when the relay path remapped the source port
+    // (common with overseas-relay split-routing on home routers when auxiliary STUN is unreachable).
+    if local_port != 0 && reflexive.port() != local_port && !reflexive.ip().is_loopback() {
+        raw_candidates.push(SocketAddr::new(reflexive.ip(), local_port));
+    }
 
     // Append local interface candidates on the same bound port for hairpin / shared-NAT shortcuts
     // (skip when reflexive is loopback in local tests to avoid probing unrelated LAN interfaces).
@@ -230,8 +544,10 @@ pub async fn discover_wan_udp_candidates(
     let candidates = sanitize_p2p_candidates(&raw_candidates, is_v4);
     Ok(WanP2pCandidates {
         reflexive,
+        direct_reflexive,
         candidates,
         stun_rtt,
+        bypassed_tun: false,
     })
 }
 
@@ -263,13 +579,16 @@ pub async fn punch_udp_hole_async(
 
     let deadline = TokioInstant::now() + overall_timeout.max(Duration::from_millis(100));
     let mut rx_buf = [0u8; 128];
-    let mut verified_peer: Option<SocketAddr> = None;
+    // Track up to `MAX_P2P_CANDIDATES` verified source addresses so multi-IP / multi-port NAT
+    // egress pools (e.g., enterprise CGNAT hashing probes to different WAN IPs per destination
+    // port) never clobber a working bidirectional pinhole with a one-way probe from another IP.
+    let mut verified_peers: Vec<SocketAddr> = Vec::with_capacity(MAX_P2P_CANDIDATES);
 
     while TokioInstant::now() < deadline {
         for &cand in &sanitized {
             let _ = sock.send_to(&probe, cand).await;
         }
-        if let Some(peer) = verified_peer {
+        for &peer in &verified_peers {
             let _ = sock.send_to(&ack, peer).await;
         }
 
@@ -279,7 +598,11 @@ pub async fn punch_udp_hole_async(
             match timeout(rem, sock.recv_from(&mut rx_buf)).await {
                 Ok(Ok((n, src))) => {
                     if let Some(op) = decode_p2p_punch_packet(&rx_buf[..n], punch_token) {
-                        verified_peer = Some(src);
+                        if !verified_peers.contains(&src)
+                            && verified_peers.len() < MAX_P2P_CANDIDATES
+                        {
+                            verified_peers.push(src);
+                        }
                         let _ = sock.send_to(&ack, src).await;
                         if op == PUNCH_OP_ACK {
                             // Send redundant ACKs so the remote peer exits its punch loop promptly.
@@ -517,8 +840,13 @@ impl QuicNode {
         let mut transport = TransportConfig::default();
         let mut mtu_disc = MtuDiscoveryConfig::default();
         mtu_disc.upper_bound(1452);
+        let mut cubic = CubicConfig::default();
+        cubic.initial_window(P2P_QUIC_INITIAL_CWND_BYTES);
         transport
             .initial_mtu(MTU as u16)
+            .initial_rtt(P2P_QUIC_INITIAL_RTT)
+            .send_fairness(false)
+            .congestion_controller_factory(Arc::new(cubic))
             .mtu_discovery_config(Some(mtu_disc))
             .keep_alive_interval(Some(cfg.heartbeat_interval))
             .max_idle_timeout(Some(
@@ -717,5 +1045,134 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn dns_a_query_and_response_parser_filters_fake_ip_and_rejects_malformed() {
+        let tx_id = 0x42A7_u16;
+        let query = encode_dns_a_query("stun.chat.bilibili.com", tx_id).unwrap();
+        assert_eq!(&query[0..2], &tx_id.to_be_bytes());
+        assert!(encode_dns_a_query("", tx_id).is_none());
+
+        // Construct a synthetic RFC 1035 response with 2 answers:
+        // 1) Clash Fake-IP 198.18.9.22 (must be filtered out)
+        // 2) Public IP 106.12.251.193 (must be returned)
+        let mut resp = query.clone();
+        resp[2] = 0x81; // QR=1, RD=1
+        resp[3] = 0x80; // RA=1, RCODE=0
+        resp[6..8].copy_from_slice(&2_u16.to_be_bytes()); // ANCOUNT=2
+        // RR 1: compression pointer 0xC00C -> A IN TTL=60 RDLEN=4 198.18.9.22
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 198, 18, 9, 22,
+        ]);
+        // RR 2: compression pointer 0xC00C -> A IN TTL=60 RDLEN=4 106.12.251.193
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 106, 12, 251,
+            193,
+        ]);
+
+        assert_eq!(
+            parse_dns_a_response(&resp, tx_id),
+            vec![Ipv4Addr::new(106, 12, 251, 193)]
+        );
+        // Wrong TXID rejected
+        assert!(parse_dns_a_response(&resp, tx_id ^ 1).is_empty());
+        // NXDOMAIN (RCODE=3) rejected
+        let mut nx = resp.clone();
+        nx[3] = 0x83;
+        assert!(parse_dns_a_response(&nx, tx_id).is_empty());
+        // Truncated packet safely rejected without panic
+        assert!(parse_dns_a_response(&resp[..10], tx_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn split_route_aux_stun_prioritizes_direct_reflexive_over_remapped_relay_port() {
+        let primary_stun = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let primary_addr = primary_stun.local_addr().unwrap();
+        let aux_stun = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let aux_addr = aux_stun.local_addr().unwrap();
+
+        // Simulate overseas relay STUN seeing a split-routed remapped port (local_port ^ 0x1000).
+        let primary_task = tokio::spawn(async move {
+            let mut rx = [0u8; 64];
+            let mut resp = [0u8; STUN_MAX_RESPONSE_LEN];
+            if let Ok(Ok((n, src))) =
+                timeout(Duration::from_secs(2), primary_stun.recv_from(&mut rx)).await
+                && let Some(tx_id) = parse_stun_binding_request(&rx[..n])
+            {
+                let remapped_port = (src.port() ^ 0x1000).max(1024);
+                let remapped = SocketAddr::new(src.ip(), remapped_port);
+                let len = encode_stun_binding_response_into(tx_id, remapped, &mut resp);
+                let _ = primary_stun.send_to(&resp[..len], src).await;
+            }
+        });
+
+        // Simulate domestic direct-path STUN seeing the exact 1:1 local port.
+        let aux_task = tokio::spawn(async move {
+            let mut rx = [0u8; 64];
+            let mut resp = [0u8; STUN_MAX_RESPONSE_LEN];
+            if let Ok(Ok((n, src))) =
+                timeout(Duration::from_secs(2), aux_stun.recv_from(&mut rx)).await
+                && let Some(tx_id) = parse_stun_binding_request(&rx[..n])
+            {
+                let len = encode_stun_binding_response_into(tx_id, src, &mut resp);
+                let _ = aux_stun.send_to(&resp[..len], src).await;
+            }
+        });
+
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let local_addr = sock.local_addr().unwrap();
+        let expected_remapped =
+            SocketAddr::new(local_addr.ip(), (local_addr.port() ^ 0x1000).max(1024));
+
+        let res = discover_wan_udp_candidates_with_aux(
+            &sock,
+            primary_addr,
+            &[aux_addr],
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.reflexive, expected_remapped);
+        assert_eq!(res.direct_reflexive, Some(local_addr));
+        assert_eq!(res.candidates.first().copied(), Some(local_addr));
+        assert_eq!(res.candidates.get(1).copied(), Some(expected_remapped));
+
+        primary_task.abort();
+        aux_task.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_source_punch_preserves_working_peer_despite_one_way_probe_from_second_socket() {
+        let sock_a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let sock_b = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let blackhole = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let one_way = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let token = generate_p2p_punch_token().unwrap();
+
+        // Continuously inject valid-token PROBEs from a second one-way socket (simulating a
+        // multi-IP NAT egress pool hitting a different port that drops replies).
+        let probe_pkt = encode_p2p_punch_packet(PUNCH_OP_PROBE, token);
+        let noise_task = tokio::spawn(async move {
+            for _ in 0..80 {
+                let _ = one_way.send_to(&probe_pkt, addr_a).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let blackhole_cands = [blackhole.local_addr().unwrap()];
+        let (res_a, res_b) = tokio::join!(
+            punch_udp_hole_async(&sock_a, &blackhole_cands, token, Duration::from_secs(2)),
+            async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                punch_udp_hole_async(&sock_b, &[addr_a], token, Duration::from_secs(2)).await
+            },
+        );
+        assert_eq!(res_a.unwrap(), addr_b);
+        assert_eq!(res_b.unwrap(), addr_a);
+        noise_task.abort();
     }
 }

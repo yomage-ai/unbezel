@@ -605,6 +605,87 @@ pub fn run_network_doctor() -> NetworkDiagnostic {
     }
 }
 
+/// Returns the best physical routable local IPv4 address ONLY when a proxy TUN adapter
+/// (`198.18.0.0/15`, e.g., Clash / Mihomo TUN) is present on the host.
+///
+/// Binding WAN P2P sockets to the physical LAN IPv4 bypasses userspace TUN packet copying,
+/// preserves 1:1 NAT source-port mappings, and prevents Fake-IP TUN routing from breaking
+/// direct domestic UDP paths. When no TUN adapter is detected, returns `None` so callers keep
+/// `0.0.0.0:0` and defer to the OS routing table.
+pub(crate) fn detect_physical_wan_ipv4_if_tun_active() -> Option<Ipv4Addr> {
+    let mut raw_ifaces: Vec<(String, Ipv4Addr)> = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if let IpAddr::V4(v4) = iface.ip() {
+                raw_ifaces.push((iface.name, v4));
+            }
+        }
+    }
+    detect_physical_wan_ipv4_from_ifaces(&raw_ifaces)
+}
+
+fn detect_physical_wan_ipv4_from_ifaces(ifaces: &[(String, Ipv4Addr)]) -> Option<Ipv4Addr> {
+    let has_tun_proxy = ifaces.iter().any(|(_, ip)| is_tun_fake_ip(*ip));
+    if !has_tun_proxy {
+        return None;
+    }
+    let mut candidates: Vec<(u8, Ipv4Addr)> = Vec::new();
+    for (iface_name, ip) in ifaces {
+        let v4 = *ip;
+        if is_tun_fake_ip(v4)
+            || v4.is_loopback()
+            || v4.is_unspecified()
+            || v4.is_multicast()
+            || v4.is_broadcast()
+            || v4.is_link_local()
+            || is_cgnat_overlay_ip(v4)
+            || is_excluded_interface(iface_name)
+            || is_virtual_wan_bypass_interface(iface_name)
+        {
+            continue;
+        }
+        let [a, b, ..] = v4.octets();
+        let rank = if a == 192 && b == 168 {
+            0
+        } else if a == 10 {
+            1
+        } else if a == 172 && matches!(b, 16..=31) {
+            2
+        } else {
+            3
+        };
+        candidates.push((rank, v4));
+    }
+    candidates.sort_by_key(|(rank, ip)| (*rank, u32::from(*ip)));
+    candidates.into_iter().next().map(|(_, ip)| ip)
+}
+
+fn is_virtual_wan_bypass_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("bridge")
+        || lower.contains("thunderbolt")
+        || lower.starts_with("utun")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
+        || lower.starts_with("wg")
+        || lower.starts_with("tailscale")
+        || lower.starts_with("zerotier")
+        || lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("virbr")
+        || lower.contains("vethernet")
+        || lower.contains("wsl")
+        || lower.contains("hyper-v")
+        || lower.contains("vmware")
+        || lower.contains("virtualbox")
+        || lower.contains("vbox")
+        || lower.contains("loopback")
+        || lower.contains("meta")
+        || lower.contains("clash")
+        || lower.contains("mihomo")
+        || lower.contains("wintun")
+}
+
 /// Finds the highest-priority local IPv4 candidate (Thunderbolt Bridge / wired P2P / RFC1918 LAN
 /// preferred over Tailscale/WireGuard CGNAT overlay, excluding loopback/AWDL/TUN `198.18.0.0/15`).
 pub fn detect_local_lan_ipv4() -> Option<Ipv4Addr> {
@@ -821,5 +902,30 @@ mod tests {
         assert!(is_cgnat_overlay_ip(Ipv4Addr::new(100, 64, 0, 1)));
         assert!(is_cgnat_overlay_ip(Ipv4Addr::new(100, 127, 255, 254)));
         assert!(!is_cgnat_overlay_ip(Ipv4Addr::new(100, 128, 0, 1)));
+    }
+
+    #[test]
+    fn physical_wan_ipv4_activates_only_when_tun_proxy_present_and_skips_virtual_nics() {
+        let no_tun = vec![("Ethernet".to_owned(), Ipv4Addr::new(10, 20, 130, 128))];
+        assert_eq!(detect_physical_wan_ipv4_from_ifaces(&no_tun), None);
+
+        let with_clash_tun = vec![
+            ("Meta".to_owned(), Ipv4Addr::new(198, 18, 0, 1)),
+            ("vEthernet (WSL)".to_owned(), Ipv4Addr::new(172, 25, 16, 1)),
+            ("bridge0".to_owned(), Ipv4Addr::new(169, 254, 10, 2)),
+            ("tailscale0".to_owned(), Ipv4Addr::new(100, 101, 20, 30)),
+            ("Ethernet".to_owned(), Ipv4Addr::new(10, 20, 130, 128)),
+        ];
+        assert_eq!(
+            detect_physical_wan_ipv4_from_ifaces(&with_clash_tun),
+            Some(Ipv4Addr::new(10, 20, 130, 128))
+        );
+
+        let only_virtual = vec![
+            ("Meta".to_owned(), Ipv4Addr::new(198, 18, 0, 1)),
+            ("docker0".to_owned(), Ipv4Addr::new(172, 17, 0, 1)),
+            ("utun4".to_owned(), Ipv4Addr::new(100, 88, 1, 2)),
+        ];
+        assert_eq!(detect_physical_wan_ipv4_from_ifaces(&only_virtual), None);
     }
 }

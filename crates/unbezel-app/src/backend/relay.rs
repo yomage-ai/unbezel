@@ -20,8 +20,8 @@ use unbezel_runtime::{CrossingMode, HubCommand, HubPeerSnapshot};
 use unbezel_transport::{
     ConnectionPath, PeerFingerprint, PersonalLink, RelayControlEndpoint, RelayPresenceClient,
     RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport, RelayProfileUri,
-    bind_p2p_udp_socket, discover_wan_udp_candidates, generate_p2p_punch_token,
-    probe_relay_endpoint, punch_udp_hole_async,
+    bind_and_discover_wan_udp_candidates, generate_p2p_punch_token, probe_relay_endpoint,
+    punch_udp_hole_async,
 };
 
 use crate::{
@@ -35,10 +35,10 @@ const RELAY_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const RELAY_LEASE_TTL_SECS: u32 = 3600;
 const PENDING_VIEWER_TTL: Duration = Duration::from_secs(30);
-const P2P_STUN_TIMEOUT: Duration = Duration::from_millis(1800);
+const P2P_STUN_TIMEOUT: Duration = Duration::from_millis(2500);
 const P2P_PUNCH_TIMEOUT: Duration = Duration::from_secs(3);
 const P2P_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
-const P2P_PENDING_OFFER_TTL: Duration = Duration::from_secs(6);
+const P2P_PENDING_OFFER_TTL: Duration = Duration::from_secs(8);
 const P2P_MAX_AUTO_FAILURES: u32 = 3;
 
 /// Redacted wrapper for bearer tokens passed in UI commands so raw secrets never appear in `Debug`.
@@ -1312,10 +1312,8 @@ impl BackendState {
 
         tokio::spawn(async move {
             let result = async {
-                let socket = bind_p2p_udp_socket(relay_udp_addr)
-                    .map_err(|e| format!("绑定本地 P2P UDP 端口失败：{e}"))?;
-                let discovered =
-                    discover_wan_udp_candidates(&socket, relay_udp_addr, P2P_STUN_TIMEOUT)
+                let (socket, discovered) =
+                    bind_and_discover_wan_udp_candidates(relay_udp_addr, P2P_STUN_TIMEOUT)
                         .await
                         .map_err(|e| e.to_string())?;
                 let punch_token = generate_p2p_punch_token().map_err(|e| e.to_string())?;
@@ -1365,7 +1363,7 @@ impl BackendState {
                 && p.connection_path.is_relay()
                 && p.fingerprint.eq_ignore_ascii_case(fp_lower)
         });
-        let Some(ref hub) = self.hub_client else {
+        let Some(hub) = self.hub_client.clone() else {
             self.relay.p2p_in_flight.remove(fp_lower);
             return;
         };
@@ -1374,6 +1372,13 @@ impl BackendState {
             return;
         }
 
+        let local_port = socket.local_addr().map_or(0, |a| a.port());
+        let cand_count = candidates.len();
+        self.push_diag_log(
+            "info",
+            "p2p",
+            &format!("正在向「{peer_id}」发起 P2P 直连打洞（本地 UDP {local_port}，候选 {cand_count} 个）…"),
+        );
         self.relay.p2p_pending_offers.insert(
             fp_lower.to_owned(),
             PendingP2pOffer {
@@ -1495,15 +1500,10 @@ impl BackendState {
 
                 tokio::spawn(async move {
                     let result = async {
-                        let socket = bind_p2p_udp_socket(effective_stun)
-                            .map_err(|e| format!("绑定 P2P UDP 端口失败：{e}"))?;
-                        let discovered = discover_wan_udp_candidates(
-                            &socket,
-                            effective_stun,
-                            P2P_STUN_TIMEOUT,
-                        )
-                        .await
-                        .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+                        let (socket, discovered) =
+                            bind_and_discover_wan_udp_candidates(effective_stun, P2P_STUN_TIMEOUT)
+                                .await
+                                .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
 
                         let _ = hub.send_wan_p2p_signal(
                             from.clone(),
@@ -2006,14 +2006,12 @@ mod tests {
         )
         .unwrap();
 
-        let sock_a = bind_p2p_udp_socket(relay_udp).unwrap();
-        let sock_b = bind_p2p_udp_socket(relay_udp).unwrap();
-        let (cand_a, cand_b) = tokio::join!(
-            discover_wan_udp_candidates(&sock_a, relay_udp, P2P_STUN_TIMEOUT),
-            discover_wan_udp_candidates(&sock_b, relay_udp, P2P_STUN_TIMEOUT),
+        let (res_a, res_b) = tokio::join!(
+            bind_and_discover_wan_udp_candidates(relay_udp, P2P_STUN_TIMEOUT),
+            bind_and_discover_wan_udp_candidates(relay_udp, P2P_STUN_TIMEOUT),
         );
-        let cand_a = cand_a.expect("STUN A via relay UDP");
-        let cand_b = cand_b.expect("STUN B via relay UDP");
+        let (sock_a, cand_a) = res_a.expect("STUN A via relay UDP");
+        let (sock_b, cand_b) = res_b.expect("STUN B via relay UDP");
         let token = generate_p2p_punch_token().unwrap();
         let (peer_a, peer_b) = tokio::join!(
             punch_udp_hole_async(&sock_a, &cand_b.candidates, token, P2P_PUNCH_TIMEOUT),
