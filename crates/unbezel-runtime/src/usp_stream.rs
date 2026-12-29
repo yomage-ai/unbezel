@@ -49,6 +49,7 @@ use unbezel_stream_hw::{
     create_hardware_cursor_capture, create_hardware_decoder, create_hardware_encoder,
     has_hardware_video_decoder, monotonic_now_us,
 };
+use unbezel_stream_proto::StreamRejectReason;
 use unbezel_stream_transport::{
     LAN_JUMBO_MTU_BYTES, MicrosecondPacer, MtuConfig, NoopPacer, PacerHook, QuicDatagramBackend,
     QuicDatagramConfig, QuicDatagramFallback, RelayMediaTransport, RelayTransportConfig,
@@ -996,12 +997,18 @@ impl UspStreamManager {
     }
 
     /// Removes any outbound sender entries whose worker threads have already exited.
-    /// Returns `true` if at least one dead sender entry was pruned.
-    pub(crate) fn prune_finished_senders(&mut self) -> bool {
-        let before = self.active_senders.len();
-        self.active_senders
-            .retain(|_, s| !s.finished.load(Ordering::Acquire));
-        self.active_senders.len() != before
+    /// Returns the peer IDs of all dead sender entries that were pruned.
+    pub(crate) fn prune_finished_senders(&mut self) -> Vec<DeviceId> {
+        let finished_ids: Vec<DeviceId> = self
+            .active_senders
+            .iter()
+            .filter(|(_, s)| s.finished.load(Ordering::Acquire))
+            .map(|(peer_id, _)| peer_id.clone())
+            .collect();
+        for id in &finished_ids {
+            self.active_senders.remove(id);
+        }
+        finished_ids
     }
 
     /// Returns currently live outbound viewing peers `(peer_id, audio_enabled)`.
@@ -1540,7 +1547,14 @@ impl UspStreamManager {
                 Err(err) => return Err(err),
             };
 
-            let mut offer_cfg = SenderConfig::new(width, height, fps, request.mode);
+            let mut caps = local_viewer_usp_capabilities();
+            caps.supports_audio_opus = request.enable_audio;
+            // Pin offered ciphers strictly to the exact suite already bound into `udp` for 0-RTT RX.
+            caps.supported_ciphers = vec![creds.cipher_suite];
+            caps.max_mtu = caps.max_mtu.min(resolved.initial_mtu as u16).max(512);
+            let effective_mode = resolve_viewer_offer_mode(request.mode, &caps);
+
+            let mut offer_cfg = SenderConfig::new(width, height, fps, effective_mode);
             offer_cfg.stream_id = stream_id;
             offer_cfg.initial_mtu = resolved.initial_mtu;
             if is_relayed_offer {
@@ -1558,11 +1572,6 @@ impl UspStreamManager {
                         );
                         format!("failed to build USP StreamOffer: {e}")
                     })?;
-            let mut caps = local_viewer_usp_capabilities();
-            caps.supports_audio_opus = request.enable_audio;
-            // Pin offered ciphers strictly to the exact suite already bound into `udp` for 0-RTT RX.
-            caps.supported_ciphers = vec![creds.cipher_suite];
-            caps.max_mtu = caps.max_mtu.min(resolved.initial_mtu as u16).max(512);
             offer.capabilities = caps;
 
             let wire_payload = WireStreamOfferPayload {
@@ -2851,6 +2860,65 @@ fn filter_supported_video_codecs(
         .collect()
 }
 
+fn has_hw_video_codec(codecs: &[CodecMode]) -> bool {
+    codecs.iter().any(|c| wire_to_video_codec(*c).is_some())
+}
+
+/// Coerces viewer-requested video modes to `SharpDesktop` (tile/hybrid lossless-sharp path) when
+/// the local viewer advertises zero hardware video decoders (e.g. mobile builds or hosts without
+/// HW decode) while supporting `SharpDesktop`, preventing `NoCommonCodec` rejections.
+fn resolve_viewer_offer_mode(
+    requested: StreamMode,
+    viewer_caps: &StreamCapabilities,
+) -> StreamMode {
+    if requested != StreamMode::SharpDesktop
+        && !has_hw_video_codec(&viewer_caps.supported_codecs)
+        && viewer_caps
+            .supported_modes
+            .contains(&StreamMode::SharpDesktop)
+    {
+        StreamMode::SharpDesktop
+    } else {
+        requested
+    }
+}
+
+/// Negotiates a sender `StreamAccept` against `offer` and `local_caps`, gracefully falling back
+/// to `StreamMode::SharpDesktop` (`YCoCgRLossless` hybrid tiles) when a peer without hardware
+/// video codecs (such as a mobile client) requests `HybridAdaptive` or `UltraLowLatencyVideo`
+/// while supporting `SharpDesktop` / `YCoCgRLossless`.
+fn negotiate_sender_stream_accept(
+    offer: &StreamOffer,
+    local_caps: &StreamCapabilities,
+    provisional_port: u16,
+) -> StreamAccept {
+    let accept = negotiate_stream_accept(offer, local_caps, provisional_port);
+    if accept.accepted {
+        return accept;
+    }
+    let can_fallback_sharp = matches!(
+        accept.reject_reason,
+        Some(StreamRejectReason::NoCommonCodec | StreamRejectReason::UnsupportedMode)
+    ) && offer.preferred_mode != StreamMode::SharpDesktop
+        && local_caps
+            .supported_modes
+            .contains(&StreamMode::SharpDesktop)
+        && (offer
+            .capabilities
+            .supported_modes
+            .contains(&StreamMode::SharpDesktop)
+            || offer
+                .capabilities
+                .supported_codecs
+                .contains(&CodecMode::YCoCgRLossless));
+    if !can_fallback_sharp {
+        return accept;
+    }
+    let mut sharp_offer = offer.clone();
+    sharp_offer.preferred_mode = StreamMode::SharpDesktop;
+    negotiate_stream_accept(&sharp_offer, local_caps, provisional_port)
+}
+
 fn local_usp_capabilities() -> StreamCapabilities {
     let mut caps = StreamCapabilities::desktop_default();
     caps.max_mtu = SAFE_ETHERNET_MTU as u16;
@@ -2859,7 +2927,7 @@ fn local_usp_capabilities() -> StreamCapabilities {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         caps.supported_codecs = vec![CodecMode::YCoCgRLossless, CodecMode::BlitOps];
-        caps.supported_modes = vec![StreamMode::HybridAdaptive, StreamMode::SharpDesktop];
+        caps.supported_modes = vec![StreamMode::SharpDesktop, StreamMode::HybridAdaptive];
         caps.supported_chroma_formats = vec![ChromaFormat::Yuv420];
         caps.supported_bit_depths = vec![BitDepth::Bit8];
         caps.supports_ltr_recovery = false;
@@ -3631,7 +3699,7 @@ fn run_remote_sender_lifecycle<F>(
             && params.viewer_udp_port != 0
             && bind_policy == UdpBindPolicy::PreferRawUdp,
     );
-    let mut accept = negotiate_stream_accept(&payload.offer, &local_caps, provisional_port);
+    let mut accept = negotiate_sender_stream_accept(&payload.offer, &local_caps, provisional_port);
     if !accept.accepted {
         if let Some(q) = quic_fallback {
             q.shutdown();
@@ -7115,5 +7183,90 @@ mod tests {
         stop_sender.store(true, Ordering::Release);
         viewer_mgr.shutdown_all();
         let _ = sender_thread.join();
+    }
+
+    #[test]
+    fn mobile_usp_negotiation_gracefully_uses_sharp_desktop_without_hw_video_codecs() {
+        let mut mobile_caps = StreamCapabilities::desktop_default();
+        mobile_caps.supported_codecs = vec![CodecMode::YCoCgRLossless, CodecMode::BlitOps];
+        mobile_caps.supported_modes = vec![StreamMode::SharpDesktop, StreamMode::HybridAdaptive];
+        mobile_caps.supported_chroma_formats = vec![ChromaFormat::Yuv420];
+        mobile_caps.supported_bit_depths = vec![BitDepth::Bit8];
+        mobile_caps.supports_ltr_recovery = false;
+
+        // Viewer-side offer builder coerces video modes to SharpDesktop when no HW decoder exists.
+        assert_eq!(
+            resolve_viewer_offer_mode(StreamMode::HybridAdaptive, &mobile_caps),
+            StreamMode::SharpDesktop
+        );
+        assert_eq!(
+            resolve_viewer_offer_mode(StreamMode::UltraLowLatencyVideo, &mobile_caps),
+            StreamMode::SharpDesktop
+        );
+        assert_eq!(
+            resolve_viewer_offer_mode(StreamMode::SharpDesktop, &mobile_caps),
+            StreamMode::SharpDesktop
+        );
+        // Desktop capabilities with HW video codecs preserve requested video mode.
+        let desktop_caps = StreamCapabilities::desktop_default();
+        assert_eq!(
+            resolve_viewer_offer_mode(StreamMode::HybridAdaptive, &desktop_caps),
+            StreamMode::HybridAdaptive
+        );
+        assert_eq!(
+            resolve_viewer_offer_mode(StreamMode::UltraLowLatencyVideo, &desktop_caps),
+            StreamMode::UltraLowLatencyVideo
+        );
+
+        let creds = SessionCredentials::new([0x33u8; 32], [0x44u8; 16], 0).unwrap();
+        let sender_caps = StreamCapabilities::desktop_default();
+
+        // 1. SharpDesktop offer from mobile negotiates directly with YCoCgRLossless.
+        let sharp_cfg = SenderConfig::new(1280, 720, 60, StreamMode::SharpDesktop);
+        let mut sharp_offer = build_stream_offer(&sharp_cfg, &creds, 54_001, None).unwrap();
+        sharp_offer.capabilities = mobile_caps.clone();
+        let accept_sharp = negotiate_sender_stream_accept(&sharp_offer, &sender_caps, 54_002);
+        assert!(accept_sharp.accepted, "SharpDesktop must accept cleanly");
+        assert_eq!(accept_sharp.selected_mode, StreamMode::SharpDesktop);
+        assert_eq!(accept_sharp.selected_video_codec, CodecMode::YCoCgRLossless);
+
+        // 2. Legacy/mobile HybridAdaptive offer with zero HW video codecs falls back to SharpDesktop.
+        let hybrid_cfg = SenderConfig::new(1280, 720, 60, StreamMode::HybridAdaptive);
+        let mut hybrid_offer = build_stream_offer(&hybrid_cfg, &creds, 54_003, None).unwrap();
+        hybrid_offer.capabilities = mobile_caps.clone();
+        let accept_hybrid = negotiate_sender_stream_accept(&hybrid_offer, &sender_caps, 54_004);
+        assert!(
+            accept_hybrid.accepted,
+            "HybridAdaptive offer without HW codecs must gracefully negotiate SharpDesktop, got {:?}",
+            accept_hybrid.reject_reason
+        );
+        assert_eq!(accept_hybrid.selected_mode, StreamMode::SharpDesktop);
+        assert_eq!(
+            accept_hybrid.selected_video_codec,
+            CodecMode::YCoCgRLossless
+        );
+
+        // 3. UltraLowLatencyVideo offer with zero HW video codecs also falls back to SharpDesktop
+        // when the peer supports SharpDesktop / YCoCgRLossless.
+        let video_cfg = SenderConfig::new(1280, 720, 60, StreamMode::UltraLowLatencyVideo);
+        let mut video_offer = build_stream_offer(&video_cfg, &creds, 54_005, None).unwrap();
+        video_offer.capabilities = mobile_caps;
+        let accept_video = negotiate_sender_stream_accept(&video_offer, &sender_caps, 54_006);
+        assert!(accept_video.accepted);
+        assert_eq!(accept_video.selected_mode, StreamMode::SharpDesktop);
+        assert_eq!(accept_video.selected_video_codec, CodecMode::YCoCgRLossless);
+
+        // 4. Peer advertising neither common HW video codecs nor SharpDesktop/YCoCgRLossless
+        // is still rejected with NoCommonCodec.
+        let mut incompatible_caps = StreamCapabilities::desktop_default();
+        incompatible_caps.supported_codecs = vec![CodecMode::Av1];
+        incompatible_caps.supported_modes = vec![StreamMode::UltraLowLatencyVideo];
+        let mut desktop_h264_only = StreamCapabilities::desktop_default();
+        desktop_h264_only.supported_codecs = vec![CodecMode::H264, CodecMode::YCoCgRLossless];
+        let mut incompat_offer = build_stream_offer(&video_cfg, &creds, 54_007, None).unwrap();
+        incompat_offer.capabilities = incompatible_caps;
+        let rejected = negotiate_sender_stream_accept(&incompat_offer, &desktop_h264_only, 54_008);
+        assert!(!rejected.accepted);
+        assert_eq!(rejected.reject_reason, Some(StreamRejectReason::NoCommonCodec));
     }
 }

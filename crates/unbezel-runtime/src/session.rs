@@ -1455,6 +1455,40 @@ impl LivePeerRuntime {
             }
             ControlMessage::WakeDisplay(req) => {
                 let request_id = req.request_id;
+                if matches!(
+                    self.local_device.platform,
+                    unbezel_proto::Platform::Android | unbezel_proto::Platform::Ios
+                ) {
+                    let _ = self.enqueue_control(ControlMessage::WakeDisplayResult(Box::new(
+                        unbezel_proto::WakeDisplayResult {
+                            request_id,
+                            awake: false,
+                            screen_locked: false,
+                            error: Some(
+                                "platform_unsupported: 移动设备息屏时不支持远程唤醒".to_owned(),
+                            ),
+                        },
+                    )));
+                    return;
+                }
+                let allowed = !self.session.table_only()
+                    && (self.session.personal_link().is_some()
+                        || (self.is_agent_allowed()
+                            && (self.config.permission_policy.screenshot
+                                || self.config.permission_policy.input)));
+                if !allowed {
+                    let _ = self.enqueue_control(ControlMessage::WakeDisplayResult(Box::new(
+                        unbezel_proto::WakeDisplayResult {
+                            request_id,
+                            awake: false,
+                            screen_locked: false,
+                            error: Some(
+                                "user_denied: 远端控制或屏幕访问权限未开启".to_owned(),
+                            ),
+                        },
+                    )));
+                    return;
+                }
                 let tx = self.control.clone();
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(unbezel_platform::wake_display)
@@ -2329,6 +2363,85 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(healed, "LivePeerRuntime must heal drifted MetaLeft via ModifierSync");
+
+        rs.close("done");
+        remote_node.close("done");
+        local_node.close("done");
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_peer_runtime_denies_wake_display_without_personal_or_agent_permission() {
+        let local_dev = DeviceInfo::new(
+            DeviceId::new("wake-local"),
+            "wake-local",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let remote_dev = DeviceInfo::new(
+            DeviceId::new("wake-remote"),
+            "wake-remote",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+
+        let local_node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            local_dev.clone(),
+            NodeIdentity::generate("wake-local").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr = local_node.local_addr().unwrap();
+        let remote_node = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            remote_dev,
+            NodeIdentity::generate("wake-remote").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (ls, rs) = tokio::join!(local_node.accept(), remote_node.connect(addr));
+        let (_mock, bundle) = MockPlatform::create();
+        let mut cfg = RuntimeConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.allow_agent = false;
+        let handle = LivePeerRuntime::spawn(local_dev, ls.unwrap().unwrap(), bundle, cfg).unwrap();
+
+        let rs = rs.unwrap();
+        rs.send_control(&ControlMessage::WakeDisplay(Box::new(
+            unbezel_proto::WakeDisplay {
+                request_id: 77,
+                reason: Some("test".to_owned()),
+            },
+        )))
+        .await
+        .unwrap();
+
+        let mut denied = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(Some(ControlMessage::WakeDisplayResult(res)))) =
+                tokio::time::timeout(Duration::from_millis(200), rs.recv_control()).await
+                && res.request_id == 77
+            {
+                assert!(!res.awake);
+                let err = res.error.unwrap_or_default();
+                assert!(
+                    err.contains("user_denied"),
+                    "expected user_denied for unauthorized WakeDisplay, got: {err}"
+                );
+                denied = true;
+                break;
+            }
+        }
+        assert!(denied, "expected WakeDisplayResult denial reply");
 
         rs.close("done");
         remote_node.close("done");

@@ -298,6 +298,16 @@ impl EntryWarpTracker {
     pub(crate) const fn allows_motion(&self) -> bool {
         self.active_gen.is_some() || self.completed_gen.is_none()
     }
+
+    /// Immediately revokes motion eligibility (e.g. on controlled-side `Esc×3` emergency escape)
+    /// until the remote peer starts a strictly newer focus generation.
+    pub(crate) const fn force_revoke(&mut self) {
+        self.completed_gen = match self.highest_known() {
+            Some(seq) => Some(seq),
+            None => Some(0),
+        };
+        self.active_gen = None;
+    }
 }
 
 /// Maximum per-axis displacement folded into one receiver-side `PointerDelta` batch so OS

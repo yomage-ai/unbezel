@@ -243,11 +243,28 @@ pub enum EngineInput {
         edge: Option<Edge>,
         now_ms: u64,
     },
-    /// Demotes an active `SlideScreen` session on a physical-capable peer in-place back to
-    /// `Physical` ("放回原屏"), keeping focus on the peer and restoring physical cursor tracking.
+    /// Demotes an active `SlideScreen` or remote viewer session on a physical-capable peer
+    /// in-place back to `Physical` ("放回原屏"), keeping focus on the peer and restoring physical
+    /// cursor tracking without dropping the remote control lease.
     DemoteSlideToPhysical {
         entry_x_px: Option<f32>,
         entry_y_px: Option<f32>,
+        now_ms: u64,
+    },
+    /// Demotes a specifically named physical-capable peer (e.g. from Standalone Viewer or Slide
+    /// Viewport) in-place to `Physical` ("放回原屏") without dropping its remote control lease.
+    DemoteTargetToPhysical {
+        target: DeviceId,
+        entry_x_px: Option<f32>,
+        entry_y_px: Option<f32>,
+        now_ms: u64,
+    },
+    /// Synchronizes `slide_stack` with an already-open Slide Viewport target (e.g. after a
+    /// Standalone Viewer -> Slide Viewport handoff "切为滑入") without breaking an active
+    /// `remote_window_target` control lease.
+    SyncSlideViewportTarget {
+        target: DeviceId,
+        edge: Option<Edge>,
         now_ms: u64,
     },
     /// Delivers a peer's acknowledgement to a remote display wake request.
@@ -746,14 +763,78 @@ impl DeskEngine {
         self.handle(EngineInput::PromotePhysicalToSlide { edge, now_ms })
     }
 
-    /// Demotes an active `SlideScreen` session on a physical-capable peer in-place back to
-    /// `Physical` ("放回原屏").
+    /// Demotes an active `SlideScreen` or remote viewer session on a physical-capable peer
+    /// in-place back to `Physical` ("放回原屏").
     pub fn demote_slide_to_physical(&mut self, now_ms: u64) -> Vec<EngineEffect> {
         self.handle(EngineInput::DemoteSlideToPhysical {
             entry_x_px: None,
             entry_y_px: None,
             now_ms,
         })
+    }
+
+    /// Demotes an explicit physical-capable peer (from Slide Viewport or Standalone Viewer)
+    /// in-place back to `Physical` ("放回原屏").
+    pub fn demote_target_to_physical(
+        &mut self,
+        target: DeviceId,
+        now_ms: u64,
+    ) -> Vec<EngineEffect> {
+        self.handle(EngineInput::DemoteTargetToPhysical {
+            target,
+            entry_x_px: None,
+            entry_y_px: None,
+            now_ms,
+        })
+    }
+
+    /// Synchronizes the engine's slide stack with a peer currently presented in the Slide Viewport
+    /// (such as after handing off a Standalone Viewer via "切为滑入").
+    pub fn sync_slide_viewport_target(
+        &mut self,
+        target: DeviceId,
+        edge: Option<Edge>,
+        now_ms: u64,
+    ) -> Vec<EngineEffect> {
+        self.handle(EngineInput::SyncSlideViewportTarget {
+            target,
+            edge,
+            now_ms,
+        })
+    }
+
+    /// Read-only probe for local OS file-drag edge approach: checks whether `(x_px, y_px)` moving
+    /// by `(dx_px, dy_px)` is pushing against a local screen edge occupied by a peer or portal
+    /// slot, without mutating focus or triggering physical edge crossing.
+    pub fn probe_local_drag_edge_target(
+        &self,
+        x_px: f32,
+        y_px: f32,
+        dx_px: f32,
+        dy_px: f32,
+    ) -> Option<(DeviceId, Edge, (f32, f32), bool)> {
+        if self.focus.is_remote() || !self.slide_stack.is_empty() {
+            return None;
+        }
+        let local = self.layout.get(&self.local_device)?;
+        let display = local.info.display;
+        let max_x = (display.pixel_width.saturating_sub(1)) as f32;
+        let max_y = (display.pixel_height.saturating_sub(1)) as f32;
+        let cx = x_px.clamp(0.0, max_x);
+        let cy = y_px.clamp(0.0, max_y);
+        let (edge, _) = detect_edge_push(
+            cx,
+            cy,
+            dx_px,
+            dy_px,
+            max_x,
+            max_y,
+            display.px_per_mm_x(),
+            display.px_per_mm_y(),
+        )?;
+        let (crossing, segment, target_is_asleep) =
+            self.resolve_local_edge_crossing_at(edge, cx, cy)?;
+        Some((crossing.target_device, edge, segment, target_is_asleep))
     }
 
     pub fn active_slide(&self) -> Option<(&DeviceId, Edge)> {
@@ -1057,7 +1138,28 @@ impl DeskEngine {
                 entry_y_px,
                 now_ms,
             } => {
-                self.handle_demote_slide_to_physical(entry_x_px, entry_y_px, now_ms, effects);
+                self.handle_demote_slide_to_physical(None, entry_x_px, entry_y_px, now_ms, effects);
+            }
+            EngineInput::DemoteTargetToPhysical {
+                target,
+                entry_x_px,
+                entry_y_px,
+                now_ms,
+            } => {
+                self.handle_demote_slide_to_physical(
+                    Some(target),
+                    entry_x_px,
+                    entry_y_px,
+                    now_ms,
+                    effects,
+                );
+            }
+            EngineInput::SyncSlideViewportTarget {
+                target,
+                edge,
+                now_ms,
+            } => {
+                self.handle_sync_slide_viewport_target(target, edge, now_ms, effects);
             }
             EngineInput::WakeDisplayResult {
                 device,
@@ -1448,9 +1550,16 @@ impl DeskEngine {
         &self,
         edge: Edge,
     ) -> Option<(crate::layout::CrossingMatch, (f32, f32), bool)> {
+        self.resolve_local_edge_crossing_at(edge, self.cursor_x_px, self.cursor_y_px)
+    }
+
+    fn resolve_local_edge_crossing_at(
+        &self,
+        edge: Edge,
+        cx: f32,
+        cy: f32,
+    ) -> Option<(crate::layout::CrossingMatch, (f32, f32), bool)> {
         let local_id = &self.local_device;
-        let cx = self.cursor_x_px;
-        let cy = self.cursor_y_px;
 
         // Pass 1a: Awake peers bound to a proportional edge portal slot on `local_device`.
         if let Some((crossing, slot)) = self
@@ -1930,7 +2039,8 @@ impl DeskEngine {
                 )));
                 return;
             }
-            let wants_slide = self.effective_crossing_mode(target, false) == CrossingMode::SlideScreen;
+            let wants_slide =
+                self.effective_crossing_mode(target, true) == CrossingMode::SlideScreen;
             let needs_connect = self.is_peer_dormant(target);
             self.emit_wake_display_request(target, wants_slide, needs_connect, effects);
             if wants_slide {
@@ -1953,16 +2063,11 @@ impl DeskEngine {
             )));
             return;
         }
-        if self.effective_crossing_mode(target, false) == CrossingMode::SlideScreen {
-            let slide_edge = self.seam_edge_between_local(target).or_else(|| {
-                (self.workspace_mode == WorkspaceMode::Portable)
-                    .then(|| self.inferred_edge_from_local(target))
-            });
-            if let Some(edge) = slide_edge {
-                self.resistance.record_manual_cross_edge(edge, now_ms);
-                self.enter_slide_screen(target.clone(), edge, now_ms, effects);
-                return;
-            }
+        if self.effective_crossing_mode(target, true) == CrossingMode::SlideScreen {
+            let edge = self.slide_edge_for_peer(target);
+            self.resistance.record_manual_cross_edge(edge, now_ms);
+            self.enter_slide_screen(target.clone(), edge, now_ms, effects);
+            return;
         }
         self.resistance.record_manual_cross(now_ms);
         self.transition_focus(
@@ -2758,20 +2863,95 @@ impl DeskEngine {
         });
     }
 
-    /// Demotes an active `SlideScreen` session on a physical-capable peer `X` in-place back to
-    /// `Physical` ("放回原屏"): releases any held slide/remote-window keys/buttons safely, keeps
-    /// focus on `X` without dropping its lease, and restores physical cursor boundary tracking.
+    /// Synchronizes `slide_stack` with an already-presented Slide Viewport target (e.g. after
+    /// Standalone Viewer -> Slide Viewport handoff "切为滑入") without dropping an active
+    /// `remote_window_target` lease or stranding keys.
+    fn handle_sync_slide_viewport_target(
+        &mut self,
+        target: DeviceId,
+        edge_override: Option<Edge>,
+        now_ms: u64,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if target == self.local_device
+            || !self.is_peer_slide_eligible(&target)
+            || self.layout.is_blocked(&target)
+            || self.layout.is_blocked(&self.local_device)
+            || self.layout.get(&target).is_none()
+        {
+            effects.push(EngineEffect::DiagnosticWarning(format!(
+                "cannot sync SlideScreen viewport target `{target}` (unavailable or blocked)"
+            )));
+            return;
+        }
+        if self.focus.is_remote() {
+            if self.focus.active_device == target {
+                self.handle_promote_physical_to_slide(edge_override, now_ms, effects);
+                return;
+            }
+            self.reclaim_local_focus(FocusReason::ExplicitCommand, now_ms, effects);
+        }
+        if self
+            .remote_window_target
+            .as_ref()
+            .is_some_and(|rw| rw != &target)
+        {
+            self.release_remote_window_control(effects);
+        }
+        let slide_edge = edge_override.unwrap_or_else(|| self.slide_edge_for_peer(&target));
+        self.pending_edge_crossing = None;
+        self.clear_edge_approach(effects);
+        if let Some(peer) = self.peers.get_mut(&target)
+            && peer.idle_timeout_ms.is_some()
+        {
+            peer.last_heartbeat_ms = now_ms;
+        }
+        if let Some((prev_target, prev_edge)) = self.slide_stack.last().cloned() {
+            if prev_target == target && prev_edge == slide_edge {
+                return;
+            }
+            self.slide_stack.clear();
+            effects.push(EngineEffect::SlideFocusExited {
+                target: prev_target,
+                edge: prev_edge,
+                warp_px: None,
+            });
+        }
+        self.slide_stack.push((target, slide_edge));
+    }
+
+    /// Demotes an active `SlideScreen` or Standalone Viewer session on a physical-capable peer `X`
+    /// in-place back to `Physical` ("放回原屏"): releases any held slide/remote-window keys/buttons
+    /// safely, keeps focus on `X` without dropping its lease, and restores physical cursor
+    /// boundary tracking.
     #[allow(clippy::too_many_lines)]
     fn handle_demote_slide_to_physical(
         &mut self,
+        target_override: Option<DeviceId>,
         entry_x_px: Option<f32>,
         entry_y_px: Option<f32>,
         now_ms: u64,
         effects: &mut Vec<EngineEffect>,
     ) {
-        let Some((target, dock_edge)) = self.slide_stack.last().cloned() else {
+        let resolved = if let Some(explicit) = target_override {
+            let dock_edge = self
+                .slide_stack
+                .last()
+                .filter(|(id, _)| *id == explicit)
+                .map(|(_, edge)| *edge);
+            Some((explicit, dock_edge))
+        } else if let Some((target, dock_edge)) = self.slide_stack.last().cloned() {
+            Some((target, Some(dock_edge)))
+        } else {
+            self.remote_window_target
+                .clone()
+                .map(|target| (target, None))
+        };
+
+        let Some((target, active_slide_edge)) = resolved else {
             effects.push(EngineEffect::DiagnosticWarning(
-                "cannot demote to Physical: no active SlideScreen session".to_owned(),
+                "cannot demote to Physical: no active SlideScreen or remote viewer session"
+                    .to_owned(),
             ));
             return;
         };
@@ -2784,10 +2964,11 @@ impl DeskEngine {
             if self.remote_window_target.as_ref() == Some(&target) {
                 self.release_remote_window_inputs(&target, effects);
             }
-            if !self.is_peer_connected(&target)
-                || self.layout.is_asleep(&target)
-                || self.layout.is_blocked(&target)
-                || self.layout.is_blocked(&self.local_device)
+            if active_slide_edge.is_some()
+                && (!self.is_peer_connected(&target)
+                    || self.layout.is_asleep(&target)
+                    || self.layout.is_blocked(&target)
+                    || self.layout.is_blocked(&self.local_device))
             {
                 self.exit_all_slides(false, effects);
             }
@@ -2803,7 +2984,9 @@ impl DeskEngine {
         };
         let (rx, ry) = match (entry_x_px, entry_y_px) {
             (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
-                let (cx, cy) = self.clamp_remote_coords(&target, x, y).unwrap_or_else(|| placed.primary_center());
+                let (cx, cy) = self
+                    .clamp_remote_coords(&target, x, y)
+                    .unwrap_or_else(|| placed.primary_center());
                 if placed.contains_pixel(cx, cy) {
                     (cx, cy)
                 } else {
@@ -2811,12 +2994,29 @@ impl DeskEngine {
                 }
             }
             _ => match self.remote_window_last_reliable_warp {
-                Some((ref prev_id, px, py)) if prev_id == &target && placed.contains_pixel(px, py) => {
+                Some((ref prev_id, px, py))
+                    if prev_id == &target && placed.contains_pixel(px, py) =>
+                {
                     (px, py)
                 }
                 _ => placed.primary_center(),
             },
         };
+
+        // If a different peer currently held physical focus, release it cleanly first.
+        let already_remote_on_target = self.focus.is_remote() && self.focus.active_device == target;
+        let was_capturing_physical = self.focus.is_remote();
+        if self.focus.is_remote() && !already_remote_on_target {
+            let prev_remote = self.focus.active_device.clone();
+            self.release_remote_inputs(&prev_remote, effects);
+            effects.push(EngineEffect::SendControl {
+                target: prev_remote.clone(),
+                message: ControlMessage::FocusLeave {
+                    target: prev_remote,
+                    generation: self.focus.generation,
+                },
+            });
+        }
 
         // If a different remote window somehow held control, release it cleanly first.
         if self
@@ -2843,17 +3043,23 @@ impl DeskEngine {
             effects.push(EngineEffect::SetKeyboardPassthrough { enabled: false });
         }
 
-        self.slide_stack.clear();
-        effects.push(EngineEffect::SlideFocusExited {
-            target: target.clone(),
-            edge: dock_edge,
-            warp_px: None,
-        });
+        if let Some((ex_target, ex_edge)) = self.slide_stack.last().cloned() {
+            self.slide_stack.clear();
+            effects.push(EngineEffect::SlideFocusExited {
+                target: ex_target,
+                edge: ex_edge,
+                warp_px: None,
+            });
+        }
 
         if let Some(peer) = self.peers.get_mut(&target)
             && peer.idle_timeout_ms.is_some()
         {
             peer.last_heartbeat_ms = now_ms;
+        }
+
+        if already_remote_on_target {
+            return;
         }
 
         self.focus.generation += 1;
@@ -2867,8 +3073,9 @@ impl DeskEngine {
         self.cursor_y_px = ry;
         self.resistance.record_manual_cross(now_ms);
 
-        // Reuse the existing cursor lock if relative-lock was already active; otherwise acquire it.
-        if !was_relative_locked {
+        // Reuse the existing cursor lock if relative-lock or physical capture was already active;
+        // otherwise acquire it.
+        if !was_relative_locked && !was_capturing_physical {
             effects.push(EngineEffect::CaptureLocalInput { lock_cursor: true });
         }
         effects.push(EngineEffect::SendControl {
@@ -5342,5 +5549,228 @@ mod clamped_edge_tests {
         });
         assert!(!blocked.iter().any(|e| matches!(e, EngineEffect::RequestDisplayWake { .. })));
         assert!(blocked.iter().any(|e| matches!(e, EngineEffect::DiagnosticWarning(_))));
+    }
+
+    #[test]
+    fn explicit_focus_honors_slide_override_and_detached_inferred_edge_in_desk_mode() {
+        let local = make_desktop_dev("local-mac", Platform::MacOs);
+        let lan_peer = make_desktop_dev("lan-win", Platform::Windows);
+        let detached_peer = make_desktop_dev("detached-win", Platform::Windows);
+
+        let mut layout = SpaceLayout::new();
+        layout.upsert_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
+        layout
+            .place_or_move_relative(lan_peer.clone(), &local.id, Edge::Right, Alignment::Center)
+            .unwrap();
+        // Place detached peer far away (gap > SEAM_EPSILON_MM) to verify inferred edge fallback
+        // works in Desk mode whenever effective crossing mode resolves to SlideScreen.
+        layout
+            .upsert_device(PlacedDevice::new(detached_peer.clone(), -900.0, 0.0))
+            .unwrap();
+
+        let mut engine = DeskEngine::new(local.id.clone(), layout, EngineConfig::default()).unwrap();
+        for id in [&lan_peer.id, &detached_peer.id] {
+            let _ = engine.handle(EngineInput::PeerConnected {
+                device: id.clone(),
+                now_ms: 10,
+            });
+            engine.set_peer_physical_capable(id, true);
+        }
+        assert_eq!(engine.workspace_mode(), WorkspaceMode::Desk);
+
+        // 1. Desk-mode Physical LAN peer + explicit slide_override_active -> slides in instead of Physical!
+        let _ = engine.handle(EngineInput::SetSlideOverrideActive { active: true });
+        let fx = engine.handle(EngineInput::FocusDevice {
+            target: lan_peer.id.clone(),
+            now_ms: 20,
+        });
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                EngineEffect::SlideFocusEntered { target, edge: Edge::Right, .. }
+                    if *target == lan_peer.id
+            )),
+            "expected SlideFocusEntered with slide_override_active in Desk mode: {fx:?}"
+        );
+        assert_eq!(engine.focus().active_device, local.id);
+        assert_eq!(engine.active_slide(), Some((&lan_peer.id, Edge::Right)));
+
+        // 2. Detached Desk-mode peer + slide_override_active -> infers Edge::Left from geometry!
+        let fx_detached = engine.handle(EngineInput::FocusDevice {
+            target: detached_peer.id.clone(),
+            now_ms: 40,
+        });
+        assert!(
+            fx_detached.iter().any(|e| matches!(
+                e,
+                EngineEffect::SlideFocusEntered { target, edge: Edge::Left, .. }
+                    if *target == detached_peer.id
+            )),
+            "expected inferred-edge SlideFocusEntered for detached peer in Desk mode: {fx_detached:?}"
+        );
+
+        // 3. Asleep Desk-mode Physical peer + slide_override_active -> wakes with slide_in = true!
+        let _ = engine.handle(EngineInput::EmergencyEscape { now_ms: 50 });
+        engine.set_screen_asleep(&lan_peer.id, true);
+        let fx_asleep = engine.handle(EngineInput::FocusDevice {
+            target: lan_peer.id.clone(),
+            now_ms: 60,
+        });
+        assert!(
+            fx_asleep.iter().any(|e| matches!(
+                e,
+                EngineEffect::RequestDisplayWake { target, slide_in: true, .. }
+                    if *target == lan_peer.id
+            )),
+            "expected RequestDisplayWake(slide_in=true) with slide_override_active: {fx_asleep:?}"
+        );
+        assert!(
+            fx_asleep.iter().any(|e| matches!(
+                e,
+                EngineEffect::SlideFocusEntered { target, edge: Edge::Right, .. }
+                    if *target == lan_peer.id
+            )),
+            "expected SlideFocusEntered for asleep peer with slide_override_active: {fx_asleep:?}"
+        );
+
+        // 4. Clearing slide_override_active restores normal Physical FocusDevice behavior.
+        let _ = engine.handle(EngineInput::EmergencyEscape { now_ms: 70 });
+        let _ = engine.handle(EngineInput::SetSlideOverrideActive { active: false });
+        engine.set_screen_asleep(&lan_peer.id, false);
+        let fx_phys = engine.handle(EngineInput::FocusDevice {
+            target: lan_peer.id.clone(),
+            now_ms: 80,
+        });
+        assert!(
+            !fx_phys
+                .iter()
+                .any(|e| matches!(e, EngineEffect::SlideFocusEntered { .. }))
+        );
+        assert_eq!(engine.focus().active_device, lan_peer.id);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn demote_slide_to_physical_works_from_standalone_viewer_and_after_sync_slide_viewport() {
+        let local = make_desktop_dev("local-mac", Platform::MacOs);
+        let win = make_desktop_dev("lan-win", Platform::Windows);
+
+        let mut layout = SpaceLayout::new();
+        layout.upsert_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
+        layout
+            .place_or_move_relative(win.clone(), &local.id, Edge::Right, Alignment::Center)
+            .unwrap();
+
+        let mut engine = DeskEngine::new(local.id.clone(), layout, EngineConfig::default()).unwrap();
+        let _ = engine.handle(EngineInput::PeerConnected {
+            device: win.id.clone(),
+            now_ms: 10,
+        });
+        engine.set_peer_physical_capable(&win.id, true);
+
+        // Case A: Standalone Viewer active (`remote_window_target == Some(win)`, empty `slide_stack`)
+        // with held keyboard key + mouse button -> DemoteSlideToPhysical releases inputs WITHOUT
+        // sending FocusLeave and transitions cleanly to Physical focus!
+        let _ = engine.handle(EngineInput::SetRemoteWindowControl {
+            target: Some(win.id.clone()),
+            keyboard_capture: true,
+            now_ms: 20,
+        });
+        let _ = engine.handle(EngineInput::LocalKey {
+            code: KeyCode::ShiftLeft,
+            state: KeyState::Down,
+            now_ms: 25,
+        });
+        let _ = engine.handle(EngineInput::RemoteWindowMouseButton {
+            target: win.id.clone(),
+            x_px: 400.0,
+            y_px: 300.0,
+            button: MouseButton::Left,
+            state: ButtonState::Down,
+        });
+        assert!(engine.active_slide().is_none());
+        assert_eq!(engine.remote_window_target(), Some(&win.id));
+
+        let fx_a = engine.demote_slide_to_physical(30);
+        assert_eq!(engine.focus().active_device, win.id);
+        assert!(engine.remote_window_target().is_none());
+        assert!(engine.remote_window_held_keys().is_empty());
+        assert!(engine.remote_window_held_buttons().is_empty());
+        assert!(
+            !fx_a.iter().any(|e| matches!(
+                e,
+                EngineEffect::SendControl { message: ControlMessage::FocusLeave { .. }, .. }
+            )),
+            "demotion must preserve remote control lease without sending FocusLeave: {fx_a:?}"
+        );
+        assert!(fx_a.iter().any(|e| matches!(
+            e,
+            EngineEffect::SendControl { target, message: ControlMessage::Key { code: KeyCode::ShiftLeft, state: KeyState::Up } }
+                if *target == win.id
+        )));
+        assert!(fx_a.iter().any(|e| matches!(
+            e,
+            EngineEffect::SendControl { target, message: ControlMessage::MouseButton { button: MouseButton::Left, state: ButtonState::Up } }
+                if *target == win.id
+        )));
+        assert!(fx_a.iter().any(|e| matches!(
+            e,
+            EngineEffect::ViewModeHandoff { target, from: CrossingMode::SlideScreen, to: CrossingMode::Physical }
+                if *target == win.id
+        )));
+
+        // Case B: Standalone Viewer -> `切为滑入` (`SyncSlideViewportTarget`) -> `放回原屏` (`DemoteSlideToPhysical`).
+        let _ = engine.handle(EngineInput::FocusDevice {
+            target: local.id.clone(),
+            now_ms: 40,
+        });
+        let _ = engine.handle(EngineInput::SetRemoteWindowControl {
+            target: Some(win.id.clone()),
+            keyboard_capture: true,
+            now_ms: 50,
+        });
+        let fx_sync = engine.sync_slide_viewport_target(win.id.clone(), Some(Edge::Right), 60);
+        assert_eq!(engine.active_slide(), Some((&win.id, Edge::Right)));
+        assert_eq!(
+            engine.remote_window_target(),
+            Some(&win.id),
+            "SyncSlideViewportTarget must preserve active remote_window_target lease"
+        );
+        assert!(
+            !fx_sync.iter().any(|e| matches!(
+                e,
+                EngineEffect::SendControl { message: ControlMessage::FocusLeave { .. }, .. }
+            ))
+        );
+        let fx_b = engine.demote_slide_to_physical(70);
+        assert_eq!(engine.focus().active_device, win.id);
+        assert!(engine.active_slide().is_none());
+        assert!(fx_b.iter().any(|e| matches!(
+            e,
+            EngineEffect::SlideFocusExited { target, edge: Edge::Right, .. }
+                if *target == win.id
+        )));
+        assert!(
+            !fx_b.iter().any(|e| matches!(
+                e,
+                EngineEffect::SendControl { message: ControlMessage::FocusLeave { .. }, .. }
+            ))
+        );
+
+        // Case C: Standalone Viewer before clicking canvas (`slide_stack` empty AND
+        // `remote_window_target` is None) -> `DemoteTargetToPhysical` still succeeds cleanly!
+        let _ = engine.handle(EngineInput::FocusDevice {
+            target: local.id.clone(),
+            now_ms: 80,
+        });
+        assert!(engine.active_slide().is_none());
+        assert!(engine.remote_window_target().is_none());
+        let fx_c = engine.demote_target_to_physical(win.id.clone(), 90);
+        assert_eq!(engine.focus().active_device, win.id);
+        assert!(fx_c.iter().any(|e| matches!(
+            e,
+            EngineEffect::ViewModeHandoff { target, from: CrossingMode::SlideScreen, to: CrossingMode::Physical }
+                if *target == win.id
+        )));
     }
 }

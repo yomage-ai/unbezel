@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serializer};
 use unbezel_core::{
@@ -31,6 +32,22 @@ use crate::telemetry::FlightEventKind;
 /// Backward-compatible v3 capability probe indicating support for Unified Workspace P1–P3
 /// control messages (`ControlMessage` tags `62..=68`).
 pub(super) const WORKSPACE_CAP_PROBE: &str = "__unbezel_cap_workspace_v1__";
+
+/// Bounded timeout waiting for a dormant WAN peer to connect before waking its display.
+pub(super) const DORMANT_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded timeout waiting for a newly connected peer's `WORKSPACE_CAP_PROBE` (fails cleanly on
+/// legacy peers that ignore unknown capability probes).
+pub(super) const LEGACY_WORKSPACE_CAP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded timeout waiting for a remote peer to reply with `WakeDisplayResult`.
+pub(super) const WAKE_DISPLAY_REPLY_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingWakeRequest {
+    pub request_id: u64,
+    pub slide_in: bool,
+    pub sent: bool,
+    pub deadline: Instant,
+}
 
 pub(super) mod workspace_mode_serde {
     use super::{Deserialize, Deserializer, Serializer, WorkspaceMode};
@@ -137,6 +154,7 @@ pub(super) struct ActiveDisplayProfile {
 pub(super) struct ActivePrivacyCurtain {
     pub peer_id: DeviceId,
     pub conn_gen: u64,
+    pub request_seq: u64,
     pub guard: Option<PrivacyCurtainGuard>,
     pub lock_on_disconnect_armed: bool,
     pub locally_dismissed: bool,
@@ -436,7 +454,7 @@ impl DeskHubRuntime {
 
     pub(super) fn remove_reachable_peer(&mut self, device_id: &DeviceId) {
         self.dormant_peers.remove(device_id);
-        self.pending_dormant_wakes.remove(device_id);
+        self.fail_pending_wake_for_peer(device_id, "device_offline: 目标设备已离线");
         self.pending_dormant_slide_display.remove(device_id);
         if self.peers.contains_key(device_id) {
             self.dispatch_engine(EngineInput::SetPeerReachable {
@@ -706,9 +724,30 @@ impl DeskHubRuntime {
     pub(super) fn wake_remote_display(&mut self, device_id: DeviceId, slide_in: bool) {
         self.next_wake_req_id = self.next_wake_req_id.wrapping_add(1);
         let request_id = self.next_wake_req_id;
+        let now = Instant::now();
 
         if let Some(peer) = self.peers.get(&device_id) {
             if !peer.supports_workspace_v1 {
+                let remaining = LEGACY_WORKSPACE_CAP_TIMEOUT
+                    .saturating_sub(peer.connected_at.elapsed());
+                if !remaining.is_zero() {
+                    self.pending_wakes.insert(
+                        device_id.clone(),
+                        PendingWakeRequest {
+                            request_id,
+                            slide_in,
+                            sent: false,
+                            deadline: now + remaining,
+                        },
+                    );
+                    let _ = self.notify_tx.send(HubNotification::WakeDisplayRequested {
+                        device_id,
+                        request_id,
+                        slide_in,
+                        needs_connect: false,
+                    });
+                    return;
+                }
                 let _ = self.notify_tx.send(HubNotification::WakeDisplayResult {
                     device_id,
                     result: WakeDisplayResult {
@@ -722,6 +761,15 @@ impl DeskHubRuntime {
                 });
                 return;
             }
+            self.pending_wakes.insert(
+                device_id.clone(),
+                PendingWakeRequest {
+                    request_id,
+                    slide_in,
+                    sent: true,
+                    deadline: now + WAKE_DISPLAY_REPLY_TIMEOUT,
+                },
+            );
             let _ = self.notify_tx.send(HubNotification::WakeDisplayRequested {
                 device_id: device_id.clone(),
                 request_id,
@@ -739,8 +787,15 @@ impl DeskHubRuntime {
         }
 
         if self.dormant_peers.contains_key(&device_id) {
-            self.pending_dormant_wakes
-                .insert(device_id.clone(), (request_id, slide_in));
+            self.pending_wakes.insert(
+                device_id.clone(),
+                PendingWakeRequest {
+                    request_id,
+                    slide_in,
+                    sent: false,
+                    deadline: now + DORMANT_WAKE_CONNECT_TIMEOUT,
+                },
+            );
             let _ = self.notify_tx.send(HubNotification::WakeDisplayRequested {
                 device_id,
                 request_id,
@@ -761,10 +816,24 @@ impl DeskHubRuntime {
         });
     }
 
+    pub(super) fn on_peer_connected_for_pending_wake(&mut self, peer_id: &DeviceId, now: Instant) {
+        if let Some(pending) = self.pending_wakes.get_mut(peer_id)
+            && !pending.sent
+        {
+            let probe_deadline = now + LEGACY_WORKSPACE_CAP_TIMEOUT;
+            if probe_deadline < pending.deadline {
+                pending.deadline = probe_deadline;
+            }
+        }
+    }
+
     pub(super) fn flush_pending_dormant_wake(&mut self, peer_id: &DeviceId) {
-        let Some((request_id, slide_in)) = self.pending_dormant_wakes.remove(peer_id) else {
+        let Some(pending) = self.pending_wakes.get_mut(peer_id) else {
             return;
         };
+        if pending.sent {
+            return;
+        }
         if !self
             .peers
             .get(peer_id)
@@ -772,6 +841,10 @@ impl DeskHubRuntime {
         {
             return;
         }
+        let request_id = pending.request_id;
+        let slide_in = pending.slide_in;
+        pending.sent = true;
+        pending.deadline = Instant::now() + WAKE_DISPLAY_REPLY_TIMEOUT;
         let _ = self.enqueue_control(
             peer_id,
             ControlMessage::WakeDisplay(Box::new(WakeDisplay {
@@ -779,6 +852,69 @@ impl DeskHubRuntime {
                 reason: Some(if slide_in { "slide_in" } else { "explicit_wake" }.to_owned()),
             })),
         );
+    }
+
+    pub(super) fn next_pending_wake_deadline(&self) -> Option<Instant> {
+        self.pending_wakes.values().map(|p| p.deadline).min()
+    }
+
+    pub(super) fn fail_pending_wake_for_peer(&mut self, peer_id: &DeviceId, error: &str) {
+        let Some(pending) = self.pending_wakes.remove(peer_id) else {
+            return;
+        };
+        let result = WakeDisplayResult {
+            request_id: pending.request_id,
+            awake: false,
+            screen_locked: false,
+            error: Some(error.to_owned()),
+        };
+        let now_ms = self.now_ms();
+        self.dispatch_engine(EngineInput::WakeDisplayResult {
+            device: peer_id.clone(),
+            result: result.clone(),
+            now_ms,
+        });
+        let _ = self.notify_tx.send(HubNotification::WakeDisplayResult {
+            device_id: peer_id.clone(),
+            result,
+        });
+    }
+
+    pub(super) fn sweep_expired_pending_wakes(&mut self, now: Instant) {
+        let expired: Vec<DeviceId> = self
+            .pending_wakes
+            .iter()
+            .filter(|(_, p)| p.deadline <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for peer_id in expired {
+            let Some(pending) = self.pending_wakes.remove(&peer_id) else {
+                continue;
+            };
+            let error = match self.peers.get(&peer_id) {
+                Some(peer) if !pending.sent && !peer.supports_workspace_v1 => {
+                    "platform_unsupported: 对端版本过旧，不支持远程唤醒屏幕".to_owned()
+                }
+                Some(_) => "wake_timeout: 等待对端唤醒屏幕响应超时".to_owned(),
+                None => "wake_timeout: 连接目标设备以唤醒屏幕超时".to_owned(),
+            };
+            let result = WakeDisplayResult {
+                request_id: pending.request_id,
+                awake: false,
+                screen_locked: false,
+                error: Some(error),
+            };
+            let now_ms = self.now_ms();
+            self.dispatch_engine(EngineInput::WakeDisplayResult {
+                device: peer_id.clone(),
+                result: result.clone(),
+                now_ms,
+            });
+            let _ = self.notify_tx.send(HubNotification::WakeDisplayResult {
+                device_id: peer_id,
+                result,
+            });
+        }
     }
 
     pub(super) fn handle_incoming_wake_display(
@@ -807,8 +943,10 @@ impl DeskHubRuntime {
             );
             return;
         }
-        let allowed = self.effective_peer_policy(peer_id).input_control
-            || (self.config.allow_agent && self.effective_agent_policy_for(peer_id).screenshot);
+        let peer_policy = self.effective_peer_policy(peer_id);
+        let allowed = peer_policy.relation != PeerRelation::CircleMember
+            && (peer_policy.input_control
+                || (self.config.allow_agent && self.effective_agent_policy_for(peer_id).screenshot));
         if !allowed {
             let _ = self.enqueue_control(
                 peer_id,
@@ -894,6 +1032,7 @@ impl DeskHubRuntime {
         if let Some(peer) = self.peers.get_mut(peer_id) {
             peer.supports_workspace_v1 = true;
         }
+        self.pending_wakes.remove(peer_id);
         let now_ms = self.now_ms();
         let awake = result.awake;
         self.dispatch_engine(EngineInput::WakeDisplayResult {
@@ -1263,6 +1402,13 @@ impl DeskHubRuntime {
 
     /// Restores and drops all RAII `DisplayProfileGuard` entries owned by `peer_id` (or all if `None`).
     pub(super) fn restore_display_profiles_for_peer(&mut self, peer_id: Option<&DeviceId>) {
+        #[cfg(test)]
+        {
+            self.test_display_profile_restore_calls
+                .lock()
+                .unwrap()
+                .push(peer_id.cloned());
+        }
         let keys: Vec<(DeviceId, u32)> = self
             .active_display_profiles
             .keys()
@@ -1294,6 +1440,14 @@ impl DeskHubRuntime {
         }
     }
 
+    pub(super) fn has_active_privacy_curtain_guard(&self) -> bool {
+        self.active_privacy_curtain.as_ref().is_some_and(|c| {
+            c.guard
+                .as_ref()
+                .is_some_and(PrivacyCurtainGuard::is_active)
+        })
+    }
+
     pub(super) fn set_privacy_settings(
         &mut self,
         allow_privacy_curtain: bool,
@@ -1302,22 +1456,26 @@ impl DeskHubRuntime {
         self.config.allow_privacy_curtain = allow_privacy_curtain;
         self.config.lock_on_remote_disconnect = lock_on_remote_disconnect;
 
-        if !allow_privacy_curtain
-            && let Some(active) = self.active_privacy_curtain.as_mut()
-            && let Some(guard) = active.guard.take()
-        {
-            guard.disable_without_lock();
-            let peer_id = active.peer_id.clone();
-            let state = self.local_privacy_curtain_state();
-            let _ = self.enqueue_control(
-                &peer_id,
-                ControlMessage::PrivacyCurtainState(Box::new(state.clone())),
-            );
-            let _ = self.notify_tx.send(HubNotification::PrivacyCurtainChanged {
-                device_id: self.local_device.id.clone(),
-                is_local: true,
-                state,
-            });
+        if !allow_privacy_curtain {
+            // Cancel any in-flight async curtain activation immediately.
+            self.privacy_curtain_req_seq = self.privacy_curtain_req_seq.wrapping_add(1);
+            self.pending_privacy_curtain = None;
+            if let Some(active) = self.active_privacy_curtain.as_mut()
+                && let Some(guard) = active.guard.take()
+            {
+                guard.disable_without_lock();
+                let peer_id = active.peer_id.clone();
+                let state = self.local_privacy_curtain_state();
+                let _ = self.enqueue_control(
+                    &peer_id,
+                    ControlMessage::PrivacyCurtainState(Box::new(state.clone())),
+                );
+                let _ = self.notify_tx.send(HubNotification::PrivacyCurtainChanged {
+                    device_id: self.local_device.id.clone(),
+                    is_local: true,
+                    state,
+                });
+            }
         } else if let Some(active) = self.active_privacy_curtain.as_mut() {
             if lock_on_remote_disconnect {
                 active.lock_on_disconnect_armed = true;
@@ -1418,6 +1576,37 @@ impl DeskHubRuntime {
         let effective_lock = config.lock_on_disconnect || self.config.lock_on_remote_disconnect;
 
         if !config.mask_display {
+            // Verify peer ownership before disabling/modifying an active or pending curtain so an
+            // unrelated peer cannot dismiss another controller's privacy curtain.
+            let owned_by_other_active = self
+                .active_privacy_curtain
+                .as_ref()
+                .is_some_and(|c| c.peer_id != *peer_id);
+            let owned_by_other_pending = self
+                .pending_privacy_curtain
+                .as_ref()
+                .is_some_and(|(id, _)| id != peer_id);
+            if owned_by_other_active || owned_by_other_pending {
+                let state = PrivacyCurtainState {
+                    curtain_active: false,
+                    lock_on_disconnect_armed: false,
+                    locally_dismissed: false,
+                    supported,
+                    error: Some("user_denied: 隐私黑屏正由其他控制端管理".to_owned()),
+                };
+                let _ = self.enqueue_control(
+                    peer_id,
+                    ControlMessage::PrivacyCurtainState(Box::new(state)),
+                );
+                return;
+            }
+
+            // Invalidate any in-flight async curtain activation for this peer so a late result
+            // cannot re-enable the curtain after turn-off.
+            self.privacy_curtain_req_seq = self.privacy_curtain_req_seq.wrapping_add(1);
+            let req_seq = self.privacy_curtain_req_seq;
+            self.pending_privacy_curtain = None;
+
             // Turning off privacy mask mid-session must NOT lock the screen.
             if let Some(mut active) = self.active_privacy_curtain.take() {
                 if let Some(guard) = active.guard.take() {
@@ -1427,6 +1616,7 @@ impl DeskHubRuntime {
                     self.active_privacy_curtain = Some(ActivePrivacyCurtain {
                         peer_id: peer_id.clone(),
                         conn_gen,
+                        request_seq: req_seq,
                         guard: None,
                         lock_on_disconnect_armed: true,
                         locally_dismissed: active.locally_dismissed,
@@ -1436,6 +1626,7 @@ impl DeskHubRuntime {
                 self.active_privacy_curtain = Some(ActivePrivacyCurtain {
                     peer_id: peer_id.clone(),
                     conn_gen,
+                    request_seq: req_seq,
                     guard: None,
                     lock_on_disconnect_armed: true,
                     locally_dismissed: self.locally_escaped_peers.contains(peer_id),
@@ -1455,10 +1646,30 @@ impl DeskHubRuntime {
         }
 
         if !self.config.allow_privacy_curtain {
-            if effective_lock {
+            self.privacy_curtain_req_seq = self.privacy_curtain_req_seq.wrapping_add(1);
+            let req_seq = self.privacy_curtain_req_seq;
+            if self
+                .pending_privacy_curtain
+                .as_ref()
+                .is_some_and(|(id, _)| id == peer_id)
+            {
+                self.pending_privacy_curtain = None;
+            }
+            if effective_lock
+                && self
+                    .active_privacy_curtain
+                    .as_ref()
+                    .is_none_or(|c| c.peer_id == *peer_id)
+            {
+                if let Some(mut prev) = self.active_privacy_curtain.take()
+                    && let Some(guard) = prev.guard.take()
+                {
+                    guard.disable_without_lock();
+                }
                 self.active_privacy_curtain = Some(ActivePrivacyCurtain {
                     peer_id: peer_id.clone(),
                     conn_gen,
+                    request_seq: req_seq,
                     guard: None,
                     lock_on_disconnect_armed: true,
                     locally_dismissed: self.locally_escaped_peers.contains(peer_id),
@@ -1483,6 +1694,40 @@ impl DeskHubRuntime {
             return;
         }
 
+        // Overlapping `mask_display: true` for the same peer while already masked: update
+        // `lock_on_disconnect_armed` in-place instead of dropping/re-enabling the guard (which
+        // would flicker or risk locking the screen mid-session).
+        let reuse_existing = self.active_privacy_curtain.as_ref().is_some_and(|active| {
+            active.peer_id == *peer_id
+                && active.conn_gen == conn_gen
+                && active
+                    .guard
+                    .as_ref()
+                    .is_some_and(PrivacyCurtainGuard::is_active)
+        });
+        if reuse_existing {
+            self.privacy_curtain_req_seq = self.privacy_curtain_req_seq.wrapping_add(1);
+            let req_seq = self.privacy_curtain_req_seq;
+            self.pending_privacy_curtain = None;
+            self.locally_escaped_peers.remove(peer_id);
+            if let Some(active) = self.active_privacy_curtain.as_mut() {
+                active.lock_on_disconnect_armed = effective_lock;
+                active.locally_dismissed = false;
+                active.request_seq = req_seq;
+            }
+            let state = self.local_privacy_curtain_state();
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::PrivacyCurtainState(Box::new(state.clone())),
+            );
+            let _ = self.notify_tx.send(HubNotification::PrivacyCurtainChanged {
+                device_id: self.local_device.id.clone(),
+                is_local: true,
+                state,
+            });
+            return;
+        }
+
         // Disable any prior curtain without locking before activating the new one.
         if let Some(mut prev) = self.active_privacy_curtain.take()
             && let Some(guard) = prev.guard.take()
@@ -1490,6 +1735,9 @@ impl DeskHubRuntime {
             guard.disable_without_lock();
         }
         self.locally_escaped_peers.remove(peer_id);
+        self.privacy_curtain_req_seq = self.privacy_curtain_req_seq.wrapping_add(1);
+        let request_seq = self.privacy_curtain_req_seq;
+        self.pending_privacy_curtain = Some((peer_id.clone(), request_seq));
 
         let escape_tx = self.wire_tx.clone();
         let escape_peer = peer_id.clone();
@@ -1515,6 +1763,7 @@ impl DeskHubRuntime {
             let _ = wire_tx.send(PeerWireEvent::PrivacyCurtainActivated {
                 peer_id,
                 conn_gen,
+                request_seq,
                 lock_on_disconnect_armed: effective_lock,
                 result,
             });
@@ -1525,22 +1774,38 @@ impl DeskHubRuntime {
         &mut self,
         peer_id: &DeviceId,
         conn_gen: u64,
+        request_seq: u64,
         lock_on_disconnect_armed: bool,
         result: Result<PrivacyCurtainGuard, String>,
     ) {
+        if self
+            .pending_privacy_curtain
+            .as_ref()
+            .is_some_and(|(_, seq)| *seq == request_seq)
+        {
+            self.pending_privacy_curtain = None;
+        }
+        let seq_current = request_seq == self.privacy_curtain_req_seq;
         let peer_still_current = self
             .peers
             .get(peer_id)
             .is_some_and(|p| p.conn_gen == conn_gen);
         match result {
             Ok(guard) => {
-                if !peer_still_current || !self.config.allow_privacy_curtain {
+                if !seq_current || !peer_still_current || !self.config.allow_privacy_curtain {
                     guard.disable_without_lock();
                     return;
+                }
+                // Always disarm any previously stored guard without locking before replacing it.
+                if let Some(mut prev) = self.active_privacy_curtain.take()
+                    && let Some(prev_guard) = prev.guard.take()
+                {
+                    prev_guard.disable_without_lock();
                 }
                 self.active_privacy_curtain = Some(ActivePrivacyCurtain {
                     peer_id: peer_id.clone(),
                     conn_gen,
+                    request_seq,
                     guard: Some(guard),
                     lock_on_disconnect_armed,
                     locally_dismissed: false,
@@ -1564,13 +1829,19 @@ impl DeskHubRuntime {
                 });
             }
             Err(err) => {
-                if !peer_still_current {
+                if !seq_current || !peer_still_current {
                     return;
                 }
                 if lock_on_disconnect_armed {
+                    if let Some(mut prev) = self.active_privacy_curtain.take()
+                        && let Some(prev_guard) = prev.guard.take()
+                    {
+                        prev_guard.disable_without_lock();
+                    }
                     self.active_privacy_curtain = Some(ActivePrivacyCurtain {
                         peer_id: peer_id.clone(),
                         conn_gen,
+                        request_seq,
                         guard: None,
                         lock_on_disconnect_armed: true,
                         locally_dismissed: false,
@@ -1601,11 +1872,30 @@ impl DeskHubRuntime {
         peer_id: &DeviceId,
         conn_gen: u64,
     ) {
-        self.locally_escaped_peers.insert(peer_id.clone());
         let matches_active = self
             .active_privacy_curtain
             .as_ref()
             .is_some_and(|c| c.peer_id == *peer_id && c.conn_gen == conn_gen);
+        let peer_current = self
+            .peers
+            .get(peer_id)
+            .is_some_and(|p| p.conn_gen == conn_gen);
+        if !matches_active && !peer_current {
+            return;
+        }
+
+        // Invalidate any racing async activation and mark peer locally escaped (never lock screen!).
+        self.privacy_curtain_req_seq = self.privacy_curtain_req_seq.wrapping_add(1);
+        if self
+            .pending_privacy_curtain
+            .as_ref()
+            .is_some_and(|(id, _)| id == peer_id)
+        {
+            self.pending_privacy_curtain = None;
+        }
+        self.locally_escaped_peers.insert(peer_id.clone());
+        self.had_remote_control_peers.remove(peer_id);
+
         if matches_active && let Some(mut active) = self.active_privacy_curtain.take() {
             if let Some(guard) = active.guard.take() {
                 guard.disable_without_lock();
@@ -1613,6 +1903,32 @@ impl DeskHubRuntime {
             active.locally_dismissed = true;
             active.lock_on_disconnect_armed = false;
         }
+
+        // Immediately disconnect/revoke remote control & stop active USP streams for this peer.
+        let stopped = self.usp_streams.stop_outgoing_senders(Some(peer_id));
+        for (viewer_id, sid) in stopped {
+            let _ = self.enqueue_control(
+                &viewer_id,
+                ControlMessage::StreamStop {
+                    session_id: sid,
+                    reason: Some(
+                        "stopped_by_host: 本地用户已按 Esc×3 解除隐私黑屏并断开远控".to_owned(),
+                    ),
+                },
+            );
+        }
+        if self.controlling_peer.as_ref() == Some(peer_id) {
+            self.release_control_lease_internal(false, false);
+        } else {
+            let _ = self.injector.release_all();
+        }
+        if let Some(peer) = self.peers.get_mut(peer_id)
+            && peer.conn_gen == conn_gen
+        {
+            peer.entry_warp.force_revoke();
+        }
+        self.restore_display_profiles_for_peer(Some(peer_id));
+
         let state = PrivacyCurtainState {
             curtain_active: false,
             lock_on_disconnect_armed: false,
@@ -1623,13 +1939,18 @@ impl DeskHubRuntime {
         self.log_store.record(
             "info",
             "hub",
-            format!("local physical user dismissed privacy curtain via Esc×3 (controller `{peer_id}`)"),
+            format!(
+                "local physical user dismissed privacy curtain via Esc×3 and revoked remote control (controller `{peer_id}`)"
+            ),
         );
-        if self
-            .peers
-            .get(peer_id)
-            .is_some_and(|p| p.conn_gen == conn_gen)
-        {
+        if peer_current {
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::ControlBusy {
+                    holder: self.local_device.id.clone(),
+                    holder_label: self.local_device.name.clone(),
+                },
+            );
             let _ = self.enqueue_control(
                 peer_id,
                 ControlMessage::PrivacyCurtainState(Box::new(state.clone())),
@@ -1640,6 +1961,7 @@ impl DeskHubRuntime {
             is_local: true,
             state,
         });
+        self.sync_host_control_status();
     }
 
     pub(super) fn handle_incoming_privacy_curtain_state(
@@ -1662,17 +1984,43 @@ impl DeskHubRuntime {
     /// Tears down any active privacy curtain owned by `peer_id` (or any peer when `None`) and,
     /// when `allow_lock_on_disconnect == true`, locks the local OS session if armed and not
     /// locally dismissed via `Esc×3`.
+    /// Triggers OS screen lock on controlled-side disconnect (counted in `#[cfg(test)]` without
+    /// locking the test runner host's display).
+    #[allow(clippy::unused_self)]
+    fn trigger_lock_screen(&self) {
+        #[cfg(test)]
+        {
+            self.test_lock_screen_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        #[cfg(not(test))]
+        {
+            tokio::task::spawn_blocking(|| {
+                let _ = unbezel_platform::lock_screen();
+            });
+        }
+    }
+
     pub(super) fn teardown_privacy_curtain_for_peer(
         &mut self,
         peer_id: Option<&DeviceId>,
         allow_lock_on_disconnect: bool,
     ) {
         let mut locked_already = false;
+        let matching_pending = self
+            .pending_privacy_curtain
+            .as_ref()
+            .is_some_and(|(id, _)| peer_id.is_none_or(|p| p == id));
+        if matching_pending {
+            self.pending_privacy_curtain = None;
+            self.privacy_curtain_req_seq = self.privacy_curtain_req_seq.wrapping_add(1);
+        }
         let matching_curtain = self
             .active_privacy_curtain
             .as_ref()
             .is_some_and(|c| peer_id.is_none_or(|p| *p == c.peer_id));
         if matching_curtain && let Some(mut active) = self.active_privacy_curtain.take() {
+            self.privacy_curtain_req_seq = self.privacy_curtain_req_seq.wrapping_add(1);
             let escaped = active.locally_dismissed
                 || self.locally_escaped_peers.contains(&active.peer_id)
                 || active
@@ -1688,17 +2036,13 @@ impl DeskHubRuntime {
                     // if `lock_on_drop` was false (e.g. enabled later via host settings), trigger lock explicitly.
                     guard.disable_without_lock();
                     locked_already = true;
-                    tokio::task::spawn_blocking(|| {
-                        let _ = unbezel_platform::lock_screen();
-                    });
+                    self.trigger_lock_screen();
                 } else {
                     guard.disable_without_lock();
                 }
             } else if should_lock {
                 locked_already = true;
-                tokio::task::spawn_blocking(|| {
-                    let _ = unbezel_platform::lock_screen();
-                });
+                self.trigger_lock_screen();
             }
             let _ = self.notify_tx.send(HubNotification::PrivacyCurtainChanged {
                 device_id: self.local_device.id.clone(),
@@ -1714,13 +2058,20 @@ impl DeskHubRuntime {
             && self.had_remote_control_peers.contains(id)
             && !self.locally_escaped_peers.contains(id)
         {
-            tokio::task::spawn_blocking(|| {
-                let _ = unbezel_platform::lock_screen();
-            });
+            self.trigger_lock_screen();
+        }
+        if allow_lock_on_disconnect {
+            if let Some(id) = peer_id {
+                self.had_remote_control_peers.remove(id);
+            } else {
+                self.had_remote_control_peers.clear();
+            }
         }
     }
 
     pub(super) fn teardown_privacy_curtain_on_shutdown(&mut self) {
+        self.privacy_curtain_req_seq = self.privacy_curtain_req_seq.wrapping_add(1);
+        self.pending_privacy_curtain = None;
         if let Some(mut active) = self.active_privacy_curtain.take()
             && let Some(guard) = active.guard.take()
         {

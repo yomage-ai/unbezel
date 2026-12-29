@@ -1410,16 +1410,33 @@ async fn dispatch_ipc(
                     ));
                 }
             };
-            let hub = state
-                .active_hub
-                .read()
-                .await
-                .clone()
-                .ok_or_else(|| "workspace mode requires running DeskHubRuntime".to_owned())?;
-            hub.set_workspace_mode(parsed)?;
             let label = match parsed {
                 unbezel_core::WorkspaceMode::Desk => "desk",
                 unbezel_core::WorkspaceMode::Portable => "portable",
+            };
+            let response = if let Some(app_tx) = state.app_ipc.read().await.clone() {
+                let (tx, rx) = oneshot::channel();
+                app_tx
+                    .send(AppIpcRequest {
+                        command: IpcCommand::SetWorkspaceMode {
+                            mode: label.to_owned(),
+                        },
+                        reply: tx,
+                    })
+                    .map_err(|_| "Unbezel app IPC backend closed".to_owned())?;
+                tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+                    .await
+                    .map_err(|_| "Unbezel app IPC command timed out after 10s".to_owned())?
+                    .map_err(|_| "Unbezel app IPC backend dropped reply".to_owned())??
+            } else {
+                let hub = state
+                    .active_hub
+                    .read()
+                    .await
+                    .clone()
+                    .ok_or_else(|| "workspace mode requires running DeskHubRuntime".to_owned())?;
+                hub.set_workspace_mode(parsed)?;
+                json!({ "ok": true, "workspace_mode": label })
             };
             state.audit.record_activity(
                 caller,
@@ -1431,7 +1448,7 @@ async fn dispatch_ipc(
                 None,
                 format!("workspace_mode={label}"),
             );
-            Ok(json!({ "ok": true, "workspace_mode": label }))
+            Ok(response)
         }
         IpcCommand::WakeDisplay { target, slide_in } => {
             let hub = state
@@ -2041,6 +2058,95 @@ mod tests {
                 .iter()
                 .any(|r| r.operation == "logs" && !r.ok && r.target_device == "offline-peer"),
             "failed log requests must also be audited: {activity2:?}"
+        );
+
+        guard.shutdown();
+        assert!(!ctl_path.exists());
+    }
+
+    #[tokio::test]
+    async fn ipc_workspace_mode_delegates_to_app_ipc_when_hub_is_idle_and_validates_mode() {
+        let local_device = DeviceInfo::new(
+            DeviceId::new("mac-idle"),
+            "Mac Idle",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1728, 1117, 14.2, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let state = Arc::new(DaemonControlState::new(local_device, true, None));
+        let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppIpcRequest>();
+        *state.app_ipc.write().await = Some(app_tx);
+
+        // Simulated idle desktop app handler (no DeskHubRuntime active!).
+        let app_task = tokio::spawn(async move {
+            let mut seen_modes = Vec::new();
+            while let Some(req) = app_rx.recv().await {
+                if let IpcCommand::SetWorkspaceMode { mode } = req.command {
+                    seen_modes.push(mode.clone());
+                    let _ = req
+                        .reply
+                        .send(Ok(json!({ "ok": true, "workspace_mode": mode })));
+                }
+            }
+            seen_modes
+        });
+
+        let ctl_path = std::env::temp_dir().join(format!(
+            "unbezel-runtime-ipc-wsmode-test-{}.json",
+            std::process::id()
+        ));
+        let guard = start_ipc_server(Arc::clone(&state), 0, ctl_path.clone())
+            .await
+            .expect("start ipc");
+
+        // 1. Valid mode delegates to app_ipc even with active_hub == None.
+        let resp = call_daemon(
+            IpcCommand::SetWorkspaceMode {
+                mode: "Portable".to_owned(),
+            },
+            Some(&ctl_path),
+        )
+        .await
+        .expect("workspace-mode portable must succeed when desktop app is idle");
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["workspace_mode"], "portable");
+
+        // 2. Invalid mode fails validation before hitting app_ipc.
+        let err = call_daemon(
+            IpcCommand::SetWorkspaceMode {
+                mode: "bogus".to_owned(),
+            },
+            Some(&ctl_path),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("invalid workspace mode"), "got: {err}");
+
+        // 3. Clearing app_ipc with active_hub == None falls back cleanly to hub error.
+        *state.app_ipc.write().await = None;
+        let seen = app_task.await.unwrap();
+        assert_eq!(seen, vec!["portable".to_owned()]);
+
+        let err_no_hub = call_daemon(
+            IpcCommand::SetWorkspaceMode {
+                mode: "desk".to_owned(),
+            },
+            Some(&ctl_path),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_no_hub.contains("DeskHubRuntime"),
+            "headless fallback without hub must report missing DeskHubRuntime, got: {err_no_hub}"
+        );
+
+        let activity = state.audit.recent_activity(5);
+        assert!(
+            activity
+                .iter()
+                .any(|r| r.operation == "set_workspace_mode" && r.ok),
+            "set_workspace_mode must be audited: {activity:?}"
         );
 
         guard.shutdown();

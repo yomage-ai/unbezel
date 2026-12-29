@@ -123,6 +123,9 @@ pub const USP_PREWARM_REQUEST_ID: u64 = u64::MAX;
 
 /// Peers without this capability would drop the connection on `StreamOffer` / `StreamAccept`.
 const USP_STREAM_CAP_PROBE: &str = "__unbezel_cap_usp_v1__";
+/// Bounded grace window waiting for an in-flight `USP_STREAM_CAP_PROBE` on a freshly connected
+/// peer before rejecting `StartUspStream` with `platform_unsupported`.
+const USP_CAP_PROBE_WAIT_TIMEOUT: Duration = Duration::from_millis(2_000);
 const WAN_P2P_CAP_PROBE: &str = "__unbezel_cap_wan_p2p_v1__";
 /// Backward-compatible v3 capability probe indicating support for `ControlMessage::ClipboardInline`.
 pub(crate) const CLIPBOARD_INLINE_CAP_PROBE: &str = "__unbezel_cap_clip_inline_v1__";
@@ -721,9 +724,20 @@ pub enum HubCommand {
     PromotePhysicalToSlide {
         edge: Option<Edge>,
     },
-    /// Demotes an active `SlideScreen` session on a physical-capable peer in-place back to
-    /// `Physical` ("放回原屏") without dropping the active remote control lease.
+    /// Demotes an active `SlideScreen` or remote viewer session on a physical-capable peer
+    /// in-place back to `Physical` ("放回原屏") without dropping the active remote control lease.
     DemoteSlideToPhysical,
+    /// Demotes a specifically named physical-capable peer (from Standalone Viewer or Slide
+    /// Viewport) in-place back to `Physical` ("放回原屏") without dropping its control lease.
+    DemoteTargetToPhysical {
+        device_id: DeviceId,
+    },
+    /// Synchronizes the engine's slide stack with a peer presented in the Slide Viewport (e.g.
+    /// after Standalone Viewer -> Slide Viewport handoff "切为滑入") without dropping its lease.
+    SyncSlideViewportTarget {
+        device_id: DeviceId,
+        edge: Option<Edge>,
+    },
     /// Binds or clears a proportional edge portal slot (`[start_ratio, end_ratio]`) for `device_id`,
     /// persisting atomically in `PersonalSpace` and synchronizing via `ControlMessage::PortalLayoutSync`.
     SetPeerPortalSlot {
@@ -801,6 +815,7 @@ pub enum HubNotification {
         monitor_index: usize,
         needs_connect: bool,
         target_asleep: bool,
+        file_drag: bool,
     },
     /// Emitted alongside [`Self::FocusChanged`] when focus enters a `SlideScreen` peer.
     SlideFocusEntered {
@@ -1760,6 +1775,18 @@ impl DeskHubClient {
         self.send(HubCommand::DemoteSlideToPhysical)
     }
 
+    pub fn demote_target_to_physical(&self, device_id: DeviceId) -> Result<(), String> {
+        self.send(HubCommand::DemoteTargetToPhysical { device_id })
+    }
+
+    pub fn sync_slide_viewport_target(
+        &self,
+        device_id: DeviceId,
+        edge: Option<Edge>,
+    ) -> Result<(), String> {
+        self.send(HubCommand::SyncSlideViewportTarget { device_id, edge })
+    }
+
     pub fn set_peer_portal_slot(
         &self,
         device_id: DeviceId,
@@ -1916,6 +1943,7 @@ enum PeerWireEvent {
     PrivacyCurtainActivated {
         peer_id: DeviceId,
         conn_gen: u64,
+        request_seq: u64,
         lock_on_disconnect_armed: bool,
         result: Result<PrivacyCurtainGuard, String>,
     },
@@ -2084,6 +2112,14 @@ struct PendingDragProbe {
     deadline: Option<Instant>,
 }
 
+struct PendingUspCapStart {
+    peer_id: DeviceId,
+    conn_gen: u64,
+    request: UspStreamRequest,
+    reply: oneshot::Sender<Result<u64, String>>,
+    deadline: Instant,
+}
+
 /// Persistent multi-peer Desk Space runtime orchestrating arbitrary simultaneous peers.
 pub struct DeskHubRuntime {
     personal_desk: Option<screens::Desk>,
@@ -2175,6 +2211,8 @@ pub struct DeskHubRuntime {
     usp_prewarm_pending_nonce: Option<(DeviceId, u64)>,
     usp_prewarm_session: Option<(DeviceId, u64)>,
     usp_prewarm_retreat_deadline: Option<(DeviceId, u64, Instant)>,
+    pending_usp_cap_start: Option<PendingUspCapStart>,
+    active_drag_edge_approach: Option<(DeviceId, Edge, f32, f32)>,
     last_host_control_status: Option<HostControlStatus>,
     dormant_peers: HashMap<DeviceId, workspace::DormantPeer>,
     remembered_portal_slots: HashMap<DeviceId, EdgePortalSlot>,
@@ -2184,13 +2222,19 @@ pub struct DeskHubRuntime {
     auto_alt_slide_override: bool,
     next_wake_req_id: u64,
     next_display_profile_req_id: u64,
-    pending_dormant_wakes: HashMap<DeviceId, (u64, bool)>,
+    pending_wakes: HashMap<DeviceId, workspace::PendingWakeRequest>,
     pending_dormant_slide_display: HashMap<DeviceId, u32>,
     active_display_profiles: HashMap<(DeviceId, u32), workspace::ActiveDisplayProfile>,
     active_privacy_curtain: Option<workspace::ActivePrivacyCurtain>,
+    privacy_curtain_req_seq: u64,
+    pending_privacy_curtain: Option<(DeviceId, u64)>,
     remote_privacy_states: HashMap<DeviceId, PrivacyCurtainState>,
     had_remote_control_peers: HashSet<DeviceId>,
     locally_escaped_peers: HashSet<DeviceId>,
+    #[cfg(test)]
+    test_lock_screen_calls: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_display_profile_restore_calls: Arc<Mutex<Vec<Option<DeviceId>>>>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
 
@@ -2408,6 +2452,8 @@ impl DeskHubRuntime {
             usp_prewarm_pending_nonce: None,
             usp_prewarm_session: None,
             usp_prewarm_retreat_deadline: None,
+            pending_usp_cap_start: None,
+            active_drag_edge_approach: None,
             last_host_control_status: None,
             dormant_peers: HashMap::new(),
             remembered_portal_slots: HashMap::new(),
@@ -2417,13 +2463,19 @@ impl DeskHubRuntime {
             auto_alt_slide_override: false,
             next_wake_req_id: 1_u64 << 32,
             next_display_profile_req_id: 0,
-            pending_dormant_wakes: HashMap::new(),
+            pending_wakes: HashMap::new(),
             pending_dormant_slide_display: HashMap::new(),
             active_display_profiles: HashMap::new(),
             active_privacy_curtain: None,
+            privacy_curtain_req_seq: 0,
+            pending_privacy_curtain: None,
             remote_privacy_states: HashMap::new(),
             had_remote_control_peers: HashSet::new(),
             locally_escaped_peers: HashSet::new(),
+            #[cfg(test)]
+            test_lock_screen_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_display_profile_restore_calls: Arc::new(Mutex::new(Vec::new())),
             notify_tx,
         };
         Ok((runtime, client, cmd_rx, wire_rx, notify_rx))
@@ -2551,6 +2603,20 @@ impl DeskHubRuntime {
                     }
                 }, if self.usp_prewarm_retreat_deadline.is_some() => {
                     self.flush_prewarm_retreat_deadline();
+                }
+                () = async {
+                    if let Some(ref pending) = self.pending_usp_cap_start {
+                        time::sleep_until(tokio::time::Instant::from_std(pending.deadline)).await;
+                    }
+                }, if self.pending_usp_cap_start.is_some() => {
+                    self.flush_pending_usp_cap_start();
+                }
+                () = async {
+                    if let Some(deadline) = self.next_pending_wake_deadline() {
+                        time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                }, if !self.pending_wakes.is_empty() => {
+                    self.sweep_expired_pending_wakes(Instant::now());
                 }
                 () = async {
                     if let Some(wakeup_ms) = self.engine.next_edge_dwell_wakeup_ms() {
@@ -2694,6 +2760,12 @@ impl DeskHubRuntime {
         {
             curtain.conn_gen = conn_gen;
         }
+        if let Some(ref mut pending) = self.pending_usp_cap_start
+            && pending.peer_id == peer_id
+        {
+            pending.conn_gen = conn_gen;
+        }
+        self.on_peer_connected_for_pending_wake(&peer_id, now);
 
         self.flight.observe_peer_rtt(peer_id.as_str(), rtt_ms);
         let conn_detail = format!(
@@ -2986,7 +3058,7 @@ impl DeskHubRuntime {
             prev.abort_all();
             prev.session.close(reason);
             if self.controlling_peer.as_ref() == Some(peer_id) {
-                self.release_control_lease();
+                self.release_control_lease_internal(false, false);
             }
             // Always reset per-source clipboard freshness when a connection generation is replaced
             // so a live session replacing an epoch-ms one-shot session is never rejected as stale.
@@ -2998,6 +3070,7 @@ impl DeskHubRuntime {
             self.usp_streams.stop_all_for_peer(peer_id, reason);
             self.clear_usp_viewer_for_peer(peer_id);
             if release_inputs {
+                self.fail_pending_usp_cap_start_for_peer(peer_id, reason);
                 self.restore_display_profiles_for_peer(Some(peer_id));
                 self.teardown_privacy_curtain_for_peer(Some(peer_id), false);
             }
@@ -3216,10 +3289,12 @@ impl DeskHubRuntime {
             .retain(|(id, _, _, _), _| id != peer_id);
         self.fail_pending_inline_acks_for_peer(peer_id);
         if self.controlling_peer.as_ref() == Some(peer_id) {
-            self.release_control_lease();
+            self.release_control_lease_internal(false, false);
         }
 
         self.fail_pending_rpcs_for_peer(peer_id, reason);
+        self.fail_pending_usp_cap_start_for_peer(peer_id, reason);
+        self.fail_pending_wake_for_peer(peer_id, "device_offline: 目标设备已断开连接");
         self.usp_streams.stop_all_for_peer(peer_id, reason);
         self.clear_usp_viewer_for_peer(peer_id);
         self.restore_display_profiles_for_peer(Some(peer_id));
@@ -3619,12 +3694,14 @@ impl DeskHubRuntime {
             PeerWireEvent::PrivacyCurtainActivated {
                 peer_id,
                 conn_gen,
+                request_seq,
                 lock_on_disconnect_armed,
                 result,
             } => {
                 self.finish_privacy_curtain_activated(
                     &peer_id,
                     conn_gen,
+                    request_seq,
                     lock_on_disconnect_armed,
                     result,
                 );
@@ -3650,6 +3727,9 @@ impl DeskHubRuntime {
                     #[cfg(windows)]
                     self.drag_start_px.get_or_insert((x_px - dx_px, y_px - dy_px));
                     self.handle_drag_drawer_move(x_px, y_px, now_ms, false);
+                    if self.drag_confirmed_os_drag && self.has_any_active_or_reachable_peer() {
+                        self.update_drag_edge_approach(x_px, y_px, dx_px, dy_px);
+                    }
                     // Never trigger cross-screen focus switch while dragging locally (e.g. Finder).
                     return;
                 }
@@ -3767,7 +3847,10 @@ impl DeskHubRuntime {
                         ));
                     }
                     if self.controlling_peer.is_some() {
-                        self.release_control_lease();
+                        // A single local Esc releases the remote control lease, but never silently
+                        // dismisses an active privacy curtain (which requires Esc×3).
+                        let teardown = !self.has_active_privacy_curtain_guard();
+                        self.release_control_lease_internal(teardown, false);
                     }
                 }
                 if self.has_any_active_or_reachable_peer() || self.engine.focus().is_remote() {
@@ -4010,8 +4093,13 @@ impl DeskHubRuntime {
                     self.pending_inline_clipboard = None;
                 }
 
-                if !new_input && self.controlling_peer.as_ref() == Some(&device_id) {
-                    self.release_control_lease();
+                if !new_input {
+                    if self.controlling_peer.as_ref() == Some(&device_id) {
+                        self.release_control_lease_internal(true, false);
+                    } else if !self.is_peer_streaming_outgoing(&device_id) {
+                        self.restore_display_profiles_for_peer(Some(&device_id));
+                        self.teardown_privacy_curtain_for_peer(Some(&device_id), false);
+                    }
                 }
 
                 // Update the live DeskEngine DeviceRole (Control <-> Pocket) if already connected.
@@ -4915,6 +5003,16 @@ impl DeskHubRuntime {
                 self.in_flight_relayed_offer = None;
                 self.usp_prewarm_pending_nonce = None;
                 let msg = reason.unwrap_or_else(|| "viewer stopped stream".to_owned());
+                if let Some(pending) = self.pending_usp_cap_start.take() {
+                    let _ = pending.reply.send(Err(msg.clone()));
+                    let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                        request_id: pending.request.request_id,
+                        session_id: 0,
+                        target: Some(pending.peer_id),
+                        reason: msg.clone(),
+                        is_error: false,
+                    });
+                }
                 self.clear_usp_viewer_matching(None, session_id);
                 if let Some((peer_id, sid)) = self.usp_streams.stop_viewer_stream(session_id, &msg)
                 {
@@ -4947,7 +5045,7 @@ impl DeskHubRuntime {
                     _ => false,
                 };
                 if should_release_lease {
-                    self.release_control_lease();
+                    self.release_control_lease_internal(false, false);
                 }
                 // Local host user explicitly disconnected remote controller: restore display
                 // profiles and tear down privacy curtain without locking the local user out.
@@ -5122,6 +5220,21 @@ impl DeskHubRuntime {
                 self.dispatch_engine(EngineInput::DemoteSlideToPhysical {
                     entry_x_px: None,
                     entry_y_px: None,
+                    now_ms,
+                });
+            }
+            HubCommand::DemoteTargetToPhysical { device_id } => {
+                self.dispatch_engine(EngineInput::DemoteTargetToPhysical {
+                    target: device_id,
+                    entry_x_px: None,
+                    entry_y_px: None,
+                    now_ms,
+                });
+            }
+            HubCommand::SyncSlideViewportTarget { device_id, edge } => {
+                self.dispatch_engine(EngineInput::SyncSlideViewportTarget {
+                    target: device_id,
+                    edge,
                     now_ms,
                 });
             }
@@ -5306,12 +5419,20 @@ impl DeskHubRuntime {
                     return;
                 }
                 if self.controlling_peer.as_ref() == Some(peer_id) {
-                    self.release_control_lease();
+                    self.release_control_lease_internal(false, false);
+                }
+                if !self.is_peer_streaming_outgoing(peer_id) {
+                    self.restore_display_profiles_for_peer(Some(peer_id));
+                    self.teardown_privacy_curtain_for_peer(Some(peer_id), true);
                 }
             }
             ControlMessage::ReleaseAllInputs => {
+                // `ReleaseAllInputs` is also emitted mid-session during Physical <-> Slide handoffs
+                // without ending the remote session, so release held inputs/lease without tearing
+                // down privacy curtain or locking the screen (`FocusLeave` / `StreamStop` handles
+                // true session termination).
                 if self.controlling_peer.as_ref() == Some(peer_id) {
-                    self.release_control_lease();
+                    self.release_control_lease_internal(false, false);
                 }
             }
             ControlMessage::Key { code, state } => {
@@ -5655,13 +5776,14 @@ impl DeskHubRuntime {
                 self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
                 self.usp_streams
                     .handle_incoming_stop(peer_id, session_id, reason);
-                let still_streaming_peer = self
-                    .usp_streams
-                    .active_outgoing_viewers()
-                    .iter()
-                    .any(|(id, _)| id == peer_id);
-                if !still_streaming_peer && self.controlling_peer.as_ref() != Some(peer_id) {
+                let still_streaming_peer = self.is_peer_streaming_outgoing(peer_id);
+                if !still_streaming_peer {
+                    // Always restore native display profile when live streaming ends (even if
+                    // physical control remains active, such as `放回原屏`).
                     self.restore_display_profiles_for_peer(Some(peer_id));
+                    if self.controlling_peer.as_ref() != Some(peer_id) {
+                        self.teardown_privacy_curtain_for_peer(Some(peer_id), true);
+                    }
                 }
                 self.sync_host_control_status();
             }
@@ -5729,10 +5851,23 @@ impl DeskHubRuntime {
                     return;
                 }
                 if circle_id == USP_STREAM_CAP_PROBE {
-                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                    let conn_gen = self.peers.get_mut(peer_id).map(|peer| {
                         peer.supports_usp_stream = true;
-                    }
-                    if self
+                        peer.conn_gen
+                    });
+                    if let Some(conn_gen) = conn_gen
+                        && self
+                            .pending_usp_cap_start
+                            .as_ref()
+                            .is_some_and(|p| p.peer_id == *peer_id && p.conn_gen == conn_gen)
+                    {
+                        let pending = self.pending_usp_cap_start.take().expect("checked pending");
+                        self.handle_start_usp_stream(
+                            Some(pending.peer_id),
+                            pending.request,
+                            pending.reply,
+                        );
+                    } else if self
                         .engine
                         .active_slide()
                         .is_some_and(|(id, _)| id == peer_id)
@@ -6418,6 +6553,9 @@ impl DeskHubRuntime {
         request: UspStreamRequest,
         reply: oneshot::Sender<Result<u64, String>>,
     ) {
+        if let Some(prev) = self.pending_usp_cap_start.take() {
+            let _ = prev.reply.send(Err("stream request superseded".to_owned()));
+        }
         self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
         let offer_nonce = self.relayed_offer_nonce;
         self.in_flight_relayed_offer = None;
@@ -6483,6 +6621,17 @@ impl DeskHubRuntime {
             return;
         };
         if !peer.supports_usp_stream {
+            let remaining = USP_CAP_PROBE_WAIT_TIMEOUT.saturating_sub(peer.connected_at.elapsed());
+            if !remaining.is_zero() {
+                self.pending_usp_cap_start = Some(PendingUspCapStart {
+                    peer_id,
+                    conn_gen: peer.conn_gen,
+                    request,
+                    reply,
+                    deadline: Instant::now() + remaining,
+                });
+                return;
+            }
             let err = format!(
                 "platform_unsupported: peer `{peer_id}` does not support USP live streaming"
             );
@@ -7285,9 +7434,19 @@ impl DeskHubRuntime {
                 },
             );
         }
-        if self.usp_streams.prune_finished_senders() {
+        let pruned_senders = self.usp_streams.prune_finished_senders();
+        if !pruned_senders.is_empty() {
+            for pruned_peer in &pruned_senders {
+                if !self.is_peer_streaming_outgoing(pruned_peer) {
+                    self.restore_display_profiles_for_peer(Some(pruned_peer));
+                    if self.controlling_peer.as_ref() != Some(pruned_peer) {
+                        self.teardown_privacy_curtain_for_peer(Some(pruned_peer), true);
+                    }
+                }
+            }
             self.sync_host_control_status();
         }
+        self.sweep_expired_pending_wakes(now);
 
         // Receiver-side dead-man's switch: if local injector holds synthetic keys/buttons and
         // the controlling peer has gone silent beyond heartbeat_timeout_ms, force-release all.
@@ -7312,6 +7471,10 @@ impl DeskHubRuntime {
                     "released all held local inputs after controller silence",
                 );
                 if let Some(id) = silent_id {
+                    if !self.is_peer_streaming_outgoing(&id) {
+                        self.restore_display_profiles_for_peer(Some(&id));
+                        self.teardown_privacy_curtain_for_peer(Some(&id), true);
+                    }
                     let _ = self.notify_tx.send(HubNotification::Warning(format!(
                         "controlling peer `{id}` went silent; released all held local inputs"
                     )));
@@ -7327,7 +7490,7 @@ impl DeskHubRuntime {
                 .controlling_last_input_at
                 .is_some_and(|t| now.saturating_duration_since(t) >= self.config.control_lease_idle_timeout)
         {
-            self.release_control_lease();
+            self.release_control_lease_internal(true, true);
         }
 
         // Periodically expire TTL-bound Shared Coffee Table items.
@@ -8243,14 +8406,36 @@ impl DeskHubRuntime {
         }
     }
 
+    pub(super) fn is_peer_streaming_outgoing(&mut self, peer_id: &DeviceId) -> bool {
+        self.usp_streams
+            .active_outgoing_viewers()
+            .iter()
+            .any(|(id, _)| id == peer_id)
+    }
+
     fn release_control_lease(&mut self) {
-        let had_holder = self.controlling_peer.take().is_some();
+        self.release_control_lease_internal(true, false);
+    }
+
+    pub(super) fn release_control_lease_internal(
+        &mut self,
+        teardown_workspace: bool,
+        allow_lock_on_disconnect: bool,
+    ) {
+        let prev_holder = self.controlling_peer.take();
         self.controlling_peer_label = None;
         self.controlling_lease_acquired_ms = 0;
         self.controlling_last_input_at = None;
         let _ = self.injector.release_all();
-        if had_holder {
+        if prev_holder.is_some() {
             self.broadcast_lease_state();
+        }
+        if teardown_workspace
+            && let Some(ref peer_id) = prev_holder
+            && !self.is_peer_streaming_outgoing(peer_id)
+        {
+            self.restore_display_profiles_for_peer(Some(peer_id));
+            self.teardown_privacy_curtain_for_peer(Some(peer_id), allow_lock_on_disconnect);
         }
         self.sync_host_control_status();
     }
@@ -8398,6 +8583,7 @@ impl DeskHubRuntime {
     }
 
     fn finish_drawer_drag(&mut self) {
+        self.clear_drag_edge_approach();
         if std::mem::take(&mut self.table_drawer_open) {
             self.set_drawer_inside(false);
             if let Some(edge) = self.config.table_drawer_edge {
@@ -8410,10 +8596,70 @@ impl DeskHubRuntime {
         }
     }
 
-    fn handle_drag_drawer_move(&mut self, x_px: f32, y_px: f32, now_ms: u64, shift_pressed: bool) {
-        let Some(edge) = self.config.table_drawer_edge else {
+    fn update_drag_edge_approach(&mut self, x_px: f32, y_px: f32, dx_px: f32, dy_px: f32) {
+        let union_x = x_px + self.primary_offset.0;
+        let union_y = y_px + self.primary_offset.1;
+        let Some((target, edge, (start_ratio, end_ratio), target_asleep)) =
+            self.engine
+                .probe_local_drag_edge_target(union_x, union_y, dx_px, dy_px)
+        else {
+            self.clear_drag_edge_approach();
             return;
         };
+        if let Some((ref prev_target, prev_edge, prev_start, prev_end)) =
+            self.active_drag_edge_approach
+            && (prev_target != &target
+                || prev_edge != edge
+                || (prev_start - start_ratio).abs() > f32::EPSILON
+                || (prev_end - end_ratio).abs() > f32::EPSILON)
+        {
+            self.clear_drag_edge_approach();
+        }
+        self.active_drag_edge_approach = Some((target.clone(), edge, start_ratio, end_ratio));
+        let monitor_index = self.local_monitor_index();
+        let device_name = self.peer_display_name(&target);
+        let needs_connect = self.engine.is_peer_dormant(&target);
+        let _ = self.notify_tx.send(HubNotification::EdgeApproach {
+            device_id: target,
+            device_name,
+            edge,
+            progress: 0.5,
+            start_ratio,
+            end_ratio,
+            monitor_index,
+            needs_connect,
+            target_asleep,
+            file_drag: true,
+        });
+    }
+
+    fn clear_drag_edge_approach(&mut self) {
+        if let Some((target, edge, start_ratio, end_ratio)) = self.active_drag_edge_approach.take()
+        {
+            let monitor_index = self.local_monitor_index();
+            let device_name = self.peer_display_name(&target);
+            let needs_connect = self.engine.is_peer_dormant(&target);
+            let target_asleep = self.engine.layout().is_asleep(&target);
+            let _ = self.notify_tx.send(HubNotification::EdgeApproach {
+                device_id: target,
+                device_name,
+                edge,
+                progress: 0.0,
+                start_ratio,
+                end_ratio,
+                monitor_index,
+                needs_connect,
+                target_asleep,
+                file_drag: false,
+            });
+        }
+    }
+
+    fn handle_drag_drawer_move(&mut self, x_px: f32, y_px: f32, now_ms: u64, shift_pressed: bool) {
+        let edge = self.config.table_drawer_edge;
+        if edge.is_none() && !self.has_any_active_or_reachable_peer() {
+            return;
+        }
         if self.drawer_gesture.cancelled || self.drawer_gesture.invoked {
             return;
         }
@@ -8442,13 +8688,13 @@ impl DeskHubRuntime {
         }
 
         let (x, y) = self.drawer_screen.local(x_px, y_px);
-        let near_target = near_drawer(edge, self.drawer_screen.display, x, y, true);
+        let near_target = edge.is_some_and(|e| near_drawer(e, self.drawer_screen.display, x, y, true));
         let placement = if summon {
             Some(DrawerPlacement::Pointer((x_px / scale, y_px / scale)))
         } else {
             #[cfg(windows)]
             {
-                self.top_drag_placement(edge, x_px, y_px)
+                edge.and_then(|e| self.top_drag_placement(e, x_px, y_px))
             }
             #[cfg(not(windows))]
             None
@@ -8485,7 +8731,7 @@ impl DeskHubRuntime {
                 // Only the actual Windows drop target receives the OLE data object.
                 // Use the same scaled target as the drawer and require an active
                 // external OLE/Shell drag so text selection and window moves never trigger.
-                if !near_target && placement.is_none() {
+                if edge.is_none() || (!near_target && placement.is_none()) {
                     self.pending_drag_probe = None;
                     self.drag_retry_budget = MAX_DRAG_PROBE_RETRIES;
                     return;
@@ -8512,7 +8758,9 @@ impl DeskHubRuntime {
                 self.drag_confirmed_os_drag = true;
             }
         }
-        self.open_drawer_for_drag(edge, near_target, placement);
+        if let Some(drawer_edge) = edge {
+            self.open_drawer_for_drag(drawer_edge, near_target, placement);
+        }
     }
 
     fn open_drawer_for_drag(
@@ -9113,6 +9361,7 @@ impl DeskHubRuntime {
                     monitor_index,
                     needs_connect,
                     target_asleep,
+                    file_drag: self.drag_confirmed_os_drag,
                 });
             }
             EngineEffect::SlideFocusEntered {
@@ -9198,9 +9447,31 @@ impl DeskHubRuntime {
                 slide_in,
                 needs_connect,
             } => {
+                let now = Instant::now();
                 if needs_connect {
-                    self.pending_dormant_wakes
-                        .insert(target.clone(), (request_id, slide_in));
+                    self.pending_wakes.insert(
+                        target.clone(),
+                        workspace::PendingWakeRequest {
+                            request_id,
+                            slide_in,
+                            sent: false,
+                            deadline: now + workspace::DORMANT_WAKE_CONNECT_TIMEOUT,
+                        },
+                    );
+                } else if self
+                    .peers
+                    .get(&target)
+                    .is_some_and(|p| p.supports_workspace_v1)
+                {
+                    self.pending_wakes.insert(
+                        target.clone(),
+                        workspace::PendingWakeRequest {
+                            request_id,
+                            slide_in,
+                            sent: true,
+                            deadline: now + workspace::WAKE_DISPLAY_REPLY_TIMEOUT,
+                        },
+                    );
                 }
                 let _ = self.notify_tx.send(HubNotification::WakeDisplayRequested {
                     device_id: target,
@@ -9474,7 +9745,10 @@ impl DeskHubRuntime {
             return;
         };
         if !peer.supports_usp_stream {
-            if !is_prewarm {
+            if is_prewarm {
+                return;
+            }
+            if peer.connected_at.elapsed() >= USP_CAP_PROBE_WAIT_TIMEOUT {
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                     request_id: USP_PREWARM_REQUEST_ID,
                     session_id: 0,
@@ -9484,8 +9758,8 @@ impl DeskHubRuntime {
                     ),
                     is_error: true,
                 });
+                return;
             }
-            return;
         }
         let is_phone = matches!(
             peer.session.remote_device().platform,
@@ -9519,16 +9793,73 @@ impl DeskHubRuntime {
         }
     }
 
+    fn flush_pending_usp_cap_start(&mut self) {
+        let Some(pending) = self.pending_usp_cap_start.as_ref() else {
+            return;
+        };
+        if Instant::now() < pending.deadline {
+            return;
+        }
+        let pending = self.pending_usp_cap_start.take().expect("checked pending");
+        if self
+            .peers
+            .get(&pending.peer_id)
+            .is_some_and(|p| p.conn_gen == pending.conn_gen && p.supports_usp_stream)
+        {
+            self.handle_start_usp_stream(Some(pending.peer_id), pending.request, pending.reply);
+            return;
+        }
+        let err = if self.peers.contains_key(&pending.peer_id) {
+            format!(
+                "platform_unsupported: peer `{}` does not support USP live streaming",
+                pending.peer_id
+            )
+        } else {
+            format!("peer `{}` is not connected", pending.peer_id)
+        };
+        let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+            request_id: pending.request.request_id,
+            session_id: 0,
+            target: Some(pending.peer_id),
+            reason: err.clone(),
+            is_error: true,
+        });
+        let _ = pending.reply.send(Err(err));
+    }
+
+    fn fail_pending_usp_cap_start_for_peer(&mut self, peer_id: &DeviceId, reason: &str) {
+        if self
+            .pending_usp_cap_start
+            .as_ref()
+            .is_some_and(|p| p.peer_id == *peer_id)
+            && let Some(pending) = self.pending_usp_cap_start.take()
+        {
+            let err = format!("peer `{peer_id}` disconnected: {reason}");
+            let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                request_id: pending.request.request_id,
+                session_id: 0,
+                target: Some(pending.peer_id),
+                reason: err.clone(),
+                is_error: true,
+            });
+            let _ = pending.reply.send(Err(err));
+        }
+    }
+
     fn shutdown_all_peers(&mut self) {
         self.active_usp_viewer = None;
         self.in_flight_relayed_offer = None;
         self.usp_prewarm_pending_nonce = None;
         self.usp_prewarm_session = None;
         self.usp_prewarm_retreat_deadline = None;
+        if let Some(pending) = self.pending_usp_cap_start.take() {
+            let _ = pending.reply.send(Err("hub shut down".to_owned()));
+        }
+        self.active_drag_edge_approach = None;
         self.usp_streams.shutdown_all();
         self.restore_display_profiles_for_peer(None);
         self.teardown_privacy_curtain_on_shutdown();
-        self.pending_dormant_wakes.clear();
+        self.pending_wakes.clear();
         self.pending_dormant_slide_display.clear();
         self.remote_privacy_states.clear();
         self.had_remote_control_peers.clear();
@@ -12529,5 +12860,785 @@ mod tests {
             relayed_active_heartbeat_timeout_ms(Duration::from_millis(4_000)),
             RELAY_ACTIVE_HEARTBEAT_MAX_MS
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stream_stop_restores_display_profile_while_controlling_and_focus_leave_tears_down_privacy_curtain()
+    {
+        let dev_host = make_device("host-mac", Platform::MacOs, 1920, 1080, 14.2);
+        let dev_ctrl = make_device("ctrl-win", Platform::Windows, 1920, 1080, 24.0);
+
+        let node_host = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_host.clone(),
+            NodeIdentity::generate("host-mac").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr_host = node_host.local_addr().unwrap();
+        let node_ctrl = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_ctrl.clone(),
+            NodeIdentity::generate("ctrl-win").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (s_host, s_ctrl) = tokio::join!(node_host.accept(), node_ctrl.connect(addr_host));
+        let s_host = s_host.unwrap().unwrap();
+        let s_ctrl = s_ctrl.unwrap();
+
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _plat_rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.allow_privacy_curtain = true;
+        cfg.lock_on_remote_disconnect = true;
+
+        let (mut rt, _client, _cmd_rx, _wire_rx, mut notify_rx) =
+            DeskHubRuntime::build(dev_host.clone(), services, cfg).unwrap();
+        let lock_calls = Arc::clone(&rt.test_lock_screen_calls);
+        let restore_calls = Arc::clone(&rt.test_display_profile_restore_calls);
+
+        rt.add_peer(s_host, Some(Edge::Right), None);
+        let conn_gen = rt.peers[&dev_ctrl.id].conn_gen;
+
+        // 1. Controller acquires physical control lease + armed privacy curtain (simulating
+        // SlideScreen + adaptive resolution + privacy curtain).
+        rt.handle_incoming_control(
+            &dev_ctrl.id,
+            conn_gen,
+            ControlMessage::FocusEnter {
+                target: dev_host.id.clone(),
+                entry_x_px: 500.0,
+                entry_y_px: 500.0,
+                generation: 1,
+            },
+        )
+        .await;
+        assert_eq!(rt.controlling_peer.as_ref(), Some(&dev_ctrl.id));
+
+        rt.active_privacy_curtain = Some(workspace::ActivePrivacyCurtain {
+            peer_id: dev_ctrl.id.clone(),
+            conn_gen,
+            request_seq: 1,
+            guard: None,
+            lock_on_disconnect_armed: true,
+            locally_dismissed: false,
+        });
+
+        // 2. Controller executes `放回原屏`: stops USP stream (`StreamStop`) while keeping
+        // physical control lease (`controlling_peer == Some(dev_ctrl.id)`).
+        // MUST immediately restore adapted display profile, and NOT tear down privacy curtain yet!
+        restore_calls.lock().unwrap().clear();
+        rt.handle_incoming_control(
+            &dev_ctrl.id,
+            conn_gen,
+            ControlMessage::StreamStop {
+                session_id: 42,
+                reason: Some("demote_to_physical".to_owned()),
+            },
+        )
+        .await;
+        assert!(
+            restore_calls
+                .lock()
+                .unwrap()
+                .contains(&Some(dev_ctrl.id.clone())),
+            "StreamStop MUST restore display profiles even when controlling_peer == Some(peer_id)"
+        );
+        assert!(
+            rt.active_privacy_curtain.is_some(),
+            "privacy curtain must remain while physical control is still active"
+        );
+        assert_eq!(lock_calls.load(Ordering::Acquire), 0);
+
+        // 3. Controller leaves physical control (`FocusLeave`): no stream remains, so privacy
+        // curtain MUST tear down AND lock_on_remote_disconnect MUST fire cleanly!
+        rt.handle_incoming_control(
+            &dev_ctrl.id,
+            conn_gen,
+            ControlMessage::FocusLeave {
+                target: dev_host.id.clone(),
+                generation: 1,
+            },
+        )
+        .await;
+        assert!(
+            rt.active_privacy_curtain.is_none(),
+            "FocusLeave with no active stream must tear down privacy curtain"
+        );
+        assert_eq!(
+            lock_calls.load(Ordering::Acquire),
+            1,
+            "lock_on_remote_disconnect must trigger once when remote session ends"
+        );
+
+        // 4. View-only / StreamStop-after-FocusLeave session: StreamStop with no controlling_peer
+        // MUST tear down privacy curtain and trigger lock_on_remote_disconnect cleanly!
+        rt.active_privacy_curtain = Some(workspace::ActivePrivacyCurtain {
+            peer_id: dev_ctrl.id.clone(),
+            conn_gen,
+            request_seq: 2,
+            guard: None,
+            lock_on_disconnect_armed: true,
+            locally_dismissed: false,
+        });
+        rt.handle_incoming_control(
+            &dev_ctrl.id,
+            conn_gen,
+            ControlMessage::StreamStop {
+                session_id: 43,
+                reason: Some("viewer closed".to_owned()),
+            },
+        )
+        .await;
+        assert!(rt.active_privacy_curtain.is_none());
+        assert_eq!(lock_calls.load(Ordering::Acquire), 2);
+
+        let mut saw_curtain_off = false;
+        while let Ok(n) = notify_rx.try_recv() {
+            if let HubNotification::PrivacyCurtainChanged {
+                is_local: true,
+                state,
+                ..
+            } = n
+                && !state.curtain_active
+            {
+                saw_curtain_off = true;
+            }
+        }
+        assert!(saw_curtain_off);
+
+        rt.shutdown_all_peers();
+        s_ctrl.close("done");
+        node_host.close("done");
+        node_ctrl.close("done");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn privacy_curtain_triple_esc_disconnects_controller_and_stops_stream_without_locking() {
+        let dev_host = make_device("host-esc", Platform::MacOs, 1920, 1080, 14.2);
+        let dev_ctrl = make_device("ctrl-esc", Platform::Windows, 1920, 1080, 24.0);
+
+        let node_host = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_host.clone(),
+            NodeIdentity::generate("host-esc").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr_host = node_host.local_addr().unwrap();
+        let node_ctrl = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_ctrl.clone(),
+            NodeIdentity::generate("ctrl-esc").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (s_host, s_ctrl) = tokio::join!(node_host.accept(), node_ctrl.connect(addr_host));
+        let s_host = s_host.unwrap().unwrap();
+        let s_ctrl = s_ctrl.unwrap();
+
+        let (mock, bundle) = MockPlatform::create();
+        let (services, _plat_rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.allow_privacy_curtain = true;
+        cfg.lock_on_remote_disconnect = true;
+        cfg.allow_agent = true;
+        cfg.usp_capture_mode = UspCaptureMode::Synthetic;
+
+        let (mut rt, _client, _cmd_rx, _wire_rx, _notify_rx) =
+            DeskHubRuntime::build(dev_host.clone(), services, cfg).unwrap();
+        let lock_calls = Arc::clone(&rt.test_lock_screen_calls);
+        let restore_calls = Arc::clone(&rt.test_display_profile_restore_calls);
+
+        rt.add_peer(s_host, Some(Edge::Right), None);
+        let conn_gen = rt.peers[&dev_ctrl.id].conn_gen;
+
+        // Controller enters focus and holds a key down on controlled machine.
+        rt.handle_incoming_control(
+            &dev_ctrl.id,
+            conn_gen,
+            ControlMessage::FocusEnter {
+                target: dev_host.id.clone(),
+                entry_x_px: 300.0,
+                entry_y_px: 300.0,
+                generation: 5,
+            },
+        )
+        .await;
+        rt.handle_incoming_control(
+            &dev_ctrl.id,
+            conn_gen,
+            ControlMessage::Key {
+                code: KeyCode::KeyA,
+                state: KeyState::Down,
+            },
+        )
+        .await;
+        assert!(mock.held_keys().contains(&KeyCode::KeyA));
+        assert_eq!(rt.controlling_peer.as_ref(), Some(&dev_ctrl.id));
+
+        rt.active_privacy_curtain = Some(workspace::ActivePrivacyCurtain {
+            peer_id: dev_ctrl.id.clone(),
+            conn_gen,
+            request_seq: 3,
+            guard: None,
+            lock_on_disconnect_armed: true,
+            locally_dismissed: false,
+        });
+
+        restore_calls.lock().unwrap().clear();
+
+        // Controlled user presses Esc×3: MUST revoke control lease, release all injected keys,
+        // revoke entry_warp motion, restore display profiles, notify controller with ControlBusy +
+        // PrivacyCurtainState(locally_dismissed=true), and NEVER lock the screen!
+        rt.handle_privacy_curtain_locally_escaped(&dev_ctrl.id, conn_gen);
+
+        assert!(rt.controlling_peer.is_none(), "Esc×3 must revoke control lease");
+        assert!(
+            mock.held_keys().is_empty(),
+            "Esc×3 must release all injected keys"
+        );
+        assert!(
+            !rt.peers[&dev_ctrl.id].entry_warp.allows_motion(),
+            "Esc×3 must immediately block buffered in-flight pointer datagrams"
+        );
+        assert!(rt.active_privacy_curtain.is_none());
+        assert!(
+            restore_calls
+                .lock()
+                .unwrap()
+                .contains(&Some(dev_ctrl.id.clone())),
+            "Esc×3 must restore adapted display profiles"
+        );
+        assert_eq!(
+            lock_calls.load(Ordering::Acquire),
+            0,
+            "Esc×3 must NEVER trigger lock_on_remote_disconnect"
+        );
+
+        let mut saw_busy = false;
+        let mut saw_dismissed_state = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && !(saw_busy && saw_dismissed_state) {
+            if let Ok(Ok(Some(msg))) =
+                tokio::time::timeout(Duration::from_millis(200), s_ctrl.recv_control()).await
+            {
+                match msg {
+                    ControlMessage::ControlBusy { holder, .. } if holder == dev_host.id => {
+                        saw_busy = true;
+                    }
+                    ControlMessage::PrivacyCurtainState(st)
+                        if !st.curtain_active
+                            && !st.lock_on_disconnect_armed
+                            && st.locally_dismissed =>
+                    {
+                        saw_dismissed_state = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_busy, "controller must receive ControlBusy on Esc×3");
+        assert!(
+            saw_dismissed_state,
+            "controller must receive PrivacyCurtainState(locally_dismissed=true) on Esc×3"
+        );
+
+        // Even when the peer later disconnects, Esc×3 must still suppress lock_on_remote_disconnect!
+        rt.remove_peer_internal(&dev_ctrl.id, "done", true);
+        assert_eq!(
+            lock_calls.load(Ordering::Acquire),
+            0,
+            "subsequent disconnect after Esc×3 must still NOT lock screen"
+        );
+
+        rt.shutdown_all_peers();
+        s_ctrl.close("done");
+        node_host.close("done");
+        node_ctrl.close("done");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn privacy_curtain_async_races_drop_stale_activations_and_enforce_peer_ownership() {
+        let dev_host = make_device("host-race", Platform::MacOs, 1920, 1080, 14.2);
+        let dev_a = make_device("peer-a", Platform::Windows, 1920, 1080, 24.0);
+        let dev_b = make_device("peer-b", Platform::Windows, 1920, 1080, 24.0);
+
+        let node_host = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_host.clone(),
+            NodeIdentity::generate("host-race").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr_host = node_host.local_addr().unwrap();
+        let node_a = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_a.clone(),
+            NodeIdentity::generate("peer-a").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let node_b = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_b.clone(),
+            NodeIdentity::generate("peer-b").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (ha, sa) = tokio::join!(node_host.accept(), node_a.connect(addr_host));
+        let (hb, sb) = tokio::join!(node_host.accept(), node_b.connect(addr_host));
+        let sa = sa.unwrap();
+        let sb = sb.unwrap();
+
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _plat_rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.allow_privacy_curtain = true;
+
+        let (mut rt, _client, _cmd_rx, _wire_rx, _notify_rx) =
+            DeskHubRuntime::build(dev_host.clone(), services, cfg).unwrap();
+        rt.add_peer(ha.unwrap().unwrap(), Some(Edge::Right), None);
+        rt.add_peer(hb.unwrap().unwrap(), Some(Edge::Left), None);
+        let gen_a = rt.peers[&dev_a.id].conn_gen;
+        let gen_b = rt.peers[&dev_b.id].conn_gen;
+
+        // 1. Peer A owns active curtain (seq = 5).
+        rt.privacy_curtain_req_seq = 5;
+        rt.active_privacy_curtain = Some(workspace::ActivePrivacyCurtain {
+            peer_id: dev_a.id.clone(),
+            conn_gen: gen_a,
+            request_seq: 5,
+            guard: None,
+            lock_on_disconnect_armed: true,
+            locally_dismissed: false,
+        });
+
+        // 2. Unrelated Peer B sends `mask_display: false` -> MUST be denied and leave Peer A's
+        // curtain intact!
+        rt.handle_incoming_privacy_curtain_request(
+            &dev_b.id,
+            gen_b,
+            unbezel_proto::PrivacyCurtainConfig {
+                mask_display: false,
+                lock_on_disconnect: false,
+            },
+        );
+        assert!(
+            rt.active_privacy_curtain
+                .as_ref()
+                .is_some_and(|c| c.peer_id == dev_a.id && c.lock_on_disconnect_armed),
+            "unrelated peer B must NOT dismiss or alter peer A's privacy curtain"
+        );
+        let mut saw_denied_b = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(Some(ControlMessage::PrivacyCurtainState(st)))) =
+                tokio::time::timeout(Duration::from_millis(200), sb.recv_control()).await
+                && st.error.as_deref().is_some_and(|e| e.contains("user_denied"))
+            {
+                saw_denied_b = true;
+                break;
+            }
+        }
+        assert!(saw_denied_b, "peer B must receive user_denied when trying to disable peer A's curtain");
+
+        // 3. Peer A turns off curtain -> bumps `privacy_curtain_req_seq`. A stale late
+        // `finish_privacy_curtain_activated` with seq=5 (from before turn-off) MUST be dropped!
+        rt.handle_incoming_privacy_curtain_request(
+            &dev_a.id,
+            gen_a,
+            unbezel_proto::PrivacyCurtainConfig {
+                mask_display: false,
+                lock_on_disconnect: false,
+            },
+        );
+        assert!(rt.active_privacy_curtain.is_none());
+        let current_seq = rt.privacy_curtain_req_seq;
+        assert!(current_seq > 5);
+
+        rt.finish_privacy_curtain_activated(
+            &dev_a.id,
+            gen_a,
+            5, // stale seq!
+            true,
+            Err("stale activation should be ignored".to_owned()),
+        );
+        assert!(
+            rt.active_privacy_curtain.is_none(),
+            "late PrivacyCurtainActivated with stale seq must NOT re-arm or mutate curtain state"
+        );
+
+        // 4. Pending activation canceled by teardown before completion also bumps seq!
+        rt.pending_privacy_curtain = Some((dev_a.id.clone(), current_seq));
+        rt.teardown_privacy_curtain_for_peer(Some(&dev_a.id), false);
+        assert!(rt.pending_privacy_curtain.is_none());
+        assert!(rt.privacy_curtain_req_seq > current_seq);
+
+        rt.shutdown_all_peers();
+        sa.close("done");
+        sb.close("done");
+        node_host.close("done");
+        node_a.close("done");
+        node_b.close("done");
+    }
+
+    #[tokio::test]
+    async fn start_usp_stream_waits_for_in_flight_capability_probe_instead_of_failing_immediately() {
+        let dev_a = make_device("wan-viewer", Platform::MacOs, 1920, 1080, 14.2);
+        let dev_b = make_device("wan-sender", Platform::Windows, 1920, 1080, 24.0);
+
+        let node_a = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_a.clone(),
+            NodeIdentity::generate("wan-viewer").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr_a = node_a.local_addr().unwrap();
+        let node_b = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_b.clone(),
+            NodeIdentity::generate("wan-sender").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (sa, sb) = tokio::join!(node_a.accept(), node_b.connect(addr_a));
+        let sa = sa.unwrap().unwrap();
+        let sb = sb.unwrap();
+
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, plat_rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let mut hub = DeskHubRuntime::spawn(dev_a.clone(), services, plat_rx, cfg).unwrap();
+        let client = hub.client();
+        client
+            .send(HubCommand::AddPeer {
+                session: sa,
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+
+        // Wait for PeerConnected (USP_STREAM_CAP_PROBE has NOT been sent back by peer B yet!).
+        let mut connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(HubNotification::PeerConnected(snap))) =
+                tokio::time::timeout(Duration::from_millis(200), hub.notifications.recv()).await
+                && snap.device.id == dev_b.id
+            {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected);
+
+        // Immediately issue StartUspStream before peer B replies with USP_STREAM_CAP_PROBE!
+        let client_clone = client.clone();
+        let peer_b_id = dev_b.id.clone();
+        let start_task = tokio::spawn(async move {
+            client_clone
+                .start_usp_stream(
+                    Some(peer_b_id),
+                    UspStreamRequest {
+                        request_id: 101,
+                        mode: unbezel_stream::StreamMode::SharpDesktop,
+                        max_width: 1280,
+                        target_fps: 30,
+                        display_index: 0,
+                        enable_audio: false,
+                    },
+                )
+                .await
+        });
+
+        // Simulate WAN latency: wait 150ms, then send USP_STREAM_CAP_PROBE from peer B.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !start_task.is_finished(),
+            "StartUspStream must wait for in-flight USP_STREAM_CAP_PROBE instead of failing immediately"
+        );
+        sb.send_control(&ControlMessage::TableSyncRequest {
+            circle_id: USP_STREAM_CAP_PROBE.to_owned(),
+        })
+        .await
+        .unwrap();
+
+        // Peer B MUST now receive StreamOffer (proving hub resumed stream start on probe arrival!).
+        let mut saw_offer = false;
+        let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < offer_deadline {
+            if let Ok(Ok(Some(ControlMessage::StreamOffer { .. }))) =
+                tokio::time::timeout(Duration::from_millis(200), sb.recv_control()).await
+            {
+                saw_offer = true;
+                break;
+            }
+        }
+        assert!(
+            saw_offer,
+            "hub must emit StreamOffer immediately after delayed USP_STREAM_CAP_PROBE arrives"
+        );
+
+        let _ = client.stop_usp_stream(None, Some("test done".to_owned()));
+        let _ = start_task.await;
+        sb.close("done");
+        node_a.close("done");
+        node_b.close("done");
+        let _ = hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn edge_approach_exposes_real_os_file_drag_flag_and_ignores_text_selection() {
+        let dev_a = make_device("drag-local", Platform::MacOs, 1920, 1080, 14.2);
+        let dev_b = make_device("drag-peer", Platform::Windows, 1920, 1080, 24.0);
+
+        let node_a = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_a.clone(),
+            NodeIdentity::generate("drag-local").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr_a = node_a.local_addr().unwrap();
+        let node_b = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_b.clone(),
+            NodeIdentity::generate("drag-peer").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (sa, sb) = tokio::join!(node_a.accept(), node_b.connect(addr_a));
+        let (mock, bundle) = MockPlatform::create();
+        mock.set_drag_pasteboard_supported(true);
+        let (services, plat_rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.table_drawer_edge = Some(Edge::Top);
+        let mut hub = DeskHubRuntime::spawn(dev_a.clone(), services, plat_rx, cfg).unwrap();
+        hub.client()
+            .send(HubCommand::AddPeer {
+                session: sa.unwrap().unwrap(),
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(HubNotification::PeerConnected(_))) =
+                tokio::time::timeout(Duration::from_millis(200), hub.notifications.recv()).await
+            {
+                break;
+            }
+        }
+
+        // 1. Plain text-selection drag (no OS file drag) pushed to right edge: MUST NOT emit
+        // `EdgeApproach { file_drag: true }`!
+        mock.emit_event(PlatformEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Down,
+        });
+        mock.begin_drag(false);
+        mock.emit_event(PlatformEvent::PointerMove {
+            x_px: 1000.0,
+            y_px: 540.0,
+            dx_px: 10.0,
+            dy_px: 0.0,
+            now_ms: 10,
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        mock.emit_event(PlatformEvent::PointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 30.0,
+            dy_px: 0.0,
+            now_ms: 80,
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        while let Ok(n) = hub.notifications.try_recv() {
+            if let HubNotification::EdgeApproach { file_drag, .. } = n {
+                assert!(!file_drag, "text selection drag must never set file_drag=true");
+            }
+        }
+        mock.emit_event(PlatformEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Up,
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 2. Confirmed OS file drag (Finder drag pasteboard token bumps + drag_has_files = true)
+        // pushed to right edge: MUST emit `EdgeApproach { file_drag: true, progress > 0.0 }`!
+        mock.emit_event(PlatformEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Down,
+        });
+        mock.begin_drag(true);
+        mock.emit_event(PlatformEvent::PointerMove {
+            x_px: 1000.0,
+            y_px: 540.0,
+            dx_px: 10.0,
+            dy_px: 0.0,
+            now_ms: 200,
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        mock.emit_event(PlatformEvent::PointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 30.0,
+            dy_px: 0.0,
+            now_ms: 270,
+        });
+
+        let mut saw_file_drag_approach = false;
+        let drag_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < drag_deadline {
+            if let Ok(Some(HubNotification::EdgeApproach {
+                device_id,
+                edge,
+                progress,
+                file_drag,
+                ..
+            })) = tokio::time::timeout(Duration::from_millis(200), hub.notifications.recv()).await
+                && device_id == dev_b.id
+                && edge == Edge::Right
+                && progress > 0.0
+                && file_drag
+            {
+                saw_file_drag_approach = true;
+                break;
+            }
+        }
+        assert!(
+            saw_file_drag_approach,
+            "confirmed OS file drag at peer edge must emit EdgeApproach with file_drag=true"
+        );
+
+        // Releasing mouse button clears drag edge approach (`progress == 0.0, file_drag == false`).
+        mock.emit_event(PlatformEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Up,
+        });
+        let mut saw_clear = false;
+        let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < clear_deadline {
+            if let Ok(Some(HubNotification::EdgeApproach {
+                device_id,
+                progress,
+                file_drag,
+                ..
+            })) = tokio::time::timeout(Duration::from_millis(200), hub.notifications.recv()).await
+                && device_id == dev_b.id
+                && progress == 0.0
+                && !file_drag
+            {
+                saw_clear = true;
+                break;
+            }
+        }
+        assert!(saw_clear, "releasing OS file drag must clear EdgeApproach");
+
+        sb.unwrap().close("done");
+        node_a.close("done");
+        node_b.close("done");
+        let _ = hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dormant_wake_display_times_out_cleanly_on_legacy_peer_without_workspace_probe() {
+        let dev_a = make_device("wake-hub", Platform::MacOs, 1920, 1080, 14.2);
+        let dev_legacy = make_device("legacy-peer", Platform::Windows, 1920, 1080, 24.0);
+
+        let node_a = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_a.clone(),
+            NodeIdentity::generate("wake-hub").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr_a = node_a.local_addr().unwrap();
+        let node_legacy = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_legacy.clone(),
+            NodeIdentity::generate("legacy-peer").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (sa, sb) = tokio::join!(node_a.accept(), node_legacy.connect(addr_a));
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _plat_rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let (mut rt, _client, _cmd_rx, _wire_rx, mut notify_rx) =
+            DeskHubRuntime::build(dev_a.clone(), services, cfg).unwrap();
+
+        // 1. Register dormant WAN peer and request remote display wake.
+        rt.upsert_reachable_peer(dev_legacy.clone(), &"b".repeat(64), None, Some(Edge::Right), None);
+        rt.wake_remote_display(dev_legacy.id.clone(), true);
+        assert!(rt.pending_wakes.contains_key(&dev_legacy.id));
+
+        // 2. Legacy peer connects but NEVER sends WORKSPACE_CAP_PROBE.
+        rt.add_peer(sa.unwrap().unwrap(), Some(Edge::Right), None);
+        let deadline = rt.pending_wakes[&dev_legacy.id].deadline;
+        assert!(
+            deadline <= Instant::now() + workspace::LEGACY_WORKSPACE_CAP_TIMEOUT + Duration::from_millis(50),
+            "connecting a dormant peer must tighten pending wake deadline for legacy probe timeout"
+        );
+
+        // 3. Sweep at deadline -> fails cleanly with `platform_unsupported` instead of hanging!
+        rt.sweep_expired_pending_wakes(deadline + Duration::from_millis(1));
+        assert!(!rt.pending_wakes.contains_key(&dev_legacy.id));
+
+        let mut saw_unsupported = false;
+        while let Ok(n) = notify_rx.try_recv() {
+            if let HubNotification::WakeDisplayResult { device_id, result } = n
+                && device_id == dev_legacy.id
+                && !result.awake
+                && result
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("platform_unsupported"))
+            {
+                saw_unsupported = true;
+            }
+        }
+        assert!(
+            saw_unsupported,
+            "dormant wake on legacy peer must fail with platform_unsupported after bounded timeout"
+        );
+
+        rt.shutdown_all_peers();
+        sb.unwrap().close("done");
+        node_a.close("done");
+        node_legacy.close("done");
     }
 }

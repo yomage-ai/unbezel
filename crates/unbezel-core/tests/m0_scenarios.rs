@@ -692,7 +692,9 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         warp_px: None,
     }));
 
-    // 8. Detached peer (not touching a seam) does NOT emit SlideFocusEntered on explicit FocusDevice.
+    // 8. Detached `SlideScreen` peer infers its slide edge cleanly on explicit `FocusDevice`
+    //    (e.g. Space Switcher / tray quick-enter in Desk mode), whereas switching it back to
+    //    `Physical` performs direct physical focus transfer.
     engine.handle(EngineInput::PeerConnected {
         device: DeviceId::new("mac"),
         now_ms: 1200,
@@ -704,9 +706,29 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         target: DeviceId::new("mac"),
         now_ms: 1210,
     });
-    assert_eq!(engine.focus().active_device, DeviceId::new("mac"));
+    assert_eq!(engine.focus().active_device, DeviceId::new("win"));
+    assert!(eff_detached.iter().any(|e| matches!(
+        e,
+        EngineEffect::SlideFocusEntered { target, edge: Edge::Bottom, .. }
+            if *target == DeviceId::new("mac")
+    )));
     assert!(
         !eff_detached
+            .iter()
+            .any(|e| matches!(e, EngineEffect::CaptureLocalInput { lock_cursor: true }))
+    );
+
+    engine.handle(EngineInput::SetPeerCrossingMode {
+        device: DeviceId::new("mac"),
+        mode: CrossingMode::Physical,
+    });
+    let eff_physical = engine.handle(EngineInput::FocusDevice {
+        target: DeviceId::new("mac"),
+        now_ms: 1220,
+    });
+    assert_eq!(engine.focus().active_device, DeviceId::new("mac"));
+    assert!(
+        !eff_physical
             .iter()
             .any(|e| matches!(e, EngineEffect::SlideFocusEntered { .. }))
     );
