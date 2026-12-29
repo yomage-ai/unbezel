@@ -1010,21 +1010,37 @@ async fn remote_display_wake_over_quic_and_permission_enforcement() {
         _ => None,
     })
     .await;
-    assert!(woke.awake, "desktop wake_display should succeed: {woke:?}");
-    assert!(woke.error.is_none());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        assert!(woke.awake, "desktop wake_display should succeed: {woke:?}");
+        assert!(woke.error.is_none());
 
-    wait_until("hub_a observes target back online after wake", || {
-        let client_a = client_a.clone();
-        let tid = b.device.id.clone();
-        Box::pin(async move {
-            let s = client_a.snapshot().await.ok()?;
-            s.peers
-                .iter()
-                .find(|p| p.device.id == tid && p.availability == PeerAvailability::Online)
-                .map(|_| ())
+        wait_until("hub_a observes target back online after wake", || {
+            let client_a = client_a.clone();
+            let tid = b.device.id.clone();
+            Box::pin(async move {
+                let s = client_a.snapshot().await.ok()?;
+                s.peers
+                    .iter()
+                    .find(|p| p.device.id == tid && p.availability == PeerAvailability::Online)
+                    .map(|_| ())
+            })
         })
-    })
-    .await;
+        .await;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        assert!(
+            !woke.awake,
+            "wake_display should report unsupported outside macOS/Windows: {woke:?}"
+        );
+        assert!(
+            woke.error
+                .as_deref()
+                .is_some_and(|e| e.contains("only supported on macOS and Windows")),
+            "expected platform-unsupported wake error, got: {woke:?}"
+        );
+    }
 
     let _ = hub_a.shutdown().await;
     let _ = hub_b.shutdown().await;
@@ -1651,7 +1667,28 @@ async fn ipc_workspace_mode_wake_and_dormant_peer_filtering() {
         _ => None,
     })
     .await;
-    assert!(wake_res.awake);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        assert!(
+            wake_res.awake,
+            "desktop wake_display should succeed: {wake_res:?}"
+        );
+        assert!(wake_res.error.is_none());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        assert!(
+            !wake_res.awake,
+            "wake_display should report unsupported outside macOS/Windows: {wake_res:?}"
+        );
+        assert!(
+            wake_res
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("only supported on macOS and Windows")),
+            "expected platform-unsupported wake error, got: {wake_res:?}"
+        );
+    }
 
     let _ = hub_a.shutdown().await;
     let _ = hub_b.shutdown().await;
