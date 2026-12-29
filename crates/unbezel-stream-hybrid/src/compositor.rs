@@ -408,6 +408,30 @@ impl Compositor {
         self.tile_history.reset();
     }
 
+    /// Resizes the persistent framebuffer for a dynamic mid-stream resolution change, zeroing the
+    /// new canvas and clearing `tile_history` so stale pre-resize tiles can never be referenced.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), CompositorError> {
+        if width == 0 || height == 0 || width > u32::from(u16::MAX) || height > u32::from(u16::MAX)
+        {
+            return Err(CompositorError::Tile(TileError::InvalidDimensions {
+                width,
+                height,
+            }));
+        }
+        if width == self.width && height == self.height {
+            return Ok(());
+        }
+        let stride = (width as usize) * BYTES_PER_PIXEL;
+        let needed = stride * (height as usize);
+        self.width = width;
+        self.height = height;
+        self.stride = stride;
+        self.framebuffer.clear();
+        self.framebuffer.resize(needed, 0);
+        self.tile_history.reset();
+        Ok(())
+    }
+
     /// Returns the currently active cached cursor shape, if any.
     pub fn active_cursor_shape(&mut self) -> Option<&CursorShape> {
         let id = self.cursor_state.active_shape_id?;

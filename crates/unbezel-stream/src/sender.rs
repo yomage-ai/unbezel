@@ -83,6 +83,9 @@ pub struct UspSender {
     last_fec_parity_m: u8,
     ltr_native_recovery: bool,
     last_ltr_recovery: Option<(u32, u8)>,
+    source_scale_x100: u16,
+    resolution_changed_ever: bool,
+    pending_resolution_sync: bool,
     shutdown_called: bool,
 
     // Decoupled low-latency audio track state (zero steady-state alloc):
@@ -243,6 +246,9 @@ impl UspSender {
             last_fec_parity_m: config.min_fec_parity_m,
             ltr_native_recovery: false,
             last_ltr_recovery: None,
+            source_scale_x100: 100,
+            resolution_changed_ever: false,
+            pending_resolution_sync: false,
             shutdown_called: false,
             audio_codec_tag: AudioCodecTag::ImaAdpcm,
             audio_pcm_codec: Pcm16AudioCodec,
@@ -653,6 +659,124 @@ impl UspSender {
         self.settled_bgra_valid = false;
         self.settle_idle_ticks = 0;
         self.small_dirty_while_stale = 0;
+        if self.resolution_changed_ever {
+            self.pending_resolution_sync = true;
+        }
+    }
+
+    /// Returns the active source framebuffer `(width, height)` in pixels.
+    #[inline]
+    pub const fn resolution(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Returns the active source display DPI scale factor (e.g. `1.0`, `1.5`, `2.0`).
+    #[inline]
+    pub fn source_scale_factor(&self) -> f32 {
+        f32::from(self.source_scale_x100) / 100.0
+    }
+
+    /// Reconfigures the sender mid-stream for a new source resolution and/or DPI scale factor
+    /// without corrupting `HybridEncoder::prev_frame` or reference caches.
+    ///
+    /// Resizes `HybridEncoder` (clearing `prev_frame`, hashes, and tile history), reconfigures
+    /// any attached `HardwareVideoEncoder` that supports in-place resize, resets LTR anchors,
+    /// forces a clean keyframe, and transmits a 16-byte `ControlSync::ResolutionChange` packet
+    /// carrying `effective_frame_id = next_frame_id`.
+    ///
+    /// Returns `Ok(true)` if resolution or scale changed, or `Ok(false)` on a no-op.
+    pub fn reconfigure_resolution(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale_factor: Option<f32>,
+    ) -> StreamResult<bool> {
+        if self.shutdown_called {
+            return Err(StreamError::Shutdown);
+        }
+        if width == 0
+            || height == 0
+            || width > u32::from(u16::MAX)
+            || height > u32::from(u16::MAX)
+        {
+            return Err(StreamError::InvalidConfig(
+                "resolution width and height must be in 1..=65535",
+            ));
+        }
+
+        let new_scale_x100 = match scale_factor {
+            Some(s) if s.is_finite() && s > 0.0 => (s.clamp(0.5, 4.0) * 100.0).round() as u16,
+            _ => self.source_scale_x100,
+        };
+        let dims_changed = width != self.config.width || height != self.config.height;
+        let scale_changed = new_scale_x100 != self.source_scale_x100;
+        if !dims_changed && !scale_changed {
+            return Ok(false);
+        }
+
+        if dims_changed {
+            if let Some(hybrid) = self.hybrid.as_mut() {
+                hybrid.resize(width, height)?;
+            }
+            if let Some(enc) = self.video_encoder.as_mut()
+                && let Err(err) = enc.reconfigure_resolution(width, height)
+            {
+                if self.config.mode == StreamMode::UltraLowLatencyVideo {
+                    return Err(err.into());
+                }
+                enc.force_keyframe();
+            }
+
+            self.config.width = width;
+            self.config.height = height;
+            self.ltr = LtrController::new(self.config.ltr);
+            self.last_ltr_recovery = None;
+            self.pending_hybrid_keyframe = true;
+            self.hybrid_prev_stale = false;
+            self.settled_bgra_valid = false;
+            self.settle_idle_ticks = 0;
+            self.small_dirty_while_stale = 0;
+        }
+
+        self.source_scale_x100 = new_scale_x100;
+        self.resolution_changed_ever = true;
+        self.pending_resolution_sync = true;
+        let _ = self.emit_resolution_change_sync(self.next_frame_id);
+        Ok(true)
+    }
+
+    fn emit_resolution_change_sync(&mut self, effective_frame_id: u32) -> StreamResult<()> {
+        let now_us = monotonic_now_us();
+        let msg = ControlSync::ResolutionChange {
+            width: self.config.width as u16,
+            height: self.config.height as u16,
+            scale_factor_x100: self.source_scale_x100,
+            effective_frame_id,
+        };
+        let mut payload = [0u8; CONTROL_SYNC_LEN];
+        encode_control_sync_into(&msg, &mut payload)?;
+        let seq = self.next_packet_seq;
+        let hdr = PacketHeader::new(
+            PacketType::ControlSync,
+            PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME,
+            self.config.stream_id,
+            0,
+            0,
+            CodecMode::RawControl,
+            seq,
+            effective_frame_id,
+            0,
+            1,
+            0,
+            now_us as u32,
+        );
+        send_usp_packet(self.transport.as_ref(), &hdr, &payload)?;
+        self.next_packet_seq = seq.wrapping_add(1);
+        self.packets_sent += 1;
+        self.payload_bytes_sent += CONTROL_SYNC_LEN as u64;
+        self.wire_bytes_sent += (CONTROL_SYNC_LEN + MEDIA_OVERHEAD_LEN) as u64;
+        self.pending_resolution_sync = false;
+        Ok(())
     }
 
     /// Returns `true` when `HybridAdaptive` has video-fallback tiles waiting to converge back to
@@ -815,6 +939,9 @@ impl UspSender {
         if !self.has_pending_settle() {
             return Ok(None);
         }
+        if last_frame.width != self.config.width || last_frame.height != self.config.height {
+            return Ok(None);
+        }
         let _ = self.poll_feedback();
         if self.config.cc.profile == LinkProfile::WanRelay && self.transport.tx_queue_len() > 96 {
             // Let the WAN pacer drain existing packets before emitting the next 4:4:4 settle
@@ -953,6 +1080,13 @@ impl UspSender {
         }
         let _ = self.poll_feedback();
         self.frames_submitted += 1;
+
+        if frame.width != self.config.width || frame.height != self.config.height {
+            let _ = self.reconfigure_resolution(frame.width, frame.height, None)?;
+        }
+        if self.pending_resolution_sync && self.pending_hybrid_keyframe {
+            let _ = self.emit_resolution_change_sync(self.next_frame_id);
+        }
 
         if self.config.mode == StreamMode::UltraLowLatencyVideo {
             return match captured_gpu {
@@ -1331,6 +1465,10 @@ impl UspSender {
         let _ = self.poll_feedback();
         self.frames_submitted += 1;
 
+        if frame.width != self.config.width || frame.height != self.config.height {
+            let _ = self.reconfigure_resolution(frame.width, frame.height, None)?;
+        }
+
         // Never skip the initial keyframe even if OS desktop duplication reports `is_idle` on the
         // first static grab; while post-video settle refinement is pending, advance budgeted settle
         // chunks cleanly instead of stalling forever on pointer-only idle ticks.
@@ -1431,6 +1569,9 @@ impl UspSender {
             });
         }
         let now_us = monotonic_now_us();
+        if self.pending_resolution_sync {
+            let _ = self.emit_resolution_change_sync(self.next_frame_id);
+        }
         let fid = self.alloc_frame_id();
         let directive = self.ltr.on_encode_frame(fid, now_us, false);
 
@@ -1887,7 +2028,8 @@ impl UspSender {
             ControlSync::MtuProbeReply { .. }
             | ControlSync::Pause { .. }
             | ControlSync::Resume { .. }
-            | ControlSync::KeyEpochRotate { .. } => {}
+            | ControlSync::KeyEpochRotate { .. }
+            | ControlSync::ResolutionChange { .. } => {}
         }
         Ok(())
     }
@@ -2703,6 +2845,332 @@ mod tests {
             receiver.compositor().unwrap().framebuffer(),
             f2.as_slice(),
             "receiver compositor must match Frame 2 bit-identically after a WAN-deferred scroll"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mid_stream_resolution_change_grow_shrink_dpi_and_wan_backoff_preserve_bit_exact_parity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use unbezel_stream_transport::{
+            PacketBuf, PacketPool, ReceivedPacket, TelemetrySnapshot, TransportError, TransportKind,
+        };
+
+        #[derive(Debug)]
+        struct BackpressureTransport {
+            inner: Arc<dyn MediaDatagramTransport>,
+            queued: AtomicUsize,
+            capacity: usize,
+        }
+
+        impl MediaDatagramTransport for BackpressureTransport {
+            fn kind(&self) -> TransportKind {
+                TransportKind::EncryptedRelay
+            }
+            fn pool(&self) -> &PacketPool {
+                self.inner.pool()
+            }
+            fn max_datagram_payload(&self) -> usize {
+                self.inner.max_datagram_payload()
+            }
+            fn active_mtu(&self) -> usize {
+                self.inner.active_mtu()
+            }
+            fn send_packet(&self, packet: PacketBuf) -> Result<(), TransportError> {
+                self.inner.send_packet(packet)
+            }
+            fn tx_queue_len(&self) -> usize {
+                self.queued.load(Ordering::Relaxed)
+            }
+            fn tx_queue_capacity(&self) -> usize {
+                self.capacity
+            }
+            fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError> {
+                self.inner.try_recv_packet()
+            }
+            fn recv_packet_timeout(
+                &self,
+                timeout: std::time::Duration,
+            ) -> Result<Option<ReceivedPacket>, TransportError> {
+                self.inner.recv_packet_timeout(timeout)
+            }
+            fn try_recv_batch(
+                &self,
+                out: &mut Vec<ReceivedPacket>,
+                max: usize,
+            ) -> Result<usize, TransportError> {
+                self.inner.try_recv_batch(out, max)
+            }
+            fn telemetry(&self) -> TelemetrySnapshot {
+                self.inner.telemetry()
+            }
+            fn shutdown(&self) {
+                self.inner.shutdown();
+            }
+        }
+
+        let (tx_backend, rx_backend) = InMemoryQuicDatagramPair::connected(512, 1500);
+        let tx_inner = Arc::new(QuicDatagramFallback::new(
+            tx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let tx_transport = Arc::new(BackpressureTransport {
+            inner: tx_inner,
+            queued: AtomicUsize::new(0),
+            capacity: 2048,
+        });
+        let rx_transport = Arc::new(QuicDatagramFallback::new(
+            rx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+
+        let mut s_cfg = SenderConfig::new(256, 256, 30, StreamMode::SharpDesktop);
+        s_cfg.cc.profile = LinkProfile::WanRelay;
+        let mut r_cfg = crate::ReceiverConfig::new(256, 256, 30, StreamMode::SharpDesktop);
+        r_cfg.cc.profile = LinkProfile::WanRelay;
+
+        let mut sender = UspSender::with_transport(
+            s_cfg,
+            Arc::clone(&tx_transport) as Arc<dyn MediaDatagramTransport>,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut receiver = crate::UspReceiver::with_transport(
+            r_cfg,
+            rx_transport as Arc<dyn MediaDatagramTransport>,
+            None,
+        )
+        .unwrap();
+
+        let render = |w: u32, h: u32, scroll_y: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let row_id = y + scroll_y;
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    let stripe = if ((x / 8) ^ (row_id / 4)) & 1 == 0 {
+                        0xCC
+                    } else {
+                        0x28
+                    };
+                    buf[off] = (row_id.wrapping_mul(9) & 0xFF) as u8;
+                    buf[off + 1] = stripe;
+                    buf[off + 2] = (x.wrapping_mul(5) & 0xFF) as u8;
+                    buf[off + 3] = 0xFF;
+                }
+            }
+            buf
+        };
+
+        // 1. Initial 256x256 keyframe.
+        let f0 = render(256, 256, 0);
+        let rep0 = sender
+            .send_desktop_frame(
+                HybridFrameView::new(&f0, 256, 256, HybridPixelFormat::Bgra8).unwrap(),
+                &[],
+                1_000,
+            )
+            .unwrap();
+        assert!(rep0.is_keyframe);
+        assert!(
+            receiver
+                .poll_frame(std::time::Duration::from_millis(500))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(receiver.resolution(), (256, 256));
+        assert_eq!(receiver.compositor().unwrap().framebuffer(), f0.as_slice());
+
+        // 2. Grow mid-stream to 384x320 @ 2.0x DPI scale.
+        assert!(sender.reconfigure_resolution(384, 320, Some(2.0)).unwrap());
+        assert_eq!(sender.resolution(), (384, 320));
+        assert!((sender.source_scale_factor() - 2.0).abs() < 0.01);
+
+        let f1 = render(384, 320, 0);
+        let rep1 = sender
+            .send_desktop_frame(
+                HybridFrameView::new(&f1, 384, 320, HybridPixelFormat::Bgra8).unwrap(),
+                &[],
+                20_000,
+            )
+            .unwrap();
+        assert!(rep1.is_keyframe, "first frame after resize must be a keyframe");
+        assert_eq!(rep1.blit_count, 0, "first frame after resize must emit 0 BlitOps");
+
+        assert!(
+            receiver
+                .poll_frame(std::time::Duration::from_millis(500))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(receiver.resolution(), (384, 320));
+        assert!((receiver.source_scale_factor() - 2.0).abs() < 0.01);
+        assert_eq!(receiver.resolution_changes_applied(), 1);
+        assert_eq!(receiver.compositor().unwrap().framebuffer(), f1.as_slice());
+
+        // 3. Verify WAN congestion backoff AFTER resize still runs before mutating `prev_frame`.
+        tx_transport.queued.store(250, Ordering::Relaxed);
+        let f2_deferred = render(384, 320, 32);
+        let rep2 = sender
+            .send_desktop_frame(
+                HybridFrameView::new(&f2_deferred, 384, 320, HybridPixelFormat::Bgra8).unwrap(),
+                &[],
+                40_000,
+            )
+            .unwrap();
+        assert!(rep2.is_idle);
+
+        tx_transport.queued.store(0, Ordering::Relaxed);
+        let f3 = render(384, 320, 64);
+        let rep3 = sender
+            .send_desktop_frame(
+                HybridFrameView::new(&f3, 384, 320, HybridPixelFormat::Bgra8).unwrap(),
+                &[],
+                60_000,
+            )
+            .unwrap();
+        assert!(rep3.blit_count >= 1);
+        assert!(
+            receiver
+                .poll_frame(std::time::Duration::from_millis(500))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(receiver.compositor().unwrap().framebuffer(), f3.as_slice());
+
+        // 4. Implicit shrink mid-stream to 192x160 directly via `send_desktop_frame`.
+        let f4 = render(192, 160, 0);
+        let rep4 = sender
+            .send_desktop_frame(
+                HybridFrameView::new(&f4, 192, 160, HybridPixelFormat::Bgra8).unwrap(),
+                &[],
+                80_000,
+            )
+            .unwrap();
+        assert!(rep4.is_keyframe);
+        assert_eq!(sender.resolution(), (192, 160));
+        assert!(
+            receiver
+                .poll_frame(std::time::Duration::from_millis(500))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(receiver.resolution(), (192, 160));
+        assert_eq!(receiver.resolution_changes_applied(), 2);
+        assert_eq!(receiver.compositor().unwrap().framebuffer(), f4.as_slice());
+
+        // 5. Scroll at the shrunk 192x160 resolution -> bit-exact match.
+        let f5 = render(192, 160, 24);
+        let rep5 = sender
+            .send_desktop_frame(
+                HybridFrameView::new(&f5, 192, 160, HybridPixelFormat::Bgra8).unwrap(),
+                &[],
+                100_000,
+            )
+            .unwrap();
+        assert!(!rep5.is_idle);
+        assert!(
+            receiver
+                .poll_frame(std::time::Duration::from_millis(500))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(receiver.compositor().unwrap().framebuffer(), f5.as_slice());
+    }
+
+    #[test]
+    fn mid_stream_resolution_change_in_hybrid_adaptive_reconfigures_video_encoder() {
+        use unbezel_stream_hw::{
+            DecodeConfig, EncodeConfig, SyntheticVideoDecoder, SyntheticVideoEncoder, VideoCodec,
+        };
+
+        let (tx_backend, rx_backend) = InMemoryQuicDatagramPair::connected(512, 1500);
+        let tx_transport = Arc::new(QuicDatagramFallback::new(
+            tx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let rx_transport = Arc::new(QuicDatagramFallback::new(
+            rx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+
+        let s_cfg = SenderConfig::new(128, 128, 60, StreamMode::HybridAdaptive);
+        let r_cfg = crate::ReceiverConfig::new(128, 128, 60, StreamMode::HybridAdaptive);
+        let enc = SyntheticVideoEncoder::new(EncodeConfig::low_latency(
+            128,
+            128,
+            60,
+            VideoCodec::Hevc,
+        ))
+        .unwrap();
+        let dec =
+            SyntheticVideoDecoder::new(DecodeConfig::low_latency(128, 128, VideoCodec::Hevc))
+                .unwrap();
+
+        let mut sender = UspSender::with_transport(
+            s_cfg,
+            tx_transport as Arc<dyn MediaDatagramTransport>,
+            None,
+            Some(Box::new(enc)),
+        )
+        .unwrap();
+        let mut receiver = crate::UspReceiver::with_transport(
+            r_cfg,
+            rx_transport as Arc<dyn MediaDatagramTransport>,
+            Some(Box::new(dec)),
+        )
+        .unwrap();
+
+        let make_captured = |w: u32, h: u32, fill: [u8; 4], ts: u64| -> CapturedFrame {
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            for px in pixels.as_chunks_mut::<4>().0 {
+                *px = fill;
+            }
+            let surface = Arc::new(CpuFrameSurface::from_bgra(w, h, pixels).unwrap());
+            CapturedFrame {
+                frame_id: ts,
+                capture_ts_us: ts,
+                width: w,
+                height: h,
+                pixel_format: HwPixelFormat::Bgra8,
+                dirty_rects: Vec::new(),
+                move_rects: Vec::new(),
+                surface,
+                is_idle: false,
+            }
+        };
+
+        // Frame 0 at 128x128.
+        let c0 = make_captured(128, 128, [0x10, 0x40, 0x80, 0xFF], 1_000);
+        sender.send_captured_frame(&c0).unwrap();
+        assert!(
+            receiver
+                .poll_frame(std::time::Duration::from_millis(500))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(receiver.resolution(), (128, 128));
+
+        // Frame 1 dynamically changes to 256x192 (even if capture flags `is_idle = true`, must still reconfigure & transmit!).
+        let mut c1 = make_captured(256, 192, [0x20, 0xB0, 0x50, 0xFF], 20_000);
+        c1.is_idle = true;
+        let rep1 = sender.send_captured_frame(&c1).unwrap();
+        assert!(!rep1.is_idle);
+        assert_eq!(sender.resolution(), (256, 192));
+
+        let rx1 = receiver
+            .poll_frame(std::time::Duration::from_millis(500))
+            .unwrap();
+        assert!(rx1.is_some());
+        assert_eq!(receiver.resolution(), (256, 192));
+        assert_eq!(
+            &receiver.compositor().unwrap().framebuffer()[0..4],
+            &[0x20, 0xB0, 0x50, 0xFF]
         );
     }
 }

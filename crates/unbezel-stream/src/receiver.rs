@@ -218,6 +218,17 @@ pub struct UspReceiver {
     /// Tracks whether `compositor` has been seeded by either a hybrid keyframe or a decoded video
     /// frame (prevents applying partial `SettleRefine` tiles onto an all-black uninitialized canvas).
     compositor_has_base: bool,
+    /// Active source DPI scale factor in hundredths (`100` = 1.0x, `200` = 2.0x).
+    source_scale_x100: u16,
+    /// Watermark `effective_frame_id` of the most recent resolution change; any older late-arriving
+    /// hybrid/video packets (`frame_id < min_resolution_frame_id`) are dropped immediately so
+    /// pre-resize `BlitOp`s can never corrupt the resized canvas.
+    min_resolution_frame_id: Option<u32>,
+    /// Set after resizing `compositor` until a clean Hybrid Keyframe or Video IDR at the new
+    /// resolution seeds the framebuffer.
+    awaiting_resolution_keyframe: bool,
+    /// Number of mid-stream resolution changes applied by this receiver.
+    resolution_changes_applied: u64,
 
     // Low-latency audio track + adaptive jitter buffer + A/V sync tracker:
     audio_pcm_codec: Pcm16AudioCodec,
@@ -372,6 +383,10 @@ impl UspReceiver {
             last_video_block_fid: None,
             pending_video_meta: VecDeque::with_capacity(8),
             compositor_has_base: false,
+            source_scale_x100: 100,
+            min_resolution_frame_id: None,
+            awaiting_resolution_keyframe: false,
+            resolution_changes_applied: 0,
             audio_pcm_codec: Pcm16AudioCodec,
             audio_adpcm_codec: ImaAdpcmAudioCodec::new(),
             audio_jitter: AudioJitterBuffer::new(AudioJitterConfig::default()),
@@ -442,6 +457,58 @@ impl UspReceiver {
     #[inline]
     pub fn compositor_mut(&mut self) -> Option<&mut Compositor> {
         self.compositor.as_mut()
+    }
+
+    /// Returns the active negotiated/adapted framebuffer `(width, height)` in pixels.
+    #[inline]
+    pub const fn resolution(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Returns the active source display DPI scale factor (e.g. `1.0`, `1.5`, `2.0`).
+    #[inline]
+    pub fn source_scale_factor(&self) -> f32 {
+        f32::from(self.source_scale_x100) / 100.0
+    }
+
+    /// Returns the number of mid-stream resolution changes applied by this receiver.
+    #[inline]
+    pub const fn resolution_changes_applied(&self) -> u64 {
+        self.resolution_changes_applied
+    }
+
+    /// Explicitly reconfigures the receiver for a new source resolution / DPI scale factor,
+    /// resizing `compositor`, clearing stale pre-resize buffers, and awaiting a clean keyframe.
+    pub fn reconfigure_resolution(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale_factor: Option<f32>,
+    ) -> StreamResult<bool> {
+        if self.shutdown_called {
+            return Err(StreamError::Shutdown);
+        }
+        if width == 0
+            || height == 0
+            || width > u32::from(u16::MAX)
+            || height > u32::from(u16::MAX)
+        {
+            return Err(StreamError::InvalidConfig(
+                "resolution width and height must be in 1..=65535",
+            ));
+        }
+        let scale_x100 = match scale_factor {
+            Some(s) if s.is_finite() && s > 0.0 => (s.clamp(0.5, 4.0) * 100.0).round() as u16,
+            _ => 0,
+        };
+        let dims_changed = width != self.config.width || height != self.config.height;
+        let scale_changed = scale_x100 > 0 && scale_x100 != self.source_scale_x100;
+        if !dims_changed && !scale_changed {
+            return Ok(false);
+        }
+        let effective_fid = self.next_hybrid_frame_id.unwrap_or(0);
+        self.apply_resolution_change(width, height, scale_x100, effective_fid, false)?;
+        Ok(true)
     }
 
     /// Returns a read-only reference to the receiver's `UspCc` controller.
@@ -704,38 +771,7 @@ impl UspReceiver {
                 }
             }
             PacketType::ControlSync => {
-                if let Ok(ControlSync::MtuProbe {
-                    probe_id,
-                    probe_mtu,
-                    ..
-                }) = decode_control_sync(payload)
-                {
-                    let reply = ControlSync::MtuProbeReply {
-                        probe_id,
-                        acked_mtu: probe_mtu,
-                        rx_ts_us: rx_ts_us as u32,
-                    };
-                    let mut reply_buf = [0u8; CONTROL_SYNC_LEN];
-                    encode_control_sync_into(&reply, &mut reply_buf)?;
-                    let seq = self.next_feedback_seq();
-                    let fid = self.next_feedback_frame_id();
-                    let reply_hdr = PacketHeader::new(
-                        PacketType::ControlSync,
-                        PacketFlags::EMPTY,
-                        self.config.stream_id,
-                        0,
-                        0,
-                        CodecMode::RawControl,
-                        seq,
-                        fid,
-                        0,
-                        1,
-                        0,
-                        rx_ts_us as u32,
-                    );
-                    send_usp_packet(self.transport.as_ref(), &reply_hdr, &reply_buf)?;
-                    self.control_syncs_sent += 1;
-                }
+                self.handle_control_sync_packet(&hdr, payload, rx_ts_us)?;
             }
             PacketType::AudioFrame => {
                 self.packets_received += 1;
@@ -748,6 +784,65 @@ impl UspReceiver {
                 self.handle_cursor_packet(&hdr, payload, rx_ts_us);
             }
             PacketType::FeedbackAck => {}
+        }
+        Ok(())
+    }
+
+    fn handle_control_sync_packet(
+        &mut self,
+        hdr: &PacketHeader,
+        payload: &[u8],
+        rx_ts_us: u64,
+    ) -> StreamResult<()> {
+        match decode_control_sync(payload) {
+            Ok(ControlSync::MtuProbe {
+                probe_id,
+                probe_mtu,
+                ..
+            }) => {
+                let reply = ControlSync::MtuProbeReply {
+                    probe_id,
+                    acked_mtu: probe_mtu,
+                    rx_ts_us: rx_ts_us as u32,
+                };
+                let mut reply_buf = [0u8; CONTROL_SYNC_LEN];
+                encode_control_sync_into(&reply, &mut reply_buf)?;
+                let seq = self.next_feedback_seq();
+                let fid = self.next_feedback_frame_id();
+                let reply_hdr = PacketHeader::new(
+                    PacketType::ControlSync,
+                    PacketFlags::EMPTY,
+                    self.config.stream_id,
+                    0,
+                    0,
+                    CodecMode::RawControl,
+                    seq,
+                    fid,
+                    0,
+                    1,
+                    0,
+                    rx_ts_us as u32,
+                );
+                send_usp_packet(self.transport.as_ref(), &reply_hdr, &reply_buf)?;
+                self.control_syncs_sent += 1;
+            }
+            Ok(ControlSync::ResolutionChange {
+                width,
+                height,
+                scale_factor_x100,
+                effective_frame_id,
+            }) => {
+                self.packets_received += 1;
+                self.cc.loss_tracker_mut().on_packet_seq(hdr.packet_seq);
+                self.apply_resolution_change(
+                    u32::from(width),
+                    u32::from(height),
+                    scale_factor_x100,
+                    effective_frame_id,
+                    true,
+                )?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1068,6 +1163,11 @@ impl UspReceiver {
                 })?;
             }
             CodecMode::Hevc | CodecMode::H264 | CodecMode::Av1 => {
+                if let Some(min_fid) = self.min_resolution_frame_id
+                    && frame_id_diff(completed.frame_id, min_fid) < 0
+                {
+                    return Ok(());
+                }
                 // Detect missing video frames within 1 RTT (without waiting for ring eviction!) in
                 // both pure video mode and consecutive video bursts inside `HybridAdaptive`.
                 let check_video_gap = self.config.mode == StreamMode::UltraLowLatencyVideo
@@ -1150,11 +1250,88 @@ impl UspReceiver {
         self.pending_tiles_for_frame = 0;
     }
 
-    fn enqueue_hybrid_frame(&mut self, frame: PendingHybridFrame) -> StreamResult<()> {
-        if frame.is_keyframe {
-            // A full desktop keyframe supersedes any vanished pre-blackout frames immediately.
-            self.hybrid_desynced = false;
+    fn apply_resolution_change(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale_factor_x100: u16,
+        effective_frame_id: u32,
+        from_wire: bool,
+    ) -> StreamResult<()> {
+        if scale_factor_x100 > 0 {
+            self.source_scale_x100 = scale_factor_x100;
+        }
+        if width == self.config.width && height == self.config.height {
+            if from_wire && (self.hybrid_desynced || self.awaiting_resolution_keyframe) {
+                if self
+                    .min_resolution_frame_id
+                    .is_none_or(|prev| frame_id_diff(effective_frame_id, prev) > 0)
+                {
+                    self.min_resolution_frame_id = Some(effective_frame_id);
+                }
+                if self
+                    .next_hybrid_frame_id
+                    .is_none_or(|prev| frame_id_diff(effective_frame_id, prev) > 0)
+                {
+                    self.next_hybrid_frame_id = Some(effective_frame_id);
+                }
+                self.pending_hybrid
+                    .retain(|f| frame_id_diff(f.frame_id, effective_frame_id) >= 0);
+            }
+            return Ok(());
+        }
+
+        if let Some(comp) = self.compositor.as_mut() {
+            comp.resize(width, height)?;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.resolution_changes_applied += 1;
+
+        if let Some(dec) = self.video_decoder.as_mut() {
+            let _ = dec.flush();
+        }
+        self.pending_video_meta.clear();
+        self.deferred_video_surface = None;
+        self.last_ltr_frame_id = None;
+        self.last_video_block_fid = None;
+        self.pending_blits_for_frame = 0;
+        self.pending_tiles_for_frame = 0;
+        self.compositor_has_base = false;
+        self.awaiting_resolution_keyframe = true;
+        self.hybrid_desynced = false;
+
+        if from_wire {
+            self.min_resolution_frame_id = Some(effective_frame_id);
+            self.next_hybrid_frame_id = Some(effective_frame_id);
+            self.pending_hybrid
+                .retain(|f| frame_id_diff(f.frame_id, effective_frame_id) >= 0);
+            self.pending_video_blocks
+                .retain(|b| frame_id_diff(b.frame_id, effective_frame_id) >= 0);
+            self.drain_ready_hybrid_frames()?;
+        } else {
             self.pending_hybrid.clear();
+            self.pending_video_blocks.clear();
+        }
+        Ok(())
+    }
+
+    fn enqueue_hybrid_frame(&mut self, frame: PendingHybridFrame) -> StreamResult<()> {
+        if let Some(min_fid) = self.min_resolution_frame_id
+            && frame_id_diff(frame.frame_id, min_fid) < 0
+        {
+            // Drop stale pre-resolution-change packets so old BlitOps/tiles can never corrupt
+            // the newly resized canvas.
+            return Ok(());
+        }
+
+        if frame.is_keyframe {
+            // A full desktop keyframe supersedes any vanished pre-blackout frames immediately
+            // while retaining any reordered continuation batches strictly after this keyframe.
+            self.hybrid_desynced = false;
+            self.awaiting_resolution_keyframe = false;
+            self.pending_hybrid
+                .retain(|f| frame_id_diff(f.frame_id, frame.frame_id) > 0);
             self.pending_blits_for_frame = 0;
             self.pending_tiles_for_frame = 0;
             self.deferred_video_surface = None;
@@ -1163,7 +1340,8 @@ impl UspReceiver {
                 compositor.reset_tile_history();
             }
             self.next_hybrid_frame_id = Some(frame_id_wrapping_add(frame.frame_id, 1));
-            return self.apply_hybrid_payload(&frame);
+            self.apply_hybrid_payload(&frame)?;
+            return self.drain_ready_hybrid_frames();
         }
 
         if self.hybrid_desynced {
@@ -1236,6 +1414,12 @@ impl UspReceiver {
                 continue;
             }
             if diff == 0 {
+                if self.awaiting_resolution_keyframe && !first.is_keyframe {
+                    // Expected the new resolution's keyframe at `expected`, but received a
+                    // non-keyframe delta/BlitOp instead: freeze canvas and request a keyframe.
+                    self.mark_hybrid_desynced();
+                    break;
+                }
                 let item = self.pending_hybrid.remove(0);
                 self.next_hybrid_frame_id = Some(frame_id_wrapping_add(item.frame_id, 1));
                 self.apply_hybrid_payload(&item)?;
@@ -1956,6 +2140,16 @@ impl UspReceiver {
         }
         if is_keyframe {
             self.hybrid_desynced = false;
+            if self.config.mode == StreamMode::UltraLowLatencyVideo
+                && (decoded.width != self.config.width || decoded.height != self.config.height)
+            {
+                self.config.width = decoded.width;
+                self.config.height = decoded.height;
+                self.resolution_changes_applied += 1;
+            }
+            if decoded.width >= self.config.width && decoded.height >= self.config.height {
+                self.awaiting_resolution_keyframe = false;
+            }
             if self.config.mode == StreamMode::HybridAdaptive
                 && let Some(comp) = self.compositor.as_mut()
             {
@@ -3376,5 +3570,307 @@ mod tests {
             saw_kf_req,
             "evicted incomplete hybrid BlitOp/DamageTile must emit REQUEST_KEYFRAME even with LTR active"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mid_stream_resolution_change_drops_stale_pre_resize_blits_and_freezes_without_keyframe() {
+        let (client_backend, server_backend) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let peer_transport = Arc::new(QuicDatagramFallback::new(
+            server_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cfg = ReceiverConfig::new(128, 128, 30, StreamMode::SharpDesktop);
+        let mut rx = UspReceiver::with_transport(cfg, transport, None).unwrap();
+
+        let green = [0x10, 0xC0, 0x20, 0xFF];
+        let blue = [0xE0, 0x30, 0x10, 0xFF];
+
+        // 1. Seed 128x128 clean canvas at fid=1.
+        let hdr_kf0 = PacketHeader::new(
+            PacketType::DamageTile,
+            PacketFlags::KEYFRAME | PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME,
+            0,
+            0,
+            0,
+            CodecMode::YCoCgRLossless,
+            1,
+            1,
+            0,
+            1,
+            0,
+            1_000,
+        );
+        rx.process_received_packet(&make_raw_packet(
+            &hdr_kf0,
+            &make_solid_tile_payload_at(0, 0, 128, 128, green),
+        ))
+        .unwrap();
+        assert_eq!(rx.resolution(), (128, 128));
+        assert_eq!(&rx.compositor().unwrap().framebuffer()[0..4], &green);
+
+        // Drain initial ACK.
+        let mut acks = Vec::new();
+        let _ = peer_transport.try_recv_batch(&mut acks, 16).unwrap();
+        acks.clear();
+
+        // 2. Deliver ControlSync::ResolutionChange -> 256x192 @ 1.5x starting at effective_fid=10.
+        let mut ctrl_payload = [0u8; CONTROL_SYNC_LEN];
+        encode_control_sync_into(
+            &ControlSync::ResolutionChange {
+                width: 256,
+                height: 192,
+                scale_factor_x100: 150,
+                effective_frame_id: 10,
+            },
+            &mut ctrl_payload,
+        )
+        .unwrap();
+        let hdr_ctrl = PacketHeader::new(
+            PacketType::ControlSync,
+            PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME,
+            0,
+            0,
+            0,
+            CodecMode::RawControl,
+            2,
+            10,
+            0,
+            1,
+            0,
+            10_000,
+        );
+        rx.process_received_packet(&make_raw_packet(&hdr_ctrl, &ctrl_payload))
+            .unwrap();
+        assert_eq!(rx.resolution(), (256, 192));
+        assert!((rx.source_scale_factor() - 1.5).abs() < 0.01);
+        assert!(rx.awaiting_resolution_keyframe);
+        assert!(!rx.hybrid_desynced);
+
+        // 3. Stale late pre-resize BlitOp (fid=8 < 10) must be dropped silently without desyncing.
+        let mut blit_buf = [0u8; unbezel_stream_proto::BLIT_OP_LEN];
+        unbezel_stream_proto::encode_blit_op_into(
+            &unbezel_stream_proto::BlitOp::new(0, 0, 0, 16, 128, 112),
+            &mut blit_buf,
+        )
+        .unwrap();
+        rx.enqueue_hybrid_frame(PendingHybridFrame {
+            frame_id: 8,
+            codec_mode: CodecMode::BlitOps,
+            is_keyframe: false,
+            end_of_frame: true,
+            capture_ts_us: 8_000,
+            complete_ts_us: 8_010,
+            recovered_symbols: 0,
+            received_at: Instant::now(),
+            payload: blit_buf.to_vec(),
+        })
+        .unwrap();
+        assert!(!rx.hybrid_desynced);
+        assert!(rx.awaiting_resolution_keyframe);
+
+        // 4. Post-resize non-keyframe BlitOp at fid=10 (keyframe lost) must freeze canvas and
+        // request REQUEST_KEYFRAME instead of blitting onto an unseeded resized canvas!
+        rx.enqueue_hybrid_frame(PendingHybridFrame {
+            frame_id: 10,
+            codec_mode: CodecMode::BlitOps,
+            is_keyframe: false,
+            end_of_frame: true,
+            capture_ts_us: 10_000,
+            complete_ts_us: 10_010,
+            recovered_symbols: 0,
+            received_at: Instant::now(),
+            payload: blit_buf.to_vec(),
+        })
+        .unwrap();
+        assert!(rx.hybrid_desynced);
+        let _ = peer_transport.try_recv_batch(&mut acks, 16).unwrap();
+        let saw_kf_req = acks.iter().any(|p| {
+            let b = p.buf.as_slice();
+            decode_header(b).is_ok_and(|h| h.packet_type == PacketType::FeedbackAck)
+                && unbezel_stream_proto::decode_feedback_ack(&b[HEADER_LEN..])
+                    .is_ok_and(|ack| ack.flags.contains(FeedbackFlags::REQUEST_KEYFRAME))
+        });
+        assert!(
+            saw_kf_req,
+            "missing post-resize keyframe must emit REQUEST_KEYFRAME before applying any BlitOp"
+        );
+
+        // 5. Clean new-resolution keyframe (fid=11) clears desync and populates 256x192 canvas.
+        rx.enqueue_hybrid_frame(PendingHybridFrame {
+            frame_id: 11,
+            codec_mode: CodecMode::YCoCgRLossless,
+            is_keyframe: true,
+            end_of_frame: true,
+            capture_ts_us: 11_000,
+            complete_ts_us: 11_010,
+            recovered_symbols: 0,
+            received_at: Instant::now(),
+            payload: make_solid_tile_payload_at(0, 0, 256, 192, blue),
+        })
+        .unwrap();
+        assert!(!rx.hybrid_desynced);
+        assert!(!rx.awaiting_resolution_keyframe);
+        assert_eq!(&rx.compositor().unwrap().framebuffer()[0..4], &blue);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dropped_resolution_change_control_sync_recovers_via_out_of_bounds_keyframe_request() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use unbezel_stream_hybrid::tile::FrameView as HybridFrameView;
+        use unbezel_stream_transport::{
+            PacketBuf, PacketPool, TelemetrySnapshot, TransportError, TransportKind,
+        };
+
+        #[derive(Debug)]
+        struct DropFirstControlSyncTransport {
+            inner: Arc<dyn MediaDatagramTransport>,
+            drop_next_res_change: AtomicBool,
+        }
+
+        impl MediaDatagramTransport for DropFirstControlSyncTransport {
+            fn kind(&self) -> TransportKind {
+                TransportKind::EncryptedRelay
+            }
+            fn pool(&self) -> &PacketPool {
+                self.inner.pool()
+            }
+            fn max_datagram_payload(&self) -> usize {
+                self.inner.max_datagram_payload()
+            }
+            fn active_mtu(&self) -> usize {
+                self.inner.active_mtu()
+            }
+            fn send_packet(&self, packet: PacketBuf) -> Result<(), TransportError> {
+                let bytes = packet.as_slice();
+                if let Ok(hdr) = decode_header(bytes)
+                    && hdr.packet_type == PacketType::ControlSync
+                    && decode_control_sync(&bytes[HEADER_LEN..])
+                        .is_ok_and(|c| matches!(c, ControlSync::ResolutionChange { .. }))
+                    && self.drop_next_res_change.swap(false, Ordering::AcqRel)
+                {
+                    return Ok(());
+                }
+                self.inner.send_packet(packet)
+            }
+            fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError> {
+                self.inner.try_recv_packet()
+            }
+            fn recv_packet_timeout(
+                &self,
+                timeout: Duration,
+            ) -> Result<Option<ReceivedPacket>, TransportError> {
+                self.inner.recv_packet_timeout(timeout)
+            }
+            fn try_recv_batch(
+                &self,
+                out: &mut Vec<ReceivedPacket>,
+                max: usize,
+            ) -> Result<usize, TransportError> {
+                self.inner.try_recv_batch(out, max)
+            }
+            fn telemetry(&self) -> TelemetrySnapshot {
+                self.inner.telemetry()
+            }
+            fn shutdown(&self) {
+                self.inner.shutdown();
+            }
+        }
+
+        let (tx_backend, rx_backend) = InMemoryQuicDatagramPair::connected(256, 1500);
+        let tx_inner = Arc::new(QuicDatagramFallback::new(
+            tx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let tx_drop = Arc::new(DropFirstControlSyncTransport {
+            inner: tx_inner,
+            drop_next_res_change: AtomicBool::new(true),
+        });
+        let rx_transport = Arc::new(QuicDatagramFallback::new(
+            rx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+
+        let s_cfg = crate::SenderConfig::new(128, 128, 30, StreamMode::SharpDesktop);
+        let r_cfg = ReceiverConfig::new(128, 128, 30, StreamMode::SharpDesktop);
+        let mut sender = crate::UspSender::with_transport(
+            s_cfg,
+            Arc::clone(&tx_drop) as Arc<dyn MediaDatagramTransport>,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut receiver = UspReceiver::with_transport(
+            r_cfg,
+            rx_transport as Arc<dyn MediaDatagramTransport>,
+            None,
+        )
+        .unwrap();
+
+        let make_solid = |w: u32, h: u32, px: [u8; 4]| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for c in buf.as_chunks_mut::<4>().0 {
+                *c = px;
+            }
+            buf
+        };
+
+        // 1. Seed 128x128 cleanly.
+        let f0 = make_solid(128, 128, [0x22, 0x99, 0x33, 0xFF]);
+        sender
+            .send_desktop_frame(
+                HybridFrameView::new(&f0, 128, 128, HybridPixelFormat::Bgra8).unwrap(),
+                &[],
+                1_000,
+            )
+            .unwrap();
+        assert!(receiver.poll_frame(Duration::from_millis(300)).unwrap().is_some());
+        assert_eq!(receiver.compositor().unwrap().framebuffer(), f0.as_slice());
+
+        // 2. Sender grows to 256x192, but the first ControlSync::ResolutionChange is DROPPED!
+        let f1 = make_solid(256, 192, [0xDD, 0x44, 0x22, 0xFF]);
+        sender
+            .send_desktop_frame(
+                HybridFrameView::new(&f1, 256, 192, HybridPixelFormat::Bgra8).unwrap(),
+                &[],
+                20_000,
+            )
+            .unwrap();
+
+        // Receiver sees out-of-bounds tiles -> must freeze clean 128x128 canvas and emit REQUEST_KEYFRAME.
+        let _ = receiver.poll_frame(Duration::from_millis(50)).unwrap();
+        assert!(receiver.hybrid_desynced);
+        assert_eq!(receiver.resolution(), (128, 128));
+        assert_eq!(
+            receiver.compositor().unwrap().framebuffer(),
+            f0.as_slice(),
+            "clean 128x128 canvas must stay frozen on out-of-bounds post-resize tiles"
+        );
+
+        // 3. Sender receives REQUEST_KEYFRAME, re-announces ControlSync::ResolutionChange + keyframe.
+        let f2 = make_solid(256, 192, [0xEE, 0x55, 0x11, 0xFF]);
+        let rep2 = sender
+            .send_desktop_frame(
+                HybridFrameView::new(&f2, 256, 192, HybridPixelFormat::Bgra8).unwrap(),
+                &[],
+                40_000,
+            )
+            .unwrap();
+        assert!(rep2.is_keyframe);
+
+        let rx2 = receiver.poll_frame(Duration::from_millis(500)).unwrap();
+        assert!(rx2.is_some());
+        assert!(!receiver.hybrid_desynced);
+        assert_eq!(receiver.resolution(), (256, 192));
+        assert_eq!(receiver.compositor().unwrap().framebuffer(), f2.as_slice());
     }
 }

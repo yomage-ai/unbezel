@@ -81,6 +81,18 @@ pub trait HardwareVideoEncoder: Send + fmt::Debug {
     /// Requests that the next encoded frame emit an IDR keyframe with parameter sets.
     fn force_keyframe(&mut self);
 
+    /// Dynamically reconfigures the encoder for a new source resolution mid-stream and forces a
+    /// clean IDR keyframe with updated parameter sets.
+    fn reconfigure_resolution(&mut self, width: u32, height: u32) -> HwResult<()> {
+        if width == self.config().width && height == self.config().height {
+            return Ok(());
+        }
+        self.force_keyframe();
+        Err(crate::error::HwError::Unsupported(format!(
+            "video encoder does not support in-place resize to {width}x{height}"
+        )))
+    }
+
     /// Encodes a single captured frame with zero look-ahead buffering and returns its slice(s).
     fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>>;
 

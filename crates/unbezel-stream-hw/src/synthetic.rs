@@ -729,6 +729,22 @@ impl HardwareVideoEncoder for SyntheticVideoEncoder {
         self.force_next_keyframe = true;
     }
 
+    fn reconfigure_resolution(&mut self, width: u32, height: u32) -> HwResult<()> {
+        if width == self.config.width && height == self.config.height {
+            return Ok(());
+        }
+        let byte_len = PixelFormat::bgra_byte_len(width, height)?;
+        self.config.width = width;
+        self.config.height = height;
+        self.scratch_bgra.clear();
+        self.scratch_bgra.resize(byte_len, 0);
+        self.prev_bgra = None;
+        self.ltr_slots.fill(None);
+        self.force_next_keyframe = true;
+        self.frames_since_keyframe = 0;
+        Ok(())
+    }
+
     fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>> {
         self.encode_frame_inner(frame, None, None)
     }

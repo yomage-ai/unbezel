@@ -421,6 +421,7 @@ fn golden_payload_codecs_blit_tile_and_feedback() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn golden_payload_codecs_cursor_control_and_fec_prefix() {
     // 4. CursorShapeHeader (20B)
     let cursor = CursorShapeHeader {
@@ -445,7 +446,7 @@ fn golden_payload_codecs_cursor_control_and_fec_prefix() {
         Err(ProtoError::UnknownCursorFormat(42))
     );
 
-    // 5. ControlSync (16B) — all 7 variants
+    // 5. ControlSync (16B) — all 8 variants
     let controls = [
         ControlSync::MtuProbe {
             probe_id: 77,
@@ -476,6 +477,12 @@ fn golden_payload_codecs_cursor_control_and_fec_prefix() {
         ControlSync::KeyEpochRotate {
             next_epoch: 10,
             effective_frame_id: 0x00FE_DCBA,
+        },
+        ControlSync::ResolutionChange {
+            width: 2560,
+            height: 1440,
+            scale_factor_x100: 200,
+            effective_frame_id: 0x0012_3456,
         },
     ];
     let mut ctrl_buf = [0u8; CONTROL_SYNC_LEN];
@@ -1237,6 +1244,16 @@ fn arb_control_sync() -> impl Strategy<Value = ControlSync> {
                 effective_frame_id,
             }
         }),
+        (1u16..=u16::MAX, 1u16..=u16::MAX, any::<u16>(), 0u32..=FRAME_ID_MASK).prop_map(
+            |(width, height, scale_factor_x100, effective_frame_id)| {
+                ControlSync::ResolutionChange {
+                    width,
+                    height,
+                    scale_factor_x100,
+                    effective_frame_id,
+                }
+            },
+        ),
     ]
 }
 

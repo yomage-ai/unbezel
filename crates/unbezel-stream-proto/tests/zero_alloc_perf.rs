@@ -129,7 +129,7 @@ fn counting_allocator_canary_detects_heap_allocations() {
     );
 }
 
-fn sample_control_syncs() -> [ControlSync; 7] {
+fn sample_control_syncs() -> [ControlSync; 8] {
     [
         ControlSync::MtuProbe {
             probe_id: 1,
@@ -161,6 +161,12 @@ fn sample_control_syncs() -> [ControlSync; 7] {
             next_epoch: 4,
             effective_frame_id: 1000,
         },
+        ControlSync::ResolutionChange {
+            width: 1920,
+            height: 1080,
+            scale_factor_x100: 150,
+            effective_frame_id: 2000,
+        },
     ]
 }
 
@@ -171,7 +177,7 @@ struct HotPlaneSamples {
     tile: DamageTileHeader,
     ack: FeedbackAck,
     cursor: CursorShapeHeader,
-    controls: [ControlSync; 7],
+    controls: [ControlSync; 8],
 }
 
 fn build_hot_plane_samples() -> HotPlaneSamples {

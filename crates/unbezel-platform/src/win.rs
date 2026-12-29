@@ -11,6 +11,7 @@
 #![allow(unsafe_code, clippy::cast_possible_wrap)]
 
 pub(crate) mod drag;
+pub(crate) mod workspace;
 
 use std::{
     ffi::{OsString, c_void},

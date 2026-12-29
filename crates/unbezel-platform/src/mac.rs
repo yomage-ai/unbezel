@@ -9,6 +9,9 @@
 
 #![allow(unsafe_code)]
 
+#[path = "mac_workspace.rs"]
+pub(crate) mod workspace;
+
 use std::{
     ffi::{CString, c_char, c_void},
     mem,
@@ -1000,6 +1003,28 @@ pub(crate) fn desktop_geometry(primary: DisplaySpec) -> Option<crate::DesktopGeo
             (r.origin.x as i32, r.origin.y as i32, r.size.width as u32, r.size.height as u32)
         }).collect();
         crate::DesktopGeometry::from_native(primary, rects)
+    }
+}
+
+pub(crate) fn pulse_non_destructive_wake_pointer() {
+    // SAFETY: Non-destructive zero-delta mouse-moved pulse at current cursor location; never
+    // injects keystrokes or displaces the user's cursor.
+    unsafe {
+        if !AXIsProcessTrusted() {
+            return;
+        }
+        let dummy = CGEventCreate(ptr::null_mut());
+        if dummy.is_null() {
+            return;
+        }
+        let pos = CGEventGetLocation(dummy);
+        CFRelease(dummy);
+        let ev = CGEventCreateMouseEvent(ptr::null_mut(), K_CG_EVENT_MOUSE_MOVED, pos, 0);
+        if !ev.is_null() {
+            CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev);
+        }
     }
 }
 

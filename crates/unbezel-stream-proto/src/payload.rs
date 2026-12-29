@@ -968,6 +968,8 @@ pub enum ControlSyncKind {
     Resume = 5,
     /// Announce upcoming AEAD key epoch rotation.
     KeyEpochRotate = 6,
+    /// Announce a mid-stream source resolution / DPI change starting at `effective_frame_id`.
+    ResolutionChange = 7,
 }
 
 impl ControlSyncKind {
@@ -988,6 +990,7 @@ impl ControlSyncKind {
             4 => Ok(Self::Pause),
             5 => Ok(Self::Resume),
             6 => Ok(Self::KeyEpochRotate),
+            7 => Ok(Self::ResolutionChange),
             other => Err(ProtoError::UnknownControlSyncKind(other)),
         }
     }
@@ -1063,6 +1066,20 @@ pub enum ControlSync {
         /// First 24-bit `frame_id` that will be encrypted under `next_epoch`.
         effective_frame_id: u32,
     },
+    /// Announce a dynamic mid-stream source resolution / DPI change starting at
+    /// `effective_frame_id` so the receiver resizes its compositor cleanly without applying
+    /// out-of-sync deltas across geometry boundaries.
+    ResolutionChange {
+        /// New source framebuffer width in pixels (`1..=65535`).
+        width: u16,
+        /// New source framebuffer height in pixels (`1..=65535`).
+        height: u16,
+        /// Source display DPI scale factor in hundredths (e.g. `100` = 1.0x, `200` = 2.0x;
+        /// `0` means unchanged/unspecified).
+        scale_factor_x100: u16,
+        /// First 24-bit `frame_id` encoded at the new `(width, height)` geometry.
+        effective_frame_id: u32,
+    },
 }
 
 impl ControlSync {
@@ -1077,6 +1094,7 @@ impl ControlSync {
             Self::Pause { .. } => ControlSyncKind::Pause,
             Self::Resume { .. } => ControlSyncKind::Resume,
             Self::KeyEpochRotate { .. } => ControlSyncKind::KeyEpochRotate,
+            Self::ResolutionChange { .. } => ControlSyncKind::ResolutionChange,
         }
     }
 
@@ -1094,6 +1112,7 @@ impl ControlSync {
 }
 
 #[inline]
+#[allow(clippy::too_many_lines)]
 const fn control_sync_to_fields(
     msg: &ControlSync,
 ) -> Result<(u8, u8, u16, u32, u32, u32), ProtoError> {
@@ -1188,6 +1207,35 @@ const fn control_sync_to_fields(
                 mask_frame_id(effective_frame_id),
                 0,
                 0,
+            ))
+        }
+        ControlSync::ResolutionChange {
+            width,
+            height,
+            scale_factor_x100,
+            effective_frame_id,
+        } => {
+            if width == 0 {
+                return Err(ProtoError::FieldOutOfRange {
+                    field: "width",
+                    value: 0,
+                    max: u16::MAX as u32,
+                });
+            }
+            if height == 0 {
+                return Err(ProtoError::FieldOutOfRange {
+                    field: "height",
+                    value: 0,
+                    max: u16::MAX as u32,
+                });
+            }
+            Ok((
+                ControlSyncKind::ResolutionChange.as_u8(),
+                0,
+                scale_factor_x100,
+                width as u32,
+                height as u32,
+                mask_frame_id(effective_frame_id),
             ))
         }
     }
@@ -1302,6 +1350,28 @@ pub fn decode_control_sync(buf: &[u8]) -> Result<ControlSync, ProtoError> {
             Ok(ControlSync::KeyEpochRotate {
                 next_epoch: subflag,
                 effective_frame_id: mask_frame_id(p0),
+            })
+        }
+        ControlSyncKind::ResolutionChange => {
+            if p0 == 0 || p0 > u32::from(u16::MAX) {
+                return Err(ProtoError::FieldOutOfRange {
+                    field: "width",
+                    value: p0,
+                    max: u32::from(u16::MAX),
+                });
+            }
+            if p1 == 0 || p1 > u32::from(u16::MAX) {
+                return Err(ProtoError::FieldOutOfRange {
+                    field: "height",
+                    value: p1,
+                    max: u32::from(u16::MAX),
+                });
+            }
+            Ok(ControlSync::ResolutionChange {
+                width: p0 as u16,
+                height: p1 as u16,
+                scale_factor_x100: aux_u16,
+                effective_frame_id: mask_frame_id(p2),
             })
         }
     }

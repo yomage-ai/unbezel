@@ -382,6 +382,59 @@ impl HybridEncoder {
         })
     }
 
+    /// Active encoded frame width in pixels.
+    #[inline]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Active encoded frame height in pixels.
+    #[inline]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Active source pixel format.
+    #[inline]
+    pub const fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// Reconfigures the hybrid encoder for a new source resolution mid-stream, invalidating
+    /// `prev_frame`, tile hashes, classifier history, and tile history cache so the next frame
+    /// emits a clean full keyframe with zero stale `BlitOp` or tile-history references.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), HybridError> {
+        if width == self.width && height == self.height {
+            return Ok(());
+        }
+        let grid = TileGrid::new(width, height, self.config.tile_size)?;
+        let tile_count = grid.tile_count();
+        let scroll = ScrollDetector::new(width, height, self.config.scroll);
+        let classifier = TileClassifier::new(grid.cols(), grid.rows(), self.config.classifier);
+        let frame_bytes = (width as usize) * (height as usize) * BYTES_PER_PIXEL;
+
+        self.width = width;
+        self.height = height;
+        self.grid = grid;
+        self.scroll = scroll;
+        self.classifier = classifier;
+        self.history_cache.reset();
+        self.prev_frame.clear();
+        self.prev_frame.resize(frame_bytes, 0);
+        self.has_prev_frame = false;
+
+        self.blits.clear();
+        self.text_rects.clear();
+        if self.text_rects.capacity() < tile_count {
+            self.text_rects.reserve(tile_count - self.text_rects.len());
+        }
+        self.settle_rects.clear();
+        self.video_regions.clear();
+        self.damage_tiles.clear();
+        self.tile_payload_arena.clear();
+        Ok(())
+    }
+
     /// Resets encoder state so the next frame is encoded as a full keyframe.
     pub fn reset(&mut self) {
         self.grid.reset();
@@ -1067,5 +1120,82 @@ fn update_prev_frame_incremental(
             prev_frame[dst_off..dst_off + row_bytes]
                 .copy_from_slice(&src_row[x_off..x_off + row_bytes]);
         }
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    fn make_pattern(w: u32, h: u32, scroll_y: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let r = y + scroll_y;
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let stripe = if ((x / 8) ^ (r / 4)) & 1 == 0 {
+                    0xD4
+                } else {
+                    0x24
+                };
+                buf[off] = (r.wrapping_mul(7) & 0xFF) as u8;
+                buf[off + 1] = stripe;
+                buf[off + 2] = (x.wrapping_mul(11) & 0xFF) as u8;
+                buf[off + 3] = 0xFF;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn hybrid_encoder_and_compositor_resize_grow_shrink_preserve_exact_pixels() {
+        let cfg = HybridConfig {
+            enable_video_routing: false,
+            ..HybridConfig::default()
+        };
+        let mut enc = HybridEncoder::new(192, 128, PixelFormat::Bgra8, cfg).unwrap();
+        let mut comp = Compositor::new(192, 128, PixelFormat::Bgra8).unwrap();
+
+        let f0 = make_pattern(192, 128, 0);
+        let p0 = enc
+            .encode_frame(FrameView::new(&f0, 192, 128, PixelFormat::Bgra8).unwrap(), &[])
+            .unwrap();
+        apply_frame_plan(&mut comp, p0).unwrap();
+        assert_eq!(comp.framebuffer(), f0.as_slice());
+
+        // Grow to 320x256 -> must emit full keyframe with zero blits and exact parity.
+        enc.resize(320, 256).unwrap();
+        comp.resize(320, 256).unwrap();
+        assert_eq!((enc.width(), enc.height()), (320, 256));
+        assert_eq!((comp.width(), comp.height()), (320, 256));
+
+        let f1 = make_pattern(320, 256, 0);
+        let p1 = enc
+            .encode_frame(FrameView::new(&f1, 320, 256, PixelFormat::Bgra8).unwrap(), &[])
+            .unwrap();
+        let FramePlan::Update(u1) = p1 else {
+            panic!("first frame after resize must not be Idle");
+        };
+        assert!(u1.blits().is_empty(), "post-resize keyframe must not emit BlitOps");
+        apply_frame_plan(&mut comp, p1).unwrap();
+        assert_eq!(comp.framebuffer(), f1.as_slice());
+
+        // Subsequent scroll on resized canvas emits BlitOp and matches bit-exact.
+        let f2 = make_pattern(320, 256, 32);
+        let p2 = enc
+            .encode_frame(FrameView::new(&f2, 320, 256, PixelFormat::Bgra8).unwrap(), &[])
+            .unwrap();
+        apply_frame_plan(&mut comp, p2).unwrap();
+        assert_eq!(comp.framebuffer(), f2.as_slice());
+
+        // Shrink to 128x128 -> zero stale history or prev_frame corruption.
+        enc.resize(128, 128).unwrap();
+        comp.resize(128, 128).unwrap();
+        let f3 = make_pattern(128, 128, 16);
+        let p3 = enc
+            .encode_frame(FrameView::new(&f3, 128, 128, PixelFormat::Bgra8).unwrap(), &[])
+            .unwrap();
+        apply_frame_plan(&mut comp, p3).unwrap();
+        assert_eq!(comp.framebuffer(), f3.as_slice());
     }
 }

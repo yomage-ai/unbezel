@@ -218,8 +218,19 @@ static int32_t resolve_display_filter(
         return UNBEZEL_SCK_ERROR;
     }
 
+    NSMutableArray<SCWindow *> *excluded_windows = [NSMutableArray array];
+    pid_t self_pid = getpid();
+    for (SCWindow *w in shareable_content.windows) {
+        if (w.owningApplication != nil &&
+            w.owningApplication.processID == self_pid &&
+            w.title != nil &&
+            [w.title isEqualToString:@"Unbezel Privacy Curtain"]) {
+            [excluded_windows addObject:w];
+        }
+    }
+
     SCContentFilter *filter =
-        [[SCContentFilter alloc] initWithDisplay:target_display excludingWindows:@[]];
+        [[SCContentFilter alloc] initWithDisplay:target_display excludingWindows:excluded_windows];
     if (filter == nil) {
         write_err(err_buf, err_buf_len, "SCContentFilter initWithDisplay failed");
         return UNBEZEL_SCK_ERROR;
@@ -253,6 +264,12 @@ static void invalidate_cached_filter(SCContentFilter * _Nullable failed_filter) 
         cache.cachedAtNs = 0;
     }
     [cache.lock unlock];
+}
+
+void unbezel_mac_sck_invalidate_filter_cache(void) {
+    if (@available(macOS 14.0, *)) {
+        invalidate_cached_filter(nil);
+    }
 }
 
 static int32_t encode_cgimage_png(

@@ -552,13 +552,39 @@ pub fn encode_hybrid_blits(blits: &[HybridBlitOp], out: &mut Vec<u8>) -> StreamR
 }
 
 /// Decodes exact RFC §4.3 packed 16-byte `BlitOp` records and applies them to `compositor`.
+///
+/// Pre-validates every `BlitOp`'s source and destination bounds against `compositor` before
+/// mutating a single pixel so an out-of-bounds record (e.g. after a dropped resolution-change
+/// announcement) leaves the clean framebuffer completely untouched.
 pub fn decode_and_apply_hybrid_blits(
     payload: &[u8],
     compositor: &mut Compositor,
 ) -> StreamResult<usize> {
-    let iter = BlitOpIter::new(payload)?;
+    let fb_w = compositor.width();
+    let fb_h = compositor.height();
+    for proto_op in BlitOpIter::new(payload)? {
+        let op = HybridBlitOp::from(proto_op);
+        let w = u32::from(op.width);
+        let h = u32::from(op.height);
+        if w > 0
+            && h > 0
+            && (u32::from(op.src_x).saturating_add(w) > fb_w
+                || u32::from(op.src_y).saturating_add(h) > fb_h
+                || u32::from(op.dst_x).saturating_add(w) > fb_w
+                || u32::from(op.dst_y).saturating_add(h) > fb_h)
+        {
+            return Err(StreamError::Compositor(
+                unbezel_stream_hybrid::compositor::CompositorError::BlitOutOfBounds {
+                    op,
+                    fb_w,
+                    fb_h,
+                },
+            ));
+        }
+    }
+
     let mut count = 0usize;
-    for proto_op in iter {
+    for proto_op in BlitOpIter::new(payload)? {
         compositor.apply_blit(HybridBlitOp::from(proto_op))?;
         count += 1;
     }
@@ -629,26 +655,48 @@ pub fn split_encoded_tiles_into_batches(
 
 /// Decodes packed RFC §4.4 `[12B DamageTileHeader | tile_bytes]*` records and applies
 /// each lossless patch directly onto `compositor`.
+///
+/// Pre-validates record framing and every tile's rectangle bounds against `compositor` before
+/// mutating a single pixel so an out-of-bounds post-resize packet leaves the clean framebuffer
+/// completely frozen until `REQUEST_KEYFRAME` resynchronizes geometry.
 pub fn decode_and_apply_hybrid_tiles(
     payload: &[u8],
     compositor: &mut Compositor,
 ) -> StreamResult<usize> {
-    let mut pos = 0usize;
-    let mut count = 0usize;
-    while pos < payload.len() {
-        if payload.len() - pos < DAMAGE_TILE_HEADER_LEN {
+    let fb_w = compositor.width();
+    let fb_h = compositor.height();
+    let mut scan = 0usize;
+    while scan < payload.len() {
+        if payload.len() - scan < DAMAGE_TILE_HEADER_LEN {
             return Err(StreamError::CorruptPayload(
                 "truncated DamageTileHeader in DamageTile payload",
             ));
         }
-        let proto_hdr = decode_damage_tile_header(&payload[pos..pos + DAMAGE_TILE_HEADER_LEN])?;
-        pos += DAMAGE_TILE_HEADER_LEN;
+        let proto_hdr = decode_damage_tile_header(&payload[scan..scan + DAMAGE_TILE_HEADER_LEN])?;
+        scan += DAMAGE_TILE_HEADER_LEN;
         let data_len = usize::from(proto_hdr.payload_len);
-        if payload.len() - pos < data_len {
+        if payload.len() - scan < data_len {
             return Err(StreamError::CorruptPayload(
                 "truncated tile data bytes in DamageTile payload",
             ));
         }
+        let rect = HybridDamageTileHeader::from(proto_hdr).rect();
+        if rect.is_empty() || rect.right() > fb_w || rect.bottom() > fb_h {
+            return Err(StreamError::Compositor(
+                unbezel_stream_hybrid::compositor::CompositorError::Codec(
+                    unbezel_stream_hybrid::codec::CodecError::OutOfBounds { rect, fb_w, fb_h },
+                ),
+            ));
+        }
+        scan += data_len;
+    }
+
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < payload.len() {
+        let proto_hdr = decode_damage_tile_header(&payload[pos..pos + DAMAGE_TILE_HEADER_LEN])?;
+        pos += DAMAGE_TILE_HEADER_LEN;
+        let data_len = usize::from(proto_hdr.payload_len);
         let tile_data = &payload[pos..pos + data_len];
         pos += data_len;
         compositor.apply_damage_tile(HybridDamageTileHeader::from(proto_hdr), tile_data)?;

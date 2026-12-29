@@ -12,7 +12,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
     let lib_path = out_dir.join("libunbezel_mac_sck.a");
     let mut objects = Vec::new();
-    for name in ["mac_sck", "mac_file_promise"] {
+    for name in ["mac_sck", "mac_file_promise", "mac_curtain"] {
         println!("cargo:rerun-if-changed=src/{name}.m");
         let src_path = manifest_dir.join("src").join(format!("{name}.m"));
         let obj_path = out_dir.join(format!("{name}.o"));
@@ -59,8 +59,10 @@ fn main() {
     println!("cargo:rustc-link-lib=static=unbezel_mac_sck");
     for framework in [
         "AppKit",
+        "Carbon",
         "ScreenCaptureKit",
         "CoreGraphics",
+        "IOKit",
         "ImageIO",
         "CoreFoundation",
         "Foundation",

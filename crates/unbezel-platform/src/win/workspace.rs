@@ -1,0 +1,1062 @@
+//! Windows native workspace primitives: display wake (`SetThreadExecutionState`), screen lock
+//! (`LockWorkStation`), global shortcuts (`RegisterHotKey` on a dedicated pump thread), privacy
+//! curtain (`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` + physical `Esc×3` hook), and
+//! adaptive display profile negotiation (`EnumDisplaySettingsExW` / `ChangeDisplaySettingsExW`).
+
+#![allow(unsafe_code, clippy::cast_possible_wrap)]
+
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    os::windows::ffi::OsStrExt,
+    ptr,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+use windows_sys::Win32::{
+    Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{
+        BeginPaint, CDS_TEST, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ChangeDisplaySettingsExW,
+        CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DEVMODEW,
+        DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE,
+        DISPLAY_DEVICEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+        DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, ENUM_CURRENT_SETTINGS,
+        EndPaint, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsExW, FF_SWISS, FW_MEDIUM, FillRect,
+        GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+        SelectObject, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+    },
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    UI::{
+        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+            MOUSEEVENTF_MOVE, MOUSEINPUT, RegisterHotKey, SendInput, UnregisterHotKey, VK_ESCAPE,
+        },
+        WindowsAndMessaging::{
+            CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+            GetMessageW, GetSystemMetrics, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+            MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, SetWindowsHookExW, ShowWindow,
+            TranslateMessage, UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE,
+            WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_PAINT,
+            WM_QUIT, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+        },
+    },
+};
+
+use crate::{
+    display_profile::{DisplayModeInfo, MIN_SAFE_DISPLAY_HEIGHT, MIN_SAFE_DISPLAY_WIDTH},
+    keymap_win::keycode_to_win_vk,
+    privacy::{PrivacyEscapeCallback, TripleEscTracker},
+    shortcut::{
+        GlobalShortcut, GlobalShortcutCallback, GlobalShortcutEvent, GlobalShortcutId,
+        ShortcutModifiers, current_timestamp_ms,
+    },
+};
+
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+const WM_UNBEZEL_HOTKEY_CMD: u32 = WM_APP + 0x41;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn LockWorkStation() -> i32;
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+// ============================================================================
+// 1. Remote Display Wake (SetThreadExecutionState + zero-delta wake pulse)
+// ============================================================================
+
+pub(crate) fn wake_display() -> Result<(), String> {
+    // SAFETY: One-shot `SetThreadExecutionState` (without `ES_CONTINUOUS`) resets display & system
+    // idle timers cleanly without permanently inhibiting power management.
+    unsafe {
+        let prev = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        if prev == 0 {
+            return Err(format!(
+                "SetThreadExecutionState failed (win32 error {})",
+                GetLastError()
+            ));
+        }
+
+        // Emit a zero-delta relative pointer move so monitors powered off via idle timeout wake
+        // immediately without displacing the cursor or injecting any keystrokes.
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let _ = SendInput(1, &raw const input, std::mem::size_of::<INPUT>() as i32);
+        Ok(())
+    }
+}
+
+// ============================================================================
+// 2. Lock Screen (LockWorkStation)
+// ============================================================================
+
+pub(crate) fn lock_screen() -> Result<(), String> {
+    // SAFETY: Standard Win32 session lock call.
+    unsafe {
+        if LockWorkStation() == 0 {
+            return Err(format!(
+                "LockWorkStation failed (win32 error {})",
+                GetLastError()
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// 3. Global Shortcuts (Dedicated RegisterHotKey message-pump thread)
+// ============================================================================
+
+enum HotkeyCmd {
+    Register {
+        os_id: i32,
+        id: GlobalShortcutId,
+        shortcut: GlobalShortcut,
+        mods: u32,
+        vk: u32,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    Unregister {
+        os_id: i32,
+        reply: mpsc::SyncSender<()>,
+    },
+    UnregisterAll {
+        reply: mpsc::SyncSender<()>,
+    },
+}
+
+struct HotkeyThreadState {
+    hwnd: usize,
+    thread_id: u32,
+    cmd_tx: mpsc::Sender<HotkeyCmd>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for HotkeyThreadState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HotkeyThreadState")
+            .field("thread_id", &self.thread_id)
+            .finish_non_exhaustive()
+    }
+}
+
+static NEXT_WIN_HOTKEY_ID: AtomicI32 = AtomicI32::new(1);
+
+pub(crate) struct WinHotkeyBackend {
+    callback: GlobalShortcutCallback,
+    worker: Option<HotkeyThreadState>,
+    id_to_os: HashMap<GlobalShortcutId, i32>,
+}
+
+impl std::fmt::Debug for WinHotkeyBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinHotkeyBackend")
+            .field("registered_count", &self.id_to_os.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn modifiers_to_win(m: ShortcutModifiers) -> u32 {
+    let mut flags = MOD_NOREPEAT;
+    if m.alt {
+        flags |= MOD_ALT;
+    }
+    if m.ctrl {
+        flags |= MOD_CONTROL;
+    }
+    if m.shift {
+        flags |= MOD_SHIFT;
+    }
+    if m.meta {
+        flags |= MOD_WIN;
+    }
+    flags
+}
+
+impl WinHotkeyBackend {
+    pub(crate) fn new(callback: GlobalShortcutCallback) -> Self {
+        Self {
+            callback,
+            worker: None,
+            id_to_os: HashMap::new(),
+        }
+    }
+
+    fn ensure_worker(&mut self) -> Result<&HotkeyThreadState, String> {
+        if let Some(ref w) = self.worker {
+            return Ok(w);
+        }
+        let (cmd_tx, cmd_rx) = mpsc::channel::<HotkeyCmd>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(usize, u32), String>>(1);
+        let cb = Arc::clone(&self.callback);
+
+        let join = thread::Builder::new()
+            .name("unbezel-global-hotkey".to_owned())
+            .spawn(move || run_win_hotkey_loop(&cmd_rx, &ready_tx, &cb))
+            .map_err(|e| format!("failed to spawn Windows hotkey pump thread: {e}"))?;
+
+        let (hwnd, thread_id) = ready_rx
+            .recv()
+            .map_err(|_| "Windows hotkey pump thread exited during startup".to_owned())??;
+
+        self.worker = Some(HotkeyThreadState {
+            hwnd,
+            thread_id,
+            cmd_tx,
+            join: Some(join),
+        });
+        Ok(self.worker.as_ref().expect("worker just initialized"))
+    }
+
+    pub(crate) fn register(
+        &mut self,
+        id: GlobalShortcutId,
+        shortcut: GlobalShortcut,
+    ) -> Result<(), String> {
+        let Some((vk, _extended)) = keycode_to_win_vk(shortcut.key) else {
+            return Err(format!(
+                "key {:?} has no Windows virtual-key mapping",
+                shortcut.key
+            ));
+        };
+        let mods = modifiers_to_win(shortcut.modifiers);
+        let os_id = NEXT_WIN_HOTKEY_ID.fetch_add(1, Ordering::Relaxed);
+        let worker = self.ensure_worker()?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+
+        worker
+            .cmd_tx
+            .send(HotkeyCmd::Register {
+                os_id,
+                id,
+                shortcut,
+                mods,
+                vk: u32::from(vk),
+                reply: reply_tx,
+            })
+            .map_err(|_| "Windows hotkey pump thread stopped".to_owned())?;
+
+        // SAFETY: `hwnd` is a live message-only window owned by the worker thread.
+        unsafe {
+            let _ = PostMessageW(worker.hwnd as HWND, WM_UNBEZEL_HOTKEY_CMD, 0, 0);
+        }
+
+        let res = reply_rx
+            .recv()
+            .map_err(|_| "Windows hotkey pump thread dropped registration reply".to_owned())?;
+        if res.is_ok() {
+            self.id_to_os.insert(id, os_id);
+        }
+        res
+    }
+
+    pub(crate) fn unregister(&mut self, id: GlobalShortcutId) {
+        let Some(os_id) = self.id_to_os.remove(&id) else {
+            return;
+        };
+        if let Some(ref worker) = self.worker {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if worker
+                .cmd_tx
+                .send(HotkeyCmd::Unregister {
+                    os_id,
+                    reply: reply_tx,
+                })
+                .is_ok()
+            {
+                // SAFETY: `hwnd` is alive until `Drop` posts `WM_QUIT`.
+                unsafe {
+                    let _ = PostMessageW(worker.hwnd as HWND, WM_UNBEZEL_HOTKEY_CMD, 0, 0);
+                }
+                let _ = reply_rx.recv();
+            }
+        }
+    }
+
+    pub(crate) fn unregister_all(&mut self) {
+        self.id_to_os.clear();
+        if let Some(ref worker) = self.worker {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if worker
+                .cmd_tx
+                .send(HotkeyCmd::UnregisterAll { reply: reply_tx })
+                .is_ok()
+            {
+                // SAFETY: `hwnd` is alive until `Drop`.
+                unsafe {
+                    let _ = PostMessageW(worker.hwnd as HWND, WM_UNBEZEL_HOTKEY_CMD, 0, 0);
+                }
+                let _ = reply_rx.recv();
+            }
+        }
+    }
+}
+
+impl Drop for WinHotkeyBackend {
+    fn drop(&mut self) {
+        self.unregister_all();
+        if let Some(mut worker) = self.worker.take() {
+            // SAFETY: Posting `WM_QUIT` terminates the pump loop cleanly so `UnregisterHotKey`
+            // and `DestroyWindow` run on the owning thread.
+            unsafe {
+                let _ = PostThreadMessageW(worker.thread_id, WM_QUIT, 0, 0);
+            }
+            if let Some(join) = worker.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn hotkey_msg_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Standard default message forwarding for message-only helper window.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn run_win_hotkey_loop(
+    cmd_rx: &mpsc::Receiver<HotkeyCmd>,
+    ready_tx: &mpsc::SyncSender<Result<(usize, u32), String>>,
+    callback: &GlobalShortcutCallback,
+) {
+    // SAFETY: Creates a private `HWND_MESSAGE` window owned strictly by this pump thread.
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let class_name = to_wide_nul("UnbezelGlobalHotkeyPump");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(hotkey_msg_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: ptr::null_mut(),
+            hCursor: ptr::null_mut(),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        let _ = RegisterClassW(&raw const wc);
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        );
+        if hwnd.is_null() {
+            let err = GetLastError();
+            let _ = ready_tx.send(Err(format!(
+                "CreateWindowExW(HWND_MESSAGE) failed (win32 error {err})"
+            )));
+            return;
+        }
+        let tid = GetCurrentThreadId();
+        let _ = ready_tx.send(Ok((hwnd as usize, tid)));
+
+        let mut active: HashMap<i32, (GlobalShortcutId, GlobalShortcut)> = HashMap::new();
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_HOTKEY {
+                let os_id = msg.wParam as i32;
+                if let Some(&(id, shortcut)) = active.get(&os_id) {
+                    callback(GlobalShortcutEvent {
+                        id,
+                        shortcut,
+                        timestamp_ms: current_timestamp_ms(),
+                    });
+                }
+            } else if msg.message == WM_UNBEZEL_HOTKEY_CMD {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        HotkeyCmd::Register {
+                            os_id,
+                            id,
+                            shortcut,
+                            mods,
+                            vk,
+                            reply,
+                        } => {
+                            let ok = RegisterHotKey(hwnd, os_id, mods, vk);
+                            if ok != 0 {
+                                active.insert(os_id, (id, shortcut));
+                                let _ = reply.send(Ok(()));
+                            } else {
+                                let err = GetLastError();
+                                let _ = reply.send(Err(format!(
+                                    "Win32 RegisterHotKey conflict/failure (error {err})"
+                                )));
+                            }
+                        }
+                        HotkeyCmd::Unregister { os_id, reply } => {
+                            active.remove(&os_id);
+                            let _ = UnregisterHotKey(hwnd, os_id);
+                            let _ = reply.send(());
+                        }
+                        HotkeyCmd::UnregisterAll { reply } => {
+                            for os_id in active.keys().copied() {
+                                let _ = UnregisterHotKey(hwnd, os_id);
+                            }
+                            active.clear();
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+            } else {
+                let _ = TranslateMessage(&raw const msg);
+                let _ = DispatchMessageW(&raw const msg);
+            }
+        }
+
+        for os_id in active.keys().copied() {
+            let _ = UnregisterHotKey(hwnd, os_id);
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+// ============================================================================
+// 4. Privacy Curtain (WDA_EXCLUDEFROMCAPTURE + click-through + Esc×3 hook)
+// ============================================================================
+
+struct WinCurtainShared {
+    hint_wide: Vec<u16>,
+    curtain_hwnd: AtomicU32,
+    tracker: Mutex<TripleEscTracker>,
+    on_escape: PrivacyEscapeCallback,
+    escaped: AtomicBool,
+}
+
+static WIN_CURTAIN_SHARED: OnceLock<Mutex<Option<Arc<WinCurtainShared>>>> = OnceLock::new();
+
+fn win_curtain_slot() -> &'static Mutex<Option<Arc<WinCurtainShared>>> {
+    WIN_CURTAIN_SHARED.get_or_init(|| Mutex::new(None))
+}
+
+unsafe extern "system" fn curtain_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Standard Win32 `WM_PAINT`/`WM_DESTROY` handler for the privacy curtain window.
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &raw mut ps);
+                if !hdc.is_null() {
+                    let mut rc: RECT = std::mem::zeroed();
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(
+                        hwnd,
+                        &raw mut rc,
+                    );
+                    // Obsidian dark (#0D0F14 -> BGR 0x0014_0F0D).
+                    let brush = CreateSolidBrush(0x0014_0F0D);
+                    if !brush.is_null() {
+                        FillRect(hdc, &raw const rc, brush);
+                        DeleteObject(brush);
+                    }
+
+                    let font_face = to_wide_nul("Segoe UI");
+                    let font = CreateFontW(
+                        -24,
+                        0,
+                        0,
+                        0,
+                        FW_MEDIUM as i32,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET as u32,
+                        OUT_DEFAULT_PRECIS as u32,
+                        CLIP_DEFAULT_PRECIS as u32,
+                        CLEARTYPE_QUALITY as u32,
+                        (DEFAULT_PITCH | FF_SWISS) as u32,
+                        font_face.as_ptr(),
+                    );
+                    let old_font = if font.is_null() {
+                        ptr::null_mut()
+                    } else {
+                        SelectObject(hdc, font)
+                    };
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                    SetTextColor(hdc, 0x00F2_E3DC);
+
+                    let hint = {
+                        let guard = win_curtain_slot()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.as_ref().map(|s| s.hint_wide.clone())
+                    };
+                    if let Some(wide) = hint {
+                        let text_len = wide.len().saturating_sub(1) as i32;
+                        DrawTextW(
+                            hdc,
+                            wide.as_ptr(),
+                            text_len,
+                            &raw mut rc,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    }
+
+                    if !old_font.is_null() {
+                        SelectObject(hdc, old_font);
+                    }
+                    if !font.is_null() {
+                        DeleteObject(font);
+                    }
+                }
+                EndPaint(hwnd, &raw const ps);
+                0
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+unsafe extern "system" fn curtain_esc_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: Standard `WH_KEYBOARD_LL` callback inspecting `KBDLLHOOKSTRUCT` read-only.
+    unsafe {
+        if code >= 0 && (wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN) {
+            let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let is_injected = (kb.flags & LLKHF_INJECTED) != 0;
+            if !is_injected && kb.vkCode == u32::from(VK_ESCAPE) {
+                let triggered = {
+                    let guard = win_curtain_slot()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.as_ref().and_then(|shared| {
+                        let mut tracker = shared
+                            .tracker
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if tracker.record_press(Instant::now())
+                            && !shared.escaped.swap(true, Ordering::AcqRel)
+                        {
+                            Some((
+                                shared.curtain_hwnd.load(Ordering::Acquire),
+                                Arc::clone(&shared.on_escape),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some((hwnd_raw, on_escape)) = triggered {
+                    if hwnd_raw != 0 {
+                        let _ = PostMessageW(hwnd_raw as usize as HWND, WM_CLOSE, 0, 0);
+                    }
+                    on_escape();
+                }
+            }
+        }
+        CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct WinPrivacyCurtain {
+    hwnd: usize,
+    thread_id: u32,
+    join: Option<JoinHandle<()>>,
+    torn_down: bool,
+}
+
+impl WinPrivacyCurtain {
+    pub(crate) fn enable(
+        hint: &str,
+        on_escape: PrivacyEscapeCallback,
+    ) -> Result<Self, String> {
+        let shared = Arc::new(WinCurtainShared {
+            hint_wide: to_wide_nul(hint),
+            curtain_hwnd: AtomicU32::new(0),
+            tracker: Mutex::new(TripleEscTracker::default()),
+            on_escape,
+            escaped: AtomicBool::new(false),
+        });
+        {
+            let mut slot = win_curtain_slot()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(Arc::clone(&shared));
+        }
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(usize, u32), String>>(1);
+        let shared_thread = Arc::clone(&shared);
+        let join = thread::Builder::new()
+            .name("unbezel-privacy-curtain".to_owned())
+            .spawn(move || run_win_curtain_thread(&shared_thread, &ready_tx))
+            .map_err(|e| format!("failed to spawn Windows privacy curtain thread: {e}"))?;
+
+        match ready_rx.recv() {
+            Ok(Ok((hwnd, thread_id))) => Ok(Self {
+                hwnd,
+                thread_id,
+                join: Some(join),
+                torn_down: false,
+            }),
+            Ok(Err(err)) => {
+                let _ = join.join();
+                let mut slot = win_curtain_slot()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *slot = None;
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join.join();
+                let mut slot = win_curtain_slot()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *slot = None;
+                Err("Windows privacy curtain thread terminated before ready".to_owned())
+            }
+        }
+    }
+
+    pub(crate) fn teardown(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        // SAFETY: Signals the curtain window/thread to close and waits for complete teardown.
+        unsafe {
+            if self.hwnd != 0 {
+                let _ = PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
+            }
+            if self.thread_id != 0 {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            }
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        let mut slot = win_curtain_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = None;
+    }
+}
+
+impl Drop for WinPrivacyCurtain {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+fn run_win_curtain_thread(
+    shared: &Arc<WinCurtainShared>,
+    ready_tx: &mpsc::SyncSender<Result<(usize, u32), String>>,
+) {
+    // SAFETY: Owns the curtain window and low-level Esc hook strictly on this dedicated GUI thread.
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let class_name = to_wide_nul("UnbezelPrivacyCurtainWindow");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(curtain_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: ptr::null_mut(),
+            hCursor: ptr::null_mut(),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        let _ = RegisterClassW(&raw const wc);
+
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+
+        let title = to_wide_nul("Unbezel Privacy Curtain");
+        let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            vx,
+            vy,
+            vw,
+            vh,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        );
+        if hwnd.is_null() {
+            let err = GetLastError();
+            let _ = ready_tx.send(Err(format!(
+                "CreateWindowExW for privacy curtain failed (win32 error {err})"
+            )));
+            return;
+        }
+
+        // CRITICAL: Exclude the curtain from DXGI / WGC / GDI screen capture BEFORE showing it.
+        // If the OS build rejects `WDA_EXCLUDEFROMCAPTURE` (pre-Win10 2004), abort immediately so
+        // we never blind the remote desktop stream.
+        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
+            let err = GetLastError();
+            let _ = DestroyWindow(hwnd);
+            let _ = ready_tx.send(Err(format!(
+                "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed (win32 error {err})"
+            )));
+            return;
+        }
+
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = UpdateWindow(hwnd);
+
+        shared.curtain_hwnd.store(hwnd as usize as u32, Ordering::Release);
+        let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(curtain_esc_hook), hinst, 0);
+        let tid = GetCurrentThreadId();
+        let _ = ready_tx.send(Ok((hwnd as usize, tid)));
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) > 0 {
+            let _ = TranslateMessage(&raw const msg);
+            let _ = DispatchMessageW(&raw const msg);
+        }
+
+        if !hook.is_null() {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+// ============================================================================
+// 5. Adaptive Display Profile Negotiation (EnumDisplaySettingsExW / ChangeDisplaySettingsExW)
+// ============================================================================
+
+#[derive(Clone)]
+pub(crate) struct WinSavedDisplayMode {
+    device_name: Vec<u16>,
+    original_devmode: DEVMODEW,
+}
+
+impl std::fmt::Debug for WinSavedDisplayMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinSavedDisplayMode")
+            .field("width", &self.original_devmode.dmPelsWidth)
+            .field("height", &self.original_devmode.dmPelsHeight)
+            .field("hz", &self.original_devmode.dmDisplayFrequency)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WinSavedDisplayMode {
+    pub(crate) fn restore(self) -> Result<(), String> {
+        // SAFETY: Applies the exact original `DEVMODEW` previously captured from Windows.
+        unsafe {
+            let dev_ptr = if self.device_name.is_empty() {
+                ptr::null()
+            } else {
+                self.device_name.as_ptr()
+            };
+            let rc = ChangeDisplaySettingsExW(
+                dev_ptr,
+                &raw const self.original_devmode,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+            );
+            if rc != DISP_CHANGE_SUCCESSFUL {
+                return Err(format!(
+                    "ChangeDisplaySettingsExW restore failed (DISP_CHANGE={rc})"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn resolve_win_display_device(display_id: u32) -> Result<(u32, Vec<u16>), String> {
+    // SAFETY: Standard read-only `EnumDisplayDevicesW` enumeration.
+    unsafe {
+        let mut attached: Vec<(bool, Vec<u16>)> = Vec::new();
+        let mut idx = 0u32;
+        loop {
+            let mut dd: DISPLAY_DEVICEW = std::mem::zeroed();
+            dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            if EnumDisplayDevicesW(ptr::null(), idx, &raw mut dd, 0) == 0 {
+                break;
+            }
+            idx += 1;
+            if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 {
+                continue;
+            }
+            let is_primary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+            let nul_pos = dd
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dd.DeviceName.len());
+            let mut wide = dd.DeviceName[..nul_pos].to_vec();
+            wide.push(0);
+            attached.push((is_primary, wide));
+        }
+
+        if attached.is_empty() {
+            return Err("no attached Windows display devices found".to_owned());
+        }
+        if display_id == 0 {
+            if let Some((i, (_, name))) = attached.iter().enumerate().find(|(_, (p, _))| *p) {
+                return Ok((i as u32, name.clone()));
+            }
+            return Ok((0, attached[0].1.clone()));
+        }
+        let target_idx = (display_id as usize).saturating_sub(1);
+        attached
+            .get(target_idx)
+            .map(|(_, name)| (display_id, name.clone()))
+            .ok_or_else(|| format!("Windows display_id {display_id} out of range"))
+    }
+}
+
+fn query_device_dpi_scale(device_name: &[u16]) -> f32 {
+    struct Probe<'a> {
+        target: &'a [u16],
+        scale: f32,
+    }
+
+    unsafe extern "system" fn visit(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> i32 {
+        // SAFETY: `EnumDisplayMonitors` supplies valid monitor handle and calls synchronously.
+        unsafe {
+            let probe = &mut *(data as *mut Probe<'_>);
+            let mut info: MONITORINFOEXW = std::mem::zeroed();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(monitor, (&raw mut info.monitorInfo)) != 0 {
+                let nul_pos = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                let target_no_nul = probe.target.strip_suffix(&[0]).unwrap_or(probe.target);
+                if &info.szDevice[..nul_pos] == target_no_nul {
+                    let (mut dx, mut dy) = (96u32, 96u32);
+                    if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dx, &raw mut dy) >= 0 {
+                        probe.scale = (dx as f32 / 96.0).clamp(1.0, 4.0);
+                    }
+                    return 0;
+                }
+            }
+            1
+        }
+    }
+
+    let mut probe = Probe {
+        target: device_name,
+        scale: 1.0,
+    };
+    // SAFETY: `probe` outlives the synchronous monitor enumeration.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            ptr::null_mut(),
+            ptr::null(),
+            Some(visit),
+            (&raw mut probe) as LPARAM,
+        );
+    }
+    probe.scale
+}
+
+fn devmode_to_info(dm: &DEVMODEW, scale: f32, mode_index: usize) -> DisplayModeInfo {
+    let px_w = dm.dmPelsWidth;
+    let px_h = dm.dmPelsHeight;
+    let safe_scale = scale.clamp(1.0, 4.0);
+    let log_w = ((px_w as f32) / safe_scale).round().max(1.0) as u32;
+    let log_h = ((px_h as f32) / safe_scale).round().max(1.0) as u32;
+    DisplayModeInfo {
+        logical_width: log_w,
+        logical_height: log_h,
+        pixel_width: px_w,
+        pixel_height: px_h,
+        scale_factor: safe_scale,
+        refresh_hz: f64::from(dm.dmDisplayFrequency),
+        usable_for_desktop: dm.dmBitsPerPel >= 24
+            && px_w >= MIN_SAFE_DISPLAY_WIDTH
+            && px_h >= MIN_SAFE_DISPLAY_HEIGHT,
+        mode_index,
+    }
+}
+
+pub(crate) fn list_display_modes(display_id: u32) -> Result<Vec<DisplayModeInfo>, String> {
+    let (_, _, modes) = query_display_modes_and_current(display_id)?;
+    Ok(modes)
+}
+
+pub(crate) fn query_display_modes_and_current(
+    display_id: u32,
+) -> Result<(u32, DisplayModeInfo, Vec<DisplayModeInfo>), String> {
+    let (resolved_id, device_name) = resolve_win_display_device(display_id)?;
+    let scale = query_device_dpi_scale(&device_name);
+
+    // SAFETY: Standard read-only `EnumDisplaySettingsExW` queries.
+    unsafe {
+        let mut current_dm: DEVMODEW = std::mem::zeroed();
+        current_dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsExW(
+            device_name.as_ptr(),
+            ENUM_CURRENT_SETTINGS,
+            &raw mut current_dm,
+            0,
+        ) == 0
+        {
+            return Err("EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS) failed".to_owned());
+        }
+        let current = devmode_to_info(&current_dm, scale, usize::MAX);
+        let cur_bpp = current_dm.dmBitsPerPel;
+        let cur_orient = current_dm.Anonymous1.Anonymous2.dmDisplayOrientation;
+
+        let mut modes = Vec::new();
+        let mut i = 0u32;
+        loop {
+            let mut dm: DEVMODEW = std::mem::zeroed();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsExW(device_name.as_ptr(), i, &raw mut dm, 0) == 0 {
+                break;
+            }
+            let same_orient = dm.Anonymous1.Anonymous2.dmDisplayOrientation == cur_orient;
+            if dm.dmBitsPerPel == cur_bpp && same_orient {
+                let info = devmode_to_info(&dm, scale, i as usize);
+                if info.usable_for_desktop
+                    && info.logical_width >= MIN_SAFE_DISPLAY_WIDTH
+                    && info.logical_height >= MIN_SAFE_DISPLAY_HEIGHT
+                {
+                    modes.push(info);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+
+        Ok((resolved_id, current, modes))
+    }
+}
+
+pub(crate) fn apply_display_mode(
+    display_id: u32,
+    mode_index: usize,
+) -> Result<WinSavedDisplayMode, String> {
+    let (_, device_name) = resolve_win_display_device(display_id)?;
+
+    // SAFETY: Captures exact original `DEVMODEW`, queries target mode by index, validates via
+    // `CDS_TEST` first, and applies dynamically (without `CDS_UPDATEREGISTRY`) so hard crashes
+    // never leave persistent registry overrides.
+    unsafe {
+        let mut orig_dm: DEVMODEW = std::mem::zeroed();
+        orig_dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsExW(
+            device_name.as_ptr(),
+            ENUM_CURRENT_SETTINGS,
+            &raw mut orig_dm,
+            0,
+        ) == 0
+        {
+            return Err("EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS) failed".to_owned());
+        }
+
+        let mut target_dm: DEVMODEW = std::mem::zeroed();
+        target_dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsExW(device_name.as_ptr(), mode_index as u32, &raw mut target_dm, 0)
+            == 0
+        {
+            return Err(format!(
+                "EnumDisplaySettingsExW failed for mode_index {mode_index}"
+            ));
+        }
+        target_dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+
+        let test_rc = ChangeDisplaySettingsExW(
+            device_name.as_ptr(),
+            &raw const target_dm,
+            ptr::null_mut(),
+            CDS_TEST,
+            ptr::null(),
+        );
+        if test_rc != DISP_CHANGE_SUCCESSFUL {
+            return Err(format!(
+                "ChangeDisplaySettingsExW(CDS_TEST) rejected mode {mode_index} (DISP_CHANGE={test_rc})"
+            ));
+        }
+
+        let apply_rc = ChangeDisplaySettingsExW(
+            device_name.as_ptr(),
+            &raw const target_dm,
+            ptr::null_mut(),
+            0,
+            ptr::null(),
+        );
+        if apply_rc != DISP_CHANGE_SUCCESSFUL {
+            return Err(format!(
+                "ChangeDisplaySettingsExW failed for mode {mode_index} (DISP_CHANGE={apply_rc})"
+            ));
+        }
+
+        Ok(WinSavedDisplayMode {
+            device_name,
+            original_devmode: orig_dm,
+        })
+    }
+}

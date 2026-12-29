@@ -5,11 +5,14 @@
 pub mod capture;
 mod desktop;
 pub use desktop::{DesktopGeometry, query_desktop};
+pub mod display_profile;
 pub mod error;
 pub mod keymap_mac;
 pub mod keymap_win;
 pub mod latency;
 pub mod mock;
+pub mod privacy;
+pub mod shortcut;
 pub mod traits;
 pub mod win_elevated;
 
@@ -19,12 +22,26 @@ pub mod win;
 #[cfg(target_os = "macos")]
 pub mod mac;
 
+pub use display_profile::{
+    DEFAULT_MAX_ASPECT_ERROR, DEFAULT_MAX_SIZE_ERROR, DisplayModeInfo, DisplayProfileChange,
+    DisplayProfileGuard, DisplayProfileTarget, MIN_SAFE_DISPLAY_HEIGHT, MIN_SAFE_DISPLAY_WIDTH,
+    list_display_modes, negotiate_display_profile, restore_display_profile,
+    select_best_display_mode,
+};
 pub use error::PlatformError;
 pub use latency::{
     CaptureDiagnostics, HookDispatcher, HookLatencySnapshot, HookLatencyTracker,
     InjectorDiagnostics,
 };
 pub use mock::MockPlatform;
+pub use privacy::{
+    DEFAULT_TRIPLE_ESC_WINDOW, PRIVACY_CURTAIN_HINT, PrivacyCurtainConfig, PrivacyCurtainGuard,
+    PrivacyEscapeCallback, TripleEscTracker, lock_screen, wake_display,
+};
+pub use shortcut::{
+    GlobalShortcut, GlobalShortcutCallback, GlobalShortcutEvent, GlobalShortcutId,
+    GlobalShortcutManager, ShortcutModifiers, ShortcutRegisterOutcome,
+};
 pub use traits::{
     ClipboardBackend, CustomCommandSupport, EdgeCatcher, EncodedVideoCodec, EncodedVideoFrame,
     EncodedVideoStreamConfig, EncodedVideoStreamHandle, EncodedVideoStreamInfo, InputCapture,

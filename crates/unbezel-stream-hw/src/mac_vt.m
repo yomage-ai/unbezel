@@ -3624,8 +3624,25 @@ API_AVAILABLE(macos(12.3))
 @property (nonatomic, strong, nullable) UnbezelSckStreamDelegate *delegate;
 @property (nonatomic, strong, nullable) UnbezelSckRingState *state;
 @property (nonatomic, strong, nullable) dispatch_queue_t sampleQueue;
+@property (nonatomic, assign) CGDirectDisplayID displayID;
+@property (nonatomic, strong, nullable) id curtainObserver;
 @property (nonatomic, assign) BOOL audioOutputAdded;
 @end
+
+API_AVAILABLE(macos(12.3))
+static NSArray<SCWindow *> *unbezel_sck_curtain_windows(SCShareableContent *shareable) {
+    NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+    pid_t self_pid = getpid();
+    for (SCWindow *w in shareable.windows) {
+        if (w.owningApplication != nil &&
+            w.owningApplication.processID == self_pid &&
+            w.title != nil &&
+            [w.title isEqualToString:@"Unbezel Privacy Curtain"]) {
+            [excluded addObject:w];
+        }
+    }
+    return excluded;
+}
 
 API_AVAILABLE(macos(12.3))
 @implementation UnbezelSckCaptureHandle
@@ -3737,8 +3754,9 @@ int32_t unbezel_sck_stream_start(
                 return UNBEZEL_VT_INVALID_ARG;
             }
 
+            NSArray<SCWindow *> *excluded_windows = unbezel_sck_curtain_windows(shareable);
             SCContentFilter *filter =
-                [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+                [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded_windows];
             if (filter == nil) {
                 write_err(err_buf, err_buf_len, "SCContentFilter initWithDisplay failed");
                 return UNBEZEL_VT_ERROR;
@@ -3860,7 +3878,61 @@ int32_t unbezel_sck_stream_start(
             handle.delegate = delegate;
             handle.state = ring_state;
             handle.sampleQueue = sample_queue;
+            handle.displayID = target.displayID;
             handle.audioOutputAdded = audio_added;
+
+            __weak UnbezelSckCaptureHandle *weak_handle = handle;
+            handle.curtainObserver = [[NSNotificationCenter defaultCenter]
+                addObserverForName:@"UnbezelPrivacyCurtainDidChange"
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification * _Nonnull note) {
+                            (void)note;
+                            UnbezelSckCaptureHandle *strong_handle = weak_handle;
+                            if (strong_handle == nil || strong_handle.stream == nil) {
+                                return;
+                            }
+                            CGDirectDisplayID target_did = strong_handle.displayID;
+                            [SCShareableContent
+                                getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:YES
+                                                         completionHandler:^(
+                                                             SCShareableContent * _Nullable latest,
+                                                             NSError * _Nullable err
+                                                         ) {
+                                                             (void)err;
+                                                             UnbezelSckCaptureHandle *h2 = weak_handle;
+                                                             if (h2 == nil || h2.stream == nil || latest == nil) {
+                                                                 return;
+                                                             }
+                                                             SCDisplay *disp = nil;
+                                                             for (SCDisplay *d in latest.displays) {
+                                                                 if (d.displayID == target_did) {
+                                                                     disp = d;
+                                                                     break;
+                                                                 }
+                                                             }
+                                                             if (disp == nil) {
+                                                                 disp = latest.displays.firstObject;
+                                                             }
+                                                             if (disp == nil) {
+                                                                 return;
+                                                             }
+                                                             NSArray<SCWindow *> *excl =
+                                                                 unbezel_sck_curtain_windows(latest);
+                                                             SCContentFilter *updated =
+                                                                 [[SCContentFilter alloc]
+                                                                     initWithDisplay:disp
+                                                                    excludingWindows:excl];
+                                                             if (updated != nil) {
+                                                                 [h2.stream
+                                                                     updateContentFilter:updated
+                                                                       completionHandler:^(NSError * _Nullable update_err) {
+                                                                           (void)update_err;
+                                                                       }];
+                                                             }
+                                                         }];
+                        }];
 
             *out_handle = (void *)CFBridgingRetain(handle);
             return UNBEZEL_VT_OK;
@@ -3996,6 +4068,10 @@ void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
                 (UnbezelSckCaptureHandle *)CFBridgingRelease(raw_handle);
             if (handle == nil) {
                 return;
+            }
+            if (handle.curtainObserver != nil) {
+                [[NSNotificationCenter defaultCenter] removeObserver:handle.curtainObserver];
+                handle.curtainObserver = nil;
             }
             if (handle.state != nil) {
                 [handle.state markStoppedAndDrain];
