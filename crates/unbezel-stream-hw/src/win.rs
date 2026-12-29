@@ -3794,65 +3794,70 @@ impl WinMfVideoEncoder {
     /// Automatically honors `config.chroma_format`, `config.bit_depth`, and `config.hdr` via
     /// Direct NVENC (falling back cleanly to 4:2:0 8-bit Direct NVENC or Media Foundation if the
     /// host GPU does not support the requested color profile).
-    pub fn new(config: EncodeConfig) -> HwResult<Self> {
-        config.validate()?;
+    fn create_backend(
+        config: &EncodeConfig,
+    ) -> HwResult<(WinEncoderBackend, win_nvenc::NvencColorProfile, Option<String>)> {
         let requested_profile = win_nvenc::NvencColorProfile {
             chroma_444: config.chroma_format == ChromaFormat::Yuv444,
             bit_depth_10: config.bit_depth == BitDepth::Bit10,
             hdr: config.hdr,
         };
         let default_profile = win_nvenc::NvencColorProfile::default();
-        let (backend, color_profile, nvenc_fallback_reason) =
-            match win_nvenc::DirectNvencBackend::try_new(&config, requested_profile) {
-                Ok(nvenc) => (
-                    WinEncoderBackend::DirectNvenc(Box::new(nvenc)),
-                    requested_profile,
-                    None,
-                ),
-                Err(nvenc_err) if requested_profile != default_profile => {
-                    match win_nvenc::DirectNvencBackend::try_new(&config, default_profile) {
-                        Ok(nvenc) => (
-                            WinEncoderBackend::DirectNvenc(Box::new(nvenc)),
+        match win_nvenc::DirectNvencBackend::try_new(config, requested_profile) {
+            Ok(nvenc) => Ok((
+                WinEncoderBackend::DirectNvenc(Box::new(nvenc)),
+                requested_profile,
+                None,
+            )),
+            Err(nvenc_err) if requested_profile != default_profile => {
+                match win_nvenc::DirectNvencBackend::try_new(config, default_profile) {
+                    Ok(nvenc) => Ok((
+                        WinEncoderBackend::DirectNvenc(Box::new(nvenc)),
+                        default_profile,
+                        Some(format!(
+                            "requested NVENC color profile {requested_profile:?} unsupported ({nvenc_err}); fell back to 4:2:0 8-bit Direct NVENC"
+                        )),
+                    )),
+                    Err(fallback_err) => {
+                        let mf = ffi::MfEncoderInner::create(
+                            config.codec,
+                            config.width,
+                            config.height,
+                            config.fps,
+                            config.bitrate_bps,
+                            config.low_latency,
+                            config.max_keyframe_interval,
+                        )?;
+                        Ok((
+                            WinEncoderBackend::MediaFoundation(Box::new(mf)),
                             default_profile,
-                            Some(format!(
-                                "requested NVENC color profile {requested_profile:?} unsupported ({nvenc_err}); fell back to 4:2:0 8-bit Direct NVENC"
-                            )),
-                        ),
-                        Err(fallback_err) => {
-                            let mf = ffi::MfEncoderInner::create(
-                                config.codec,
-                                config.width,
-                                config.height,
-                                config.fps,
-                                config.bitrate_bps,
-                                config.low_latency,
-                                config.max_keyframe_interval,
-                            )?;
-                            (
-                                WinEncoderBackend::MediaFoundation(Box::new(mf)),
-                                default_profile,
-                                Some(format!("{nvenc_err}; 4:2:0 fallback: {fallback_err}")),
-                            )
-                        }
+                            Some(format!("{nvenc_err}; 4:2:0 fallback: {fallback_err}")),
+                        ))
                     }
                 }
-                Err(nvenc_err) => {
-                    let mf = ffi::MfEncoderInner::create(
-                        config.codec,
-                        config.width,
-                        config.height,
-                        config.fps,
-                        config.bitrate_bps,
-                        config.low_latency,
-                        config.max_keyframe_interval,
-                    )?;
-                    (
-                        WinEncoderBackend::MediaFoundation(Box::new(mf)),
-                        default_profile,
-                        Some(nvenc_err.to_string()),
-                    )
-                }
-            };
+            }
+            Err(nvenc_err) => {
+                let mf = ffi::MfEncoderInner::create(
+                    config.codec,
+                    config.width,
+                    config.height,
+                    config.fps,
+                    config.bitrate_bps,
+                    config.low_latency,
+                    config.max_keyframe_interval,
+                )?;
+                Ok((
+                    WinEncoderBackend::MediaFoundation(Box::new(mf)),
+                    default_profile,
+                    Some(nvenc_err.to_string()),
+                ))
+            }
+        }
+    }
+
+    pub fn new(config: EncodeConfig) -> HwResult<Self> {
+        config.validate()?;
+        let (backend, color_profile, nvenc_fallback_reason) = Self::create_backend(&config)?;
         Ok(Self {
             config,
             backend,
@@ -4095,6 +4100,33 @@ impl HardwareVideoEncoder for WinMfVideoEncoder {
 
     fn force_keyframe(&mut self) {
         self.force_next_keyframe = true;
+    }
+
+    fn reconfigure_resolution(&mut self, width: u32, height: u32) -> HwResult<()> {
+        if width == self.config.width && height == self.config.height {
+            return Ok(());
+        }
+        let mut next_config = self.config.clone();
+        next_config.width = width;
+        next_config.height = height;
+        next_config.validate()?;
+
+        // Recreate the Direct NVENC or Media Foundation encoder transform cleanly at the new
+        // dimensions before swapping so any error preserves the active session untouched.
+        let (backend, color_profile, nvenc_fallback_reason) = Self::create_backend(&next_config)?;
+        match &mut self.backend {
+            WinEncoderBackend::DirectNvenc(nvenc) => nvenc.flush(),
+            WinEncoderBackend::MediaFoundation(mf) => mf.flush(),
+        }
+        self.config = next_config;
+        self.backend = backend;
+        self.color_profile = color_profile;
+        self.nvenc_fallback_reason = nvenc_fallback_reason;
+        self.force_next_keyframe = true;
+        self.frames_since_keyframe = 0;
+        self.cached_param_sets = None;
+        self.scratch_bgra.clear();
+        Ok(())
     }
 
     fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>> {

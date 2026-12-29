@@ -2177,6 +2177,42 @@ impl HardwareVideoEncoder for MacVideoToolboxEncoder {
         self.force_next_keyframe = true;
     }
 
+    fn reconfigure_resolution(&mut self, width: u32, height: u32) -> HwResult<()> {
+        if width == self.config.width && height == self.config.height {
+            return Ok(());
+        }
+        let mut next_config = self.config.clone();
+        next_config.width = width;
+        next_config.height = height;
+        next_config.validate()?;
+
+        // Create the replacement `VTCompressionSession` before swapping so any failure leaves
+        // the current active session intact.
+        let enable_ltr = self.handle.is_ltr_enabled();
+        let new_handle = ffi::VtEncoderHandle::create(
+            next_config.codec,
+            next_config.width,
+            next_config.height,
+            next_config.fps,
+            next_config.bitrate_bps,
+            next_config.low_latency,
+            next_config.max_keyframe_interval,
+            next_config.chroma_format,
+            next_config.bit_depth,
+            next_config.hdr,
+            next_config.slice_count,
+            enable_ltr,
+        )?;
+        self.handle.flush();
+        self.handle = new_handle;
+        self.config = next_config;
+        self.frame_counter = 0;
+        self.force_next_keyframe = true;
+        self.scratch_bgra.clear();
+        self.ltr_slot_tokens.fill(None);
+        Ok(())
+    }
+
     fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>> {
         self.encode_frame_inner(frame, None, None)
     }

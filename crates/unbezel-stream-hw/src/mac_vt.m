@@ -3620,6 +3620,8 @@ API_AVAILABLE(macos(12.3))
 
 API_AVAILABLE(macos(12.3))
 @interface UnbezelSckCaptureHandle : NSObject
+@property (nonatomic, strong) NSLock *streamLock;
+@property (nonatomic, assign) BOOL stopped;
 @property (nonatomic, strong, nullable) SCStream *stream;
 @property (nonatomic, strong, nullable) UnbezelSckStreamDelegate *delegate;
 @property (nonatomic, strong, nullable) UnbezelSckRingState *state;
@@ -3735,20 +3737,27 @@ int32_t unbezel_sck_stream_start(
                 return UNBEZEL_VT_ERROR;
             }
 
+            // Order active displays deterministically with CGMainDisplayID() at index 0 so
+            // 0-based multi-monitor indices agree with CoreGraphics display profile negotiation.
+            NSMutableArray<SCDisplay *> *ordered_displays =
+                [NSMutableArray arrayWithCapacity:displays.count];
+            CGDirectDisplayID main_id = CGMainDisplayID();
+            for (SCDisplay *d in displays) {
+                if (d.displayID == main_id) {
+                    [ordered_displays addObject:d];
+                    break;
+                }
+            }
+            for (SCDisplay *d in displays) {
+                if (ordered_displays.count == 0 ||
+                    d.displayID != ordered_displays.firstObject.displayID) {
+                    [ordered_displays addObject:d];
+                }
+            }
+
             SCDisplay *target = nil;
-            if (display_index == 0) {
-                CGDirectDisplayID main_id = CGMainDisplayID();
-                for (SCDisplay *d in displays) {
-                    if (d.displayID == main_id) {
-                        target = d;
-                        break;
-                    }
-                }
-                if (target == nil) {
-                    target = displays.firstObject;
-                }
-            } else if ((NSUInteger)display_index < displays.count) {
-                target = displays[(NSUInteger)display_index];
+            if ((NSUInteger)display_index < ordered_displays.count) {
+                target = ordered_displays[(NSUInteger)display_index];
             } else {
                 write_err(err_buf, err_buf_len, "requested display_index out of range");
                 return UNBEZEL_VT_INVALID_ARG;
@@ -3874,6 +3883,8 @@ int32_t unbezel_sck_stream_start(
             }
 
             UnbezelSckCaptureHandle *handle = [[UnbezelSckCaptureHandle alloc] init];
+            handle.streamLock = [[NSLock alloc] init];
+            handle.stopped = NO;
             handle.stream = stream;
             handle.delegate = delegate;
             handle.state = ring_state;
@@ -3889,10 +3900,17 @@ int32_t unbezel_sck_stream_start(
                         usingBlock:^(NSNotification * _Nonnull note) {
                             (void)note;
                             UnbezelSckCaptureHandle *strong_handle = weak_handle;
-                            if (strong_handle == nil || strong_handle.stream == nil) {
+                            if (strong_handle == nil) {
                                 return;
                             }
+                            [strong_handle.streamLock lock];
+                            BOOL is_stopped =
+                                strong_handle.stopped || strong_handle.stream == nil;
                             CGDirectDisplayID target_did = strong_handle.displayID;
+                            [strong_handle.streamLock unlock];
+                            if (is_stopped) {
+                                return;
+                            }
                             [SCShareableContent
                                 getShareableContentExcludingDesktopWindows:NO
                                                        onScreenWindowsOnly:YES
@@ -3902,7 +3920,14 @@ int32_t unbezel_sck_stream_start(
                                                          ) {
                                                              (void)err;
                                                              UnbezelSckCaptureHandle *h2 = weak_handle;
-                                                             if (h2 == nil || h2.stream == nil || latest == nil) {
+                                                             if (h2 == nil || latest == nil) {
+                                                                 return;
+                                                             }
+                                                             [h2.streamLock lock];
+                                                             BOOL stopped_before =
+                                                                 h2.stopped || h2.stream == nil;
+                                                             [h2.streamLock unlock];
+                                                             if (stopped_before) {
                                                                  return;
                                                              }
                                                              SCDisplay *disp = nil;
@@ -3925,11 +3950,17 @@ int32_t unbezel_sck_stream_start(
                                                                      initWithDisplay:disp
                                                                     excludingWindows:excl];
                                                              if (updated != nil) {
-                                                                 [h2.stream
-                                                                     updateContentFilter:updated
-                                                                       completionHandler:^(NSError * _Nullable update_err) {
-                                                                           (void)update_err;
-                                                                       }];
+                                                                 [h2.streamLock lock];
+                                                                 SCStream *active_stream =
+                                                                     h2.stopped ? nil : h2.stream;
+                                                                 [h2.streamLock unlock];
+                                                                 if (active_stream != nil) {
+                                                                     [active_stream
+                                                                         updateContentFilter:updated
+                                                                           completionHandler:^(NSError * _Nullable update_err) {
+                                                                               (void)update_err;
+                                                                           }];
+                                                                 }
                                                              }
                                                          }];
                         }];
@@ -4069,14 +4100,20 @@ void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
             if (handle == nil) {
                 return;
             }
-            if (handle.curtainObserver != nil) {
-                [[NSNotificationCenter defaultCenter] removeObserver:handle.curtainObserver];
-                handle.curtainObserver = nil;
+            [handle.streamLock lock];
+            handle.stopped = YES;
+            SCStream *stream = handle.stream;
+            handle.stream = nil;
+            id obs = handle.curtainObserver;
+            handle.curtainObserver = nil;
+            [handle.streamLock unlock];
+
+            if (obs != nil) {
+                [[NSNotificationCenter defaultCenter] removeObserver:obs];
             }
             if (handle.state != nil) {
                 [handle.state markStoppedAndDrain];
             }
-            SCStream *stream = handle.stream;
             if (stream != nil) {
                 dispatch_semaphore_t stop_sem = dispatch_semaphore_create(0);
                 [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable ignored) {
@@ -4110,7 +4147,6 @@ void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
             if (handle.state != nil) {
                 [handle.state markStoppedAndDrain];
             }
-            handle.stream = nil;
             handle.delegate = nil;
             handle.state = nil;
             handle.sampleQueue = nil;

@@ -6,13 +6,14 @@
 #![allow(unsafe_code, clippy::cast_possible_wrap)]
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     ffi::OsStr,
     os::windows::ffi::OsStrExt,
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -20,16 +21,18 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         BeginPaint, CDS_TEST, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ChangeDisplaySettingsExW,
         CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DEVMODEW,
         DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE,
         DISPLAY_DEVICEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
         DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, ENUM_CURRENT_SETTINGS,
-        EndPaint, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsExW, FF_SWISS, FW_MEDIUM, FillRect,
-        GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-        SelectObject, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+        EndPaint, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsExW, FF_SWISS,
+        FW_MEDIUM, FillRect, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect,
+        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        UpdateWindow,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
@@ -40,14 +43,16 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-            GetMessageW, GetSystemMetrics, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-            MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
-            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-            SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, SetWindowsHookExW, ShowWindow,
-            TranslateMessage, UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE,
-            WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_PAINT,
-            WM_QUIT, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+            GetClientRect, GetMessageW, GetSystemMetrics, GetWindowRect, HHOOK, HWND_MESSAGE,
+            HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LWA_ALPHA, MSG, PostMessageW,
+            PostQuitMessage, PostThreadMessageW, RegisterClassW, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos,
+            SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+            WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_DESTROY,
+            WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_PAINT, WM_QUIT, WM_SYSKEYDOWN, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            WS_POPUP,
         },
     },
 };
@@ -463,18 +468,144 @@ fn run_win_hotkey_loop(
 // 4. Privacy Curtain (WDA_EXCLUDEFROMCAPTURE + click-through + Esc×3 hook)
 // ============================================================================
 
+struct CurtainSignalState {
+    hwnd: usize,
+    thread_id: u32,
+    exited: bool,
+}
+
 struct WinCurtainShared {
     hint_wide: Vec<u16>,
-    curtain_hwnd: AtomicU32,
+    curtain_hwnd: AtomicUsize,
+    signal: Mutex<CurtainSignalState>,
     tracker: Mutex<TripleEscTracker>,
     on_escape: PrivacyEscapeCallback,
     escaped: AtomicBool,
 }
 
+impl std::fmt::Debug for WinCurtainShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinCurtainShared")
+            .field("hwnd", &self.curtain_hwnd.load(Ordering::Acquire))
+            .field("escaped", &self.escaped.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
 static WIN_CURTAIN_SHARED: OnceLock<Mutex<Option<Arc<WinCurtainShared>>>> = OnceLock::new();
+
+thread_local! {
+    static THREAD_CURTAIN_SHARED: RefCell<Option<Arc<WinCurtainShared>>> = const { RefCell::new(None) };
+}
 
 fn win_curtain_slot() -> &'static Mutex<Option<Arc<WinCurtainShared>>> {
     WIN_CURTAIN_SHARED.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_win_curtain_slot_if_current(target: &Arc<WinCurtainShared>) {
+    let mut slot = win_curtain_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, target)) {
+        *slot = None;
+    }
+}
+
+fn current_thread_curtain() -> Option<Arc<WinCurtainShared>> {
+    THREAD_CURTAIN_SHARED.with(|cell| cell.borrow().clone())
+}
+
+unsafe fn paint_curtain_window(hwnd: HWND) {
+    // SAFETY: Caller invokes from `WM_PAINT` on the curtain window's owning GUI thread.
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &raw mut ps);
+        if !hdc.is_null() {
+            let mut rc: RECT = std::mem::zeroed();
+            let _ = GetClientRect(hwnd, &raw mut rc);
+            // Obsidian dark (#0D0F14 -> BGR 0x0014_0F0D).
+            let brush = CreateSolidBrush(0x0014_0F0D);
+            if !brush.is_null() {
+                FillRect(hdc, &raw const rc, brush);
+                DeleteObject(brush);
+            }
+
+            // Center the escape hint on the primary monitor rect (mapped into client coordinates)
+            // so multi-monitor virtual desktops never split text across display bezels.
+            let mut text_rc = rc;
+            let primary_mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if !primary_mon.is_null() {
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                let mut win_rc: RECT = std::mem::zeroed();
+                if GetMonitorInfoW(primary_mon, &raw mut mi) != 0
+                    && GetWindowRect(hwnd, &raw mut win_rc) != 0
+                {
+                    let candidate = RECT {
+                        left: mi.rcMonitor.left - win_rc.left,
+                        top: mi.rcMonitor.top - win_rc.top,
+                        right: mi.rcMonitor.right - win_rc.left,
+                        bottom: mi.rcMonitor.bottom - win_rc.top,
+                    };
+                    if candidate.right > candidate.left && candidate.bottom > candidate.top {
+                        text_rc = candidate;
+                    }
+                }
+            }
+
+            let font_face = to_wide_nul("Segoe UI");
+            let font = CreateFontW(
+                -24,
+                0,
+                0,
+                0,
+                FW_MEDIUM as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                (DEFAULT_PITCH | FF_SWISS) as u32,
+                font_face.as_ptr(),
+            );
+            let old_font = if font.is_null() {
+                ptr::null_mut()
+            } else {
+                SelectObject(hdc, font)
+            };
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, 0x00F2_E3DC);
+
+            let hint = current_thread_curtain()
+                .map(|s| s.hint_wide.clone())
+                .or_else(|| {
+                    let guard = win_curtain_slot()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.as_ref().map(|s| s.hint_wide.clone())
+                });
+            if let Some(wide) = hint {
+                let text_len = wide.len().saturating_sub(1) as i32;
+                DrawTextW(
+                    hdc,
+                    wide.as_ptr(),
+                    text_len,
+                    &raw mut text_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+
+            if !old_font.is_null() {
+                SelectObject(hdc, old_font);
+            }
+            if !font.is_null() {
+                DeleteObject(font);
+            }
+        }
+        EndPaint(hwnd, &raw const ps);
+    }
 }
 
 unsafe extern "system" fn curtain_wndproc(
@@ -483,75 +614,21 @@ unsafe extern "system" fn curtain_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Standard Win32 `WM_PAINT`/`WM_DESTROY` handler for the privacy curtain window.
+    // SAFETY: Standard Win32 `WM_PAINT`/`WM_DISPLAYCHANGE`/`WM_CLOSE`/`WM_DESTROY` handler for
+    // the privacy curtain window running strictly on the curtain's dedicated GUI thread.
     unsafe {
         match msg {
             WM_PAINT => {
-                let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                let hdc = BeginPaint(hwnd, &raw mut ps);
-                if !hdc.is_null() {
-                    let mut rc: RECT = std::mem::zeroed();
-                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(
-                        hwnd,
-                        &raw mut rc,
-                    );
-                    // Obsidian dark (#0D0F14 -> BGR 0x0014_0F0D).
-                    let brush = CreateSolidBrush(0x0014_0F0D);
-                    if !brush.is_null() {
-                        FillRect(hdc, &raw const rc, brush);
-                        DeleteObject(brush);
-                    }
-
-                    let font_face = to_wide_nul("Segoe UI");
-                    let font = CreateFontW(
-                        -24,
-                        0,
-                        0,
-                        0,
-                        FW_MEDIUM as i32,
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET as u32,
-                        OUT_DEFAULT_PRECIS as u32,
-                        CLIP_DEFAULT_PRECIS as u32,
-                        CLEARTYPE_QUALITY as u32,
-                        (DEFAULT_PITCH | FF_SWISS) as u32,
-                        font_face.as_ptr(),
-                    );
-                    let old_font = if font.is_null() {
-                        ptr::null_mut()
-                    } else {
-                        SelectObject(hdc, font)
-                    };
-                    SetBkMode(hdc, TRANSPARENT as i32);
-                    SetTextColor(hdc, 0x00F2_E3DC);
-
-                    let hint = {
-                        let guard = win_curtain_slot()
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.as_ref().map(|s| s.hint_wide.clone())
-                    };
-                    if let Some(wide) = hint {
-                        let text_len = wide.len().saturating_sub(1) as i32;
-                        DrawTextW(
-                            hdc,
-                            wide.as_ptr(),
-                            text_len,
-                            &raw mut rc,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                        );
-                    }
-
-                    if !old_font.is_null() {
-                        SelectObject(hdc, old_font);
-                    }
-                    if !font.is_null() {
-                        DeleteObject(font);
-                    }
-                }
-                EndPaint(hwnd, &raw const ps);
+                paint_curtain_window(hwnd);
+                0
+            }
+            WM_DISPLAYCHANGE => {
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_NOACTIVATE);
+                let _ = InvalidateRect(hwnd, ptr::null(), 1);
                 0
             }
             WM_CLOSE => {
@@ -559,6 +636,14 @@ unsafe extern "system" fn curtain_wndproc(
                 0
             }
             WM_DESTROY => {
+                if let Some(shared) = current_thread_curtain() {
+                    shared.curtain_hwnd.store(0, Ordering::Release);
+                    let mut state = shared
+                        .signal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.hwnd = 0;
+                }
                 PostQuitMessage(0);
                 0
             }
@@ -569,37 +654,42 @@ unsafe extern "system" fn curtain_wndproc(
 
 unsafe extern "system" fn curtain_esc_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: Standard `WH_KEYBOARD_LL` callback inspecting `KBDLLHOOKSTRUCT` read-only.
+    // Never invokes `on_escape` synchronously on the hook thread so Windows cannot unhook on
+    // `LowLevelHooksTimeout` and `teardown()` can never deadlock waiting for thread exit.
     unsafe {
         if code >= 0 && (wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN) {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
             let is_injected = (kb.flags & LLKHF_INJECTED) != 0;
             if !is_injected && kb.vkCode == u32::from(VK_ESCAPE) {
-                let triggered = {
+                let shared_opt = current_thread_curtain().or_else(|| {
                     let guard = win_curtain_slot()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.as_ref().and_then(|shared| {
-                        let mut tracker = shared
-                            .tracker
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if tracker.record_press(Instant::now())
-                            && !shared.escaped.swap(true, Ordering::AcqRel)
-                        {
-                            Some((
-                                shared.curtain_hwnd.load(Ordering::Acquire),
-                                Arc::clone(&shared.on_escape),
-                            ))
-                        } else {
-                            None
-                        }
-                    })
-                };
+                    guard.clone()
+                });
+                let triggered = shared_opt.and_then(|shared| {
+                    let mut tracker = shared
+                        .tracker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if tracker.record_press(Instant::now())
+                        && !shared.escaped.swap(true, Ordering::AcqRel)
+                    {
+                        Some((
+                            shared.curtain_hwnd.load(Ordering::Acquire),
+                            Arc::clone(&shared.on_escape),
+                        ))
+                    } else {
+                        None
+                    }
+                });
                 if let Some((hwnd_raw, on_escape)) = triggered {
                     if hwnd_raw != 0 {
-                        let _ = PostMessageW(hwnd_raw as usize as HWND, WM_CLOSE, 0, 0);
+                        let _ = PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0);
                     }
-                    on_escape();
+                    let _ = thread::Builder::new()
+                        .name("unbezel-curtain-escape".to_owned())
+                        .spawn(move || on_escape());
                 }
             }
         }
@@ -609,8 +699,7 @@ unsafe extern "system" fn curtain_esc_hook(code: i32, wparam: WPARAM, lparam: LP
 
 #[derive(Debug)]
 pub(crate) struct WinPrivacyCurtain {
-    hwnd: usize,
-    thread_id: u32,
+    shared: Arc<WinCurtainShared>,
     join: Option<JoinHandle<()>>,
     torn_down: bool,
 }
@@ -622,7 +711,12 @@ impl WinPrivacyCurtain {
     ) -> Result<Self, String> {
         let shared = Arc::new(WinCurtainShared {
             hint_wide: to_wide_nul(hint),
-            curtain_hwnd: AtomicU32::new(0),
+            curtain_hwnd: AtomicUsize::new(0),
+            signal: Mutex::new(CurtainSignalState {
+                hwnd: 0,
+                thread_id: 0,
+                exited: false,
+            }),
             tracker: Mutex::new(TripleEscTracker::default()),
             on_escape,
             escaped: AtomicBool::new(false),
@@ -634,34 +728,33 @@ impl WinPrivacyCurtain {
             *slot = Some(Arc::clone(&shared));
         }
 
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(usize, u32), String>>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let shared_thread = Arc::clone(&shared);
-        let join = thread::Builder::new()
+        let join = match thread::Builder::new()
             .name("unbezel-privacy-curtain".to_owned())
             .spawn(move || run_win_curtain_thread(&shared_thread, &ready_tx))
-            .map_err(|e| format!("failed to spawn Windows privacy curtain thread: {e}"))?;
+        {
+            Ok(join) => join,
+            Err(e) => {
+                clear_win_curtain_slot_if_current(&shared);
+                return Err(format!("failed to spawn Windows privacy curtain thread: {e}"));
+            }
+        };
 
         match ready_rx.recv() {
-            Ok(Ok((hwnd, thread_id))) => Ok(Self {
-                hwnd,
-                thread_id,
+            Ok(Ok(())) => Ok(Self {
+                shared,
                 join: Some(join),
                 torn_down: false,
             }),
             Ok(Err(err)) => {
                 let _ = join.join();
-                let mut slot = win_curtain_slot()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *slot = None;
+                clear_win_curtain_slot_if_current(&shared);
                 Err(err)
             }
             Err(_) => {
                 let _ = join.join();
-                let mut slot = win_curtain_slot()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *slot = None;
+                clear_win_curtain_slot_if_current(&shared);
                 Err("Windows privacy curtain thread terminated before ready".to_owned())
             }
         }
@@ -672,22 +765,31 @@ impl WinPrivacyCurtain {
             return;
         }
         self.torn_down = true;
-        // SAFETY: Signals the curtain window/thread to close and waits for complete teardown.
-        unsafe {
-            if self.hwnd != 0 {
-                let _ = PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
-            }
-            if self.thread_id != 0 {
-                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+        {
+            let state = self
+                .shared
+                .signal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.exited {
+                // SAFETY: Holding `self.shared.signal` guarantees the curtain thread has not
+                // exited yet (so `thread_id` cannot be recycled by the OS), and `state.hwnd` is
+                // cleared inside `WM_DESTROY` before `DestroyWindow` finishes. `PostMessageW` and
+                // `PostThreadMessageW` are asynchronous and never block or re-enter `WndProc`.
+                unsafe {
+                    if state.hwnd != 0 {
+                        let _ = PostMessageW(state.hwnd as HWND, WM_CLOSE, 0, 0);
+                    }
+                    if state.thread_id != 0 {
+                        let _ = PostThreadMessageW(state.thread_id, WM_QUIT, 0, 0);
+                    }
+                }
             }
         }
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
-        let mut slot = win_curtain_slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = None;
+        clear_win_curtain_slot_if_current(&self.shared);
     }
 }
 
@@ -697,11 +799,8 @@ impl Drop for WinPrivacyCurtain {
     }
 }
 
-fn run_win_curtain_thread(
-    shared: &Arc<WinCurtainShared>,
-    ready_tx: &mpsc::SyncSender<Result<(usize, u32), String>>,
-) {
-    // SAFETY: Owns the curtain window and low-level Esc hook strictly on this dedicated GUI thread.
+unsafe fn create_armed_win_curtain() -> Result<(HWND, HHOOK), String> {
+    // SAFETY: Caller runs on the dedicated curtain GUI thread and destroys/unhooks on exit.
     unsafe {
         let hinst = GetModuleHandleW(ptr::null());
         let class_name = to_wide_nul("UnbezelPrivacyCurtainWindow");
@@ -725,12 +824,20 @@ fn run_win_curtain_thread(
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
 
         let title = to_wide_nul("Unbezel Privacy Curtain");
-        let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        // CRITICAL: `WS_EX_LAYERED` MUST accompany `WS_EX_TRANSPARENT` + `SetLayeredWindowAttributes`
+        // so Windows actually passes pointer hits through the topmost curtain to desktop windows.
+        // Omit `WS_VISIBLE` here so zero black frame can ever flash into screen capture before
+        // `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` succeeds.
+        let ex_style = WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_NOACTIVATE;
         let hwnd = CreateWindowExW(
             ex_style,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             vx,
             vy,
             vw,
@@ -741,11 +848,18 @@ fn run_win_curtain_thread(
             ptr::null(),
         );
         if hwnd.is_null() {
+            return Err(format!(
+                "CreateWindowExW for privacy curtain failed (win32 error {})",
+                GetLastError()
+            ));
+        }
+
+        if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
             let err = GetLastError();
-            let _ = ready_tx.send(Err(format!(
-                "CreateWindowExW for privacy curtain failed (win32 error {err})"
-            )));
-            return;
+            let _ = DestroyWindow(hwnd);
+            return Err(format!(
+                "SetLayeredWindowAttributes for privacy curtain failed (win32 error {err})"
+            ));
         }
 
         // CRITICAL: Exclude the curtain from DXGI / WGC / GDI screen capture BEFORE showing it.
@@ -754,19 +868,82 @@ fn run_win_curtain_thread(
         if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
             let err = GetLastError();
             let _ = DestroyWindow(hwnd);
-            let _ = ready_tx.send(Err(format!(
+            return Err(format!(
                 "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed (win32 error {err})"
-            )));
-            return;
+            ));
+        }
+
+        // CRITICAL: Install physical `Esc×3` emergency escape hook BEFORE showing the curtain.
+        // Never leave a user behind an opaque fullscreen curtain without a verified escape hook.
+        let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(curtain_esc_hook), hinst, 0);
+        if hook.is_null() {
+            let err = GetLastError();
+            let _ = DestroyWindow(hwnd);
+            return Err(format!(
+                "SetWindowsHookExW(WH_KEYBOARD_LL) for privacy curtain escape failed (win32 error {err})"
+            ));
+        }
+        Ok((hwnd, hook))
+    }
+}
+
+fn run_win_curtain_thread(
+    shared: &Arc<WinCurtainShared>,
+    ready_tx: &mpsc::SyncSender<Result<(), String>>,
+) {
+    struct ThreadCurtainCleanup<'a> {
+        shared: &'a Arc<WinCurtainShared>,
+    }
+    impl Drop for ThreadCurtainCleanup<'_> {
+        fn drop(&mut self) {
+            self.shared.curtain_hwnd.store(0, Ordering::Release);
+            {
+                let mut state = self
+                    .shared
+                    .signal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.hwnd = 0;
+                state.thread_id = 0;
+                state.exited = true;
+            }
+            THREAD_CURTAIN_SHARED.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            clear_win_curtain_slot_if_current(self.shared);
+        }
+    }
+
+    THREAD_CURTAIN_SHARED.with(|cell| {
+        *cell.borrow_mut() = Some(Arc::clone(shared));
+    });
+    let _cleanup = ThreadCurtainCleanup { shared };
+
+    // SAFETY: Owns the curtain window and low-level Esc hook strictly on this dedicated GUI thread.
+    unsafe {
+        let (hwnd, hook) = match create_armed_win_curtain() {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+        };
+
+        let tid = GetCurrentThreadId();
+        shared.curtain_hwnd.store(hwnd as usize, Ordering::Release);
+        {
+            let mut state = shared
+                .signal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.hwnd = hwnd as usize;
+            state.thread_id = tid;
+            state.exited = false;
         }
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = UpdateWindow(hwnd);
-
-        shared.curtain_hwnd.store(hwnd as usize as u32, Ordering::Release);
-        let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(curtain_esc_hook), hinst, 0);
-        let tid = GetCurrentThreadId();
-        let _ = ready_tx.send(Ok((hwnd as usize, tid)));
+        let _ = ready_tx.send(Ok(()));
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -774,10 +951,25 @@ fn run_win_curtain_thread(
             let _ = DispatchMessageW(&raw const msg);
         }
 
-        if !hook.is_null() {
-            let _ = UnhookWindowsHookEx(hook);
+        // Mark exited under `signal` BEFORE destroying/exiting so concurrent `teardown()` never
+        // posts to a destroyed HWND or recycled thread ID.
+        let still_alive_hwnd = {
+            let mut state = shared
+                .signal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let h = state.hwnd;
+            state.hwnd = 0;
+            state.thread_id = 0;
+            state.exited = true;
+            h
+        };
+        shared.curtain_hwnd.store(0, Ordering::Release);
+
+        let _ = UnhookWindowsHookEx(hook);
+        if still_alive_hwnd != 0 {
+            let _ = DestroyWindow(still_alive_hwnd as HWND);
         }
-        let _ = DestroyWindow(hwnd);
     }
 }
 
@@ -802,7 +994,7 @@ impl std::fmt::Debug for WinSavedDisplayMode {
 }
 
 impl WinSavedDisplayMode {
-    pub(crate) fn restore(self) -> Result<(), String> {
+    pub(crate) fn restore(&self) -> Result<(), String> {
         // SAFETY: Applies the exact original `DEVMODEW` previously captured from Windows.
         unsafe {
             let dev_ptr = if self.device_name.is_empty() {
@@ -853,20 +1045,8 @@ fn resolve_win_display_device(display_id: u32) -> Result<(u32, Vec<u16>), String
             attached.push((is_primary, wide));
         }
 
-        if attached.is_empty() {
-            return Err("no attached Windows display devices found".to_owned());
-        }
-        if display_id == 0 {
-            if let Some((i, (_, name))) = attached.iter().enumerate().find(|(_, (p, _))| *p) {
-                return Ok((i as u32, name.clone()));
-            }
-            return Ok((0, attached[0].1.clone()));
-        }
-        let target_idx = (display_id as usize).saturating_sub(1);
-        attached
-            .get(target_idx)
-            .map(|(_, name)| (display_id, name.clone()))
-            .ok_or_else(|| format!("Windows display_id {display_id} out of range"))
+        crate::display_profile::resolve_ordered_win_display(&attached, display_id)
+            .map(|(resolved_idx, name)| (resolved_idx, name.clone()))
     }
 }
 

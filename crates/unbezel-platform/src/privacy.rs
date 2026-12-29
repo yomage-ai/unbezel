@@ -15,7 +15,7 @@ use std::{
 use std::sync::atomic::AtomicU64;
 
 /// Default local escape hint displayed on the controlled machine's physical privacy curtain.
-pub const PRIVACY_CURTAIN_HINT: &str = "Unbezel 远程控制中 · 按 Esc×3 退出隐私模式";
+pub const PRIVACY_CURTAIN_HINT: &str = "Unbezel 远程控制中 · 连续按 Esc × 3 退出隐私模式";
 
 /// Default window within which three consecutive physical `Esc` presses dismiss the curtain.
 pub const DEFAULT_TRIPLE_ESC_WINDOW: Duration = Duration::from_millis(1200);
@@ -202,7 +202,7 @@ pub(crate) fn next_curtain_generation() -> u64 {
 /// RAII guard for the controlled-side physical privacy curtain.
 ///
 /// While active, physical onlookers at the controlled machine see an opaque obsidian privacy
-/// overlay displaying `"Unbezel 远程控制中 · 按 Esc×3 退出隐私模式"` while screen capture
+/// overlay displaying `"Unbezel 远程控制中 · 连续按 Esc × 3 退出隐私模式"` while screen capture
 /// (`ScreenCaptureKit` on macOS via `NSWindowSharingNone` + `SCContentFilter` exclusion; DXGI /
 /// GDI on Windows via `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`) continues capturing
 /// the real desktop underneath and remote pointer clicks pass straight through.
@@ -310,13 +310,18 @@ impl PrivacyCurtainGuard {
             return;
         }
         self.active = false;
-        let lock_guard = active_curtain_mutex()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(mut backend) = self.backend.take() {
+        let backend = {
+            let _lock_guard = active_curtain_mutex()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.backend.take()
+        };
+        // CRITICAL: Never hold `active_curtain_mutex` across `backend.teardown()` (which joins
+        // the Win32 curtain pump thread), so an `Esc×3` callback or overlapping enable/teardown
+        // can never deadlock.
+        if let Some(mut backend) = backend {
             backend.teardown();
         }
-        drop(lock_guard);
 
         if self.lock_on_drop && !self.escaped_by_user.load(Ordering::Acquire) {
             let _ = lock_screen();

@@ -715,16 +715,19 @@ impl UspSender {
         }
 
         if dims_changed {
-            if let Some(hybrid) = self.hybrid.as_mut() {
-                hybrid.resize(width, height)?;
+            // Reconfigure any attached hardware/synthetic video encoder FIRST so failures in
+            // either `UltraLowLatencyVideo` or `HybridAdaptive` are never silently swallowed
+            // (leaving the video encoder at stale dimensions while `hybrid` resized).
+            if let Some(enc) = self.video_encoder.as_mut() {
+                enc.reconfigure_resolution(width, height)?;
             }
-            if let Some(enc) = self.video_encoder.as_mut()
-                && let Err(err) = enc.reconfigure_resolution(width, height)
+            if let Some(hybrid) = self.hybrid.as_mut()
+                && let Err(err) = hybrid.resize(width, height)
             {
-                if self.config.mode == StreamMode::UltraLowLatencyVideo {
-                    return Err(err.into());
+                if let Some(enc) = self.video_encoder.as_mut() {
+                    let _ = enc.reconfigure_resolution(self.config.width, self.config.height);
                 }
-                enc.force_keyframe();
+                return Err(err.into());
             }
 
             self.config.width = width;
@@ -840,6 +843,9 @@ impl UspSender {
         }
 
         let now_us = monotonic_now_us();
+        if self.pending_resolution_sync {
+            let _ = self.emit_resolution_change_sync(self.next_frame_id);
+        }
         let fid = self.alloc_frame_id();
         let directive = self.ltr.on_encode_frame(fid, now_us, false);
         let mut base_flags = match directive {
@@ -3171,6 +3177,123 @@ mod tests {
         assert_eq!(
             &receiver.compositor().unwrap().framebuffer()[0..4],
             &[0x20, 0xB0, 0x50, 0xFF]
+        );
+    }
+
+    #[test]
+    fn hybrid_adaptive_does_not_swallow_hw_encoder_resize_error() {
+        use unbezel_stream_hw::{EncodeConfig, EncodedSlice, HardwareVideoEncoder, HwResult, VideoCodec};
+
+        #[derive(Debug)]
+        struct NoResizeEncoder {
+            cfg: EncodeConfig,
+        }
+
+        impl HardwareVideoEncoder for NoResizeEncoder {
+            fn config(&self) -> &EncodeConfig {
+                &self.cfg
+            }
+            fn is_hardware_accelerated(&self) -> bool {
+                true
+            }
+            fn set_bitrate(&mut self, bitrate_bps: u32) -> HwResult<()> {
+                self.cfg.bitrate_bps = bitrate_bps;
+                Ok(())
+            }
+            fn force_keyframe(&mut self) {}
+            fn encode_frame(&mut self, _frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>> {
+                Ok(Vec::new())
+            }
+            fn flush(&mut self) -> HwResult<Vec<EncodedSlice>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let (tx_backend, _rx_backend) = InMemoryQuicDatagramPair::connected(128, 1500);
+        let tx_transport = Arc::new(QuicDatagramFallback::new(
+            tx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let enc = NoResizeEncoder {
+            cfg: EncodeConfig::low_latency(128, 128, 60, VideoCodec::Hevc),
+        };
+        let mut sender = UspSender::with_transport(
+            SenderConfig::new(128, 128, 60, StreamMode::HybridAdaptive),
+            tx_transport as Arc<dyn MediaDatagramTransport>,
+            None,
+            Some(Box::new(enc)),
+        )
+        .unwrap();
+
+        let err = sender.reconfigure_resolution(256, 192, Some(1.5));
+        assert!(
+            err.is_err(),
+            "HybridAdaptive must propagate HW encoder resize failure rather than diverging dimensions"
+        );
+        assert_eq!(sender.resolution(), (128, 128));
+    }
+
+    #[test]
+    fn send_preencoded_video_frame_reemits_pending_resolution_sync() {
+        use unbezel_stream_hw::VideoCodec;
+        use unbezel_stream_proto::{ControlSync, HEADER_LEN, PacketType, decode_control_sync, decode_header};
+
+        let (tx_backend, rx_backend) = InMemoryQuicDatagramPair::connected(128, 1500);
+        let tx_transport = Arc::new(QuicDatagramFallback::new(
+            tx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let rx_transport = Arc::new(QuicDatagramFallback::new(
+            rx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+
+        let mut sender = UspSender::with_transport(
+            SenderConfig::new(128, 128, 60, StreamMode::HybridAdaptive),
+            tx_transport as Arc<dyn MediaDatagramTransport>,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(sender.reconfigure_resolution(320, 240, Some(2.0)).unwrap());
+        // Drain initial ResolutionChange emitted by reconfigure_resolution.
+        let mut drained = Vec::new();
+        let _ = rx_transport.try_recv_batch(&mut drained, 16).unwrap();
+        drained.clear();
+
+        // Simulate receiver REQUEST_KEYFRAME arming pending_resolution_sync.
+        sender.request_keyframe();
+        assert!(sender.pending_resolution_sync);
+
+        let annex_b = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84];
+        sender
+            .send_preencoded_video_frame(VideoCodec::H264, &annex_b, true, 50_000)
+            .unwrap();
+        assert!(!sender.pending_resolution_sync);
+
+        let _ = rx_transport.try_recv_batch(&mut drained, 16).unwrap();
+        let saw_res_sync = drained.iter().any(|p| {
+            let b = p.buf.as_slice();
+            decode_header(b).is_ok_and(|h| h.packet_type == PacketType::ControlSync)
+                && decode_control_sync(&b[HEADER_LEN..]).is_ok_and(|c| {
+                    matches!(
+                        c,
+                        ControlSync::ResolutionChange {
+                            width: 320,
+                            height: 240,
+                            scale_factor_x100: 200,
+                            ..
+                        }
+                    )
+                })
+        });
+        assert!(
+            saw_res_sync,
+            "send_preencoded_video_frame must re-emit pending ControlSync::ResolutionChange"
         );
     }
 }

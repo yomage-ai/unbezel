@@ -59,6 +59,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=unbezel_mac_sck");
     for framework in [
         "AppKit",
+        "ApplicationServices",
         "Carbon",
         "ScreenCaptureKit",
         "CoreGraphics",

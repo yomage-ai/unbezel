@@ -55,6 +55,8 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: CFBooleanRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
     fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
     fn CFDictionaryCreate(
@@ -77,6 +79,11 @@ unsafe extern "C" {
 unsafe extern "C" {
     static kCGDisplayShowDuplicateLowResolutionModes: CFStringRef;
     fn CGMainDisplayID() -> CGDirectDisplayID;
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut CGDirectDisplayID,
+        display_count: *mut u32,
+    ) -> i32;
     fn CGDisplayIsAsleep(display: CGDirectDisplayID) -> u32;
     fn CGDisplayIsOnline(display: CGDirectDisplayID) -> u32;
     fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
@@ -340,6 +347,12 @@ impl MacHotkeyBackend {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             table.remove(&token);
+            if status == -1712 {
+                return Err(
+                    "macOS RegisterEventHotKey timed out waiting for main UI runloop (OSStatus -1712)"
+                        .to_owned(),
+                );
+            }
             return Err(format!(
                 "macOS RegisterEventHotKey rejected binding (OSStatus {status})"
             ));
@@ -502,25 +515,18 @@ impl std::fmt::Debug for MacSavedDisplayMode {
 }
 
 impl MacSavedDisplayMode {
-    pub(crate) fn restore(mut self) -> Result<(), String> {
-        let mode_ref = self.mode_ref;
-        self.mode_ref = ptr::null();
-        if mode_ref.is_null() {
+    pub(crate) fn restore(&self) -> Result<(), String> {
+        if self.mode_ref.is_null() {
             return Ok(());
         }
-        let res = apply_cg_display_mode(self.display_id, mode_ref);
-        // SAFETY: We own the +1 retain from `CGDisplayCopyDisplayMode`.
-        unsafe {
-            CGDisplayModeRelease(mode_ref);
-        }
-        res
+        apply_cg_display_mode(self.display_id, self.mode_ref)
     }
 }
 
 impl Drop for MacSavedDisplayMode {
     fn drop(&mut self) {
         if !self.mode_ref.is_null() {
-            // SAFETY: Release owned retained `CGDisplayModeRef` if dropped without `restore()`.
+            // SAFETY: Release owned retained `CGDisplayModeRef` exactly once on drop.
             unsafe {
                 CGDisplayModeRelease(self.mode_ref);
             }
@@ -530,17 +536,33 @@ impl Drop for MacSavedDisplayMode {
 }
 
 fn resolve_cg_display(display_id: u32) -> Result<CGDirectDisplayID, String> {
-    // SAFETY: Read-only CoreGraphics display query.
+    // SAFETY: Read-only CoreGraphics active display enumeration.
     unsafe {
-        let id = if display_id == 0 {
-            CGMainDisplayID()
-        } else {
-            display_id
-        };
-        if id == 0 || CGDisplayIsOnline(id) == 0 {
-            return Err(format!("macOS display {id} is not online"));
+        let main_id = CGMainDisplayID();
+        let mut count: u32 = 0;
+        let active: Vec<CGDirectDisplayID> =
+            if CGGetActiveDisplayList(0, ptr::null_mut(), &raw mut count) == 0 && count > 0 {
+                let mut ids = vec![0u32; count as usize];
+                let mut actual: u32 = 0;
+                if CGGetActiveDisplayList(count, ids.as_mut_ptr(), &raw mut actual) == 0 {
+                    ids.truncate(actual as usize);
+                    ids
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+        let resolved = crate::display_profile::resolve_ordered_mac_display(
+            main_id,
+            &active,
+            display_id,
+        )?;
+        if resolved == 0 || CGDisplayIsOnline(resolved) == 0 {
+            return Err(format!("macOS display {resolved} is not online"));
         }
-        Ok(id)
+        Ok(resolved)
     }
 }
 
@@ -576,7 +598,8 @@ unsafe fn cg_mode_to_info(mode: CGDisplayModeRef, mode_index: usize) -> DisplayM
 }
 
 unsafe fn copy_all_modes_array(cg_id: CGDirectDisplayID) -> CFArrayRef {
-    // SAFETY: Standard CoreFoundation dictionary passing `kCGDisplayShowDuplicateLowResolutionModes`.
+    // SAFETY: Standard CoreFoundation dictionary passing `kCGDisplayShowDuplicateLowResolutionModes`
+    // with `kCFTypeDictionaryKeyCallBacks` and `kCFTypeDictionaryValueCallBacks` for CFType entries.
     unsafe {
         let keys = [kCGDisplayShowDuplicateLowResolutionModes.cast::<c_void>()];
         let vals = [kCFBooleanTrue.cast::<c_void>()];
@@ -585,8 +608,8 @@ unsafe fn copy_all_modes_array(cg_id: CGDirectDisplayID) -> CFArrayRef {
             keys.as_ptr(),
             vals.as_ptr(),
             1,
-            ptr::null(),
-            ptr::null(),
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
         );
         let arr = CGDisplayCopyAllDisplayModes(cg_id, opts);
         if !opts.is_null() {
@@ -612,9 +635,10 @@ fn apply_cg_display_mode(cg_id: CGDirectDisplayID, mode: CGDisplayModeRef) -> Re
                 "CGConfigureDisplayWithDisplayMode failed ({cfg_err})"
             ));
         }
+        // NOTE: `CGCompleteDisplayConfiguration` always releases `config` on both success and
+        // error; never call `CGCancelDisplayConfiguration` afterward (would double-free).
         let complete_err = CGCompleteDisplayConfiguration(config, K_CG_CONFIGURE_FOR_APP_ONLY);
         if complete_err != 0 {
-            let _ = CGCancelDisplayConfiguration(config);
             return Err(format!(
                 "CGCompleteDisplayConfiguration failed ({complete_err})"
             ));
@@ -667,13 +691,15 @@ pub(crate) fn query_display_modes_and_current(
     }
 }
 
-pub(crate) fn apply_display_mode(
-    display_id: u32,
+pub(crate) fn apply_display_mode_for_cg_id(
+    cg_id: CGDirectDisplayID,
     mode_index: usize,
 ) -> Result<MacSavedDisplayMode, String> {
-    let cg_id = resolve_cg_display(display_id)?;
     // SAFETY: Retains original mode, looks up exact advertised mode by index, applies transactionally.
     unsafe {
+        if cg_id == 0 || CGDisplayIsOnline(cg_id) == 0 {
+            return Err(format!("macOS display {cg_id} is not online"));
+        }
         let orig_ref = CGDisplayCopyDisplayMode(cg_id);
         if orig_ref.is_null() {
             return Err(format!("CGDisplayCopyDisplayMode failed for display {cg_id}"));

@@ -523,12 +523,23 @@ mod tests {
             KeyCode::F12,
         );
         let outcome = mgr.register(GlobalShortcutId::Custom(777), binding);
-        assert!(
-            outcome.is_registered(),
-            "Carbon RegisterEventHotKey should register cleanly: {outcome:?}"
-        );
-        assert!(mgr.is_registered(GlobalShortcutId::Custom(777)));
-        assert!(mgr.unregister(GlobalShortcutId::Custom(777)));
-        assert!(!mgr.is_registered(GlobalShortcutId::Custom(777)));
+        // HIToolbox / Carbon hotkey registration is strictly dispatched onto the macOS main
+        // queue: on the main thread (e.g. `--test-threads=1`) it registers immediately; on a
+        // headless cargo-test worker thread without a running AppKit main runloop it times out
+        // cleanly without ever calling HIToolbox off-thread or deadlocking.
+        match outcome {
+            ShortcutRegisterOutcome::Registered => {
+                assert!(mgr.is_registered(GlobalShortcutId::Custom(777)));
+                assert!(mgr.unregister(GlobalShortcutId::Custom(777)));
+                assert!(!mgr.is_registered(GlobalShortcutId::Custom(777)));
+            }
+            ShortcutRegisterOutcome::Unavailable(reason) => {
+                assert!(
+                    reason.contains("-1712"),
+                    "unexpected off-main-thread Carbon hotkey outcome: {reason}"
+                );
+                assert!(!mgr.is_registered(GlobalShortcutId::Custom(777)));
+            }
+        }
     }
 }

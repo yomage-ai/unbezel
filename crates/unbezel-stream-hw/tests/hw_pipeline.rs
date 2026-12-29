@@ -1670,4 +1670,73 @@ mod macos_hw_tests {
         assert!(timing.cas_applied);
         assert_eq!(metal_rgba.len(), src_bgra.len());
     }
+
+    #[test]
+    fn mac_videotoolbox_encoder_reconfigure_resolution_grow_and_shrink_roundtrip() {
+        let make_frame = |w: u32, h: u32, fill: [u8; 4], fid: u64| -> CapturedFrame {
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            for px in bgra.as_chunks_mut::<4>().0 {
+                *px = fill;
+            }
+            let surf = MacSurface::from_bgra(w, h, &bgra).expect("create MacSurface");
+            CapturedFrame {
+                frame_id: fid,
+                capture_ts_us: fid * 16_667,
+                width: w,
+                height: h,
+                pixel_format: PixelFormat::Bgra8,
+                dirty_rects: Vec::new(),
+                move_rects: Vec::new(),
+                surface: Arc::new(surf),
+                is_idle: false,
+            }
+        };
+
+        let mut enc = MacVideoToolboxEncoder::new(EncodeConfig::low_latency(
+            320,
+            240,
+            60,
+            VideoCodec::Hevc,
+        ))
+        .expect("create VideoToolbox HEVC encoder");
+        let mut dec = MacVideoToolboxDecoder::new(DecodeConfig::low_latency(
+            320,
+            240,
+            VideoCodec::Hevc,
+        ))
+        .expect("create VideoToolbox HEVC decoder");
+
+        // 1. Encode + decode at 320x240.
+        let s0 = enc
+            .encode_frame(&make_frame(320, 240, [0x20, 0xA0, 0x40, 0xFF], 1))
+            .expect("encode 320x240");
+        assert!(!s0.is_empty());
+        assert!(s0[0].is_keyframe);
+        let d0 = dec.decode_slice(&s0[0]).expect("decode 320x240").expect("frame 0");
+        assert_eq!((d0.width, d0.height), (320, 240));
+
+        // 2. Grow mid-stream to 640x360 -> must recreate VTCompressionSession and emit IDR.
+        enc.reconfigure_resolution(640, 360)
+            .expect("reconfigure_resolution grow 640x360");
+        assert_eq!((enc.config().width, enc.config().height), (640, 360));
+        let s1 = enc
+            .encode_frame(&make_frame(640, 360, [0xE0, 0x30, 0x20, 0xFF], 2))
+            .expect("encode 640x360");
+        assert!(!s1.is_empty());
+        assert!(s1[0].is_keyframe, "first frame after resize must be a keyframe");
+        let d1 = dec.decode_slice(&s1[0]).expect("decode 640x360").expect("frame 1");
+        assert_eq!((d1.width, d1.height), (640, 360));
+
+        // 3. Shrink mid-stream to 256x192 -> must emit IDR and decode cleanly at 256x192.
+        enc.reconfigure_resolution(256, 192)
+            .expect("reconfigure_resolution shrink 256x192");
+        assert_eq!((enc.config().width, enc.config().height), (256, 192));
+        let s2 = enc
+            .encode_frame(&make_frame(256, 192, [0x20, 0x40, 0xE0, 0xFF], 3))
+            .expect("encode 256x192");
+        assert!(!s2.is_empty());
+        assert!(s2[0].is_keyframe, "first frame after shrink must be a keyframe");
+        let d2 = dec.decode_slice(&s2[0]).expect("decode 256x192").expect("frame 2");
+        assert_eq!((d2.width, d2.height), (256, 192));
+    }
 }
